@@ -1,0 +1,21 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "graft-core"
+version = "0.2.0"
+description = "Rust hot-path kernel for Graft Robotics (continuous Kay-Kajiya swept-path slab checks, Envelope 0.2 geometry, and LiDAR voxel-to-OBJ meshing)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Craig Merry", email = "craigm26@gmail.com" }]
+
+[project.urls]
+Homepage = "https://graftrobotics.ai"
+Documentation = "https://graftrobotics.ai/docs/"
+Repository = "https://github.com/craigm26/robot-gate"
+
+[tool.maturin]
+features = ["python"]
+module-name = "graft_core"

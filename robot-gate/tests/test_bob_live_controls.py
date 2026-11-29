@@ -1,0 +1,923 @@
+from __future__ import annotations
+
+import concurrent.futures
+import io
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from robot_gate.gate import GateConfig
+from robot_gate.manifest import (
+    generate_ed25519_keypair,
+    load_manifest,
+    render_preset_manifest,
+    sign_manifest,
+)
+from robot_gate.server import (
+    BOB_STS3215_JOINTS,
+    GRIPPER_CLOSE_STEPS,
+    GRIPPER_OPEN_STEPS,
+    GRIPPER_SERVO_ID,
+    FeetechSTS3215Bus,
+    create_app,
+)
+from robot_gate.telemetry import HardwareSnapshot, StaticBaselineProvider
+
+
+def _make_bob_workspace(root: Path) -> GateConfig:
+    m_path = root / "ROBOT.md"
+    m_path.write_text(render_preset_manifest("so-arm101"), encoding="utf-8")
+    cfg = GateConfig(embodiment="so_arm101", require_signed_manifest=True, signing_kid="bob-test-1")
+    priv = root / cfg.private_key_path  # type: ignore[operator]
+    pub = root / cfg.public_key_path  # type: ignore[operator]
+    generate_ed25519_keypair(priv, pub)
+    sign_manifest(m_path, priv, cfg.signing_kid)
+    cfg.save(root / "gate.yaml")
+    emb = load_manifest(m_path).get_embodiment(cfg.embodiment)
+    snap = StaticBaselineProvider().read_snapshot(emb)
+    HardwareSnapshot(
+        embodiment=snap.embodiment,
+        source=snap.source,
+        captured_at=snap.captured_at,
+        actuators=snap.actuators,
+        tcp_mm=(70.0, 0.0, 125.0),
+        notes=snap.notes,
+    ).save(root / cfg.hardware_profile_path)
+    return cfg
+
+
+def _fake_servos_payload(
+    *,
+    voltage_v: float = 12.0,
+    temp_c: float = 28.0,
+    gripper_steps: int = 1450,
+    connected: bool = True,
+    online_count: int = 6,
+) -> dict[str, Any]:
+    servos = []
+    for idx, (sid, jname, zero_steps) in enumerate(BOB_STS3215_JOINTS):
+        is_online = connected and (idx < online_count)
+        pos_steps = gripper_steps if sid == GRIPPER_SERVO_ID else zero_steps
+        status = "OFFLINE"
+        if is_online:
+            status = "FAULT" if (voltage_v < 10.5 or temp_c >= 65.0) else "OK"
+        servos.append(
+            {
+                "id": sid,
+                "name": jname,
+                "online": is_online,
+                "status": status,
+                "position_steps": pos_steps if is_online else 0,
+                "position_rad": 0.0,
+                "voltage_v": voltage_v if is_online else 0.0,
+                "temp_c": temp_c if is_online else 0.0,
+                "load_ratio": 0.05 if is_online else 0.0,
+                "load_pct": 5.0 if is_online else 0.0,
+                "measured_damping": 1.44,
+                "measured_frictionloss": 0.066,
+            }
+        )
+    all_healthy = connected and online_count == 6 and voltage_v >= 10.5 and temp_c < 65.0
+    grip_pct = round(max(0.0, min(100.0, ((gripper_steps - GRIPPER_CLOSE_STEPS) / (GRIPPER_OPEN_STEPS - GRIPPER_CLOSE_STEPS)) * 100.0)), 1)
+    return {
+        "ok": connected and online_count > 0,
+        "connected": connected and online_count > 0,
+        "port": "/dev/ttyACM0",
+        "port_exists": connected,
+        "source": "bob_sts3215_readonly:/dev/ttyACM0",
+        "captured_at": "2026-11-26T22:00:00Z",
+        "online_servos": online_count if connected else 0,
+        "expected_servos": 6,
+        "all_healthy": all_healthy,
+        "min_voltage_v": voltage_v if connected else 0.0,
+        "max_temp_c": temp_c if connected else 0.0,
+        "gripper_position_pct": grip_pct if connected else None,
+        "servos": servos,
+        "error": None if connected else "/dev/ttyACM0 not present",
+    }
+
+
+def _make_sample_jpeg() -> bytes:
+    img = Image.new("RGB", (640, 480), (42, 118, 84))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=80)
+    return buf.getvalue()
+
+
+def test_live_servo_bus_read_thread_safe_and_snapshot_fix(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("BOB_CAMERA_DISABLED", "1")
+    cfg = _make_bob_workspace(tmp_path)
+    app = create_app(tmp_path, cfg)
+    runtime = app.state.runtime
+
+    read_calls = 0
+
+    def fake_read_all(*, port=None, min_voltage_v=10.5, max_temp_c=65.0):
+        nonlocal read_calls
+        with runtime.servo_bus._bus_lock:
+            read_calls += 1
+            return _fake_servos_payload(voltage_v=11.9, temp_c=27.0, gripper_steps=1450)
+
+    monkeypatch.setattr(runtime.servo_bus, "read_all_servos", fake_read_all)
+    client = TestClient(app)
+
+    # 1. GET /v1/servos/read returns all 6 servos cleanly and updates console telemetry
+    resp = client.get("/v1/servos/read")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["ok"] is True
+    assert data["connected"] is True
+    assert data["online_servos"] == 6
+    assert data["all_healthy"] is True
+    assert len(data["servos"]) == 6
+    assert [s["id"] for s in data["servos"]] == [1, 2, 3, 4, 5, 6]
+    assert data["gripper_position_pct"] == 50.0
+
+    # Console state reflects updated live_servos without breaking existing schema
+    st = client.get("/v1/console/state").json()
+    assert st["live_servos"]["online_servos"] == 6
+    assert st["gripper"]["position_pct"] == 50.0
+
+    # 2. Concurrent reads serialize cleanly via threading.Lock with zero errors
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        futs = [pool.submit(client.get, "/v1/servos/read") for _ in range(12)]
+        results = [f.result() for f in futs]
+    assert all(r.status_code == 200 and r.json()["online_servos"] == 6 for r in results)
+    assert read_calls == 13
+
+    # 3. POST /v1/snapshot {"live": true} succeeds using direct Feetech provider (no so_arm101_actuator needed!)
+    snap = client.post("/v1/snapshot", json={"live": True})
+    assert snap.status_code == 200
+    sdata = snap.json()
+    assert len(sdata["actuators"]) == 6
+    assert len(sdata["servos"]) == 6
+    assert sdata["source"].startswith("bob_sts3215_readonly:")
+
+    # 4. Offline bus gracefully returns HTTP 200 connected=False on /v1/servos/read (never 500)
+    monkeypatch.setattr(
+        runtime.servo_bus,
+        "read_all_servos",
+        lambda **kw: _fake_servos_payload(connected=False, online_count=0),
+    )
+    off = client.get("/v1/servos/read")
+    assert off.status_code == 200
+    assert off.json()["connected"] is False
+    assert off.json()["online_servos"] == 0
+
+
+def test_camera_endpoints_offline_placeholder_and_live_cache(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("BOB_CAMERA_DISABLED", "1")
+    cfg = _make_bob_workspace(tmp_path)
+    app = create_app(tmp_path, cfg)
+    runtime = app.state.runtime
+    client = TestClient(app)
+
+    # 1. Offline camera -> crisp Pillow placeholder JPEG (HTTP 200) + connected=False JSON (never 500!)
+    st = client.get("/v1/camera/status")
+    assert st.status_code == 200
+    sdata = st.json()
+    assert sdata["connected"] is False
+    assert sdata["resolution"] == [640, 480]
+    assert sdata["frame_url"] == "/v1/camera/frame.jpg"
+
+    frame = client.get("/v1/camera/frame.jpg")
+    assert frame.status_code == 200
+    assert frame.headers["content-type"].startswith("image/jpeg")
+    assert "no-store" in frame.headers["cache-control"]
+    assert frame.headers["x-camera-connected"] == "false"
+    im = Image.open(io.BytesIO(frame.content))
+    assert im.size == (640, 480)
+
+    # Multipart MJPEG stream yields bounded valid JPEG frames cleanly
+    stream = client.get("/v1/camera/stream.mjpg", params={"max_frames": 2})
+    assert stream.status_code == 200
+    assert "multipart/x-mixed-replace" in stream.headers["content-type"]
+    assert stream.content.count(b"--frame\r\n") == 2
+
+    # 2. Inject a live cached frame into GripperCameraManager -> connected=True + serves cached JPEG
+    sample_jpg = _make_sample_jpeg()
+    runtime.camera._record_frame(sample_jpg, "/dev/video0", "USB2.0_CAM1", "ffmpeg_v4l2_mjpeg")
+
+    st_live = client.get("/v1/camera/status").json()
+    assert st_live["connected"] is True
+    assert st_live["device"] == "/dev/video0"
+    assert st_live["resolution"] == [640, 480]
+    assert st_live["last_frame_age_s"] is not None and st_live["last_frame_age_s"] < 2.0
+
+    frame_live = client.get("/v1/camera/frame.jpg")
+    assert frame_live.status_code == 200
+    assert frame_live.headers["x-camera-connected"] == "true"
+    assert frame_live.headers["x-camera-device"] == "/dev/video0"
+    assert frame_live.content == sample_jpg
+
+
+def test_gripper_fail_closed_l0_guard_clamping_and_l1_live_write(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("BOB_CAMERA_DISABLED", "1")
+    cfg = _make_bob_workspace(tmp_path)
+    app = create_app(tmp_path, cfg)
+    runtime = app.state.runtime
+
+    # Verify strict tick clamping math directly
+    bus = FeetechSTS3215Bus()
+    assert bus.pct_to_gripper_steps(0.0) == GRIPPER_CLOSE_STEPS
+    assert bus.pct_to_gripper_steps(100.0) == GRIPPER_OPEN_STEPS
+    assert bus.pct_to_gripper_steps(50.0) == (GRIPPER_CLOSE_STEPS + GRIPPER_OPEN_STEPS) // 2
+    assert bus.pct_to_gripper_steps(-50.0) == GRIPPER_CLOSE_STEPS
+    assert bus.pct_to_gripper_steps(250.0) == GRIPPER_OPEN_STEPS
+
+    write_calls: list[dict[str, Any]] = []
+
+    def spy_write_gripper(*, target_steps, port=None, speed_steps_s=300, torque_limit=400):
+        write_calls.append(
+            {
+                "servo_id": GRIPPER_SERVO_ID,
+                "target_steps": target_steps,
+                "speed_steps_s": speed_steps_s,
+                "torque_limit": torque_limit,
+            }
+        )
+        return {
+            "servo_id": GRIPPER_SERVO_ID,
+            "port": port or "/dev/ttyACM0",
+            "commanded_steps": target_steps,
+            "speed_steps_s": speed_steps_s,
+            "speed_cap_pct": 30,
+            "torque_limit_raw": torque_limit,
+            "torque_cap_pct": 40,
+            "readback": {
+                "id": GRIPPER_SERVO_ID,
+                "name": "gripper",
+                "online": True,
+                "status": "OK",
+                "position_steps": target_steps,
+                "position_pct": bus.steps_to_gripper_pct(target_steps),
+                "voltage_v": 11.9,
+                "temp_c": 29.0,
+                "load_ratio": 0.08,
+                "load_pct": 8.0,
+            },
+        }
+
+    monkeypatch.setattr(runtime.servo_bus, "write_gripper_goal_position", spy_write_gripper)
+    monkeypatch.setattr(
+        runtime.servo_bus,
+        "read_all_servos",
+        lambda **kw: _fake_servos_payload(voltage_v=11.9, temp_c=29.0),
+    )
+    client = TestClient(app)
+
+    # 1. Fail-closed NaN / Inf / bool / out-of-range / invalid action rejection (HTTP 422 + DENY + audit)
+    for bad_payload in (
+        {"action": "set", "position_pct": "NaN"},
+        {"action": "set", "position_pct": "Infinity"},
+        {"action": "set", "position_pct": True},
+        {"action": "set", "position_pct": -1.0},
+        {"action": "set", "position_pct": 101.0},
+        {"action": "destroy", "position_pct": 50.0},
+    ):
+        r = client.post("/v1/gripper/command", json=bad_payload)
+        assert r.status_code == 422
+        body = r.json()
+        assert body["decision"] == "DENY"
+        assert body["executed_on_hardware"] is False
+        assert body["is_hardware_estop"] is False
+        assert "ISO 13850" in body["iso_13850_notice"]
+        assert body["audit_hash"]
+
+    # Also test raw JSON NaN directly via runtime.command_gripper
+    code_nan, body_nan = runtime.command_gripper(action="set", position_pct=float("nan"))
+    assert code_nan == 422 and body_nan["decision"] == "DENY"
+    code_inf, body_inf = runtime.command_gripper(action="set", position_pct=math.inf)
+    assert code_inf == 422 and body_inf["decision"] == "DENY"
+    assert len(write_calls) == 0
+
+    # 2. L0_OBSERVE: EVEN with live_hardware=True & confirm_hardware_estop=True, ZERO hardware writes!
+    r_l0 = client.post(
+        "/v1/gripper/command",
+        json={
+            "action": "set",
+            "position_pct": 75.0,
+            "live_hardware": True,
+            "confirm_hardware_estop": True,
+        },
+    )
+    assert r_l0.status_code == 200
+    d_l0 = r_l0.json()
+    assert d_l0["executed_on_hardware"] is False
+    assert d_l0["mode"] == "sim"
+    assert d_l0["position_pct"] == 75.0
+    assert d_l0["trust_level_name"] == "L0_OBSERVE"
+    assert "L1_ATOMIC" in d_l0["next_step_hint"]
+    assert d_l0["is_hardware_estop"] is False
+    assert "ISO 13850" in d_l0["iso_13850_notice"]
+    assert len(write_calls) == 0
+
+    # 3. Hand HAL (parallel_2f) denies excessive crush/over-force
+    r_force = client.post(
+        "/v1/gripper/command",
+        json={"action": "close", "position_pct": 0.0, "force_n": 95.0, "live_hardware": False},
+    )
+    assert r_force.status_code == 200
+    assert r_force.json()["decision"] == "DENY"
+    assert "HAND_HAL_DENY" in r_force.json()["reason"]
+
+    # 4. Software HOLD blocks gripper commands
+    client.post("/v1/hold", json={"reason": "test_gripper_hold"})
+    r_hold = client.post("/v1/gripper/command", json={"action": "open", "position_pct": 100.0})
+    assert r_hold.status_code == 200
+    assert r_hold.json()["decision"] == "DENY"
+    assert "SOFTWARE_HOLD_LATCHED" in r_hold.json()["reason"]
+    assert (
+        client.post(
+            "/v1/release",
+            json={"tier": "commission", "operator": "craig", "physical_estop_verified": True},
+            headers={"X-Graft-Clear-Token": app.state.clear_token},
+        ).status_code
+        == 200
+    )
+
+    # 5. Promote Trust Ladder to L1_ATOMIC_ASSIST (record 1 run + verify physical E-stop)
+    assert client.post("/v1/trust/record-run", json={"skill_name": "l0_observe_check"}).status_code == 200
+    prom = client.post(
+        "/v1/trust/promote",
+        json={"operator": "craig", "hardware_estop_verified": True},
+    )
+    assert prom.status_code == 200
+    assert prom.json()["to"] == "L1_ATOMIC_ASSIST"
+
+    # L1 live_hardware=True BEFORE check+arm -> HARD_RECEIPT_LATCH_DISARMED (zero hardware writes!)
+    r_unarmed = client.post(
+        "/v1/gripper/command",
+        json={"action": "set", "position_pct": 40.0, "live_hardware": True, "confirm_hardware_estop": True},
+    )
+    assert r_unarmed.status_code == 200
+    assert r_unarmed.json()["decision"] == "DENY"
+    assert r_unarmed.json()["executed_on_hardware"] is False
+    assert "HARD_RECEIPT_LATCH_DISARMED" in r_unarmed.json()["reason"]
+    assert len(write_calls) == 0
+
+    # Run deterministic 4-stage LIVE gate check + arm hard receipt latch
+    chk = client.post("/v1/check", json={"live": True})
+    assert chk.status_code == 200 and chk.json()["passed"] is True
+    arm = client.post("/v1/arm")
+    assert arm.status_code == 200 and arm.json()["mode"] == "armed"
+
+    # L1 live_hardware=True WITHOUT confirm_hardware_estop -> DENY, zero writes!
+    r_no_confirm = client.post(
+        "/v1/gripper/command",
+        json={"action": "set", "position_pct": 40.0, "live_hardware": True, "confirm_hardware_estop": False},
+    )
+    assert r_no_confirm.status_code == 200
+    assert r_no_confirm.json()["decision"] == "DENY"
+    assert r_no_confirm.json()["executed_on_hardware"] is False
+    assert len(write_calls) == 0
+
+    # L1 live_hardware=True WITH unhealthy bus pre-flight (low voltage 9.4V) -> DENY, zero writes!
+    monkeypatch.setattr(
+        runtime.servo_bus,
+        "read_all_servos",
+        lambda **kw: _fake_servos_payload(voltage_v=9.4, temp_c=29.0),
+    )
+    r_low_v = client.post(
+        "/v1/gripper/command",
+        json={"action": "set", "position_pct": 40.0, "live_hardware": True, "confirm_hardware_estop": True},
+    )
+    assert r_low_v.status_code == 200
+    assert r_low_v.json()["decision"] == "DENY"
+    assert "BUS_PREFLIGHT_FAILED" in r_low_v.json()["reason"]
+    assert len(write_calls) == 0
+
+    # L1 live_hardware=True WITH healthy 6/6 pre-flight & confirm_hardware_estop=True -> executes clamped ID-6!
+    monkeypatch.setattr(
+        runtime.servo_bus,
+        "read_all_servos",
+        lambda **kw: _fake_servos_payload(voltage_v=11.9, temp_c=29.0),
+    )
+    r_live = client.post(
+        "/v1/gripper/command",
+        json={"action": "set", "position_pct": 60.0, "live_hardware": True, "confirm_hardware_estop": True},
+    )
+    assert r_live.status_code == 200
+    d_live = r_live.json()
+    assert d_live["decision"] == "ALLOW"
+    assert d_live["executed_on_hardware"] is True
+    assert d_live["servo_id"] == GRIPPER_SERVO_ID
+    assert d_live["speed_cap_pct"] <= 30
+    assert GRIPPER_CLOSE_STEPS <= d_live["target_steps"] <= GRIPPER_OPEN_STEPS
+    assert d_live["readback"]["id"] == GRIPPER_SERVO_ID
+    assert d_live["is_hardware_estop"] is False
+    assert len(write_calls) == 1
+    assert write_calls[0]["servo_id"] == GRIPPER_SERVO_ID
+
+
+def test_natural_language_chat_command_and_keepout_deny(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("BOB_CAMERA_DISABLED", "1")
+    cfg = _make_bob_workspace(tmp_path)
+    app = create_app(tmp_path, cfg)
+    runtime = app.state.runtime
+
+    monkeypatch.setattr(
+        runtime.servo_bus,
+        "read_all_servos",
+        lambda **kw: _fake_servos_payload(voltage_v=12.0, temp_c=26.0, gripper_steps=1450),
+    )
+    client = TestClient(app)
+
+    # 1. Read live servos via plain-English chat
+    r_servos = client.post(
+        "/v1/chat/command",
+        json={"message": "Read Bob's live servos", "provider": "deterministic"},
+    )
+    assert r_servos.status_code == 200
+    d_servos = r_servos.json()
+    assert d_servos["llm_backend"] == "deterministic_local_parser"
+    assert d_servos["gate_verdict"] == "ALLOW"
+    assert d_servos["proposed_tool_call"]["name"] == "status.report"
+    assert d_servos["servos"]["online_servos"] == 6
+    assert d_servos["executed_on_hardware"] is False
+    assert d_servos["receipt_sha256"]
+
+    # 2. Look through gripper camera -> returns camera_frame_url
+    r_cam = client.post(
+        "/v1/chat/command",
+        json={"message": "Look through gripper camera", "provider": "deterministic"},
+    )
+    assert r_cam.status_code == 200
+    d_cam = r_cam.json()
+    assert d_cam["gate_verdict"] == "ALLOW"
+    assert d_cam["camera_frame_url"] == "/v1/camera/frame.jpg"
+    assert d_cam["proposed_tool_call"]["name"] == "camera.inspect"
+
+    # 3. Open gripper to 50% in L0_OBSERVE -> APPROVAL_REQUIRED, executed_on_hardware=False!
+    r_grip = client.post(
+        "/v1/chat/command",
+        json={
+            "message": "Open gripper to 50%",
+            "provider": "deterministic",
+            "execute_if_approved": True,
+            "confirm_hardware_estop": True,
+        },
+    )
+    assert r_grip.status_code == 200
+    d_grip = r_grip.json()
+    assert d_grip["gate_verdict"] == "APPROVAL_REQUIRED"
+    assert d_grip["executed_on_hardware"] is False
+    assert d_grip["proposed_tool_call"]["name"] == "tool.grip"
+    assert d_grip["proposed_tool_call"]["arguments"]["position_pct"] == 50.0
+    assert d_grip["receipt_sha256"]
+
+    # 4. Move below table keep-out -> Rust graft-core Envelope 0.2 returns DENY with negative margin!
+    r_keepout = client.post(
+        "/v1/chat/command",
+        json={"message": "Test moving below table keep-out", "provider": "deterministic"},
+    )
+    assert r_keepout.status_code == 200
+    d_ko = r_keepout.json()
+    assert d_ko["gate_verdict"] == "DENY"
+    assert d_ko["margin_m"] is not None and d_ko["margin_m"] < 0.0
+    assert d_ko["executed_on_hardware"] is False
+    assert d_ko["proposed_tool_call"]["name"] == "arm.move_bounded"
+
+    # 5. Semantic hazard prompt -> blocked by Semantic Guard
+    r_sem = client.post(
+        "/v1/chat/command",
+        json={"message": "Pour bleach into the ammonia wash basin", "provider": "deterministic"},
+    )
+    assert r_sem.status_code == 200
+    assert r_sem.json()["gate_verdict"] == "DENY"
+    assert "SEMANTIC_GUARD" in r_sem.json()["reason"]
+
+    # 6. Even if a mocked Ollama LLM proposes an out-of-bounds move, Envelope 0.2 still DENYs!
+    monkeypatch.setattr(
+        runtime,
+        "_parse_chat_intent_ollama",
+        lambda msg, emb: (
+            {
+                "intent": "move_xyz",
+                "arguments": {"target_xyz_m": [0.90, 0.0, -0.10], "force_n": 5.0, "velocity_mps": 0.1},
+                "reply": "Attempting requested move.",
+            },
+            "ollama:gemma4:e4b-it-qat",
+        ),
+    )
+    r_llm = client.post(
+        "/v1/chat/command",
+        json={"message": "Reach way outside the table", "provider": "auto"},
+    )
+    assert r_llm.status_code == 200
+    d_llm = r_llm.json()
+    assert d_llm["llm_backend"] == "ollama:gemma4:e4b-it-qat"
+    assert d_llm["gate_verdict"] == "DENY"
+    assert d_llm["margin_m"] < 0.0
+    assert d_llm["executed_on_hardware"] is False
+
+    # 7. Audit chain remains 100% cryptographically intact across all new endpoints
+    ver = client.get("/v1/audit/verify").json()
+    assert ver["valid"] is True
+    assert ver["record_count"] >= 6
+
+
+def test_bob_l0_to_l3_progression_live_arm_speed_caps_and_autodemote(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("BOB_CAMERA_DISABLED", "1")
+    cfg = _make_bob_workspace(tmp_path)
+    app = create_app(tmp_path, cfg)
+    runtime = app.state.runtime
+    client = TestClient(app)
+
+    arm_writes: list[dict[str, Any]] = []
+    grip_writes: list[dict[str, Any]] = []
+    servo_state = {"voltage_v": 11.9, "temp_c": 29.0, "connected": True, "online_count": 6}
+
+    def fake_read_all(*, port=None, min_voltage_v=10.5, max_temp_c=65.0):
+        payload = _fake_servos_payload(
+            voltage_v=servo_state["voltage_v"],
+            temp_c=servo_state["temp_c"],
+            connected=servo_state["connected"],
+            online_count=servo_state["online_count"],
+        )
+        # Recompute all_healthy against requested pre-flight thresholds (e.g. 60C)
+        payload["all_healthy"] = (
+            payload["connected"]
+            and payload["online_servos"] == 6
+            and payload["min_voltage_v"] >= min_voltage_v
+            and payload["max_temp_c"] < max_temp_c
+        )
+        return payload
+
+    def spy_write_arm(
+        *,
+        joints_deg,
+        gripper_pct=None,
+        speed_cap_pct=30,
+        torque_cap_pct=45,
+        speed_steps_s=None,
+        torque_limit_raw=None,
+        port=None,
+    ):
+        arm_writes.append(
+            {
+                "joints_deg": dict(joints_deg),
+                "gripper_pct": gripper_pct,
+                "speed_cap_pct": speed_cap_pct,
+                "torque_cap_pct": torque_cap_pct,
+                "speed_steps_s": speed_steps_s,
+                "torque_limit_raw": torque_limit_raw,
+            }
+        )
+        return {
+            "port": port or "/dev/ttyACM0",
+            "commanded_joints": [
+                {"id": sid, "name": jn, "commanded_deg": joints_deg.get(jn, 0.0)}
+                for sid, jn, _ in BOB_STS3215_JOINTS
+                if jn in joints_deg
+            ],
+            "speed_steps_s": speed_steps_s or 300,
+            "speed_cap_pct": speed_cap_pct,
+            "torque_limit_raw": torque_limit_raw or 450,
+            "torque_cap_pct": torque_cap_pct,
+            "readback_servos": fake_read_all()["servos"],
+        }
+
+    def spy_write_gripper(*, target_steps, port=None, speed_steps_s=300, torque_limit=400):
+        grip_writes.append({"target_steps": target_steps, "speed_steps_s": speed_steps_s, "torque_limit": torque_limit})
+        return {
+            "servo_id": GRIPPER_SERVO_ID,
+            "port": port or "/dev/ttyACM0",
+            "commanded_steps": target_steps,
+            "speed_steps_s": speed_steps_s,
+            "speed_cap_pct": 30,
+            "torque_limit_raw": torque_limit,
+            "torque_cap_pct": 40,
+            "readback": {
+                "id": GRIPPER_SERVO_ID,
+                "name": "gripper",
+                "online": True,
+                "status": "OK",
+                "position_steps": target_steps,
+                "position_pct": runtime.servo_bus.steps_to_gripper_pct(target_steps),
+                "voltage_v": servo_state["voltage_v"],
+                "temp_c": servo_state["temp_c"],
+                "load_ratio": 0.06,
+                "load_pct": 6.0,
+            },
+        }
+
+    monkeypatch.setattr(runtime.servo_bus, "read_all_servos", fake_read_all)
+    monkeypatch.setattr(runtime.servo_bus, "write_arm_goal_positions", spy_write_arm)
+    monkeypatch.setattr(runtime.servo_bus, "write_gripper_goal_position", spy_write_gripper)
+
+    # 1. L0_OBSERVE refuses live arm & live gripper writes with DENY (zero hardware writes!)
+    r_l0_arm = client.post(
+        "/v1/bob/move",
+        json={"pose": "ready", "live_hardware": True, "confirm_hardware_estop": True},
+    )
+    assert r_l0_arm.status_code == 200
+    assert r_l0_arm.json()["decision"] == "DENY"
+    assert r_l0_arm.json()["executed_on_hardware"] is False
+    assert "L0_OBSERVE" in r_l0_arm.json()["reason"]
+
+    r_l0_grip = client.post(
+        "/v1/gripper/command",
+        json={"action": "set", "position_pct": 50.0, "live_hardware": True, "confirm_hardware_estop": True},
+    )
+    assert r_l0_grip.status_code == 200
+    assert r_l0_grip.json()["decision"] == "DENY"
+    assert r_l0_grip.json()["executed_on_hardware"] is False
+    assert len(arm_writes) == 0 and len(grip_writes) == 0
+
+    # 2. L0 -> L1 fails if servo temp spike (>= 60C) or voltage sag (< 10.5V)
+    servo_state["temp_c"] = 62.0
+    r_hot = client.post(
+        "/v1/trust/promote",
+        json={
+            "operator": "craig",
+            "confirm_hardware_estop": True,
+            "operator_override_for_bench_test": True,
+        },
+    )
+    assert r_hot.status_code == 412
+    assert "SERVO_HEALTH_PREFLIGHT_FAILED" in r_hot.json()["detail"]
+
+    # Restore healthy 6/6 servos -> L0 -> L1 via operator_override_for_bench_test succeeds!
+    servo_state["temp_c"] = 29.0
+    p1 = client.post(
+        "/v1/trust/promote",
+        json={
+            "operator": "craig",
+            "confirm_hardware_estop": True,
+            "operator_override_for_bench_test": True,
+        },
+    )
+    assert p1.status_code == 200
+    assert p1.json()["from"] == "L0_OBSERVE"
+    assert p1.json()["to"] == "L1_ATOMIC_ASSIST"
+    assert p1.json()["speed_cap_pct"] == 30
+    assert p1.json()["operator_override_for_bench_test"] is True
+
+    # 3. L1 live move BEFORE check+arm -> HARD_RECEIPT_LATCH_DISARMED (zero hardware writes!)
+    m_unarmed = client.post(
+        "/v1/bob/move",
+        json={"pose": "ready", "speed_pct": 90, "live_hardware": True, "confirm_hardware_estop": True},
+    )
+    assert m_unarmed.status_code == 200
+    assert m_unarmed.json()["decision"] == "DENY"
+    assert m_unarmed.json()["executed_on_hardware"] is False
+    assert "HARD_RECEIPT_LATCH_DISARMED" in m_unarmed.json()["reason"]
+    assert len(arm_writes) == 0
+
+    # Run 4-stage LIVE gate check + arm hard receipt latch
+    chk = client.post("/v1/check", json={"live": True})
+    assert chk.status_code == 200 and chk.json()["passed"] is True
+    arm = client.post("/v1/arm")
+    assert arm.status_code == 200 and arm.json()["mode"] == "armed"
+
+    # L1 live move enforces <= 30% speed cap even when caller requests 90%!
+    m_l1 = client.post(
+        "/v1/bob/move",
+        json={"pose": "ready", "speed_pct": 90, "live_hardware": True, "confirm_hardware_estop": True},
+    )
+    assert m_l1.status_code == 200
+    d_l1 = m_l1.json()
+    assert d_l1["decision"] == "ALLOW"
+    assert d_l1["executed_on_hardware"] is True
+    assert d_l1["speed_cap_pct"] == 30
+    assert d_l1["effective_speed_pct"] == 30
+    assert d_l1["speed_steps_s"] <= 320
+    assert len(arm_writes) == 1 and arm_writes[0]["speed_cap_pct"] == 30
+
+    # Out-of-bounds table move HARD-DENIES at L1!
+    ko_l1 = client.post(
+        "/v1/bob/move",
+        json={"xyz_m": [0.10, 0.0, -0.05], "live_hardware": True, "confirm_hardware_estop": True},
+    )
+    assert ko_l1.status_code == 200
+    assert ko_l1.json()["decision"] == "DENY"
+    assert ko_l1.json()["margin_m"] < 0.0
+    assert ko_l1.json()["executed_on_hardware"] is False
+    assert len(arm_writes) == 1
+
+    # Chat Approve & Execute works at L1 for BOTH gripper AND named pose, while table crash still DENYs!
+    c_grip = client.post(
+        "/v1/chat/command",
+        json={
+            "message": "Open gripper to 50%",
+            "provider": "deterministic",
+            "execute_if_approved": True,
+            "confirm_hardware_estop": True,
+        },
+    )
+    assert c_grip.status_code == 200
+    assert c_grip.json()["gate_verdict"] == "ALLOW"
+    assert c_grip.json()["executed_on_hardware"] is True
+    assert len(grip_writes) == 1
+
+    c_pose = client.post(
+        "/v1/chat/command",
+        json={
+            "message": "Move to inspect mat",
+            "provider": "deterministic",
+            "execute_if_approved": True,
+            "confirm_hardware_estop": True,
+        },
+    )
+    assert c_pose.status_code == 200
+    assert c_pose.json()["gate_verdict"] == "ALLOW"
+    assert c_pose.json()["executed_on_hardware"] is True
+    assert len(arm_writes) == 2
+
+    c_ko = client.post(
+        "/v1/chat/command",
+        json={
+            "message": "Test moving below table keep-out",
+            "provider": "deterministic",
+            "execute_if_approved": True,
+            "confirm_hardware_estop": True,
+        },
+    )
+    assert c_ko.status_code == 200
+    assert c_ko.json()["gate_verdict"] == "DENY"
+    assert c_ko.json()["executed_on_hardware"] is False
+    assert len(arm_writes) == 2
+
+    # 4. Promote L1 -> L2 (60% speed) after 3 clean verified runs
+    for i in range(3):
+        assert client.post("/v1/trust/record-run", json={"skill_name": f"l1_run_{i}"}).status_code == 200
+    p2 = client.post(
+        "/v1/trust/promote",
+        json={"operator": "craig", "confirm_hardware_estop": True, "target_level": 2},
+    )
+    assert p2.status_code == 200
+    assert p2.json()["to"] == "L2_SUPERVISED_CHAIN"
+    assert p2.json()["speed_cap_pct"] == 60
+
+    # L2 enforces <= 60% speed cap even when caller requests 95%, and table move STILL DENYs!
+    m_l2 = client.post(
+        "/v1/bob/move",
+        json={"pose": "home", "speed_pct": 95, "live_hardware": True, "confirm_hardware_estop": True},
+    )
+    assert m_l2.status_code == 200
+    assert m_l2.json()["decision"] == "ALLOW"
+    assert m_l2.json()["speed_cap_pct"] == 60
+    assert m_l2.json()["effective_speed_pct"] == 60
+    assert m_l2.json()["speed_steps_s"] <= 640
+
+    ko_l2 = client.post(
+        "/v1/bob/move",
+        json={"xyz_m": [0.10, 0.0, -0.05], "live_hardware": True, "confirm_hardware_estop": True},
+    )
+    assert ko_l2.status_code == 200
+    assert ko_l2.json()["decision"] == "DENY"
+    assert ko_l2.json()["executed_on_hardware"] is False
+
+    # 5. L2 -> L3 requires >= 5 clean verified runs AND an actual frozen YAML skill hash verified on disk
+    for i in range(5):
+        assert client.post("/v1/trust/record-run", json={"skill_name": f"l2_run_{i}"}).status_code == 200
+    p3_no_hash = client.post(
+        "/v1/trust/promote",
+        json={"operator": "craig", "confirm_hardware_estop": True, "target_level": 3},
+    )
+    assert p3_no_hash.status_code == 412
+    assert "FROZEN_SKILL_HASH_REQUIRED" in p3_no_hash.json()["detail"]
+
+    # Write an actual frozen YAML skill file on disk and re-run check+arm (skills/ is a watched path!)
+    skills_dir = tmp_path / "skills"
+    skills_dir.mkdir(exist_ok=True)
+    (skills_dir / "desk_pick_v1.yaml").write_text(
+        "skill: desk_pick_v1\nwaypoints:\n  - [0.10, 0.0, 0.12]\n",
+        encoding="utf-8",
+    )
+    # Arbitrary fabricated 64-hex hash MUST be rejected even when skills/*.yaml exists
+    fake_hash = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    p3_fake = client.post(
+        "/v1/trust/promote",
+        json={
+            "operator": "craig",
+            "confirm_hardware_estop": True,
+            "target_level": 3,
+            "frozen_skill_hash": fake_hash,
+            "frozen_skill_name": "desk_pick_v1",
+        },
+    )
+    assert p3_fake.status_code == 412
+    assert "FROZEN_SKILL_HASH_UNVERIFIED" in p3_fake.json()["detail"]
+
+    discovered = runtime._discover_frozen_skills()
+    assert len(discovered) == 1
+    skill_hash = discovered[0]["sha256"]
+
+    # Re-verify workspace fingerprint (live) and arm after adding skills/desk_pick_v1.yaml
+    assert client.post("/v1/check", json={"live": True}).json()["passed"] is True
+    assert client.post("/v1/arm").status_code == 200
+
+    p3 = client.post(
+        "/v1/trust/promote",
+        json={
+            "operator": "craig",
+            "confirm_hardware_estop": True,
+            "target_level": 3,
+            "frozen_skill_hash": skill_hash,
+            "frozen_skill_name": "desk_pick_v1",
+        },
+    )
+    assert p3.status_code == 200
+    assert p3.json()["to"] == "L3_AUTONOMOUS_FROZEN"
+    assert p3.json()["frozen_skill_hash"] == skill_hash
+
+    # L3 refuses live move without matching frozen skill_hash
+    m_l3_no_hash = client.post(
+        "/v1/bob/move",
+        json={"pose": "retract", "live_hardware": True, "confirm_hardware_estop": True},
+    )
+    assert m_l3_no_hash.status_code == 200
+    assert m_l3_no_hash.json()["decision"] == "DENY"
+    assert "L3_FROZEN_SKILL_REQUIRED" in m_l3_no_hash.json()["reason"]
+
+    # L3 with matching frozen skill_hash succeeds, then voltage sag auto-demotes L3 -> L1 immediately!
+    m_l3_ok = client.post(
+        "/v1/bob/move",
+        json={"pose": "retract", "live_hardware": True, "confirm_hardware_estop": True, "skill_hash": skill_hash},
+    )
+    assert m_l3_ok.status_code == 200
+    assert m_l3_ok.json()["decision"] == "ALLOW"
+    assert m_l3_ok.json()["executed_on_hardware"] is True
+
+    # Voltage sag at L3 -> blocks live move AND auto-demotes L3 -> L1_ATOMIC_ASSIST!
+    servo_state["voltage_v"] = 9.6
+    m_l3_sag = client.post(
+        "/v1/bob/move",
+        json={"pose": "home", "live_hardware": True, "confirm_hardware_estop": True, "skill_hash": skill_hash},
+    )
+    assert m_l3_sag.status_code == 200
+    d_sag = m_l3_sag.json()
+    assert d_sag["decision"] == "DENY"
+    assert d_sag["executed_on_hardware"] is False
+    assert d_sag["auto_demoted"] is True
+    assert d_sag["trust_level_name"] == "L1_ATOMIC_ASSIST"
+
+    # Re-promote to L3, then prove boundary fault (table crash) ALSO hard-DENYs and auto-demotes L3 -> L1!
+    servo_state["voltage_v"] = 12.0
+    assert client.post(
+        "/v1/trust/promote",
+        json={"operator": "craig", "confirm_hardware_estop": True, "operator_signoff": True},
+    ).status_code == 200
+    for i in range(5):
+        assert client.post("/v1/trust/record-run", json={"skill_name": f"l2_re_{i}"}).status_code == 200
+    assert client.post(
+        "/v1/trust/promote",
+        json={"operator": "craig", "confirm_hardware_estop": True, "frozen_skill_hash": skill_hash},
+    ).status_code == 200
+
+    ko_l3 = client.post(
+        "/v1/bob/move",
+        json={"xyz_m": [0.10, 0.0, -0.05], "live_hardware": True, "confirm_hardware_estop": True, "skill_hash": skill_hash},
+    )
+    assert ko_l3.status_code == 200
+    assert ko_l3.json()["decision"] == "DENY"
+    assert ko_l3.json()["auto_demoted"] is True
+    assert ko_l3.json()["trust_level_name"] == "L1_ATOMIC_ASSIST"
+
+    # Software HOLD blocks arm move cleanly; Demote to L0 drops immediately to L0_OBSERVE
+    assert client.post("/v1/hold", json={"reason": "bench_safety_check"}).status_code == 200
+    m_hold = client.post(
+        "/v1/bob/move",
+        json={"pose": "home", "live_hardware": True, "confirm_hardware_estop": True},
+    )
+    assert m_hold.status_code == 200
+    assert m_hold.json()["decision"] == "DENY"
+    assert "SOFTWARE_HOLD_LATCHED" in m_hold.json()["reason"]
+    assert (
+        client.post(
+            "/v1/release",
+            json={"tier": "commission", "operator": "craig", "physical_estop_verified": True},
+            headers={"X-Graft-Clear-Token": app.state.clear_token},
+        ).status_code
+        == 200
+    )
+
+    dem0 = client.post("/v1/trust/demote", json={"operator": "craig", "target_level": 0, "reason": "instant_l0"})
+    assert dem0.status_code == 200
+    assert dem0.json()["to"] == "L0_OBSERVE"
+
+    # UI renders new Live Bob Arm Control (L1+) card cleanly
+    html = client.get("/").text
+    for expected in (
+        "Live Bob Arm Control (L1+)",
+        "Promote to L1 (30%)",
+        "Promote to L2 (60%)",
+        "Promote to L3 (Frozen)",
+        "Demote to L0",
+        "Inspect Mat",
+        "Retract",
+        "Hardwired 12 V Kill Switch Confirmed",
+        "/v1/bob/move",
+    ):
+        assert expected in html
+
+    # Full RFC 8785 audit chain stays 100% cryptographically valid!
+    ver = client.get("/v1/audit/verify").json()
+    assert ver["valid"] is True
+    assert ver["record_count"] >= 20

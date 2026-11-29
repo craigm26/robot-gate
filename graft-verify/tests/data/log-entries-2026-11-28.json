@@ -1,0 +1,19 @@
+{
+  "ok": true,
+  "from": 1,
+  "count": 1,
+  "entries": [
+    {
+      "schema": "graft.passport_log_entry/0.1",
+      "log_index": 1,
+      "passport_sha256": "sha256:fb0a81251f7f5e94fc5f1054bcb0bf05d11c45d04b78d9322a6248dd9068335b",
+      "kid": "jOGvTu1ssGooIxV5DDw5xrg-ZDo6aU5Zw48TgYhBicg",
+      "sequence_number": 1,
+      "supersedes_passport_sha256": null,
+      "chain_root_sha256": null,
+      "logged_at": "2026-11-28T06:15:01Z",
+      "prev_entry_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "entry_hash": "sha256:d28b2cbd41b9e9a1158cefa77398d344ced04edfc29c4b6e44ccaf178830badb"
+    }
+  ]
+}

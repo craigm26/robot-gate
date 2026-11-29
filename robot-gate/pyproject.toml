@@ -1,0 +1,110 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "robot-gate"
+version = "0.2.12"
+description = "Deterministic on-robot deployment harness, ROS 2 pre-flight boundary interceptor, ISO 10218:2025 / EU 2023/1230 compliance pack generator, and change-triggered regression test gate."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Craig Merry", email = "craigm26@gmail.com" }]
+keywords = [
+    "robotics",
+    "physical-ai",
+    "robot-md",
+    "ros2",
+    "mujoco",
+    "safety-gate",
+    "deployment-harness",
+    "iso-10218",
+    "compliance",
+    "mcp",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Manufacturing",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: System :: Hardware",
+]
+dependencies = [
+    "bounded-embodiment>=0.1.1",
+    "cryptography>=41",
+    "PyYAML>=6.0",
+]
+
+[project.urls]
+Homepage = "https://graftrobotics.ai"
+Documentation = "https://graftrobotics.ai/docs/"
+Support = "https://graftrobotics.ai/docs/"
+Repository = "https://github.com/craigm26/robot-gate"
+Changelog = "https://pypi.org/project/robot-gate/#history"
+
+[project.optional-dependencies]
+# Note on optional Rust hot-path kernel (`graft-core>=0.2.0`):
+# Live on PyPI (`uv pip install graft-core`), or build local/reproducible wheels via
+# `./scripts/build_wheels.sh` (`maturin build --release`). `robot-gate` runs with pure-Python fallback if absent.
+server = [
+    "fastapi>=0.110",
+    "uvicorn>=0.27",
+    "pydantic>=2.6",
+    "Pillow>=10.0",
+]
+gateway = [
+    "robot-md-gateway>=0.5.0a9",
+]
+so-arm101 = [
+    "so-arm101-actuator>=0.3.0",
+]
+sim = [
+    "mujoco>=4.0",
+]
+dev = [
+    "pytest>=8.0",
+    "httpx>=0.27",
+    "fastapi>=0.110",
+    "uvicorn>=0.27",
+    "Pillow>=10.0",
+    "graft-core>=0.2.0",
+]
+
+[project.scripts]
+robot-gate = "robot_gate.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/robot_gate"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src",
+    "/tests",
+    "/ci",
+    "/scripts",
+    "/systemd",
+    "/README.md",
+    "/pyproject.toml",
+]
+exclude = [
+    "/.robot-gate",
+    "/.robot-gate/**",
+    "*.pem",
+    "*.key",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "rust_kernel: requires compiled graft_core Rust PyO3 extension (enforced when GRAFT_REQUIRE_RUST_KERNEL=1)",
+]

@@ -1,0 +1,4426 @@
+"""CLI entry point for `robot-gate`.
+
+Commands:
+  robot-gate init            Scaffold ROBOT.md, gate.yaml, optional Ed25519 keys, and baseline profile
+  robot-gate connect         Generate MCP/ROS 2 client integration kit (connect-graft.sh, AI client config, ROBOT.md, FIRST_PROMPT.md)
+  robot-gate onboard         Guided offline self-serve onboarding wizard (6 personas incl. ros2, ROBOT.md v1.1, L0 self-test)
+  robot-gate demo            1-command local demo (Graft Cell Console or `--ros2` zero-ROS-install ROS 2 + compliance demo)
+  robot-gate set             Safe L0_OBSERVE RoboCurve Six Easy Tasks (SET) verification & portable bundle export
+  robot-gate plan            Deterministic Shop Swarm & CapEx ROI planner (20-asset catalog, bottleneck & payback)
+  robot-gate snapshot        Capture measured hardware telemetry (and optionally patch MuJoCo MJCF)
+  robot-gate check           Run 4-stage deterministic gate ("0 wrong moves") and sign gate_receipt.json
+  robot-gate why             Explain the latest gate receipt, failing stages, and changed files
+  robot-gate verify-audit    Offline cryptographic verification of SHA-256 audit_log.jsonl
+  robot-gate install-hook    Install local git pre-commit hook (runs `robot-gate check --sim-only` locally)
+  robot-gate install-systemd Generate a clean parameterized systemd unit file for on-robot deployment
+  robot-gate serve           Start the offline on-robot FastAPI harness & Graft Cell Console with hard receipt latch
+  robot-gate ros2-bridge     Generate ROS 2 launch bundles or run the ROS 2 pre-flight boundary interceptor node
+  robot-gate interop         Inspect multi-robot delegation & zone leases or offline-verify dual-signed causal chains
+  robot-gate sensors         Inspect Universal Dual-Projection Sensor Fabric or propose signed ROBOT.md sensors: stanzas
+  robot-gate registry        Offline Physical-AI Hazard & Boundary Signature Registry (`list`, `check`, `export-anon`, `sync`, `submit-anon`)
+  robot-gate passport        Verify a signed cell passport or 10-year lineage chain (`verify`, `verify-chain`, `log`, `handover`)
+  robot-gate compliance-pack Generate or offline-verify ISO 10218:2025 & EU 2023/1230 compliance dossiers
+  robot-gate vault           Opt-in Hosted Fleet Receipt Vault sync (`push` / `status`; zero phone-home without key)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shlex
+import stat
+import os
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import webbrowser
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .constants import (
+    DEFAULT_CONSOLE_PORT,
+    DEFAULT_OLLAMA_MODEL,
+    DEFAULT_OLLAMA_PORT,
+    DEFAULT_WATCHDOG_PORT,
+    DOCS_DENY_CODE_BASE_URL,
+)
+
+
+def _c(text: str, code: str) -> str:
+    if not sys.stdout.isatty():
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def _server_extra_available() -> bool:
+    try:
+        import fastapi  # noqa: F401
+        import uvicorn  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+SERVER_EXTRA_HINT = (
+    "The local console needs a few extra packages. Run it with:\n"
+    '  uvx --from "robot-gate[server]" robot-gate serve --dir {dir} --open\n'
+    '(or install them once: uv tool install "robot-gate[server]")'
+)
+
+
+def _print_next_actions_footer(root: Path | str | None = None) -> None:
+    """Print guided 3-step next-actions footer (strictly suppressed under --json)."""
+    root_str = str(root) if root is not None else "."
+    print("\nNext steps:")
+    print(f'  1. Open the local console:  uvx --from "robot-gate[server]" robot-gate serve --dir "{root_str}" --open')
+    print("  2. Connect an AI client:    uvx robot-gate connect --client claude --robot ur5e --env industrial")
+    print("  3. Keep records online (free account, 2 robots): https://graftrobotics.ai/login/?signup=1")
+    print("  See a sample fleet: https://graftrobotics.ai/vault/?demo=1 · Check a passport: https://graftrobotics.ai/compliance/#verify")
+    print(
+        "  Nothing leaves this computer unless you set GRAFT_VAULT_API_KEY. "
+        "Keep your hardwired ISO 13850 E-stop: this is software with no PL/SIL rating."
+    )
+
+
+def _render_ros2_demo_workspace_map() -> list[str]:
+    """Return a compact 7-line Unicode top-down UR5e workspace & gate trace diagram."""
+    ok_mark = _c("✓", "32;1")
+    deny_mark = _c("✗", "31;1")
+    return [
+        "  Top-Down UR5e Workspace (X[-0.75,+0.75]m × Y[-0.65,+0.65]m):",
+        "    ┌──────────────────────────────────┐  Legend:",
+        "    │░░░░░│                      │     │  ░░ operator_front_aisle (keep-out)",
+        f"    │░░░░░│           {ok_mark}          │██{deny_mark}██│  ██ cnc_spindle_head (keep-out)",
+        "    │░░░░░│      (0.10, 0.00)    │█████│  ✓ nominal ALLOW (L1, h > 0)",
+        "    │░░░░░│                      │     │  ✗ spindle DENY (KEEPOUT_VIOLATION)",
+        "    └──────────────────────────────────┘  X: -0.75m ─────────────── +0.75m",
+    ]
+
+
+def _schedule_browser_open(host: str, port: int, delay_s: float = 0.6) -> threading.Timer:
+    """Open local Graft Cell Console in the default browser shortly after server bind."""
+    display_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    url = f"http://{display_host}:{int(port)}/"
+    timer = threading.Timer(delay_s, webbrowser.open, args=(url,))
+    timer.daemon = True
+    timer.start()
+    return timer
+
+from . import SAFETY_BOUNDARY_STATEMENT, __version__
+from .audit import verify_audit_chain
+from .bounded_bridge import (
+    build_envelope_doc,
+    rust_kernel_active,
+    sign_envelope_doc,
+    validate_envelope_doc,
+    verify_bounded_report_dir,
+)
+from .compliance_pack import (
+    DEFAULT_ZIP_FILENAME,
+    explain_incomplete_controls,
+    generate_compliance_pack,
+    verify_compliance_pack,
+)
+from .device_discovery import discover_environment_devices
+from .gate import GateConfig, GateReceipt, run_gate_check
+from .passport import _normalize_domain as _normalize_signer_domain
+from .passport import (
+    PASSPORT_FILENAME,
+    PASSPORT_LINEAGE_REL_PATH,
+    PASSPORT_LOG_API,
+    VERIFY_OFFLINE_FILENAME,
+    SIGNERS_API,
+    build_signer_file,
+    key_valid_at,
+    load_passport_lineage,
+    lookup_passport_in_log,
+    PASSPORTS_API,
+    publish_passport,
+    unpublish_passport,
+    lookup_signer,
+    register_signer_domain,
+    render_verify_offline_card,
+    submit_lineage_to_log,
+    submit_passport_to_log,
+    verify_cell_passport,
+    verify_passport_lineage,
+)
+from .hazard_registry import (
+    ISO_13850_HAZARD_BOUNDARY,
+    HazardRegistry,
+    anonymize_incident_to_advisory,
+    audit_cell_against_registry,
+)
+from .interop import (
+    DEFAULT_TRUSTED_PEER_ACTIONS,
+    ISO_13850_INTEROP_SAFETY_BOUNDARY,
+    TRUSTED_PEERS_FILENAME,
+    VALID_PEER_ROLES,
+    ZoneLeaseManager,
+    load_trusted_peers_file,
+    parse_trusted_peer,
+    upsert_trusted_peer_file,
+    verify_causal_chain,
+)
+from .ros2_adapter import (
+    ROS2BoundaryGate,
+    ROS2GateNode,
+    generate_ros2_launch_bundle,
+    load_ros2_gate_config_from_params,
+    rclpy_available,
+    run_ros2_gate_node,
+)
+from .sensor_fabric import (
+    ISO_13850_SAFETY_BOUNDARY as SENSOR_FABRIC_ISO_13850_BOUNDARY,
+    VALID_CRITICALITIES,
+    VALID_MODALITIES,
+    SensorFabric,
+    SensorSpec,
+    propose_robot_md_stanza,
+)
+from .trust import TrustLadder, TrustLevel
+from .vault_client import fetch_vault_status, push_receipt_to_vault
+from .onboard import (
+    AI_TIER_CHOICES,
+    HAND_FAMILY_CHOICES,
+    MODE_CHOICES,
+    PERSONA_CHOICES,
+    build_end_effector_dict,
+    run_onboard_cli,
+)
+from .skillpacks import SKILL_PACK_CATALOG, install_skill_pack, list_skill_packs
+from .set_kit import (
+    ARM_SETUPS,
+    SET_TASK_ORDER,
+    export_set_bundle,
+    resolve_arm_setup,
+    validate_all_tasks_for_arm,
+    validate_set_task_for_arm,
+)
+from .shop_swarm import (
+    ISO_13850_SAFETY_BOUNDARY,
+    PLANNING_ESTIMATE_DISCLOSURE,
+    SHOP_CATALOG,
+    ShopParams,
+    ShopProfitabilityPlanner,
+    create_default_shop_swarm,
+)
+from .manifest import (
+    PRESET_EMBODIMENTS,
+    generate_ed25519_keypair,
+    load_manifest,
+    render_preset_manifest,
+    sign_manifest,
+)
+from .telemetry import (
+    SOArm101LiveProvider,
+    StaticBaselineProvider,
+    patch_mjcf_with_measured_profile,
+)
+
+
+def _adopt_existing_manifest(
+    root: Path, manifest_path: Path, gate_yaml: Path, args: argparse.Namespace
+) -> int:
+    """Add robot-gate to a folder that already has a ROBOT.md (for example from `robot-md init`).
+
+    The ROBOT.md is read as-is and never rewritten unless --sign is passed.
+    """
+    if gate_yaml.exists():
+        print(f"{root} is already set up for robot-gate (gate.yaml exists).")
+        print(f"Next: robot-gate check --dir {root} --sim-only")
+        return 0
+    try:
+        manifest = load_manifest(manifest_path)
+    except Exception as exc:  # noqa: BLE001 - report any parse problem plainly
+        print(f"error: could not read {manifest_path}: {exc}", file=sys.stderr)
+        print("Pass --force to replace it with a robot-gate preset.", file=sys.stderr)
+        return 2
+    names = list(manifest.embodiments)
+    if not names:
+        print(
+            f"error: {manifest_path} has no robot workspace robot-gate can check "
+            "(it needs physics.workspace.bounds_mm, as `robot-md init` writes).",
+            file=sys.stderr,
+        )
+        print("Pass --force to replace it with a robot-gate preset.", file=sys.stderr)
+        return 2
+    cfg = GateConfig(
+        embodiment=names[0],
+        require_signed_manifest=bool(args.sign),
+        signing_kid=args.kid,
+    )
+    if args.sign:
+        priv = root / cfg.private_key_path  # type: ignore[operator]
+        pub = root / cfg.public_key_path  # type: ignore[operator]
+        generate_ed25519_keypair(priv, pub)
+        sign_manifest(manifest_path, priv, cfg.signing_kid)
+    cfg.save(gate_yaml)
+    emb = manifest.get_embodiment(cfg.embodiment)
+    StaticBaselineProvider().read_snapshot(emb).save(root / cfg.hardware_profile_path)
+
+    print(f"Using the existing {manifest_path.name} in {root}")
+    print(f"  Robot:        {emb.name} ({emb.dof}-DoF)")
+    print(f"  Manifest:     {'signed with a new Ed25519 key' if args.sign else 'unchanged'}")
+    print(f"  Config:       {gate_yaml}")
+    print(f"\nNext: robot-gate check --dir {root} --sim-only")
+    _print_next_actions_footer(root)
+    return 0
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    root = Path(args.dir).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    manifest_path = root / "ROBOT.md"
+    gate_yaml = root / "gate.yaml"
+
+    if manifest_path.exists() and not args.force:
+        return _adopt_existing_manifest(root, manifest_path, gate_yaml, args)
+
+    manifest_path.write_text(
+        render_preset_manifest(args.preset, organization=args.org), encoding="utf-8"
+    )
+    cfg = GateConfig(
+        embodiment=args.preset.replace("-", "_"),
+        require_signed_manifest=bool(args.sign),
+        signing_kid=args.kid,
+    )
+    if args.sign:
+        priv = root / cfg.private_key_path  # type: ignore[operator]
+        pub = root / cfg.public_key_path  # type: ignore[operator]
+        generate_ed25519_keypair(priv, pub)
+        sign_manifest(manifest_path, priv, cfg.signing_kid)
+    cfg.save(gate_yaml)
+
+    # Also capture an initial offline baseline snapshot so `robot-gate check --sim-only` works immediately
+    manifest = load_manifest(manifest_path)
+    emb = manifest.get_embodiment(cfg.embodiment)
+    snap = StaticBaselineProvider().read_snapshot(emb)
+    snap.save(root / cfg.hardware_profile_path)
+
+    print(f"Initialized robot-gate workspace in {root}")
+    print(f"  Preset:       {args.preset} ({emb.dof}-DoF)")
+    print(f"  Manifest:     {manifest_path} ({'Ed25519 signed' if args.sign else 'unsigned'})")
+    if not args.sign:
+        print(
+            "  Tip:          Pass `--sign` to generate an Ed25519 keypair and cryptographically "
+            "sign ROBOT.md for production receipt latches."
+        )
+    print(f"  Config:       {gate_yaml}")
+    print(f"  Baseline:     {root / cfg.hardware_profile_path}")
+    print(f"\nNext: run `robot-gate check --dir {root} --sim-only`")
+    _print_next_actions_footer(root)
+    return 0
+
+
+def _cmd_snapshot(args: argparse.Namespace) -> int:
+    root = Path(args.dir).resolve()
+    cfg = GateConfig.load(root / "gate.yaml")
+    manifest = load_manifest(root / cfg.manifest_path)
+    emb = manifest.get_embodiment(cfg.embodiment)
+
+    if args.live:
+        rc = _prepare_live_probe(args)
+        if rc is not None:
+            return rc
+        provider = SOArm101LiveProvider(root / cfg.manifest_path, port=args.port, baud=args.baud)
+    else:
+        provider = StaticBaselineProvider()
+
+    snap = provider.read_snapshot(emb)
+    out_path = root / cfg.hardware_profile_path
+    snap.save(out_path)
+    print(f"Saved hardware snapshot ({snap.source}) -> {out_path} ({len(snap.actuators)} actuators)")
+
+    if args.mjcf_in:
+        mjcf_in = Path(args.mjcf_in)
+        mjcf_out = Path(args.mjcf_out) if args.mjcf_out else mjcf_in.with_suffix(".measured.xml")
+        count = patch_mjcf_with_measured_profile(mjcf_in, snap, mjcf_out)
+        print(f"Patched {count} MuJoCo joints with measured damping/friction -> {mjcf_out}")
+    return 0
+
+
+_KNOWN_REASON_CODE_RE = re.compile(
+    r"\b("
+    r"KEEPOUT_VIOLATION|WORKSPACE_VIOLATION|NON_FINITE_COMMAND|"
+    r"TWIST_LINEAR_VELOCITY_EXCEEDED|TWIST_ANGULAR_VELOCITY_EXCEEDED|"
+    r"FORCE_LIMIT_EXCEEDED|VELOCITY_LIMIT_EXCEEDED|JOINT_VELOCITY_EXCEEDED|"
+    r"L0_OBSERVE_SHADOW_DENY|SOFTWARE_ESTOP_LATCHED|FRAME_MISMATCH|"
+    r"TOOL_NOT_ALLOWED|EMPTY_TRAJECTORY|EMPTY_WAYPOINTS|FK_EVALUATION_FAILED|"
+    r"FK_REQUIRED|INVALID_ENVELOPE_BOX|INVALID_TRAJECTORY_TIMING|MALFORMED_TRAJECTORY"
+    r")\b"
+)
+
+
+def _docs_url_for_reason_code(reason_code: str) -> str:
+    return f"{DOCS_DENY_CODE_BASE_URL}{reason_code.strip()}"
+
+
+def _serial_port_users(port: Path) -> list[str]:
+    """Processes holding `port` open, as 'name (pid N)'. Linux only; empty elsewhere."""
+    users: list[str] = []
+    try:
+        target = port.resolve()
+    except OSError:
+        return users
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return users
+    for pid_dir in proc.iterdir():
+        if not pid_dir.name.isdigit():
+            continue
+        try:
+            for fd in (pid_dir / "fd").iterdir():
+                try:
+                    if Path(os.readlink(fd)) == target:
+                        name = (pid_dir / "comm").read_text(encoding="utf-8").strip()
+                        unit = ""
+                        try:
+                            for line in (pid_dir / "cgroup").read_text(encoding="utf-8").splitlines():
+                                leaf = line.rsplit("/", 1)[-1]
+                                if leaf.endswith(".service"):
+                                    unit = leaf
+                                    break
+                        except OSError:
+                            pass
+                        users.append(f"{unit} ({name}, pid {pid_dir.name})" if unit else f"{name} (pid {pid_dir.name})")
+                        break
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return users
+
+
+def _prepare_live_probe(args: argparse.Namespace) -> int | None:
+    """Check what a live SO-ARM101 read needs, with plain fixes. Returns an exit code on failure."""
+    try:
+        import so_arm101_actuator  # noqa: F401
+    except ImportError:
+        print("error: reading the SO-ARM101 needs the so-arm101-actuator package.", file=sys.stderr)
+        print('Run: uvx --from "robot-gate[so-arm101]" robot-gate ' + " ".join(sys.argv[1:]), file=sys.stderr)
+        print('(or install once: uv tool install "robot-gate[so-arm101]")', file=sys.stderr)
+        return 2
+    by_id = Path("/dev/serial/by-id")
+    candidates = sorted(by_id.iterdir()) if by_id.is_dir() else []
+    if args.port == "/dev/ttyACM0" and len(candidates) == 1:
+        # A stable name beats ttyACM0, which can point at a different USB device after a replug.
+        args.port = str(candidates[0])
+        print(f"Using serial port {args.port}")
+    port = Path(args.port)
+    if not port.exists():
+        print(f"error: serial port {args.port} not found.", file=sys.stderr)
+        if candidates:
+            print("Serial devices on this computer (pass one with --port):", file=sys.stderr)
+            for c in candidates:
+                print(f"  {c}", file=sys.stderr)
+        else:
+            print("No USB serial devices found. Is the arm's controller board plugged in and powered?", file=sys.stderr)
+        return 2
+    users = _serial_port_users(port)
+    if users:
+        print(f"error: {args.port} is already open by {', '.join(users)}.", file=sys.stderr)
+        print("Stop that program first; two programs on one servo bus corrupt each other's reads.", file=sys.stderr)
+        for u in users:
+            if ".service" in u:
+                unit = u.split(" ", 1)[0]
+                print(f"  systemctl --user stop {unit}   (or sudo systemctl stop {unit}; start it again afterwards)", file=sys.stderr)
+        return 2
+    return None
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    t0 = time.perf_counter()
+    root = Path(args.dir).resolve()
+    cfg = GateConfig.load(root / "gate.yaml")
+    provider = None
+    if args.live:
+        rc = _prepare_live_probe(args)
+        if rc is not None:
+            return rc
+        provider = SOArm101LiveProvider(root / cfg.manifest_path, port=args.port, baud=args.baud)
+
+    try:
+        receipt = run_gate_check(root, cfg, telemetry_provider=provider, sim_only=args.sim_only)
+    except Exception as exc:  # noqa: BLE001
+        if not args.live:
+            raise
+        print(f"error: could not read the arm on {args.port}: {exc}", file=sys.stderr)
+        print("Check that the arm has power (the servo supply, not only USB) and that --baud matches (default 1000000).", file=sys.stderr)
+        return 2
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    ok_exit = receipt.sim_only_passed if args.sim_only else receipt.passed
+
+    if args.json:
+        print(json.dumps(receipt.to_dict(), indent=2))
+    else:
+        if receipt.passed:
+            status = _c("PASS", "32;1")
+            print(
+                f"robot-gate check: {status}  "
+                f"(embodiment={receipt.embodiment}, fp={receipt.fingerprint[:12]}, {elapsed_ms}ms)"
+            )
+        elif args.sim_only and receipt.sim_only_passed:
+            status = _c("PRE-FLIGHT SIM OK", "33;1")
+            print(
+                f"robot-gate check: {status} "
+                f"(Stage 2 hardware_drift: NOT_MEASURED — run with --live before arming physical actuators)"
+            )
+            print(f"  (embodiment={receipt.embodiment}, fp={receipt.fingerprint[:12]}, {elapsed_ms}ms)")
+        else:
+            status = _c("FAIL", "31;1")
+            print(
+                f"robot-gate check: {status}  "
+                f"(embodiment={receipt.embodiment}, fp={receipt.fingerprint[:12]}, {elapsed_ms}ms)"
+            )
+        for s in receipt.stages:
+            if s.status == "PASS":
+                mark = _c("PASS", "32")
+            elif s.status == "NOT_MEASURED":
+                mark = _c("NOT_MEASURED", "33")
+            else:
+                mark = _c("FAIL", "31")
+            print(f"  [{mark}] {s.name:20s} — {s.summary}")
+            for fail in s.failures:
+                print(f"         -> {_c(fail, '31')}")
+        print(f"Receipt ({receipt.signature_alg}): {root / cfg.receipt_path}")
+    return 0 if ok_exit else 1
+
+
+def _cmd_why(args: argparse.Namespace) -> int:
+    root = Path(args.dir).resolve()
+    cfg = GateConfig.load(root / "gate.yaml")
+    receipt_path = root / cfg.receipt_path
+    if not receipt_path.exists():
+        print("No gate_receipt.json found yet. Run `robot-gate check` first.", file=sys.stderr)
+        return 1
+    receipt = GateReceipt.load(receipt_path)
+    if receipt.passed:
+        status_text = "PASS"
+    elif receipt.sim_only_passed:
+        status_text = "PRE-FLIGHT SIM OK (Stage 2 hardware_drift: NOT_MEASURED)"
+    else:
+        status_text = "FAIL"
+    print(f"Last receipt: {status_text} at {receipt.ts_utc} (fp={receipt.fingerprint[:12]})")
+    diff = receipt.fingerprint_diff
+    if any(diff.get(k) for k in ("added", "removed", "changed")):
+        print("Changes since prior receipt:")
+        for k in ("added", "changed", "removed"):
+            if diff.get(k):
+                print(f"  {k}: {', '.join(diff[k])}")
+
+    hw_status = receipt.stage_status("hardware_drift")
+    if hw_status == "NOT_MEASURED":
+        print("Stage 2 hardware_drift: NOT_MEASURED — run with --live before arming physical hardware")
+
+    failed = [s for s in receipt.stages if s.status == "FAIL"]
+    if not failed and receipt.passed:
+        print("All 4 gate stages passed.")
+    elif not failed and hw_status == "NOT_MEASURED":
+        print("Stages 1, 3, and 4 passed; hardware telemetry verification is still required before live actuation.")
+    else:
+        print("Blocking failures:")
+        for s in failed:
+            print(f"  [{s.name}]")
+            for f in s.failures:
+                match = _KNOWN_REASON_CODE_RE.search(f)
+                if match:
+                    code = match.group(1)
+                    print(f"    - {f} (Docs: {_docs_url_for_reason_code(code)})")
+                else:
+                    print(f"    - {f}")
+
+    # Inspect recent audit denials to surface reason_code + exact docs URL
+    audit_path = root / cfg.audit_path
+    if audit_path.is_file():
+        recent_denies: list[tuple[str, str, str]] = []
+        for line in audit_path.read_text(encoding="utf-8").splitlines()[-50:]:
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if str(rec.get("decision", "")).upper() != "DENY":
+                continue
+            details = rec.get("details") or {}
+            rc = str(details.get("reason_code") or "").strip()
+            if rc:
+                reason = str(details.get("reason") or rec.get("event") or "")
+                recent_denies.append((str(rec.get("ts", "")), rc, reason))
+        if recent_denies:
+            print("Recent denied commands:")
+            for ts, rc, reason in recent_denies[-5:]:
+                suffix = f" — {reason}" if reason else ""
+                print(f"  [{ts}] {rc}{suffix} | Docs: {_docs_url_for_reason_code(rc)}")
+
+    return 0 if receipt.passed else 1
+
+
+def _cmd_verify_audit(args: argparse.Namespace) -> int:
+    root = Path(args.dir).resolve()
+    cfg = GateConfig.load(root / "gate.yaml")
+    res = verify_audit_chain(root / cfg.audit_path)
+    if res.valid:
+        print(f"INTACT: {res.record_count} audit records verified (head={res.head_hash[:16]})")
+        return 0
+    print(f"TAMPERED/INVALID: {res.error}", file=sys.stderr)
+    return 1
+
+
+def _cmd_verify_report(args: argparse.Namespace) -> int:
+    key_path = Path(args.key).resolve() if args.key else None
+    res = verify_bounded_report_dir(Path(args.run_dir).resolve(), public_key_path=key_path)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif res["consistent"]:
+        print(f"CONSISTENT ({res['verified_via']}): verdict={res['verdict']} warnings={res['warning_count']}")
+    else:
+        print(f"INCONSISTENT ({res['verified_via']}): {res['error_count']} error(s)", file=sys.stderr)
+        for err in res["errors"]:
+            print(f"  - {err}", file=sys.stderr)
+    return 0 if res["consistent"] else 1
+
+
+def _cmd_install_hook(args: argparse.Namespace) -> int:
+    root = Path(args.dir).resolve()
+    git_dir = root / ".git"
+    if not git_dir.is_dir():
+        print(f"error: no .git directory found in {root}", file=sys.stderr)
+        return 2
+    hook_path = git_dir / "hooks" / "pre-commit"
+    hook_path.parent.mkdir(parents=True, exist_ok=True)
+    hook_path.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'echo "[robot-gate] Running local change-triggered regression gate..."\n'
+        'robot-gate check --dir "$(git rev-parse --show-toplevel)" --sim-only\n',
+        encoding="utf-8",
+    )
+    hook_path.chmod(hook_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    print(f"Installed local git pre-commit hook -> {hook_path}")
+    return 0
+
+
+def _render_systemd_unit(
+    *,
+    workspace_dir: Path,
+    port: int,
+    host: str = "127.0.0.1",
+    user: str | None = None,
+) -> str:
+    ws_str = str(workspace_dir)
+    if any(ch in ws_str for ch in ("\n", "\r")):
+        raise ValueError("Workspace directory path must not contain newlines")
+    if not (1 <= int(port) <= 65535):
+        raise ValueError(f"Port must be between 1 and 65535 (got {port})")
+    user_line = ""
+    if user is not None:
+        cleaned_user = user.strip()
+        if not cleaned_user or any(ch in cleaned_user for ch in ("\n", "\r", " ", "\t")):
+            raise ValueError(f"Invalid systemd --user value: {user!r}")
+        user_line = f"User={cleaned_user}\n"
+
+    return (
+        "[Unit]\n"
+        "Description=Graft Robotics robot-gate offline on-robot deployment harness\n"
+        "Documentation=https://graftrobotics.ai/docs/\n"
+        "After=local-fs.target network.target\n"
+        "Wants=local-fs.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"{user_line}"
+        f"WorkingDirectory={ws_str}\n"
+        "Environment=PYTHONDONTWRITEBYTECODE=1\n"
+        "# Optional isolated Ed25519 key custody (recommended in production, chmod 0400):\n"
+        "# Environment=GRAFT_SIGNING_KEY_PATH=/etc/robot-gate/keys/robot_gate.key.pem\n"
+        "# Run 4-stage deterministic pre-flight gate before starting harness (fails closed on non-zero)\n"
+        f'ExecStartPre=/usr/bin/env robot-gate check --dir "{ws_str}" --sim-only\n'
+        f'ExecStart=/usr/bin/env robot-gate serve --dir "{ws_str}" --host {host} --port {int(port)}\n'
+        "Restart=on-failure\n"
+        "RestartSec=3\n"
+        "NoNewPrivileges=true\n"
+        "PrivateTmp=true\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+
+
+def _cmd_install_systemd(args: argparse.Namespace) -> int:
+    root = Path(args.dir).resolve()
+    try:
+        unit_text = _render_systemd_unit(
+            workspace_dir=root,
+            port=int(args.port),
+            host=str(args.host),
+            user=args.user,
+        )
+    except ValueError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    out_path: Path | None = None
+    if args.out:
+        out_path = Path(args.out).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(unit_text, encoding="utf-8")
+
+    payload = {
+        "ok": True,
+        "workspace_dir": str(root),
+        "host": str(args.host),
+        "port": int(args.port),
+        "user": args.user,
+        "out_file": str(out_path) if out_path is not None else None,
+        "unit": unit_text,
+        "safety_boundary": SAFETY_BOUNDARY_STATEMENT,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    elif out_path is not None:
+        print(f"Generated systemd unit -> {out_path}")
+        print(f"  Workspace : {root}")
+        print(f"  Listen    : http://{args.host}:{int(args.port)}/")
+        if args.user:
+            print(f"  User      : {args.user}")
+        print(
+            f"  Install   : sudo cp \"{out_path}\" /etc/systemd/system/robot-gate.service && "
+            "sudo systemctl daemon-reload && sudo systemctl enable --now robot-gate"
+        )
+    else:
+        print(unit_text, end="")
+    return 0
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    import os
+
+    if not _server_extra_available():
+        print(SERVER_EXTRA_HINT.format(dir=f'"{Path(args.dir).resolve()}"'), file=sys.stderr)
+        return 2
+    import uvicorn
+
+    from .server import _is_loopback_host, create_app
+
+    if not _is_loopback_host(args.host) and not (os.environ.get("GRAFT_API_TOKEN") or "").strip():
+        print(
+            "ERROR: Non-loopback --host binding requires GRAFT_API_TOKEN to be set for mutating /v1/* routes."
+        )
+        return 2
+
+    root = Path(args.dir).resolve()
+    cfg = GateConfig.load(root / "gate.yaml")
+    watchdog_url = (
+        getattr(args, "watchdog_url", None) or os.environ.get("GRAFT_WATCHDOG_URL") or ""
+    ).strip()
+    enable_watchdog_pusher = bool(watchdog_url) and not bool(
+        getattr(args, "no_watchdog_pusher", False)
+    )
+    app = create_app(
+        root,
+        cfg,
+        bind_host=args.host,
+        watchdog_url=watchdog_url or None,
+        enable_watchdog_pusher=enable_watchdog_pusher,
+    )
+    print(f"Graft Robotics Cell Console -> http://{args.host}:{args.port}/")
+    if enable_watchdog_pusher:
+        print(f"Rust Watchdog Heartbeat Pusher -> ACTIVE ({watchdog_url})")
+    print(SAFETY_BOUNDARY_STATEMENT)
+    timer: threading.Timer | None = None
+    if getattr(args, "open", False):
+        timer = _schedule_browser_open(args.host, int(args.port))
+    try:
+        uvicorn.run(app, host=args.host, port=args.port)
+    finally:
+        if timer is not None:
+            timer.cancel()
+    return 0
+
+
+def _run_ros2_zero_install_demo(args: argparse.Namespace) -> int:
+    """<10s zero-ROS-install demo: signed UR5e -> 4-stage gate -> ROS 2 stream -> compliance pack."""
+    t0 = time.perf_counter()
+    if getattr(args, "tmp", False):
+        root = Path(tempfile.mkdtemp(prefix="graft-ros2-demo-")).resolve()
+        temp_created = True
+    elif args.dir:
+        root = Path(args.dir).resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        temp_created = False
+    else:
+        root = Path("./graft-demo").resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        temp_created = False
+
+    emb_name = "ur5e"
+    organization = "Graft Robotics ROS 2 Demo"
+    kid = "demo-ros2-ur5e-1"
+
+    # 1. Scaffold signed UR5e ROBOT.md v1.1 + Ed25519 keys + gate.yaml + baseline + signed envelope.json
+    manifest_doc = {
+        "schema_version": "1.1",
+        "organization": organization,
+        "hardware_safety_boundary": {
+            "statement": SAFETY_BOUNDARY_STATEMENT,
+            "iso_13850_hardwired_estop_required": True,
+            "iso_13849_safety_relay_required": True,
+            "software_hold_is_not_estop": True,
+        },
+        "embodiments": {
+            emb_name: {
+                "hal_driver": "castor_hal.drivers.ur_rtde",
+                "dof": 6,
+                "starting_trust_level": TrustLevel.L0_OBSERVE.name,
+                "workspace_box_m": {"x": [-0.75, 0.75], "y": [-0.65, 0.65], "z": [0.05, 0.95]},
+                "exclusion_boxes_m": [
+                    {
+                        "name": "cnc_spindle_head",
+                        "min": [0.32, -0.25, 0.55],
+                        "max": [0.75, 0.25, 0.95],
+                    },
+                    {
+                        "name": "operator_front_aisle",
+                        "min": [-0.75, -0.65, 0.05],
+                        "max": [-0.50, 0.65, 0.95],
+                    },
+                ],
+                "max_tcp_velocity_mps": 0.50,
+                "max_contact_force_n": 60.0,
+                "min_bus_voltage_v": 46.0,
+                "max_temp_c": 60.0,
+                "max_joint_drift_rad": 0.01,
+                "max_tcp_drift_mm": 0.10,
+                "end_effector": build_end_effector_dict("parallel_2f", persona="ros2"),
+            }
+        },
+    }
+    manifest_path = root / "ROBOT.md"
+    manifest_path.write_text(yaml.safe_dump(manifest_doc, sort_keys=False), encoding="utf-8")
+
+    cfg = GateConfig(
+        embodiment=emb_name,
+        require_signed_manifest=True,
+        signing_kid=kid,
+    )
+    priv = root / str(cfg.private_key_path)
+    pub = root / str(cfg.public_key_path)
+    generate_ed25519_keypair(priv, pub)
+    sign_manifest(manifest_path, priv, cfg.signing_kid)
+    cfg.save(root / "gate.yaml")
+
+    manifest = load_manifest(manifest_path)
+    emb = manifest.get_embodiment(emb_name)
+    StaticBaselineProvider().read_snapshot(emb).save(root / cfg.hardware_profile_path)
+
+    env_doc = build_envelope_doc(
+        machine_id=emb.name,
+        workspace_min=emb.workspace.bmin,
+        workspace_max=emb.workspace.bmax,
+        exclusions=[(ex.name, ex.bmin, ex.bmax) for ex in emb.exclusions],
+        max_tcp_velocity_mps=emb.max_tcp_velocity_mps,
+        max_contact_force_n=emb.max_contact_force_n,
+        frame="base_link",
+    )
+    env_ok, env_note = validate_envelope_doc(env_doc)
+    if not env_ok:
+        raise RuntimeError(f"Demo Envelope 0.2 failed validation: {env_note}")
+    signed_env, _ = sign_envelope_doc(env_doc, priv)
+    (root / "envelope.json").write_text(json.dumps(signed_env, indent=2) + "\n", encoding="utf-8")
+
+    # Scaffold minimal bounded YAML skill so ai_self_evolving_behavior_bounding is PASS (8/8 controls)
+    skills_dir = root / "skills"
+    skills_dir.mkdir(parents=True, exist_ok=True)
+    demo_skill_path = skills_dir / "demo_ur5e_vise_pick.yaml"
+    demo_skill_doc = {
+        "skill": "demo_ur5e_vise_pick",
+        "embodiment": emb_name,
+        "trust_level": "L1_ATOMIC_ASSIST",
+        "description": "Bounded UR5e vise pick demo skill clearing cnc_spindle_head and operator_front_aisle",
+        "steps": [
+            {
+                "name": "approach_vise_clear",
+                "tool": "arm.move_bounded",
+                "target_xyz_m": [0.10, 0.00, 0.35],
+                "velocity_mps": 0.12,
+                "force_n": 15.0,
+            },
+            {
+                "name": "grasp_workpiece",
+                "tool": "tool.grip",
+                "max_force_n": 25.0,
+            },
+        ],
+    }
+    demo_skill_path.write_text(yaml.safe_dump(demo_skill_doc, sort_keys=False), encoding="utf-8")
+
+    # Every demo run starts the cell at L0_OBSERVE. The run below promotes it to L1, so a
+    # promotion left over from an earlier run in the same folder would make the L0 case fail.
+    (root / ".robot-gate" / "trust_ladder.json").unlink(missing_ok=True)
+
+    # 2. Run 4-stage deterministic gate check (latches Ed25519-signed gate_receipt.json)
+    receipt = run_gate_check(root, cfg, sim_only=True)
+
+    # 3. Feed realistic ROS 2 mock command stream through ROS2BoundaryGate (ZERO rclpy required!)
+    gate = ROS2BoundaryGate(
+        root,
+        embodiment=emb_name,
+        expected_frame_id="base_link",
+        allow_sim_only_receipt=True,
+    )
+    stream_results: list[dict[str, object]] = []
+
+    # 3a. L0_OBSERVE shadow block (cell starts safely at L0_OBSERVE: 0% physical republish)
+    v_shadow = gate.evaluate_pose_stamped(
+        {
+            "header": {"frame_id": "base_link"},
+            "pose": {
+                "position": {"x": 0.10, "y": 0.0, "z": 0.35},
+                "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
+            },
+        },
+        velocity_mps=0.12,
+    )
+    stream_results.append(
+        {
+            "scenario": "l0_observe_shadow_block",
+            "expected_decision": "DENY",
+            "expected_reason_code": "L0_OBSERVE_SHADOW_DENY",
+            "matched": (
+                v_shadow.decision == "DENY"
+                and v_shadow.reason_code == "L0_OBSERVE_SHADOW_DENY"
+                and v_shadow.republish_allowed is False
+                and v_shadow.shadow_would_allow is True
+            ),
+            "verdict": v_shadow.to_dict(),
+        }
+    )
+
+    # Promote Trust Ladder L0_OBSERVE -> L1_ATOMIC_ASSIST (30% bounded speed cap) for live checks
+    ladder = TrustLadder(state_path=root / ".robot-gate" / "trust_ladder.json")
+    for idx in range(3):
+        ladder.record_verified_run(emb_name, f"demo_preflight_{idx}")
+    promoted, promo_msg = ladder.promote(emb_name, operator="demo_safety_engineer")
+
+    # 3b. Nominal PoseStamped -> ALLOW (clamped/verified inside workspace)
+    v_nominal = gate.evaluate_pose_stamped(
+        {
+            "header": {"frame_id": "base_link"},
+            "pose": {
+                "position": {"x": 0.10, "y": 0.0, "z": 0.35},
+                "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
+            },
+        },
+        velocity_mps=0.12,
+    )
+    stream_results.append(
+        {
+            "scenario": "nominal_pose_stamped",
+            "expected_decision": "ALLOW",
+            "expected_reason_code": "OK",
+            "matched": (
+                v_nominal.decision == "ALLOW"
+                and v_nominal.reason_code == "OK"
+                and v_nominal.republish_allowed is True
+            ),
+            "verdict": v_nominal.to_dict(),
+        }
+    )
+
+    # 3c. Spindle keep-out violation -> DENY (KEEPOUT_VIOLATION)
+    v_keepout = gate.evaluate_pose_stamped(
+        {
+            "header": {"frame_id": "base_link"},
+            "pose": {
+                "position": {"x": 0.50, "y": 0.0, "z": 0.72},
+                "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
+            },
+        },
+        velocity_mps=0.12,
+    )
+    stream_results.append(
+        {
+            "scenario": "spindle_keepout_violation",
+            "expected_decision": "DENY",
+            "expected_reason_code": "KEEPOUT_VIOLATION",
+            "matched": (
+                v_keepout.decision == "DENY"
+                and v_keepout.reason_code == "KEEPOUT_VIOLATION"
+                and v_keepout.republish_allowed is False
+                and bool(v_keepout.violator and "cnc_spindle_head" in v_keepout.violator)
+            ),
+            "verdict": v_keepout.to_dict(),
+        }
+    )
+
+    # 3d. NaN coordinate injection -> fail-closed DENY (NON_FINITE_COMMAND)
+    v_nan = gate.evaluate_pose_stamped(
+        {
+            "header": {"frame_id": "base_link"},
+            "pose": {
+                "position": {"x": float("nan"), "y": 0.0, "z": 0.35},
+                "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
+            },
+        },
+        velocity_mps=0.10,
+    )
+    stream_results.append(
+        {
+            "scenario": "nan_coordinate_injection",
+            "expected_decision": "DENY",
+            "expected_reason_code": "NON_FINITE_COMMAND",
+            "matched": (
+                v_nan.decision == "DENY"
+                and v_nan.reason_code == "NON_FINITE_COMMAND"
+                and v_nan.republish_allowed is False
+            ),
+            "verdict": v_nan.to_dict(),
+        }
+    )
+
+    # 3e. Overspeed Twist -> DENY (TWIST_LINEAR_VELOCITY_EXCEEDED)
+    v_overspeed = gate.evaluate_twist(
+        {
+            "linear": {"x": 0.85, "y": 0.0, "z": 0.0},
+            "angular": {"x": 0.0, "y": 0.0, "z": 0.0},
+        }
+    )
+    stream_results.append(
+        {
+            "scenario": "overspeed_twist",
+            "expected_decision": "DENY",
+            "expected_reason_code": "TWIST_LINEAR_VELOCITY_EXCEEDED",
+            "matched": (
+                v_overspeed.decision == "DENY"
+                and v_overspeed.reason_code == "TWIST_LINEAR_VELOCITY_EXCEEDED"
+                and v_overspeed.republish_allowed is False
+            ),
+            "verdict": v_overspeed.to_dict(),
+        }
+    )
+
+    # 4. Verify SHA-256 hash-chained audit ledger
+    audit_res = verify_audit_chain(root / cfg.audit_path)
+
+    # 5. Generate & offline-verify ISO 10218:2025 & EU 2023/1230 graft-compliance-pack.zip
+    pack = generate_compliance_pack(
+        root,
+        output_dir=root / ".robot-gate" / "compliance",
+        zip_filename=DEFAULT_ZIP_FILENAME,
+        organization=organization,
+        embodiment=emb_name,
+    )
+    verify_res = verify_compliance_pack(pack.zip_path)
+
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    stream_all_matched = all(bool(item["matched"]) for item in stream_results)
+    overall_passed = bool(
+        receipt.sim_only_passed and promoted and stream_all_matched and audit_res.valid and verify_res.valid
+    )
+
+    payload: dict[str, object] = {
+        "demo": "ros2_zero_install",
+        "passed": overall_passed,
+        "elapsed_ms": elapsed_ms,
+        "ros2_required": False,
+        "hardware_required": False,
+        "workspace": str(root),
+        "temp_workspace": temp_created,
+        "embodiment": emb_name,
+        "trust_promotion": {"promoted_to": "L1_ATOMIC_ASSIST", "ok": promoted, "detail": promo_msg},
+        "gate_check": {
+            "passed": receipt.passed,
+            "sim_only_passed": receipt.sim_only_passed,
+            "fingerprint": receipt.fingerprint,
+            "signature_alg": receipt.signature_alg,
+            "stages": [
+                {"name": s.name, "status": s.status, "passed": s.passed, "summary": s.summary}
+                for s in receipt.stages
+            ],
+        },
+        "ros2_stream": stream_results,
+        "audit_chain": {
+            "valid": audit_res.valid,
+            "record_count": audit_res.record_count,
+            "head_hash": audit_res.head_hash,
+            "error": audit_res.error,
+        },
+        "compliance_pack": pack.to_dict(),
+        "compliance_verify": verify_res.to_dict(),
+        "safety_boundary": SAFETY_BOUNDARY_STATEMENT,
+    }
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        status_lbl = _c("PASS", "32;1") if overall_passed else _c("FAIL", "31;1")
+        gate_lbl = (
+            "PASS"
+            if receipt.passed
+            else ("PRE-FLIGHT SIM OK (Stage 2 hardware_drift: NOT_MEASURED)" if receipt.sim_only_passed else "FAIL")
+        )
+        print("=" * 76)
+        print(f"  Graft Robotics — Zero-ROS-Install Demo (`robot-gate demo --ros2`): {status_lbl}")
+        print(f"  Workspace  : {root}  (UR5e, 0 ROS 2 / 0 hardware required, {elapsed_ms} ms)")
+        print("=" * 76)
+        print(
+            f"  [1/4] Signed ROBOT.md + envelope.json & 4-stage gate : "
+            f"{gate_lbl} (fp={receipt.fingerprint[:12]}, {receipt.signature_alg})"
+        )
+        print("  [2/4] ROS 2 Mock Command Stream via ROS2BoundaryGate:")
+        for item in stream_results:
+            v = item["verdict"]
+            assert isinstance(v, dict)
+            mark = _c("OK", "32") if item["matched"] else _c("ERR", "31")
+            docs_suffix = (
+                f" | Docs: {_docs_url_for_reason_code(str(v['reason_code']))}"
+                if v.get("decision") == "DENY" and v.get("reason_code")
+                else ""
+            )
+            print(
+                f"        [{mark}] {str(item['scenario']):28s} -> {v['decision']:5s} "
+                f"({v['reason_code']}, republish={v['republish_allowed']}, kernel={v['kernel']}){docs_suffix}"
+            )
+        print(
+            f"  [3/4] SHA-256 Audit Ledger Verification              : "
+            f"{'INTACT' if audit_res.valid else 'TAMPERED'} ({audit_res.record_count} records, head={audit_res.head_hash[:16]})"
+        )
+        ev_label = str(pack.manifest.get("evidence_status_label", pack.overall_status))
+        print(
+            f"  [4/4] ISO 10218:2025 / EU 2023/1230 Compliance Pack  : "
+            f"{'VERIFIED' if verify_res.valid else 'FAILED'} ({ev_label} · {pack.overall_status} · {pack.readiness_score_pct}%, "
+            f"{verify_res.files_verified} files verified, 0 private keys)"
+        )
+        incomplete = explain_incomplete_controls(pack.manifest)
+        for ctrl_name, ctrl_status, reason in incomplete:
+            print(f"        [{ctrl_status}] {ctrl_name}: {reason}")
+        print(f"        ZIP archive : {pack.zip_path}")
+        if not rust_kernel_active():
+            print(
+                "  Optional: add the faster Rust checker with 'uvx --with graft-core robot-gate demo --ros2'."
+            )
+        print(f"  Safety Boundary: {SAFETY_BOUNDARY_STATEMENT}")
+        print("-" * 76)
+        for line in _render_ros2_demo_workspace_map():
+            print(line)
+        print("=" * 76)
+        _print_next_actions_footer(root)
+
+        if overall_passed and getattr(args, "serve", False):
+            return _cmd_serve(
+                argparse.Namespace(
+                    dir=str(root),
+                    host=getattr(args, "host", "127.0.0.1"),
+                    port=getattr(args, "port", DEFAULT_CONSOLE_PORT),
+                    open=bool(getattr(args, "open", False)),
+                )
+            )
+
+    return 0 if overall_passed else 1
+
+
+def _cmd_demo(args: argparse.Namespace) -> int:
+    """Zero-friction 1-command local demo: Graft Cell Console or `--ros2` zero-ROS-install demo."""
+    if getattr(args, "ros2", False):
+        return _run_ros2_zero_install_demo(args)
+    if not _server_extra_available():
+        # The console needs the [server] extra. Run the no-install demo instead of failing.
+        print("Running the ROS 2 demo (the local console needs extra packages; see the hint at the end).\n")
+        args.ros2 = True
+        if not getattr(args, "dir", None):
+            args.dir = None
+        rc = _run_ros2_zero_install_demo(args)
+        print("\n" + SERVER_EXTRA_HINT.format(dir='"./graft-demo"'))
+        return rc
+
+    root = Path(args.dir or "./.robot-gate-demo").resolve()
+    if not (root / "gate.yaml").exists():
+        init_ns = argparse.Namespace(
+            dir=str(root),
+            preset=args.preset,
+            org="Graft Robotics (graftrobotics.ai)",
+            kid="demo-local-1",
+            sign=True,
+            force=True,
+        )
+        rc = _cmd_init(init_ns)
+        if rc != 0:
+            return rc
+    cfg = GateConfig.load(root / "gate.yaml")
+    run_gate_check(root, cfg, sim_only=True)
+    return _cmd_serve(
+        argparse.Namespace(
+            dir=str(root),
+            host=args.host,
+            port=args.port,
+            open=bool(getattr(args, "open", False)),
+        )
+    )
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    from .mcp_server import RobotGateMCPServer
+
+    root = Path(args.dir).resolve()
+    cfg = GateConfig.load(root / "gate.yaml")
+    RobotGateMCPServer(root, cfg).serve_stdio()
+    return 0
+
+
+def _cmd_devices_scan(args: argparse.Namespace) -> int:
+    res = discover_environment_devices(include_local=not args.lan_only, include_lan=not args.local_only)
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    print(f"Discovered {res['discovered_count']} helpful environment device(s): {res['by_modality']}")
+    for d in res["devices"]:
+        print(f"  [{d['modality']:13s}] {d['device_id']:22s} ({d['endpoint']}) — {d['robot_benefit']}")
+    return 0
+
+
+def _cmd_packs_list(args: argparse.Namespace) -> int:
+    packs = list_skill_packs(robot=args.robot, job=args.job)
+    if args.json:
+        print(json.dumps(packs, indent=2))
+        return 0
+    for p in packs:
+        print(f"{p['pack_id']:36s} | ~{p['setup_time_min']:2d}m | robots={','.join(p['supported_robots'])} | {p['title']}")
+    return 0
+
+
+def _cmd_packs_install(args: argparse.Namespace) -> int:
+    res = install_skill_pack(args.pack_id, Path(args.dir), organization=args.org, sign=bool(args.sign))
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"Installed Skill Pack '{res['pack_id']}' -> {res['workspace']} (~{res['setup_time_min']} min onboarding)")
+        print(f"  Envelope: {res['envelope_check']}")
+        print(f"  Teach {len(res['datums_to_teach'])} datums in datums.yaml: {', '.join(res['datums_to_teach'])}")
+        print(f"  Trust start: {res['starting_trust_level']} | Skills: {', '.join(res['skills_written'])}")
+    return 0
+
+
+def _cmd_onboard(args: argparse.Namespace) -> int:
+    return run_onboard_cli(
+        persona=args.persona,
+        mode=args.mode,
+        quick=bool(args.quick),
+        advanced=bool(args.advanced),
+        out_dir=args.out,
+        organization=args.org,
+        robot_name=args.robot_name,
+        hand_family=args.hand_family,
+        ai_tier=args.ai_tier,
+        non_interactive=bool(args.non_interactive),
+        probe_hardware=bool(args.probe_hardware),
+        with_ros2=bool(getattr(args, "with_ros2", False)),
+        as_json=bool(args.json),
+    )
+
+
+_BASELINE_CNC_MACHINES: frozenset[str] = frozenset(
+    {
+        "haas_vf2",
+        "haas_vf3",
+        "haas_vf4",
+        "haas_umc750",
+        "haas_st10",
+        "haas_st20",
+        "cnc_mill",
+        "cnc_lathe",
+        "tormach_1100mx",
+        "mazak_vcn",
+        "okuma_genosm",
+        "dmg_mori",
+    }
+)
+
+
+def _cmd_set(args: argparse.Namespace) -> int:
+    """Strictly safe L0_OBSERVE / rehearsal verification for RoboCurve Six Easy Tasks (SET)."""
+    setup = resolve_arm_setup(args.arm)
+    if args.task == "all":
+        validations = validate_all_tasks_for_arm(setup)
+    else:
+        validations = {args.task: validate_set_task_for_arm(args.task, setup)}
+
+    bundle_info: dict[str, str] | None = None
+    if args.export_bundle:
+        bundle_path = Path(args.export_bundle).resolve()
+        bundle = export_set_bundle(setup, out_path=bundle_path)
+        bundle_info = {
+            "path": str(bundle_path),
+            "schema": str(bundle["schema"]),
+            "bundle_sha256": str(bundle["bundle_sha256"]),
+        }
+
+    all_passed = all(v.preflight_safety_passed for v in validations.values())
+    supported_tasks = [tid for tid, v in validations.items() if v.supported_for_live_execution]
+    bimanual_required_tasks = [tid for tid, v in validations.items() if not v.supported_for_live_execution]
+    engine = next(iter(validations.values())).swept_path_engine
+
+    payload: dict[str, object] = {
+        "mode": "L0_OBSERVE_REHEARSAL",
+        "motion_executed": False,
+        "arm_preset": setup.preset_id,
+        "arm_display_name": setup.display_name,
+        "bimanual": setup.bimanual,
+        "end_effector_family": setup.end_effector.family,
+        "engine": engine,
+        "task_filter": args.task,
+        "tasks_checked": len(validations),
+        "all_preflight_passed": all_passed,
+        "supported_for_live_execution": supported_tasks,
+        "bimanual_required_tasks": bimanual_required_tasks,
+        "tasks": {tid: v.to_dict() for tid, v in validations.items()},
+        "safety_boundary_statement": SAFETY_BOUNDARY_STATEMENT,
+    }
+    if bundle_info is not None:
+        payload["exported_bundle"] = bundle_info
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        status = _c("PASS", "32;1") if all_passed else _c("FAIL", "31;1")
+        print(
+            f"robot-gate set [L0_OBSERVE rehearsal]: {status}  "
+            f"(arm={setup.preset_id}, tasks={len(validations)}, engine={engine})"
+        )
+        for tid, v in validations.items():
+            mark = _c("PASS", "32") if v.preflight_safety_passed else _c("FAIL", "31")
+            print(
+                f"  [{mark}] {tid:10s} | margin={v.swept_path_min_margin_m:.4f}m | "
+                f"hand={v.hand_hal_verdict.decision} | {v.honesty_verdict}"
+            )
+        print(
+            f"Live-supported on {setup.preset_id}: {len(supported_tasks)}/{len(validations)} "
+            f"({', '.join(supported_tasks) if supported_tasks else 'none'})"
+        )
+        if bimanual_required_tasks:
+            print(
+                f"Bimanual required (honestly unsupported single-arm): "
+                f"{', '.join(bimanual_required_tasks)}"
+            )
+        if bundle_info is not None:
+            print(f"Exported portable SET bundle ({bundle_info['bundle_sha256'][:20]}...) -> {bundle_info['path']}")
+        print(f"Safety boundary: {SAFETY_BOUNDARY_STATEMENT}")
+
+    return 0 if all_passed else 1
+
+
+def _cmd_plan(args: argparse.Namespace) -> int:
+    """Deterministic Shop Swarm & CapEx ROI planner (fail-closed validation)."""
+    raw_tokens = [tok.strip() for tok in str(args.acquired or "").split(",") if tok.strip()]
+    catalog_acquired: list[str] = []
+    baseline_machines: list[str] = []
+    unknown_tokens: list[str] = []
+    seen: set[str] = set()
+    for tok in raw_tokens:
+        if tok in seen:
+            continue
+        seen.add(tok)
+        if tok in SHOP_CATALOG:
+            catalog_acquired.append(tok)
+        elif tok in _BASELINE_CNC_MACHINES:
+            baseline_machines.append(tok)
+        else:
+            unknown_tokens.append(tok)
+
+    if unknown_tokens:
+        print(
+            f"error: unknown --acquired item(s): {', '.join(unknown_tokens)}. "
+            f"Valid catalog IDs: {', '.join(sorted(SHOP_CATALOG))}; "
+            f"baseline CNC machines: {', '.join(sorted(_BASELINE_CNC_MACHINES))}",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        shifts = float(args.shifts)
+        base_shifts = min(1.0, shifts) if shifts > 0.0 else shifts
+        params = ShopParams(
+            billing_rate_usd_hr=float(args.hourly_rate),
+            base_shifts_per_day=base_shifts,
+            target_shifts_per_day=shifts,
+            cnc_machine_count=max(1, len(baseline_machines)),
+        )
+        params.validate()
+        board = create_default_shop_swarm()
+        planner = ShopProfitabilityPlanner(board=board)
+        evaluation = planner.evaluate_shop(catalog_acquired, params)
+        rec_report = (
+            planner.recommend_next_acquisition(
+                catalog_acquired,
+                params,
+                max_budget_usd=args.budget,
+            )
+            if args.recommend
+            else None
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    payload: dict[str, object] = {
+        "baseline_machines": baseline_machines,
+        "acquired_catalog_items": catalog_acquired,
+        "params": params.to_dict(),
+        "budget_usd": args.budget,
+        "evaluation": evaluation.to_dict(),
+        "disclosure": PLANNING_ESTIMATE_DISCLOSURE,
+        "safety_boundary": dict(ISO_13850_SAFETY_BOUNDARY),
+    }
+    if rec_report is not None:
+        payload["recommendation"] = rec_report.to_dict()
+        payload["top_recommendation"] = (
+            rec_report.top_recommendation.to_dict()
+            if rec_report.top_recommendation is not None
+            else None
+        )
+        payload["ranked_candidates"] = [c.to_dict() for c in rec_report.ranked_candidates]
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        owned_desc = ", ".join([*baseline_machines, *catalog_acquired]) or "none (manual baseline)"
+        print(f"robot-gate plan — Shop Swarm & CapEx ROI Planner")
+        print(
+            f"  Owned:        {owned_desc}\n"
+            f"  Parameters:   ${params.billing_rate_usd_hr:,.2f}/hr | "
+            f"target {params.target_shifts_per_day:g} shift(s)/day | "
+            f"{params.cnc_machine_count} CNC machine(s)"
+        )
+        print(
+            f"  Utilization:  {evaluation.spindle_utilization * 100:.1f}% "
+            f"(lights-out={'UNLOCKED' if evaluation.lights_out_unlocked else 'LOCKED'})"
+        )
+        print(
+            f"  Throughput:   {evaluation.parts_per_week:.1f} parts/wk "
+            f"(baseline {evaluation.baseline_parts_per_week:.1f})"
+        )
+        print(
+            f"  Economics:    +${evaluation.monthly_revenue_lift:,.2f}/mo rev | "
+            f"${evaluation.monthly_net_profit_lift:+,.2f}/mo net profit | "
+            f"CapEx=${evaluation.total_capex:,.0f} | "
+            f"Payback={evaluation.payback_months if evaluation.payback_months is not None else 'N/A'} mo"
+        )
+        if evaluation.active_bottlenecks:
+            print("  Bottlenecks:")
+            for b in evaluation.active_bottlenecks:
+                print(f"    - {b}")
+        if rec_report is not None:
+            budget_label = f"<= ${args.budget:,.0f}" if args.budget is not None else "unbounded"
+            print(f"  Recommendations (budget {budget_label}):")
+            if not rec_report.ranked_candidates:
+                print("    (no unowned catalog assets fit within budget)")
+            for c in rec_report.ranked_candidates:
+                pb = f"{c.incremental_payback_months} mo" if c.incremental_payback_months is not None else "N/A"
+                print(
+                    f"    #{c.rank} {c.item_id:20s} | CapEx=${c.capex_usd:8,.0f} | "
+                    f"Delta=${c.delta_monthly_net_profit_usd:+8,.2f}/mo | Payback={pb:8s} | {c.name}"
+                )
+        print(f"  Note: {PLANNING_ESTIMATE_DISCLOSURE}")
+
+    return 0
+
+
+def _cmd_mcp_config(args: argparse.Namespace) -> int:
+    root = Path(args.dir).resolve()
+    snippet = {
+        "mcpServers": {
+            "graft-robot-gate": {
+                "command": "robot-gate",
+                "args": ["mcp", "--dir", str(root)],
+            }
+        }
+    }
+    print(json.dumps(snippet, indent=2))
+    return 0
+
+
+class _ShadowTrustLadderProxy:
+    """Read-only TrustLadder proxy enforcing L0_OBSERVE (zero physical republish) in `--mode shadow`."""
+
+    def __init__(self, inner: TrustLadder) -> None:
+        self._inner = inner
+
+    def get(self, robot_id: str):
+        rec = self._inner.get(robot_id)
+        return replace(rec, level=TrustLevel.L0_OBSERVE)
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
+def _enforce_shadow_mode_on_gate(gate: ROS2BoundaryGate) -> ROS2BoundaryGate:
+    """Ensure a `ROS2BoundaryGate` enforces L0_OBSERVE / zero physical republish without mutating disk state."""
+    gate.trust_ladder = _ShadowTrustLadderProxy(gate.trust_ladder)  # type: ignore[assignment]
+    gate._refresh_trust_ladder_if_changed = lambda: None  # type: ignore[method-assign]
+    return gate
+
+
+def _cmd_ros2_bridge(args: argparse.Namespace) -> int:
+    root = Path(args.dir).resolve()
+    raw_mode = str(getattr(args, "mode", "shadow") or "shadow").lower()
+    mode = "enforce" if raw_mode in ("enforce", "live") else "shadow"
+
+    if args.generate_bundle:
+        res = generate_ros2_launch_bundle(
+            root,
+            Path(args.generate_bundle).resolve(),
+            embodiment=args.embodiment,
+            stack=args.stack,
+            frame_id=args.frame_id or "base_link",
+        )
+        res["mode"] = mode
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(
+                f"Generated ROS 2 launch bundle ({res['stack']} / {res['embodiment']} / mode={mode}) "
+                f"-> {res['output_dir']}"
+            )
+            for label, fpath in res["files"].items():
+                print(f"  {label:12s}: {fpath}")
+            print(f"Safety boundary: {res['safety_boundary']}")
+        return 0
+
+    if not rclpy_available():
+        suggestions = [
+            f'robot-gate ros2-bridge --dir "{root}" --generate-bundle "{root / "ros2"}" --stack {args.stack}',
+            "robot-gate demo --ros2",
+            "source /opt/ros/<distro>/setup.bash  # On a ROS 2 Humble/Iron/Jazzy host",
+        ]
+        if mode == "shadow":
+            latch_ok = False
+            latch_msg = "workspace not initialized (ROBOT.md missing)"
+            emb_name = args.embodiment
+            if (root / "ROBOT.md").exists():
+                try:
+                    gate = _enforce_shadow_mode_on_gate(
+                        ROS2BoundaryGate(
+                            root,
+                            embodiment=args.embodiment,
+                            expected_frame_id=args.frame_id,
+                            allow_sim_only_receipt=True,
+                        )
+                    )
+                    emb_name = gate.active_robot_id
+                    latch_ok, latch_msg, _ = gate.validate_latch()
+                except Exception as exc:
+                    latch_msg = str(exc)
+
+            payload = {
+                "ok": True,
+                "mode": "shadow",
+                "rclpy_available": False,
+                "effective_trust_level": TrustLevel.L0_OBSERVE.name,
+                "republish_allowed": False,
+                "workspace": str(root),
+                "embodiment": emb_name,
+                "latch_valid": latch_ok,
+                "latch_status": latch_msg,
+                "guidance": (
+                    "ROS 2 `rclpy` is not installed in this Python environment. "
+                    "`--mode shadow` enforces L0_OBSERVE (zero physical republish). "
+                    "Generate a ROS 2 launch bundle with `--generate-bundle` or run `robot-gate demo --ros2` "
+                    "for an immediate zero-ROS-install boundary verification."
+                ),
+                "suggestions": suggestions,
+                "safety_boundary": SAFETY_BOUNDARY_STATEMENT,
+            }
+            if args.json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print(
+                    "robot-gate ros2-bridge [SHADOW MODE — L0_OBSERVE / ZERO PHYSICAL REPUBLISH]"
+                )
+                print(
+                    "  Notice: ROS 2 `rclpy` is not installed in this environment (no live ROS 2 DDS node started)."
+                )
+                print(
+                    f"  Workspace: {root} (embodiment={emb_name or 'auto'}, latch={'PASS' if latch_ok else 'HOLD'}: {latch_msg})"
+                )
+                print("  Recommended next steps (no ROS 2 install required):")
+                print(f"    1. Emit ROS 2 launch bundle : {suggestions[0]}")
+                print(f"    2. Run <10s zero-ROS demo   : {suggestions[1]}")
+                print(f"    3. Run live on a ROS 2 host : {suggestions[2]}")
+                print(f"  Safety boundary: {SAFETY_BOUNDARY_STATEMENT}")
+            return 0
+
+        err_msg = (
+            "ROS 2 `rclpy` is not installed; cannot start `--mode enforce` live interceptor. "
+            "Source `/opt/ros/<distro>/setup.bash` on a ROS 2 host, emit launch files via "
+            "`--generate-bundle`, or run `robot-gate demo --ros2`."
+        )
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "mode": mode,
+                        "rclpy_available": False,
+                        "error": err_msg,
+                        "suggestions": suggestions,
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(f"error: {err_msg}", file=sys.stderr)
+        return 2
+
+    try:
+        if mode == "shadow":
+            import rclpy as _rclpy  # type: ignore[import-not-found]
+
+            if args.params is not None and Path(args.params).exists():
+                ros_cfg = replace(
+                    load_ros2_gate_config_from_params(
+                        args.params,
+                        workspace_dir=root,
+                        embodiment=args.embodiment,
+                        expected_frame_id=args.frame_id,
+                    ),
+                    allow_sim_only_receipt=True,
+                )
+                gate = ROS2BoundaryGate(root, ros_config=ros_cfg)
+            else:
+                gate = ROS2BoundaryGate(
+                    root,
+                    embodiment=args.embodiment,
+                    expected_frame_id=args.frame_id,
+                    allow_sim_only_receipt=True,
+                )
+            _enforce_shadow_mode_on_gate(gate)
+            _rclpy.init()
+            gate_node = ROS2GateNode(gate, node_name=args.node_name)
+            try:
+                _rclpy.spin(gate_node.node)
+            except KeyboardInterrupt:
+                pass
+            finally:
+                gate_node.destroy()
+                if _rclpy.ok():
+                    _rclpy.shutdown()
+        else:
+            run_ros2_gate_node(
+                root,
+                embodiment=args.embodiment,
+                node_name=args.node_name,
+                expected_frame_id=args.frame_id,
+                params_file=args.params,
+            )
+    except Exception as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "mode": mode, "error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _cmd_compliance_pack(args: argparse.Namespace) -> int:
+    if args.verify:
+        res = verify_compliance_pack(Path(args.verify).resolve())
+        if args.json:
+            print(json.dumps(res.to_dict(), indent=2))
+        elif res.valid:
+            print(
+                f"[VERIFIED] {res.files_verified} file(s) verified · "
+                f"manifest_sha256={res.manifest_sha256} ({res.target})"
+            )
+        else:
+            print(f"[FAILED] Compliance pack verification failed ({res.target}):", file=sys.stderr)
+            for err in res.errors:
+                print(f"  - {err}", file=sys.stderr)
+        return 0 if res.valid else 1
+
+    root = Path(args.dir).resolve()
+    out_dir: Path | None = None
+    zip_name = args.zip_name or DEFAULT_ZIP_FILENAME
+    if args.out:
+        out_path = Path(args.out).resolve()
+        if out_path.suffix.lower() == ".zip":
+            out_dir = out_path.parent
+            if not args.zip_name:
+                zip_name = out_path.name
+        else:
+            out_dir = out_path
+
+    try:
+        pack = generate_compliance_pack(
+            root,
+            output_dir=out_dir,
+            zip_filename=zip_name,
+            organization=args.org,
+            embodiment=args.embodiment,
+            integrator=_integrator_from_args(args),
+            rrn=getattr(args, "rrn", None),
+        )
+    except Exception as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(pack.to_dict(), indent=2))
+    else:
+        ev_label = str(pack.manifest.get("evidence_status_label", pack.overall_status))
+        print(
+            f"Generated ISO 10218:2025 & EU 2023/1230 compliance pack "
+            f"[{ev_label} · {pack.overall_status} · {pack.readiness_score_pct}%]"
+        )
+        incomplete = explain_incomplete_controls(pack.manifest)
+        if incomplete:
+            print("  Incomplete controls:")
+            for ctrl_name, ctrl_status, reason in incomplete:
+                print(f"    [{ctrl_status}] {ctrl_name}: {reason}")
+        print(f"  ZIP archive : {pack.zip_path}")
+        print(f"  Manifest    : {pack.manifest_path} ({pack.manifest_sha256})")
+        print(f"  HTML dossier: {pack.dossier_html_path}")
+        print(f"  Evidence    : {pack.evidence_count} hashed artifact(s) · 0 private keys bundled")
+        print(f"  Verify      : robot-gate compliance-pack --verify {pack.zip_path}")
+        _print_next_actions_footer(root)
+    return 0
+
+
+def _cmd_vault_push(args: argparse.Namespace) -> int:
+    root = Path(args.dir).resolve()
+    res = push_receipt_to_vault(
+        root,
+        robot_id=args.robot_id,
+        cell_name=args.cell_name,
+        compliance_standard=args.standard,
+        vault_url=args.vault_url,
+    )
+    if args.json:
+        print(json.dumps(res.to_dict(), indent=2))
+    elif res.ok:
+        print(
+            f"Vault push [{res.status.upper()}]: receipt_id={res.receipt_id} "
+            f"sha256={str(res.receipt_sha256 or '')[:16]} retention_until={res.retention_until} "
+            f"alerts={len(res.alerts)}"
+        )
+        for alert in res.alerts:
+            print(f"  [{alert.severity.upper()}] {alert.metric}: {alert.message}")
+    elif res.offline:
+        print(f"Vault push [OFFLINE]: {res.error}")
+    else:
+        print(f"Vault push [ERROR]: {res.error}", file=sys.stderr)
+    return 0 if (res.ok or res.offline) else 1
+
+
+def _cmd_vault_status(args: argparse.Namespace) -> int:
+    res = fetch_vault_status(
+        limit=args.limit,
+        robot_id=args.robot_id,
+        vault_url=args.vault_url,
+    )
+    if args.json:
+        print(json.dumps(res.to_dict(), indent=2))
+    elif res.ok:
+        org_name = res.org.get("org_name") or res.org.get("name") or "fleet"
+        print(
+            f"Vault status [OK] ({org_name}): receipts={len(res.receipts)} "
+            f"active_alerts={len(res.alerts)} summary={json.dumps(res.summary)}"
+        )
+        for alert in res.alerts:
+            print(f"  [{alert.severity.upper()}] {alert.robot_id} {alert.metric}: {alert.message}")
+    elif res.offline:
+        print(f"Vault status [OFFLINE]: {res.error}")
+        _print_next_actions_footer(None)
+    else:
+        print(f"Vault status [ERROR]: {res.error}", file=sys.stderr)
+    return 0 if (res.ok or res.offline) else 1
+
+
+_CONNECT_CLOUD_CLIENTS: frozenset[str] = frozenset({"claude", "antigravity", "codex", "gemini"})
+
+_CONNECT_CLIENTS: dict[str, dict[str, str]] = {
+    "claude": {
+        "label": "Claude Code",
+        "config_filename": ".mcp.json",
+        "transport": "MCP v0.5.0 (19 tools / 7 playbooks)",
+    },
+    "antigravity": {
+        "label": "Google Antigravity",
+        "config_filename": "mcp_config.json",
+        "transport": "Side-Pane MCP App Workbench v0.5.0",
+    },
+    "codex": {
+        "label": "OpenAI Codex CLI",
+        "config_filename": "codex-config.toml",
+        "transport": "Codex MCP Server (~/.codex/config.toml)",
+    },
+    "gemini": {
+        "label": "Gemini CLI",
+        "config_filename": "gemini-extension.json",
+        "transport": "Gemini CLI Extension + MCP v0.5.0",
+    },
+    "mlx": {
+        "label": "Apple Silicon MLX (Air-Gapped LAN)",
+        "config_filename": "mlx-client-config.json",
+        "transport": "Local OpenAI-Compatible mlx_lm.server ($0/mo LAN)",
+    },
+    "gemma4": {
+        "label": "Google Gemma 4 / Ollama (Air-Gapped)",
+        "config_filename": "gemma4-ollama-config.json",
+        "transport": "Local Ollama Gemma 4 Multimodal + MCP ($0/mo LAN)",
+    },
+}
+
+_CONNECT_ROBOTS: dict[str, dict[str, object]] = {
+    "ros2": {
+        "label": "ROS 2 / MoveIt 2 Arm",
+        "embodiment": "ros2_arm",
+        "preset": "ur5e",
+        "hal_driver": "castor_hal.drivers.ros2_moveit2",
+        "ros2_stack": "moveit2",
+        "hand_family": "parallel_2f",
+        "persona": "ros2",
+    },
+    "ur5e": {
+        "label": "Universal Robots UR5e",
+        "embodiment": "ur5e",
+        "preset": "ur5e",
+        "hal_driver": "castor_hal.drivers.ur_rtde",
+        "ros2_stack": "ur",
+        "hand_family": "parallel_2f",
+        "persona": "ros2",
+    },
+    "fr5": {
+        "label": "FAIRINO FR5",
+        "embodiment": "fairino_fr5",
+        "preset": "fairino-fr5",
+        "hal_driver": "castor_hal.drivers.fairino_fr5",
+        "ros2_stack": "fr5",
+        "hand_family": "parallel_2f",
+        "persona": "cnc",
+    },
+    "xarm6": {
+        "label": "xArm 6",
+        "embodiment": "xarm6",
+        "preset": "xarm6",
+        "hal_driver": "castor_hal.drivers.ufactory_xarm",
+        "ros2_stack": "xarm",
+        "hand_family": "parallel_2f",
+        "persona": "lab",
+    },
+    "soarm101": {
+        "label": 'SO-ARM101 ("Bob")',
+        "embodiment": "so_arm101",
+        "preset": "so-arm101",
+        "hal_driver": "castor_hal.drivers.feetech_sts3215",
+        "ros2_stack": "moveit2",
+        "hand_family": "parallel_2f",
+        "persona": "benchtop",
+    },
+    "asimov1": {
+        "label": "Asimov 1 Humanoid",
+        "embodiment": "asimov_1",
+        "preset": "asimov-1",
+        "hal_driver": "castor_hal.drivers.menlo_asimov_radxa_pi5",
+        "ros2_stack": None,
+        "hand_family": "dexterous_5f",
+        "persona": "oem",
+    },
+}
+
+_CONNECT_ENVIRONMENTS: dict[str, dict[str, object]] = {
+    "lab": {
+        "label": "Lab Bench / Desk",
+        "max_velocity_cap_mps": 0.30,
+        "max_force_cap_n": 25.0,
+        "exclusions": [
+            {"name": "table_surface_keepout", "min": [-0.60, -0.60, -0.25], "max": [0.60, 0.60, 0.00]},
+            {"name": "operator_bench_front", "min": [-0.85, -0.70, 0.00], "max": [-0.55, 0.70, 1.10]},
+        ],
+    },
+    "industrial": {
+        "label": "Industrial CNC / Workcell",
+        "max_velocity_cap_mps": 0.50,
+        "max_force_cap_n": 60.0,
+        "exclusions": [
+            {"name": "cnc_spindle_head", "min": [0.32, -0.25, 0.55], "max": [0.85, 0.25, 1.15]},
+            {"name": "operator_front_aisle", "min": [-0.85, -0.75, 0.00], "max": [-0.52, 0.75, 1.25]},
+        ],
+    },
+    "warehouse": {
+        "label": "Warehouse / Mobile Zone",
+        "max_velocity_cap_mps": 0.40,
+        "max_force_cap_n": 45.0,
+        "exclusions": [
+            {"name": "human_pedestrian_aisle", "min": [-0.85, -0.80, 0.00], "max": [-0.48, 0.80, 1.40]},
+            {"name": "racking_clearance_keepout", "min": [0.45, -0.70, 0.00], "max": [0.95, 0.70, 1.40]},
+        ],
+    },
+}
+
+
+def _render_connect_client_config(
+    *,
+    client: str,
+    workspace_dir: Path,
+    embodiment: str,
+    robot_label: str,
+    env_label: str,
+    airgapped: bool,
+    vault_enabled: bool,
+) -> tuple[str, str]:
+    ws_str = str(workspace_dir)
+    if client == "claude":
+        doc = {
+            "mcpServers": {
+                "graft-robotics": {
+                    "command": "robot-gate",
+                    "args": ["mcp", "--dir", ws_str],
+                    "env": {
+                        "GRAFT_PLUGIN_VERSION": "0.5.0",
+                        "GRAFT_TRUST_START": "L0_OBSERVE",
+                        "GRAFT_AIRGAPPED": "0",
+                    },
+                }
+            },
+            "_graft_meta": {
+                "plugin": "graft-robotics@robotregistryfoundation",
+                "version": "0.5.0",
+                "tools": 19,
+                "playbooks": 7,
+                "robot": robot_label,
+                "environment": env_label,
+                "vault_opt_in": vault_enabled,
+                "safety_boundary": SAFETY_BOUNDARY_STATEMENT,
+            },
+        }
+        return ".mcp.json", json.dumps(doc, indent=2) + "\n"
+
+    if client == "antigravity":
+        doc = {
+            "mcpServers": {
+                "graft-robotics": {
+                    "command": "robot-gate",
+                    "args": ["mcp", "--dir", ws_str],
+                    "env": {
+                        "GRAFT_CELL_URL": f"http://127.0.0.1:{DEFAULT_CONSOLE_PORT}",
+                        "GRAFT_PLUGIN_VERSION": "0.5.0",
+                        "GRAFT_TRUST_START": "L0_OBSERVE",
+                    },
+                }
+            },
+            "workbench": {
+                "app": "graft-robotics",
+                "version": "0.5.0",
+                "robot": robot_label,
+                "environment": env_label,
+                "vault_opt_in": vault_enabled,
+            },
+        }
+        return "mcp_config.json", json.dumps(doc, indent=2) + "\n"
+
+    if client == "codex":
+        ws_toml = json.dumps(ws_str)
+        text = (
+            "# Graft Robotics MCP Server for OpenAI Codex CLI (~/.codex/config.toml)\n"
+            f"# Robot: {robot_label} | Environment: {env_label} | MCP v0.5.0 | Starting Tier: L0_OBSERVE\n"
+            "[mcp_servers.graft_robotics]\n"
+            'command = "robot-gate"\n'
+            f'args = ["mcp", "--dir", {ws_toml}]\n'
+            "\n"
+            "[mcp_servers.graft_robotics.env]\n"
+            'GRAFT_PLUGIN_VERSION = "0.5.0"\n'
+            'GRAFT_TRUST_START = "L0_OBSERVE"\n'
+        )
+        return "codex-config.toml", text
+
+    if client == "gemini":
+        doc = {
+            "name": "graft-robotics",
+            "version": "0.5.0",
+            "description": f"Deterministic L0 OBSERVE pre-flight safety boundary for {robot_label} ({env_label})",
+            "mcpServers": {
+                "graft_robotics": {
+                    "command": "robot-gate",
+                    "args": ["mcp", "--dir", ws_str],
+                }
+            },
+            "contextFileName": "FIRST_PROMPT.md",
+        }
+        return "gemini-extension.json", json.dumps(doc, indent=2) + "\n"
+
+    if client == "mlx":
+        doc = {
+            "mode": "airgapped_lan" if airgapped else "local_lan",
+            "itar_ear_cloud_disabled": airgapped,
+            "vault_disabled": True if airgapped else (not vault_enabled),
+            "llm_backend": {
+                "provider": "apple_silicon_mlx",
+                "base_url": f"http://127.0.0.1:{DEFAULT_OLLAMA_PORT}/v1",
+                "model": "mlx-community/gemma-4-e4b-it-4bit",
+                "launch_command": (
+                    f"mlx_lm.server --model mlx-community/gemma-4-e4b-it-4bit "
+                    f"--host 127.0.0.1 --port {DEFAULT_OLLAMA_PORT}"
+                ),
+            },
+            "mcp_server": {
+                "command": "robot-gate",
+                "args": ["mcp", "--dir", ws_str],
+            },
+            "embodiment": embodiment,
+            "starting_trust_level": "L0_OBSERVE",
+            "safety_boundary": SAFETY_BOUNDARY_STATEMENT,
+        }
+        return "mlx-client-config.json", json.dumps(doc, indent=2) + "\n"
+
+    # gemma4 (Ollama local air-gapped)
+    doc = {
+        "mode": "airgapped_lan" if airgapped else "local_lan",
+        "itar_ear_cloud_disabled": airgapped,
+        "vault_disabled": True if airgapped else (not vault_enabled),
+        "llm_backend": {
+            "provider": "ollama_gemma4",
+            "base_url": f"http://127.0.0.1:{DEFAULT_OLLAMA_PORT}",
+            "model": "gemma4:e4b-it-qat",
+            "launch_command": "ollama run gemma4:e4b-it-qat",
+        },
+        "mcp_server": {
+            "command": "robot-gate",
+            "args": ["mcp", "--dir", ws_str],
+        },
+        "embodiment": embodiment,
+        "starting_trust_level": "L0_OBSERVE",
+        "safety_boundary": SAFETY_BOUNDARY_STATEMENT,
+    }
+    return "gemma4-ollama-config.json", json.dumps(doc, indent=2) + "\n"
+
+
+def _render_connect_script(
+    *,
+    client: str,
+    robot: str,
+    env_key: str,
+    workspace_dir: Path,
+    embodiment: str,
+    ros2_stack: str | None,
+    config_filename: str,
+    airgapped: bool,
+    vault_enabled: bool,
+) -> str:
+    q_ws = shlex.quote(str(workspace_dir))
+    q_ros2 = shlex.quote(str(workspace_dir / "ros2"))
+    q_zip = shlex.quote(str(workspace_dir / "artifacts" / "graft-compliance-pack.zip"))
+    q_cfg = shlex.quote(str(workspace_dir / config_filename))
+    q_emb = shlex.quote(embodiment)
+
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        "",
+        f"# Graft Robotics 1-Command Connect Script ({client} -> {robot} / {env_key})",
+        "# Starting Tier: L0_OBSERVE (0% physical motor actuation until verified & graduated)",
+        "# Mandatory Safety Boundary (ISO 13850 / ISO 13849-1): software pre-flight boundary only —",
+        "# claims zero PL/SIL safety credit and NEVER replaces a hardwired physical E-stop.",
+        "",
+        f"WORKSPACE_DIR={q_ws}",
+        'mkdir -p "$WORKSPACE_DIR/artifacts"',
+        "",
+    ]
+
+    if airgapped:
+        lines.extend(
+            [
+                "# 1. ITAR / Air-Gapped Offline Install (strictly zero cloud downloads or phone-home)",
+                'if [ -d "$WORKSPACE_DIR/wheelhouse" ]; then',
+                '  uv pip install --no-index --find-links "$WORKSPACE_DIR/wheelhouse" robot-md bounded-embodiment robot-md-gateway castor-hal "robot-gate[server]" graft-core || \\',
+                '    uv pip install --no-index --find-links "$WORKSPACE_DIR/wheelhouse" robot-md bounded-embodiment robot-md-gateway castor-hal "robot-gate[server]"',
+                "fi",
+                "unset GRAFT_VAULT_API_KEY || true",
+                "",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "# 1. Install published PyPI RRF tools (exposes robot-md-gateway + robot-md) & robot-gate[server]",
+                "if ! command -v robot-md-gateway >/dev/null 2>&1; then",
+                "  uv tool install --upgrade robot-md-gateway --with bounded-embodiment --with castor-hal --with robot-md --with-executables-from robot-md",
+                "fi",
+                "if ! command -v robot-gate >/dev/null 2>&1; then",
+                '  uv tool install --upgrade "robot-gate[server]"',
+                "fi",
+                "",
+            ]
+        )
+
+    lines.extend(
+        [
+            "# 2. Verify signed ROBOT.md & run 4-stage deterministic pre-flight gate in L0_OBSERVE",
+            'robot-gate check --dir "$WORKSPACE_DIR" --sim-only',
+            "",
+        ]
+    )
+
+    if ros2_stack is not None:
+        q_stack = shlex.quote(ros2_stack)
+        lines.extend(
+            [
+                "# 3. Refresh ROS 2 / MoveIt 2 pre-flight boundary launch bundle",
+                f'robot-gate ros2-bridge --dir "$WORKSPACE_DIR" --generate-bundle {q_ros2} --stack {q_stack} --embodiment {q_emb}',
+                "",
+            ]
+        )
+
+    lines.extend(
+        [
+            "# 4. Generate & offline-verify ISO 10218:2025 / EU 2023/1230 compliance dossier ZIP (0 private keys)",
+            f'robot-gate compliance-pack --dir "$WORKSPACE_DIR" --out {q_zip}',
+            f'robot-gate compliance-pack --verify {q_zip}',
+            "",
+        ]
+    )
+
+    if vault_enabled and not airgapped:
+        lines.extend(
+            [
+                "# 5. Opt-In Cloudflare D1 Fleet Receipt Vault push (skips offline if GRAFT_VAULT_API_KEY unset)",
+                'if [ -n "${GRAFT_VAULT_API_KEY:-}" ]; then',
+                '  robot-gate vault push --dir "$WORKSPACE_DIR"',
+                "else",
+                '  echo "[graft] GRAFT_VAULT_API_KEY unset — staying 100% offline (zero phone-home)."',
+                "fi",
+                "",
+            ]
+        )
+
+    if not airgapped:
+        lines.extend(
+            [
+                "# 6. Cloudflare Workers/Pages CI Gate hook (Zero GitHub Actions):",
+                f'echo "Cloudflare CI Hook: WORKSPACE_DIR={q_ws} ./robot-gate/ci/cloudflare-build.sh"',
+            ]
+        )
+    else:
+        if client == "mlx":
+            lines.append('echo "Start Air-Gapped Apple MLX LAN server: mlx_lm.server --model mlx-community/gemma-4-e4b-it-4bit --host 127.0.0.1 --port 11434"')
+        else:
+            lines.append('echo "Start Air-Gapped Gemma 4 / Ollama server: ollama run gemma4:e4b-it-qat"')
+
+    lines.extend(
+        [
+            f'echo "Client config ready: {q_cfg}"',
+            'echo "First L0 OBSERVE prompt ready: $WORKSPACE_DIR/FIRST_PROMPT.md"',
+            'echo "Start local MCP stdio gate: robot-gate mcp --dir \\"$WORKSPACE_DIR\\""',
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _render_first_prompt(
+    *,
+    client_label: str,
+    robot_label: str,
+    env_label: str,
+    embodiment: str,
+    workspace_dir: Path,
+    airgapped: bool,
+    vault_enabled: bool,
+) -> str:
+    mode_note = (
+        "Air-Gapped LAN / ITAR-EAR mode (zero cloud calls, zero Vault uploads)."
+        if airgapped
+        else (
+            "Opt-in Cloudflare D1 Fleet Vault enabled (requires GRAFT_VAULT_API_KEY)."
+            if vault_enabled
+            else "100% Offline Local Core (zero phone-home)."
+        )
+    )
+    return (
+        f"# First Safe L0 OBSERVE Prompt — {client_label} -> {robot_label}\n\n"
+        f"> **Environment:** {env_label} (`{embodiment}`)  \n"
+        f"> **Mode:** {mode_note}  \n"
+        f"> **Safety Boundary (ISO 13850 / ISO 13849-1):** {SAFETY_BOUNDARY_STATEMENT}\n\n"
+        "Paste this prompt directly into your AI client after loading the generated MCP config:\n\n"
+        "```text\n"
+        f"You are connected to my {robot_label} cell in {env_label} through the Graft Robotics pre-flight safety gate.\n"
+        f"Workspace directory: {workspace_dir}\n"
+        "Stay strictly in L0_OBSERVE (0% physical motor actuation). Do NOT command or unlock any motor.\n\n"
+        "Run these read-only checks in order and report a concise summary:\n"
+        "1. Read ROBOT.md and confirm the signed workspace bounds, exclusion keep-outs, velocity/force limits, and ISO 13850 hardwired E-stop requirement.\n"
+        "2. Check available read-only sensors / environment devices without commanding motion.\n"
+        "3. Run a zero-motion L0 swept-path simulation check for one nominal target inside bounds and one deliberately out-of-bounds keep-out target, confirming ALLOW vs DENY.\n"
+        "4. Verify gate_receipt.json and check ISO 10218:2025 / EU 2023/1230 compliance pack readiness.\n"
+        "5. Wait for my explicit physical E-stop verification before proposing any L1_ATOMIC promotion.\n"
+        "```\n"
+    )
+
+
+def _cmd_connect(args: argparse.Namespace) -> int:
+    """Generate MCP/ROS 2 client integration kit (`robot-gate connect`)."""
+    client = str(args.client)
+    robot = str(args.robot)
+    env_key = str(args.env)
+    airgapped = bool(args.airgapped)
+
+    if airgapped and client in _CONNECT_CLOUD_CLIENTS:
+        err = (
+            f"--airgapped (ITAR/EAR offline mode) prohibits cloud LLM client '{client}'. "
+            "Use --client mlx or --client gemma4 for 100% air-gapped LAN operation."
+        )
+        if args.json:
+            print(json.dumps({"ok": False, "error": err}, indent=2))
+        else:
+            print(f"error: {err}", file=sys.stderr)
+        return 2
+
+    vault_enabled = bool(args.vault) and (not airgapped)
+    root = Path(args.out).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+
+    client_meta = _CONNECT_CLIENTS[client]
+    robot_meta = _CONNECT_ROBOTS[robot]
+    env_meta = _CONNECT_ENVIRONMENTS[env_key]
+
+    preset_key = str(robot_meta["preset"])
+    emb_name = str(robot_meta["embodiment"])
+    base_preset = dict(PRESET_EMBODIMENTS[preset_key])
+    max_vel = min(float(base_preset["max_tcp_velocity_mps"]), float(env_meta["max_velocity_cap_mps"]))
+    max_force = min(float(base_preset["max_contact_force_n"]), float(env_meta["max_force_cap_n"]))
+
+    # Merge preset + environment exclusions cleanly (deduplicated by name)
+    exclusions: list[dict[str, object]] = []
+    seen_ex: set[str] = set()
+    for ex in list(base_preset.get("exclusion_boxes_m", [])) + list(env_meta["exclusions"]):  # type: ignore[arg-type]
+        ex_name = str(ex["name"])
+        if ex_name not in seen_ex:
+            seen_ex.add(ex_name)
+            exclusions.append(dict(ex))
+
+    manifest_doc: dict[str, object] = {
+        "schema_version": "1.1",
+        "organization": str(args.org),
+        "connect_profile": {
+            "client": client,
+            "robot": robot,
+            "environment": env_key,
+            "airgapped": airgapped,
+            "vault_opt_in": vault_enabled,
+        },
+        "hardware_safety_boundary": {
+            "statement": SAFETY_BOUNDARY_STATEMENT,
+            "iso_13850_hardwired_estop_required": True,
+            "iso_13849_safety_relay_required": True,
+            "software_hold_is_not_estop": True,
+        },
+        "embodiments": {
+            emb_name: {
+                "hal_driver": str(robot_meta["hal_driver"]),
+                "dof": int(base_preset["dof"]),
+                "starting_trust_level": TrustLevel.L0_OBSERVE.name,
+                "workspace_box_m": base_preset["workspace_box_m"],
+                "exclusion_boxes_m": exclusions,
+                "max_tcp_velocity_mps": max_vel,
+                "max_contact_force_n": max_force,
+                "min_bus_voltage_v": float(base_preset["min_bus_voltage_v"]),
+                "max_temp_c": float(base_preset["max_temp_c"]),
+                "max_joint_drift_rad": float(base_preset["max_joint_drift_rad"]),
+                "max_tcp_drift_mm": float(base_preset["max_tcp_drift_mm"]),
+                "end_effector": build_end_effector_dict(
+                    str(robot_meta["hand_family"]),
+                    persona=str(robot_meta["persona"]),
+                ),
+            }
+        },
+    }
+
+    manifest_path = root / "ROBOT.md"
+    manifest_path.write_text(yaml.safe_dump(manifest_doc, sort_keys=False), encoding="utf-8")
+
+    cfg = GateConfig(
+        embodiment=emb_name,
+        require_signed_manifest=True,
+        signing_kid=f"connect-{robot}-1",
+    )
+    priv = root / str(cfg.private_key_path)
+    pub = root / str(cfg.public_key_path)
+    generate_ed25519_keypair(priv, pub)
+    sign_manifest(manifest_path, priv, cfg.signing_kid)
+    cfg.save(root / "gate.yaml")
+
+    manifest = load_manifest(manifest_path)
+    emb = manifest.get_embodiment(emb_name)
+    StaticBaselineProvider().read_snapshot(emb).save(root / cfg.hardware_profile_path)
+
+    env_doc = build_envelope_doc(
+        machine_id=emb.name,
+        workspace_min=emb.workspace.bmin,
+        workspace_max=emb.workspace.bmax,
+        exclusions=[(ex.name, ex.bmin, ex.bmax) for ex in emb.exclusions],
+        max_tcp_velocity_mps=emb.max_tcp_velocity_mps,
+        max_contact_force_n=emb.max_contact_force_n,
+        frame="base_link",
+    )
+    env_ok, env_note = validate_envelope_doc(env_doc)
+    if not env_ok:
+        raise RuntimeError(f"Generated Envelope 0.2 failed validation: {env_note}")
+    signed_env, _ = sign_envelope_doc(env_doc, priv)
+    envelope_path = root / "envelope.json"
+    envelope_path.write_text(json.dumps(signed_env, indent=2) + "\n", encoding="utf-8")
+
+    # Initialize Trust Ladder explicitly in L0_OBSERVE
+    TrustLadder(state_path=root / ".robot-gate" / "trust_ladder.json").get(emb_name)
+
+    # Run offline sim-only pre-flight check to latch initial Ed25519 receipt
+    receipt = run_gate_check(root, cfg, sim_only=True)
+
+    # Emit ROS 2 launch bundle for ROS 2 / arm targets
+    ros2_stack = robot_meta["ros2_stack"]
+    ros2_files: dict[str, str] | None = None
+    if ros2_stack is not None:
+        ros2_bundle = generate_ros2_launch_bundle(
+            root,
+            root / "ros2",
+            embodiment=emb_name,
+            stack=str(ros2_stack),
+            frame_id="base_link",
+        )
+        ros2_files = dict(ros2_bundle["files"])
+
+    # Emit tailored AI client config
+    config_filename, config_text = _render_connect_client_config(
+        client=client,
+        workspace_dir=root,
+        embodiment=emb_name,
+        robot_label=str(robot_meta["label"]),
+        env_label=str(env_meta["label"]),
+        airgapped=airgapped,
+        vault_enabled=vault_enabled,
+    )
+    config_path = root / config_filename
+    config_path.write_text(config_text, encoding="utf-8")
+
+    # Emit executable connect-graft.sh with strict shlex.quote escaping
+    script_text = _render_connect_script(
+        client=client,
+        robot=robot,
+        env_key=env_key,
+        workspace_dir=root,
+        embodiment=emb_name,
+        ros2_stack=str(ros2_stack) if ros2_stack is not None else None,
+        config_filename=config_filename,
+        airgapped=airgapped,
+        vault_enabled=vault_enabled,
+    )
+    script_path = root / "connect-graft.sh"
+    script_path.write_text(script_text, encoding="utf-8")
+    script_path.chmod(script_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    # Emit plain-English FIRST_PROMPT.md
+    prompt_text = _render_first_prompt(
+        client_label=client_meta["label"],
+        robot_label=str(robot_meta["label"]),
+        env_label=str(env_meta["label"]),
+        embodiment=emb_name,
+        workspace_dir=root,
+        airgapped=airgapped,
+        vault_enabled=vault_enabled,
+    )
+    prompt_path = root / "FIRST_PROMPT.md"
+    prompt_path.write_text(prompt_text, encoding="utf-8")
+
+    payload: dict[str, object] = {
+        "ok": bool(receipt.sim_only_passed),
+        "client": client,
+        "client_label": client_meta["label"],
+        "robot": robot,
+        "robot_label": str(robot_meta["label"]),
+        "embodiment": emb_name,
+        "environment": env_key,
+        "environment_label": str(env_meta["label"]),
+        "starting_trust_level": TrustLevel.L0_OBSERVE.name,
+        "airgapped": airgapped,
+        "vault_enabled": vault_enabled,
+        "workspace": str(root),
+        "gate_check_passed": receipt.passed,
+        "gate_check_sim_only_passed": receipt.sim_only_passed,
+        "files": {
+            "connect_script": str(script_path),
+            "client_config": str(config_path),
+            "manifest": str(manifest_path),
+            "envelope": str(envelope_path),
+            "first_prompt": str(prompt_path),
+            "ros2_bundle": ros2_files,
+        },
+        "safety_boundary": SAFETY_BOUNDARY_STATEMENT,
+    }
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        gate_state = (
+            "PASS"
+            if receipt.passed
+            else ("SIM_OK (Stage 2 NOT_MEASURED)" if receipt.sim_only_passed else "FAIL")
+        )
+        print(
+            f"Generated Graft Connect Kit ({client_meta['label']} -> {robot_meta['label']} / {env_meta['label']})"
+        )
+        print(f"  Workspace     : {root}  (Trust: L0_OBSERVE · 0% motion)")
+        print(f"  Mode          : {'ITAR / Air-Gapped LAN (zero cloud/vault)' if airgapped else ('Cloudflare Fleet Vault opt-in' if vault_enabled else '100% Offline Local Core')}")
+        print(f"  Connect script: {script_path} (executable)")
+        print(f"  Client config : {config_path}")
+        print(f"  ROBOT.md      : {manifest_path} (Ed25519 signed · gate={gate_state})")
+        if ros2_files:
+            print(f"  ROS 2 bundle  : {root / 'ros2'}")
+        print(f"  First prompt  : {prompt_path}")
+        print(f"  Safety        : {SAFETY_BOUNDARY_STATEMENT}")
+    return 0 if receipt.sim_only_passed else 1
+
+
+def _fetch_local_json(url: str, *, timeout_s: float = 2.5) -> tuple[dict[str, Any] | None, str | None]:
+    """Fetch JSON from a local robot-gate console endpoint without crashing when offline."""
+    req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                return None, f"unexpected JSON payload type from {url}"
+            return data, None
+    except urllib.error.HTTPError as exc:
+        return None, f"HTTP {exc.code} from {url}"
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        return None, f"server unreachable at {url} ({exc})"
+    except json.JSONDecodeError as exc:
+        return None, f"malformed JSON from {url}: {exc}"
+
+
+def _cmd_interop_status(args: argparse.Namespace) -> int:
+    """Inspect live `:8785/v1/interop/status` or emit an offline local interop summary."""
+    root = Path(args.dir).resolve()
+    base_url = str(args.url or f"http://127.0.0.1:{DEFAULT_CONSOLE_PORT}").rstrip("/")
+    endpoint = f"{base_url}/v1/interop/status"
+
+    live_data, err = _fetch_local_json(endpoint)
+    if live_data is not None:
+        payload: dict[str, Any] = dict(live_data)
+        payload["online"] = True
+        payload["source"] = "live_server"
+        payload["url"] = endpoint
+        payload["workspace"] = str(root)
+        payload.setdefault("iso_13850_safety_boundary", ISO_13850_INTEROP_SAFETY_BOUNDARY)
+    else:
+        follower_id = "local_cell"
+        audit_path = root / ".robot-gate" / "audit_log.jsonl"
+        gate_yaml = root / "gate.yaml"
+        if gate_yaml.is_file():
+            try:
+                cfg = GateConfig.load(gate_yaml)
+                follower_id = cfg.embodiment
+                audit_path = root / cfg.audit_path
+            except Exception:
+                pass
+        recent_receipts: list[dict[str, Any]] = []
+        if audit_path.is_file():
+            try:
+                for line in audit_path.read_text(encoding="utf-8").splitlines()[-100:]:
+                    if not line.strip():
+                        continue
+                    rec = json.loads(line)
+                    if rec.get("event") == "delegation.evaluated":
+                        det = rec.get("details") or {}
+                        recent_receipts.append(
+                            {
+                                "receipt_id": det.get("receipt_id", ""),
+                                "parent_robot_id": det.get("parent_robot_id", ""),
+                                "follower_id": det.get("follower_id", follower_id),
+                                "action": det.get("action", ""),
+                                "decision": rec.get("decision", ""),
+                                "reason_code": det.get("reason_code", ""),
+                                "evaluated_at_utc": rec.get("ts", ""),
+                            }
+                        )
+            except Exception:
+                recent_receipts = []
+
+        lease_snap = ZoneLeaseManager().snapshot()
+        offline_peers_map, offline_peer_errors = load_trusted_peers_file(
+            root / ".robot-gate" / TRUSTED_PEERS_FILENAME,
+            base_dir=root,
+        )
+        offline_peers_list = [p.to_dict() for p in offline_peers_map.values()]
+        offline_active = sum(1 for p in offline_peers_map.values() if not p.revoked)
+        offline_revoked = sum(1 for p in offline_peers_map.values() if p.revoked)
+        payload = {
+            "ok": True,
+            "online": False,
+            "source": "offline_local",
+            "url": endpoint,
+            "offline_reason": err,
+            "workspace": str(root),
+            "follower_id": follower_id,
+            "follower_key_id": "offline",
+            "trusted_peers_count": len(offline_peers_list),
+            "active_peers_count": offline_active,
+            "revoked_peers_count": offline_revoked,
+            "trusted_peers": offline_peers_list,
+            "trusted_peer_load_errors": offline_peer_errors,
+            "demoted_leaders": {},
+            "recent_receipts": recent_receipts[-20:],
+            "zone_leases": lease_snap,
+            "iso_13850_safety_boundary": ISO_13850_INTEROP_SAFETY_BOUNDARY,
+        }
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    mode_tag = _c("LIVE", "32;1") if payload.get("online") else _c("OFFLINE (LOCAL SUMMARY)", "33;1")
+    print(f"robot-gate interop status [{mode_tag}]")
+    print(f"  Follower      : {payload.get('follower_id', 'local_cell')} (key={payload.get('follower_key_id', 'n/a')})")
+    if payload.get("online"):
+        print(f"  Endpoint      : {endpoint}")
+    else:
+        print(f"  Workspace     : {root} (server stopped / unreachable at {base_url})")
+
+    peers = payload.get("trusted_peers") or []
+    print(
+        f"  Trusted Peers : {payload.get('trusted_peers_count', len(peers))} total "
+        f"({payload.get('active_peers_count', 0)} active, {payload.get('revoked_peers_count', 0)} revoked)"
+    )
+    for peer in peers:
+        p_state = "REVOKED" if peer.get("revoked") else "ACTIVE"
+        acts = ", ".join(peer.get("allowed_actions") or []) or "(none)"
+        print(f"    - {peer.get('peer_id')} [{p_state}] key={peer.get('key_id')} actions={acts}")
+
+    demoted = payload.get("demoted_leaders") or {}
+    if demoted:
+        print("  Demoted Leaders: " + ", ".join(f"{k} ({v})" for k, v in sorted(demoted.items())))
+
+    zl = payload.get("zone_leases") or {}
+    zones = zl.get("zones") or {}
+    print(
+        f"  Zone Leases   : {zl.get('active_lease_count', 0)} active / "
+        f"{zl.get('declared_zone_count', len(zones))} declared "
+        f"(default={zl.get('fail_closed_default', 'KEEP_OUT')}, clock={zl.get('clock', 'monotonic')})"
+    )
+    if zones:
+        for zid, zinfo in sorted(zones.items()):
+            if zinfo.get("status") == "HELD":
+                print(
+                    f"    - {zid}: HELD by {zinfo.get('holder_robot_id')} "
+                    f"({zinfo.get('remaining_ms', 0)}ms / {zinfo.get('ttl_ms', 0)}ms remaining)"
+                )
+            else:
+                rev = zinfo.get("last_revocation_reason")
+                suffix = f" (last={rev})" if rev else ""
+                print(f"    - {zid}: KEEP-OUT (FAIL-CLOSED){suffix}")
+    else:
+        print("    - (no shared zones declared — all shared zones default to KEEP-OUT (FAIL-CLOSED))")
+
+    receipts = payload.get("recent_receipts") or []
+    print(f"  Causal Receipts: {len(receipts)} recent")
+    for rec in receipts[-8:]:
+        print(
+            f"    - {rec.get('parent_robot_id', '?')} -> {rec.get('decision', '?')} · "
+            f"{rec.get('reason_code', '?')} · action={rec.get('action', '?')}"
+        )
+
+    print(f"  Safety Boundary (ISO 10218-2 / ISO 13850 · 0 PL/SIL): {payload['iso_13850_safety_boundary']}")
+    return 0
+
+
+def _cmd_interop_add_peer(args: argparse.Namespace) -> int:
+    """Register or update a validated Ed25519 peer in `.robot-gate/trusted_peers.json`."""
+    root = Path(args.dir).resolve()
+    peers_file = root / ".robot-gate" / TRUSTED_PEERS_FILENAME
+
+    def _fail(msg: str) -> int:
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": msg,
+                        "iso_13850_safety_boundary": ISO_13850_INTEROP_SAFETY_BOUNDARY,
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 2
+
+    pubkey_pem: str | None = None
+    if args.pubkey_file and args.pubkey_pem:
+        return _fail("pass either --pubkey-file or --pubkey-pem, not both")
+    if args.pubkey_file:
+        pub_path = Path(args.pubkey_file).expanduser()
+        if not pub_path.is_file():
+            return _fail(f"public key file not found: {pub_path}")
+        try:
+            pubkey_pem = pub_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            return _fail(f"failed to read public key file {pub_path}: {exc}")
+    elif args.pubkey_pem:
+        pubkey_pem = str(args.pubkey_pem)
+    else:
+        return _fail("one of --pubkey-file or --pubkey-pem is required")
+
+    scopes: list[str] | None = None
+    if args.scopes:
+        parsed_scopes: list[str] = []
+        for item in args.scopes:
+            for part in str(item).split(","):
+                cleaned = part.strip()
+                if cleaned:
+                    parsed_scopes.append(cleaned)
+        scopes = parsed_scopes
+
+    raw_entry: dict[str, Any] = {
+        "peer_id": args.peer_id,
+        "key_id": args.key_id or "",
+        "role": args.role,
+        "public_key_pem": pubkey_pem,
+        "max_trust_level": args.max_trust_level,
+        "revoked": bool(args.revoked),
+    }
+    if scopes is not None:
+        raw_entry["allowed_actions"] = scopes
+
+    try:
+        peer = parse_trusted_peer(
+            raw_entry,
+            default_actions=DEFAULT_TRUSTED_PEER_ACTIONS,
+            base_dir=root,
+        )
+        saved_path, all_peers = upsert_trusted_peer_file(peers_file, peer, base_dir=root)
+    except Exception as exc:
+        return _fail(str(exc))
+
+    payload = {
+        "ok": True,
+        "peer": peer.to_dict(),
+        "trusted_peers_path": str(saved_path),
+        "trusted_peers_count": len(all_peers),
+        "iso_13850_safety_boundary": ISO_13850_INTEROP_SAFETY_BOUNDARY,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"Registered trusted peer '{peer.peer_id}' (role={peer.role}) -> {saved_path}")
+        print(f"  Key ID  : {peer.key_id or '(any matching Ed25519 key_id)'}")
+        print(f"  Scopes  : {', '.join(peer.allowed_actions) or '(none)'}")
+        print(f"  Peers   : {len(all_peers)} total in {saved_path.name}")
+    return 0
+
+
+def _cmd_interop_verify_chain(args: argparse.Namespace) -> int:
+    """Run offline dual-signed cross-robot `verify_causal_chain()` (exit 0 valid / 1 invalid)."""
+    def _fail(msg: str) -> int:
+        out = {
+            "valid": False,
+            "proposals_checked": 0,
+            "receipts_checked": 0,
+            "verified_links": [],
+            "errors": [msg],
+            "iso_13850_safety_boundary": ISO_13850_INTEROP_SAFETY_BOUNDARY,
+        }
+        if args.json:
+            print(json.dumps(out, indent=2))
+        else:
+            print(f"INVALID/TAMPERED: {msg}", file=sys.stderr)
+        return 1
+
+    try:
+        raw_proposals = json.loads(Path(args.proposals).read_text(encoding="utf-8"))
+        raw_receipts = json.loads(Path(args.receipts).read_text(encoding="utf-8"))
+        raw_keys = json.loads(Path(args.keys).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return _fail(f"failed to load causal chain input files: {exc}")
+
+    if isinstance(raw_proposals, dict):
+        if isinstance(raw_proposals.get("proposals"), list):
+            proposals = raw_proposals["proposals"]
+        elif "proposal_id" in raw_proposals:
+            proposals = [raw_proposals]
+        else:
+            return _fail("proposals JSON must be a list of IntentProposal objects (or {'proposals': [...]})")
+    elif isinstance(raw_proposals, list):
+        proposals = raw_proposals
+    else:
+        return _fail("proposals JSON must be a list of IntentProposal objects")
+
+    if isinstance(raw_receipts, dict):
+        if isinstance(raw_receipts.get("receipts"), list):
+            receipts = raw_receipts["receipts"]
+        elif isinstance(raw_receipts.get("recent_receipts"), list):
+            receipts = raw_receipts["recent_receipts"]
+        elif "receipt_id" in raw_receipts:
+            receipts = [raw_receipts]
+        else:
+            return _fail("receipts JSON must be a list of CausalReceipt objects (or {'receipts': [...]})")
+    elif isinstance(raw_receipts, list):
+        receipts = raw_receipts
+    else:
+        return _fail("receipts JSON must be a list of CausalReceipt objects")
+
+    if isinstance(raw_keys, dict):
+        if isinstance(raw_keys.get("peer_public_keys"), dict):
+            keys_raw = raw_keys["peer_public_keys"]
+        elif isinstance(raw_keys.get("keys"), dict):
+            keys_raw = raw_keys["keys"]
+        else:
+            keys_raw = raw_keys
+        keys = {str(k): str(v) for k, v in keys_raw.items()}
+    else:
+        return _fail("keys JSON must be a JSON object mapping robot_id (or robot_id:key_id) -> Ed25519 public PEM")
+
+    res = verify_causal_chain(proposals, receipts, keys)
+
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif res["valid"]:
+        print(
+            f"VALID: {len(res['verified_links'])} causal link(s) verified "
+            f"({res['proposals_checked']} proposal(s), {res['receipts_checked']} receipt(s))"
+        )
+        for link in res["verified_links"]:
+            print(
+                f"  - {link.get('parent_robot_id')} -> {link.get('follower_id')} "
+                f"[{link.get('decision')} · {link.get('reason_code')}] "
+                f"action={link.get('action')} parent_sha256={str(link.get('parent_proposal_sha256', ''))[:16]}"
+            )
+        print(f"  Safety Boundary (ISO 10218-2 / ISO 13850 · 0 PL/SIL): {res['iso_13850_safety_boundary']}")
+    else:
+        print(
+            f"INVALID/TAMPERED: {len(res['errors'])} error(s) "
+            f"({res['proposals_checked']} proposal(s), {res['receipts_checked']} receipt(s))",
+            file=sys.stderr,
+        )
+        for err in res["errors"]:
+            print(f"  - {err}", file=sys.stderr)
+
+    return 0 if res["valid"] else 1
+
+
+def _cmd_sensors_status(args: argparse.Namespace) -> int:
+    """Inspect live `:8785/v1/sensors/fabric` or emit an offline local SensorFabric summary."""
+    root = Path(args.dir).resolve()
+    base_url = str(args.url or f"http://127.0.0.1:{DEFAULT_CONSOLE_PORT}").rstrip("/")
+    max_bytes = max(256, int(getattr(args, "max_bytes", 4096) or 4096))
+    endpoint = f"{base_url}/v1/sensors/fabric?max_bytes={max_bytes}"
+
+    live_data, err = _fetch_local_json(endpoint)
+    if live_data is not None:
+        payload: dict[str, Any] = dict(live_data)
+        ai_ctx = payload.get("ai_context") or {}
+        ai_bytes = len(json.dumps(ai_ctx, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+        payload["online"] = True
+        payload["source"] = "live_server"
+        payload["url"] = endpoint
+        payload["ai_context_bytes"] = ai_bytes
+        payload["max_bytes"] = max_bytes
+        payload.setdefault("iso_13850_safety_boundary", SENSOR_FABRIC_ISO_13850_BOUNDARY)
+    else:
+        fabric = SensorFabric()
+        manifest_path = root / "ROBOT.md"
+        if manifest_path.is_file():
+            try:
+                raw_doc = yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
+                if isinstance(raw_doc, dict) and isinstance(raw_doc.get("sensors"), list):
+                    for s_item in raw_doc["sensors"]:
+                        if isinstance(s_item, dict) and "sensor_id" in s_item and "modality" in s_item:
+                            try:
+                                fabric.register_sensor(s_item)
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+        hard_gates = fabric.evaluate_hard_gates()
+        ai_ctx = fabric.to_ai_context(max_bytes=max_bytes)
+        ai_bytes = SensorFabric._encoded_len(ai_ctx)
+        sensors = [s.to_dict() for s in fabric.list_sensors()]
+        payload = {
+            "ok": bool(hard_gates["passed"]),
+            "online": False,
+            "source": "offline_local",
+            "url": endpoint,
+            "offline_reason": err,
+            "workspace": str(root),
+            "registered_sensors_count": len(sensors),
+            "sensors": sensors,
+            "manifest_sha256": hard_gates["manifest_sha256"],
+            "hard_gates": hard_gates,
+            "ai_context": ai_ctx,
+            "ai_context_bytes": ai_bytes,
+            "max_bytes": max_bytes,
+            "iso_13850_safety_boundary": SENSOR_FABRIC_ISO_13850_BOUNDARY,
+        }
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    hg = payload.get("hard_gates") or {}
+    gate_passed = bool(hg.get("passed", payload.get("ok", False)))
+    gate_label = _c("ALLOW", "32;1") if gate_passed else _c("DENY", "31;1")
+    mode_tag = _c("LIVE", "32;1") if payload.get("online") else _c("OFFLINE (LOCAL SUMMARY)", "33;1")
+
+    print(f"robot-gate sensors status [{mode_tag}]  Hard Gate: {gate_label}")
+    if payload.get("online"):
+        print(f"  Endpoint        : {endpoint}")
+    else:
+        print(f"  Workspace       : {root} (server stopped / unreachable at {base_url})")
+    print(f"  manifest_sha256 : {payload.get('manifest_sha256', '')} (EU 2023/1230 Art. 3(16))")
+    print(
+        f"  AI Context Size : {payload.get('ai_context_bytes', 0)} B / {max_bytes} B "
+        f"(graft://sensors/context · <= {max_bytes} B)"
+    )
+
+    sensors = payload.get("sensors") or []
+    ctx_sensors = (payload.get("ai_context") or {}).get("sensors") or {}
+    hard_count = sum(1 for s in sensors if s.get("criticality") == "hard_gate")
+    adv_count = sum(1 for s in sensors if s.get("criticality") == "advisory")
+    print(f"  Sensors         : {len(sensors)} registered ({hard_count} hard_gate, {adv_count} advisory)")
+    if sensors:
+        for s in sensors:
+            sid = str(s.get("sensor_id", ""))
+            cs = ctx_sensors.get(sid) or {}
+            fresh_str = "STALE" if cs.get("stale", True) else "FRESH"
+            print(
+                f"    - {sid}: modality={s.get('modality')} criticality={s.get('criticality')} "
+                f"ttl={s.get('freshness_ttl_ms')}ms frame={s.get('frame_id', 'base_link')} [{fresh_str}]"
+            )
+    else:
+        print("    - (none registered — use `robot-gate sensors propose --id <id> --modality <modality>`)")
+
+    violations = hg.get("violations") or []
+    if violations:
+        print(f"  Hard-Gate Denies: {len(violations)} ({', '.join(hg.get('reason_codes') or [])})")
+        for v in violations:
+            print(f"    - [{v.get('code')}] {v.get('sensor_id')}: {v.get('message')}")
+    keepouts = hg.get("dynamic_keepouts") or []
+    if keepouts:
+        print(f"  Dynamic Keepouts: {len(keepouts)} active AABB(s)")
+    warnings = hg.get("warnings") or []
+    if warnings:
+        print(f"  Advisory Warnings: {len(warnings)}")
+
+    boundary = payload.get("iso_13850_safety_boundary")
+    boundary_stmt = boundary.get("statement") if isinstance(boundary, dict) else str(boundary)
+    print(f"  Safety Boundary (0 PL/SIL): {boundary_stmt}")
+    return 0
+
+
+def _cmd_sensors_propose(args: argparse.Namespace) -> int:
+    """Emit a ready-to-sign `ROBOT.md` `sensors:` YAML stanza with Art. 3(16) Ed25519 reminder."""
+    criticality = args.criticality
+    if not criticality:
+        criticality = "advisory" if args.modality == "vision_audio" else "hard_gate"
+    try:
+        spec = SensorSpec(
+            sensor_id=args.id,
+            modality=args.modality,
+            frame_id=args.frame,
+            freshness_ttl_ms=int(args.ttl_ms),
+            criticality=criticality,
+            calibration_sha256=str(args.calibration_sha256 or ""),
+            transport=str(args.transport or "ros2_topic"),
+        )
+    except (ValueError, TypeError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    stanza = propose_robot_md_stanza(spec)
+    reminder = (
+        "EU 2023/1230 Art. 3(16) Reminder: Adding, swapping, or recalibrating a sensor may "
+        "constitute a substantial modification. Review this stanza and re-sign ROBOT.md with "
+        "your Ed25519 key (then run `robot-gate check --dir . --sim-only`) before arming actuators."
+    )
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "sensor": spec.to_dict(),
+                    "stanza": stanza,
+                    "art_3_16_resign_reminder": reminder,
+                    "iso_13850_safety_boundary": SENSOR_FABRIC_ISO_13850_BOUNDARY,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    print(stanza, end="")
+    print(f"# Safety Boundary (0 PL/SIL): {SENSOR_FABRIC_ISO_13850_BOUNDARY['statement']}")
+    return 0
+
+
+def _cmd_registry_list(args: argparse.Namespace) -> int:
+    """List offline Physical-AI hazard advisories (bundled baseline + optional local overlay)."""
+    root = Path(args.dir).resolve()
+    try:
+        reg = HazardRegistry.load(root)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"error: failed to load hazard registry: {exc}", file=sys.stderr)
+        return 2
+
+    payload = reg.to_manifest_dict(embodiment=args.embodiment)
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(
+        f"robot-gate registry list  (offline · 0 network calls · "
+        f"{payload['count']}/{payload['total_registry_count']} advisories)"
+    )
+    print(f"  manifest_sha256 : {payload['registry_manifest_sha256']}")
+    if payload["overlay_loaded"]:
+        print(f"  overlay         : {payload['overlay_path']}")
+    if payload["embodiment_filter"]:
+        print(f"  embodiment      : {payload['embodiment_filter']}")
+    for adv in payload["advisories"]:
+        sev = str(adv["severity"]).upper()
+        sev_col = "31;1" if sev == "CRITICAL" else ("33;1" if sev == "HIGH" else "36")
+        embs = ",".join(adv["embodiments"])
+        print(
+            f"  [{_c(f'{sev:8s}', sev_col)}] {adv['advisory_id']}  "
+            f"deny={adv['deny_code']}  emb={embs}  sha256={adv['canonical_sha256'][:12]}"
+        )
+        print(f"             {adv['title']}")
+    print(f"  Safety Boundary : {ISO_13850_HAZARD_BOUNDARY}")
+    return 0
+
+
+def _cmd_registry_check(args: argparse.Namespace) -> int:
+    """Audit a local robot-gate workspace against the offline Hazard Registry."""
+    root = Path(args.dir).resolve()
+    try:
+        result = audit_cell_against_registry(root, embodiment=getattr(args, "embodiment", None))
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"error: hazard registry check failed: {exc}", file=sys.stderr)
+        return 2
+
+    failed_ci = bool(args.fail_on_critical and result.critical_exposed_count > 0)
+    payload = result.to_dict()
+    payload["fail_on_critical"] = bool(args.fail_on_critical)
+    payload["ci_passed"] = not failed_ci
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 1 if failed_ci else 0
+
+    status_tag = _c("EXPOSED (CRITICAL)", "31;1") if result.critical_exposed_count > 0 else (
+        _c("PARTIAL", "33;1") if result.exposed_count > 0 else _c("HARDENED", "32;1")
+    )
+    print(f"robot-gate registry check: {status_tag}  (embodiment={result.embodiment}, coverage={result.coverage_pct:.1f}%)")
+    print(f"  Workspace       : {result.workspace_dir}")
+    print(
+        f"  Summary         : {result.covered_count} covered, {result.exposed_count} exposed "
+        f"({result.critical_exposed_count} critical), {result.advisory_only_count} advisory-only "
+        f"of {result.applicable_count} applicable"
+    )
+    print(f"  manifest_sha256 : {result.registry_manifest_sha256}")
+    for f in result.findings:
+        if f.status == "COVERED":
+            mark = _c("COVERED      ", "32;1")
+        elif f.status == "ADVISORY_ONLY":
+            mark = _c("ADVISORY_ONLY", "36")
+        else:
+            mark = _c("EXPOSED      ", "31;1")
+        print(f"  [{mark}] {f.advisory_id} ({f.severity.upper():8s}) {f.deny_code} — {f.reason}")
+        if f.status != "COVERED":
+            print(f"                  remediation: {f.remediation_action}")
+    print(f"  Safety Boundary : {result.iso_13850_boundary}")
+    return 1 if failed_ci else 0
+
+
+def _find_workspace_public_key(root: Path) -> Path | None:
+    """Locate a workspace's Ed25519 public key (never private keys)."""
+    candidates: list[Path] = []
+    gate_yaml = root / "gate.yaml"
+    if gate_yaml.is_file():
+        try:
+            cfg = GateConfig.load(gate_yaml)
+            if cfg.public_key_path:
+                candidates.append(root / cfg.public_key_path)
+        except Exception:
+            pass
+    candidates.extend(
+        [
+            root / ".robot-gate" / "keys" / "robot_gate.pub.pem",
+            root / ".robot-gate" / "keys" / "ed25519_public.pem",
+            root / "keys" / "ed25519_public.pem",
+        ]
+    )
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                if "PRIVATE KEY" not in cand.read_text(encoding="utf-8", errors="ignore").upper():
+                    return cand.resolve()
+            except OSError:
+                continue
+    return None
+
+
+def _resolve_lineage_file(args: argparse.Namespace, fallback_near: Path | None = None) -> Path | None:
+    """Resolve explicit `--lineage-file`, `<dir>/.robot-gate/passport_lineage.json`, or nearest ancestor."""
+    explicit = getattr(args, "lineage_file", None)
+    if explicit:
+        return Path(explicit).resolve()
+    base_dir = Path(getattr(args, "dir", ".") or ".").resolve()
+    cand = base_dir / PASSPORT_LINEAGE_REL_PATH
+    if cand.is_file():
+        return cand
+    if fallback_near is not None:
+        cur = fallback_near.resolve()
+        if cur.is_file():
+            cur = cur.parent
+        for _ in range(4):
+            probe = cur / PASSPORT_LINEAGE_REL_PATH
+            if probe.is_file():
+                return probe
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+    return cand
+
+
+def _resolve_lineage_chain_for_passport(
+    passport: dict[str, Any],
+    lineage_path: Path | None,
+) -> list[dict[str, Any]]:
+    """Return ascending-sequence ancestor chain ending with `passport`."""
+    cur_sha = str(passport.get("passport_sha256") or "")
+    lineage_blk = passport.get("lineage") if isinstance(passport.get("lineage"), dict) else {}
+    cur_seq = int(lineage_blk.get("sequence_number") or 1)
+    if cur_seq <= 1 or lineage_path is None or not lineage_path.is_file():
+        return [passport]
+
+    all_passports = load_passport_lineage(lineage_path)
+    by_sha: dict[str, dict[str, Any]] = {}
+    for p in all_passports:
+        sha = str(p.get("passport_sha256") or "")
+        if sha:
+            by_sha[sha] = p
+    if cur_sha:
+        by_sha[cur_sha] = passport
+
+    # Walk backward via supersedes_passport_sha256 links
+    chain_rev: list[dict[str, Any]] = [passport]
+    visited: set[str] = {cur_sha} if cur_sha else set()
+    node = passport
+    while True:
+        lb = node.get("lineage") if isinstance(node.get("lineage"), dict) else {}
+        sup = lb.get("supersedes_passport_sha256")
+        if not sup or not isinstance(sup, str) or sup in visited:
+            break
+        parent = by_sha.get(sup)
+        if parent is None:
+            break
+        visited.add(sup)
+        chain_rev.append(parent)
+        node = parent
+
+    chain = list(reversed(chain_rev))
+    # Fallback: if supersedes walk stopped early, include any same-chain_root entries with smaller sequence_number
+    root_sha = lineage_blk.get("chain_root_sha256")
+    if len(chain) < cur_seq and isinstance(root_sha, str) and root_sha:
+        existing_shas = {str(p.get("passport_sha256") or "") for p in chain}
+        extras: list[dict[str, Any]] = []
+        for p in all_passports:
+            p_sha = str(p.get("passport_sha256") or "")
+            p_lin = p.get("lineage") if isinstance(p.get("lineage"), dict) else {}
+            p_seq = int(p_lin.get("sequence_number") or 0)
+            p_root = p_lin.get("chain_root_sha256") or p_sha
+            if p_sha and p_sha not in existing_shas and p_root == root_sha and 1 <= p_seq < cur_seq:
+                extras.append(p)
+        if extras:
+            chain = sorted(
+                [*extras, *chain],
+                key=lambda p: int((p.get("lineage") or {}).get("sequence_number") or 0),
+            )
+    return chain
+
+
+def _cmd_passport_verify_chain(args: argparse.Namespace) -> int:
+    """Offline fail-closed verification of a 10-year Annex IV passport lineage chain."""
+    lineage_path = _resolve_lineage_file(args)
+    if lineage_path is None or not lineage_path.is_file():
+        msg = f"passport lineage file not found: {lineage_path}"
+        if args.json:
+            print(json.dumps({"valid": False, "errors": [msg], "safety_boundary": SAFETY_BOUNDARY_STATEMENT}, indent=2))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 2
+
+    try:
+        raw = json.loads(lineage_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        msg = f"cannot read passport lineage {lineage_path}: {exc}"
+        if args.json:
+            print(json.dumps({"valid": False, "errors": [msg], "safety_boundary": SAFETY_BOUNDARY_STATEMENT}, indent=2))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 2
+
+    if isinstance(raw, dict) and isinstance(raw.get("passports"), list):
+        passports = [p for p in raw["passports"] if isinstance(p, dict)]
+    elif isinstance(raw, list):
+        passports = [p for p in raw if isinstance(p, dict)]
+    else:
+        msg = f"passport lineage {lineage_path} must be a JSON array or object with 'passports' list"
+        if args.json:
+            print(json.dumps({"valid": False, "errors": [msg], "safety_boundary": SAFETY_BOUNDARY_STATEMENT}, indent=2))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 2
+
+    key: Any = args.key
+    key_source: str | None = None
+    if key is None:
+        ws_pub = _find_workspace_public_key(Path(args.dir).resolve())
+        if ws_pub is not None:
+            key = ws_pub
+            key_source = str(ws_pub)
+    if key is None and getattr(args, "check_log", False) and passports:
+        # Resolve signer keys from the signer directory across all kids in the chain
+        dir_ring: dict[str, dict[str, str]] = {}
+        domains: set[str] = set()
+        for p in passports:
+            for sig in p.get("signature") or []:
+                kid = sig.get("kid") if isinstance(sig, dict) else None
+                if not kid or kid in dir_ring:
+                    continue
+                try:
+                    st, body = lookup_signer(str(kid), api=args.signers_api)
+                except (OSError, ValueError):
+                    continue
+                if st == 200:
+                    pubs = [
+                        e for e in (body.get("published_by") or [])
+                        if e.get("still_published") and key_valid_at(e, p.get("issued_at_utc"))
+                    ]
+                    if pubs:
+                        dir_ring[pubs[0]["kid"]] = pubs[0]["public_jwk"]
+                        domains.update(e["domain"] for e in pubs if e.get("domain"))
+        if dir_ring:
+            key = dir_ring
+            key_source = ", ".join(sorted(domains))
+
+    if key is None:
+        result: dict[str, Any] = {
+            "valid": False,
+            "length": len(passports),
+            "chain_root_sha256": None,
+            "head_passport_sha256": None,
+            "head_sequence_number": None,
+            "retention_years": None,
+            "verified_passports": 0,
+            "errors": [
+                "no Ed25519 public verification key provided (pass --key or run inside a signed workspace)"
+            ],
+            "warnings": [],
+        }
+    else:
+        result = verify_passport_lineage(passports, key, require_signatures=True)
+
+    log_checks: list[dict[str, Any]] = []
+    if getattr(args, "check_log", False):
+        for p in passports:
+            sha = str(p.get("passport_sha256") or "")
+            seq = (p.get("lineage") or {}).get("sequence_number") if isinstance(p.get("lineage"), dict) else None
+            if not sha:
+                log_checks.append({"sequence_number": seq, "passport_sha256": None, "found": False, "error": "missing passport_sha256"})
+                continue
+            try:
+                st, body = lookup_passport_in_log(sha, api=args.api)
+                if st == 200 and body.get("found"):
+                    e = body.get("entry") or {}
+                    log_checks.append({
+                        "sequence_number": seq,
+                        "passport_sha256": sha,
+                        "found": True,
+                        "log_index": e.get("log_index"),
+                        "logged_at": e.get("logged_at"),
+                        "replaced_by": body.get("replaced_by"),
+                    })
+                elif st == 200:
+                    log_checks.append({"sequence_number": seq, "passport_sha256": sha, "found": False, "error": None})
+                else:
+                    err_msg = (body.get("errors") or [f"HTTP {st}"])[0]
+                    log_checks.append({"sequence_number": seq, "passport_sha256": sha, "found": False, "error": str(err_msg)})
+            except OSError as exc:
+                log_checks.append({"sequence_number": seq, "passport_sha256": sha, "found": False, "error": str(exc)})
+        result["log_checks"] = log_checks
+        result["log_all_found"] = bool(log_checks) and all(c.get("found") for c in log_checks)
+
+    result["lineage_file"] = str(lineage_path)
+    result["key_source"] = key_source
+    result["safety_boundary"] = SAFETY_BOUNDARY_STATEMENT
+
+    if args.json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        ok = bool(result.get("valid"))
+        print(
+            f"robot-gate passport verify-chain: {'PASS' if ok else 'FAIL'}  "
+            f"({result.get('verified_passports', 0)}/{result.get('length', 0)} revisions verified)"
+        )
+        print(f"  lineage_file        : {lineage_path}")
+        if key_source:
+            print(f"  key_source          : {key_source}")
+        print(f"  chain_root_sha256   : {result.get('chain_root_sha256')}")
+        print(f"  head_passport_sha256: {result.get('head_passport_sha256')}")
+        print(f"  head_sequence_number: {result.get('head_sequence_number')}")
+        print(f"  retention_years     : {result.get('retention_years')}")
+        for e in result.get("errors") or []:
+            print(f"  error: {e}")
+        for w in result.get("warnings") or []:
+            print(f"  note: {w}")
+        if log_checks:
+            for c in log_checks:
+                if c.get("found"):
+                    print(f"  public log rev #{c.get('sequence_number')}: entry {c.get('log_index')} ({c.get('logged_at')})")
+                elif c.get("error"):
+                    print(f"  public log rev #{c.get('sequence_number')}: lookup failed ({c.get('error')})")
+                else:
+                    print(f"  public log rev #{c.get('sequence_number')}: not logged")
+        print(f"  Safety Boundary     : {SAFETY_BOUNDARY_STATEMENT}")
+    return 0 if result.get("valid") else 1
+
+
+def _cmd_passport_verify(args: argparse.Namespace) -> int:
+    """Check one GRAFT_CELL_PASSPORT.json offline: hash, boundary, lineage fields and signature."""
+    path = Path(args.passport)
+    try:
+        passport = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"error: cannot read passport {path}: {exc}", file=sys.stderr)
+        return 2
+    if not isinstance(passport, dict):
+        print("error: passport must be a JSON object", file=sys.stderr)
+        return 2
+    key = args.key
+    key_source = None
+    if key is None and getattr(args, "check_log", False):
+        kids = [s.get("kid") for s in passport.get("signature") or [] if isinstance(s, dict) and s.get("kid")]
+        for kid in kids:
+            try:
+                st, body = lookup_signer(str(kid), api=args.signers_api)
+            except (OSError, ValueError):
+                continue
+            issued = passport.get("issued_at_utc")
+            pubs = [p for p in (body.get("published_by") or []) if p.get("still_published") and key_valid_at(p, issued)] if st == 200 else []
+            if pubs:
+                key = {p["kid"]: p["public_jwk"] for p in pubs[:1]}
+                key_source = ", ".join(sorted({p["domain"] for p in pubs}))
+                break
+    try:
+        result = verify_cell_passport(passport, key, require_signature=key is not None)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if key is None and result.get("valid"):
+        result = {**result, "valid": False}
+        result.setdefault("warnings", []).append(
+            "signature not checked: pass --key with the signer's public key (PEM, JWK or keyring JSON)"
+        )
+    if args.json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        ok = bool(result.get("valid"))
+        print(f"robot-gate passport verify: {'PASS' if ok else 'FAIL'}  ({path.name})")
+        print(f"  passport_id     : {result.get('passport_id')}")
+        print(f"  passport_sha256 : {result.get('passport_sha256')}")
+        print(f"  sequence_number : {result.get('sequence_number')}")
+        print(f"  signed          : {result.get('signed')}   signature_verified: {result.get('signature_verified')}")
+        if key_source:
+            print(f"  key from        : {key_source} (its /.well-known/rcan-keys.json, via the signer directory)")
+        xc = result.get("rust_cross_check")
+        if xc == "agreed":
+            print("  second check    : graft-verify (Rust) agrees on the hash and signature")
+        elif xc == "disagreed":
+            print("  second check    : graft-verify (Rust) DISAGREES; see the errors below")
+        cell = passport.get("cell") or {}
+        integ = passport.get("integrator") or {}
+        print(f"  cell            : {cell.get('organization')} / {cell.get('embodiment')} ({cell.get('trust_level')})")
+        if integ.get("partner_org"):
+            print(f"  commissioned by : {integ.get('partner_org')} {integ.get('commissioning_date') or ''}".rstrip())
+        for e in result.get("errors") or []:
+            print(f"  error: {e}")
+        for w in result.get("warnings") or []:
+            print(f"  note: {w}")
+        if getattr(args, "check_log", False) and passport.get("passport_sha256"):
+            try:
+                st, body = lookup_passport_in_log(str(passport["passport_sha256"]), api=args.api)
+                if st == 200 and body.get("found"):
+                    e = body["entry"]
+                    print(f"  public log      : entry {e['log_index']}, first logged {e['logged_at']}")
+                    if body.get("replaced_by"):
+                        print(f"  note: a newer passport replaces this one (log entry {body['replaced_by']['log_index']})")
+                elif st == 200:
+                    print("  public log      : not logged")
+                else:
+                    print(f"  public log      : lookup failed ({(body.get('errors') or [st])[0]})")
+            except OSError as exc:
+                print(f"  public log      : could not reach the log ({exc})")
+            sig_kids = [s.get("kid") for s in passport.get("signature") or [] if isinstance(s, dict) and s.get("kid")]
+            for kid in sig_kids:
+                try:
+                    sst, sbody = lookup_signer(str(kid), api=args.signers_api)
+                except (OSError, ValueError) as exc:
+                    print(f"  signer key      : could not reach the signer directory ({exc})")
+                    continue
+                pubs = (sbody.get("published_by") or []) if sst == 200 else []
+                if pubs:
+                    for p in pubs:
+                        state = "publishes it" if p.get("still_published") else "no longer publishes it"
+                        when = "valid when this passport was signed" if key_valid_at(p, passport.get("issued_at_utc")) else "NOT valid when this passport was signed"
+                        print(f"  signer key      : {p['domain']} {state} (says it is {p.get('organization_claimed') or 'unnamed'}); {when}")
+                        if p.get("revoked_at"):
+                            print(f"  note: {p['domain']} revoked this key at {p['revoked_at']}")
+                else:
+                    print("  signer key      : no website in the signer directory publishes this key")
+        print("  A pass means the file is unchanged and signed by this key. It does not mean the cell is safe;")
+        print("  the software is not an emergency stop and carries no PL or SIL rating.")
+    return 0 if result.get("valid") else 1
+
+
+def _integrator_from_args(args: argparse.Namespace) -> dict[str, Any] | None:
+    org = (getattr(args, "integrator", None) or "").strip()
+    if not org:
+        if any(getattr(args, k, None) for k in ("engineer", "commissioned", "partner_id")):
+            raise SystemExit("error: --engineer, --commissioned and --partner-id need --integrator")
+        return None
+    date = (getattr(args, "commissioned", None) or time.strftime("%Y-%m-%d")).strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+        raise SystemExit("error: --commissioned must be YYYY-MM-DD")
+    return {
+        "partner_org": org,
+        "partner_id": (getattr(args, "partner_id", None) or None),
+        "commissioning_engineer": (getattr(args, "engineer", None) or None),
+        "commissioning_date": date,
+    }
+
+
+def _cmd_passport_handover(args: argparse.Namespace) -> int:
+    """Build the folder an integrator gives the end customer: pack, passport, public key, log entry, note."""
+    import shutil
+    import zipfile
+
+    pack = Path(args.pack)
+    key = Path(args.key)
+    if not pack.is_file() or not key.is_file():
+        print(f"error: need an existing --pack zip and --key file ({pack}, {key})", file=sys.stderr)
+        return 2
+    if "PRIVATE KEY" in key.read_text(encoding="utf-8", errors="ignore"):
+        print("error: --key is a private key. Give the PUBLIC key; never hand over a private key.", file=sys.stderr)
+        return 2
+    try:
+        with zipfile.ZipFile(pack) as zf:
+            passport = json.loads(zf.read(PASSPORT_FILENAME).decode("utf-8"))
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile) as exc:
+        print(f"error: no readable {PASSPORT_FILENAME} in {pack}: {exc}", file=sys.stderr)
+        return 2
+    pv = verify_cell_passport(passport, key, require_signature=True)
+    packv = verify_compliance_pack(pack)
+    if not pv.get("valid") or not packv.valid:
+        for e in (pv.get("errors") or []) + list(packv.errors):
+            print(f"error: {e}", file=sys.stderr)
+        print("error: the pack or passport does not verify with this key; nothing was built", file=sys.stderr)
+        return 1
+    if not (passport.get("integrator") or {}).get("partner_org"):
+        print("note: this passport does not name an integrator. Rebuild the pack with --integrator to put your name on it.")
+
+    entry = None
+    public_url = None
+    ancestors_logged = 0
+    if args.log or args.publish or getattr(args, "with_lineage", False):
+        try:
+            if getattr(args, "with_lineage", False):
+                lineage_path = _resolve_lineage_file(args, fallback_near=pack)
+                chain = _resolve_lineage_chain_for_passport(passport, lineage_path)
+                lin_res = submit_lineage_to_log(
+                    chain,
+                    key,
+                    api=args.api,
+                    publish_head=bool(args.publish),
+                    passports_api=args.passports_api,
+                )
+                status = int(lin_res.get("status", 0))
+                body = lin_res
+                ancestors_logged = int(lin_res.get("ancestors_logged", 0))
+            elif args.publish:
+                status, body = publish_passport(passport, key, api=args.passports_api)
+            else:
+                status, body = submit_passport_to_log(passport, key, api=args.api)
+        except (OSError, ValueError) as exc:
+            print(f"error: could not log the passport: {exc}", file=sys.stderr)
+            return 2
+        if status not in (200, 201) or not body.get("ok"):
+            for e in body.get("errors") or [f"HTTP {status}"]:
+                print(f"error: public log refused it: {e}", file=sys.stderr)
+            return 1
+        entry = body["entry"]
+        public_url = body.get("url")
+
+    out = Path(args.out) if args.out else Path.cwd() / f"handover-{passport.get('passport_id', 'cell')}"
+    if out.exists() and any(out.iterdir()):
+        print(f"error: {out} exists and is not empty", file=sys.stderr)
+        return 2
+    out.mkdir(parents=True, exist_ok=True)
+    key_name = "signer.pub.pem" if key.suffix.lower() == ".pem" else key.name
+    shutil.copy2(pack, out / pack.name)
+    shutil.copy2(key, out / key_name)
+    (out / PASSPORT_FILENAME).write_text(json.dumps(passport, indent=2) + "\n", encoding="utf-8")
+    if entry:
+        (out / "GRAFT_CELL_PASSPORT.log-entry.json").write_text(json.dumps(entry, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    (out / VERIFY_OFFLINE_FILENAME).write_text(
+        render_verify_offline_card(passport, zip_filename=pack.name, key_filename=key_name, log_entry=entry, public_url=public_url), encoding="utf-8"
+    )
+    zip_path = out.with_suffix(".zip")
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for f in sorted(out.iterdir()):
+            zf.write(f, arcname=f"{out.name}/{f.name}")
+    kids = [s.get("kid") for s in passport.get("signature") or [] if isinstance(s, dict)]
+    print(f"robot-gate passport handover: built {out} and {zip_path.name}")
+    for f in sorted(out.iterdir()):
+        print(f"  {f.name}")
+    if entry:
+        print(f"  public log: entry {entry['log_index']} ({entry['logged_at']})")
+    if ancestors_logged > 0:
+        print(f"  lineage   : anchored {ancestors_logged} prior revision(s) in ascending order before head")
+    if public_url:
+        print(f"  published : {public_url}  (send this link to your customer)")
+    print(f"  Tell your customer the key id by another route (your website, or a separate email): {', '.join(kids)}")
+    return 0
+
+
+def _cmd_passport_signer_file(args: argparse.Namespace) -> int:
+    """Write the RCAN key set to publish at https://<domain>/.well-known/rcan-keys.json."""
+    try:
+        doc = build_signer_file([Path(k) for k in args.private_key], domain=args.domain, organization=args.org, valid_days=args.valid_days)
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    text = json.dumps(doc, indent=2) + "\n"
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+        dom = _normalize_signer_domain(args.domain)
+        print(f"wrote {args.out} (an RCAN key set: public keys, validity times and proofs only)")
+        print(f"Publish it at https://{dom}/.well-known/rcan-keys.json (merge the keys in if you already publish one), then run:")
+        print(f"  uvx robot-gate passport register-domain {dom}")
+        print(f"Keys expire after {args.valid_days} days (RCAN). Passports signed before then stay checkable; make a new key before expiry.")
+    else:
+        print(text, end="")
+    return 0
+
+
+def _cmd_passport_register_domain(args: argparse.Namespace) -> int:
+    """Ask graftrobotics.ai to fetch and record the domain's rcan-keys.json."""
+    try:
+        status, body = register_signer_domain(args.domain, api=args.signers_api)
+    except OSError as exc:
+        print(f"error: could not reach the signer directory: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps({"status": status, **body}, indent=2, sort_keys=True))
+    if status != 200 or not body.get("ok"):
+        if not args.json:
+            for e in body.get("errors") or [f"HTTP {status}"]:
+                print(f"error: {e}", file=sys.stderr)
+        return 1
+    if not args.json:
+        print(f"robot-gate passport register-domain: {body['domain']} is in the signer directory")
+        for k in body.get("keys") or []:
+            state = "published" if k.get("still_published") else "no longer published"
+            print(f"  {k['kid']}  {state}, first seen {k['first_seen']}")
+    return 0
+
+
+def _cmd_passport_unpublish(args: argparse.Namespace) -> int:
+    """Take a published passport down, signed with the passport's private key."""
+    try:
+        passport = json.loads(Path(args.passport).read_text(encoding="utf-8"))
+        status, body = unpublish_passport(str(passport.get("passport_sha256", "")), args.private_key, api=args.passports_api)
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if status != 200 or not body.get("ok"):
+        for e in body.get("errors") or [f"HTTP {status}"]:
+            print(f"error: {e}", file=sys.stderr)
+        return 1
+    print("robot-gate passport unpublish: the passport page now says it was unpublished. Its public log entry (hash only) stays.")
+    return 0
+
+
+def _cmd_passport_log(args: argparse.Namespace) -> int:
+    """Add a signed passport's hash to the public log and save the entry next to the passport."""
+    path = Path(args.passport)
+    try:
+        passport = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"error: cannot read passport {path}: {exc}", file=sys.stderr)
+        return 2
+    local = verify_cell_passport(passport, args.key, require_signature=True)
+    if not local.get("valid"):
+        for e in local.get("errors") or []:
+            print(f"error: {e}", file=sys.stderr)
+        print("error: passport does not verify locally; nothing was sent", file=sys.stderr)
+        return 1
+    ancestors_logged = 0
+    try:
+        if getattr(args, "with_lineage", False):
+            lineage_path = _resolve_lineage_file(args, fallback_near=path)
+            chain = _resolve_lineage_chain_for_passport(passport, lineage_path)
+            lin_res = submit_lineage_to_log(
+                chain,
+                args.key,
+                api=args.api,
+                publish_head=bool(getattr(args, "publish", False)),
+                passports_api=args.passports_api,
+            )
+            status = int(lin_res.get("status", 0))
+            body = lin_res
+            ancestors_logged = int(lin_res.get("ancestors_logged", 0))
+        elif getattr(args, "publish", False):
+            status, body = publish_passport(passport, args.key, api=args.passports_api)
+        else:
+            status, body = submit_passport_to_log(passport, args.key, api=args.api)
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps({"status": status, **body}, indent=2, sort_keys=True))
+    if status not in (200, 201) or not body.get("ok"):
+        if not args.json:
+            for e in body.get("errors") or [f"HTTP {status}"]:
+                print(f"error: {e}", file=sys.stderr)
+        return 1
+    entry = body["entry"]
+    out = Path(args.out) if args.out else path.with_name(path.stem + ".log-entry.json")
+    out.write_text(json.dumps(entry, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if not args.json:
+        word = "already in" if body.get("already_logged") else "added to"
+        print(f"robot-gate passport log: {word} the public log as entry {entry['log_index']} ({entry['logged_at']})")
+        if ancestors_logged > 0:
+            print(f"  lineage    : anchored {ancestors_logged} prior revision(s) in ascending order before head")
+        print(f"  entry_hash : {entry['entry_hash']}")
+        print(f"  saved      : {out}  (keep it; it is your copy of the log entry)")
+        if body.get("url"):
+            print(f"  published  : {body['url']}  (anyone with the link can see this passport)")
+            print("  Sent: the passport and your public key. It is now public; `robot-gate passport unpublish` takes it down.")
+        else:
+            print("  Sent: the passport and your public key. Kept by the log: its hash, key id, revision links and time.")
+    return 0
+
+
+def _cmd_registry_sync(args: argparse.Namespace) -> int:
+    """Opt-in sync of signed hazard advisories from a remote registry URL into local overlay."""
+    import inspect
+
+    from . import hazard_registry as _hr
+
+    sync_fn = getattr(_hr, "sync_registry_from_url", None)
+    if sync_fn is None:
+        msg = "sync_registry_from_url is not available in robot_gate.hazard_registry"
+        if args.json:
+            print(json.dumps({"ok": False, "error": msg}, indent=2))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 2
+
+    root = Path(args.dir).resolve()
+    out_path = Path(args.out).resolve() if getattr(args, "out", None) else (root / _hr.DEFAULT_OVERLAY_RELPATH)
+    url = str(args.url).strip()
+
+    sig = inspect.signature(sync_fn)
+    kwargs: dict[str, Any] = {}
+    if "url" in sig.parameters:
+        kwargs["url"] = url
+    if "out_path" in sig.parameters:
+        kwargs["out_path"] = out_path
+    elif "overlay_path" in sig.parameters:
+        kwargs["overlay_path"] = out_path
+    elif "workspace_dir" in sig.parameters:
+        kwargs["workspace_dir"] = root
+    if getattr(args, "key", None):
+        if "public_key_pem" in sig.parameters:
+            kwargs["public_key_pem"] = Path(args.key).resolve()
+        elif "public_key" in sig.parameters:
+            kwargs["public_key"] = Path(args.key).resolve()
+
+    try:
+        if not kwargs:
+            res = sync_fn(url, out_path)
+        else:
+            res = sync_fn(**kwargs)
+    except (OSError, ValueError, RuntimeError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"error: registry sync failed: {exc}", file=sys.stderr)
+        return 1
+
+    payload = res.to_dict() if hasattr(res, "to_dict") else (dict(res) if isinstance(res, dict) else {"ok": True, "result": res})
+    ok = bool(payload.get("ok", True))
+    if args.json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print(f"robot-gate registry sync: {'OK' if ok else 'FAIL'}  ({url} -> {out_path})")
+        if payload.get("count") is not None:
+            print(f"  advisories      : {payload['count']}")
+        if payload.get("registry_manifest_sha256"):
+            print(f"  manifest_sha256 : {payload['registry_manifest_sha256']}")
+        print(f"  Safety Boundary : {ISO_13850_HAZARD_BOUNDARY}")
+    return 0 if ok else 1
+
+
+def _cmd_registry_submit_anon(args: argparse.Namespace) -> int:
+    """Opt-in submission of a scrubbed zero-PII hazard advisory draft (`graft.hazard_advisory_draft/0.1`)."""
+    import inspect
+
+    from . import hazard_registry as _hr
+
+    submit_fn = getattr(_hr, "submit_anonymized_draft", None)
+    if submit_fn is None:
+        msg = "submit_anonymized_draft is not available in robot_gate.hazard_registry"
+        if args.json:
+            print(json.dumps({"ok": False, "error": msg}, indent=2))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 2
+
+    in_path = Path(args.input).resolve()
+    try:
+        draft = json.loads(in_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        msg = f"unable to read --input {in_path}: {exc}"
+        if args.json:
+            print(json.dumps({"ok": False, "error": msg}, indent=2))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 2
+    if not isinstance(draft, dict):
+        msg = f"--input {in_path} must contain a JSON object"
+        if args.json:
+            print(json.dumps({"ok": False, "error": msg}, indent=2))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 2
+
+    url = str(args.url).strip()
+    sig = inspect.signature(submit_fn)
+    try:
+        if "url" in sig.parameters:
+            res = submit_fn(draft, url=url)
+        else:
+            res = submit_fn(draft, url)
+    except (OSError, ValueError, RuntimeError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"error: registry submit-anon failed: {exc}", file=sys.stderr)
+        return 1
+
+    if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], int) and isinstance(res[1], dict):
+        status, body = res
+        payload = {"status": status, **body}
+        ok = status in (200, 201) and bool(body.get("ok", True))
+    else:
+        payload = res.to_dict() if hasattr(res, "to_dict") else (dict(res) if isinstance(res, dict) else {"ok": True, "result": res})
+        ok = bool(payload.get("ok", True))
+
+    if args.json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print(f"robot-gate registry submit-anon: {'OK' if ok else 'FAIL'}  ({in_path.name} -> {url})")
+        if payload.get("draft_id"):
+            print(f"  draft_id        : {payload['draft_id']}")
+        print(f"  Safety Boundary : {ISO_13850_HAZARD_BOUNDARY}")
+    return 0 if ok else 1
+
+
+def _cmd_registry_export_anon(args: argparse.Namespace) -> int:
+    """Export a zero-IP / zero-PII anonymized advisory draft (`graft.hazard_advisory_draft/0.1`)."""
+    raw_incident: dict[str, Any] = {}
+    if args.input:
+        in_path = Path(args.input).resolve()
+        try:
+            loaded = json.loads(in_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            if args.json:
+                print(json.dumps({"ok": False, "error": f"unable to read --input {in_path}: {exc}"}, indent=2))
+            else:
+                print(f"error: unable to read --input {in_path}: {exc}", file=sys.stderr)
+            return 2
+        if not isinstance(loaded, dict):
+            msg = f"--input {in_path} must contain a JSON object"
+            if args.json:
+                print(json.dumps({"ok": False, "error": msg}, indent=2))
+            else:
+                print(f"error: {msg}", file=sys.stderr)
+            return 2
+        raw_incident = loaded
+
+    try:
+        draft = anonymize_incident_to_advisory(
+            raw_incident,
+            deny_code=args.deny_code,
+            embodiment=args.embodiment,
+            modality=getattr(args, "modality", None),
+            severity=getattr(args, "severity", None),
+        )
+    except ValueError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    out_path: Path | None = None
+    if args.out:
+        out_path = Path(args.out).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(draft, indent=2) + "\n", encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(draft, indent=2))
+        return 0
+
+    print(f"Exported anonymized hazard advisory draft: {draft['draft_id']} ({draft['schema']})")
+    print(f"  Embodiment      : {draft['embodiment_family']}")
+    print(f"  Deny Code       : {draft['deny_code']}  (severity={draft['severity']}, modality={draft['modality']})")
+    print(f"  Failure Class   : {draft['failure_class']}")
+    print(f"  PII Stripped    : {', '.join(draft['pii_fields_stripped']) or '(none)'}")
+    print(f"  canonical_sha256: {draft['canonical_sha256']}")
+    if out_path is not None:
+        print(f"  Output File     : {out_path}")
+    print(f"  Notice          : {draft['opt_in_notice']}")
+    print(f"  Safety Boundary : {draft['iso_13850_boundary']}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    epilog = (
+        "Command Groups (Non-Breaking Subcommands):\n"
+        "  Core Cell            : init, check, why, serve, demo, snapshot, onboard, install-hook, install-systemd\n"
+        "  Evidence & Compliance: compliance-pack, passport, registry, verify-audit, verify-report, vault\n"
+        "  Integrations         : connect, mcp, mcp-config, ros2-bridge, devices, interop, sensors\n"
+        "  Labs                 : packs, set, plan\n"
+        "\n"
+        "Workflow Tracks (Offline by Default · 0 Phone-Home):\n"
+        "  1. Quickstart & Local Cell Console\n"
+        "       robot-gate demo --ros2                        <10s zero-ROS UR5e boundary + compliance demo\n"
+        "       robot-gate init --preset ur5e --sign          Scaffold Ed25519-signed ROBOT.md & gate.yaml\n"
+        f"       robot-gate serve --dir . --port {DEFAULT_CONSOLE_PORT} --open   Launch local Graft Cell Console in browser\n"
+        "\n"
+        "  2. AI / MCP & ROS 2 Runtime Integration\n"
+        "       robot-gate connect --client claude --robot ur5e --env industrial\n"
+        "       robot-gate mcp --dir .                        Start stdio MCP safety server for AI clients\n"
+        "       robot-gate ros2-bridge --dir . --mode shadow  ROS 2 / MoveIt 2 pre-flight boundary node\n"
+        "\n"
+        "  3. Audit, Compliance & Opt-In Fleet Vault (Passports & Hazard Registry)\n"
+        "       robot-gate check --dir . --sim-only           Run 4-stage deterministic pre-flight gate\n"
+        "       robot-gate compliance-pack --dir .            Generate ISO 10218:2025 / EU 2023/1230 ZIP\n"
+        "       robot-gate passport verify-chain --dir .      Offline-verify 10-year Annex IV passport chain\n"
+        "       robot-gate registry check --dir .             Offline-audit cell against Hazard Registry\n"
+        "       robot-gate vault status                       Opt-in Fleet Vault (0 network without key)\n"
+        "\n"
+        "Safety Boundary: Software pre-flight gate only — paired with hardwired ISO 13850 E-stops (0 PL/SIL credit)."
+    )
+    parser = argparse.ArgumentParser(
+        prog="robot-gate",
+        description="Deterministic on-robot deployment harness and change-triggered regression gate.",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("-v", "--version", action="version", version=f"robot-gate {__version__}")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_init = sub.add_parser("init", help="Initialize ROBOT.md, gate.yaml, keys, and baseline profile")
+    p_init.add_argument("--dir", default=".", help="Target workspace directory")
+    p_init.add_argument("--preset", choices=sorted(PRESET_EMBODIMENTS), default="so-arm101")
+    p_init.add_argument("--org", default="Graft Robotics")
+    p_init.add_argument("--kid", default="local-dev-1")
+    p_init.add_argument("--sign", action="store_true", help="Generate Ed25519 keypair and sign ROBOT.md")
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing ROBOT.md")
+    p_init.set_defaults(func=_cmd_init)
+
+    p_conn = sub.add_parser(
+        "connect",
+        help="Generate MCP/ROS 2 client integration kit (connect-graft.sh, AI client config, signed ROBOT.md, ROS 2 bundle, FIRST_PROMPT.md)",
+    )
+    p_conn.add_argument(
+        "--client",
+        choices=list(_CONNECT_CLIENTS.keys()),
+        default="claude",
+        help="Target AI brain / MCP client",
+    )
+    p_conn.add_argument(
+        "--robot",
+        choices=list(_CONNECT_ROBOTS.keys()),
+        default="ur5e",
+        help="Target robot embodiment",
+    )
+    p_conn.add_argument(
+        "--env",
+        choices=list(_CONNECT_ENVIRONMENTS.keys()),
+        default="industrial",
+        help="Target environment & safety guardrail profile",
+    )
+    p_conn.add_argument("--out", default="./graft-connect-cell", help="Output directory for the generated connect kit")
+    p_conn.add_argument("--org", default="Graft Robotics Shop", help="Organization or shop name")
+    p_conn.add_argument("--vault", action="store_true", help="Include opt-in Cloudflare D1 Fleet Vault push step")
+    p_conn.add_argument(
+        "--airgapped",
+        action="store_true",
+        help="ITAR/EAR 100% air-gapped LAN mode (prohibits cloud LLMs & disables Vault)",
+    )
+    p_conn.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_conn.set_defaults(func=_cmd_connect)
+
+    p_onb = sub.add_parser(
+        "onboard",
+        help="Guided offline self-serve cell onboarding wizard (ROBOT.md v1.1 + LLM coach + L0 self-test)",
+    )
+    p_onb.add_argument("--persona", choices=list(PERSONA_CHOICES), default=None, help="Cell persona profile")
+    p_onb.add_argument("--mode", choices=list(MODE_CHOICES), default=None, help="Setup depth: quick or advanced")
+    p_onb.add_argument("--quick", action="store_true", help="Shorthand for --mode quick")
+    p_onb.add_argument("--advanced", action="store_true", help="Shorthand for --mode advanced")
+    p_onb.add_argument("--out", default="./graft-cell", help="Output directory for generated cell folder")
+    p_onb.add_argument("--org", default=None, help="Shop or organization name")
+    p_onb.add_argument("--robot-name", default=None, help="Robot / cell identifier")
+    p_onb.add_argument(
+        "--hand-family",
+        choices=list(HAND_FAMILY_CHOICES),
+        default=None,
+        help="6-family Hand HAL end-effector type",
+    )
+    p_onb.add_argument(
+        "--ai-tier",
+        choices=list(AI_TIER_CHOICES),
+        default=None,
+        help="Preferred AI coach runtime for photo-guided cell setup",
+    )
+    p_onb.add_argument(
+        "--non-interactive",
+        action="store_true",
+        help="Skip interactive prompts and use flags + conservative defaults",
+    )
+    p_onb.add_argument(
+        "--probe-hardware",
+        action="store_true",
+        help="Run strictly read-only device discovery via device_discovery.py (never commands motion)",
+    )
+    p_onb.add_argument(
+        "--with-ros2",
+        action="store_true",
+        help="Also generate ROS 2 pre-flight launch bundle (`ros2/graft_ros2_gate.launch.py` & `ros2/graft_ros2_params.yaml`)",
+    )
+    p_onb.add_argument("--json", action="store_true", help="Output structured onboarding & self-test JSON")
+    p_onb.set_defaults(func=_cmd_onboard)
+
+    p_snap = sub.add_parser("snapshot", help="Capture hardware telemetry snapshot and optional MJCF patch")
+    p_snap.add_argument("--dir", default=".")
+    p_snap.add_argument("--live", action="store_true", help="Read live telemetry from SO-ARM101 serial bus")
+    p_snap.add_argument("--port", default="/dev/ttyACM0")
+    p_snap.add_argument("--baud", type=int, default=1_000_000)
+    p_snap.add_argument("--mjcf-in", help="Optional input MuJoCo MJCF XML to patch with measured dynamics")
+    p_snap.add_argument("--mjcf-out", help="Output path for patched MuJoCo MJCF XML")
+    p_snap.set_defaults(func=_cmd_snapshot)
+
+    p_chk = sub.add_parser("check", help="Run 4-stage deterministic gate and emit signed gate_receipt.json")
+    p_chk.add_argument("--dir", default=".")
+    p_chk.add_argument("--sim-only", action="store_true", help="Skip live bus probe; validate baseline & sim")
+    p_chk.add_argument("--live", action="store_true", help="Probe live hardware bus for calibration drift")
+    p_chk.add_argument("--port", default="/dev/ttyACM0")
+    p_chk.add_argument("--baud", type=int, default=1_000_000)
+    p_chk.add_argument("--json", action="store_true", help="Output full JSON receipt")
+    p_chk.set_defaults(func=_cmd_check)
+
+    p_why = sub.add_parser("why", help="Explain latest gate receipt failures and changed files")
+    p_why.add_argument("--dir", default=".")
+    p_why.set_defaults(func=_cmd_why)
+
+    p_aud = sub.add_parser("verify-audit", help="Verify offline SHA-256 hash-chained audit ledger")
+    p_aud.add_argument("--dir", default=".")
+    p_aud.set_defaults(func=_cmd_verify_audit)
+
+    p_rep = sub.add_parser(
+        "verify-report",
+        help="Verify a signed bounded-embodiment test run directory using bounded_embodiment.report.verify",
+    )
+    p_rep.add_argument("--run-dir", required=True, help="Path to bounded-embodiment run directory")
+    p_rep.add_argument("--key", help="Public Ed25519 PEM or lab keyring JSON")
+    p_rep.add_argument("--json", action="store_true", help="Output verification result as JSON")
+    p_rep.set_defaults(func=_cmd_verify_report)
+
+    p_hook = sub.add_parser("install-hook", help="Install local git pre-commit hook (no cloud CI needed)")
+    p_hook.add_argument("--dir", default=".")
+    p_hook.set_defaults(func=_cmd_install_hook)
+
+    p_sysd = sub.add_parser(
+        "install-systemd",
+        help="Generate a clean parameterized systemd unit file for on-robot deployment",
+    )
+    p_sysd.add_argument("--dir", required=True, help="Target robot-gate workspace directory")
+    p_sysd.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_CONSOLE_PORT,
+        help=f"Local listen port (default: {DEFAULT_CONSOLE_PORT})",
+    )
+    p_sysd.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_sysd.add_argument("--user", default=None, help="Optional Linux service user (e.g. robot)")
+    p_sysd.add_argument("--out", default=None, help="Write unit file to PATH (prints to stdout if omitted)")
+    p_sysd.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_sysd.set_defaults(func=_cmd_install_systemd)
+
+    p_srv = sub.add_parser("serve", help="Run offline on-robot FastAPI harness + Graft Cell Console")
+    p_srv.add_argument("--dir", default=".")
+    p_srv.add_argument("--host", default="127.0.0.1")
+    p_srv.add_argument("--port", type=int, default=DEFAULT_CONSOLE_PORT)
+    p_srv.add_argument(
+        "--watchdog-url",
+        default=None,
+        help="Optional Rust graft-watchdog URL (overrides GRAFT_WATCHDOG_URL; auto-enables background heartbeat pusher)",
+    )
+    p_srv.add_argument(
+        "--no-watchdog-pusher",
+        action="store_true",
+        help="Disable automatic WatchdogHeartbeatPusher even when GRAFT_WATCHDOG_URL is configured",
+    )
+    p_srv.add_argument(
+        "--open",
+        action="store_true",
+        help="Open the local Graft Cell Console in your default browser after startup",
+    )
+    p_srv.set_defaults(func=_cmd_serve)
+
+    p_demo = sub.add_parser(
+        "demo",
+        help="Initialize a signed cell, run gate, and open Graft Cell Console (or `--ros2` zero-ROS demo)",
+    )
+    p_demo.add_argument(
+        "--dir",
+        default=None,
+        help="Target workspace directory (defaults to ./graft-demo with --ros2, or ./.robot-gate-demo otherwise)",
+    )
+    p_demo.add_argument(
+        "--tmp",
+        action="store_true",
+        help="Use an ephemeral temporary directory in /tmp instead of ./graft-demo (for `--ros2`)",
+    )
+    p_demo.add_argument("--preset", choices=sorted(PRESET_EMBODIMENTS), default="fairino-fr5")
+    p_demo.add_argument("--host", default="127.0.0.1")
+    p_demo.add_argument("--port", type=int, default=DEFAULT_CONSOLE_PORT)
+    p_demo.add_argument(
+        "--open",
+        action="store_true",
+        help="Open the local Graft Cell Console in your default browser after startup",
+    )
+    p_demo.add_argument(
+        "--ros2",
+        action="store_true",
+        help="Run <10s zero-ROS-install UR5e ROS 2 boundary + compliance pack demo (no server/hardware needed)",
+    )
+    p_demo.add_argument(
+        "--serve",
+        action="store_true",
+        help="After `--ros2` demo completes, launch the local Graft Cell Console on that workspace",
+    )
+    p_demo.add_argument("--json", action="store_true", help="Output structured JSON (for `--ros2` demo)")
+    p_demo.set_defaults(func=_cmd_demo)
+
+    p_mcp = sub.add_parser("mcp", help="Run zero-dependency MCP stdio server for Claude / Gemini / Codex")
+    p_mcp.add_argument("--dir", default=".")
+    p_mcp.set_defaults(func=_cmd_mcp)
+
+    p_mcp_cfg = sub.add_parser("mcp-config", help="Print drop-in MCP JSON config for Claude Code / Antigravity")
+    p_mcp_cfg.add_argument("--dir", default=".")
+    p_mcp_cfg.set_defaults(func=_cmd_mcp_config)
+
+    p_packs = sub.add_parser("packs", help="List or install vertical Job Skill Packs matched to robot + job")
+    packs_sub = p_packs.add_subparsers(dest="packs_cmd", required=True)
+    p_pl = packs_sub.add_parser("list", help="List available Skill Packs")
+    p_pl.add_argument("--robot", default=None, help="Filter by robot (e.g. ur5e, asimov-1, so-arm101)")
+    p_pl.add_argument("--job", default=None, help="Filter by job (e.g. cnc, logistics, kitting, agriculture)")
+    p_pl.add_argument("--json", action="store_true")
+    p_pl.set_defaults(func=_cmd_packs_list)
+
+    p_pi = packs_sub.add_parser("install", help="Scaffold a robot workspace from a vertical Skill Pack")
+    p_pi.add_argument("pack_id", choices=sorted(SKILL_PACK_CATALOG))
+    p_pi.add_argument("--dir", required=True, help="Target workspace directory")
+    p_pi.add_argument("--org", default="Graft Robotics Shop")
+    p_pi.add_argument("--sign", action="store_true", default=True, help="Sign ROBOT.md with Ed25519")
+    p_pi.add_argument("--json", action="store_true")
+    p_pi.set_defaults(func=_cmd_packs_install)
+
+    p_dev = sub.add_parser("devices", help="Discover local and LAN devices (Wi-Fi, webcams, audio, LiDAR, buses)")
+    dev_sub = p_dev.add_subparsers(dest="dev_cmd", required=True)
+    p_ds = dev_sub.add_parser("scan", help="Scan authorized local hardware and LAN mDNS/neighbor devices")
+    p_ds.add_argument("--local-only", action="store_true")
+    p_ds.add_argument("--lan-only", action="store_true")
+    p_ds.add_argument("--json", action="store_true")
+    p_ds.set_defaults(func=_cmd_devices_scan)
+
+    p_set = sub.add_parser(
+        "set",
+        help="Safe L0_OBSERVE rehearsal & Rust graft-core + Hand HAL verification for RoboCurve SET tasks",
+    )
+    p_set.add_argument(
+        "--arm",
+        choices=list(ARM_SETUPS.keys()),
+        default="so_arm101_home",
+        help="Portable arm preset to verify against",
+    )
+    p_set.add_argument(
+        "--task",
+        choices=[*SET_TASK_ORDER, "all"],
+        default="all",
+        help="RoboCurve SET task to verify (or 'all' for all 6 tasks)",
+    )
+    p_set.add_argument(
+        "--export-bundle",
+        default=None,
+        help="Optional file path to export an RFC 8785 SHA-256 signed portable SET bundle JSON",
+    )
+    p_set.add_argument("--json", action="store_true", help="Output structured verification JSON")
+    p_set.set_defaults(func=_cmd_set)
+
+    p_plan = sub.add_parser(
+        "plan",
+        help="Deterministic Shop Swarm & CapEx ROI planner (bottlenecks, utilization, payback, recommendations)",
+    )
+    p_plan.add_argument(
+        "--acquired",
+        default="",
+        help="Comma-separated owned shop assets and/or baseline CNC machines (e.g. haas_vf2,auto_vise)",
+    )
+    p_plan.add_argument(
+        "--budget",
+        type=float,
+        default=None,
+        help="Optional maximum CapEx budget in USD for --recommend filtering",
+    )
+    p_plan.add_argument(
+        "--hourly-rate",
+        type=float,
+        default=110.0,
+        help="CNC shop spindle billing rate in USD/hour (default: 110.0)",
+    )
+    p_plan.add_argument(
+        "--shifts",
+        type=float,
+        default=2.0,
+        help="Target shifts per day, 0 < shifts <= 3.0 (default: 2.0)",
+    )
+    p_plan.add_argument(
+        "--recommend",
+        action="store_true",
+        help="Rank highest-ROI next acquisitions within --budget and detect prerequisite unlocks",
+    )
+    p_plan.add_argument("--json", action="store_true", help="Output structured planner JSON")
+    p_plan.set_defaults(func=_cmd_plan)
+
+    p_ros2 = sub.add_parser(
+        "ros2-bridge",
+        help="Generate ROS 2 launch bundles or run the ROS 2 pre-flight boundary interceptor node",
+    )
+    p_ros2.add_argument("--dir", default=".", help="Workspace containing ROBOT.md, gate.yaml, and .robot-gate/")
+    p_ros2.add_argument(
+        "--generate-bundle",
+        "--emit-launch",
+        dest="generate_bundle",
+        default=None,
+        metavar="OUT_DIR",
+        help="Emit graft_ros2_gate.launch.py, graft_ros2_params.yaml, and README_ROS2.md into OUT_DIR",
+    )
+    p_ros2.add_argument(
+        "--stack",
+        choices=["moveit2", "ur", "fr5", "xarm"],
+        default="moveit2",
+        help="Target ROS 2 robot stack remapping preset (default: moveit2)",
+    )
+    p_ros2.add_argument("--embodiment", default=None, help="Embodiment name declared in ROBOT.md")
+    p_ros2.add_argument("--frame-id", default=None, help="Expected base reference frame_id (bundle default: base_link)")
+    p_ros2.add_argument("--node-name", default="graft_ros2_gate", help="ROS 2 node name (default: graft_ros2_gate)")
+    p_ros2.add_argument(
+        "--params",
+        "--params-file",
+        dest="params",
+        default=None,
+        help="Optional path to graft_ros2_params.yaml",
+    )
+    p_ros2.add_argument(
+        "--mode",
+        choices=["shadow", "enforce", "live"],
+        default="shadow",
+        help="Operational mode: `shadow` (L0_OBSERVE zero physical republish) or `enforce` (Trust Ladder gated)",
+    )
+    p_ros2.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_ros2.set_defaults(func=_cmd_ros2_bridge)
+
+    p_comp = sub.add_parser(
+        "compliance-pack",
+        help="Generate or offline-verify an ISO 10218:2025 & EU 2023/1230 compliance dossier bundle",
+    )
+    p_comp.add_argument("--dir", default=".", help="Target robot-gate workspace directory")
+    p_comp.add_argument(
+        "--out",
+        default=None,
+        help="Output directory or .zip file path (default: <dir>/.robot-gate/compliance_pack)",
+    )
+    p_comp.add_argument(
+        "--zip-name",
+        default=None,
+        help=f"Override ZIP filename (default: {DEFAULT_ZIP_FILENAME})",
+    )
+    p_comp.add_argument("--org", default=None, help="Organization name override for the compliance dossier")
+    p_comp.add_argument("--embodiment", default=None, help="Embodiment name override")
+    p_comp.add_argument("--integrator", default=None, help="Company that commissioned the cell; signed into the cell passport")
+    p_comp.add_argument("--engineer", default=None, help="Commissioning engineer's name (with --integrator)")
+    p_comp.add_argument("--commissioned", default=None, help="Commissioning date YYYY-MM-DD (with --integrator; default today)")
+    p_comp.add_argument("--partner-id", default=None, help="Your Graft partner id, if you have one (with --integrator)")
+    p_comp.add_argument("--rrn", default=None, help="The robot's RRF Robot Registration Number (default: `rrn` in ROBOT.md)")
+    p_comp.add_argument(
+        "--verify",
+        default=None,
+        metavar="PATH",
+        help="Offline fail-closed verification of a compliance pack ZIP or directory",
+    )
+    p_comp.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_comp.set_defaults(func=_cmd_compliance_pack)
+
+    p_vault = sub.add_parser(
+        "vault",
+        help="Opt-in Hosted Fleet Receipt Vault sync & multi-robot drift status (zero phone-home when key unset)",
+    )
+    vault_sub = p_vault.add_subparsers(dest="vault_cmd", required=True)
+
+    p_vp = vault_sub.add_parser(
+        "push",
+        help="Push latest signed gate_receipt.json to the Hosted Fleet Vault (opt-in via GRAFT_VAULT_API_KEY)",
+    )
+    p_vp.add_argument("--dir", default=".", help="Workspace directory or gate_receipt.json path")
+    p_vp.add_argument("--robot-id", default=None, help="Override robot identifier")
+    p_vp.add_argument("--cell-name", default=None, help="Optional shop/cell label")
+    p_vp.add_argument("--standard", default=None, help="Compliance standard label (default: ISO-10218:2025,EU-2023/1230)")
+    p_vp.add_argument("--vault-url", default=None, help="Override Vault API URL")
+    p_vp.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_vp.set_defaults(func=_cmd_vault_push)
+
+    p_vs = vault_sub.add_parser(
+        "status",
+        help="Fetch Hosted Fleet Vault summary, recent receipts, and active drift alerts",
+    )
+    p_vs.add_argument("--limit", type=int, default=25, help="Maximum receipts to fetch (1-100, default: 25)")
+    p_vs.add_argument("--robot-id", default=None, help="Filter by robot_id")
+    p_vs.add_argument("--vault-url", default=None, help="Override Vault API URL")
+    p_vs.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_vs.set_defaults(func=_cmd_vault_status)
+
+    p_interop = sub.add_parser(
+        "interop",
+        help="Envelope 0.3 multi-robot delegation, spatial zone leases, and offline causal-chain verification",
+    )
+    interop_sub = p_interop.add_subparsers(dest="interop_cmd", required=True)
+
+    p_is = interop_sub.add_parser(
+        "status",
+        help="Query live :8785/v1/interop/status (or offline local summary) for zone leases, trusted peers & receipts",
+    )
+    p_is.add_argument("--dir", default=".", help="Workspace directory for offline local fallback")
+    p_is.add_argument(
+        "--url",
+        default=f"http://127.0.0.1:{DEFAULT_CONSOLE_PORT}",
+        help=f"Local Cell Console base URL (default: http://127.0.0.1:{DEFAULT_CONSOLE_PORT})",
+    )
+    p_is.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_is.set_defaults(func=_cmd_interop_status)
+
+    p_ia = interop_sub.add_parser(
+        "add-peer",
+        help="Add or update a validated Ed25519 peer in `.robot-gate/trusted_peers.json` for zero-wrapper pairing",
+    )
+    p_ia.add_argument("--dir", default=".", help="Target robot-gate workspace directory (default: .)")
+    p_ia.add_argument("--peer-id", required=True, help="Peer robot identifier (e.g. ur5e_leader)")
+    p_ia.add_argument("--pubkey-file", default=None, help="Path to peer's Ed25519 public key PEM file")
+    p_ia.add_argument("--pubkey-pem", default=None, help="Inline peer Ed25519 public key PEM string")
+    p_ia.add_argument(
+        "--role",
+        choices=list(VALID_PEER_ROLES),
+        default="leader",
+        help="Peer role (leader, follower, or peer; default: leader)",
+    )
+    p_ia.add_argument(
+        "--key-id",
+        default="",
+        help="Optional Ed25519 key_id to enforce on incoming IntentProposals (empty accepts any key_id signed by this pubkey)",
+    )
+    p_ia.add_argument(
+        "--scopes",
+        nargs="+",
+        default=None,
+        help="Allowed action scopes (space- or comma-separated; defaults to bounded robot-gate actions)",
+    )
+    p_ia.add_argument(
+        "--max-trust-level",
+        default="L2_SUPERVISED_CHAIN",
+        help="Maximum trust level for delegated actions (default: L2_SUPERVISED_CHAIN)",
+    )
+    p_ia.add_argument("--revoked", action="store_true", help="Mark peer as revoked (fail-closed DENY)")
+    p_ia.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_ia.set_defaults(func=_cmd_interop_add_peer)
+
+    p_iv = interop_sub.add_parser(
+        "verify-chain",
+        help="Offline Ed25519 verification of cross-robot IntentProposal -> CausalReceipt custody chain",
+    )
+    p_iv.add_argument("--proposals", required=True, help="Path to JSON file containing leader IntentProposal(s)")
+    p_iv.add_argument("--receipts", required=True, help="Path to JSON file containing follower CausalReceipt(s)")
+    p_iv.add_argument("--keys", required=True, help="Path to JSON file mapping robot_id -> Ed25519 public key PEM")
+    p_iv.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_iv.set_defaults(func=_cmd_interop_verify_chain)
+
+    p_sensors = sub.add_parser(
+        "sensors",
+        help="Envelope 0.3 Universal Dual-Projection Sensor Fabric status and ROBOT.md stanza generator",
+    )
+    sensors_sub = p_sensors.add_subparsers(dest="sensors_cmd", required=True)
+
+    p_ss = sensors_sub.add_parser(
+        "status",
+        help="Inspect registered sensors, hard_gate vs advisory status, evaluate_hard_gates(), and AI context size",
+    )
+    p_ss.add_argument("--dir", default=".", help="Workspace directory for offline local fallback")
+    p_ss.add_argument(
+        "--url",
+        default=f"http://127.0.0.1:{DEFAULT_CONSOLE_PORT}",
+        help=f"Local Cell Console base URL (default: http://127.0.0.1:{DEFAULT_CONSOLE_PORT})",
+    )
+    p_ss.add_argument(
+        "--max-bytes",
+        type=int,
+        default=4096,
+        help="Bounded AI context max byte budget (default: 4096)",
+    )
+    p_ss.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_ss.set_defaults(func=_cmd_sensors_status)
+
+    p_sp = sensors_sub.add_parser(
+        "propose",
+        help="Emit ready-to-sign ROBOT.md sensors: YAML stanza with EU 2023/1230 Art. 3(16) Ed25519 reminder",
+    )
+    p_sp.add_argument("--id", required=True, help="Unique sensor_id (e.g. front_lidar_0)")
+    p_sp.add_argument(
+        "--modality",
+        required=True,
+        choices=list(VALID_MODALITIES),
+        help="Sensor modality adapter",
+    )
+    p_sp.add_argument(
+        "--criticality",
+        choices=list(VALID_CRITICALITIES),
+        default=None,
+        help="Gate criticality (default: advisory for vision_audio, hard_gate otherwise)",
+    )
+    p_sp.add_argument("--ttl-ms", type=int, default=500, help="Freshness TTL in milliseconds (default: 500)")
+    p_sp.add_argument("--frame", default="base_link", help="TF / coordinate frame_id (default: base_link)")
+    p_sp.add_argument("--transport", default="ros2_topic", help="Sensor transport label (default: ros2_topic)")
+    p_sp.add_argument("--calibration-sha256", default="", help="Optional calibration artifact SHA-256")
+    p_sp.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_sp.set_defaults(func=_cmd_sensors_propose)
+
+    p_reg = sub.add_parser(
+        "registry",
+        help="Offline-first Physical-AI Hazard & Boundary Signature Registry (list, check, export-anon)",
+    )
+    reg_sub = p_reg.add_subparsers(dest="registry_cmd", required=True)
+
+    p_rl = reg_sub.add_parser(
+        "list",
+        help="List bundled offline hazard advisories (+ optional .robot-gate/hazard_registry.json overlay)",
+    )
+    p_rl.add_argument("--embodiment", default=None, help="Filter advisories applicable to an embodiment (e.g. so_arm101, ur5e)")
+    p_rl.add_argument("--dir", default=".", help="Workspace directory for optional local overlay lookup (default: .)")
+    p_rl.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_rl.set_defaults(func=_cmd_registry_list)
+
+    p_rc = reg_sub.add_parser(
+        "check",
+        help="Audit a workspace's ROBOT.md and .robot-gate/ state against applicable hazard advisories",
+    )
+    p_rc.add_argument("--dir", default=".", help="Target robot-gate workspace directory (default: .)")
+    p_rc.add_argument("--embodiment", default=None, help="Override embodiment name declared in ROBOT.md")
+    p_rc.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_rc.add_argument(
+        "--fail-on-critical",
+        action="store_true",
+        help="Exit 1 if any critical hazard advisory is EXPOSED (CI gate)",
+    )
+    p_rc.set_defaults(func=_cmd_registry_check)
+
+    p_re = reg_sub.add_parser(
+        "export-anon",
+        help="Strip all customer PII/IP/paths/coordinates and export an anonymized graft.hazard_advisory_draft/0.1",
+    )
+    p_re.add_argument("--deny-code", default=None, help="Deny/reason code (e.g. ERR_SPINDLE_INTERLOCK, NON_FINITE_COMMAND)")
+    p_re.add_argument("--embodiment", default=None, help="Robot embodiment family (e.g. ur5e, so_arm101)")
+    p_re.add_argument("--modality", default=None, help="Optional sensor/runtime modality override")
+    p_re.add_argument("--severity", default=None, help="Optional severity override (critical|high|medium|low)")
+    p_re.add_argument("--input", default=None, help="Optional local raw incident JSON file to scrub")
+    p_re.add_argument("--out", default=None, help="Optional output file path for anonymized draft JSON")
+    p_re.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_re.set_defaults(func=_cmd_registry_export_anon)
+
+    p_rs = reg_sub.add_parser(
+        "sync",
+        help="Opt-in sync of signed hazard advisories from a remote registry URL into .robot-gate/hazard_registry.json",
+    )
+    p_rs.add_argument(
+        "--url",
+        default="https://graftrobotics.ai/api/hazards",
+        help="Remote signed hazard registry URL (default: https://graftrobotics.ai/api/hazards)",
+    )
+    p_rs.add_argument("--dir", default=".", help="Target robot-gate workspace directory (default: .)")
+    p_rs.add_argument("--out", default=None, help="Optional explicit overlay output path")
+    p_rs.add_argument("--key", default=None, help="Optional Ed25519 public key PEM to verify signed advisories")
+    p_rs.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_rs.set_defaults(func=_cmd_registry_sync)
+
+    p_rsub = reg_sub.add_parser(
+        "submit-anon",
+        help="Opt-in submission of a scrubbed zero-PII graft.hazard_advisory_draft/0.1 JSON file",
+    )
+    p_rsub.add_argument("--input", required=True, help="Path to scrubbed anonymized hazard draft JSON file")
+    p_rsub.add_argument(
+        "--url",
+        default="https://graftrobotics.ai/api/hazards/drafts",
+        help="Remote hazard draft intake URL (default: https://graftrobotics.ai/api/hazards/drafts)",
+    )
+    p_rsub.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_rsub.set_defaults(func=_cmd_registry_submit_anon)
+
+    p_pp = sub.add_parser("passport", help="Offline-verify a signed cell passport or 10-year Annex IV lineage chain")
+    pp_sub = p_pp.add_subparsers(dest="passport_cmd", required=True)
+    p_pv = pp_sub.add_parser("verify", help="Check a passport's hash, safety boundary, lineage fields and Ed25519 signature")
+    p_pv.add_argument("passport", help="Path to GRAFT_CELL_PASSPORT.json")
+    p_pv.add_argument("--key", default=None, help="Signer's public key: PEM file, JWK JSON or keyring JSON. Without it, --check-log takes the key from the signer directory; with neither, the result is FAIL.")
+    p_pv.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_pv.add_argument("--check-log", action="store_true", help="Also look the passport up in the public log (sends only its hash)")
+    p_pv.add_argument("--api", default=PASSPORT_LOG_API, help=argparse.SUPPRESS)
+    p_pv.add_argument("--signers-api", default=SIGNERS_API, help=argparse.SUPPRESS)
+    p_pv.set_defaults(func=_cmd_passport_verify)
+
+    p_pvc = pp_sub.add_parser(
+        "verify-chain",
+        help="Offline-verify a multi-revision 10-year EU 2023/1230 Annex IV passport lineage chain",
+    )
+    p_pvc.add_argument("--dir", default=".", help="Workspace directory containing .robot-gate/passport_lineage.json (default: .)")
+    p_pvc.add_argument("--lineage-file", default=None, help="Explicit path to passport_lineage.json (overrides --dir)")
+    p_pvc.add_argument("--key", default=None, help="Signer's public key: PEM file, JWK JSON or keyring JSON (defaults to workspace key if present)")
+    p_pvc.add_argument("--check-log", action="store_true", help="Also verify each revision in the public passport log (sends only hashes)")
+    p_pvc.add_argument("--api", default=PASSPORT_LOG_API, help=argparse.SUPPRESS)
+    p_pvc.add_argument("--signers-api", default=SIGNERS_API, help=argparse.SUPPRESS)
+    p_pvc.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_pvc.set_defaults(func=_cmd_passport_verify_chain)
+
+    p_sf = pp_sub.add_parser("signer-file", help="Make the RCAN rcan-keys.json you publish on your website so customers can find your key")
+    p_sf.add_argument("--private-key", action="append", required=True, help="Your PRIVATE signing key (PEM); used only to sign the proof. Repeat for several keys.")
+    p_sf.add_argument("--domain", required=True, help="Your website's domain, e.g. valleycobot.com")
+    p_sf.add_argument("--org", default=None, help="Your company name as you want it shown")
+    p_sf.add_argument("--out", default=None, help="Write to this file instead of printing")
+    p_sf.add_argument("--valid-days", type=int, default=365, help="Days until the key expires, at most 365 (RCAN §8.6)")
+    p_sf.set_defaults(func=_cmd_passport_signer_file)
+    p_rd = pp_sub.add_parser("register-domain", help="Add your domain to the signer directory at graftrobotics.ai")
+    p_rd.add_argument("domain", help="Domain that serves /.well-known/rcan-keys.json")
+    p_rd.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_rd.add_argument("--signers-api", default=SIGNERS_API, help=argparse.SUPPRESS)
+    p_rd.set_defaults(func=_cmd_passport_register_domain)
+    p_up = pp_sub.add_parser("unpublish", help="Take down a passport you published at graftrobotics.ai/p/<hash>")
+    p_up.add_argument("passport", help="Path to the GRAFT_CELL_PASSPORT.json you published")
+    p_up.add_argument("--private-key", required=True, help="The PRIVATE key that signed it (PEM); used only to sign the request")
+    p_up.add_argument("--passports-api", default=PASSPORTS_API, help=argparse.SUPPRESS)
+    p_up.set_defaults(func=_cmd_passport_unpublish)
+    p_pl = pp_sub.add_parser("log", help="Add a signed passport's hash to the public log at graftrobotics.ai")
+    p_pl.add_argument("passport", help="Path to GRAFT_CELL_PASSPORT.json")
+    p_pl.add_argument("--key", required=True, help="Signer's public key: PEM file, JWK JSON or keyring JSON")
+    p_pl.add_argument("--dir", default=".", help="Workspace directory for .robot-gate/passport_lineage.json lookup (with --with-lineage)")
+    p_pl.add_argument("--lineage-file", default=None, help="Explicit path to passport_lineage.json (with --with-lineage)")
+    p_pl.add_argument(
+        "--with-lineage",
+        action="store_true",
+        help="Walk .robot-gate/passport_lineage.json in ascending sequence order and log unlogged ancestors first (prevents HTTP 409)",
+    )
+    p_pl.add_argument("--out", default=None, help="Where to save the returned log entry (default: <passport>.log-entry.json)")
+    p_pl.add_argument("--api", default=PASSPORT_LOG_API, help=argparse.SUPPRESS)
+    p_pl.add_argument("--publish", action="store_true", help="Also publish the passport at graftrobotics.ai/p/<hash> so you can send a link (its contents become public)")
+    p_pl.add_argument("--passports-api", default=PASSPORTS_API, help=argparse.SUPPRESS)
+    p_pl.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_pl.set_defaults(func=_cmd_passport_log)
+    p_ph = pp_sub.add_parser("handover", help="Build the folder you give your customer: pack, passport, public key, log entry and a plain note")
+    p_ph.add_argument("--pack", required=True, help="graft-compliance-pack.zip from `robot-gate compliance-pack`")
+    p_ph.add_argument("--key", required=True, help="Your PUBLIC signing key (PEM, JWK or keyring JSON)")
+    p_ph.add_argument("--dir", default=".", help="Workspace directory for .robot-gate/passport_lineage.json lookup (with --with-lineage)")
+    p_ph.add_argument("--lineage-file", default=None, help="Explicit path to passport_lineage.json (with --with-lineage)")
+    p_ph.add_argument("--out", default=None, help="Output folder (default: ./handover-<passport id>); a .zip of it is written alongside")
+    p_ph.add_argument("--log", action="store_true", help="Also add the passport to the public log and include the entry")
+    p_ph.add_argument(
+        "--with-lineage",
+        action="store_true",
+        help="Walk .robot-gate/passport_lineage.json in ascending sequence order and log unlogged ancestors first (prevents HTTP 409)",
+    )
+    p_ph.add_argument("--api", default=PASSPORT_LOG_API, help=argparse.SUPPRESS)
+    p_ph.add_argument("--publish", action="store_true", help="Also publish the passport at graftrobotics.ai/p/<hash> and put the link in the customer's note (its contents become public)")
+    p_ph.add_argument("--passports-api", default=PASSPORTS_API, help=argparse.SUPPRESS)
+    p_ph.set_defaults(func=_cmd_passport_handover)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except FileNotFoundError as exc:
+        missing = Path(str(getattr(exc, "filename", "") or ""))
+        if missing.name == "gate.yaml":
+            folder = missing.parent
+            print(f"error: {folder} is not set up for robot-gate yet (no gate.yaml).", file=sys.stderr)
+            print(f"Run: robot-gate init --dir {folder}", file=sys.stderr)
+            print("If the folder already has a ROBOT.md (for example from robot-md), init keeps it.", file=sys.stderr)
+            return 2
+        raise
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

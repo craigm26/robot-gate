@@ -1,0 +1,27 @@
+[package]
+name = "graft-core"
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "GIL-free Rust hot-path kernel for Graft Robotics: Envelope 0.2 signed distance, 316 Hz LAN LiDAR voxel-to-OBJ mesh fusion (3.16 ms p50 on Pi 5), swept-path collision gate, and sub-millisecond stop-lane watchdog."
+
+[lib]
+name = "graft_core"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "graft-watchdog"
+path = "src/bin/graft_watchdog.rs"
+
+[features]
+default = []
+python = ["dep:pyo3"]
+
+[dependencies]
+graft-verify = { path = "../graft-verify" }
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py311"], optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

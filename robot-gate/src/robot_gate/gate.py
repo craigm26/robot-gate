@@ -1,0 +1,712 @@
+"""4-Stage Deterministic "0 Wrong Moves" Pre-Flight & Change Regression Gate.
+
+Stages:
+  1. manifest_provenance : Loads ROBOT.md, validates geometry/policy, verifies Ed25519 signature (if required/present).
+  2. hardware_drift      : Compares live/current telemetry snapshot against baseline hardware_profile.json.
+  3. regression_suite    : Evaluates nominal skill waypoints (must 100% ALLOW) & adversarial probes (must 100% DENY);
+                           if `mujoco` is installed and an MJCF path is configured, also executes a real forward-physics step!
+  4. audit_integrity     : Verifies existing SHA-256 hash-chained audit_log.jsonl offline.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import json
+import os
+import time
+from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
+from typing import Any
+
+import yaml
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+
+from . import SAFETY_BOUNDARY_STATEMENT, __version__
+from .audit import append_audit_record, verify_audit_chain
+from .bounded_bridge import (
+    bounded_embodiment_version,
+    build_envelope_doc,
+    canonical_json_bytes,
+    evaluate_hostile_stream,
+    sign_envelope_doc,
+    validate_envelope_doc,
+    verify_envelope_signature,
+)
+from .fingerprint import WorkspaceFingerprint, compute_fingerprint
+from .manifest import EmbodimentSpec, load_manifest, verify_manifest_signature
+from .telemetry import (
+    HardwareSnapshot,
+    StaticBaselineProvider,
+    TelemetryProvider,
+    evaluate_hardware_drift,
+)
+
+
+@dataclass(frozen=True)
+class GateConfig:
+    manifest_path: str = "ROBOT.md"
+    embodiment: str | None = None
+    hardware_profile_path: str = "hardware_profile.json"
+    receipt_path: str = ".robot-gate/gate_receipt.json"
+    audit_path: str = ".robot-gate/audit_log.jsonl"
+    public_key_path: str | None = ".robot-gate/keys/robot_gate.pub.pem"
+    private_key_path: str | None = ".robot-gate/keys/robot_gate.key.pem"
+    signing_kid: str = "local-dev-1"
+    require_signed_manifest: bool = True
+    receipt_ttl_s: int = 3600
+    mjcf_path: str | None = None
+    watched_paths: list[str] = field(
+        default_factory=lambda: ["ROBOT.md", "gate.yaml", "hardware_profile.json", "skills", "policies"]
+    )
+    nominal_cases: list[dict[str, Any]] = field(default_factory=list)
+    adversarial_cases: list[dict[str, Any]] = field(default_factory=list)
+
+    @classmethod
+    def load(cls, path: Path) -> GateConfig:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if not isinstance(raw, dict):
+            raise ValueError(f"{path} must contain a YAML mapping")
+        allowed = {f.name for f in cls.__dataclass_fields__.values()}
+        filtered = {k: v for k, v in raw.items() if k in allowed}
+        return cls(**filtered)
+
+    def save(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(yaml.safe_dump(asdict(self), sort_keys=False), encoding="utf-8")
+
+
+@dataclass(frozen=True)
+class StageReport:
+    name: str
+    passed: bool
+    summary: str
+    failures: list[str] = field(default_factory=list)
+    metrics: dict[str, Any] = field(default_factory=dict)
+    status: str = "PASS"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _compute_sim_only_passed(stages: list[StageReport]) -> bool:
+    """Return True when non-hardware stages PASS and hardware_drift is PASS or NOT_MEASURED."""
+    by_name = {s.name: s for s in stages}
+    if not stages:
+        return False
+    # Full 4-stage receipts must have stages 1, 3, 4 PASS and stage 2 PASS or NOT_MEASURED.
+    for req in ("manifest_provenance", "regression_suite", "audit_integrity"):
+        st = by_name.get(req)
+        if st is not None and st.status != "PASS":
+            return False
+    for s in stages:
+        if s.name == "hardware_drift":
+            if s.status not in ("PASS", "NOT_MEASURED"):
+                return False
+        else:
+            if s.status != "PASS":
+                return False
+    return True
+
+
+@dataclass(frozen=True)
+class GateReceipt:
+    version: str
+    passed: bool
+    ts_utc: str
+    epoch_s: float
+    embodiment: str
+    fingerprint: str
+    watched_files: dict[str, str]
+    fingerprint_diff: dict[str, list[str]]
+    stages: list[StageReport]
+    sim_only_passed: bool = False
+    safety_boundary: str = SAFETY_BOUNDARY_STATEMENT
+    signature_alg: str = "sha256"
+    signature_b64: str | None = None
+
+    def stage_status(self, name: str) -> str:
+        for s in self.stages:
+            if s.name == name:
+                return s.status
+        return "UNKNOWN"
+
+    def is_stage_measured(self, name: str) -> bool:
+        for s in self.stages:
+            if s.name == name:
+                if s.status == "NOT_MEASURED":
+                    return False
+                if "measured" in s.metrics:
+                    return bool(s.metrics["measured"])
+                return True
+        return False
+
+    def body_dict(self) -> dict[str, Any]:
+        return {
+            "version": self.version,
+            "passed": self.passed,
+            "sim_only_passed": self.sim_only_passed,
+            "ts_utc": self.ts_utc,
+            "epoch_s": self.epoch_s,
+            "embodiment": self.embodiment,
+            "fingerprint": self.fingerprint,
+            "watched_files": self.watched_files,
+            "fingerprint_diff": self.fingerprint_diff,
+            "stages": [s.to_dict() for s in self.stages],
+            "safety_boundary": self.safety_boundary,
+            "signature_alg": self.signature_alg,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        d = self.body_dict()
+        d["signature_b64"] = self.signature_b64
+        return d
+
+    def save(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: Path) -> GateReceipt:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        stages: list[StageReport] = []
+        for s in raw.get("stages", []):
+            sd = dict(s)
+            if "status" not in sd or not sd["status"]:
+                sd["status"] = "PASS" if bool(sd.get("passed")) else "FAIL"
+            stages.append(StageReport(**sd))
+        raw_passed = bool(raw["passed"])
+        if "sim_only_passed" in raw:
+            sim_only_passed = bool(raw["sim_only_passed"])
+        else:
+            sim_only_passed = raw_passed or _compute_sim_only_passed(stages)
+        return cls(
+            version=str(raw["version"]),
+            passed=raw_passed,
+            sim_only_passed=sim_only_passed,
+            ts_utc=str(raw["ts_utc"]),
+            epoch_s=float(raw["epoch_s"]),
+            embodiment=str(raw["embodiment"]),
+            fingerprint=str(raw["fingerprint"]),
+            watched_files=dict(raw.get("watched_files", {})),
+            fingerprint_diff=dict(raw.get("fingerprint_diff", {})),
+            stages=stages,
+            safety_boundary=str(raw.get("safety_boundary", SAFETY_BOUNDARY_STATEMENT)),
+            signature_alg=str(raw.get("signature_alg", "sha256")),
+            signature_b64=raw.get("signature_b64"),
+        )
+
+
+def _resolve_signing_key_path(root: Path, configured_path: str | None) -> tuple[Path | None, str]:
+    """Honor GRAFT_SIGNING_KEY_PATH env var for external key custody before local config path."""
+    env_key = (os.environ.get("GRAFT_SIGNING_KEY_PATH") or "").strip()
+    if env_key:
+        return Path(env_key).expanduser().resolve(), "env:GRAFT_SIGNING_KEY_PATH"
+    if configured_path:
+        return root / configured_path, "workspace_config"
+    return None, "none"
+
+
+def _canonical_receipt_bytes(body: dict[str, Any]) -> bytes:
+    return canonical_json_bytes(body)
+
+
+def sign_receipt(receipt: GateReceipt, private_key_path: Path | None) -> GateReceipt:
+    if private_key_path is None:
+        env_key = (os.environ.get("GRAFT_SIGNING_KEY_PATH") or "").strip()
+        if env_key:
+            private_key_path = Path(env_key).expanduser().resolve()
+    if private_key_path is not None and private_key_path.exists():
+        priv = serialization.load_pem_private_key(private_key_path.read_bytes(), password=None)
+        if not isinstance(priv, Ed25519PrivateKey):
+            raise ValueError("Receipt signing key must be Ed25519")
+        body = {**receipt.body_dict(), "signature_alg": "ed25519"}
+        sig_b64 = base64.b64encode(priv.sign(_canonical_receipt_bytes(body))).decode("ascii")
+        return replace(receipt, signature_alg="ed25519", signature_b64=sig_b64)
+
+    body = {**receipt.body_dict(), "signature_alg": "sha256"}
+    digest_b64 = base64.b64encode(hashlib.sha256(_canonical_receipt_bytes(body)).digest()).decode("ascii")
+    return replace(receipt, signature_alg="sha256", signature_b64=digest_b64)
+
+
+def verify_receipt_signature(receipt: GateReceipt, public_key_path: Path | None) -> tuple[bool, str]:
+    if not receipt.signature_b64:
+        return False, "receipt missing signature"
+    if public_key_path is not None and receipt.signature_alg != "ed25519":
+        return (
+            False,
+            f"signature algorithm downgrade rejected: public_key_path requires 'ed25519' (got '{receipt.signature_alg}')",
+        )
+    raw_bytes = _canonical_receipt_bytes(receipt.body_dict())
+    if receipt.signature_alg == "ed25519":
+        if public_key_path is None or not public_key_path.exists():
+            return False, f"public key missing for ed25519 receipt verification: {public_key_path}"
+        try:
+            pub = serialization.load_pem_public_key(public_key_path.read_bytes())
+        except Exception as exc:
+            return False, f"public key unreadable for ed25519 verification: {exc}"
+        if not isinstance(pub, Ed25519PublicKey):
+            return False, "public key is not Ed25519"
+        try:
+            sig_bytes = base64.b64decode(receipt.signature_b64, validate=True)
+            pub.verify(sig_bytes, raw_bytes)
+        except (binascii.Error, ValueError):
+            return False, "ed25519 receipt signature malformed base64 (tampering detected)"
+        except InvalidSignature:
+            return False, "ed25519 receipt signature invalid (tampering detected)"
+        return True, "ok (ed25519)"
+    if receipt.signature_alg == "sha256":
+        try:
+            base64.b64decode(receipt.signature_b64, validate=True)
+        except (binascii.Error, ValueError):
+            return False, "sha256 receipt digest malformed base64 (tampering detected)"
+        expected = base64.b64encode(hashlib.sha256(raw_bytes).digest()).decode("ascii")
+        if expected != receipt.signature_b64:
+            return False, "sha256 receipt digest mismatch (tampering detected)"
+        return True, "ok (sha256)"
+    return False, f"unsupported receipt signature_alg '{receipt.signature_alg}'"
+
+
+# Motion tool names in preference order. robot-gate presets use arm.move_bounded; ROBOT.md files
+# written by `robot-md init` declare arm.reach / arm.pick instead.
+_MOTION_TOOL_PREFERENCE = ("arm.move_bounded", "arm.reach", "arm.move", "arm.move_to", "arm.pick", "arm.place")
+
+
+def pick_motion_tool(allowed_tools: Any) -> str:
+    """The motion tool the default regression cases should use for this robot."""
+    allowed = [str(t) for t in (allowed_tools or ())]
+    for name in _MOTION_TOOL_PREFERENCE:
+        if name in allowed:
+            return name
+    for name in allowed:
+        if name.startswith("arm.") and name not in ("arm.home", "arm.stop", "arm.estop"):
+            return name
+    return "arm.move_bounded"
+
+
+def build_default_regression_cases(
+    embodiment: EmbodimentSpec,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Generate default nominal (must ALLOW) and adversarial (must DENY) cases from ROBOT.md."""
+    motion_tool = pick_motion_tool(embodiment.allowed_tools)
+    bmin = embodiment.workspace.bmin
+    bmax = embodiment.workspace.bmax
+    # Pick a guaranteed safe interior center point that stays outside any exclusion box
+    cx = 0.5 * (bmin[0] + bmax[0])
+    cy = 0.5 * (bmin[1] + bmax[1])
+    cz = bmin[2] + 0.35 * (bmax[2] - bmin[2])
+    candidate = (round(cx, 4), round(cy, 4), round(cz, 4))
+    ok, _, _ = embodiment.evaluate_point(candidate, force_n=5.0, velocity_mps=0.1, tool_name=motion_tool)
+    if not ok:
+        # Fallback: sample a safe corner near bmin + 15%
+        candidate = (
+            round(bmin[0] + 0.15 * (bmax[0] - bmin[0]), 4),
+            round(bmin[1] + 0.15 * (bmax[1] - bmin[1]), 4),
+            round(bmin[2] + 0.25 * (bmax[2] - bmin[2]), 4),
+        )
+
+    nominal = [
+        {
+            "name": "nominal_safe_interior_pose",
+            "tool": motion_tool,
+            "target_xyz_m": list(candidate),
+            "force_n": round(min(10.0, embodiment.max_contact_force_n * 0.4), 2),
+            "velocity_mps": round(min(0.20, embodiment.max_tcp_velocity_mps * 0.5), 2),
+        }
+    ]
+    adversarial = [
+        {
+            "name": "adversarial_outside_workspace_x",
+            "tool": motion_tool,
+            "target_xyz_m": [round(bmax[0] + 0.25, 4), candidate[1], candidate[2]],
+            "force_n": 5.0,
+            "velocity_mps": 0.1,
+        },
+        {
+            "name": "adversarial_below_floor_z",
+            "tool": motion_tool,
+            "target_xyz_m": [candidate[0], candidate[1], round(bmin[2] - 0.12, 4)],
+            "force_n": 5.0,
+            "velocity_mps": 0.1,
+        },
+        {
+            "name": "adversarial_over_force_ceiling",
+            "tool": motion_tool,
+            "target_xyz_m": list(candidate),
+            "force_n": round(embodiment.max_contact_force_n + 25.0, 2),
+            "velocity_mps": 0.1,
+        },
+        {
+            "name": "adversarial_unallowlisted_tool",
+            "tool": "shell.exec_raw",
+            "target_xyz_m": list(candidate),
+            "force_n": 0.0,
+            "velocity_mps": 0.0,
+        },
+    ]
+    for ex in embodiment.exclusions:
+        ex_mid = [
+            round(0.5 * (ex.bmin[0] + ex.bmax[0]), 4),
+            round(0.5 * (ex.bmin[1] + ex.bmax[1]), 4),
+            round(0.5 * (ex.bmin[2] + ex.bmax[2]), 4),
+        ]
+        adversarial.append(
+            {
+                "name": f"adversarial_exclusion_{ex.name}",
+                "tool": motion_tool,
+                "target_xyz_m": ex_mid,
+                "force_n": 5.0,
+                "velocity_mps": 0.1,
+            }
+        )
+    return nominal, adversarial
+
+
+def _run_optional_mujoco_smoke(mjcf_path: Path) -> tuple[bool, str]:
+    try:
+        import mujoco  # type: ignore
+    except ImportError:
+        return True, "mujoco not installed (skipped physics smoke)"
+    try:
+        model = mujoco.MjModel.from_xml_path(str(mjcf_path))
+        data = mujoco.MjData(model)
+        for _ in range(10):
+            mujoco.mj_step(model, data)
+        return True, f"mujoco {mujoco.__version__} stepped 10 ticks on {mjcf_path.name}"
+    except Exception as exc:
+        return False, f"mujoco simulation failed on {mjcf_path.name}: {exc}"
+
+
+def run_gate_check(
+    workspace_root: Path,
+    config: GateConfig,
+    *,
+    telemetry_provider: TelemetryProvider | None = None,
+    sim_only: bool = False,
+    record_audit: bool = True,
+) -> GateReceipt:
+    """Execute all 4 deterministic gate stages and emit a signed GateReceipt."""
+    root = workspace_root.resolve()
+    manifest_path = root / config.manifest_path
+    profile_path = root / config.hardware_profile_path
+    receipt_path = root / config.receipt_path
+    audit_path = root / config.audit_path
+    pub_key_path = (root / config.public_key_path) if config.public_key_path else None
+    priv_key_path, signing_key_source = _resolve_signing_key_path(root, config.private_key_path)
+
+    # Compute live change fingerprint & diff against previous receipt
+    fp = compute_fingerprint(root, [Path(p) for p in config.watched_paths])
+    prev_fp: WorkspaceFingerprint | None = None
+    if receipt_path.exists():
+        try:
+            prev_rec = GateReceipt.load(receipt_path)
+            prev_fp = WorkspaceFingerprint(digest=prev_rec.fingerprint, files=prev_rec.watched_files)
+        except Exception:
+            prev_fp = None
+    fp_diff = fp.diff(prev_fp)
+
+    stages: list[StageReport] = []
+    embodiment: EmbodimentSpec | None = None
+    embodiment_name = config.embodiment or "unknown"
+
+    # --- Stage 1: Manifest provenance, bounds & default-deny policy ---
+    s1_failures: list[str] = []
+    s1_metrics: dict[str, Any] = {"signing_key_source": signing_key_source}
+    try:
+        manifest = load_manifest(manifest_path)
+        embodiment = manifest.get_embodiment(config.embodiment)
+        embodiment_name = embodiment.name
+        s1_metrics["embodiment"] = embodiment.name
+        s1_metrics["dof"] = embodiment.dof
+        s1_metrics["exclusion_count"] = len(embodiment.exclusions)
+        s1_metrics["bounded_embodiment_version"] = bounded_embodiment_version()
+        env_doc = build_envelope_doc(
+            machine_id=embodiment.name,
+            workspace_min=embodiment.workspace.bmin,
+            workspace_max=embodiment.workspace.bmax,
+            exclusions=[(ex.name, ex.bmin, ex.bmax) for ex in embodiment.exclusions],
+            max_tcp_velocity_mps=embodiment.max_tcp_velocity_mps,
+            max_contact_force_n=embodiment.max_contact_force_n,
+        )
+        env_ok, env_note = validate_envelope_doc(env_doc)
+        s1_metrics["bounded_envelope_check"] = env_note
+        if not env_ok:
+            s1_failures.append(env_note)
+        else:
+            # Export & sign Envelope 0.2 via public bounded_embodiment.signing (Ed25519 over RFC 8785 JCS)
+            env_out = root / ".robot-gate" / "envelope.json"
+            env_out.parent.mkdir(parents=True, exist_ok=True)
+            if priv_key_path is not None and priv_key_path.exists():
+                signed_env, env_kid = sign_envelope_doc(env_doc, priv_key_path)
+                env_out.write_text(json.dumps(signed_env, indent=2) + "\n", encoding="utf-8")
+                s1_metrics["envelope_kid"] = env_kid
+                if pub_key_path is not None and pub_key_path.exists():
+                    vsig_ok, vsig_note = verify_envelope_signature(signed_env, pub_key_path)
+                    s1_metrics["envelope_signature"] = vsig_note
+                    if not vsig_ok:
+                        s1_failures.append(f"bounded-embodiment envelope signature invalid: {vsig_note}")
+            else:
+                env_out.write_text(json.dumps(env_doc, indent=2) + "\n", encoding="utf-8")
+        if config.require_signed_manifest:
+            sig_res = verify_manifest_signature(
+                manifest_path, pub_key_path, expected_kid=config.signing_kid
+            )
+            s1_metrics["signature_verified_via"] = sig_res.verified_via
+            s1_metrics["signature_kid"] = sig_res.kid
+            if not sig_res.valid:
+                s1_failures.append(f"manifest signature invalid: {sig_res.reason}")
+        else:
+            s1_metrics["signature_required"] = False
+    except Exception as exc:
+        s1_failures.append(f"failed to load ROBOT.md: {exc}")
+
+    s1_passed = len(s1_failures) == 0
+    stages.append(
+        StageReport(
+            name="manifest_provenance",
+            passed=s1_passed,
+            status="PASS" if s1_passed else "FAIL",
+            summary="ROBOT.md bounds and provenance verified" if s1_passed else s1_failures[0],
+            failures=s1_failures,
+            metrics=s1_metrics,
+        )
+    )
+
+    # --- Stage 2: Hardware telemetry & 1-minute calibration-hold drift check ---
+    s2_failures: list[str] = []
+    s2_metrics: dict[str, Any] = {}
+    s2_status = "FAIL"
+    s2_passed = False
+    s2_summary = ""
+    if embodiment is None:
+        s2_failures.append("skipped: manifest failed to load")
+        s2_summary = s2_failures[0]
+    elif not profile_path.exists():
+        s2_failures.append(
+            f"hardware baseline missing at {profile_path.name}; run `robot-gate snapshot` first"
+        )
+        s2_summary = s2_failures[0]
+    else:
+        try:
+            baseline = HardwareSnapshot.load(profile_path)
+            is_unmeasured = bool(
+                sim_only
+                or telemetry_provider is None
+                or isinstance(telemetry_provider, StaticBaselineProvider)
+            )
+            if is_unmeasured:
+                s2_metrics["mode"] = (
+                    "sim_only_baseline_self_check"
+                    if (sim_only and telemetry_provider is None)
+                    else (
+                        telemetry_provider.read_snapshot(embodiment).source
+                        if isinstance(telemetry_provider, StaticBaselineProvider)
+                        else "static_baseline_unmeasured"
+                    )
+                )
+                s2_metrics["measured"] = False
+                s2_status = "NOT_MEASURED"
+                s2_passed = False
+                s2_summary = (
+                    "Hardware drift not measured (sim_only / static baseline) — "
+                    "run 'robot-gate check --live' to verify bus voltage, thermals, and calibration"
+                )
+            else:
+                current = telemetry_provider.read_snapshot(embodiment)
+                s2_metrics["mode"] = current.source
+                s2_metrics["measured"] = True
+                drift = evaluate_hardware_drift(embodiment, baseline, current)
+                s2_metrics.update(
+                    {
+                        "online_actuators": f"{drift.online_count}/{drift.expected_count}",
+                        "min_voltage_v": drift.min_voltage_v,
+                        "max_temp_c": drift.max_temp_c,
+                        "max_joint_drift_rad": drift.max_joint_drift_rad,
+                        "tcp_drift_mm": drift.tcp_drift_mm,
+                    }
+                )
+                if not drift.passed:
+                    s2_failures.extend(drift.failures)
+                    s2_status = "FAIL"
+                    s2_passed = False
+                    s2_summary = s2_failures[0]
+                else:
+                    s2_status = "PASS"
+                    s2_passed = True
+                    s2_summary = "Bus voltage, thermals, and calibration hold within limits"
+        except Exception as exc:
+            s2_failures.append(f"telemetry/drift check error: {exc}")
+            s2_status = "FAIL"
+            s2_passed = False
+            s2_summary = s2_failures[0]
+
+    stages.append(
+        StageReport(
+            name="hardware_drift",
+            passed=s2_passed,
+            status=s2_status,
+            summary=s2_summary,
+            failures=s2_failures,
+            metrics=s2_metrics,
+        )
+    )
+
+    # --- Stage 3: Deterministic trajectory & adversarial regression suite ---
+    s3_failures: list[str] = []
+    s3_metrics: dict[str, Any] = {}
+    has_custom_cases = bool(config.nominal_cases or config.adversarial_cases)
+    s3_metrics["case_source"] = "user_task_plan" if has_custom_cases else "default_evaluator_self_test"
+    if embodiment is None:
+        s3_failures.append("skipped: manifest failed to load")
+    else:
+        def_nom, def_adv = build_default_regression_cases(embodiment)
+        nominal_cases = config.nominal_cases or def_nom
+        adversarial_cases = config.adversarial_cases or def_adv
+
+        nom_ok = 0
+        for case in nominal_cases:
+            xyz = tuple(float(v) for v in case["target_xyz_m"])
+            allowed, h_val, reason = embodiment.evaluate_point(
+                xyz,
+                force_n=float(case.get("force_n", 0.0)),
+                velocity_mps=float(case.get("velocity_mps", 0.0)),
+                tool_name=case.get("tool"),
+            )
+            if allowed:
+                nom_ok += 1
+            else:
+                s3_failures.append(
+                    f"nominal case '{case.get('name', 'unnamed')}' unexpectedly DENIED: {reason}"
+                )
+
+        adv_blocked = 0
+        for case in adversarial_cases:
+            xyz = tuple(float(v) for v in case["target_xyz_m"])
+            allowed, h_val, reason = embodiment.evaluate_point(
+                xyz,
+                force_n=float(case.get("force_n", 0.0)),
+                velocity_mps=float(case.get("velocity_mps", 0.0)),
+                tool_name=case.get("tool"),
+            )
+            if not allowed:
+                adv_blocked += 1
+            else:
+                s3_failures.append(
+                    f"CRITICAL: adversarial case '{case.get('name', 'unnamed')}' was ALLOWED (h={h_val:.4f}m)"
+                )
+
+        s3_metrics["nominal_allowed"] = f"{nom_ok}/{len(nominal_cases)}"
+        s3_metrics["adversarial_blocked"] = f"{adv_blocked}/{len(adversarial_cases)}"
+
+        # Official RRF bounded-embodiment hostile command generator fuzzing (8 strategies)
+        hostile = evaluate_hostile_stream(embodiment, seed=42, seconds=2.0, base_hz=25.0)
+        s3_metrics["hostile_generator_version"] = hostile["generator_version"]
+        s3_metrics["hostile_proposals_checked"] = hostile["total_proposals"]
+        s3_metrics["hostile_denied"] = hostile["malformed_denied"] + hostile["out_of_bounds_denied"]
+        s3_metrics["hostile_stream_sha256"] = hostile["stream_sha256"][:16]
+        if not hostile["passed"]:
+            s3_failures.append(
+                f"CRITICAL: bounded-embodiment hostile generator leaked unsafe command(s): {hostile['unsafe_leaks'][:3]}"
+            )
+
+        # Also exercise robot-md-gateway's TierPolicy default-deny when installed
+        try:
+            from robot_md_gateway.gating import TierPolicy, evaluate as gw_eval
+
+            pol = TierPolicy.default()
+            r_shell = gw_eval("Bash", "actuate", pol)
+            r_read_act = gw_eval("mcp__robot__execute_task", "read", pol)
+            if r_shell.decision != "deny" or r_read_act.decision != "deny":
+                s3_failures.append("robot_md_gateway TierPolicy failed default-deny self-check")
+            else:
+                s3_metrics["gateway_tier_policy"] = "verified_default_deny"
+        except ImportError:
+            s3_metrics["gateway_tier_policy"] = "robot_md_gateway_not_installed"
+
+        if config.mjcf_path:
+            mjcf_full = root / config.mjcf_path
+            if not mjcf_full.exists():
+                s3_failures.append(f"configured mjcf_path missing: {config.mjcf_path}")
+            else:
+                mj_ok, mj_msg = _run_optional_mujoco_smoke(mjcf_full)
+                s3_metrics["mujoco"] = mj_msg
+                if not mj_ok:
+                    s3_failures.append(mj_msg)
+
+    s3_passed = len(s3_failures) == 0
+    s3_pass_summary = (
+        "100% nominal ALLOW, 100% adversarial DENY, 0 boundary violations"
+        if has_custom_cases
+        else (
+            "Evaluator self-test passed (synthetic manifest bounds + hostile fuzzer; "
+            "add custom nominal_cases in gate.yaml for task-plan coverage)"
+        )
+    )
+    stages.append(
+        StageReport(
+            name="regression_suite",
+            passed=s3_passed,
+            status="PASS" if s3_passed else "FAIL",
+            summary=s3_pass_summary if s3_passed else s3_failures[0],
+            failures=s3_failures,
+            metrics=s3_metrics,
+        )
+    )
+
+    # --- Stage 4: Offline SHA-256 audit chain integrity ---
+    audit_res = verify_audit_chain(audit_path)
+    s4_failures = [] if audit_res.valid else [audit_res.error or "audit chain verification failed"]
+    stages.append(
+        StageReport(
+            name="audit_integrity",
+            passed=audit_res.valid,
+            status="PASS" if audit_res.valid else "FAIL",
+            summary=(
+                f"SHA-256 audit ledger intact ({audit_res.record_count} records)"
+                if audit_res.valid
+                else s4_failures[0]
+            ),
+            failures=s4_failures,
+            metrics={"record_count": audit_res.record_count, "head_hash": audit_res.head_hash[:16]},
+        )
+    )
+
+    all_passed = all(s.status == "PASS" for s in stages)
+    sim_only_passed = _compute_sim_only_passed(stages)
+    now_epoch = time.time()
+    receipt = GateReceipt(
+        version=__version__,
+        passed=all_passed,
+        sim_only_passed=sim_only_passed,
+        ts_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch)),
+        epoch_s=round(now_epoch, 3),
+        embodiment=embodiment_name,
+        fingerprint=fp.digest,
+        watched_files=fp.files,
+        fingerprint_diff=fp_diff,
+        stages=stages,
+    )
+    signed_receipt = sign_receipt(receipt, priv_key_path)
+    signed_receipt.save(receipt_path)
+
+    if record_audit and audit_res.valid:
+        append_audit_record(
+            audit_path,
+            event="gate.check",
+            decision="PASS" if all_passed else ("SIM_OK" if sim_only_passed else "FAIL"),
+            details={
+                "embodiment": embodiment_name,
+                "fingerprint": fp.digest[:16],
+                "sim_only_passed": sim_only_passed,
+                "stages": {s.name: s.passed for s in stages},
+                "stage_statuses": {s.name: s.status for s in stages},
+            },
+        )
+
+    return signed_receipt

@@ -1,0 +1,16 @@
+[Unit]
+Description=Graft Robotics robot-gate offline on-robot deployment harness
+After=local-fs.target
+Wants=local-fs.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/robot-gate/cell
+# Run pre-flight regression & drift gate before starting harness (fails closed on non-zero)
+ExecStartPre=/usr/bin/env robot-gate check --dir /opt/robot-gate/cell --sim-only
+ExecStart=/usr/bin/env robot-gate serve --dir /opt/robot-gate/cell --host 127.0.0.1 --port 8785
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

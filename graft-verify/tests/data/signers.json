@@ -1,0 +1,188 @@
+{
+ "now": 1764288000,
+ "file": {
+  "keys": [
+   {
+    "kty": "OKP",
+    "crv": "Ed25519",
+    "kid": "SnLpVxA47aiSO_UQd_xLOJ7OrbgQzeDnYi6T3s6JC2Q",
+    "use": "sig",
+    "key_ops": [
+     "verify"
+    ],
+    "x": "mwoVd5Qqb5f6_abgcg6mViABkp-DCzbhuXNAVn8Tlhg",
+    "iat": 1764288000,
+    "exp": 1795824000,
+    "revoked_at": null,
+    "domain_proof": "Fy4NrrCuGq-MBV0G-LE8jTCdtaKkHf7PAdjtE1B6utU2Bbmtb9IQewPjosLKUMoUdU96zIQ1IKrg0aSBv_WwCQ"
+   }
+  ],
+  "organization": "Valley Cobot Integration"
+ },
+ "mixed": {
+  "keys": [
+   {
+    "kty": "OKP",
+    "crv": "Ed25519",
+    "kid": "SnLpVxA47aiSO_UQd_xLOJ7OrbgQzeDnYi6T3s6JC2Q",
+    "use": "sig",
+    "key_ops": [
+     "verify"
+    ],
+    "x": "mwoVd5Qqb5f6_abgcg6mViABkp-DCzbhuXNAVn8Tlhg",
+    "iat": 1764288000,
+    "exp": 1795824000,
+    "revoked_at": null,
+    "domain_proof": "Fy4NrrCuGq-MBV0G-LE8jTCdtaKkHf7PAdjtE1B6utU2Bbmtb9IQewPjosLKUMoUdU96zIQ1IKrg0aSBv_WwCQ"
+   },
+   {
+    "key_version": "0.1",
+    "kid": "UFe6oyHjy1WONugavzClnUEffb9YPlN6lXnvBXf76CY",
+    "alg": "Ed25519",
+    "public_jwk": {
+     "kty": "OKP",
+     "crv": "Ed25519",
+     "x": "Z6h_hULVFxak8OVgZmoejIbtiyoHZJKd0TtyWH_RERU"
+    },
+    "lab": "valley-lab",
+    "contact": "lab@valley-cobot.example",
+    "added": "2025-11-01",
+    "domain_proof": "ByVwgBOHPU3iW0p5We8d05or0y1ML3pP4tjF866gItvpJmkQweF5tvulMbqEELaLEmqSgXz5peeIIWaz7OutCA"
+   },
+   {
+    "kty": "RSA",
+    "kid": "rsa-1",
+    "use": "sig",
+    "n": "abc",
+    "e": "AQAB"
+   }
+  ],
+  "organization": "Valley Cobot Integration"
+ },
+ "revoked": {
+  "keys": [
+   {
+    "kty": "OKP",
+    "crv": "Ed25519",
+    "kid": "SnLpVxA47aiSO_UQd_xLOJ7OrbgQzeDnYi6T3s6JC2Q",
+    "use": "sig",
+    "key_ops": [
+     "verify"
+    ],
+    "x": "mwoVd5Qqb5f6_abgcg6mViABkp-DCzbhuXNAVn8Tlhg",
+    "iat": 1764288000,
+    "exp": 1795824000,
+    "revoked_at": 1779840000,
+    "domain_proof": "Fy4NrrCuGq-MBV0G-LE8jTCdtaKkHf7PAdjtE1B6utU2Bbmtb9IQewPjosLKUMoUdU96zIQ1IKrg0aSBv_WwCQ"
+   }
+  ],
+  "organization": "Valley Cobot Integration"
+ },
+ "toolong": {
+  "keys": [
+   {
+    "kty": "OKP",
+    "crv": "Ed25519",
+    "kid": "SnLpVxA47aiSO_UQd_xLOJ7OrbgQzeDnYi6T3s6JC2Q",
+    "use": "sig",
+    "key_ops": [
+     "verify"
+    ],
+    "x": "mwoVd5Qqb5f6_abgcg6mViABkp-DCzbhuXNAVn8Tlhg",
+    "iat": 1764288000,
+    "exp": 1798848000,
+    "revoked_at": null,
+    "domain_proof": "Fy4NrrCuGq-MBV0G-LE8jTCdtaKkHf7PAdjtE1B6utU2Bbmtb9IQewPjosLKUMoUdU96zIQ1IKrg0aSBv_WwCQ"
+   }
+  ],
+  "organization": "Valley Cobot Integration"
+ },
+ "passport": {
+  "schema": "graft.cell_passport/0.1",
+  "passport_id": "gcp-s1",
+  "issued_at_utc": "2026-01-15T00:00:00Z",
+  "cell": {
+   "organization": "Shop",
+   "embodiment": "ur5e",
+   "robot_md_sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "trust_level": "L0_OBSERVE",
+   "stage2_measured": false,
+   "sensor_fabric_manifest_sha256": null
+  },
+  "integrator": null,
+  "lineage": {
+   "retention_years": 10,
+   "sequence_number": 1,
+   "supersedes_passport_sha256": null,
+   "chain_root_sha256": null
+  },
+  "verification": {
+   "offline_cli": "uvx robot-gate compliance-pack --verify graft-compliance-pack.zip",
+   "offline_web_verifier": "https://graftrobotics.ai/compliance/#verify",
+   "zero_upload_required": true
+  },
+  "safety_boundary": {
+   "software_pl_sil_credit": 0,
+   "replaces_iso_13850_estop": false,
+   "standards": [
+    "ISO 13850",
+    "ISO 13849-1:2023",
+    "ANSI/A3 R15.06-2025",
+    "ISO 12100"
+   ],
+   "statement": "robot-gate and robot-md-gateway provide a deterministic, default-deny software enforcement gateway, pre-flight regression gate, and offline-verifiable audit layer. They are NOT a safety-rated emergency stop (ISO 13850) and never replace certified hardwired power cutoffs or ISO 13849-1 safety relays."
+  },
+  "passport_sha256": "sha256:1809e4b7a15c6626bccd39d1defcff404dca0fc01a59dcb42711fdd841a58727",
+  "signature": [
+   {
+    "alg": "Ed25519",
+    "kid": "SnLpVxA47aiSO_UQd_xLOJ7OrbgQzeDnYi6T3s6JC2Q",
+    "sig": "q6p5RWBQ9c4FWDJngpnHTIBdfoLxR1KUtUoQvUv5vtIlQtNOY6bL0_A2r1DIh-c7dNZFHk_PTF359bIEuvzcDA"
+   }
+  ]
+ },
+ "passport_after_revocation": {
+  "schema": "graft.cell_passport/0.1",
+  "passport_id": "gcp-s2",
+  "issued_at_utc": "2026-09-01T00:00:00Z",
+  "cell": {
+   "organization": "Shop",
+   "embodiment": "ur5e",
+   "robot_md_sha256": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "trust_level": "L0_OBSERVE",
+   "stage2_measured": false,
+   "sensor_fabric_manifest_sha256": null
+  },
+  "integrator": null,
+  "lineage": {
+   "retention_years": 10,
+   "sequence_number": 1,
+   "supersedes_passport_sha256": null,
+   "chain_root_sha256": null
+  },
+  "verification": {
+   "offline_cli": "uvx robot-gate compliance-pack --verify graft-compliance-pack.zip",
+   "offline_web_verifier": "https://graftrobotics.ai/compliance/#verify",
+   "zero_upload_required": true
+  },
+  "safety_boundary": {
+   "software_pl_sil_credit": 0,
+   "replaces_iso_13850_estop": false,
+   "standards": [
+    "ISO 13850",
+    "ISO 13849-1:2023",
+    "ANSI/A3 R15.06-2025",
+    "ISO 12100"
+   ],
+   "statement": "robot-gate and robot-md-gateway provide a deterministic, default-deny software enforcement gateway, pre-flight regression gate, and offline-verifiable audit layer. They are NOT a safety-rated emergency stop (ISO 13850) and never replace certified hardwired power cutoffs or ISO 13849-1 safety relays."
+  },
+  "passport_sha256": "sha256:4b1ff6a89214213bd619ecb693d433d3bf8b945c19e084787a88fd1e79cf6ebc",
+  "signature": [
+   {
+    "alg": "Ed25519",
+    "kid": "SnLpVxA47aiSO_UQd_xLOJ7OrbgQzeDnYi6T3s6JC2Q",
+    "sig": "gYkd7KppRibCIeNsbAgjXcrTACdkYyrplBuMb9MxaTHmabM6WSbei6Yp9YQ6Y2ZkMhd9C9en7DTPUMEx1wtDAA"
+   }
+  ]
+ }
+}

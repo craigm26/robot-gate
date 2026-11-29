@@ -1,0 +1,19 @@
+{
+  "keys": [
+    {
+      "key_version": "0.1",
+      "kid": "jOGvTu1ssGooIxV5DDw5xrg-ZDo6aU5Zw48TgYhBicg",
+      "alg": "Ed25519",
+      "public_jwk": {
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "x": "WVFXH86lietWPCBNmmymM607yxcrb6-LwfL36sUgqhk"
+      },
+      "lab": "graft-robotics-sample-passport",
+      "contact": "support@graftrobotics.ai",
+      "added": "2026-11-27"
+    }
+  ],
+  "pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAWVFXH86lietWPCBNmmymM607yxcrb6+LwfL36sUgqhk=\n-----END PUBLIC KEY-----\n",
+  "note": "Public key for the sample passport. Safe to share. Not a real customer."
+}

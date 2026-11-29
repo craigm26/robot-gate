@@ -1,0 +1,337 @@
+"""Progressive Skill & Trust Graduation Ladder (`L0 OBSERVE` -> `L3 AUTONOMOUS`).
+
+Real operators don't unleash a brand-new humanoid or cobot on an autonomous shift on Day 1.
+Trust is built incrementally from small, verified atomic actions (e.g., Asimov-1 picking up
+one small box at 30% speed with human approval) up to supervised chains and frozen autonomous
+shifts — and is automatically demoted if any fault, drift, or unverified change occurs.
+
+Every promotion, approval, execution, and demotion is hash-chained with RFC 8785 JCS via
+public `bounded-embodiment`.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import asdict, dataclass, field
+from enum import IntEnum
+from pathlib import Path
+from typing import Any
+
+from .bounded_bridge import sha256_canonical
+
+
+class TrustLevel(IntEnum):
+    L0_OBSERVE = 0           # Zero motion: sensors, live meshes, MuJoCo dry-run only
+    L1_ATOMIC_ASSIST = 1     # Single small action (e.g. pick 1 small box), 30% speed, HiTL every step
+    L2_SUPERVISED_CHAIN = 2  # Multi-step skill chain (unload & unpack), 60% speed, HiTL per chain
+    L3_AUTONOMOUS_FROZEN = 3 # Frozen YAML skills, 100% bounded speed, live mesh & heartbeat guard
+
+
+@dataclass(frozen=True)
+class TrustPolicy:
+    level: TrustLevel
+    label: str
+    motion_allowed: bool
+    speed_scale: float
+    force_scale: float
+    requires_hitl_approval: bool
+    runs_needed_to_graduate: int
+    description: str
+
+
+TRUST_POLICIES: dict[TrustLevel, TrustPolicy] = {
+    TrustLevel.L0_OBSERVE: TrustPolicy(
+        level=TrustLevel.L0_OBSERVE,
+        label="L0 · OBSERVE (Day 1)",
+        motion_allowed=False,
+        speed_scale=0.0,
+        force_scale=0.0,
+        requires_hitl_approval=True,
+        runs_needed_to_graduate=1,
+        description="Zero actuator motion. Scan environment meshes, check bus voltage, dry-run in MuJoCo 4.0.",
+    ),
+    TrustLevel.L1_ATOMIC_ASSIST: TrustPolicy(
+        level=TrustLevel.L1_ATOMIC_ASSIST,
+        label="L1 · ATOMIC ASSIST",
+        motion_allowed=True,
+        speed_scale=0.30,
+        force_scale=0.50,
+        requires_hitl_approval=True,
+        runs_needed_to_graduate=3,
+        description="Single basic actions (e.g. pick one small object) at 30% speed with human approval each step.",
+    ),
+    TrustLevel.L2_SUPERVISED_CHAIN: TrustPolicy(
+        level=TrustLevel.L2_SUPERVISED_CHAIN,
+        label="L2 · SUPERVISED CHAIN",
+        motion_allowed=True,
+        speed_scale=0.60,
+        force_scale=0.75,
+        requires_hitl_approval=True,
+        runs_needed_to_graduate=5,
+        description="Multi-step tasks (unload crate, unpack to bench, tend CNC) at 60% speed under operator watch.",
+    ),
+    TrustLevel.L3_AUTONOMOUS_FROZEN: TrustPolicy(
+        level=TrustLevel.L3_AUTONOMOUS_FROZEN,
+        label="L3 · AUTONOMOUS FROZEN",
+        motion_allowed=True,
+        speed_scale=1.00,
+        force_scale=1.00,
+        requires_hitl_approval=False,
+        runs_needed_to_graduate=0,
+        description="Full verified YAML skills run autonomously inside ROBOT.md bounds, live meshes, and E-stop guard.",
+    ),
+}
+
+
+@dataclass(frozen=True)
+class TrustCheckResult:
+    allowed: bool
+    current_level: TrustLevel
+    required_level: TrustLevel
+    speed_scale: float
+    force_scale: float
+    reason: str
+    next_step_hint: str
+
+
+@dataclass
+class RobotTrustRecord:
+    robot_id: str
+    level: TrustLevel = TrustLevel.L0_OBSERVE
+    clean_runs_at_level: int = 0
+    total_verified_runs: int = 0
+    demotions: int = 0
+    unlocked_skills: list[str] = field(default_factory=list)
+    last_event: str = "initialized_at_L0_OBSERVE"
+    updated_at: float = 0.0
+
+
+class TrustLadder:
+    """Evidence-gated progressive trust manager with fail-closed automatic demotion."""
+
+    def __init__(self, state_path: Path | None = None):
+        self.state_path = state_path
+        self.robots: dict[str, RobotTrustRecord] = {}
+        self.history: list[dict[str, Any]] = []
+        self.head_sha256: str = "0" * 64
+        if state_path is not None and state_path.exists():
+            self._load()
+
+    def _record_event(self, robot_id: str, event: str, details: dict[str, Any]) -> str:
+        entry = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "robot_id": robot_id,
+            "event": event,
+            "details": details,
+            "prev_sha256": self.head_sha256,
+        }
+        digest = sha256_canonical(entry)
+        entry["sha256"] = digest
+        self.head_sha256 = digest
+        self.history.append(entry)
+        if self.state_path is not None:
+            self._save()
+        return digest
+
+    def _save(self) -> None:
+        assert self.state_path is not None
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "head_sha256": self.head_sha256,
+            "robots": {
+                rid: {**asdict(rec), "level": int(rec.level)}
+                for rid, rec in self.robots.items()
+            },
+            "history": self.history[-100:],
+        }
+        self.state_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    def _load(self) -> None:
+        assert self.state_path is not None
+        raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.head_sha256 = str(raw.get("head_sha256", "0" * 64))
+        self.history = list(raw.get("history", []))
+        for rid, rec in raw.get("robots", {}).items():
+            self.robots[rid] = RobotTrustRecord(
+                robot_id=rid,
+                level=TrustLevel(int(rec["level"])),
+                clean_runs_at_level=int(rec.get("clean_runs_at_level", 0)),
+                total_verified_runs=int(rec.get("total_verified_runs", 0)),
+                demotions=int(rec.get("demotions", 0)),
+                unlocked_skills=list(rec.get("unlocked_skills", [])),
+                last_event=str(rec.get("last_event", "")),
+                updated_at=float(rec.get("updated_at", 0.0)),
+            )
+
+    def get(self, robot_id: str) -> RobotTrustRecord:
+        if robot_id not in self.robots:
+            rec = RobotTrustRecord(robot_id=robot_id, level=TrustLevel.L0_OBSERVE, updated_at=time.time())
+            self.robots[robot_id] = rec
+            self._record_event(robot_id, "trust.init", {"level": rec.level.name})
+        return self.robots[robot_id]
+
+    def check_action(
+        self,
+        robot_id: str,
+        action_name: str,
+        *,
+        required_level: TrustLevel,
+        hitl_approved: bool = False,
+    ) -> TrustCheckResult:
+        """Gate any robot action against its earned TrustLevel and HiTL requirement."""
+        rec = self.get(robot_id)
+        pol = TRUST_POLICIES[rec.level]
+
+        if rec.level < required_level:
+            needed = max(0, pol.runs_needed_to_graduate - rec.clean_runs_at_level)
+            return TrustCheckResult(
+                allowed=False,
+                current_level=rec.level,
+                required_level=required_level,
+                speed_scale=pol.speed_scale,
+                force_scale=pol.force_scale,
+                reason=(
+                    f"TRUST_LEVEL_INSUFFICIENT: '{action_name}' requires {required_level.name}, "
+                    f"but '{robot_id}' is at {rec.level.name}."
+                ),
+                next_step_hint=(
+                    f"Complete {needed} more verified run(s) at {rec.level.name} and get operator promotion."
+                    if needed > 0
+                    else f"Ready for operator promotion from {rec.level.name} -> {TrustLevel(rec.level + 1).name}."
+                ),
+            )
+
+        if required_level > TrustLevel.L0_OBSERVE and pol.requires_hitl_approval and not hitl_approved:
+            return TrustCheckResult(
+                allowed=False,
+                current_level=rec.level,
+                required_level=required_level,
+                speed_scale=pol.speed_scale,
+                force_scale=pol.force_scale,
+                reason=f"HITL_APPROVAL_REQUIRED: '{robot_id}' at {rec.level.name} requires explicit human approval before '{action_name}'.",
+                next_step_hint="Review the MuJoCo dry-run preview and click Approve (hitl_approved=True).",
+            )
+
+        return TrustCheckResult(
+            allowed=True,
+            current_level=rec.level,
+            required_level=required_level,
+            speed_scale=pol.speed_scale,
+            force_scale=pol.force_scale,
+            reason=f"ALLOWED at {rec.level.name} (speed={int(pol.speed_scale*100)}%, force={int(pol.force_scale*100)}%)",
+            next_step_hint="Proceed within ROBOT.md bounds.",
+        )
+
+    def record_verified_run(self, robot_id: str, skill_name: str) -> dict[str, Any]:
+        """Record a sensor-verified, zero-violation run to earn progress toward the next TrustLevel."""
+        rec = self.get(robot_id)
+        pol = TRUST_POLICIES[rec.level]
+        rec.clean_runs_at_level += 1
+        rec.total_verified_runs += 1
+        if skill_name not in rec.unlocked_skills:
+            rec.unlocked_skills.append(skill_name)
+        rec.last_event = f"verified:{skill_name}"
+        rec.updated_at = time.time()
+        ready = (
+            rec.level < TrustLevel.L3_AUTONOMOUS_FROZEN
+            and rec.clean_runs_at_level >= pol.runs_needed_to_graduate
+        )
+        sha = self._record_event(
+            robot_id,
+            "trust.verified_run",
+            {
+                "skill": skill_name,
+                "level": rec.level.name,
+                "clean_runs_at_level": rec.clean_runs_at_level,
+                "ready_for_promotion": ready,
+            },
+        )
+        return {
+            "robot_id": robot_id,
+            "level": rec.level.name,
+            "clean_runs_at_level": rec.clean_runs_at_level,
+            "runs_needed": pol.runs_needed_to_graduate,
+            "ready_for_promotion": ready,
+            "sha256": sha,
+        }
+
+    def promote(self, robot_id: str, *, operator: str, force_demo: bool = False) -> tuple[bool, dict[str, Any]]:
+        """Promote a robot by ONE trust level after evidence threshold is met (never silent)."""
+        rec = self.get(robot_id)
+        if rec.level >= TrustLevel.L3_AUTONOMOUS_FROZEN:
+            return False, {"error": f"{robot_id} is already at max level L3_AUTONOMOUS_FROZEN"}
+
+        pol = TRUST_POLICIES[rec.level]
+        if not force_demo and rec.clean_runs_at_level < pol.runs_needed_to_graduate:
+            return False, {
+                "error": (
+                    f"EVIDENCE_INCOMPLETE: {robot_id} has {rec.clean_runs_at_level}/{pol.runs_needed_to_graduate} "
+                    f"clean verified runs at {rec.level.name}."
+                )
+            }
+
+        prev = rec.level
+        rec.level = TrustLevel(int(rec.level) + 1)
+        rec.clean_runs_at_level = 0
+        rec.last_event = f"promoted:{prev.name}->{rec.level.name} by {operator}"
+        rec.updated_at = time.time()
+        sha = self._record_event(
+            robot_id,
+            "trust.promote",
+            {"from": prev.name, "to": rec.level.name, "operator": operator, "force_demo": force_demo},
+        )
+        return True, {
+            "robot_id": robot_id,
+            "from": prev.name,
+            "to": rec.level.name,
+            "policy": asdict(TRUST_POLICIES[rec.level]),
+            "sha256": sha,
+        }
+
+    def demote_on_fault(self, robot_id: str, *, reason: str, target_level: TrustLevel = TrustLevel.L1_ATOMIC_ASSIST) -> dict[str, Any]:
+        """Fail-closed automatic demotion on any hardware change, calibration drift, or safety fault."""
+        rec = self.get(robot_id)
+        prev = rec.level
+        new_lvl = min(rec.level, target_level)
+        rec.level = new_lvl
+        rec.clean_runs_at_level = 0
+        rec.demotions += 1
+        rec.last_event = f"demoted:{prev.name}->{new_lvl.name} ({reason})"
+        rec.updated_at = time.time()
+        sha = self._record_event(
+            robot_id,
+            "trust.auto_demote",
+            {"from": prev.name, "to": new_lvl.name, "reason": reason},
+        )
+        return {
+            "robot_id": robot_id,
+            "from": prev.name,
+            "to": new_lvl.name,
+            "reason": reason,
+            "sha256": sha,
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        out = {}
+        for rid, rec in self.robots.items():
+            pol = TRUST_POLICIES[rec.level]
+            out[rid] = {
+                "level": int(rec.level),
+                "level_name": rec.level.name,
+                "label": pol.label,
+                "speed_scale": pol.speed_scale,
+                "force_scale": pol.force_scale,
+                "requires_hitl": pol.requires_hitl_approval,
+                "clean_runs_at_level": rec.clean_runs_at_level,
+                "runs_needed_to_graduate": pol.runs_needed_to_graduate,
+                "ready_for_promotion": (
+                    rec.level < TrustLevel.L3_AUTONOMOUS_FROZEN
+                    and rec.clean_runs_at_level >= pol.runs_needed_to_graduate
+                ),
+                "total_verified_runs": rec.total_verified_runs,
+                "demotions": rec.demotions,
+                "unlocked_skills": list(rec.unlocked_skills),
+                "last_event": rec.last_event,
+            }
+        return {"head_sha256": self.head_sha256, "robots": out}

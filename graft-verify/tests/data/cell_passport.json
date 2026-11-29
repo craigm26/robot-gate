@@ -1,0 +1,49 @@
+{
+  "schema": "graft.cell_passport/0.1",
+  "passport_id": "gcp-sample-0001",
+  "issued_at_utc": "2026-11-27T12:00:00Z",
+  "cell": {
+    "organization": "Sample machine shop (not a real customer)",
+    "embodiment": "so-arm101",
+    "robot_md_sha256": "sha256:d4971b7fa063d2208848692c5b8d8821fd4c826a0fbf12f8a378b2424b402f77",
+    "trust_level": "L0_OBSERVE",
+    "stage2_measured": false,
+    "sensor_fabric_manifest_sha256": null
+  },
+  "integrator": {
+    "partner_org": "Sample integrator (not a real company)",
+    "partner_id": null,
+    "commissioning_engineer": "Sample engineer",
+    "commissioning_date": "2026-11-27"
+  },
+  "lineage": {
+    "retention_years": 10,
+    "sequence_number": 1,
+    "supersedes_passport_sha256": null,
+    "chain_root_sha256": null
+  },
+  "verification": {
+    "offline_cli": "uvx robot-gate compliance-pack --verify graft-compliance-pack.zip",
+    "offline_web_verifier": "https://graftrobotics.ai/compliance/#verify",
+    "zero_upload_required": true
+  },
+  "safety_boundary": {
+    "software_pl_sil_credit": 0,
+    "replaces_iso_13850_estop": false,
+    "standards": [
+      "ISO 13850",
+      "ISO 13849-1:2023",
+      "ANSI/A3 R15.06-2025",
+      "ISO 12100"
+    ],
+    "statement": "robot-gate and robot-md-gateway provide a deterministic, default-deny software enforcement gateway, pre-flight regression gate, and offline-verifiable audit layer. They are NOT a safety-rated emergency stop (ISO 13850) and never replace certified hardwired power cutoffs or ISO 13849-1 safety relays."
+  },
+  "passport_sha256": "sha256:fb0a81251f7f5e94fc5f1054bcb0bf05d11c45d04b78d9322a6248dd9068335b",
+  "signature": [
+    {
+      "alg": "Ed25519",
+      "kid": "jOGvTu1ssGooIxV5DDw5xrg-ZDo6aU5Zw48TgYhBicg",
+      "sig": "n5DhS9mOYiUg9ms4qbE1VroEdO6ShL4GtUsF_TNELDpoNNf7NWVjecvXGmQF71rqWaKe0QThoX0NPvPMClrPBg"
+    }
+  ]
+}
