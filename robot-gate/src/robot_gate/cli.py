@@ -130,7 +130,10 @@ from .compliance_pack import (
 )
 from .device_discovery import discover_environment_devices
 from .changes import list_records as _list_change_records
-from .changes import record_change, verify_change_log
+from .changes import DecisionError, decide, load_foreseen, record_change, verify_change_log
+from .changes import capture_state as _capture_change_state
+from .changes import status as _change_status
+from . import foreseen as _foreseen
 from .gate import GateConfig, GateReceipt, _resolve_signing_key_path, run_gate_check
 from .passport import _normalize_domain as _normalize_signer_domain
 from .passport import (
@@ -511,6 +514,35 @@ def _cmd_change(args: argparse.Namespace) -> int:
             print(f"Change log FAILED after {res.count} good record(s): {res.error}", file=sys.stderr)
         return 0 if res.valid else 1
 
+    if args.action == "status":
+        st = _change_status(root, cfg)
+        if args.json:
+            print(json.dumps(st, indent=2))
+        else:
+            mark = _c("OK TO RUN", "32;1") if st["ok_to_run"] else _c("NOT OK TO RUN", "31;1")
+            print(f"robot-gate change status: {mark}  ({st['reason']})")
+            for c in st["unrecorded_changes"]:
+                print(f"  [{c['kind']}] {c['summary']}")
+        return 0 if st["ok_to_run"] else 1
+
+    if args.action in ("confirm", "reject"):
+        if args.target is None:
+            print(f"error: give the record number, e.g. `robot-gate change {args.action} 3 --by NAME`", file=sys.stderr)
+            return 2
+        try:
+            rec, path = decide(root, cfg, seq=int(args.target), by=args.by or "",
+                               decision="confirmed" if args.action == "confirm" else "rejected",
+                               note=args.note or "")
+        except (DecisionError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(rec, indent=2))
+        else:
+            print(f"robot-gate change #{rec['seq']}: {rec['verdict'].upper()}  {rec['verdict_note']}")
+            print(f"Record ({rec['signature'][0]['alg']}): {path}")
+        return 0
+
     if args.action == "log":
         recs = _list_change_records(root)
         if args.json:
@@ -542,11 +574,14 @@ def _cmd_change(args: argparse.Namespace) -> int:
         print(f"No changes since change record #{res.previous_seq}. Nothing recorded.")
     else:
         rec = res.record
-        colour = {"baseline": "32;1", "review": "33;1", "blocked": "31;1"}.get(rec["verdict"], "0")
+        colour = {"baseline": "32;1", "inside": "32;1", "review": "33;1", "blocked": "31;1"}.get(rec["verdict"], "0")
         print(f"robot-gate change #{rec['seq']}: {_c(rec['verdict'].upper(), colour)}  (gate: {rec['gate']['result']})")
-        for c in res.changes:
-            print(f"  [{c.kind}] {c.summary}  ({c.direction})")
+        for c in rec["changes"]:
+            res_mark = _c("inside", "32") if c["result"] == "inside" else _c("review", "33")
+            print(f"  [{c['kind']}] {c['summary']}  ({c['direction']}; {res_mark}: {c['reason']})")
         print(f"  {rec['verdict_note']}")
+        if rec["verdict"] == "review":
+            print(f"  To decide: `robot-gate change confirm {rec['seq']} --by NAME` or `robot-gate change reject {rec['seq']} --by NAME`.")
         if rec["verdict"] == "blocked" and "manifest signature invalid" in rec["verdict_note"]:
             print("  If you edited ROBOT.md on purpose, re-sign it with `robot-gate sign --dir .`, then run `robot-gate change` again.")
         if args.explain:
@@ -578,6 +613,51 @@ def _cmd_sign(args: argparse.Namespace) -> int:
     print(f"Signed {manifest_path} (kid={cfg.signing_kid}, key from {source}).")
     print("Next: `robot-gate change --dir .` to record what changed and re-run the checks.")
     return 0
+
+
+def _cmd_foreseen(args: argparse.Namespace) -> int:
+    root = Path(args.dir).resolve()
+    cfg = GateConfig.load(root / "gate.yaml")
+    path = root / cfg.foreseen_path
+    if args.action == "init":
+        if path.exists() and not args.force:
+            print(f"error: {path} already exists (use --force to overwrite)", file=sys.stderr)
+            return 2
+        path.write_text(_foreseen.template(_capture_change_state(root, cfg)), encoding="utf-8")
+        print(f"Wrote {path}.")
+        print("Edit it so it lists only changes your risk assessment covers, fill in declared_by and")
+        print("risk_assessment_ref, then sign it: `robot-gate foreseen sign --dir .`")
+        return 0
+    if args.action == "sign":
+        if args.key:
+            key, kid = Path(args.key).expanduser().resolve(), args.kid or "integrator-1"
+        else:
+            key, _src = _resolve_signing_key_path(root, cfg.private_key_path)
+            kid = args.kid or cfg.signing_kid
+        if key is None or not key.exists():
+            print("error: no signing key found (pass --key PATH)", file=sys.stderr)
+            return 2
+        try:
+            _foreseen.sign(path, key, kid)
+        except (_foreseen.ForeseenError, ValueError, FileNotFoundError) as exc:
+            print(f"error: not signed: {exc}", file=sys.stderr)
+            return 2
+        print(f"Signed {path} (kid={kid}).")
+        if args.key and not cfg.foreseen_public_key_path:
+            print("Set foreseen_public_key_path in gate.yaml to the matching public key, or the file will not verify.")
+        print("Next: `robot-gate change --dir .` records the new file (a person must confirm it).")
+        return 0
+    f = load_foreseen(root, cfg)
+    if args.json:
+        print(json.dumps({**f.summary(), "rules": f.rules}, indent=2))
+    else:
+        print(f"{path.name}: {f.status}" + (f" ({f.error})" if f.error else ""))
+        if f.rules:
+            print(f"  declared by {f.declared_by}, {f.risk_assessment_ref}, kid={f.kid}")
+            for i, r in enumerate(f.rules):
+                extra = {k: v for k, v in r.items() if k != "kind"}
+                print(f"  rule {i}: {r['kind']} {json.dumps(extra)}")
+    return 0 if f.usable else 1
 
 
 def _cmd_why(args: argparse.Namespace) -> int:
@@ -3963,8 +4043,13 @@ def build_parser() -> argparse.ArgumentParser:
         "change",
         help="Record what changed in the cell since the last record, re-run the checks, and sign a change record",
     )
-    p_chg.add_argument("action", nargs="?", default="record", choices=["record", "log", "verify"],
-                       help="record (default): write a record if anything changed; log: list records; verify: check signatures and chain")
+    p_chg.add_argument("action", nargs="?", default="record",
+                       choices=["record", "log", "verify", "status", "confirm", "reject"],
+                       help="record (default): write a record if anything changed; log: list records; verify: check "
+                            "signatures and chain; status: may the cell run now; confirm/reject N: a person decides on a review")
+    p_chg.add_argument("target", nargs="?", default=None, help="Record number for confirm or reject")
+    p_chg.add_argument("--by", default=None, help="Name of the person confirming or rejecting")
+    p_chg.add_argument("--note", default=None, help="Why (kept in the record)")
     p_chg.add_argument("--dir", default=".")
     p_chg.add_argument("--live", action="store_true", help="Re-run the checks against the live arm (default: simulation)")
     p_chg.add_argument("--port", default="/dev/ttyACM0")
@@ -3973,6 +4058,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_chg.add_argument("--explain", action="store_true", help="Explain the directions and what the record does not decide")
     p_chg.add_argument("--json", action="store_true")
     p_chg.set_defaults(func=_cmd_change)
+
+    p_fs = sub.add_parser("foreseen", help="Declare the changes this cell's risk assessment foresaw (signed file)")
+    p_fs.add_argument("action", choices=["init", "sign", "show"])
+    p_fs.add_argument("--dir", default=".")
+    p_fs.add_argument("--force", action="store_true", help="init: overwrite an existing file")
+    p_fs.add_argument("--key", default=None, help="sign: an Ed25519 private key other than the cell's (e.g. the integrator's)")
+    p_fs.add_argument("--kid", default=None, help="sign: key id written in the signature")
+    p_fs.add_argument("--json", action="store_true")
+    p_fs.set_defaults(func=_cmd_foreseen)
 
     p_aud = sub.add_parser("verify-audit", help="Verify offline SHA-256 hash-chained audit ledger")
     p_aud.add_argument("--dir", default=".")

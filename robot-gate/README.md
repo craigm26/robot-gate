@@ -94,7 +94,17 @@ robot-gate change log --dir ./my-cell        # newest first
 robot-gate change verify --dir ./my-cell     # check every signature and the chain
 ```
 
-A record lists facts. It does not decide whether a change is a substantial modification under EU 2023/1230 Art. 3(16); the manufacturer, integrator or their consultant decides that. Declaring which changes are foreseen, so matching changes can pass without review, comes next.
+A record lists facts. It does not decide whether a change is a substantial modification under EU 2023/1230 Art. 3(16); the manufacturer, integrator or their consultant decides that.
+
+**Foreseen changes.** Art. 3(16) only counts changes the manufacturer did not foresee. Whoever writes the cell's risk assessment can declare, in a signed `foreseen_changes.yaml`, which changes it covers: tighter limits, a list of tools with their payloads, re-measuring the same hardware, task files under given paths, added test cases, minor software updates. A change that matches gets the verdict `inside`; anything else is `review`, and a named person confirms or rejects it. Changing the file itself always needs a person. The file can be signed with the integrator's own key (set `foreseen_public_key_path` in gate.yaml).
+
+```bash
+robot-gate foreseen init --dir ./my-cell     # a starting file built from the cell as it is now; edit it
+robot-gate foreseen sign --dir ./my-cell     # or --key integrator.key.pem --kid integrator-1
+robot-gate change --dir ./my-cell            # inside / review / blocked
+robot-gate change confirm 4 --by "Name" --note "why"   # or: change reject 4 --by "Name"
+robot-gate change status --dir ./my-cell     # exit 0 only if the cell may run as it is now
+```
 
 ### Cell passports, the public log, signer keys, the known-failure list and shared zones (0.2.4 to 0.2.7)
 

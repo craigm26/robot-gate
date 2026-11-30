@@ -67,6 +67,10 @@ class GateConfig:
     )
     nominal_cases: list[dict[str, Any]] = field(default_factory=list)
     adversarial_cases: list[dict[str, Any]] = field(default_factory=list)
+    # Change check: the signed file of changes the risk assessment foresaw, and the key that
+    # signs it (None = the cell's own public key; set it when the integrator signs with theirs).
+    foreseen_path: str = "foreseen_changes.yaml"
+    foreseen_public_key_path: str | None = None
 
     @classmethod
     def load(cls, path: Path) -> GateConfig:

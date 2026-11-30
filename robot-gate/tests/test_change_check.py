@@ -53,6 +53,14 @@ def _record(root: Path, cfg: GateConfig, *, gate: bool = True) -> ch.ChangeResul
     return ch.record_change(root, cfg, receipt=receipt, sim_only=True)
 
 
+def _accept(root: Path) -> None:
+    """A person confirms the latest review, so the next change is compared with it."""
+    cfg = GateConfig.load(root / "gate.yaml")
+    latest = ch.list_records(root)[-1]
+    if latest["verdict"] == "review":
+        ch.decide(root, cfg, seq=int(latest["seq"]), decision="confirmed", by="Test Reviewer")
+
+
 def _pub(root: Path, cfg: GateConfig) -> Path:
     return root / cfg.public_key_path  # type: ignore[operator]
 
@@ -121,6 +129,7 @@ def test_keep_out_added_is_tighter_removed_is_looser(tmp_path: Path) -> None:
     )
     _write(tmp_path, cfg, d)
     assert _by_field(_record(tmp_path, cfg))["exclusions.fixture"].direction == "tighter"
+    _accept(tmp_path)
 
     d["embodiments"][EMB]["exclusion_boxes_m"] = [
         e for e in d["embodiments"][EMB]["exclusion_boxes_m"] if e["name"] != "fixture"
@@ -208,6 +217,7 @@ def test_task_files(tmp_path: Path) -> None:
     (tmp_path / "skills" / "pick.yaml").write_text("steps: [a]\n")
     res = _record(tmp_path, cfg)
     assert [(c.kind, c.direction) for c in res.changes] == [("task", "added")]
+    _accept(tmp_path)
     (tmp_path / "skills" / "pick.yaml").write_text("steps: [a, b]\n")
     assert [(c.kind, c.direction) for c in _record(tmp_path, cfg).changes] == [("task", "changed")]
 
@@ -361,7 +371,7 @@ def test_cli_change_record_log_verify(tmp_path: Path, capsys: pytest.CaptureFixt
     _write(tmp_path, cfg, d)
     assert cli_main(["change", "--dir", str(tmp_path), "--explain"]) == 0
     out = capsys.readouterr().out
-    assert "REVIEW" in out and "max_contact_force_n 25 -> 20" in out and "(tighter)" in out
+    assert "REVIEW" in out and "max_contact_force_n 25 -> 20" in out and "(tighter;" in out
 
     assert cli_main(["change", "log", "--dir", str(tmp_path)]) == 0
     out = capsys.readouterr().out
