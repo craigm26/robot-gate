@@ -129,7 +129,9 @@ from .compliance_pack import (
     verify_compliance_pack,
 )
 from .device_discovery import discover_environment_devices
-from .gate import GateConfig, GateReceipt, run_gate_check
+from .changes import list_records as _list_change_records
+from .changes import record_change, verify_change_log
+from .gate import GateConfig, GateReceipt, _resolve_signing_key_path, run_gate_check
 from .passport import _normalize_domain as _normalize_signer_domain
 from .passport import (
     PASSPORT_FILENAME,
@@ -492,6 +494,90 @@ def _cmd_check(args: argparse.Namespace) -> int:
                 print(f"         -> {_c(fail, '31')}")
         print(f"Receipt ({receipt.signature_alg}): {root / cfg.receipt_path}")
     return 0 if ok_exit else 1
+
+
+def _cmd_change(args: argparse.Namespace) -> int:
+    root = Path(args.dir).resolve()
+    cfg = GateConfig.load(root / "gate.yaml")
+    pub = (root / cfg.public_key_path) if cfg.public_key_path else None
+
+    if args.action == "verify":
+        res = verify_change_log(root, pub)
+        if args.json:
+            print(json.dumps({"valid": res.valid, "count": res.count, "error": res.error}, indent=2))
+        elif res.valid:
+            print(f"Change log OK: {res.count} record(s), signatures and chain intact.")
+        else:
+            print(f"Change log FAILED after {res.count} good record(s): {res.error}", file=sys.stderr)
+        return 0 if res.valid else 1
+
+    if args.action == "log":
+        recs = _list_change_records(root)
+        if args.json:
+            print(json.dumps(recs, indent=2))
+            return 0
+        if not recs:
+            print("No change records yet. Run `robot-gate change` to record the baseline.")
+            return 0
+        for r in reversed(recs):
+            kinds = sorted({c["kind"] for c in r.get("changes", [])})
+            print(f"#{r['seq']:<4} {r['at']}  {r['verdict']:<8} gate={r['gate']['result']:<7} {', '.join(kinds) or '-'}")
+        return 0
+
+    sim_only = not args.live
+    receipt = None
+    if not args.no_gate:
+        provider = None
+        if args.live:
+            rc = _prepare_live_probe(args)
+            if rc is not None:
+                return rc
+            provider = SOArm101LiveProvider(root / cfg.manifest_path, port=args.port, baud=args.baud)
+        receipt = run_gate_check(root, cfg, telemetry_provider=provider, sim_only=sim_only)
+    res = record_change(root, cfg, receipt=receipt, sim_only=sim_only)
+
+    if args.json:
+        print(json.dumps(res.record, indent=2))
+    elif res.record is None:
+        print(f"No changes since change record #{res.previous_seq}. Nothing recorded.")
+    else:
+        rec = res.record
+        colour = {"baseline": "32;1", "review": "33;1", "blocked": "31;1"}.get(rec["verdict"], "0")
+        print(f"robot-gate change #{rec['seq']}: {_c(rec['verdict'].upper(), colour)}  (gate: {rec['gate']['result']})")
+        for c in res.changes:
+            print(f"  [{c.kind}] {c.summary}  ({c.direction})")
+        print(f"  {rec['verdict_note']}")
+        if rec["verdict"] == "blocked" and "manifest signature invalid" in rec["verdict_note"]:
+            print("  If you edited ROBOT.md on purpose, re-sign it with `robot-gate sign --dir .`, then run `robot-gate change` again.")
+        if args.explain:
+            print()
+            print("  What the directions mean: tighter = stricter than before; looser = less strict;")
+            print("  changed/added/removed = different, no stricter-or-looser judgement; logged = version only.")
+            print("  " + rec["statement"])
+        print(f"Record ({rec['signature'][0]['alg']}): {res.path}")
+    if res.record is None:
+        return 0
+    return 1 if res.record["verdict"] == "blocked" else 0
+
+
+def _cmd_sign(args: argparse.Namespace) -> int:
+    """Re-sign ROBOT.md with the cell's existing key after an intended edit."""
+    root = Path(args.dir).resolve()
+    cfg = GateConfig.load(root / "gate.yaml")
+    manifest_path = root / cfg.manifest_path
+    priv, source = _resolve_signing_key_path(root, cfg.private_key_path)
+    if priv is None or not priv.exists():
+        print("error: no signing key found. Run `robot-gate init --sign` to create one.", file=sys.stderr)
+        return 2
+    try:
+        load_manifest(manifest_path)
+    except Exception as exc:  # noqa: BLE001
+        print(f"error: ROBOT.md does not parse, so it was not signed: {exc}", file=sys.stderr)
+        return 2
+    sign_manifest(manifest_path, priv, cfg.signing_kid)
+    print(f"Signed {manifest_path} (kid={cfg.signing_kid}, key from {source}).")
+    print("Next: `robot-gate change --dir .` to record what changed and re-run the checks.")
+    return 0
 
 
 def _cmd_why(args: argparse.Namespace) -> int:
@@ -3868,6 +3954,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_why = sub.add_parser("why", help="Explain latest gate receipt failures and changed files")
     p_why.add_argument("--dir", default=".")
     p_why.set_defaults(func=_cmd_why)
+
+    p_sign = sub.add_parser("sign", help="Re-sign ROBOT.md with the cell's existing key after an intended edit")
+    p_sign.add_argument("--dir", default=".")
+    p_sign.set_defaults(func=_cmd_sign)
+
+    p_chg = sub.add_parser(
+        "change",
+        help="Record what changed in the cell since the last record, re-run the checks, and sign a change record",
+    )
+    p_chg.add_argument("action", nargs="?", default="record", choices=["record", "log", "verify"],
+                       help="record (default): write a record if anything changed; log: list records; verify: check signatures and chain")
+    p_chg.add_argument("--dir", default=".")
+    p_chg.add_argument("--live", action="store_true", help="Re-run the checks against the live arm (default: simulation)")
+    p_chg.add_argument("--port", default="/dev/ttyACM0")
+    p_chg.add_argument("--baud", type=int, default=1_000_000)
+    p_chg.add_argument("--no-gate", action="store_true", help="Record without re-running the checks (verdict is review)")
+    p_chg.add_argument("--explain", action="store_true", help="Explain the directions and what the record does not decide")
+    p_chg.add_argument("--json", action="store_true")
+    p_chg.set_defaults(func=_cmd_change)
 
     p_aud = sub.add_parser("verify-audit", help="Verify offline SHA-256 hash-chained audit ledger")
     p_aud.add_argument("--dir", default=".")

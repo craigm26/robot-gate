@@ -83,6 +83,19 @@ robot-gate verify-audit --dir ./my-cell
 robot-gate why --dir ./my-cell
 ```
 
+### Change records (`robot-gate change`, draft format 0.1)
+
+Every change to a cell (a new tool, a replaced servo, tighter or looser limits, a new task, a removed test case, a software update) gets one signed change record. Each record says what changed, whether each limit got stricter or looser, whether the checks still pass, and a verdict: `baseline` (first record), `review` (a person must look before the cell runs) or `blocked` (the checks fail). Records are hash-chained, so editing or removing one later shows up.
+
+```bash
+robot-gate change --dir ./my-cell            # record what changed and re-run the checks
+robot-gate sign --dir ./my-cell              # after you edit ROBOT.md on purpose, re-sign it with the cell's key
+robot-gate change log --dir ./my-cell        # newest first
+robot-gate change verify --dir ./my-cell     # check every signature and the chain
+```
+
+A record lists facts. It does not decide whether a change is a substantial modification under EU 2023/1230 Art. 3(16); the manufacturer, integrator or their consultant decides that. Declaring which changes are foreseen, so matching changes can pass without review, comes next.
+
 ### Cell passports, the public log, signer keys, the known-failure list and shared zones (0.2.4 to 0.2.7)
 
 A cell passport (`GRAFT_CELL_PASSPORT.json`) is one signed file per robot cell: who commissioned it,
