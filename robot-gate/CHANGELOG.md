@@ -1,0 +1,13 @@
+# Changelog
+
+## [0.3.0] - 2026-11-30
+
+### Added
+
+- **Change records** (`robot-gate change`, draft format 0.1). Every change to a cell gets one signed, hash-chained record that says what changed (limits, tool, hardware, task, checks, software, behaviour), whether each limit got stricter or looser, and whether the checks still pass. Records live in `.robot-gate/changes/` and are logged in the audit ledger. Commands: `change`, `change log`, `change verify`, `change status`, `change confirm`, `change reject`, with `--explain` and `--json`.
+- **Foreseen changes** (`foreseen_changes.yaml`, draft 0.1). A signed file that declares which changes were planned for in the risk assessment and within what bounds (tighter limits only, listed tools, same-model hardware, tasks, software, behaviour). A change that matches is `inside`; one that does not is `review` and holds the cell until a named person confirms or rejects it. The file can be signed by a separate integrator key (`foreseen_public_key_path`). Commands: `robot-gate foreseen init|sign|show`.
+- **Behaviour sources** (`behaviour.yaml`). Prompts, models and policies are recorded as behaviour changes. A foreseen rule of kind `behaviour` lets them change freely while the limits stay the same (`requires: [envelope_unchanged]`).
+- `robot-gate change status --json` exits non-zero while a change is unrecorded, waiting for a person, or blocked, so a runtime can hold motion on it. robot-md-gateway 0.5.0a11 does this with `ROBOT_MD_MOTION_PRECHECK`.
+- `robot-gate sign` re-signs ROBOT.md with the cell's existing key after an intended edit.
+
+The records state facts. They never say whether a change is a substantial modification under EU 2023/1230; that decision stays with the manufacturer or integrator. The software has no safety rating.
