@@ -45,7 +45,10 @@ RULE_KEYS: dict[str, set[str]] = {
     "task": {"kind", "paths", "note"},
     "checks": {"kind", "allow_added", "note"},
     "software": {"kind", "log_only", "review_on", "note"},
+    "behaviour": {"kind", "sources", "requires", "note"},
 }
+BEHAVIOUR_SOURCES = {"prompt", "model", "policy"}
+BEHAVIOUR_REQUIRES = {"envelope_unchanged"}
 TOOL_ENTRY_KEYS = {"name", "family", "max_payload_kg", "tcp_offset_m", "driver"}
 
 
@@ -122,6 +125,12 @@ def validate(data: Any) -> list[dict[str, Any]]:
             isinstance(r.get("paths"), list) and r["paths"] and all(isinstance(p, str) for p in r["paths"])
         ):
             raise ForeseenError(f"rules[{i}] (task): paths must be a non-empty list of patterns like 'skills/*'")
+        if k == "behaviour":
+            srcs, reqs = r.get("sources"), r.get("requires", ["envelope_unchanged"])
+            if not (isinstance(srcs, list) and srcs and set(srcs) <= BEHAVIOUR_SOURCES):
+                raise ForeseenError(f"rules[{i}] (behaviour): sources must be a non-empty list from {sorted(BEHAVIOUR_SOURCES)}")
+            if not (isinstance(reqs, list) and set(reqs) <= BEHAVIOUR_REQUIRES):
+                raise ForeseenError(f"rules[{i}] (behaviour): requires must be a list from {sorted(BEHAVIOUR_REQUIRES)}")
         if k == "software" and r.get("review_on", "major_version") not in ("major_version", "any"):
             raise ForeseenError(f"rules[{i}] (software): review_on must be 'major_version' or 'any'")
     return rules
@@ -180,6 +189,9 @@ def template(state: dict[str, Any]) -> str:
         {"kind": "checks", "allow_added": True},
         {"kind": "software", "log_only": True, "review_on": "major_version"},
     ]
+    kinds = sorted({v["kind"] for v in ((state.get("behaviour") or {}).get("sources") or {}).values()})
+    if kinds:
+        rules.append({"kind": "behaviour", "sources": kinds, "requires": ["envelope_unchanged"]})
     if tools:
         rules.insert(1, {"kind": "tool", "allowed_tools": tools,
                          "max_payload_kg": max(float(t["max_payload_kg"] or 0) for t in tools),
@@ -233,8 +245,17 @@ def _tool_ok(rule: dict[str, Any], name: str | None, after_tools: dict[str, Any]
     return True, f"tool '{name}' matches the declared tool"
 
 
-def match(change: dict[str, Any], rules: list[dict[str, Any]], after: dict[str, Any]) -> tuple[str, int | None, str]:
-    """Return (result, rule index or None, reason). result is 'inside' or 'review'."""
+def match(
+    change: dict[str, Any],
+    rules: list[dict[str, Any]],
+    after: dict[str, Any],
+    context: dict[str, Any] | None = None,
+) -> tuple[str, int | None, str]:
+    """Return (result, rule index or None, reason). result is 'inside' or 'review'.
+
+    `context` carries facts about the whole record, e.g. `envelope_unchanged`.
+    """
+    context = context or {}
     kind, fld, direction = change["kind"], change["field"], change["direction"]
     if kind == "foreseen":
         return "review", None, "a change to the foreseen changes file itself always needs a person"
@@ -269,6 +290,13 @@ def match(change: dict[str, Any], rules: list[dict[str, Any]], after: dict[str, 
             if direction in ("tighter", "added") and r.get("allow_added"):
                 return "inside", i, "test case added (declared)"
             return "review", None, "test case removed or changed"
+        if kind == "behaviour":
+            source = fld.split(".", 1)[0]
+            if source not in r["sources"]:
+                return "review", None, f"{source} changes are not declared"
+            if "envelope_unchanged" in r.get("requires", ["envelope_unchanged"]) and not context.get("envelope_unchanged"):
+                return "review", None, f"{source} changed while the limits changed too; declared only with the limits unchanged"
+            return "inside", i, f"{source} change with the limits unchanged (declared)"
         if kind == "software" and r.get("log_only"):
             if r.get("review_on", "major_version") == "any":
                 return "review", None, "every software change is declared for review"

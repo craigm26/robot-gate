@@ -179,12 +179,60 @@ def capture_state(root: Path, config: GateConfig) -> dict[str, Any]:
             pass
     state["checks"] = checks
 
+    state["behaviour"] = _capture_behaviour(root, config)
+
     fpath = root / config.foreseen_path
     state["foreseen_sha256"] = sha256_file(fpath) if fpath.exists() else None
 
     task_roots = tuple(p.rstrip("/") + "/" for p in config.watched_paths if p in ("skills", "policies"))
     state["tasks"] = {k: v for k, v in fp.files.items() if k.startswith(task_roots)}
     return state
+
+
+BEHAVIOUR_KINDS = ("prompt", "model", "policy")
+
+
+def _capture_behaviour(root: Path, config: GateConfig) -> dict[str, Any] | None:
+    """The cell's declared behaviour sources, each reduced to one comparable value.
+
+    behaviour.yaml lists where the robot's behaviour comes from, for example:
+
+        sources:
+          - {name: system prompt, kind: prompt, path: prompts/system.md}
+          - {name: planner, kind: model, id: claude-opus-5-5}
+          - {name: grasp policy, kind: policy, path: policies/grasp.onnx}
+
+    A `path` is hashed; an `id` is kept as written (with an optional `sha256`
+    for a checkpoint). The gateway cannot see which model sends a command, so
+    this file is the declaration a person keeps true; the change check records
+    every change to it.
+    """
+    path = root / config.behaviour_path
+    if not path.exists():
+        return None
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        sources = raw.get("sources")
+        if not isinstance(sources, list):
+            raise ValueError("'sources' must be a list")
+    except Exception as exc:  # noqa: BLE001 - an unreadable file is a recorded fact
+        return {"error": f"{config.behaviour_path} could not be read: {exc}", "sources": {}}
+    out: dict[str, Any] = {}
+    errors: list[str] = []
+    for i, src in enumerate(sources):
+        if not isinstance(src, dict) or not isinstance(src.get("name"), str) or src.get("kind") not in BEHAVIOUR_KINDS:
+            errors.append(f"sources[{i}] needs a name and a kind in {list(BEHAVIOUR_KINDS)}")
+            continue
+        if isinstance(src.get("path"), str):
+            f = (root / src["path"]).resolve()
+            value = f"sha256:{sha256_file(f)}" if f.is_file() else "missing file"
+        elif isinstance(src.get("id"), str):
+            value = src["id"] + (f" sha256:{src['sha256']}" if isinstance(src.get("sha256"), str) else "")
+        else:
+            errors.append(f"sources[{i}] ({src['name']}) needs a path or an id")
+            continue
+        out[src["name"]] = {"kind": src["kind"], "value": value}
+    return {"error": "; ".join(errors) or None, "sources": out}
 
 
 # ---------------------------------------------------------------- classification
@@ -333,13 +381,31 @@ def classify(before: dict[str, Any], after: dict[str, Any], config: GateConfig) 
         if ov != nv:
             out.append(Change("software", pkg, "logged", f"{pkg} {ov or 'not installed'} -> {nv or 'not installed'}"))
 
+    bb = (before.get("behaviour") or {}).get("sources", {})
+    ab = (after.get("behaviour") or {}).get("sources", {})
+    if (after.get("behaviour") or {}).get("error"):
+        out.append(Change("manifest", config.behaviour_path, "changed", after["behaviour"]["error"]))
+    for name in sorted(set(ab) - set(bb)):
+        out.append(Change("behaviour", f"{ab[name]['kind']}.{name}", "added",
+                          f"{ab[name]['kind']} '{name}' added ({ab[name]['value'][:40]})"))
+    for name in sorted(set(bb) - set(ab)):
+        out.append(Change("behaviour", f"{bb[name]['kind']}.{name}", "removed",
+                          f"{bb[name]['kind']} '{name}' removed"))
+    for name in sorted(set(ab) & set(bb)):
+        if ab[name] != bb[name]:
+            o, n = bb[name], ab[name]
+            what = (f"{n['kind']} '{name}' {o['value'][:40]} -> {n['value'][:40]}" if n["kind"] == "model"
+                    else f"{n['kind']} '{name}' changed")
+            out.append(Change("behaviour", f"{n['kind']}.{name}", "changed", what))
+
     if before.get("foreseen_sha256") != after.get("foreseen_sha256"):
         what = "removed" if after.get("foreseen_sha256") is None else (
             "added" if before.get("foreseen_sha256") is None else "changed")
         out.append(Change("foreseen", config.foreseen_path, what, f"foreseen changes file {what}"))
 
     # Any watched file whose change is not explained above (ROBOT.md prose, gate.yaml settings).
-    explained = {config.foreseen_path, config.hardware_profile_path} | set(after.get("tasks", {})) | set(before.get("tasks", {}))
+    explained = ({config.foreseen_path, config.hardware_profile_path, config.behaviour_path}
+                 | set(after.get("tasks", {})) | set(before.get("tasks", {})))
     if any(c.kind in ("limits", "tool", "manifest") for c in out):
         explained.add(config.manifest_path)
     if any(c.kind == "checks" for c in out):
@@ -479,11 +545,14 @@ def record_change(
         changes = classify(before, after, config)
 
     foreseen = load_foreseen(root, config)
+    ctx = {"envelope_unchanged": before is not None
+           and before.get("envelope_sha256") is not None
+           and before.get("envelope_sha256") == after.get("envelope_sha256")}
     matched: list[dict[str, Any]] = []
     for c in changes:
         cd = c.to_dict()
         if foreseen.usable:
-            result, rule, reason = fs.match(cd, foreseen.rules, after)
+            result, rule, reason = fs.match(cd, foreseen.rules, after, context=ctx)
         else:
             result, rule, reason = "review", None, (
                 "no foreseen changes declared" if foreseen.status == "absent"

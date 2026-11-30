@@ -106,6 +106,21 @@ robot-gate change confirm 4 --by "Name" --note "why"   # or: change reject 4 --b
 robot-gate change status --dir ./my-cell     # exit 0 only if the cell may run as it is now
 ```
 
+**Prompts and models.** A `behaviour.yaml` in the cell lists where the robot's behaviour comes from: prompt files, model ids, policy files. Each change to one is its own change record (`behaviour` kind). A foreseen-changes rule such as `{kind: behaviour, sources: [prompt, model], requires: [envelope_unchanged]}` makes a new prompt or model `inside` as long as the limits did not change in the same record; a prompt change together with a limit change goes to a person. The gateway cannot see which model sends a command, so this file is a declaration a person keeps true.
+
+```yaml
+# behaviour.yaml
+sources:
+  - {name: system prompt, kind: prompt, path: prompts/system.md}
+  - {name: planner, kind: model, id: claude-opus-5-5}
+```
+
+**Holding motion until the records allow it.** robot-md-gateway can run a command before every request that moves and refuse the motion unless it exits 0. Point it at the change records and a robot will not move while a change is unrecorded, waiting for a person, or blocked. Stops are never held.
+
+```bash
+ROBOT_MD_MOTION_PRECHECK="robot-gate change status --dir /opt/robot-gate/cell --json" robot-md-gateway serve ...
+```
+
 ### Cell passports, the public log, signer keys, the known-failure list and shared zones (0.2.4 to 0.2.7)
 
 A cell passport (`GRAFT_CELL_PASSPORT.json`) is one signed file per robot cell: who commissioned it,

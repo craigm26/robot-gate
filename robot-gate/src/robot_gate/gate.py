@@ -70,6 +70,8 @@ class GateConfig:
     # Change check: the signed file of changes the risk assessment foresaw, and the key that
     # signs it (None = the cell's own public key; set it when the integrator signs with theirs).
     foreseen_path: str = "foreseen_changes.yaml"
+    # Where the cell's behaviour comes from (prompts, models, policies); see changes.py.
+    behaviour_path: str = "behaviour.yaml"
     foreseen_public_key_path: str | None = None
 
     @classmethod
