@@ -5,8 +5,11 @@ hardware, task, checks, software), whether the cell still passes its pre-flight 
 and a verdict. It never decides whether a change is a substantial modification under
 EU 2023/1230 Art. 3(16); people decide that.
 
-Milestone 1 has no declared foreseen changes yet, so every change is `review`
-(or `blocked` when the gate fails). The first record for a cell is the `baseline`.
+Verdicts: `baseline` (first record), `inside` (every change matches the signed
+foreseen-changes file and the checks pass), `review` (a named person must confirm or
+reject it), `blocked` (the checks fail). A person's decision is its own record,
+`confirmed` or `rejected`. Changes are always compared with the last accepted state
+(baseline, inside or confirmed), so a reviewer sees everything since then.
 
 Files, under `.robot-gate/changes/`:
   <seq>.json         the signed record, hash-chained to the previous one
@@ -31,6 +34,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from . import SAFETY_BOUNDARY_STATEMENT
+from . import foreseen as fs
 from .audit import append_audit_record
 from .bounded_bridge import build_envelope_doc, canonical_json_bytes
 from .fingerprint import compute_fingerprint, sha256_file
@@ -174,6 +178,9 @@ def capture_state(root: Path, config: GateConfig) -> dict[str, Any]:
         except Exception:  # noqa: BLE001
             pass
     state["checks"] = checks
+
+    fpath = root / config.foreseen_path
+    state["foreseen_sha256"] = sha256_file(fpath) if fpath.exists() else None
 
     task_roots = tuple(p.rstrip("/") + "/" for p in config.watched_paths if p in ("skills", "policies"))
     state["tasks"] = {k: v for k, v in fp.files.items() if k.startswith(task_roots)}
@@ -326,8 +333,13 @@ def classify(before: dict[str, Any], after: dict[str, Any], config: GateConfig) 
         if ov != nv:
             out.append(Change("software", pkg, "logged", f"{pkg} {ov or 'not installed'} -> {nv or 'not installed'}"))
 
+    if before.get("foreseen_sha256") != after.get("foreseen_sha256"):
+        what = "removed" if after.get("foreseen_sha256") is None else (
+            "added" if before.get("foreseen_sha256") is None else "changed")
+        out.append(Change("foreseen", config.foreseen_path, what, f"foreseen changes file {what}"))
+
     # Any watched file whose change is not explained above (ROBOT.md prose, gate.yaml settings).
-    explained = {config.hardware_profile_path} | set(after.get("tasks", {})) | set(before.get("tasks", {}))
+    explained = {config.foreseen_path, config.hardware_profile_path} | set(after.get("tasks", {})) | set(before.get("tasks", {}))
     if any(c.kind in ("limits", "tool", "manifest") for c in out):
         explained.add(config.manifest_path)
     if any(c.kind == "checks" for c in out):
@@ -395,6 +407,48 @@ class ChangeResult:
     previous_seq: int | None
 
 
+ACCEPTED = ("baseline", "inside", "confirmed")
+
+
+def _accepted_base(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """The last record whose state the cell was allowed to run in."""
+    return next((r for r in reversed(records) if r.get("verdict") in ACCEPTED), records[0])
+
+
+def _state(d: Path, seq: int) -> dict[str, Any]:
+    return json.loads((d / f"{seq}.state.json").read_text(encoding="utf-8"))
+
+
+def load_foreseen(root: Path, config: GateConfig) -> fs.Foreseen:
+    key = config.foreseen_public_key_path or config.public_key_path
+    return fs.load(root / config.foreseen_path, (root / key) if key else None)
+
+
+def _write_record(
+    root: Path, config: GateConfig, prev: dict[str, Any] | None, state: dict[str, Any], body: dict[str, Any]
+) -> tuple[dict[str, Any], Path]:
+    full: dict[str, Any] = {
+        "change_record_version": CHANGE_RECORD_VERSION,
+        "seq": int(prev["seq"]) + 1 if prev else 1,
+        "rrn": state.get("rrn"),
+        "embodiment": state.get("embodiment"),
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        **body,
+        "prev_record_sha256": record_sha256(prev) if prev else GENESIS,
+        "statement": RECORD_STATEMENT,
+        "safety_boundary": SAFETY_BOUNDARY_STATEMENT,
+    }
+    priv = (root / config.private_key_path) if config.private_key_path else None
+    record = {**full, "signature": _sign(full, priv, config.signing_kid)}
+    d = _changes_dir(root)
+    d.mkdir(parents=True, exist_ok=True)
+    seq = record["seq"]
+    (d / f"{seq}.state.json").write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    path = d / f"{seq}.json"
+    path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    return record, path
+
+
 def record_change(
     root: Path,
     config: GateConfig,
@@ -403,7 +457,7 @@ def record_change(
     sim_only: bool,
     record_audit: bool = True,
 ) -> ChangeResult:
-    """Compare the cell with the last record and, if anything changed, write a signed record.
+    """Compare the cell with its last accepted state and, if anything changed, write a signed record.
 
     `receipt` is the gate receipt from re-running the checks on the current state
     (or None if the caller chose not to run them).
@@ -414,18 +468,27 @@ def record_change(
     prev = records[-1] if records else None
     after = capture_state(root, config)
 
+    base: dict[str, Any] | None = None
     before: dict[str, Any] | None = None
+    changes: list[Change] = []
     if prev is not None:
-        latest = json.loads((d / f"{int(prev['seq'])}.state.json").read_text(encoding="utf-8"))
-        if not classify(latest, after, config):
+        if not classify(_state(d, int(prev["seq"])), after, config):
             return ChangeResult(None, None, [], int(prev["seq"]))
-        # Compare with the last state the cell was allowed to run in, so a change that was
-        # blocked and then fixed is still listed in full on the record a person reviews.
-        base = next((r for r in reversed(records) if r.get("verdict") != "blocked"), records[0])
-        before = json.loads((d / f"{int(base['seq'])}.state.json").read_text(encoding="utf-8"))
+        base = _accepted_base(records)
+        before = _state(d, int(base["seq"]))
         changes = classify(before, after, config)
-    else:
-        changes = []
+
+    foreseen = load_foreseen(root, config)
+    matched: list[dict[str, Any]] = []
+    for c in changes:
+        cd = c.to_dict()
+        if foreseen.usable:
+            result, rule, reason = fs.match(cd, foreseen.rules, after)
+        else:
+            result, rule, reason = "review", None, (
+                "no foreseen changes declared" if foreseen.status == "absent"
+                else f"foreseen changes file is {foreseen.status}")
+        matched.append({**cd, "result": result, "matched_rule": rule, "reason": reason})
 
     gate = _gate_result(receipt, sim_only)
     if gate == "fail":
@@ -437,29 +500,41 @@ def record_change(
         verdict, note = "baseline", "First record for this cell. Later changes are compared with it."
     elif gate == "not_run":
         verdict, note = "review", "Checks were not re-run. A person must review this change before the cell runs."
-    else:
+    elif not changes:
+        verdict, note = "inside", f"The cell is back to the state of accepted record #{base['seq']}."  # type: ignore[index]
+    elif foreseen.status == "absent":
         verdict, note = "review", (
-            "No foreseen changes are declared for this cell yet, so a named person must review "
+            "No foreseen changes are declared for this cell, so a named person must review "
             "this change before the cell runs."
         )
+    elif not foreseen.usable:
+        verdict, note = "review", (
+            f"The foreseen changes file is not usable ({foreseen.status}: {foreseen.error}), "
+            "so a named person must review this change."
+        )
+    elif all(m["result"] == "inside" for m in matched):
+        verdict, note = "inside", (
+            f"Every change matches the foreseen changes declared by {foreseen.declared_by} "
+            f"({foreseen.risk_assessment_ref}), and the checks pass."
+        )
+    else:
+        n = sum(m["result"] != "inside" for m in matched)
+        verdict, note = "review", (
+            f"{n} change(s) are not covered by the declared foreseen changes. A named person must "
+            "confirm or reject before the cell runs."
+        )
 
-    seq = int(prev["seq"]) + 1 if prev else 1
     receipt_path = root / config.receipt_path
-    now = time.time()
     body: dict[str, Any] = {
-        "change_record_version": CHANGE_RECORD_VERSION,
-        "seq": seq,
-        "rrn": after.get("rrn"),
-        "embodiment": after.get("embodiment"),
-        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
         "before": (
             {"record_seq": int(base["seq"]), "state_sha256": _sha(before), "fingerprint": before["fingerprint"],
              "envelope_sha256": before.get("envelope_sha256")}
-            if before is not None else None
+            if before is not None and base is not None else None
         ),
         "after": {"state_sha256": _sha(after), "fingerprint": after["fingerprint"],
                   "envelope_sha256": after.get("envelope_sha256")},
-        "changes": [c.to_dict() for c in changes],
+        "changes": matched,
+        "foreseen": foreseen.summary(),
         "gate": {
             "result": gate,
             "sim_only": bool(sim_only),
@@ -467,18 +542,9 @@ def record_change(
         },
         "verdict": verdict,
         "verdict_note": note,
-        "confirmed_by": None,
-        "prev_record_sha256": record_sha256(prev) if prev else GENESIS,
-        "statement": RECORD_STATEMENT,
-        "safety_boundary": SAFETY_BOUNDARY_STATEMENT,
+        "decision": None,
     }
-    priv = (root / config.private_key_path) if config.private_key_path else None
-    record = {**body, "signature": _sign(body, priv, config.signing_kid)}
-
-    d.mkdir(parents=True, exist_ok=True)
-    (d / f"{seq}.state.json").write_text(json.dumps(after, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    path = d / f"{seq}.json"
-    path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    record, path = _write_record(root, config, prev, after, body)
 
     if record_audit:
         append_audit_record(
@@ -486,13 +552,100 @@ def record_change(
             event="change.record",
             decision=verdict.upper(),
             details={
-                "seq": seq,
+                "seq": record["seq"],
                 "record_sha256": record_sha256(record)[:16],
                 "kinds": sorted({c.kind for c in changes}),
                 "gate": gate,
             },
         )
     return ChangeResult(record, path, changes, int(prev["seq"]) if prev else None)
+
+
+class DecisionError(ValueError):
+    pass
+
+
+def decide(
+    root: Path,
+    config: GateConfig,
+    *,
+    seq: int,
+    decision: str,
+    by: str,
+    note: str = "",
+    record_audit: bool = True,
+) -> tuple[dict[str, Any], Path]:
+    """A named person confirms or rejects the latest `review` record. Written as its own record.
+
+    Milestone 2 signs the decision with the cell's key and records the person's name; signing
+    with the person's own key comes later.
+    """
+    if decision not in ("confirmed", "rejected"):
+        raise DecisionError("decision must be 'confirmed' or 'rejected'")
+    if not by.strip():
+        raise DecisionError("a decision needs the name of the person making it (--by)")
+    root = root.resolve()
+    d = _changes_dir(root)
+    records = list_records(root)
+    if not records:
+        raise DecisionError("there are no change records yet")
+    latest = records[-1]
+    if int(latest["seq"]) != seq:
+        raise DecisionError(f"only the latest record (#{latest['seq']}) can be decided, not #{seq}")
+    if latest.get("verdict") != "review":
+        raise DecisionError(f"record #{seq} is '{latest.get('verdict')}', not 'review'")
+    state = _state(d, seq)
+    if classify(state, capture_state(root, config), config):
+        raise DecisionError(
+            f"the cell has changed since record #{seq}; run `robot-gate change` first, then decide on the new record"
+        )
+    body = {
+        "before": None,
+        "after": {"state_sha256": _sha(state), "fingerprint": state["fingerprint"],
+                  "envelope_sha256": state.get("envelope_sha256")},
+        "changes": [],
+        "foreseen": None,
+        "gate": {"result": "not_run", "sim_only": True, "receipt_sha256": None},
+        "verdict": decision,
+        "verdict_note": (
+            f"{by} {decision} the changes in record #{seq}."
+            + (" The cell may run." if decision == "confirmed" else
+               " The cell must not run until the change is undone or a new change is confirmed.")
+        ),
+        "decision": {"decides_seq": seq, "by": by.strip(), "note": note.strip(), "signed_with": "cell key"},
+    }
+    record, path = _write_record(root, config, latest, state, body)
+    if record_audit:
+        append_audit_record(
+            root / config.audit_path,
+            event="change.decision",
+            decision=decision.upper(),
+            details={"seq": record["seq"], "decides_seq": seq, "by": by.strip(),
+                     "record_sha256": record_sha256(record)[:16]},
+        )
+    return record, path
+
+
+def status(root: Path, config: GateConfig) -> dict[str, Any]:
+    """Whether the cell may run as it is now, according to the change records."""
+    root = root.resolve()
+    records = list_records(root)
+    if not records:
+        return {"ok_to_run": False, "reason": "no change records yet; run `robot-gate change`",
+                "latest_seq": None, "latest_verdict": None, "unrecorded_changes": []}
+    latest = records[-1]
+    pending = classify(_state(_changes_dir(root), int(latest["seq"])), capture_state(root, config), config)
+    verdict = latest.get("verdict")
+    if pending:
+        ok, reason = False, f"{len(pending)} change(s) not recorded yet; run `robot-gate change`"
+    elif verdict in ACCEPTED:
+        ok, reason = True, f"record #{latest['seq']} is '{verdict}'"
+    elif verdict == "review":
+        ok, reason = False, f"record #{latest['seq']} is waiting for a person: `robot-gate change confirm {latest['seq']} --by NAME`"
+    else:
+        ok, reason = False, f"record #{latest['seq']} is '{verdict}'"
+    return {"ok_to_run": ok, "reason": reason, "latest_seq": int(latest["seq"]), "latest_verdict": verdict,
+            "unrecorded_changes": [c.to_dict() for c in pending]}
 
 
 @dataclass(frozen=True)
