@@ -1,0 +1,552 @@
+"""Change check, milestone 1: record what changed in a cell, re-run the gate, sign the record.
+
+A change record lists facts about one change to a cell: what changed (limits, tool,
+hardware, task, checks, software), whether the cell still passes its pre-flight checks,
+and a verdict. It never decides whether a change is a substantial modification under
+EU 2023/1230 Art. 3(16); people decide that.
+
+Milestone 1 has no declared foreseen changes yet, so every change is `review`
+(or `blocked` when the gate fails). The first record for a cell is the `baseline`.
+
+Files, under `.robot-gate/changes/`:
+  <seq>.json         the signed record, hash-chained to the previous one
+  <seq>.state.json   the parsed cell state the record describes (the next record's "before")
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import json
+import time
+from dataclasses import asdict, dataclass
+from importlib import metadata as _md
+from pathlib import Path
+from typing import Any
+
+import yaml
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+
+from . import SAFETY_BOUNDARY_STATEMENT
+from .audit import append_audit_record
+from .bounded_bridge import build_envelope_doc, canonical_json_bytes
+from .fingerprint import compute_fingerprint, sha256_file
+from .gate import GateConfig, GateReceipt
+from .manifest import load_manifest
+
+CHANGE_RECORD_VERSION = "0.1-draft"
+STATE_VERSION = "0.1-draft"
+CHANGES_DIR = ".robot-gate/changes"
+GENESIS = "0" * 64
+
+RECORD_STATEMENT = (
+    "This record lists facts about a change to the cell. It does not decide whether the "
+    "change is a substantial modification under EU 2023/1230 Art. 3(16); the manufacturer, "
+    "integrator or their consultant decides that."
+)
+
+SOFTWARE_PACKAGES = (
+    "robot-gate",
+    "graft-core",
+    "bounded-embodiment",
+    "robot-md-gateway",
+    "so-arm101-actuator",
+)
+
+# Limits where a lower number is stricter, and where a higher number is stricter.
+_LOWER_IS_TIGHTER = (
+    "max_tcp_velocity_mps",
+    "max_contact_force_n",
+    "max_temp_c",
+    "max_joint_drift_rad",
+    "max_tcp_drift_mm",
+)
+_HIGHER_IS_TIGHTER = ("min_bus_voltage_v",)
+_TOOL_LOWER_IS_TIGHTER = ("max_payload_kg", "max_accel_mps2", "fragile_mode_cap_n")
+
+
+# ---------------------------------------------------------------- state capture
+
+
+def _jsonable(obj: Any) -> Any:
+    return json.loads(json.dumps(obj, default=str))
+
+
+def _sha(obj: Any) -> str:
+    return hashlib.sha256(canonical_json_bytes(obj)).hexdigest()
+
+
+def _software_versions() -> dict[str, str | None]:
+    out: dict[str, str | None] = {}
+    for pkg in SOFTWARE_PACKAGES:
+        try:
+            out[pkg] = _md.version(pkg)
+        except _md.PackageNotFoundError:
+            out[pkg] = None
+    return out
+
+
+def _find_rrn(data: dict[str, Any]) -> str | None:
+    meta = data.get("metadata")
+    for raw in (data.get("rrn"), meta.get("rrn") if isinstance(meta, dict) else None):
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return None
+
+
+def _box(b: Any) -> dict[str, list[float]]:
+    return {"min": [float(v) for v in b.bmin], "max": [float(v) for v in b.bmax]}
+
+
+def capture_state(root: Path, config: GateConfig) -> dict[str, Any]:
+    """Parse the cell into the plain state the change check compares."""
+    root = root.resolve()
+    fp = compute_fingerprint(root, [Path(p) for p in config.watched_paths])
+    state: dict[str, Any] = {
+        "state_version": STATE_VERSION,
+        "fingerprint": fp.digest,
+        "files": fp.files,
+        "software": _software_versions(),
+        "rrn": None,
+        "embodiment": None,
+        "manifest_error": None,
+        "limits": None,
+        "tools": None,
+        "envelope_sha256": None,
+    }
+
+    try:
+        manifest = load_manifest(root / config.manifest_path)
+        emb = manifest.get_embodiment(config.embodiment)
+        state["rrn"] = _find_rrn(manifest.data)
+        state["embodiment"] = emb.name
+        state["limits"] = {
+            "workspace": _box(emb.workspace),
+            "exclusions": {ex.name: _box(ex) for ex in emb.exclusions},
+            "allowed_actions": sorted(emb.allowed_tools),
+            **{k: float(getattr(emb, k)) for k in _LOWER_IS_TIGHTER + _HIGHER_IS_TIGHTER},
+        }
+        items: dict[str, Any] = {}
+        for ee in emb.end_effectors or ((emb.end_effector,) if emb.end_effector else ()):
+            items[ee.name] = _jsonable(asdict(ee))
+        state["tools"] = {
+            "active": emb.end_effector.name if emb.end_effector else None,
+            "items": items,
+        }
+        state["envelope_sha256"] = _sha(
+            build_envelope_doc(
+                machine_id=emb.name,
+                workspace_min=emb.workspace.bmin,
+                workspace_max=emb.workspace.bmax,
+                exclusions=[(ex.name, ex.bmin, ex.bmax) for ex in emb.exclusions],
+                max_tcp_velocity_mps=emb.max_tcp_velocity_mps,
+                max_contact_force_n=emb.max_contact_force_n,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 - an unreadable manifest is itself a recorded fact
+        state["manifest_error"] = str(exc)
+
+    profile = root / config.hardware_profile_path
+    hw: dict[str, Any] = {"actuators": None, "profile_sha256": None}
+    if profile.exists():
+        hw["profile_sha256"] = sha256_file(profile)
+        try:
+            raw = json.loads(profile.read_text(encoding="utf-8"))
+            hw["actuators"] = sorted(str(a.get("name")) for a in raw.get("actuators", []))
+        except Exception:  # noqa: BLE001
+            hw["actuators"] = None
+    state["hardware"] = hw
+
+    gate_yaml = root / "gate.yaml"
+    checks: dict[str, Any] = {"nominal": [], "adversarial": []}
+    if gate_yaml.exists():
+        try:
+            raw = yaml.safe_load(gate_yaml.read_text(encoding="utf-8")) or {}
+            for key, out in (("nominal_cases", "nominal"), ("adversarial_cases", "adversarial")):
+                cases = raw.get(key) or []
+                checks[out] = sorted(
+                    str(c.get("name", f"case_{i}")) if isinstance(c, dict) else f"case_{i}"
+                    for i, c in enumerate(cases)
+                )
+        except Exception:  # noqa: BLE001
+            pass
+    state["checks"] = checks
+
+    task_roots = tuple(p.rstrip("/") + "/" for p in config.watched_paths if p in ("skills", "policies"))
+    state["tasks"] = {k: v for k, v in fp.files.items() if k.startswith(task_roots)}
+    return state
+
+
+# ---------------------------------------------------------------- classification
+
+
+@dataclass(frozen=True)
+class Change:
+    kind: str  # limits | tool | hardware | task | checks | software | manifest | config
+    field: str
+    direction: str  # tighter | looser | changed | added | removed | logged
+    summary: str
+
+    def to_dict(self) -> dict[str, str]:
+        return asdict(self)
+
+
+def _box_relation(old: dict[str, list[float]], new: dict[str, list[float]]) -> str:
+    """'inside' if new sits within old, 'outside' if new contains old, else 'other'."""
+    new_in_old = all(n >= o for n, o in zip(new["min"], old["min"])) and all(
+        n <= o for n, o in zip(new["max"], old["max"])
+    )
+    old_in_new = all(o >= n for n, o in zip(new["min"], old["min"])) and all(
+        o <= n for n, o in zip(new["max"], old["max"])
+    )
+    if new_in_old and not old_in_new:
+        return "inside"
+    if old_in_new and not new_in_old:
+        return "outside"
+    return "other"
+
+
+def _fmt_box(b: dict[str, list[float]]) -> str:
+    return "x {:g}..{:g}, y {:g}..{:g}, z {:g}..{:g} m".format(
+        b["min"][0], b["max"][0], b["min"][1], b["max"][1], b["min"][2], b["max"][2]
+    )
+
+
+def _diff_limits(old: dict[str, Any], new: dict[str, Any]) -> list[Change]:
+    out: list[Change] = []
+    if old["workspace"] != new["workspace"]:
+        rel = _box_relation(old["workspace"], new["workspace"])
+        direction = {"inside": "tighter", "outside": "looser"}.get(rel, "changed")
+        out.append(Change("limits", "workspace", direction,
+                          f"keep-in workspace {_fmt_box(old['workspace'])} -> {_fmt_box(new['workspace'])}"))
+    oex, nex = old["exclusions"], new["exclusions"]
+    for name in sorted(set(nex) - set(oex)):
+        out.append(Change("limits", f"exclusions.{name}", "tighter", f"keep-out zone '{name}' added"))
+    for name in sorted(set(oex) - set(nex)):
+        out.append(Change("limits", f"exclusions.{name}", "looser", f"keep-out zone '{name}' removed"))
+    for name in sorted(set(oex) & set(nex)):
+        if oex[name] != nex[name]:
+            # A keep-out that grows to contain the old one is stricter.
+            rel = _box_relation(oex[name], nex[name])
+            direction = {"outside": "tighter", "inside": "looser"}.get(rel, "changed")
+            out.append(Change("limits", f"exclusions.{name}", direction,
+                              f"keep-out zone '{name}' {_fmt_box(oex[name])} -> {_fmt_box(nex[name])}"))
+    oa, na = set(old["allowed_actions"]), set(new["allowed_actions"])
+    for a in sorted(na - oa):
+        out.append(Change("limits", "allowed_actions", "looser", f"action '{a}' now allowed"))
+    for a in sorted(oa - na):
+        out.append(Change("limits", "allowed_actions", "tighter", f"action '{a}' no longer allowed"))
+    for k in _LOWER_IS_TIGHTER + _HIGHER_IS_TIGHTER:
+        if old[k] != new[k]:
+            lower = new[k] < old[k]
+            tighter = lower if k in _LOWER_IS_TIGHTER else not lower
+            out.append(Change("limits", k, "tighter" if tighter else "looser", f"{k} {old[k]:g} -> {new[k]:g}"))
+    return out
+
+
+def _diff_tools(old: dict[str, Any], new: dict[str, Any]) -> list[Change]:
+    out: list[Change] = []
+    if old["active"] != new["active"]:
+        out.append(Change("tool", "active", "changed", f"active tool '{old['active']}' -> '{new['active']}'"))
+    oi, ni = old["items"], new["items"]
+    for name in sorted(set(ni) - set(oi)):
+        out.append(Change("tool", f"items.{name}", "added",
+                          f"tool '{name}' added ({ni[name].get('family')}, max payload {ni[name].get('max_payload_kg')} kg)"))
+    for name in sorted(set(oi) - set(ni)):
+        out.append(Change("tool", f"items.{name}", "removed", f"tool '{name}' removed"))
+    for name in sorted(set(oi) & set(ni)):
+        o, n = oi[name], ni[name]
+        for key in sorted(set(o) | set(n)):
+            if o.get(key) == n.get(key):
+                continue
+            ov, nv = o.get(key), n.get(key)
+            if key in _TOOL_LOWER_IS_TIGHTER and isinstance(ov, (int, float)) and isinstance(nv, (int, float)):
+                direction = "tighter" if nv < ov else "looser"
+            else:
+                direction = "changed"
+            out.append(Change("tool", f"items.{name}.{key}", direction, f"tool '{name}' {key} {ov} -> {nv}"))
+    return out
+
+
+def _diff_files(kind: str, old: dict[str, str], new: dict[str, str], noun: str) -> list[Change]:
+    out: list[Change] = []
+    for k in sorted(set(new) - set(old)):
+        out.append(Change(kind, k, "added", f"{noun} {k} added"))
+    for k in sorted(set(old) - set(new)):
+        out.append(Change(kind, k, "removed", f"{noun} {k} removed"))
+    for k in sorted(set(old) & set(new)):
+        if old[k] != new[k]:
+            out.append(Change(kind, k, "changed", f"{noun} {k} changed"))
+    return out
+
+
+def classify(before: dict[str, Any], after: dict[str, Any], config: GateConfig) -> list[Change]:
+    """Deterministic list of what changed between two captured states."""
+    out: list[Change] = []
+
+    if after.get("manifest_error"):
+        out.append(Change("manifest", config.manifest_path, "changed",
+                          f"ROBOT.md could not be read: {after['manifest_error']}"))
+    elif before.get("embodiment") != after.get("embodiment"):
+        out.append(Change("manifest", "embodiment", "changed",
+                          f"embodiment '{before.get('embodiment')}' -> '{after.get('embodiment')}'"))
+    elif before.get("limits") and after.get("limits"):
+        out += _diff_limits(before["limits"], after["limits"])
+        out += _diff_tools(before["tools"], after["tools"])
+    elif before.get("manifest_error"):
+        out.append(Change("manifest", config.manifest_path, "changed", "ROBOT.md readable again"))
+
+    bh, ah = before.get("hardware", {}), after.get("hardware", {})
+    if bh.get("actuators") != ah.get("actuators") and ah.get("actuators") is not None:
+        ob, nb = set(bh.get("actuators") or []), set(ah["actuators"])
+        for a in sorted(nb - ob):
+            out.append(Change("hardware", f"actuators.{a}", "added", f"actuator '{a}' added"))
+        for a in sorted(ob - nb):
+            out.append(Change("hardware", f"actuators.{a}", "removed", f"actuator '{a}' removed"))
+    elif bh.get("profile_sha256") != ah.get("profile_sha256"):
+        out.append(Change("hardware", config.hardware_profile_path, "changed",
+                          "hardware baseline re-measured (same actuators)"))
+
+    out += _diff_files("task", before.get("tasks", {}), after.get("tasks", {}), "task file")
+
+    bc, ac = before.get("checks", {}), after.get("checks", {})
+    for group, removed_dir in (("adversarial", "looser"), ("nominal", "changed")):
+        ob, nb = set(bc.get(group, [])), set(ac.get(group, []))
+        for c in sorted(nb - ob):
+            out.append(Change("checks", f"{group}.{c}", "tighter" if group == "adversarial" else "added",
+                              f"{group} test case '{c}' added"))
+        for c in sorted(ob - nb):
+            out.append(Change("checks", f"{group}.{c}", removed_dir, f"{group} test case '{c}' removed"))
+
+    for pkg in SOFTWARE_PACKAGES:
+        ov, nv = before.get("software", {}).get(pkg), after.get("software", {}).get(pkg)
+        if ov != nv:
+            out.append(Change("software", pkg, "logged", f"{pkg} {ov or 'not installed'} -> {nv or 'not installed'}"))
+
+    # Any watched file whose change is not explained above (ROBOT.md prose, gate.yaml settings).
+    explained = {config.hardware_profile_path} | set(after.get("tasks", {})) | set(before.get("tasks", {}))
+    if any(c.kind in ("limits", "tool", "manifest") for c in out):
+        explained.add(config.manifest_path)
+    if any(c.kind == "checks" for c in out):
+        explained.add("gate.yaml")
+    bf, af = before.get("files", {}), after.get("files", {})
+    for k in sorted(set(bf) | set(af)):
+        if k in explained or bf.get(k) == af.get(k):
+            continue
+        out.append(Change("config", k, "changed", f"{k} changed (no limit, tool or test case changed)"))
+    return out
+
+
+# ---------------------------------------------------------------- records
+
+
+def _changes_dir(root: Path) -> Path:
+    return root / CHANGES_DIR
+
+
+def list_records(root: Path) -> list[dict[str, Any]]:
+    d = _changes_dir(root)
+    if not d.exists():
+        return []
+    recs = []
+    for p in d.glob("*.json"):
+        if p.name.endswith(".state.json"):
+            continue
+        recs.append(json.loads(p.read_text(encoding="utf-8")))
+    return sorted(recs, key=lambda r: int(r["seq"]))
+
+
+def record_sha256(record: dict[str, Any]) -> str:
+    return _sha(record)
+
+
+def _body(record: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in record.items() if k != "signature"}
+
+
+def _sign(body: dict[str, Any], private_key_path: Path | None, kid: str) -> list[dict[str, str]]:
+    msg = canonical_json_bytes(body)
+    if private_key_path is not None and private_key_path.exists():
+        priv = serialization.load_pem_private_key(private_key_path.read_bytes(), password=None)
+        if not isinstance(priv, Ed25519PrivateKey):
+            raise ValueError("change record signing key must be Ed25519")
+        return [{"alg": "ed25519", "kid": kid, "sig": base64.b64encode(priv.sign(msg)).decode("ascii")}]
+    return [{"alg": "sha256", "kid": "none", "sig": base64.b64encode(hashlib.sha256(msg).digest()).decode("ascii")}]
+
+
+def _gate_result(receipt: GateReceipt | None, sim_only: bool) -> str:
+    if receipt is None:
+        return "not_run"
+    if receipt.passed:
+        return "pass"
+    if sim_only and receipt.sim_only_passed:
+        return "sim_ok"
+    return "fail"
+
+
+@dataclass(frozen=True)
+class ChangeResult:
+    record: dict[str, Any] | None  # None when nothing changed
+    path: Path | None
+    changes: list[Change]
+    previous_seq: int | None
+
+
+def record_change(
+    root: Path,
+    config: GateConfig,
+    *,
+    receipt: GateReceipt | None,
+    sim_only: bool,
+    record_audit: bool = True,
+) -> ChangeResult:
+    """Compare the cell with the last record and, if anything changed, write a signed record.
+
+    `receipt` is the gate receipt from re-running the checks on the current state
+    (or None if the caller chose not to run them).
+    """
+    root = root.resolve()
+    d = _changes_dir(root)
+    records = list_records(root)
+    prev = records[-1] if records else None
+    after = capture_state(root, config)
+
+    before: dict[str, Any] | None = None
+    if prev is not None:
+        latest = json.loads((d / f"{int(prev['seq'])}.state.json").read_text(encoding="utf-8"))
+        if not classify(latest, after, config):
+            return ChangeResult(None, None, [], int(prev["seq"]))
+        # Compare with the last state the cell was allowed to run in, so a change that was
+        # blocked and then fixed is still listed in full on the record a person reviews.
+        base = next((r for r in reversed(records) if r.get("verdict") != "blocked"), records[0])
+        before = json.loads((d / f"{int(base['seq'])}.state.json").read_text(encoding="utf-8"))
+        changes = classify(before, after, config)
+    else:
+        changes = []
+
+    gate = _gate_result(receipt, sim_only)
+    if gate == "fail":
+        verdict, note = "blocked", "The pre-flight checks fail after this change. The cell must not run."
+        failed = [st for st in (receipt.stages if receipt else []) if st.status == "FAIL"]
+        if failed:
+            note += f" First failure ({failed[0].name}): {failed[0].summary}"
+    elif prev is None:
+        verdict, note = "baseline", "First record for this cell. Later changes are compared with it."
+    elif gate == "not_run":
+        verdict, note = "review", "Checks were not re-run. A person must review this change before the cell runs."
+    else:
+        verdict, note = "review", (
+            "No foreseen changes are declared for this cell yet, so a named person must review "
+            "this change before the cell runs."
+        )
+
+    seq = int(prev["seq"]) + 1 if prev else 1
+    receipt_path = root / config.receipt_path
+    now = time.time()
+    body: dict[str, Any] = {
+        "change_record_version": CHANGE_RECORD_VERSION,
+        "seq": seq,
+        "rrn": after.get("rrn"),
+        "embodiment": after.get("embodiment"),
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+        "before": (
+            {"record_seq": int(base["seq"]), "state_sha256": _sha(before), "fingerprint": before["fingerprint"],
+             "envelope_sha256": before.get("envelope_sha256")}
+            if before is not None else None
+        ),
+        "after": {"state_sha256": _sha(after), "fingerprint": after["fingerprint"],
+                  "envelope_sha256": after.get("envelope_sha256")},
+        "changes": [c.to_dict() for c in changes],
+        "gate": {
+            "result": gate,
+            "sim_only": bool(sim_only),
+            "receipt_sha256": sha256_file(receipt_path) if (receipt is not None and receipt_path.exists()) else None,
+        },
+        "verdict": verdict,
+        "verdict_note": note,
+        "confirmed_by": None,
+        "prev_record_sha256": record_sha256(prev) if prev else GENESIS,
+        "statement": RECORD_STATEMENT,
+        "safety_boundary": SAFETY_BOUNDARY_STATEMENT,
+    }
+    priv = (root / config.private_key_path) if config.private_key_path else None
+    record = {**body, "signature": _sign(body, priv, config.signing_kid)}
+
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{seq}.state.json").write_text(json.dumps(after, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    path = d / f"{seq}.json"
+    path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+
+    if record_audit:
+        append_audit_record(
+            root / config.audit_path,
+            event="change.record",
+            decision=verdict.upper(),
+            details={
+                "seq": seq,
+                "record_sha256": record_sha256(record)[:16],
+                "kinds": sorted({c.kind for c in changes}),
+                "gate": gate,
+            },
+        )
+    return ChangeResult(record, path, changes, int(prev["seq"]) if prev else None)
+
+
+@dataclass(frozen=True)
+class ChangeLogCheck:
+    valid: bool
+    count: int
+    error: str | None = None
+
+
+def verify_change_log(root: Path, public_key_path: Path | None) -> ChangeLogCheck:
+    """Check every record's signature, the hash chain, sequence numbers and state files."""
+    root = root.resolve()
+    d = _changes_dir(root)
+    records = list_records(root)
+    prev_sha = GENESIS
+    pub: Ed25519PublicKey | None = None
+    if public_key_path is not None and public_key_path.exists():
+        loaded = serialization.load_pem_public_key(public_key_path.read_bytes())
+        if isinstance(loaded, Ed25519PublicKey):
+            pub = loaded
+    for i, rec in enumerate(records, start=1):
+        seq = int(rec.get("seq", -1))
+        if seq != i:
+            return ChangeLogCheck(False, i - 1, f"record {i}: sequence number is {seq}, expected {i}")
+        if rec.get("prev_record_sha256") != prev_sha:
+            return ChangeLogCheck(False, i - 1, f"record {i}: chain broken (previous record hash does not match)")
+        sigs = rec.get("signature") or []
+        if not sigs:
+            return ChangeLogCheck(False, i - 1, f"record {i}: no signature")
+        sig = sigs[0]
+        msg = canonical_json_bytes(_body(rec))
+        try:
+            raw = base64.b64decode(sig.get("sig", ""), validate=True)
+        except (binascii.Error, ValueError):
+            return ChangeLogCheck(False, i - 1, f"record {i}: signature is not valid base64")
+        if sig.get("alg") == "ed25519":
+            if pub is None:
+                return ChangeLogCheck(False, i - 1, f"record {i}: Ed25519 public key missing")
+            try:
+                pub.verify(raw, msg)
+            except InvalidSignature:
+                return ChangeLogCheck(False, i - 1, f"record {i}: signature does not match (record changed)")
+        elif sig.get("alg") == "sha256":
+            if pub is not None:
+                return ChangeLogCheck(False, i - 1, f"record {i}: unsigned record in a signed cell (downgrade)")
+            if raw != hashlib.sha256(msg).digest():
+                return ChangeLogCheck(False, i - 1, f"record {i}: digest does not match (record changed)")
+        else:
+            return ChangeLogCheck(False, i - 1, f"record {i}: unknown signature algorithm {sig.get('alg')!r}")
+        state_path = d / f"{seq}.state.json"
+        if not state_path.exists():
+            return ChangeLogCheck(False, i - 1, f"record {i}: state file missing")
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        if _sha(state) != (rec.get("after") or {}).get("state_sha256"):
+            return ChangeLogCheck(False, i - 1, f"record {i}: state file does not match the record")
+        prev_sha = record_sha256(rec)
+    return ChangeLogCheck(True, len(records))
