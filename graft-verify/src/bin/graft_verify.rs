@@ -4,6 +4,9 @@
 //!                [--signer <domain> --keys <rcan-keys.json>] [--log <entries.json>]
 //!                [--previous <earlier passport.json>]
 //!   graft-verify log <entries.json> [--witness <heads.jsonl>]
+//!   graft-verify change-chain <dir-or-file> [--pubkey <file>] [--approver-pubkey <file|id=file>]
+//!                [--foreseen <foreseen_changes.yaml>] [--foreseen-sha256 <hex>]
+//!                [--foreseen-pubkey <file>] [--require-approver-keys] [--json]
 //!   graft-verify signer <domain> <rcan-keys.json>
 //!   graft-verify canon <file.json>
 //!
@@ -11,6 +14,7 @@
 
 use graft_verify as gv;
 use serde_json::Value;
+use std::path::Path;
 use std::process::ExitCode;
 
 const USAGE: &str = "graft-verify: check Graft Robotics records offline.
@@ -29,15 +33,24 @@ const USAGE: &str = "graft-verify: check Graft Robotics records offline.
       Recomputes every entry hash and the whole chain. --witness also checks the
       log against heads recorded by the public witness repository.
 
+  graft-verify change-chain <dir-or-file> [--pubkey <file>]
+               [--approver-pubkey <file|id=file>]
+               [--foreseen <foreseen_changes.yaml>] [--foreseen-sha256 <hex>]
+               [--foreseen-pubkey <file>] [--require-approver-keys] [--json]
+      Verifies a cell's change-record chain (a directory of <seq>.json files or a
+      JSON array/bundle): RFC 8785 digests, Ed25519 signatures (cell key and optional
+      per-approver key), unbroken prev_record_sha256 linkage, open reviews, and
+      foreseen_changes.yaml hash/signature binding.
+
   graft-verify signer <domain> <rcan-keys.json>
-      Checks a website's RCAN key file (RCAN §8.6): each key's domain proof and dates.
+      Checks a website's RCAN key file (RCAN §5.8): each key's domain proof and dates.
 
   graft-verify canon <file.json>
       Prints the RFC 8785 canonical form, for comparing implementations.
 
 Exit status: 0 all checks passed, 1 a check failed, 2 bad command or unreadable file.
-A passing check means the record is intact and was signed by the key. It says
-nothing about whether a robot cell is safe.";
+A passing check means the record is intact and was signed by the key. It does not
+decide whether a change is a substantial modification or whether a robot cell is safe.";
 
 struct Fail(u8, String);
 
@@ -74,14 +87,20 @@ fn day(t: i64) -> String {
 struct Args {
     pos: Vec<String>,
     opts: Vec<(String, String)>,
+    flags: Vec<String>,
 }
 
-fn parse_args(raw: &[String], allowed: &[&str]) -> Result<Args, Fail> {
-    let mut a = Args { pos: vec![], opts: vec![] };
+fn parse_args_with_flags(raw: &[String], allowed: &[&str], flags: &[&str]) -> Result<Args, Fail> {
+    let mut a = Args { pos: vec![], opts: vec![], flags: vec![] };
     let mut i = 0;
     while i < raw.len() {
         let s = &raw[i];
         if let Some(name) = s.strip_prefix("--") {
+            if flags.contains(&name) {
+                a.flags.push(name.to_string());
+                i += 1;
+                continue;
+            }
             if !allowed.contains(&name) {
                 return Err(Fail(2, format!("unknown option --{name}\n\n{USAGE}")));
             }
@@ -96,9 +115,21 @@ fn parse_args(raw: &[String], allowed: &[&str]) -> Result<Args, Fail> {
     Ok(a)
 }
 
+fn parse_args(raw: &[String], allowed: &[&str]) -> Result<Args, Fail> {
+    parse_args_with_flags(raw, allowed, &[])
+}
+
 impl Args {
     fn get(&self, k: &str) -> Option<&str> {
         self.opts.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str())
+    }
+
+    fn get_all(&self, k: &str) -> Vec<&str> {
+        self.opts.iter().filter(|(n, _)| n == k).map(|(_, v)| v.as_str()).collect()
+    }
+
+    fn has_flag(&self, k: &str) -> bool {
+        self.flags.iter().any(|f| f == k)
     }
 }
 
@@ -239,6 +270,292 @@ fn cmd_signer(raw: &[String]) -> Result<(), Fail> {
     Ok(())
 }
 
+fn read_pubkeys_file(path: &str) -> Result<Vec<String>, Fail> {
+    let text = std::fs::read_to_string(path).map_err(|e| Fail(2, format!("cannot read {path}: {e}")))?;
+    gv::parse_public_keys_text(&text).map_err(|e| Fail(2, format!("{path}: {e}")))
+}
+
+fn load_change_chain_input(
+    path_str: &str,
+) -> Result<(Vec<Value>, Option<std::path::PathBuf>, Option<Value>), Fail> {
+    let p = Path::new(path_str);
+    if p.is_dir() {
+        let mut recs: Vec<(u64, String, Value)> = Vec::new();
+        let entries = std::fs::read_dir(p)
+            .map_err(|e| Fail(2, format!("cannot read directory {path_str}: {e}")))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| Fail(2, format!("cannot read directory entry in {path_str}: {e}")))?;
+            let ep = entry.path();
+            let Some(name) = ep.file_name().and_then(|n| n.to_str()) else { continue };
+            if !name.ends_with(".json") || name.ends_with(".state.json") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&ep)
+                .map_err(|e| Fail(2, format!("cannot read {}: {e}", ep.display())))?;
+            let val: Value = serde_json::from_str(&text)
+                .map_err(|e| Fail(2, format!("{} is not valid JSON: {e}", ep.display())))?;
+            let seq = val
+                .get("seq")
+                .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
+                .unwrap_or(u64::MAX);
+            recs.push((seq, name.to_string(), val));
+        }
+        recs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let list = recs.into_iter().map(|(_, _, v)| v).collect();
+        return Ok((list, Some(p.to_path_buf()), None));
+    }
+
+    let doc = read_json(path_str)?;
+    match &doc {
+        Value::Array(arr) => Ok((arr.clone(), None, None)),
+        Value::Object(obj) => {
+            if let Some(Value::Array(arr)) = obj.get("records").or_else(|| obj.get("changes")) {
+                Ok((arr.clone(), None, Some(doc)))
+            } else if obj.contains_key("seq") && obj.contains_key("prev_record_sha256") {
+                Ok((vec![doc], None, None))
+            } else {
+                Err(Fail(
+                    2,
+                    format!("{path_str} is not a change record, JSON array, or bundle with \"records\""),
+                ))
+            }
+        }
+        _ => Err(Fail(
+            2,
+            format!("{path_str} must be a directory of change records or a JSON array/bundle"),
+        )),
+    }
+}
+
+fn cmd_change_chain(raw: &[String]) -> Result<(), Fail> {
+    let a = parse_args_with_flags(
+        raw,
+        &[
+            "pubkey",
+            "key",
+            "approver-pubkey",
+            "foreseen",
+            "foreseen-sha256",
+            "foreseen-pubkey",
+        ],
+        &["require-approver-keys", "json"],
+    )?;
+    let [path] = a.pos.as_slice() else { return Err(Fail(2, USAGE.into())) };
+    let json_out = a.has_flag("json");
+
+    let (records, dir_opt, bundle_opt) = load_change_chain_input(path)?;
+    let mut opts = gv::ChangeVerifyOptions::default();
+
+    // Load optional embedded fields from a JSON bundle if present.
+    if let Some(bundle) = &bundle_opt {
+        if let Some(pk) = bundle.get("pubkey") {
+            opts.cell_pubkeys
+                .extend(gv::parse_public_keys_value(pk).map_err(|e| Fail(2, format!("{path} pubkey: {e}")))?);
+        }
+        if let Some(pks) = bundle.get("pubkeys") {
+            opts.cell_pubkeys
+                .extend(gv::parse_public_keys_value(pks).map_err(|e| Fail(2, format!("{path} pubkeys: {e}")))?);
+        }
+        if let Some(fy) = bundle.get("foreseen_yaml").and_then(Value::as_str) {
+            opts.foreseen_bytes = Some(fy.as_bytes().to_vec());
+        }
+        if let Some(fsha) = bundle.get("expected_foreseen_sha256").and_then(Value::as_str) {
+            if !fsha.trim().is_empty() {
+                opts.expected_foreseen_sha256 = Some(fsha.to_string());
+            }
+        }
+        if let Some(ap) = bundle.get("approver_pubkeys") {
+            match ap {
+                Value::Object(m) if !m.contains_key("kty") && !m.contains_key("keys") => {
+                    for (id, kv) in m {
+                        for x in gv::parse_public_keys_value(kv)
+                            .map_err(|e| Fail(2, format!("{path} approver_pubkeys[{id}]: {e}")))?
+                        {
+                            opts.approver_pubkeys.push((Some(id.clone()), x));
+                        }
+                    }
+                }
+                other => {
+                    for x in gv::parse_public_keys_value(other)
+                        .map_err(|e| Fail(2, format!("{path} approver_pubkeys: {e}")))?
+                    {
+                        opts.approver_pubkeys.push((None, x));
+                    }
+                }
+            }
+        }
+    }
+
+    for kpath in a.get_all("pubkey").into_iter().chain(a.get_all("key")) {
+        opts.cell_pubkeys.extend(read_pubkeys_file(kpath)?);
+    }
+    for fkpath in a.get_all("foreseen-pubkey") {
+        opts.foreseen_pubkeys.extend(read_pubkeys_file(fkpath)?);
+    }
+    for apspec in a.get_all("approver-pubkey") {
+        // Accept either `<file>` or `<approver_id>=<file>` (only split on '=' if path doesn't exist directly).
+        if !Path::new(apspec).exists() {
+            if let Some((id, fpath)) = apspec.split_once('=') {
+                for x in read_pubkeys_file(fpath)? {
+                    opts.approver_pubkeys.push((Some(id.to_string()), x));
+                }
+                continue;
+            }
+        }
+        for x in read_pubkeys_file(apspec)? {
+            opts.approver_pubkeys.push((None, x));
+        }
+    }
+    if let Some(fpath) = a.get("foreseen") {
+        let bytes = std::fs::read(fpath)
+            .map_err(|e| Fail(2, format!("cannot read {fpath}: {e}")))?;
+        opts.foreseen_bytes = Some(bytes);
+    }
+    if let Some(fsha) = a.get("foreseen-sha256") {
+        opts.expected_foreseen_sha256 = Some(fsha.to_string());
+    }
+    if a.has_flag("require-approver-keys") {
+        opts.require_approver_keys = true;
+    }
+
+    let checked = match gv::verify_change_chain(&records, &opts) {
+        Ok(c) => c,
+        Err(e) => {
+            if json_out {
+                let first = e.errors.first().cloned().unwrap_or_else(|| "chain verification failed".into());
+                let out = serde_json::json!({
+                    "ok": false,
+                    "chain_valid": false,
+                    "error": first,
+                    "errors": e.errors,
+                    "verified_count": e.verified_count,
+                });
+                println!("{out}");
+                return Err(Fail(1, String::new()));
+            }
+            let msg = e
+                .errors
+                .iter()
+                .map(|m| format!("FAIL  {m}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Err(Fail(1, msg));
+        }
+    };
+
+    // If reading from a directory, also verify any companion `<seq>.state.json` files present.
+    let mut state_files_checked: u64 = 0;
+    if let Some(dir) = dir_opt {
+        for (rec_val, rec_checked) in records.iter().zip(checked.records.iter()) {
+            let state_path = dir.join(format!("{}.state.json", rec_checked.seq));
+            if state_path.exists() {
+                let text = std::fs::read_to_string(&state_path)
+                    .map_err(|e| Fail(2, format!("cannot read {}: {e}", state_path.display())))?;
+                let state_val: Value = serde_json::from_str(&text)
+                    .map_err(|e| Fail(2, format!("{} is not valid JSON: {e}", state_path.display())))?;
+                let computed = gv::canonicalize(&state_val)
+                    .map(|c| gv::sha256_hex(c.as_bytes()))
+                    .map_err(|e| Fail(1, format!("FAIL  record {}: state file cannot be canonicalized: {e}", rec_checked.seq)))?;
+                let want = rec_val
+                    .get("after")
+                    .and_then(|af| af.get("state_sha256"))
+                    .and_then(Value::as_str);
+                if want != Some(computed.as_str()) {
+                    let err_msg = format!(
+                        "record {}: companion state file {} does not match after.state_sha256",
+                        rec_checked.seq,
+                        state_path.display()
+                    );
+                    if json_out {
+                        let out = serde_json::json!({
+                            "ok": false,
+                            "chain_valid": false,
+                            "error": err_msg,
+                            "errors": [err_msg],
+                            "verified_count": checked.record_count,
+                        });
+                        println!("{out}");
+                        return Err(Fail(1, String::new()));
+                    }
+                    return Err(Fail(1, format!("FAIL  {err_msg}")));
+                }
+                state_files_checked += 1;
+            }
+        }
+    }
+
+    if json_out {
+        let mut out = gv::wasm::checked_change_chain_to_json(&checked);
+        if state_files_checked > 0 {
+            out["state_files_checked"] = serde_json::json!(state_files_checked);
+        }
+        println!("{out}");
+        return Ok(());
+    }
+
+    ok(format!(
+        "change chain intact ({} record{}, head #{}, sha256 {})",
+        checked.record_count,
+        if checked.record_count == 1 { "" } else { "s" },
+        checked.head_seq,
+        checked.head_sha256
+    ));
+    let vc = &checked.verdict_counts;
+    println!(
+        "      verdicts: baseline={} inside={} review={} blocked={} confirmed={} rejected={} (latest: {})",
+        vc.baseline, vc.inside, vc.review, vc.blocked, vc.confirmed, vc.rejected, checked.latest_verdict
+    );
+    println!(
+        "      open reviews: {}{}",
+        checked.open_reviews_count,
+        if checked.open_review_seqs.is_empty() {
+            String::new()
+        } else {
+            let list = checked
+                .open_review_seqs
+                .iter()
+                .map(|s| format!("#{s}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(" ({list})")
+        }
+    );
+    if let Some(fsha) = &checked.declared_foreseen_sha256 {
+        let by = checked.declared_foreseen_by.as_deref().unwrap_or("unspecified");
+        let on = checked.declared_foreseen_on.as_deref().unwrap_or("unspecified");
+        let ra = checked.declared_risk_assessment_ref.as_deref().unwrap_or("unspecified");
+        println!("      declared foreseen hash: {fsha} (declared_on: {on}, declared_by: {by}, ref: {ra})");
+    } else {
+        println!("      declared foreseen hash: none");
+    }
+    if checked.foreseen_binding_checked {
+        ok(format!(
+            "foreseen_changes.yaml hash matches chain{}",
+            match checked.foreseen_file_signature_valid {
+                Some(true) => " (FORESEEN-SIG verified)",
+                Some(false) => " (unsigned)",
+                None => "",
+            }
+        ));
+    }
+    for dec in &checked.approver_decisions {
+        let sig_note = match (dec.approver_signature_present, dec.approver_signature_verified) {
+            (true, Some(true)) => "approver Ed25519 verified",
+            (true, None) => "approver Ed25519 present (pass --approver-pubkey to verify)",
+            (true, Some(false)) => "approver Ed25519 failed",
+            (false, _) => "cell key only",
+        };
+        println!(
+            "      decision #{}: {} #{} by {} ({sig_note})",
+            dec.seq, dec.verdict, dec.decides_seq, dec.by
+        );
+    }
+    if state_files_checked > 0 {
+        ok(format!("verified {state_files_checked} companion state file(s)"));
+    }
+    Ok(())
+}
+
 fn cmd_canon(raw: &[String]) -> Result<(), Fail> {
     let [path] = raw else { return Err(Fail(2, USAGE.into())) };
     let c = gv::canonicalize(&read_json(path)?).map_err(|e| Fail(1, e))?;
@@ -251,6 +568,7 @@ fn main() -> ExitCode {
     let r = match args.first().map(String::as_str) {
         Some("passport") => cmd_passport(&args[1..]),
         Some("log") => cmd_log(&args[1..]),
+        Some("change-chain") => cmd_change_chain(&args[1..]),
         Some("signer") => cmd_signer(&args[1..]),
         Some("canon") => cmd_canon(&args[1..]),
         Some("--version" | "-V") => {
@@ -266,7 +584,9 @@ fn main() -> ExitCode {
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(Fail(code, msg)) => {
-            eprintln!("{msg}");
+            if !msg.is_empty() {
+                eprintln!("{msg}");
+            }
             ExitCode::from(code)
         }
     }

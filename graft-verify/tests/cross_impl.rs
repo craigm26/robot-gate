@@ -89,7 +89,7 @@ fn rrn_passport_verifies() {
 }
 
 #[test]
-fn signer_files_follow_rcan_8_6() {
+fn signer_files_follow_rcan_5_8() {
     let f = data("signers.json");
     let domain = "valley-cobot.example";
     let keys = parse_signer_file(&f["file"], domain).unwrap();
