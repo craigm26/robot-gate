@@ -31,7 +31,7 @@ GENERATE_COMPLIANCE_PACK="${GENERATE_COMPLIANCE_PACK:-true}"
 VERIFY_COMPLIANCE_PACK="${VERIFY_COMPLIANCE_PACK:-true}"
 
 is_truthy() {
-  case "${1,,}" in
+  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
     1|true|yes|y|on) return 0 ;;
     *) return 1 ;;
   esac

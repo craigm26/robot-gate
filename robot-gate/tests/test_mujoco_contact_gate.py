@@ -23,9 +23,10 @@ import math
 from pathlib import Path
 from typing import Sequence
 
-import mujoco
 import numpy as np
 import pytest
+
+mujoco = pytest.importorskip("mujoco")  # the `sim` extra; not built for every platform
 import yaml
 
 from robot_gate import SAFETY_BOUNDARY_STATEMENT

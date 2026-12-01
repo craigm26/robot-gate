@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.3.1] - 2026-11-30
+
+### Changed
+
+- **The Rust kernel (`graft-core`) installs by default on Linux and macOS.** It
+  was optional, so most installs ran the pure-Python path check, which is
+  about 60 times slower (50 waypoints and 6 keep-out zones on a Raspberry Pi 5:
+  44 us in Rust, 2.7 ms in Python, same verdict). graft-core 0.2.0 now ships
+  prebuilt for Linux x86_64 and aarch64 (glibc 2.17 and later) and for macOS on
+  Apple silicon and Intel. On other platforms, Windows included, robot-gate
+  installs without it and uses the Python fallback, as before.
+
+### Fixed
+
+- `ci/cloudflare-build.sh` works with the bash 3.2 that macOS ships (it used
+  `${1,,}`, which needs bash 4).
+- The MuJoCo tests skip when the `sim` extra is not installed, instead of
+  failing (MuJoCo 4 has no build for every platform, Intel macOS included).
+
 ## [0.3.0] - 2026-11-30
 
 ### Added
