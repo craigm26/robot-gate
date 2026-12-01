@@ -1,0 +1,705 @@
+{
+  "cell_pub_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA8h3V1JfPnnsJFZOboUkStGd2GtOGMxe4bsW8jwwf8pE=\n-----END PUBLIC KEY-----\n",
+  "cell_pub_jwk": {
+    "kty": "OKP",
+    "crv": "Ed25519",
+    "x": "8h3V1JfPnnsJFZOboUkStGd2GtOGMxe4bsW8jwwf8pE"
+  },
+  "approver_id": "role:cell_tech_shift_a",
+  "approver_pub_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEACiIvRhz3l5boaRwkNHJBZ/DssvtfdmgVU4uyAXeJAmw=\n-----END PUBLIC KEY-----\n",
+  "approver_pub_jwk": {
+    "kty": "OKP",
+    "crv": "Ed25519",
+    "x": "CiIvRhz3l5boaRwkNHJBZ_DssvtfdmgVU4uyAXeJAmw"
+  },
+  "other_pub_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAlb35anCD5xsghIbTHgkGko1yALTiguOyaI4PxRgUuqU=\n-----END PUBLIC KEY-----\n",
+  "foreseen_pub_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAkv8ShJ4RNR+Kz5C6H0znSRfosfL44u5hHTVgv3ANOCo=\n-----END PUBLIC KEY-----\n",
+  "foreseen_yaml": "# Foreseen changes for this cell (draft format 0.1).\n# Declare only changes your risk assessment actually covers. Anything not listed\n# goes to a named person for review. Edit, then: robot-gate foreseen sign --dir .\nversion: 0.1-draft\ndeclared_by: 'Example Integrator GmbH'\nrisk_assessment_ref: 'RA-2027-014 rev B'\nrules:\n- kind: limits\n  direction: tighter_only\n- kind: hardware\n  remeasure: true\n- kind: task\n  paths:\n  - skills/*\n  - policies/*\n- kind: checks\n  allow_added: true\n- kind: software\n  log_only: true\n  review_on: major_version\n# FORESEEN-SIG kid=integrator-eu-1 sig=WxvgHxKj92Axc1VYhAdo3jR+yH2hK1Lgw/mc55qj2ebDiz5hfuJhTg7HwQr/ppq+6uolbX76g9f0WfOCtmzpAg==\n",
+  "foreseen_sha256": "9d5494f2132a9d3b51c840432db7cdb561678404bce3e34819455aedf8ac746c",
+  "records": [
+    {
+      "change_record_version": "0.1-draft",
+      "seq": 1,
+      "rrn": null,
+      "embodiment": "so_arm101",
+      "at": "2026-12-01T08:00:00Z",
+      "before": null,
+      "after": {
+        "state_sha256": "4170ab37aa920be2d804abd4f17cd6cb1ca8e6b6286a8a6b6d5cc28df5dd8ec0",
+        "fingerprint": "05a10b3cc818b3d9c3a4697d6c91be686a3abf76adc1f22dff157714a34bde33",
+        "envelope_sha256": "bf40d2f35e6ba49e143d0d74b6e80b9fab2fb4352c26a84f4ab2ed222541d618"
+      },
+      "changes": [],
+      "foreseen": {
+        "path": "foreseen_changes.yaml",
+        "status": "valid",
+        "sha256": "9d5494f2132a9d3b51c840432db7cdb561678404bce3e34819455aedf8ac746c",
+        "kid": "integrator-eu-1",
+        "declared_by": "Example Integrator GmbH",
+        "risk_assessment_ref": "RA-2027-014 rev B",
+        "error": null
+      },
+      "gate": {
+        "result": "sim_ok",
+        "sim_only": true,
+        "receipt_sha256": "4e3e180263ecb8e1431403fa9c0868683cd01054e9890b31b2bf1ada549f5bb5"
+      },
+      "verdict": "baseline",
+      "verdict_note": "First record for this cell. Later changes are compared with it.",
+      "decision": null,
+      "foreseen_changes_sha256": "9d5494f2132a9d3b51c840432db7cdb561678404bce3e34819455aedf8ac746c",
+      "prev_record_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "statement": "This record lists facts about a change to the cell. It does not decide whether the change is a substantial modification under EU 2023/1230 Art. 3(16); the manufacturer, integrator or their consultant decides that.",
+      "safety_boundary": "robot-gate and robot-md-gateway provide a deterministic, default-deny software enforcement gateway, pre-flight regression gate, and offline-verifiable audit layer. They are NOT a safety-rated emergency stop (ISO 13850) and never replace certified hardwired power cutoffs or ISO 13849-1 safety relays.",
+      "signature": [
+        {
+          "alg": "ed25519",
+          "kid": "cell-eu-1",
+          "sig": "d/pmE6q6qK6VFO7cxtyhmAo+3QnWdGzk36j28dKbt+W3fIdBCtXvs/EdIWq6PnMveI8SCeUsDnJTQ+qXQd2LCw=="
+        }
+      ]
+    },
+    {
+      "change_record_version": "0.1-draft",
+      "seq": 2,
+      "rrn": null,
+      "embodiment": "so_arm101",
+      "at": "2026-12-01T08:00:00Z",
+      "before": {
+        "record_seq": 1,
+        "state_sha256": "4170ab37aa920be2d804abd4f17cd6cb1ca8e6b6286a8a6b6d5cc28df5dd8ec0",
+        "fingerprint": "05a10b3cc818b3d9c3a4697d6c91be686a3abf76adc1f22dff157714a34bde33",
+        "envelope_sha256": "bf40d2f35e6ba49e143d0d74b6e80b9fab2fb4352c26a84f4ab2ed222541d618"
+      },
+      "after": {
+        "state_sha256": "0fda0c09ade1f2f922786a6e35a38a1ebd13e6be2ec1abae9b31e9a8c862c616",
+        "fingerprint": "1577b4be1e25e7f4e5097e64a288dacb853abdce66c978eda2ec6e5d52445034",
+        "envelope_sha256": "00e8376daa1675075e4f28e4901b157fa212803e62e43457c0499a05805f4553"
+      },
+      "changes": [
+        {
+          "kind": "limits",
+          "field": "max_tcp_velocity_mps",
+          "direction": "tighter",
+          "summary": "max_tcp_velocity_mps 0.35 -> 0.2",
+          "result": "inside",
+          "matched_rule": 0,
+          "reason": "stricter than before (declared: tighter only)"
+        }
+      ],
+      "foreseen": {
+        "path": "foreseen_changes.yaml",
+        "status": "valid",
+        "sha256": "9d5494f2132a9d3b51c840432db7cdb561678404bce3e34819455aedf8ac746c",
+        "kid": "integrator-eu-1",
+        "declared_by": "Example Integrator GmbH",
+        "risk_assessment_ref": "RA-2027-014 rev B",
+        "error": null
+      },
+      "gate": {
+        "result": "sim_ok",
+        "sim_only": true,
+        "receipt_sha256": "0957caed6f34d6717b9570a766c178ac88e889daf905d31ddeb77baf66bcc7d1"
+      },
+      "verdict": "inside",
+      "verdict_note": "Every change matches the foreseen changes declared by Example Integrator GmbH (RA-2027-014 rev B), and the checks pass.",
+      "decision": null,
+      "foreseen_changes_sha256": "9d5494f2132a9d3b51c840432db7cdb561678404bce3e34819455aedf8ac746c",
+      "prev_record_sha256": "5b388cd374c85371eeaafe14c42c9cc2e04a1da90cb1edfdf80cb86d62458ac5",
+      "statement": "This record lists facts about a change to the cell. It does not decide whether the change is a substantial modification under EU 2023/1230 Art. 3(16); the manufacturer, integrator or their consultant decides that.",
+      "safety_boundary": "robot-gate and robot-md-gateway provide a deterministic, default-deny software enforcement gateway, pre-flight regression gate, and offline-verifiable audit layer. They are NOT a safety-rated emergency stop (ISO 13850) and never replace certified hardwired power cutoffs or ISO 13849-1 safety relays.",
+      "signature": [
+        {
+          "alg": "ed25519",
+          "kid": "cell-eu-1",
+          "sig": "Dq/MA+z5T5p4SPsTQlwFzF3kYtNp9sZpGTRh2pg+jtTnf+K+VHgAD2R5ojGjznwj2ZN7RaGknHf+8Hd/3IyMDQ=="
+        }
+      ]
+    },
+    {
+      "change_record_version": "0.1-draft",
+      "seq": 3,
+      "rrn": null,
+      "embodiment": "so_arm101",
+      "at": "2026-12-01T08:00:00Z",
+      "before": {
+        "record_seq": 2,
+        "state_sha256": "0fda0c09ade1f2f922786a6e35a38a1ebd13e6be2ec1abae9b31e9a8c862c616",
+        "fingerprint": "1577b4be1e25e7f4e5097e64a288dacb853abdce66c978eda2ec6e5d52445034",
+        "envelope_sha256": "00e8376daa1675075e4f28e4901b157fa212803e62e43457c0499a05805f4553"
+      },
+      "after": {
+        "state_sha256": "7c4b196917f3de8f99cb637696397893db899f1e43aa48ed9428c99b90226378",
+        "fingerprint": "51a46640d50fa6fc7a8b8730b45385442afbe63ea66c349a98bb714873228c64",
+        "envelope_sha256": "c8023d85cf8a9746044825e6c5671d7561fb5201029689e1cf7e197081add58b"
+      },
+      "changes": [
+        {
+          "kind": "limits",
+          "field": "max_tcp_velocity_mps",
+          "direction": "looser",
+          "summary": "max_tcp_velocity_mps 0.2 -> 0.4",
+          "result": "review",
+          "matched_rule": null,
+          "reason": "limit change is looser; only tighter changes are declared"
+        }
+      ],
+      "foreseen": {
+        "path": "foreseen_changes.yaml",
+        "status": "valid",
+        "sha256": "9d5494f2132a9d3b51c840432db7cdb561678404bce3e34819455aedf8ac746c",
+        "kid": "integrator-eu-1",
+        "declared_by": "Example Integrator GmbH",
+        "risk_assessment_ref": "RA-2027-014 rev B",
+        "error": null
+      },
+      "gate": {
+        "result": "sim_ok",
+        "sim_only": true,
+        "receipt_sha256": "63ef68a2dc98f9f1d8a945dc064d9b1548ff37d8afe689a5c1a8887daecc3874"
+      },
+      "verdict": "review",
+      "verdict_note": "1 change(s) are not covered by the declared foreseen changes. A named person must confirm or reject before the cell runs.",
+      "decision": null,
+      "foreseen_changes_sha256": "9d5494f2132a9d3b51c840432db7cdb561678404bce3e34819455aedf8ac746c",
+      "prev_record_sha256": "a54ebbea48d280f189ac16d7ce7d95835f8d9ad6f7bfcf7bd2242418ddd5a693",
+      "statement": "This record lists facts about a change to the cell. It does not decide whether the change is a substantial modification under EU 2023/1230 Art. 3(16); the manufacturer, integrator or their consultant decides that.",
+      "safety_boundary": "robot-gate and robot-md-gateway provide a deterministic, default-deny software enforcement gateway, pre-flight regression gate, and offline-verifiable audit layer. They are NOT a safety-rated emergency stop (ISO 13850) and never replace certified hardwired power cutoffs or ISO 13849-1 safety relays.",
+      "signature": [
+        {
+          "alg": "ed25519",
+          "kid": "cell-eu-1",
+          "sig": "WLE4Q+FIP9v6nin6chF/LX27xFSZ9hekYDyUUM4NjM5mD+Ep6IU65Z+rkuKG1sWxdhquOxYsHlHrcKTfkYrxDw=="
+        }
+      ]
+    },
+    {
+      "change_record_version": "0.1-draft",
+      "seq": 4,
+      "rrn": null,
+      "embodiment": "so_arm101",
+      "at": "2026-12-01T08:00:00Z",
+      "before": null,
+      "after": {
+        "state_sha256": "7c4b196917f3de8f99cb637696397893db899f1e43aa48ed9428c99b90226378",
+        "fingerprint": "51a46640d50fa6fc7a8b8730b45385442afbe63ea66c349a98bb714873228c64",
+        "envelope_sha256": "c8023d85cf8a9746044825e6c5671d7561fb5201029689e1cf7e197081add58b"
+      },
+      "changes": [],
+      "foreseen": null,
+      "gate": {
+        "result": "not_run",
+        "sim_only": true,
+        "receipt_sha256": null
+      },
+      "verdict": "confirmed",
+      "verdict_note": "role:cell_tech_shift_a confirmed the changes in record #3. The cell may run.",
+      "decision": {
+        "decides_seq": 3,
+        "by": "role:cell_tech_shift_a",
+        "approver_id": "role:cell_tech_shift_a",
+        "note": "Checked against RA-2027-014 rev C",
+        "signed_with": "cell+approver",
+        "approver_kid": "approver-shift-a"
+      },
+      "foreseen_changes_sha256": null,
+      "prev_record_sha256": "6d92172d4b1fe84024f6abf1a0922e99a3a95a46e18666b862c5d1d9cc3ed2f7",
+      "statement": "This record lists facts about a change to the cell. It does not decide whether the change is a substantial modification under EU 2023/1230 Art. 3(16); the manufacturer, integrator or their consultant decides that.",
+      "safety_boundary": "robot-gate and robot-md-gateway provide a deterministic, default-deny software enforcement gateway, pre-flight regression gate, and offline-verifiable audit layer. They are NOT a safety-rated emergency stop (ISO 13850) and never replace certified hardwired power cutoffs or ISO 13849-1 safety relays.",
+      "signature": [
+        {
+          "alg": "ed25519",
+          "kid": "cell-eu-1",
+          "sig": "/aA6LJnodglLE4Zq8E/s5GYypsDoY40DKAn5GgrHvAaPhU44SQnoGVLwe/YFu/b+sZcVDTFhmkFUxQfDEUgBBA=="
+        },
+        {
+          "alg": "ed25519",
+          "kid": "approver-shift-a",
+          "role": "approver",
+          "approver_id": "role:cell_tech_shift_a",
+          "sig": "qL9Sh6h649LP7l5LbhJuE2g8934D5AyvGUd48iFWlKaQvbjU/lvQnuePwek8QM+CCOEPP8J6kaqhBhQsT2SJCQ=="
+        }
+      ]
+    }
+  ],
+  "record_hashes": [
+    "5b388cd374c85371eeaafe14c42c9cc2e04a1da90cb1edfdf80cb86d62458ac5",
+    "a54ebbea48d280f189ac16d7ce7d95835f8d9ad6f7bfcf7bd2242418ddd5a693",
+    "6d92172d4b1fe84024f6abf1a0922e99a3a95a46e18666b862c5d1d9cc3ed2f7",
+    "24d4e883227fcdce8658d4f6770fb4c65b8ec971ce9a9dbc75c8eed5a7bf7663"
+  ],
+  "body_hashes": [
+    "7da79b4a2afe2a082c00bf6b3e5b67387cedf61dea7e218c4b9bebcc339cc95d",
+    "71b7f7244ad898f51c6a1f1c43d0349d6a82d2bd4b6f7f84e35768a11b916bfc",
+    "b7f2d2e45b2cf8bc4e797c237c1be32f1c5ccbe3928ef365f709f085fcd3d3d3",
+    "40b0a20732d0a1a4f8829b34b30b934b11a76c897558bfb47e1b62dcee7c2ade"
+  ],
+  "states": [
+    {
+      "behaviour": null,
+      "checks": {
+        "adversarial": [],
+        "nominal": []
+      },
+      "embodiment": "so_arm101",
+      "envelope_sha256": "bf40d2f35e6ba49e143d0d74b6e80b9fab2fb4352c26a84f4ab2ed222541d618",
+      "files": {
+        "ROBOT.md": "d557ce4a954d7b19d6c6fd51ec2f0b875bb5f1475b192516b37edbcb4dff47d9",
+        "gate.yaml": "6b4c916449eee82963c950270db08c5397074eac77ce54b43dce0f775d6e9f51",
+        "hardware_profile.json": "66483cbe3f1787dbf9048e12a56fe73be34b77cac92000aea1b2a060b76f6d8b"
+      },
+      "fingerprint": "05a10b3cc818b3d9c3a4697d6c91be686a3abf76adc1f22dff157714a34bde33",
+      "foreseen_sha256": "9d5494f2132a9d3b51c840432db7cdb561678404bce3e34819455aedf8ac746c",
+      "hardware": {
+        "actuators": [
+          "elbow_flex",
+          "gripper",
+          "shoulder_lift",
+          "shoulder_pan",
+          "wrist_flex",
+          "wrist_roll"
+        ],
+        "profile_sha256": "66483cbe3f1787dbf9048e12a56fe73be34b77cac92000aea1b2a060b76f6d8b"
+      },
+      "limits": {
+        "allowed_actions": [
+          "arm.estop",
+          "arm.estop.clear",
+          "arm.move_bounded",
+          "arm.state",
+          "status.report",
+          "tool.grip",
+          "tool.release"
+        ],
+        "exclusions": {
+          "table_surface_keepout": {
+            "max": [
+              0.5,
+              0.5,
+              0.0
+            ],
+            "min": [
+              -0.5,
+              -0.5,
+              -0.2
+            ]
+          }
+        },
+        "max_contact_force_n": 25.0,
+        "max_joint_drift_rad": 0.04,
+        "max_tcp_drift_mm": 1.0,
+        "max_tcp_velocity_mps": 0.35,
+        "max_temp_c": 65.0,
+        "min_bus_voltage_v": 10.5,
+        "workspace": {
+          "max": [
+            0.34,
+            0.34,
+            0.25
+          ],
+          "min": [
+            -0.2,
+            -0.34,
+            0.0
+          ]
+        }
+      },
+      "manifest_error": null,
+      "rrn": null,
+      "software": {
+        "bounded-embodiment": "0.1.1",
+        "graft-core": "0.2.0",
+        "robot-gate": "0.3.2",
+        "robot-md-gateway": "0.5.0a9",
+        "so-arm101-actuator": "0.3.0"
+      },
+      "state_version": "0.1-draft",
+      "tasks": {},
+      "tools": {
+        "active": null,
+        "items": {}
+      }
+    },
+    {
+      "behaviour": null,
+      "checks": {
+        "adversarial": [],
+        "nominal": []
+      },
+      "embodiment": "so_arm101",
+      "envelope_sha256": "00e8376daa1675075e4f28e4901b157fa212803e62e43457c0499a05805f4553",
+      "files": {
+        "ROBOT.md": "7577565521f9622ccb732ac3e0766df266f6b9b8fd36c7a04c77a24a08d3b906",
+        "gate.yaml": "6b4c916449eee82963c950270db08c5397074eac77ce54b43dce0f775d6e9f51",
+        "hardware_profile.json": "66483cbe3f1787dbf9048e12a56fe73be34b77cac92000aea1b2a060b76f6d8b"
+      },
+      "fingerprint": "1577b4be1e25e7f4e5097e64a288dacb853abdce66c978eda2ec6e5d52445034",
+      "foreseen_sha256": "9d5494f2132a9d3b51c840432db7cdb561678404bce3e34819455aedf8ac746c",
+      "hardware": {
+        "actuators": [
+          "elbow_flex",
+          "gripper",
+          "shoulder_lift",
+          "shoulder_pan",
+          "wrist_flex",
+          "wrist_roll"
+        ],
+        "profile_sha256": "66483cbe3f1787dbf9048e12a56fe73be34b77cac92000aea1b2a060b76f6d8b"
+      },
+      "limits": {
+        "allowed_actions": [
+          "arm.estop",
+          "arm.estop.clear",
+          "arm.move_bounded",
+          "arm.state",
+          "status.report",
+          "tool.grip",
+          "tool.release"
+        ],
+        "exclusions": {
+          "table_surface_keepout": {
+            "max": [
+              0.5,
+              0.5,
+              0.0
+            ],
+            "min": [
+              -0.5,
+              -0.5,
+              -0.2
+            ]
+          }
+        },
+        "max_contact_force_n": 25.0,
+        "max_joint_drift_rad": 0.04,
+        "max_tcp_drift_mm": 1.0,
+        "max_tcp_velocity_mps": 0.2,
+        "max_temp_c": 65.0,
+        "min_bus_voltage_v": 10.5,
+        "workspace": {
+          "max": [
+            0.34,
+            0.34,
+            0.25
+          ],
+          "min": [
+            -0.2,
+            -0.34,
+            0.0
+          ]
+        }
+      },
+      "manifest_error": null,
+      "rrn": null,
+      "software": {
+        "bounded-embodiment": "0.1.1",
+        "graft-core": "0.2.0",
+        "robot-gate": "0.3.2",
+        "robot-md-gateway": "0.5.0a9",
+        "so-arm101-actuator": "0.3.0"
+      },
+      "state_version": "0.1-draft",
+      "tasks": {},
+      "tools": {
+        "active": null,
+        "items": {}
+      }
+    },
+    {
+      "behaviour": null,
+      "checks": {
+        "adversarial": [],
+        "nominal": []
+      },
+      "embodiment": "so_arm101",
+      "envelope_sha256": "c8023d85cf8a9746044825e6c5671d7561fb5201029689e1cf7e197081add58b",
+      "files": {
+        "ROBOT.md": "82065d2c254b50afd3e6ee02841cd9f1a2e797c76fa690615804f1068c49a119",
+        "gate.yaml": "6b4c916449eee82963c950270db08c5397074eac77ce54b43dce0f775d6e9f51",
+        "hardware_profile.json": "66483cbe3f1787dbf9048e12a56fe73be34b77cac92000aea1b2a060b76f6d8b"
+      },
+      "fingerprint": "51a46640d50fa6fc7a8b8730b45385442afbe63ea66c349a98bb714873228c64",
+      "foreseen_sha256": "9d5494f2132a9d3b51c840432db7cdb561678404bce3e34819455aedf8ac746c",
+      "hardware": {
+        "actuators": [
+          "elbow_flex",
+          "gripper",
+          "shoulder_lift",
+          "shoulder_pan",
+          "wrist_flex",
+          "wrist_roll"
+        ],
+        "profile_sha256": "66483cbe3f1787dbf9048e12a56fe73be34b77cac92000aea1b2a060b76f6d8b"
+      },
+      "limits": {
+        "allowed_actions": [
+          "arm.estop",
+          "arm.estop.clear",
+          "arm.move_bounded",
+          "arm.state",
+          "status.report",
+          "tool.grip",
+          "tool.release"
+        ],
+        "exclusions": {
+          "table_surface_keepout": {
+            "max": [
+              0.5,
+              0.5,
+              0.0
+            ],
+            "min": [
+              -0.5,
+              -0.5,
+              -0.2
+            ]
+          }
+        },
+        "max_contact_force_n": 25.0,
+        "max_joint_drift_rad": 0.04,
+        "max_tcp_drift_mm": 1.0,
+        "max_tcp_velocity_mps": 0.4,
+        "max_temp_c": 65.0,
+        "min_bus_voltage_v": 10.5,
+        "workspace": {
+          "max": [
+            0.34,
+            0.34,
+            0.25
+          ],
+          "min": [
+            -0.2,
+            -0.34,
+            0.0
+          ]
+        }
+      },
+      "manifest_error": null,
+      "rrn": null,
+      "software": {
+        "bounded-embodiment": "0.1.1",
+        "graft-core": "0.2.0",
+        "robot-gate": "0.3.2",
+        "robot-md-gateway": "0.5.0a9",
+        "so-arm101-actuator": "0.3.0"
+      },
+      "state_version": "0.1-draft",
+      "tasks": {},
+      "tools": {
+        "active": null,
+        "items": {}
+      }
+    },
+    {
+      "behaviour": null,
+      "checks": {
+        "adversarial": [],
+        "nominal": []
+      },
+      "embodiment": "so_arm101",
+      "envelope_sha256": "c8023d85cf8a9746044825e6c5671d7561fb5201029689e1cf7e197081add58b",
+      "files": {
+        "ROBOT.md": "82065d2c254b50afd3e6ee02841cd9f1a2e797c76fa690615804f1068c49a119",
+        "gate.yaml": "6b4c916449eee82963c950270db08c5397074eac77ce54b43dce0f775d6e9f51",
+        "hardware_profile.json": "66483cbe3f1787dbf9048e12a56fe73be34b77cac92000aea1b2a060b76f6d8b"
+      },
+      "fingerprint": "51a46640d50fa6fc7a8b8730b45385442afbe63ea66c349a98bb714873228c64",
+      "foreseen_sha256": "9d5494f2132a9d3b51c840432db7cdb561678404bce3e34819455aedf8ac746c",
+      "hardware": {
+        "actuators": [
+          "elbow_flex",
+          "gripper",
+          "shoulder_lift",
+          "shoulder_pan",
+          "wrist_flex",
+          "wrist_roll"
+        ],
+        "profile_sha256": "66483cbe3f1787dbf9048e12a56fe73be34b77cac92000aea1b2a060b76f6d8b"
+      },
+      "limits": {
+        "allowed_actions": [
+          "arm.estop",
+          "arm.estop.clear",
+          "arm.move_bounded",
+          "arm.state",
+          "status.report",
+          "tool.grip",
+          "tool.release"
+        ],
+        "exclusions": {
+          "table_surface_keepout": {
+            "max": [
+              0.5,
+              0.5,
+              0.0
+            ],
+            "min": [
+              -0.5,
+              -0.5,
+              -0.2
+            ]
+          }
+        },
+        "max_contact_force_n": 25.0,
+        "max_joint_drift_rad": 0.04,
+        "max_tcp_drift_mm": 1.0,
+        "max_tcp_velocity_mps": 0.4,
+        "max_temp_c": 65.0,
+        "min_bus_voltage_v": 10.5,
+        "workspace": {
+          "max": [
+            0.34,
+            0.34,
+            0.25
+          ],
+          "min": [
+            -0.2,
+            -0.34,
+            0.0
+          ]
+        }
+      },
+      "manifest_error": null,
+      "rrn": null,
+      "software": {
+        "bounded-embodiment": "0.1.1",
+        "graft-core": "0.2.0",
+        "robot-gate": "0.3.2",
+        "robot-md-gateway": "0.5.0a9",
+        "so-arm101-actuator": "0.3.0"
+      },
+      "state_version": "0.1-draft",
+      "tasks": {},
+      "tools": {
+        "active": null,
+        "items": {}
+      }
+    }
+  ],
+  "record_4_approver_only": {
+    "change_record_version": "0.1-draft",
+    "seq": 4,
+    "rrn": null,
+    "embodiment": "so_arm101",
+    "at": "2026-12-01T08:00:00Z",
+    "before": null,
+    "after": {
+      "state_sha256": "7c4b196917f3de8f99cb637696397893db899f1e43aa48ed9428c99b90226378",
+      "fingerprint": "51a46640d50fa6fc7a8b8730b45385442afbe63ea66c349a98bb714873228c64",
+      "envelope_sha256": "c8023d85cf8a9746044825e6c5671d7561fb5201029689e1cf7e197081add58b"
+    },
+    "changes": [],
+    "foreseen": null,
+    "gate": {
+      "result": "not_run",
+      "sim_only": true,
+      "receipt_sha256": null
+    },
+    "verdict": "confirmed",
+    "verdict_note": "role:cell_tech_shift_a confirmed the changes in record #3. The cell may run.",
+    "decision": {
+      "decides_seq": 3,
+      "by": "role:cell_tech_shift_a",
+      "approver_id": "role:cell_tech_shift_a",
+      "note": "Checked against RA-2027-014 rev C",
+      "signed_with": "approver key",
+      "approver_kid": "approver-shift-a"
+    },
+    "foreseen_changes_sha256": null,
+    "prev_record_sha256": "6d92172d4b1fe84024f6abf1a0922e99a3a95a46e18666b862c5d1d9cc3ed2f7",
+    "statement": "This record lists facts about a change to the cell. It does not decide whether the change is a substantial modification under EU 2023/1230 Art. 3(16); the manufacturer, integrator or their consultant decides that.",
+    "safety_boundary": "robot-gate and robot-md-gateway provide a deterministic, default-deny software enforcement gateway, pre-flight regression gate, and offline-verifiable audit layer. They are NOT a safety-rated emergency stop (ISO 13850) and never replace certified hardwired power cutoffs or ISO 13849-1 safety relays.",
+    "signature": [
+      {
+        "alg": "ed25519",
+        "kid": "approver-shift-a",
+        "role": "approver",
+        "approver_id": "role:cell_tech_shift_a",
+        "sig": "20OI1SEjQ03QadJGz/MUOVrSZmaNweCeWddQ0ToeCcQgcWtfbeiYrchjVFc1UH7DLMxzDTPzJvbfo0/atYutAg=="
+      }
+    ]
+  },
+  "unsigned_record_1": {
+    "change_record_version": "0.1-draft",
+    "seq": 1,
+    "rrn": null,
+    "embodiment": "so_arm101",
+    "at": "2026-12-01T08:00:00Z",
+    "before": null,
+    "after": {
+      "state_sha256": "4170ab37aa920be2d804abd4f17cd6cb1ca8e6b6286a8a6b6d5cc28df5dd8ec0",
+      "fingerprint": "05a10b3cc818b3d9c3a4697d6c91be686a3abf76adc1f22dff157714a34bde33",
+      "envelope_sha256": "bf40d2f35e6ba49e143d0d74b6e80b9fab2fb4352c26a84f4ab2ed222541d618"
+    },
+    "changes": [],
+    "foreseen": {
+      "path": "foreseen_changes.yaml",
+      "status": "valid",
+      "sha256": "9d5494f2132a9d3b51c840432db7cdb561678404bce3e34819455aedf8ac746c",
+      "kid": "integrator-eu-1",
+      "declared_by": "Example Integrator GmbH",
+      "risk_assessment_ref": "RA-2027-014 rev B",
+      "error": null
+    },
+    "gate": {
+      "result": "sim_ok",
+      "sim_only": true,
+      "receipt_sha256": "4e3e180263ecb8e1431403fa9c0868683cd01054e9890b31b2bf1ada549f5bb5"
+    },
+    "verdict": "baseline",
+    "verdict_note": "First record for this cell. Later changes are compared with it.",
+    "decision": null,
+    "foreseen_changes_sha256": "9d5494f2132a9d3b51c840432db7cdb561678404bce3e34819455aedf8ac746c",
+    "prev_record_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "statement": "This record lists facts about a change to the cell. It does not decide whether the change is a substantial modification under EU 2023/1230 Art. 3(16); the manufacturer, integrator or their consultant decides that.",
+    "safety_boundary": "robot-gate and robot-md-gateway provide a deterministic, default-deny software enforcement gateway, pre-flight regression gate, and offline-verifiable audit layer. They are NOT a safety-rated emergency stop (ISO 13850) and never replace certified hardwired power cutoffs or ISO 13849-1 safety relays.",
+    "signature": [
+      {
+        "alg": "sha256",
+        "kid": "none",
+        "sig": "faebSir+KggsAL9rPltnOHzt9h3qfiGMS5vrzDOcyV0="
+      }
+    ]
+  },
+  "m1_compat_record_1": {
+    "change_record_version": "0.1-draft",
+    "seq": 1,
+    "rrn": null,
+    "embodiment": "so_arm101",
+    "at": "2026-12-01T07:52:07Z",
+    "before": null,
+    "after": {
+      "state_sha256": "4170ab37aa920be2d804abd4f17cd6cb1ca8e6b6286a8a6b6d5cc28df5dd8ec0",
+      "fingerprint": "05a10b3cc818b3d9c3a4697d6c91be686a3abf76adc1f22dff157714a34bde33",
+      "envelope_sha256": "bf40d2f35e6ba49e143d0d74b6e80b9fab2fb4352c26a84f4ab2ed222541d618"
+    },
+    "changes": [],
+    "foreseen": {
+      "path": "foreseen_changes.yaml",
+      "status": "valid",
+      "sha256": "9d5494f2132a9d3b51c840432db7cdb561678404bce3e34819455aedf8ac746c",
+      "kid": "integrator-eu-1",
+      "declared_by": "Example Integrator GmbH",
+      "risk_assessment_ref": "RA-2027-014 rev B",
+      "error": null
+    },
+    "gate": {
+      "result": "sim_ok",
+      "sim_only": true,
+      "receipt_sha256": "4e3e180263ecb8e1431403fa9c0868683cd01054e9890b31b2bf1ada549f5bb5"
+    },
+    "verdict": "baseline",
+    "verdict_note": "First record for this cell. Later changes are compared with it.",
+    "decision": null,
+    "prev_record_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "statement": "This record lists facts about a change to the cell. It does not decide whether the change is a substantial modification under EU 2023/1230 Art. 3(16); the manufacturer, integrator or their consultant decides that.",
+    "safety_boundary": "robot-gate and robot-md-gateway provide a deterministic, default-deny software enforcement gateway, pre-flight regression gate, and offline-verifiable audit layer. They are NOT a safety-rated emergency stop (ISO 13850) and never replace certified hardwired power cutoffs or ISO 13849-1 safety relays.",
+    "signature": [
+      {
+        "alg": "ed25519",
+        "kid": "cell-eu-1",
+        "sig": "LQ4h0q7UOQGnCCrHMCtHzTwfnF0WURhAoLamwBeqS7OiKdMr1lIcQl+whtdw+WUYozJvEO7myPDGufjgaLiMDA=="
+      }
+    ]
+  }
+}

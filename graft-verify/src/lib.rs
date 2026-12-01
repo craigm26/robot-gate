@@ -8,14 +8,29 @@
 //!   `passport_sha256` and `signature`, and the Ed25519 signature over the passport without
 //!   `signature`, both on RFC 8785 canonical JSON. `kid` is the RFC 7638 thumbprint.
 //! - **The public passport log**: every entry's hash, and the chain from the genesis value.
-//! - **Signer key files** (RCAN §8.6 `/.well-known/rcan-keys.json`): each key's
+//! - **Change-record chains** (`change_record_version` `"0.1-draft"`): each record's RFC 8785
+//!   canonical JSON digest, Ed25519 signature(s) (cell key and optional per-approver key),
+//!   unbroken `prev_record_sha256` linkage from genesis, and `foreseen_changes_sha256` binding.
+//! - **Signer key files** (RCAN §5.8 `/.well-known/rcan-keys.json`): each key's
 //!   `domain_proof`, its validity dates, and whether it was valid when a passport was signed.
 //!
 //! Error messages match the website's word for word, so all three tell a user the same thing.
 //! A passing check says the record is intact and was signed by the key. It says nothing about
 //! whether a robot cell is safe.
 
+pub mod compliance_pack;
+pub mod pld_bundle;
 pub mod wasm;
+
+pub use compliance_pack::{
+    validate_hardware_safety_boundary, validate_sbom_json, verify_compliance_pack,
+    CheckedCompliancePack, CompliancePackFileInfo, CompliancePackInput, CompliancePackOptions,
+    HardwareBoundarySummary, SbomSummary,
+};
+pub use pld_bundle::{
+    verify_pld_bundle, CheckedPldBundle, CheckedPldEntry, PldBundleOptions, RedactedFieldRef,
+    WitnessHead,
+};
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -170,7 +185,7 @@ fn is_rrn(s: &str) -> bool {
     s.len() == 16 && s.starts_with("RRN-") && s[4..].bytes().all(|b| b.is_ascii_digit())
 }
 
-fn has_private_key(v: &Value) -> bool {
+pub(crate) fn has_private_key(v: &Value) -> bool {
     match v {
         Value::String(s) => {
             // /-----BEGIN [A-Z ]*PRIVATE KEY-----/
@@ -197,7 +212,7 @@ fn has_private_key(v: &Value) -> bool {
     }
 }
 
-fn without(o: &Map<String, Value>, drop: &[&str]) -> Value {
+pub(crate) fn without(o: &Map<String, Value>, drop: &[&str]) -> Value {
     Value::Object(o.iter().filter(|(k, _)| !drop.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect())
 }
 
@@ -432,7 +447,7 @@ pub fn find_entry<'a>(entries: &'a [Value], passport_sha256: &str) -> Option<&'a
 }
 
 // ---------------------------------------------------------------------------------------------
-// RCAN §8.6 signer key files
+// RCAN §5.8 signer key files
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
@@ -525,11 +540,11 @@ pub fn parse_signer_file(doc: &Value, domain: &str) -> Result<Vec<SignerKey>, St
             return Err(format!("keys[{i}] has an unreadable iat, exp or revoked date"));
         }
         if !is01 && matches!(exp, Epoch::None) {
-            return Err(format!("keys[{i}].exp is required (RCAN §8.6)"));
+            return Err(format!("keys[{i}].exp is required (RCAN §5.8)"));
         }
         if let (Some(a), Some(b)) = (opt(&iat), opt(&exp)) {
             if b - a > MAX_KEY_LIFETIME_S {
-                return Err(format!("keys[{i}].exp is more than 365 days after iat (RCAN §8.6)"));
+                return Err(format!("keys[{i}].exp is more than 365 days after iat (RCAN §5.8)"));
             }
         }
         let msg = proof_message(domain, &thumb);
@@ -577,4 +592,1002 @@ pub fn public_jwks(doc: &Value) -> Result<Vec<Value>, String> {
         return Err("no Ed25519 public key found in the key file".into());
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Change records and change-record chains (M4)
+// ---------------------------------------------------------------------------------------------
+
+pub const CHANGE_RECORD_GENESIS: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+pub const CHANGE_VERIFICATION_STATEMENT: &str =
+    "Cryptographic verification checks record integrity, signatures, chain linkage, and declared foreseen-change hashes. It does not decide whether a change is a substantial modification or whether a robot cell is safe.";
+
+const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
+pub(crate) fn has_private_key_str(s: &str) -> bool {
+    let mut rest = s;
+    while let Some(i) = rest.find("-----BEGIN ") {
+        let after = &rest[i + 11..];
+        let n = after
+            .bytes()
+            .take_while(|b| b.is_ascii_uppercase() || *b == b' ')
+            .count();
+        let head = &after[..n];
+        if head.ends_with("PRIVATE KEY") && after[n..].starts_with("-----") {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+pub(crate) fn decode_base64_any(s: &str) -> Option<Vec<u8>> {
+    b64url_decode(s).or_else(|| STANDARD.decode(s).ok())
+}
+
+pub(crate) fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Accept either raw 64-char lowercase hex or `sha256:<64-char lowercase hex>`.
+pub fn normalize_sha256_hex(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    let hex = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
+    let lower = hex.to_ascii_lowercase();
+    is_hex64(&lower).then_some(lower)
+}
+
+fn validate_raw_ed25519_x(raw: &[u8]) -> Result<String, String> {
+    let arr: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| "Ed25519 public key must be 32 bytes".to_string())?;
+    VerifyingKey::from_bytes(&arr)
+        .map_err(|_| "bytes are not a valid Ed25519 public key".to_string())?;
+    Ok(URL_SAFE_NO_PAD.encode(arr))
+}
+
+/// Parse one or more Ed25519 SubjectPublicKeyInfo PEM blocks (`-----BEGIN PUBLIC KEY-----`).
+/// Refuses private keys. Returns base64url-no-pad 32-byte `x` strings.
+pub fn parse_ed25519_public_pem(pem: &str) -> Result<Vec<String>, String> {
+    if has_private_key_str(pem) {
+        return Err("this key file contains a private key; use the public key only".into());
+    }
+    let mut keys = Vec::new();
+    let mut rest = pem;
+    const BEGIN: &str = "-----BEGIN PUBLIC KEY-----";
+    const END: &str = "-----END PUBLIC KEY-----";
+    while let Some(start) = rest.find(BEGIN) {
+        let after = &rest[start + BEGIN.len()..];
+        let Some(end) = after.find(END) else {
+            return Err("unterminated PEM PUBLIC KEY block".into());
+        };
+        let b64: String = after[..end]
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let der = STANDARD
+            .decode(&b64)
+            .map_err(|_| "PEM PUBLIC KEY block is not valid base64".to_string())?;
+        if der.len() != 44 || der[..12] != ED25519_SPKI_PREFIX {
+            return Err("PEM PUBLIC KEY is not an Ed25519 SubjectPublicKeyInfo key".into());
+        }
+        keys.push(validate_raw_ed25519_x(&der[12..44])?);
+        rest = &after[end + END.len()..];
+    }
+    if keys.is_empty() {
+        return Err("no PEM PUBLIC KEY block found".into());
+    }
+    Ok(keys)
+}
+
+/// Parse Ed25519 public key(s) from text: SPKI PEM, JWK/JWKS/key-0.1 JSON, or raw 32-byte base64url/base64.
+/// Always refuses private keys.
+pub fn parse_public_keys_text(text: &str) -> Result<Vec<String>, String> {
+    if has_private_key_str(text) {
+        return Err("this key file contains a private key; use the public key only".into());
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("public key input is empty".into());
+    }
+    if trimmed.contains("-----BEGIN PUBLIC KEY-----") {
+        return parse_ed25519_public_pem(trimmed);
+    }
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        let doc: Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("public key JSON cannot be parsed: {e}"))?;
+        return parse_public_keys_value(&doc);
+    }
+    let raw = decode_base64_any(trimmed)
+        .ok_or_else(|| "unrecognized Ed25519 public key format".to_string())?;
+    Ok(vec![validate_raw_ed25519_x(&raw)?])
+}
+
+/// Parse Ed25519 public key(s) from a JSON value (PEM string, raw key string, JWK, JWKS, key-0.1, or array).
+/// Always refuses private keys.
+pub fn parse_public_keys_value(v: &Value) -> Result<Vec<String>, String> {
+    if has_private_key(v) {
+        return Err("this key file contains a private key; use the public key only".into());
+    }
+    match v {
+        Value::Null => Ok(Vec::new()),
+        Value::String(s) => {
+            if s.trim().is_empty() {
+                Ok(Vec::new())
+            } else {
+                parse_public_keys_text(s)
+            }
+        }
+        Value::Object(_) => {
+            let jwks = public_jwks(v)?;
+            let mut out = Vec::with_capacity(jwks.len());
+            for j in jwks {
+                let x = j["x"]
+                    .as_str()
+                    .ok_or_else(|| "JWK missing x field".to_string())?;
+                let raw = decode_base64_any(x)
+                    .ok_or_else(|| "JWK x field is not valid base64url".to_string())?;
+                out.push(validate_raw_ed25519_x(&raw)?);
+            }
+            Ok(out)
+        }
+        Value::Array(arr) => {
+            let mut out = Vec::new();
+            for item in arr {
+                out.extend(parse_public_keys_value(item)?);
+            }
+            Ok(out)
+        }
+        _ => Err("public key must be a PEM string, JWK, JWKS, key-0.1 object, or list".into()),
+    }
+}
+
+/// SHA-256 hex digest (64 lowercase hex chars) of the FULL change record (including `signature`),
+/// matching Python `changes.record_sha256(record)`.
+pub fn change_record_hash(record: &Value) -> Result<String, String> {
+    if !record.is_object() {
+        return Err("change record must be a JSON object".into());
+    }
+    Ok(sha256_hex(canonicalize(record)?.as_bytes()))
+}
+
+/// SHA-256 hex digest (64 lowercase hex chars) of the change record body (excluding `signature`),
+/// matching the RFC 8785 JCS payload signed by `changes._sign`.
+pub fn change_record_body_hash(record: &Value) -> Result<String, String> {
+    let Some(obj) = record.as_object() else {
+        return Err("change record must be a JSON object".into());
+    };
+    Ok(sha256_hex(
+        canonicalize(&without(obj, &["signature"]))?.as_bytes(),
+    ))
+}
+
+/// Result of checking a `foreseen_changes.yaml` file's raw SHA-256 and optional `# FORESEEN-SIG` footer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForeseenFileCheck {
+    pub sha256: String,
+    pub footer_present: bool,
+    pub kid: Option<String>,
+    pub signature_valid: Option<bool>,
+    pub status: String,
+}
+
+/// Verify a `foreseen_changes.yaml` file's SHA-256 and `# FORESEEN-SIG kid=... sig=...` footer,
+/// matching `robot_gate.foreseen.load`.
+pub fn verify_foreseen_file(raw: &[u8], pubkeys: &[String]) -> ForeseenFileCheck {
+    let sha256 = sha256_hex(raw);
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return ForeseenFileCheck {
+            sha256,
+            footer_present: false,
+            kid: None,
+            signature_valid: Some(false),
+            status: "invalid_utf8".into(),
+        };
+    };
+    let trimmed_end = text.trim_end_matches(|c: char| c.is_ascii_whitespace());
+    let Some(last_nl) = trimmed_end.rfind('\n') else {
+        return ForeseenFileCheck {
+            sha256,
+            footer_present: false,
+            kid: None,
+            signature_valid: Some(false),
+            status: "unsigned".into(),
+        };
+    };
+    let footer_line = &trimmed_end[last_nl + 1..];
+    let Some(rest) = footer_line.strip_prefix("# FORESEEN-SIG ") else {
+        return ForeseenFileCheck {
+            sha256,
+            footer_present: false,
+            kid: None,
+            signature_valid: Some(false),
+            status: "unsigned".into(),
+        };
+    };
+    let mut kid: Option<&str> = None;
+    let mut sig: Option<&str> = None;
+    for tok in rest.split_ascii_whitespace() {
+        if let Some(v) = tok.strip_prefix("kid=") {
+            kid = Some(v);
+        } else if let Some(v) = tok.strip_prefix("sig=") {
+            sig = Some(v);
+        } else {
+            return ForeseenFileCheck {
+                sha256,
+                footer_present: true,
+                kid: None,
+                signature_valid: Some(false),
+                status: "invalid_footer".into(),
+            };
+        }
+    }
+    let (Some(kid_str), Some(sig_str)) = (kid, sig) else {
+        return ForeseenFileCheck {
+            sha256,
+            footer_present: true,
+            kid: kid.map(str::to_string),
+            signature_valid: Some(false),
+            status: "invalid_footer".into(),
+        };
+    };
+    if kid_str.is_empty()
+        || sig_str.is_empty()
+        || !sig_str
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return ForeseenFileCheck {
+            sha256,
+            footer_present: true,
+            kid: Some(kid_str.to_string()),
+            signature_valid: Some(false),
+            status: "invalid_footer".into(),
+        };
+    }
+    if pubkeys.is_empty() {
+        return ForeseenFileCheck {
+            sha256,
+            footer_present: true,
+            kid: Some(kid_str.to_string()),
+            signature_valid: None,
+            status: "signature_not_checked_no_key".into(),
+        };
+    }
+    // Python foreseen.py: body = text[:m.start()].rstrip("\n")
+    let body = text[..last_nl].trim_end_matches('\n');
+    let ok = pubkeys
+        .iter()
+        .any(|x| ed25519_verify(x, sig_str, body.as_bytes()));
+    ForeseenFileCheck {
+        sha256,
+        footer_present: true,
+        kid: Some(kid_str.to_string()),
+        signature_valid: Some(ok),
+        status: if ok {
+            "valid".into()
+        } else {
+            "invalid_signature".into()
+        },
+    }
+}
+
+/// Options controlling offline change-record and change-chain verification.
+#[derive(Debug, Clone, Default)]
+pub struct ChangeVerifyOptions {
+    /// Cell Ed25519 public key(s) as base64url-no-pad 32-byte `x` strings.
+    pub cell_pubkeys: Vec<String>,
+    /// Optional per-approver Ed25519 public keys as `(optional approver_id/kid label, base64url x)`.
+    pub approver_pubkeys: Vec<(Option<String>, String)>,
+    /// Optional expected `foreseen_changes.yaml` SHA-256 (64 lowercase hex).
+    pub expected_foreseen_sha256: Option<String>,
+    /// Optional raw UTF-8 bytes of `foreseen_changes.yaml`.
+    pub foreseen_bytes: Option<Vec<u8>>,
+    /// Optional public key(s) for verifying `foreseen_changes.yaml`'s `# FORESEEN-SIG` footer.
+    /// Defaults to `cell_pubkeys` when empty.
+    pub foreseen_pubkeys: Vec<String>,
+    /// If true, fail when an approver signature is present on a decision record and no approver
+    /// public key is supplied to verify it.
+    pub require_approver_keys: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApproverDecisionSummary {
+    pub seq: u64,
+    pub decides_seq: u64,
+    pub verdict: String,
+    pub by: String,
+    pub approver_id: Option<String>,
+    pub signed_with: Option<String>,
+    pub approver_signature_present: bool,
+    pub approver_signature_verified: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckedChangeRecord {
+    pub seq: u64,
+    pub verdict: String,
+    pub record_sha256: String,
+    pub body_sha256: String,
+    pub prev_record_sha256: String,
+    pub foreseen_changes_sha256: Option<String>,
+    pub foreseen_status: Option<String>,
+    pub foreseen_declared_by: Option<String>,
+    pub foreseen_declared_on: Option<String>,
+    pub foreseen_risk_assessment_ref: Option<String>,
+    pub signature_alg: String,
+    pub signature_kid: Option<String>,
+    pub cell_signature_verified: bool,
+    pub approver_signature_present: bool,
+    pub approver_signature_verified: Option<bool>,
+    pub decision: Option<ApproverDecisionSummary>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VerdictCounts {
+    pub baseline: u64,
+    pub inside: u64,
+    pub review: u64,
+    pub blocked: u64,
+    pub confirmed: u64,
+    pub rejected: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckedChangeChain {
+    pub record_count: u64,
+    pub head_seq: u64,
+    pub head_sha256: String,
+    pub latest_verdict: String,
+    pub verdict_counts: VerdictCounts,
+    pub open_reviews_count: u64,
+    pub open_review_seqs: Vec<u64>,
+    pub declared_foreseen_sha256: Option<String>,
+    pub declared_foreseen_by: Option<String>,
+    pub declared_foreseen_on: Option<String>,
+    pub declared_risk_assessment_ref: Option<String>,
+    pub foreseen_binding_checked: bool,
+    pub foreseen_binding_matched: Option<bool>,
+    pub foreseen_file_signature_valid: Option<bool>,
+    pub approver_decisions: Vec<ApproverDecisionSummary>,
+    pub records: Vec<CheckedChangeRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChangeChainError {
+    pub verified_count: u64,
+    pub errors: Vec<String>,
+}
+
+fn parse_positive_seq(v: Option<&Value>) -> Option<u64> {
+    let val = v?;
+    let n = val.as_u64().or_else(|| {
+        val.as_f64()
+            .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 1.0 && *f <= 9_007_199_254_740_992.0)
+            .map(|f| f as u64)
+    })?;
+    (n >= 1).then_some(n)
+}
+
+fn extract_foreseen_sha_checked(
+    obj: &Map<String, Value>,
+    label: &str,
+) -> Result<Option<String>, String> {
+    let top = match obj.get("foreseen_changes_sha256") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            if !is_hex64(s) {
+                return Err(format!("{label}: foreseen_changes_sha256 is not a 64-char lowercase hex SHA-256"));
+            }
+            Some(s.clone())
+        }
+        Some(_) => {
+            return Err(format!("{label}: foreseen_changes_sha256 must be a string or null"));
+        }
+    };
+    let nested = match obj.get("foreseen") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(f)) => match f.get("sha256") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                if !is_hex64(s) {
+                    return Err(format!("{label}: foreseen.sha256 is not a 64-char lowercase hex SHA-256"));
+                }
+                Some(s.clone())
+            }
+            Some(_) => {
+                return Err(format!("{label}: foreseen.sha256 must be a string or null"));
+            }
+        },
+        Some(_) => return Err(format!("{label}: foreseen must be an object or null")),
+    };
+    match (top, nested) {
+        (Some(a), Some(b)) if a != b => Err(format!(
+            "{label}: foreseen_changes_sha256 ({a}) does not match foreseen.sha256 ({b})"
+        )),
+        (Some(a), _) => Ok(Some(a)),
+        (None, Some(b)) => Ok(Some(b)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn verify_change_record_inner(
+    record: &Value,
+    opts: &ChangeVerifyOptions,
+    check_expected_foreseen: bool,
+) -> Result<CheckedChangeRecord, Vec<String>> {
+    if has_private_key(record) {
+        return Err(vec![
+            "private key material found; never include a private key in a change record".into(),
+        ]);
+    }
+    let Some(obj) = record.as_object() else {
+        return Err(vec!["change record must be a JSON object".into()]);
+    };
+
+    let mut errors: Vec<String> = Vec::new();
+    let seq = parse_positive_seq(obj.get("seq"));
+    let label = match seq {
+        Some(n) => format!("record {n}"),
+        None => {
+            errors.push("change record seq must be an integer >= 1".into());
+            "record ?".into()
+        }
+    };
+
+    let verdict = obj.get("verdict").and_then(Value::as_str);
+    match verdict {
+        Some(v)
+            if matches!(
+                v,
+                "baseline" | "inside" | "review" | "blocked" | "confirmed" | "rejected"
+            ) => {}
+        Some(other) => errors.push(format!("{label}: unknown verdict {other:?}")),
+        None => errors.push(format!("{label}: verdict is missing")),
+    }
+
+    let prev_sha = obj.get("prev_record_sha256").and_then(Value::as_str);
+    match prev_sha {
+        Some(s) if is_hex64(s) => {}
+        _ => errors.push(format!(
+            "{label}: prev_record_sha256 missing or not a 64-char lowercase hex SHA-256"
+        )),
+    }
+
+    let foreseen_sha = match extract_foreseen_sha_checked(obj, &label) {
+        Ok(s) => s,
+        Err(e) => {
+            errors.push(e);
+            None
+        }
+    };
+
+    let sigs = match obj.get("signature").and_then(Value::as_array) {
+        Some(a) if !a.is_empty() => Some(a),
+        _ => {
+            errors.push(format!("{label}: no signature"));
+            None
+        }
+    };
+
+    // Canonicalize both body (signed payload) and full record (hash-chain digest) per RFC 8785.
+    let body_canon = match canonicalize(&without(obj, &["signature"])) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            errors.push(format!("{label}: record body cannot be canonicalized: {e}"));
+            None
+        }
+    };
+    let full_canon = match canonicalize(record) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            errors.push(format!("{label}: record cannot be canonicalized: {e}"));
+            None
+        }
+    };
+
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    let seq = seq.unwrap();
+    let verdict = verdict.unwrap().to_string();
+    let prev_sha = prev_sha.unwrap().to_string();
+    let body_canon = body_canon.unwrap();
+    let body_bytes = body_canon.as_bytes();
+    let body_sha256 = sha256_hex(body_bytes);
+    let record_sha256 = sha256_hex(full_canon.unwrap().as_bytes());
+    let sigs = sigs.unwrap();
+
+    let has_non_approver_sig = sigs
+        .iter()
+        .any(|s| s.get("role").and_then(Value::as_str) != Some("approver"));
+
+    let mut cell_sig_verified = false;
+    let mut approver_sig_present = false;
+    let mut approver_sig_verified: Option<bool> = None;
+    let mut primary_alg = String::new();
+    let mut primary_kid: Option<String> = None;
+
+    for (idx, s) in sigs.iter().enumerate() {
+        let Some(so) = s.as_object() else {
+            errors.push(format!("{label}: signature[{idx}] must be an object"));
+            continue;
+        };
+        let Some(alg) = so.get("alg").and_then(Value::as_str) else {
+            errors.push(format!("{label}: signature[{idx}] missing alg"));
+            continue;
+        };
+        let Some(sig_str) = so.get("sig").and_then(Value::as_str) else {
+            errors.push(format!("{label}: signature[{idx}] missing sig"));
+            continue;
+        };
+        let kid = so.get("kid").and_then(Value::as_str).map(str::to_string);
+        let role = so.get("role").and_then(Value::as_str);
+        let is_approver = role == Some("approver");
+        let sig_approver_id = so.get("approver_id").and_then(Value::as_str);
+
+        if idx == 0 {
+            primary_alg = alg.to_ascii_lowercase();
+            primary_kid = kid.clone();
+        }
+
+        let alg_lower = alg.to_ascii_lowercase();
+        let Some(raw) = decode_base64_any(sig_str) else {
+            errors.push(format!("{label}: signature[{idx}] is not valid base64"));
+            continue;
+        };
+
+        if alg_lower == "ed25519" {
+            if raw.len() != 64 {
+                errors.push(format!(
+                    "{label}: signature[{idx}] Ed25519 signature must be 64 bytes"
+                ));
+                continue;
+            }
+            if is_approver {
+                approver_sig_present = true;
+                if !opts.approver_pubkeys.is_empty() {
+                    let mut matching_keys: Vec<&String> = Vec::new();
+                    for (label_opt, x) in &opts.approver_pubkeys {
+                        match label_opt {
+                            None => matching_keys.push(x),
+                            Some(lbl) => {
+                                let matches_id = sig_approver_id == Some(lbl.as_str())
+                                    || kid.as_deref() == Some(lbl.as_str())
+                                    || obj
+                                        .get("decision")
+                                        .and_then(|d| d.get("approver_id"))
+                                        .and_then(Value::as_str)
+                                        == Some(lbl.as_str())
+                                    || kid.as_deref() == Some(thumbprint(x).as_str());
+                                if matches_id {
+                                    matching_keys.push(x);
+                                }
+                            }
+                        }
+                    }
+                    let ok = matching_keys
+                        .iter()
+                        .any(|x| ed25519_verify(x, sig_str, body_bytes));
+                    if ok {
+                        approver_sig_verified = Some(true);
+                    } else {
+                        approver_sig_verified = Some(false);
+                        errors.push(format!(
+                            "{label}: approver Ed25519 signature does not match"
+                        ));
+                    }
+                } else if !has_non_approver_sig {
+                    // Approver-key-only record: allow verifying with cell_pubkeys if caller passed the key via --pubkey.
+                    let ok = opts
+                        .cell_pubkeys
+                        .iter()
+                        .any(|x| ed25519_verify(x, sig_str, body_bytes));
+                    if ok {
+                        approver_sig_verified = Some(true);
+                    } else if opts.cell_pubkeys.is_empty() {
+                        approver_sig_verified = Some(false);
+                        errors.push(format!("{label}: approver Ed25519 public key missing"));
+                    } else {
+                        approver_sig_verified = Some(false);
+                        errors.push(format!(
+                            "{label}: approver Ed25519 signature does not match"
+                        ));
+                    }
+                } else if opts.require_approver_keys {
+                    approver_sig_verified = Some(false);
+                    errors.push(format!(
+                        "{label}: approver Ed25519 public key required but not provided"
+                    ));
+                }
+            } else if opts.cell_pubkeys.is_empty() {
+                errors.push(format!("{label}: Ed25519 public key missing"));
+            } else if opts
+                .cell_pubkeys
+                .iter()
+                .any(|x| ed25519_verify(x, sig_str, body_bytes))
+            {
+                cell_sig_verified = true;
+            } else {
+                errors.push(format!(
+                    "{label}: signature does not match (record changed)"
+                ));
+            }
+        } else if alg_lower == "sha256" {
+            if !opts.cell_pubkeys.is_empty() {
+                errors.push(format!(
+                    "{label}: unsigned record in a signed cell (downgrade)"
+                ));
+            } else {
+                let expected_digest = Sha256::digest(body_bytes);
+                if raw.as_slice() == expected_digest.as_slice() {
+                    cell_sig_verified = true;
+                } else {
+                    errors.push(format!("{label}: digest does not match (record changed)"));
+                }
+            }
+        } else {
+            errors.push(format!("{label}: unknown signature algorithm {alg:?}"));
+        }
+    }
+
+    if errors.is_empty() && !cell_sig_verified && approver_sig_verified != Some(true) {
+        errors.push(format!("{label}: no signature could be verified"));
+    }
+
+    // Validate decision metadata on confirmed/rejected records.
+    let mut decision_summary = None;
+    if verdict == "confirmed" || verdict == "rejected" {
+        match obj.get("decision").and_then(Value::as_object) {
+            None => errors.push(format!("{label}: {verdict} record missing decision object")),
+            Some(dec) => {
+                let decides_seq = parse_positive_seq(dec.get("decides_seq"));
+                let by = dec
+                    .get("by")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if !decides_seq.is_some_and(|ds| ds < seq) {
+                    errors.push(format!(
+                        "{label}: decision.decides_seq must be an integer between 1 and {}",
+                        seq.saturating_sub(1)
+                    ));
+                }
+                if by.is_none() {
+                    errors.push(format!("{label}: decision.by is missing"));
+                }
+                let signed_with = dec
+                    .get("signed_with")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if matches!(
+                    signed_with.as_deref(),
+                    Some("cell+approver") | Some("approver key")
+                ) && !approver_sig_present
+                {
+                    errors.push(format!(
+                        "{label}: decision.signed_with is {:?} but no approver signature is present",
+                        signed_with.as_deref().unwrap_or("")
+                    ));
+                }
+                if let (Some(ds), Some(by_str)) = (decides_seq, by) {
+                    decision_summary = Some(ApproverDecisionSummary {
+                        seq,
+                        decides_seq: ds,
+                        verdict: verdict.clone(),
+                        by: by_str.to_string(),
+                        approver_id: dec
+                            .get("approver_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        signed_with,
+                        approver_signature_present: approver_sig_present,
+                        approver_signature_verified: approver_sig_verified,
+                    });
+                }
+            }
+        }
+    }
+
+    if check_expected_foreseen {
+        let eff_expected = match (&opts.foreseen_bytes, &opts.expected_foreseen_sha256) {
+            (Some(raw), Some(exp)) => {
+                let computed = sha256_hex(raw);
+                let Some(norm) = normalize_sha256_hex(exp) else {
+                    return Err(vec!["expected_foreseen_sha256 is not a valid SHA-256 hex digest".into()]);
+                };
+                if computed != norm {
+                    errors.push(format!(
+                        "foreseen_changes.yaml hash ({computed}) does not match expected_foreseen_sha256 ({norm})"
+                    ));
+                }
+                Some(computed)
+            }
+            (Some(raw), None) => Some(sha256_hex(raw)),
+            (None, Some(exp)) => match normalize_sha256_hex(exp) {
+                Some(norm) => Some(norm),
+                None => {
+                    errors.push("expected_foreseen_sha256 is not a valid SHA-256 hex digest".into());
+                    None
+                }
+            },
+            (None, None) => None,
+        };
+        if let Some(exp) = eff_expected {
+            match foreseen_sha.as_deref() {
+                Some(got) if got == exp => {}
+                Some(got) => errors.push(format!(
+                    "{label}: foreseen_changes_sha256 mismatch (record has {got}, expected {exp})"
+                )),
+                None => errors.push(format!(
+                    "{label}: record has no foreseen_changes_sha256 (expected {exp})"
+                )),
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    let foreseen_obj = obj.get("foreseen").and_then(Value::as_object);
+    Ok(CheckedChangeRecord {
+        seq,
+        verdict,
+        record_sha256,
+        body_sha256,
+        prev_record_sha256: prev_sha,
+        foreseen_changes_sha256: foreseen_sha,
+        foreseen_status: foreseen_obj
+            .and_then(|f| f.get("status"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        foreseen_declared_by: foreseen_obj
+            .and_then(|f| f.get("declared_by"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        foreseen_declared_on: foreseen_obj
+            .and_then(|f| f.get("declared_on"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        foreseen_risk_assessment_ref: foreseen_obj
+            .and_then(|f| f.get("risk_assessment_ref"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        signature_alg: primary_alg,
+        signature_kid: primary_kid,
+        cell_signature_verified: cell_sig_verified,
+        approver_signature_present: approver_sig_present,
+        approver_signature_verified: approver_sig_verified,
+        decision: decision_summary,
+    })
+}
+
+/// Verify a single signed change record: RFC 8785 JCS canonicalization, SHA-256 digest,
+/// Ed25519 signature(s), and optional `foreseen_changes_sha256` binding.
+pub fn verify_change_record(
+    record: &Value,
+    opts: &ChangeVerifyOptions,
+) -> Result<CheckedChangeRecord, Vec<String>> {
+    verify_change_record_inner(record, opts, true)
+}
+
+/// Verify an entire hash-chained sequence of change records from genesis (`00..00`) through head,
+/// including RFC 8785 JCS digests, Ed25519 signatures (cell + optional per-approver), unbroken
+/// `prev_record_sha256` linkage, open review tracking, and optional `foreseen_changes.yaml` binding.
+pub fn verify_change_chain(
+    records: &[Value],
+    opts: &ChangeVerifyOptions,
+) -> Result<CheckedChangeChain, ChangeChainError> {
+    if records.is_empty() {
+        return Err(ChangeChainError {
+            verified_count: 0,
+            errors: vec!["no change records provided".into()],
+        });
+    }
+
+    // Check supplied foreseen_changes.yaml (if any) before walking the chain.
+    let mut foreseen_file_check: Option<ForeseenFileCheck> = None;
+    let expected_foreseen: Option<String> =
+        match (&opts.foreseen_bytes, &opts.expected_foreseen_sha256) {
+            (Some(raw), maybe_exp) => {
+                let fkeys = if opts.foreseen_pubkeys.is_empty() {
+                    &opts.cell_pubkeys
+                } else {
+                    &opts.foreseen_pubkeys
+                };
+                let fc = verify_foreseen_file(raw, fkeys);
+                if let Some(exp_str) = maybe_exp {
+                    let Some(norm) = normalize_sha256_hex(exp_str) else {
+                        return Err(ChangeChainError {
+                            verified_count: 0,
+                            errors: vec![
+                                "expected_foreseen_sha256 is not a valid SHA-256 hex digest".into(),
+                            ],
+                        });
+                    };
+                    if fc.sha256 != norm {
+                        return Err(ChangeChainError {
+                            verified_count: 0,
+                            errors: vec![format!(
+                                "foreseen_changes.yaml hash ({}) does not match expected_foreseen_sha256 ({norm})",
+                                fc.sha256
+                            )],
+                        });
+                    }
+                }
+                if fc.footer_present && fc.signature_valid == Some(false) {
+                    return Err(ChangeChainError {
+                        verified_count: 0,
+                        errors: vec![format!(
+                            "foreseen_changes.yaml signature verification failed ({})",
+                            fc.status
+                        )],
+                    });
+                }
+                let sha = fc.sha256.clone();
+                foreseen_file_check = Some(fc);
+                Some(sha)
+            }
+            (None, Some(exp_str)) => match normalize_sha256_hex(exp_str) {
+                Some(norm) => Some(norm),
+                None => {
+                    return Err(ChangeChainError {
+                        verified_count: 0,
+                        errors: vec![
+                            "expected_foreseen_sha256 is not a valid SHA-256 hex digest".into(),
+                        ],
+                    });
+                }
+            },
+            (None, None) => None,
+        };
+
+    let mut prev_sha = CHANGE_RECORD_GENESIS.to_string();
+    let mut checked_records = Vec::with_capacity(records.len());
+    let mut counts = VerdictCounts::default();
+    let mut review_seqs = std::collections::BTreeSet::new();
+    let mut open_reviews = std::collections::BTreeSet::new();
+    let mut approver_decisions = Vec::new();
+    let mut latest_foreseen_sha: Option<String> = None;
+    let mut latest_foreseen_status: Option<String> = None;
+    let mut latest_foreseen_by: Option<String> = None;
+    let mut latest_foreseen_on: Option<String> = None;
+    let mut latest_foreseen_ref: Option<String> = None;
+
+    for (i, rec) in records.iter().enumerate() {
+        let want_seq = (i + 1) as u64;
+        let checked = verify_change_record_inner(rec, opts, false).map_err(|errors| {
+            ChangeChainError {
+                verified_count: i as u64,
+                errors,
+            }
+        })?;
+
+        if checked.seq != want_seq {
+            return Err(ChangeChainError {
+                verified_count: i as u64,
+                errors: vec![format!(
+                    "record {want_seq}: sequence number is {}, expected {want_seq}",
+                    checked.seq
+                )],
+            });
+        }
+        if checked.prev_record_sha256 != prev_sha {
+            return Err(ChangeChainError {
+                verified_count: i as u64,
+                errors: vec![format!(
+                    "record {want_seq}: chain broken (prev_record_sha256 does not match previous record)"
+                )],
+            });
+        }
+
+        match checked.verdict.as_str() {
+            "baseline" => counts.baseline += 1,
+            "inside" => counts.inside += 1,
+            "review" => {
+                counts.review += 1;
+                review_seqs.insert(checked.seq);
+                open_reviews.insert(checked.seq);
+            }
+            "blocked" => counts.blocked += 1,
+            "confirmed" | "rejected" => {
+                if checked.verdict == "confirmed" {
+                    counts.confirmed += 1;
+                } else {
+                    counts.rejected += 1;
+                }
+                if let Some(dec) = &checked.decision {
+                    if !review_seqs.contains(&dec.decides_seq) {
+                        return Err(ChangeChainError {
+                            verified_count: i as u64,
+                            errors: vec![format!(
+                                "record {want_seq}: decision.decides_seq ({}) does not refer to an earlier review record",
+                                dec.decides_seq
+                            )],
+                        });
+                    }
+                    open_reviews.remove(&dec.decides_seq);
+                    approver_decisions.push(dec.clone());
+                }
+            }
+            _ => {}
+        }
+
+        if checked.verdict != "confirmed" && checked.verdict != "rejected" {
+            latest_foreseen_sha = checked.foreseen_changes_sha256.clone();
+            latest_foreseen_status = checked.foreseen_status.clone();
+            latest_foreseen_by = checked.foreseen_declared_by.clone();
+            latest_foreseen_on = checked.foreseen_declared_on.clone();
+            latest_foreseen_ref = checked.foreseen_risk_assessment_ref.clone();
+        }
+
+        prev_sha = checked.record_sha256.clone();
+        checked_records.push(checked);
+    }
+
+    // Verify foreseen_changes_sha256 binding when expected hash / file was supplied.
+    let mut foreseen_binding_checked = false;
+    let mut foreseen_binding_matched: Option<bool> = None;
+    if let Some(exp) = &expected_foreseen {
+        foreseen_binding_checked = true;
+        match latest_foreseen_sha.as_deref() {
+            Some(got) if got == exp.as_str() => {
+                // If foreseen_changes.yaml was unsigned, reject if the record claimed status "valid".
+                if let Some(fc) = &foreseen_file_check {
+                    if !fc.footer_present && latest_foreseen_status.as_deref() == Some("valid") {
+                        return Err(ChangeChainError {
+                            verified_count: checked_records.len() as u64,
+                            errors: vec![
+                                "foreseen_changes.yaml is unsigned, but the change chain claims foreseen status 'valid'".into(),
+                            ],
+                        });
+                    }
+                }
+                foreseen_binding_matched = Some(true);
+            }
+            Some(got) => {
+                return Err(ChangeChainError {
+                    verified_count: checked_records.len() as u64,
+                    errors: vec![format!(
+                        "foreseen_changes_sha256 mismatch: chain declares {got}, supplied foreseen_changes.yaml hashes to {exp}"
+                    )],
+                });
+            }
+            None => {
+                return Err(ChangeChainError {
+                    verified_count: checked_records.len() as u64,
+                    errors: vec![format!(
+                        "foreseen_changes_sha256 mismatch: supplied foreseen file ({exp}), but chain declares no foreseen_changes_sha256"
+                    )],
+                });
+            }
+        }
+    }
+
+    let head = checked_records.last().unwrap();
+    let open_review_seqs: Vec<u64> = open_reviews.into_iter().collect();
+    Ok(CheckedChangeChain {
+        record_count: checked_records.len() as u64,
+        head_seq: head.seq,
+        head_sha256: head.record_sha256.clone(),
+        latest_verdict: head.verdict.clone(),
+        verdict_counts: counts,
+        open_reviews_count: open_review_seqs.len() as u64,
+        open_review_seqs,
+        declared_foreseen_sha256: latest_foreseen_sha,
+        declared_foreseen_by: latest_foreseen_by,
+        declared_foreseen_on: latest_foreseen_on,
+        declared_risk_assessment_ref: latest_foreseen_ref,
+        foreseen_binding_checked,
+        foreseen_binding_matched,
+        foreseen_file_signature_valid: foreseen_file_check.and_then(|fc| fc.signature_valid),
+        approver_decisions,
+        records: checked_records,
+    })
 }

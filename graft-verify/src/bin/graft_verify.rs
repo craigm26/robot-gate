@@ -4,6 +4,13 @@
 //!                [--signer <domain> --keys <rcan-keys.json>] [--log <entries.json>]
 //!                [--previous <earlier passport.json>]
 //!   graft-verify log <entries.json> [--witness <heads.jsonl>]
+//!   graft-verify change-chain <dir-or-file> [--pubkey <file>] [--approver-pubkey <file|id=file>]
+//!                [--foreseen <foreseen_changes.yaml>] [--foreseen-sha256 <hex>]
+//!                [--foreseen-pubkey <file>] [--require-approver-keys] [--json]
+//!   graft-verify compliance-pack <dir> [--pubkey <file>] [--approver-pubkey <file|id=file>]
+//!                [--foreseen-pubkey <file>] [--require-approver-keys] [--json]
+//!   graft-verify pld-bundle <file-or-dir> [--pubkey <file>] [--witness <heads.jsonl>]
+//!                [--require-witness-match] [--json]
 //!   graft-verify signer <domain> <rcan-keys.json>
 //!   graft-verify canon <file.json>
 //!
@@ -11,6 +18,7 @@
 
 use graft_verify as gv;
 use serde_json::Value;
+use std::path::Path;
 use std::process::ExitCode;
 
 const USAGE: &str = "graft-verify: check Graft Robotics records offline.
@@ -29,15 +37,37 @@ const USAGE: &str = "graft-verify: check Graft Robotics records offline.
       Recomputes every entry hash and the whole chain. --witness also checks the
       log against heads recorded by the public witness repository.
 
+  graft-verify change-chain <dir-or-file> [--pubkey <file>]
+               [--approver-pubkey <file|id=file>]
+               [--foreseen <foreseen_changes.yaml>] [--foreseen-sha256 <hex>]
+               [--foreseen-pubkey <file>] [--require-approver-keys] [--json]
+      Verifies a cell's change-record chain (a directory of <seq>.json files or a
+      JSON array/bundle): RFC 8785 digests, Ed25519 signatures (cell key and optional
+      per-approver key), unbroken prev_record_sha256 linkage, open reviews, and
+      foreseen_changes.yaml hash/signature binding.
+
+  graft-verify compliance-pack <dir> [--pubkey <file>]
+               [--approver-pubkey <file|id=file>] [--foreseen-pubkey <file>]
+               [--require-approver-keys] [--json]
+      Verifies an extracted compliance-pack directory offline: compliance_manifest.json
+      RFC 8785 digest, every file SHA-256, private-key exclusion, cell passport,
+      bundled change chain, hardware_safety_boundary.json, and CycloneDX/SPDX SBOM.
+
+  graft-verify pld-bundle <file-or-dir> [--pubkey <file>] [--witness <heads.jsonl>]
+               [--require-witness-match] [--json]
+      Verifies a Directive (EU) 2024/2853 redacted evidence bundle: RFC 8785 content
+      hashes, unbroken prev_sha256 linkage, structured trade-secret redaction tombstones,
+      optional Ed25519 signatures, and optional witness heads.
+
   graft-verify signer <domain> <rcan-keys.json>
-      Checks a website's RCAN key file (RCAN §8.6): each key's domain proof and dates.
+      Checks a website's RCAN key file (RCAN §5.8): each key's domain proof and dates.
 
   graft-verify canon <file.json>
       Prints the RFC 8785 canonical form, for comparing implementations.
 
 Exit status: 0 all checks passed, 1 a check failed, 2 bad command or unreadable file.
-A passing check means the record is intact and was signed by the key. It says
-nothing about whether a robot cell is safe.";
+A passing check means the record is intact and was signed by the key. It does not
+decide whether a change is a substantial modification or whether a robot cell is safe.";
 
 struct Fail(u8, String);
 
@@ -74,14 +104,20 @@ fn day(t: i64) -> String {
 struct Args {
     pos: Vec<String>,
     opts: Vec<(String, String)>,
+    flags: Vec<String>,
 }
 
-fn parse_args(raw: &[String], allowed: &[&str]) -> Result<Args, Fail> {
-    let mut a = Args { pos: vec![], opts: vec![] };
+fn parse_args_with_flags(raw: &[String], allowed: &[&str], flags: &[&str]) -> Result<Args, Fail> {
+    let mut a = Args { pos: vec![], opts: vec![], flags: vec![] };
     let mut i = 0;
     while i < raw.len() {
         let s = &raw[i];
         if let Some(name) = s.strip_prefix("--") {
+            if flags.contains(&name) {
+                a.flags.push(name.to_string());
+                i += 1;
+                continue;
+            }
             if !allowed.contains(&name) {
                 return Err(Fail(2, format!("unknown option --{name}\n\n{USAGE}")));
             }
@@ -96,9 +132,21 @@ fn parse_args(raw: &[String], allowed: &[&str]) -> Result<Args, Fail> {
     Ok(a)
 }
 
+fn parse_args(raw: &[String], allowed: &[&str]) -> Result<Args, Fail> {
+    parse_args_with_flags(raw, allowed, &[])
+}
+
 impl Args {
     fn get(&self, k: &str) -> Option<&str> {
         self.opts.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str())
+    }
+
+    fn get_all(&self, k: &str) -> Vec<&str> {
+        self.opts.iter().filter(|(n, _)| n == k).map(|(_, v)| v.as_str()).collect()
+    }
+
+    fn has_flag(&self, k: &str) -> bool {
+        self.flags.iter().any(|f| f == k)
     }
 }
 
@@ -239,6 +287,666 @@ fn cmd_signer(raw: &[String]) -> Result<(), Fail> {
     Ok(())
 }
 
+fn read_pubkeys_file(path: &str) -> Result<Vec<String>, Fail> {
+    let text = std::fs::read_to_string(path).map_err(|e| Fail(2, format!("cannot read {path}: {e}")))?;
+    gv::parse_public_keys_text(&text).map_err(|e| Fail(2, format!("{path}: {e}")))
+}
+
+fn load_change_chain_input(
+    path_str: &str,
+) -> Result<(Vec<Value>, Option<std::path::PathBuf>, Option<Value>), Fail> {
+    let p = Path::new(path_str);
+    if p.is_dir() {
+        let mut recs: Vec<(u64, String, Value)> = Vec::new();
+        let entries = std::fs::read_dir(p)
+            .map_err(|e| Fail(2, format!("cannot read directory {path_str}: {e}")))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| Fail(2, format!("cannot read directory entry in {path_str}: {e}")))?;
+            let ep = entry.path();
+            let Some(name) = ep.file_name().and_then(|n| n.to_str()) else { continue };
+            if !name.ends_with(".json") || name.ends_with(".state.json") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&ep)
+                .map_err(|e| Fail(2, format!("cannot read {}: {e}", ep.display())))?;
+            let val: Value = serde_json::from_str(&text)
+                .map_err(|e| Fail(2, format!("{} is not valid JSON: {e}", ep.display())))?;
+            let seq = val
+                .get("seq")
+                .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
+                .unwrap_or(u64::MAX);
+            recs.push((seq, name.to_string(), val));
+        }
+        recs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let list = recs.into_iter().map(|(_, _, v)| v).collect();
+        return Ok((list, Some(p.to_path_buf()), None));
+    }
+
+    let doc = read_json(path_str)?;
+    match &doc {
+        Value::Array(arr) => Ok((arr.clone(), None, None)),
+        Value::Object(obj) => {
+            if let Some(Value::Array(arr)) = obj.get("records").or_else(|| obj.get("changes")) {
+                Ok((arr.clone(), None, Some(doc)))
+            } else if obj.contains_key("seq") && obj.contains_key("prev_record_sha256") {
+                Ok((vec![doc], None, None))
+            } else {
+                Err(Fail(
+                    2,
+                    format!("{path_str} is not a change record, JSON array, or bundle with \"records\""),
+                ))
+            }
+        }
+        _ => Err(Fail(
+            2,
+            format!("{path_str} must be a directory of change records or a JSON array/bundle"),
+        )),
+    }
+}
+
+fn cmd_change_chain(raw: &[String]) -> Result<(), Fail> {
+    let a = parse_args_with_flags(
+        raw,
+        &[
+            "pubkey",
+            "key",
+            "approver-pubkey",
+            "foreseen",
+            "foreseen-sha256",
+            "foreseen-pubkey",
+        ],
+        &["require-approver-keys", "json"],
+    )?;
+    let [path] = a.pos.as_slice() else { return Err(Fail(2, USAGE.into())) };
+    let json_out = a.has_flag("json");
+
+    let (records, dir_opt, bundle_opt) = load_change_chain_input(path)?;
+    let mut opts = gv::ChangeVerifyOptions::default();
+
+    // Load optional embedded fields from a JSON bundle if present.
+    if let Some(bundle) = &bundle_opt {
+        if let Some(pk) = bundle.get("pubkey") {
+            opts.cell_pubkeys
+                .extend(gv::parse_public_keys_value(pk).map_err(|e| Fail(2, format!("{path} pubkey: {e}")))?);
+        }
+        if let Some(pks) = bundle.get("pubkeys") {
+            opts.cell_pubkeys
+                .extend(gv::parse_public_keys_value(pks).map_err(|e| Fail(2, format!("{path} pubkeys: {e}")))?);
+        }
+        if let Some(fy) = bundle.get("foreseen_yaml").and_then(Value::as_str) {
+            opts.foreseen_bytes = Some(fy.as_bytes().to_vec());
+        }
+        if let Some(fsha) = bundle.get("expected_foreseen_sha256").and_then(Value::as_str) {
+            if !fsha.trim().is_empty() {
+                opts.expected_foreseen_sha256 = Some(fsha.to_string());
+            }
+        }
+        if let Some(ap) = bundle.get("approver_pubkeys") {
+            match ap {
+                Value::Object(m) if !m.contains_key("kty") && !m.contains_key("keys") => {
+                    for (id, kv) in m {
+                        for x in gv::parse_public_keys_value(kv)
+                            .map_err(|e| Fail(2, format!("{path} approver_pubkeys[{id}]: {e}")))?
+                        {
+                            opts.approver_pubkeys.push((Some(id.clone()), x));
+                        }
+                    }
+                }
+                other => {
+                    for x in gv::parse_public_keys_value(other)
+                        .map_err(|e| Fail(2, format!("{path} approver_pubkeys: {e}")))?
+                    {
+                        opts.approver_pubkeys.push((None, x));
+                    }
+                }
+            }
+        }
+    }
+
+    for kpath in a.get_all("pubkey").into_iter().chain(a.get_all("key")) {
+        opts.cell_pubkeys.extend(read_pubkeys_file(kpath)?);
+    }
+    for fkpath in a.get_all("foreseen-pubkey") {
+        opts.foreseen_pubkeys.extend(read_pubkeys_file(fkpath)?);
+    }
+    for apspec in a.get_all("approver-pubkey") {
+        // Accept either `<file>` or `<approver_id>=<file>` (only split on '=' if path doesn't exist directly).
+        if !Path::new(apspec).exists() {
+            if let Some((id, fpath)) = apspec.split_once('=') {
+                for x in read_pubkeys_file(fpath)? {
+                    opts.approver_pubkeys.push((Some(id.to_string()), x));
+                }
+                continue;
+            }
+        }
+        for x in read_pubkeys_file(apspec)? {
+            opts.approver_pubkeys.push((None, x));
+        }
+    }
+    if let Some(fpath) = a.get("foreseen") {
+        let bytes = std::fs::read(fpath)
+            .map_err(|e| Fail(2, format!("cannot read {fpath}: {e}")))?;
+        opts.foreseen_bytes = Some(bytes);
+    }
+    if let Some(fsha) = a.get("foreseen-sha256") {
+        opts.expected_foreseen_sha256 = Some(fsha.to_string());
+    }
+    if a.has_flag("require-approver-keys") {
+        opts.require_approver_keys = true;
+    }
+
+    let checked = match gv::verify_change_chain(&records, &opts) {
+        Ok(c) => c,
+        Err(e) => {
+            if json_out {
+                let first = e.errors.first().cloned().unwrap_or_else(|| "chain verification failed".into());
+                let out = serde_json::json!({
+                    "ok": false,
+                    "chain_valid": false,
+                    "error": first,
+                    "errors": e.errors,
+                    "verified_count": e.verified_count,
+                });
+                println!("{out}");
+                return Err(Fail(1, String::new()));
+            }
+            let msg = e
+                .errors
+                .iter()
+                .map(|m| format!("FAIL  {m}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Err(Fail(1, msg));
+        }
+    };
+
+    // If reading from a directory, also verify any companion `<seq>.state.json` files present.
+    let mut state_files_checked: u64 = 0;
+    if let Some(dir) = dir_opt {
+        for (rec_val, rec_checked) in records.iter().zip(checked.records.iter()) {
+            let state_path = dir.join(format!("{}.state.json", rec_checked.seq));
+            if state_path.exists() {
+                let text = std::fs::read_to_string(&state_path)
+                    .map_err(|e| Fail(2, format!("cannot read {}: {e}", state_path.display())))?;
+                let state_val: Value = serde_json::from_str(&text)
+                    .map_err(|e| Fail(2, format!("{} is not valid JSON: {e}", state_path.display())))?;
+                let computed = gv::canonicalize(&state_val)
+                    .map(|c| gv::sha256_hex(c.as_bytes()))
+                    .map_err(|e| Fail(1, format!("FAIL  record {}: state file cannot be canonicalized: {e}", rec_checked.seq)))?;
+                let want = rec_val
+                    .get("after")
+                    .and_then(|af| af.get("state_sha256"))
+                    .and_then(Value::as_str);
+                if want != Some(computed.as_str()) {
+                    let err_msg = format!(
+                        "record {}: companion state file {} does not match after.state_sha256",
+                        rec_checked.seq,
+                        state_path.display()
+                    );
+                    if json_out {
+                        let out = serde_json::json!({
+                            "ok": false,
+                            "chain_valid": false,
+                            "error": err_msg,
+                            "errors": [err_msg],
+                            "verified_count": checked.record_count,
+                        });
+                        println!("{out}");
+                        return Err(Fail(1, String::new()));
+                    }
+                    return Err(Fail(1, format!("FAIL  {err_msg}")));
+                }
+                state_files_checked += 1;
+            }
+        }
+    }
+
+    if json_out {
+        let mut out = gv::wasm::checked_change_chain_to_json(&checked);
+        if state_files_checked > 0 {
+            out["state_files_checked"] = serde_json::json!(state_files_checked);
+        }
+        println!("{out}");
+        return Ok(());
+    }
+
+    ok(format!(
+        "change chain intact ({} record{}, head #{}, sha256 {})",
+        checked.record_count,
+        if checked.record_count == 1 { "" } else { "s" },
+        checked.head_seq,
+        checked.head_sha256
+    ));
+    let vc = &checked.verdict_counts;
+    println!(
+        "      verdicts: baseline={} inside={} review={} blocked={} confirmed={} rejected={} (latest: {})",
+        vc.baseline, vc.inside, vc.review, vc.blocked, vc.confirmed, vc.rejected, checked.latest_verdict
+    );
+    println!(
+        "      open reviews: {}{}",
+        checked.open_reviews_count,
+        if checked.open_review_seqs.is_empty() {
+            String::new()
+        } else {
+            let list = checked
+                .open_review_seqs
+                .iter()
+                .map(|s| format!("#{s}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(" ({list})")
+        }
+    );
+    if let Some(fsha) = &checked.declared_foreseen_sha256 {
+        let by = checked.declared_foreseen_by.as_deref().unwrap_or("unspecified");
+        let on = checked.declared_foreseen_on.as_deref().unwrap_or("unspecified");
+        let ra = checked.declared_risk_assessment_ref.as_deref().unwrap_or("unspecified");
+        println!("      declared foreseen hash: {fsha} (declared_on: {on}, declared_by: {by}, ref: {ra})");
+    } else {
+        println!("      declared foreseen hash: none");
+    }
+    if checked.foreseen_binding_checked {
+        ok(format!(
+            "foreseen_changes.yaml hash matches chain{}",
+            match checked.foreseen_file_signature_valid {
+                Some(true) => " (FORESEEN-SIG verified)",
+                Some(false) => " (unsigned)",
+                None => "",
+            }
+        ));
+    }
+    for dec in &checked.approver_decisions {
+        let sig_note = match (dec.approver_signature_present, dec.approver_signature_verified) {
+            (true, Some(true)) => "approver Ed25519 verified",
+            (true, None) => "approver Ed25519 present (pass --approver-pubkey to verify)",
+            (true, Some(false)) => "approver Ed25519 failed",
+            (false, _) => "cell key only",
+        };
+        println!(
+            "      decision #{}: {} #{} by {} ({sig_note})",
+            dec.seq, dec.verdict, dec.decides_seq, dec.by
+        );
+    }
+    if state_files_checked > 0 {
+        ok(format!("verified {state_files_checked} companion state file(s)"));
+    }
+    Ok(())
+}
+
+fn walk_dir_files(
+    root: &Path,
+    cur: &Path,
+    out: &mut std::collections::BTreeMap<String, Vec<u8>>,
+) -> Result<(), Fail> {
+    let entries = std::fs::read_dir(cur)
+        .map_err(|e| Fail(2, format!("cannot read directory {}: {e}", cur.display())))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| Fail(2, format!("cannot read entry in {}: {e}", cur.display())))?;
+        let p = entry.path();
+        if p.is_dir() {
+            walk_dir_files(root, &p, out)?;
+        } else if p.is_file() {
+            let rel = p
+                .strip_prefix(root)
+                .map_err(|e| Fail(2, format!("cannot relativize {}: {e}", p.display())))?;
+            let rel_posix = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            let bytes = std::fs::read(&p)
+                .map_err(|e| Fail(2, format!("cannot read {}: {e}", p.display())))?;
+            out.insert(rel_posix, bytes);
+        }
+    }
+    Ok(())
+}
+
+fn is_sbom_json_path(rel: &str) -> bool {
+    let low = rel.to_ascii_lowercase();
+    if !low.ends_with(".json") {
+        return false;
+    }
+    let name = low.rsplit('/').next().unwrap_or(&low);
+    name.contains("sbom")
+        || name.contains("cyclonedx")
+        || name.contains("spdx")
+        || name.ends_with(".cdx.json")
+        || name == "bom.json"
+}
+
+fn cmd_compliance_pack(raw: &[String]) -> Result<(), Fail> {
+    let a = parse_args_with_flags(
+        raw,
+        &["pubkey", "key", "approver-pubkey", "foreseen-pubkey"],
+        &["require-approver-keys", "json"],
+    )?;
+    let [path_str] = a.pos.as_slice() else { return Err(Fail(2, USAGE.into())) };
+    let json_out = a.has_flag("json");
+    let root = Path::new(path_str);
+    if !root.is_dir() {
+        return Err(Fail(
+            2,
+            format!("{path_str} is not a directory (extract the compliance pack ZIP first)"),
+        ));
+    }
+
+    let mut raw_files = std::collections::BTreeMap::new();
+    walk_dir_files(root, root, &mut raw_files)?;
+
+    let Some(manifest_bytes) = raw_files.get("compliance_manifest.json") else {
+        let msg = "compliance_manifest.json missing from compliance pack";
+        if json_out {
+            println!("{}", serde_json::json!({"ok": false, "pack_valid": false, "error": msg, "errors": [msg]}));
+            return Err(Fail(1, String::new()));
+        }
+        return Err(Fail(1, format!("FAIL  {msg}")));
+    };
+    let manifest: Value = serde_json::from_slice(manifest_bytes)
+        .map_err(|e| Fail(2, format!("compliance_manifest.json is not valid JSON: {e}")))?;
+
+    let mut input = gv::CompliancePackInput {
+        manifest,
+        check_unexpected_files: true,
+        ..Default::default()
+    };
+
+    for (rel, bytes) in &raw_files {
+        input.files.insert(
+            rel.clone(),
+            gv::CompliancePackFileInfo {
+                sha256: gv::sha256_hex(bytes),
+                size_bytes: Some(bytes.len() as u64),
+                contains_private_key: gv::compliance_pack::contains_private_key_bytes(bytes),
+            },
+        );
+    }
+
+    if let Some(p_bytes) = raw_files.get("GRAFT_CELL_PASSPORT.json") {
+        let p_doc: Value = serde_json::from_slice(p_bytes)
+            .map_err(|e| Fail(1, format!("FAIL  GRAFT_CELL_PASSPORT.json is not valid JSON: {e}")))?;
+        input.passport = Some(p_doc);
+    }
+
+    // Collect bundled Change Check records from either evidence/.robot-gate/changes/ or changes/
+    let mut change_recs: Vec<(u64, String, Value)> = Vec::new();
+    for (rel, bytes) in &raw_files {
+        let is_change_dir =
+            rel.starts_with("evidence/.robot-gate/changes/") || rel.starts_with("changes/");
+        if !is_change_dir || !rel.ends_with(".json") {
+            continue;
+        }
+        let fname = rel.rsplit('/').next().unwrap_or("");
+        if let Some(stem) = fname.strip_suffix(".state.json") {
+            if let Ok(seq) = stem.parse::<u64>() {
+                let st: Value = serde_json::from_slice(bytes)
+                    .map_err(|e| Fail(1, format!("FAIL  {rel} is not valid JSON: {e}")))?;
+                input.change_states.insert(seq, st);
+            }
+            continue;
+        }
+        let rec: Value = serde_json::from_slice(bytes)
+            .map_err(|e| Fail(1, format!("FAIL  {rel} is not valid JSON: {e}")))?;
+        let seq = rec
+            .get("seq")
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
+            .unwrap_or(u64::MAX);
+        change_recs.push((seq, rel.clone(), rec));
+    }
+    change_recs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    input.change_records = change_recs.into_iter().map(|(_, _, v)| v).collect();
+
+    if let Some(fb) = raw_files
+        .get("evidence/foreseen_changes.yaml")
+        .or_else(|| raw_files.get("foreseen_changes.yaml"))
+    {
+        input.foreseen_bytes = Some(fb.clone());
+    }
+
+    for hsb_rel in [
+        "hardware_safety_boundary.json",
+        "evidence/hardware_safety_boundary.json",
+        "eu/hardware_safety_boundary.json",
+    ] {
+        if let Some(hb) = raw_files.get(hsb_rel) {
+            let hsb: Value = serde_json::from_slice(hb)
+                .map_err(|e| Fail(1, format!("FAIL  {hsb_rel} is not valid JSON: {e}")))?;
+            input.hardware_safety_boundary = Some(hsb);
+            break;
+        }
+    }
+
+    for (rel, bytes) in &raw_files {
+        if is_sbom_json_path(rel) {
+            let doc: Value = serde_json::from_slice(bytes)
+                .map_err(|e| Fail(1, format!("FAIL  {rel} is not valid JSON: {e}")))?;
+            input.sbom = Some((Some(rel.clone()), Some(gv::sha256_hex(bytes)), doc));
+            break;
+        }
+    }
+
+    let mut opts = gv::CompliancePackOptions {
+        require_approver_keys: a.has_flag("require-approver-keys"),
+        ..Default::default()
+    };
+    for kpath in a.get_all("pubkey").into_iter().chain(a.get_all("key")) {
+        opts.cell_pubkeys.extend(read_pubkeys_file(kpath)?);
+    }
+    for fkpath in a.get_all("foreseen-pubkey") {
+        opts.foreseen_pubkeys.extend(read_pubkeys_file(fkpath)?);
+    }
+    for apspec in a.get_all("approver-pubkey") {
+        if !Path::new(apspec).exists() {
+            if let Some((id, fpath)) = apspec.split_once('=') {
+                for x in read_pubkeys_file(fpath)? {
+                    opts.approver_pubkeys.push((Some(id.to_string()), x));
+                }
+                continue;
+            }
+        }
+        for x in read_pubkeys_file(apspec)? {
+            opts.approver_pubkeys.push((None, x));
+        }
+    }
+
+    let checked = match gv::verify_compliance_pack(&input, &opts) {
+        Ok(c) => c,
+        Err(errs) => {
+            if json_out {
+                let first = errs.first().cloned().unwrap_or_else(|| "compliance pack verification failed".into());
+                println!("{}", serde_json::json!({"ok": false, "pack_valid": false, "error": first, "errors": errs}));
+                return Err(Fail(1, String::new()));
+            }
+            let msg = errs
+                .iter()
+                .map(|m| format!("FAIL  {m}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Err(Fail(1, msg));
+        }
+    };
+
+    if json_out {
+        println!("{}", gv::wasm::checked_compliance_pack_to_json(&checked));
+        return Ok(());
+    }
+
+    ok(format!(
+        "compliance pack intact ({} file(s) hashed, manifest {})",
+        checked.files_verified, checked.manifest_sha256
+    ));
+    ok("private-key scan clean");
+    if let Some(true) = checked.passport_verified {
+        ok(format!(
+            "cell passport verified ({}{})",
+            checked.passport_sha256.as_deref().unwrap_or("?"),
+            if checked.passport_signed == Some(true) {
+                ", Ed25519 signed"
+            } else {
+                ", unsigned"
+            }
+        ));
+    }
+    if let Some(ch) = &checked.change_chain {
+        ok(format!(
+            "change chain intact ({} record(s), latest: {}, open reviews: {})",
+            ch.record_count, ch.latest_verdict, ch.open_reviews_count
+        ));
+    }
+    if let Some(hsb) = &checked.hardware_safety_boundary {
+        ok(format!(
+            "hardware safety boundary valid (0 PL/SIL credit, E-stop {}, style {})",
+            hsb.estop_circuit_id.as_deref().unwrap_or("declared"),
+            hsb.schema_style
+        ));
+    }
+    if let Some(sbom) = &checked.sbom {
+        ok(format!(
+            "SBOM valid ({} {}, {} component(s))",
+            sbom.format, sbom.spec_version, sbom.component_count
+        ));
+    }
+    for w in &checked.warnings {
+        println!("      warning: {w}");
+    }
+    Ok(())
+}
+
+fn load_pld_bundle_input(path_str: &str) -> Result<(Value, Vec<gv::WitnessHead>), Fail> {
+    let p = Path::new(path_str);
+    if !p.is_dir() {
+        return Ok((read_json(path_str)?, Vec::new()));
+    }
+
+    let mut auto_witnesses = Vec::new();
+    for wf in ["heads.jsonl", "witness.jsonl"] {
+        let wp = p.join(wf);
+        if wp.is_file() {
+            let text = std::fs::read_to_string(&wp)
+                .map_err(|e| Fail(2, format!("cannot read {}: {e}", wp.display())))?;
+            auto_witnesses.extend(
+                gv::pld_bundle::parse_witness_jsonl(&text)
+                    .map_err(|e| Fail(2, format!("{}: {e}", wp.display())))?,
+            );
+        }
+    }
+
+    for cand in ["pld_bundle.json", "bundle.json", "evidence_bundle.json"] {
+        let cp = p.join(cand);
+        if cp.is_file() {
+            return Ok((read_json(cp.to_str().unwrap_or(cand))?, auto_witnesses));
+        }
+    }
+
+    let mut entries: Vec<(u64, String, Value)> = Vec::new();
+    let rd = std::fs::read_dir(p)
+        .map_err(|e| Fail(2, format!("cannot read directory {path_str}: {e}")))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| Fail(2, format!("cannot read entry in {path_str}: {e}")))?;
+        let ep = entry.path();
+        let Some(name) = ep.file_name().and_then(|n| n.to_str()) else { continue };
+        if !name.ends_with(".json") || name.starts_with("witness") {
+            continue;
+        }
+        let val = read_json(ep.to_str().unwrap_or(name))?;
+        let seq = val
+            .get("seq")
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
+            .unwrap_or(u64::MAX);
+        entries.push((seq, name.to_string(), val));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let arr = Value::Array(entries.into_iter().map(|(_, _, v)| v).collect());
+    Ok((arr, auto_witnesses))
+}
+
+fn cmd_pld_bundle(raw: &[String]) -> Result<(), Fail> {
+    let a = parse_args_with_flags(
+        raw,
+        &["pubkey", "key", "witness", "disclose"],
+        &["require-witness-match", "json"],
+    )?;
+    let [path_str] = a.pos.as_slice() else { return Err(Fail(2, USAGE.into())) };
+    let json_out = a.has_flag("json");
+
+    let (doc, auto_witnesses) = load_pld_bundle_input(path_str)?;
+    let mut opts = gv::PldBundleOptions {
+        witness_heads: auto_witnesses,
+        require_witness_match: a.has_flag("require-witness-match"),
+        ..Default::default()
+    };
+
+    for kpath in a.get_all("pubkey").into_iter().chain(a.get_all("key")) {
+        opts.pubkeys.extend(read_pubkeys_file(kpath)?);
+    }
+    for wpath in a.get_all("witness") {
+        let text = std::fs::read_to_string(wpath)
+            .map_err(|e| Fail(2, format!("cannot read {wpath}: {e}")))?;
+        opts.witness_heads.extend(
+            gv::pld_bundle::parse_witness_jsonl(&text)
+                .map_err(|e| Fail(2, format!("{wpath}: {e}")))?,
+        );
+    }
+    for spec in a.get_all("disclose") {
+        let Some((k, v)) = spec.split_once('=') else {
+            return Err(Fail(2, "--disclose expects <pointer>=<value>".into()));
+        };
+        let parsed = serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.to_string()));
+        opts.disclosed_values.insert(k.to_string(), parsed);
+    }
+
+    let checked = match gv::verify_pld_bundle(&doc, &opts) {
+        Ok(c) => c,
+        Err(errs) => {
+            if json_out {
+                let first = errs.first().cloned().unwrap_or_else(|| "PLD bundle verification failed".into());
+                println!("{}", serde_json::json!({"ok": false, "bundle_valid": false, "error": first, "errors": errs}));
+                return Err(Fail(1, String::new()));
+            }
+            let msg = errs
+                .iter()
+                .map(|m| format!("FAIL  {m}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Err(Fail(1, msg));
+        }
+    };
+
+    if json_out {
+        println!("{}", gv::wasm::checked_pld_bundle_to_json(&checked));
+        return Ok(());
+    }
+
+    ok(format!(
+        "PLD evidence bundle intact ({} entr{}, seq {}..{}, head {})",
+        checked.entry_count,
+        if checked.entry_count == 1 { "y" } else { "ies" },
+        checked.start_seq,
+        checked.head_seq,
+        checked.head_content_sha256
+    ));
+    println!(
+        "      redacted fields: {} (all committed with SHA-256 and Art. 9(4) reason)",
+        checked.redacted_field_count
+    );
+    if checked.entry_signatures_verified > 0 {
+        ok(format!(
+            "verified {} entry signature(s)",
+            checked.entry_signatures_verified
+        ));
+    }
+    if checked.bundle_signature_verified == Some(true) {
+        ok("bundle-level signature verified");
+    }
+    if checked.witness_checked {
+        ok(format!(
+            "matches {} witnessed head(s)",
+            checked.witness_matched_count
+        ));
+    }
+    Ok(())
+}
+
 fn cmd_canon(raw: &[String]) -> Result<(), Fail> {
     let [path] = raw else { return Err(Fail(2, USAGE.into())) };
     let c = gv::canonicalize(&read_json(path)?).map_err(|e| Fail(1, e))?;
@@ -251,6 +959,9 @@ fn main() -> ExitCode {
     let r = match args.first().map(String::as_str) {
         Some("passport") => cmd_passport(&args[1..]),
         Some("log") => cmd_log(&args[1..]),
+        Some("change-chain") => cmd_change_chain(&args[1..]),
+        Some("compliance-pack") => cmd_compliance_pack(&args[1..]),
+        Some("pld-bundle") => cmd_pld_bundle(&args[1..]),
         Some("signer") => cmd_signer(&args[1..]),
         Some("canon") => cmd_canon(&args[1..]),
         Some("--version" | "-V") => {
@@ -266,7 +977,9 @@ fn main() -> ExitCode {
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(Fail(code, msg)) => {
-            eprintln!("{msg}");
+            if !msg.is_empty() {
+                eprintln!("{msg}");
+            }
             ExitCode::from(code)
         }
     }
