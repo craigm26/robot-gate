@@ -226,6 +226,7 @@ footer { margin-top:22px; color:var(--ink-muted); font-size:12.5px; max-width:82
 
 <script>
 "use strict";
+if (location.search.includes("t=")) history.replaceState(null, "", "/");  // keep the key out of history and screenshots
 const $ = id => document.getElementById(id);
 let S = null;
 

@@ -699,6 +699,16 @@ def page_bytes() -> bytes:
     return resources.files("robot_gate.bench").joinpath("bench.html").read_bytes()
 
 
+FORBIDDEN_PAGE = (
+    b'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
+    b'<title>Graft Bench</title><body style="font:17px/1.5 -apple-system,system-ui,sans-serif;'
+    b'padding:24px;max-width:520px;margin:auto;background:#f5f2eb;color:#181715">'
+    b'<h1 style="font-size:22px">Graft Bench</h1><p>This page needs the link the bench printed when it '
+    b"started, or its QR code. The link carries a one-time key, so only people who can see the bench "
+    b"terminal can open it.</p><p>If you restarted the bench, scan the new code.</p></body>"
+)
+
+
 def make_handler(bench: Bench, token: str, secure: bool):
     class Handler(BaseHTTPRequestHandler):
         server_version = "graft-bench"
@@ -739,26 +749,22 @@ def make_handler(bench: Bench, token: str, secure: bool):
         def do_GET(self) -> None:
             u = urlparse(self.path)
             if u.path == "/":
+                # A valid ?t= link gets the page straight away plus a cookie, no redirect:
+                # phones opening the link from a QR scanner start a cross-site navigation,
+                # and a cookie set during a redirect in it may not come back.
                 t = parse_qs(u.query).get("t", [""])[0]
                 if t and secrets.compare_digest(t, token):
-                    flags = "Path=/; HttpOnly; SameSite=Strict" + (
+                    flags = "Path=/; HttpOnly; SameSite=Lax; Max-Age=86400" + (
                         "; Secure" if secure else ""
                     )
                     return self.send(
-                        303,
-                        b"",
-                        "text/plain",
-                        {
-                            "Location": "/",
-                            "Set-Cookie": f"graft_bench={token}; {flags}",
-                        },
+                        200,
+                        page_bytes(),
+                        "text/html; charset=utf-8",
+                        {"Set-Cookie": f"graft_bench={token}; {flags}"},
                     )
                 if not self.authed():
-                    return self.send(
-                        403,
-                        b"Open the link printed in the terminal.",
-                        "text/plain; charset=utf-8",
-                    )
+                    return self.send(403, FORBIDDEN_PAGE, "text/html; charset=utf-8")
                 return self.send(200, page_bytes(), "text/html; charset=utf-8")
             if not self.authed():
                 return self.json_out({"error": "forbidden"}, 403)

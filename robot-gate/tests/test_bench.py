@@ -261,9 +261,33 @@ def test_http_requires_the_token(tmp_path):
         )
         state = json.loads(urllib.request.urlopen(req).read())
         assert state["mode"] == "demo" and state["state"] == "idle"
-        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
-        page = opener.open(base + "/?t=secret-token").read().decode()
+        # the link itself returns the page and the cookie, with no redirect
+        resp = urllib.request.urlopen(base + "/?t=secret-token")
+        assert resp.status == 200 and resp.url.endswith("/?t=secret-token")
+        cookie = resp.headers["Set-Cookie"]
+        assert "SameSite=Lax" in cookie and "HttpOnly" in cookie
+        page = resp.read().decode()
         assert "Graft Bench" in page and "0 PL/SIL" in page
+        # the cookie alone opens the page and the API afterwards
+        jar = {"Cookie": cookie.split(";")[0]}
+        assert (
+            urllib.request.urlopen(
+                urllib.request.Request(base + "/", headers=jar)
+            ).status
+            == 200
+        )
+        assert (
+            urllib.request.urlopen(
+                urllib.request.Request(base + "/api/state", headers=jar)
+            ).status
+            == 200
+        )
+        # a wrong link gets a readable HTML page, not a download
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(base + "/?t=wrong")
+        assert e.value.code == 403 and e.value.headers["Content-Type"].startswith(
+            "text/html"
+        )
     finally:
         srv.shutdown()
 
