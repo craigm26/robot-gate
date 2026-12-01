@@ -1193,6 +1193,7 @@ def main_from_args(args: Any) -> int:
             Path(args.video_out) if args.video_out else None,
             tuple(x.strip() for x in args.formats.split(",") if x.strip()),
             args.main_camera,
+            story_kind=args.story,
         )
         print("Videos:\n  " + "\n  ".join(res["videos"]))
         print("Stills:\n  " + "\n  ".join(res["stills"]))

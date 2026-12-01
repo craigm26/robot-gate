@@ -566,4 +566,6 @@ def test_video_end_to_end(tmp_path):
             if s["codec_type"] == "video"
         )
         assert size in ((1920, 1080), (1080, 1920))
-    assert len(res["stills"]) == 8
+    assert (
+        len(res["stills"]) == 10
+    )  # opening, a move that ran, a refused move, signed record, try it; x2 formats

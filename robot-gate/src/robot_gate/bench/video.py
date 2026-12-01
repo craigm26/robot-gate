@@ -42,8 +42,6 @@ MOSS_SOFT = (22, 60, 44)
 VERM = (255, 116, 66)
 VERM_SOFT = (70, 34, 22)
 FPS = 30
-TITLE_S = 3.0
-END_S = 5.0
 REASONS = {
     "WORKSPACE_VIOLATION": "outside the limits",
     "WORKSPACE_BOUNDARY": "leaves the workspace",
@@ -121,6 +119,12 @@ class Fonts:
                     pass
                 self._cache[key] = f
         return self._cache[key]
+
+
+def _plain_robot(robot: str) -> str:
+    """'Bob (SO-ARM101)' -> 'Bob, an SO-ARM101 desk arm'."""
+    m = re.fullmatch(r"(.+?) \((.+)\)", robot)
+    return f"{m.group(1)}, an {m.group(2)} desk arm" if m else robot
 
 
 def _first_existing(*paths: str) -> str | None:
@@ -626,6 +630,139 @@ def card(f: Fonts, size: tuple[int, int], kind: str, meta: dict[str, Any]) -> An
     return im
 
 
+def story(
+    meta: dict[str, Any], kind: str
+) -> tuple[list[tuple[dict, float]], list[tuple[dict, float]]]:
+    """(opening cards, closing cards) with their durations in seconds."""
+    if kind == "none":
+        return [({"kind": "title"}, 3.0)], [({"kind": "end"}, 5.0)]
+    live = "simulated" if meta["badge"] == "SIMULATED" else "live"
+    opening = [
+        ({"kind": "brand"}, 3.5),
+        (
+            {
+                "kind": "statement",
+                "eyebrow": "THE PROBLEM",
+                "headline": "AI is starting to drive robots.",
+                "body": "Models, prompts, tools and hardware change all the time. Each change can send a "
+                "robot somewhere nobody checked.",
+            },
+            5.0,
+        ),
+        ({"kind": "title"}, 3.0),
+        (
+            {
+                "kind": "statement",
+                "eyebrow": f"{live.upper()} RUN · {meta['when'].upper()}",
+                "headline": f"This is {meta['robot_plain']}.",
+                "body": f"{meta['ran']} small moves inside its limits, and {meta['refused']} commands "
+                "written to break them. Every one is checked before anything moves.",
+            },
+            4.5,
+        ),
+    ]
+    closing = [
+        ({"kind": "end"}, 5.0),
+        (
+            {
+                "kind": "statement",
+                "eyebrow": "TRY IT",
+                "headline": "Free and open source. No robot needed.",
+                "code": "uvx robot-gate bench --open",
+                "body": "We are early. Please try it and tell us what your robots need. Your feedback "
+                "decides what we build next.",
+                "footer": "support@graftrobotics.ai  ·  graftrobotics.ai",
+                "fine": "Our goal is full compliance for AI-driven robots. Today: the check before each "
+                "move, and the signed record.",
+            },
+            8.0,
+        ),
+    ]
+    return opening, closing
+
+
+def statement(f: Fonts, size: tuple[int, int], spec: dict[str, Any]) -> Any:
+    from PIL import Image, ImageDraw
+
+    W, H = size
+    im = Image.new("RGB", size, NIGHT)
+    d = ImageDraw.Draw(im)
+    s = W / 1920 if W > H else W / 1080
+    cx, width = W * 0.08, W * 0.84
+    y = H * (0.2 if W > H else 0.26)
+    if spec.get("eyebrow"):
+        d.text(
+            (cx, y), spec["eyebrow"], font=f.get(int(30 * s), 700, mono=True), fill=VERM
+        )
+        y += 70 * s
+    hf = f.get(int((84 if W > H else 88) * s), 800)
+    for line in _wrap(d, spec["headline"], hf, width):
+        d.text((cx, y), line, font=hf, fill=INK)
+        y += 104 * s
+    y += 26 * s
+    if spec.get("code"):
+        cf = f.get(int(46 * s), 700, mono=True)
+        _rounded(
+            d,
+            (cx, y, cx + width, y + 100 * s),
+            int(16 * s),
+            CARD,
+            MOSS,
+            max(2, int(3 * s)),
+        )
+        d.text((cx + 34 * s, y + 24 * s), spec["code"], font=cf, fill=MOSS)
+        y += 146 * s
+    bf = f.get(int(44 * s), 600)
+    for line in _wrap(d, spec.get("body", ""), bf, width):
+        d.text((cx, y), line, font=bf, fill=INK_SOFT)
+        y += 60 * s
+    if spec.get("footer"):
+        d.text(
+            (cx, H - (250 if W > H else 330) * s),
+            spec["footer"],
+            font=f.get(int(46 * s), 800),
+            fill=INK,
+        )
+    if spec.get("fine"):
+        ff = f.get(int(26 * s), 500)
+        for i, line in enumerate(_wrap(d, spec["fine"], ff, width)):
+            d.text(
+                (cx, H - (150 if W > H else 220) * s + i * 36 * s),
+                line,
+                font=ff,
+                fill=INK_MUTED,
+            )
+    return im
+
+
+def brand(f: Fonts, size: tuple[int, int]) -> Any:
+    from PIL import Image, ImageDraw
+
+    W, H = size
+    im = Image.new("RGB", size, NIGHT)
+    d = ImageDraw.Draw(im)
+    s = W / 1920 if W > H else W / 1080
+    cx, width = W * 0.08, W * 0.84
+    y = H * (0.32 if W > H else 0.34)
+    _logo(d, cx, y, 150 * s)
+    d.text(
+        (cx + 190 * s, y + 18 * s),
+        "Graft Robotics",
+        font=f.get(int(104 * s), 800),
+        fill=INK,
+    )
+    y += 230 * s
+    bf = f.get(int(50 * s), 600)
+    text = (
+        "Software that checks a robot before it moves, and keeps a signed record of what ran "
+        "and what changed."
+    )
+    for line in _wrap(d, text, bf, width):
+        d.text((cx, y), line, font=bf, fill=INK_SOFT)
+        y += 68 * s
+    return im
+
+
 # ---------------------------------------------------------------- render
 def make_video(
     run_dir: Path,
@@ -634,6 +771,7 @@ def make_video(
     main_camera: str | None = None,
     font: str | None = None,
     log=print,
+    story_kind: str = "graft",
 ) -> dict[str, Any]:
     run_dir = run_dir.resolve()
     ok, findings, rec = verify_dir(run_dir)
@@ -690,7 +828,10 @@ def make_video(
         "files": len(rec.get("files", {})),
         "cameras": len(cams),
         "wrist_label": (inset or {}).get("name", "Wrist camera"),
+        "when": when,
+        "robot_plain": _plain_robot(robot),
     }
+    meta["story"] = story_kind
     results: dict[str, Any] = {
         "out": str(out_dir),
         "videos": [],
@@ -781,8 +922,21 @@ def _render(
             lines += [f"file '{p}'", f"duration {sb - sa:.3f}"]
         lines.append(f"file '{tmp / f'ov{len(scenes) - 1:03d}.png'}'")
         (tmp / "ov.txt").write_text("\n".join(lines) + "\n")
-        card(f, (W, H), "title", meta).save(tmp / "title.png")
-        card(f, (W, H), "end", meta).save(tmp / "end.png")
+        opening, closing = story(meta, meta.get("story", "graft"))
+        cards: list[tuple[Path, float]] = []
+        for i, (spec, secs) in enumerate(opening + closing):
+            if spec["kind"] in ("title", "end"):
+                img = card(f, (W, H), spec["kind"], meta)
+            elif spec["kind"] == "brand":
+                img = brand(f, (W, H))
+            else:
+                img = statement(f, (W, H), spec)
+            cp = tmp / f"card{i:02d}.png"
+            img.save(cp)
+            cards.append((cp, secs))
+        n_open = len(opening)
+        open_s = sum(secs for _, secs in cards[:n_open])
+        close_s = sum(secs for _, secs in cards[n_open:])
 
         dur = b - a
         inputs = [
@@ -809,28 +963,17 @@ def _render(
         ov_idx = idx
         inputs += ["-f", "concat", "-safe", "0", "-i", str(tmp / "ov.txt")]
         idx += 1
-        title_idx, end_idx = idx, idx + 1
-        inputs += [
-            "-loop",
-            "1",
-            "-t",
-            str(TITLE_S),
-            "-i",
-            str(tmp / "title.png"),
-            "-loop",
-            "1",
-            "-t",
-            str(END_S),
-            "-i",
-            str(tmp / "end.png"),
-        ]
-        idx += 2
+        card_idx = []
+        for cp, secs in cards:
+            inputs += ["-loop", "1", "-t", f"{secs}", "-i", str(cp)]
+            card_idx.append(idx)
+            idx += 1
         sil_idx = idx
         inputs += [
             "-f",
             "lavfi",
             "-t",
-            str(TITLE_S + END_S + dur + 1),
+            str(open_s + close_s + dur + 1),
             "-i",
             "anullsrc=r=48000:cl=stereo",
         ]
@@ -868,12 +1011,11 @@ def _render(
             f"[{last}][ov]overlay=0:0:eof_action=repeat,trim=duration={dur:.3f},setpts=PTS-STARTPTS,"
             f"fade=t=in:st=0:d=0.4,fade=t=out:st={dur - 0.4:.3f}:d=0.4,format=yuv420p[mid]"
         )
-        fc.append(
-            f"[{title_idx}:v]fps={FPS},format=yuv420p,fade=t=out:st={TITLE_S - 0.4}:d=0.4,setsar=1[tv]"
-        )
-        fc.append(
-            f"[{end_idx}:v]fps={FPS},format=yuv420p,fade=t=in:st=0:d=0.5,setsar=1[ev]"
-        )
+        for k, (ci, (_, secs)) in enumerate(zip(card_idx, cards, strict=True)):
+            fc.append(
+                f"[{ci}:v]fps={FPS},format=yuv420p,setsar=1,fade=t=in:st=0:d=0.35,"
+                f"fade=t=out:st={secs - 0.35:.2f}:d=0.35[c{k}v]"
+            )
         if _has_audio(minfo):
             fc.append(
                 f"[0:a]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={dur:.3f},"
@@ -881,10 +1023,15 @@ def _render(
             )
         else:
             fc.append(f"[{sil_idx}:a]atrim=duration={dur:.3f}[ma]")
-        fc.append(f"[{sil_idx}:a]asplit=2[s1][s2]")
-        fc.append(f"[s1]atrim=duration={TITLE_S}[ta]")
-        fc.append(f"[s2]atrim=duration={END_S}[ea]")
-        fc.append("[tv][ta][mid][ma][ev][ea]concat=n=3:v=1:a=1[v][a]")
+        fc.append(
+            f"[{sil_idx}:a]asplit={len(cards)}"
+            + "".join(f"[s{k}]" for k in range(len(cards)))
+        )
+        for k, (_, secs) in enumerate(cards):
+            fc.append(f"[s{k}]atrim=duration={secs}[c{k}a]")
+        seq = [f"[c{k}v][c{k}a]" for k in range(n_open)] + ["[mid][ma]"]
+        seq += [f"[c{k}v][c{k}a]" for k in range(n_open, len(cards))]
+        fc.append("".join(seq) + f"concat=n={len(cards) + 1}:v=1:a=1[v][a]")
         out = out_dir / f"graft-bench-{fmt}.mp4"
         cmd = [
             "ffmpeg",
@@ -940,14 +1087,16 @@ def _render(
             )
             results["stills"].append(str(p))
 
-        grab("1-title", TITLE_S * 0.6)
+        grab("1-opening", cards[0][1] * 0.6)
         first_run = next((m for m in moves if m.allowed), None)
         first_deny = next((m for m in moves if not m.allowed), None)
         if first_run:
-            grab("2-move-runs", TITLE_S + (first_run.t_checked - a) + 0.5)
+            grab("2-move-runs", open_s + (first_run.t_checked - a) + 0.5)
         if first_deny:
-            grab("3-move-refused", TITLE_S + (first_deny.t_checked - a) + 0.5)
-        grab("4-signed-record", TITLE_S + dur + END_S * 0.6)
+            grab("3-move-refused", open_s + (first_deny.t_checked - a) + 0.5)
+        grab("4-signed-record", open_s + dur + cards[n_open][1] * 0.6)
+        if len(cards) > n_open + 1:
+            grab("5-try-it", open_s + dur + cards[n_open][1] + cards[-1][1] * 0.6)
         return str(out)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
