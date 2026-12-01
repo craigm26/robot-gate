@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.5.0] - 2026-12-01
+
+### Added
+
+- **EU 2023/1230 compliance pack profile (`robot-gate compliance-pack --profile eu-2023-1230 --lang en|de|fr`).**
+  Bundles Change Check M4 hash-chained change records, Annex IV/V technical documentation drafts,
+  ISO 12100 risk CSV, `hardware_safety_boundary.json`, per-approver signing, CRA SBOM/OpenVEX,
+  EU AI Act (Reg (EU) 2026/1744) governance card (`ai_system_card.json`), and Article 10(7) digital
+  boundary instructions in EN, DE, and FR.
+- **Change Check M4 & Fleet Vault sync.** Extended `robot-gate change` verification, Vault change
+  sync (`vault_client.py`), and `wrist_roll` parity.
+- **Cyber Resilience Act (CRA) tooling (`robot-gate cra sbom|hardening-check`).** Generates
+  CycloneDX 1.6, SPDX 2.3, and OpenVEX v0.2.0 artifacts and runs deployment hardening checks.
+- **Product Liability Directive (EU 2024/2853) Art. 9(4) evidence export (`robot-gate evidence-export --redact-secrets`).**
+  Produces signed, GDPR-scrubbed evidence bundles with secret redaction.
+- **ISO 10218-2:2025 Annex M 29-region pre-flight checks & SPOC authority (`robot-gate spoc status|claim|release`).**
+  Deterministic 29-region biomechanical contact limit checks (`mechanics.py`) and Single Point of
+  Control lease enforcement (`spoc.py`), with optional Rust `graft-core` acceleration and
+  pure-Python fallback for `graft-core>=0.2.0` compatibility.
+- **EU AI Act governance card, L0 shadow-trial reporter, and Art. 10(7) digital instructions.**
+  Added `robot-gate eu-shadow-report`, `robot-gate digital-instructions`, and ROS 2 hook integration.
+- **OSS MCP server EU parity.** Expanded canonical OSS MCP server to 22 tools covering EU compliance,
+  change records, SPOC, CRA, and PLD workflows.
+
 ## [0.4.0] - 2026-11-30
 
 ### Added
