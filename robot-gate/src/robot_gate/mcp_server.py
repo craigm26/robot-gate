@@ -791,6 +791,114 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "change_status",
+        "description": (
+            "Read-only factual Change Check status for this workspace (EU 2023/1230 Art. 3(16) evidence). "
+            "Reports change chain integrity, verdicts, open reviews, and unrecorded changes (0 PL/SIL credit)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "eu_compliance_pack",
+        "description": (
+            "Generate an offline-verifiable EU Machinery Regulation (EU) 2023/1230 compliance pack "
+            "(--profile eu-2023-1230) with Annex IV/V drafts, ISO 12100 CSV, CRA CycloneDX/SPDX/OpenVEX, "
+            "AI Act 2024/1689 + Reg 2026/1744 governance card, Art. 10(7) digital instructions, and 0 private keys."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "output_dir": {"type": "string", "description": "Optional output directory override."},
+                "lang": {"type": "string", "enum": ["en", "de", "fr"], "default": "en"},
+                "organization": {"type": "string", "description": "Optional organization name override."},
+                "embodiment": {"type": "string", "description": "Optional embodiment name override."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cra_hardening_check",
+        "description": (
+            "Read-only ISO 10218-1:2025 Cl. 5.1.16, ISO 10218-2:2025 Cl. 5.2.16, and CRA (EU) 2024/2847 "
+            "cell cybersecurity hardening check (0 PL/SIL credit)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bind_host": {"type": "string", "default": "127.0.0.1"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "spoc_status",
+        "description": (
+            "Check Single Point of Control (SPOC) authority lease status for this cell (ISO 10218-2:2025). "
+            "Fails closed when teach_pendant or safety_plc holds active exclusive control (0 PL/SIL credit)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "requester": {"type": "string", "default": "ai_planner"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "annex_m_check",
+        "description": (
+            "Evaluate force and optional pressure against ISO 10218-2:2025 Annex M 29-body-region "
+            "biomechanical pre-flight reference limits (0 PL/SIL credit; physical PFL testing still required)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "body_region": {"type": "string", "description": "ISO 10218-2:2025 Annex M body region ID."},
+                "force_n": {"type": "number", "description": "Contact force in Newtons."},
+                "pressure_n_cm2": {"type": "number", "description": "Optional contact pressure in N/cm2."},
+                "contact_mode": {"type": "string", "enum": ["quasi_static", "transient"], "default": "quasi_static"},
+            },
+            "required": ["body_region", "force_n"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "pld_evidence_export",
+        "description": (
+            "Export a Directive (EU) 2024/2853 (PLD) Art. 9(4) RFC 8785 hash-chained incident evidence bundle "
+            "with optional trade-secret redaction tombstones (0 PL/SIL credit)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "since": {"type": "string", "description": "Optional UTC ISO start timestamp."},
+                "until": {"type": "string", "description": "Optional UTC ISO end timestamp."},
+                "redact_secrets": {"type": "boolean", "default": True},
+                "output_path": {"type": "string", "description": "Optional output file path."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "eu_shadow_report",
+        "description": (
+            "Generate a factual 48-hour zero-motion L0 OBSERVE shadow-trial report (JSON, zero-CDN HTML, "
+            "EN/DE/FR Markdown) for BetrSichV and EU CE pre-audit scoping (0 PL/SIL credit)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "output_dir": {"type": "string", "description": "Optional output directory override."},
+                "lang": {"type": "string", "enum": ["en", "de", "fr"], "default": "en"},
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 
 RESOURCE_DEFINITIONS: list[dict[str, Any]] = [
@@ -1179,6 +1287,123 @@ class RobotGateMCPServer:
                 "exposed": exposed,
                 "advisory_only": advisory_only,
                 "remediations": remediations,
+            }
+
+        if name == "change_status":
+            from .changes import status as _ch_status
+            from .changes import summarize_change_history
+
+            st = _ch_status(self.root, self.config)
+            hist = summarize_change_history(self.root, self.config)
+            return {
+                "ok": True,
+                "offline_only": True,
+                "software_pl_sil_credit": 0,
+                "replaces_iso_13850_estop": False,
+                "status": st,
+                "history": hist,
+            }
+
+        if name == "eu_compliance_pack":
+            from .eu_compliance import EU_PROFILE_NAME
+
+            out_dir = Path(str(args["output_dir"])).expanduser().resolve() if args.get("output_dir") else None
+            lang = str(args.get("lang") or "en")
+            pack = generate_compliance_pack(
+                self.root,
+                output_dir=out_dir,
+                organization=str(args["organization"]) if args.get("organization") else None,
+                embodiment=str(args["embodiment"]) if args.get("embodiment") else None,
+                profile=EU_PROFILE_NAME,
+                lang=lang,
+            )
+            return {
+                "ok": True,
+                "offline_only": True,
+                "software_pl_sil_credit": 0,
+                "replaces_iso_13850_estop": False,
+                "lang": lang,
+                **pack.to_dict(),
+            }
+
+        if name == "cra_hardening_check":
+            from .cra_sbom import run_cra_hardening_check
+
+            bind_host = str(args.get("bind_host") or "127.0.0.1")
+            rep = run_cra_hardening_check(self.root, self.config, bind_host=bind_host)
+            return {
+                "ok": True,
+                "offline_only": True,
+                **rep.to_dict(),
+            }
+
+        if name == "spoc_status":
+            from .spoc import check_spoc_authority
+
+            requester = str(args.get("requester") or "ai_planner")
+            res = check_spoc_authority(self.root, requester=requester)
+            return {
+                "ok": True,
+                "offline_only": True,
+                **res.to_dict(),
+            }
+
+        if name == "annex_m_check":
+            from .mechanics import check_collaborative_contact_limits
+
+            body_region = str(args.get("body_region") or "")
+            force_n = float(args.get("force_n", 0.0))
+            pressure = float(args["pressure_n_cm2"]) if args.get("pressure_n_cm2") is not None else None
+            mode = str(args.get("contact_mode") or "quasi_static")
+            verdict = check_collaborative_contact_limits(
+                body_region,
+                force_n=force_n,
+                pressure_n_cm2=pressure,
+                contact_mode=mode,
+            )
+            return {
+                "ok": True,
+                "offline_only": True,
+                **verdict.to_dict(),
+            }
+
+        if name == "pld_evidence_export":
+            from .pld_evidence import export_pld_evidence_bundle
+
+            out_p = (
+                Path(str(args["output_path"])).expanduser().resolve()
+                if args.get("output_path")
+                else (self.root / ".robot-gate" / "pld_evidence_bundle.json")
+            )
+            bundle = export_pld_evidence_bundle(
+                self.root,
+                self.config,
+                since=str(args["since"]) if args.get("since") else None,
+                until=str(args["until"]) if args.get("until") else None,
+                redact_secrets=bool(args.get("redact_secrets", True)),
+                output_path=out_p,
+            )
+            return {
+                "ok": True,
+                "offline_only": True,
+                "software_pl_sil_credit": 0,
+                "path": str(out_p),
+                "entry_count": len(bundle.get("entries") or []),
+                "redacted_field_count": int(bundle.get("redacted_field_count", 0)),
+                "bundle_id": bundle.get("bundle_id"),
+            }
+
+        if name == "eu_shadow_report":
+            from .eu_shadow import generate_eu_shadow_report
+
+            out_dir = Path(str(args["output_dir"])).expanduser().resolve() if args.get("output_dir") else None
+            lang = str(args.get("lang") or "en")
+            res = generate_eu_shadow_report(self.root, output_dir=out_dir, lang=lang)
+            return {
+                "ok": True,
+                "offline_only": True,
+                "software_pl_sil_credit": 0,
+                **res.to_dict(),
             }
 
         raise KeyError(f"Unknown MCP tool '{name}'")

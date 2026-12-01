@@ -196,6 +196,7 @@ from .cra_sbom import (
     generate_spdx_sbom,
     run_cra_hardening_check,
 )
+from .digital_instructions import generate_digital_instructions
 from .eu_compliance import (
     EU_PROFILE_NAME,
     HARDWARE_BOUNDARY_FILENAME,
@@ -203,6 +204,7 @@ from .eu_compliance import (
     build_hardware_safety_boundary_template,
     load_hardware_safety_boundary,
 )
+from .eu_shadow import generate_eu_shadow_report
 from .pld_evidence import export_pld_evidence_bundle, verify_pld_evidence_bundle
 from .spoc import (
     VALID_SPOC_HOLDERS,
@@ -2213,6 +2215,59 @@ def _cmd_spoc(args: argparse.Namespace) -> int:
         mark = _c("ALLOWED", "32;1") if res.allowed else _c("DENIED", "31;1")
         print(f"SPOC status for '{res.requester}': {mark} ({res.reason})")
     return 0 if res.allowed else 1
+
+
+def _cmd_eu_shadow_report(args: argparse.Namespace) -> int:
+    root = Path(args.dir).resolve()
+    out_dir = Path(args.out).expanduser().resolve() if getattr(args, "out", None) else None
+    try:
+        res = generate_eu_shadow_report(
+            root,
+            output_dir=out_dir,
+            lang=getattr(args, "lang", "en"),
+            organization=getattr(args, "org", None),
+            embodiment=getattr(args, "embodiment", None),
+        )
+    except Exception as exc:  # noqa: BLE001
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps({"ok": True, **res.to_dict()}, indent=2))
+    else:
+        print(f"Generated 48h L0 OBSERVE shadow-trial report ({res.lang.upper()}):")
+        print(f"  JSON: {res.json_path}")
+        print(f"  HTML: {res.html_path}")
+        print(f"  MD  : {res.md_path}")
+    return 0
+
+
+def _cmd_digital_instructions(args: argparse.Namespace) -> int:
+    root = Path(args.dir).resolve()
+    out_dir = Path(args.out).expanduser().resolve() if getattr(args, "out", None) else None
+    try:
+        res = generate_digital_instructions(
+            root,
+            output_dir=out_dir,
+            lang=getattr(args, "lang", "en"),
+            organization=getattr(args, "org", None),
+            embodiment=getattr(args, "embodiment", None),
+        )
+    except Exception as exc:  # noqa: BLE001
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps({"ok": True, **res.to_dict()}, indent=2))
+    else:
+        print(f"Generated EU MR Art. 10(7) Digital Boundary Instructions ({res.lang.upper()}):")
+        print(f"  MD  : {res.md_path}")
+        print(f"  HTML: {res.html_path}")
+    return 0
 
 
 _CONNECT_CLOUD_CLIENTS: frozenset[str] = frozenset({"claude", "antigravity", "codex", "gemini"})
@@ -4801,6 +4856,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_spoc.add_argument("--reason", default="", help="Reason recorded in lease")
     p_spoc.add_argument("--json", action="store_true", help="Output structured JSON")
     p_spoc.set_defaults(func=_cmd_spoc)
+
+    p_shd = sub.add_parser(
+        "eu-shadow-report",
+        help="Generate 48-hour zero-motion L0 OBSERVE shadow-trial report for BetrSichV & EU CE pre-audit",
+    )
+    p_shd.add_argument("--dir", default=".", help="Workspace directory")
+    p_shd.add_argument("--out", default=None, help="Output directory (default: <dir>/.robot-gate/shadow_report)")
+    p_shd.add_argument("--lang", default="en", choices=list(SUPPORTED_PACK_LANGUAGES), help="Report language (en, de, fr)")
+    p_shd.add_argument("--org", default=None, help="Organization legal name override")
+    p_shd.add_argument("--embodiment", default=None, help="Embodiment name override")
+    p_shd.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_shd.set_defaults(func=_cmd_eu_shadow_report)
+
+    p_di = sub.add_parser(
+        "digital-instructions",
+        help="Generate EU Machinery Regulation Art. 10(7) downloadable/printable digital boundary instructions (EN/DE/FR)",
+    )
+    p_di.add_argument("--dir", default=".", help="Workspace directory")
+    p_di.add_argument("--out", default=None, help="Output directory (default: <dir>/.robot-gate/digital_instructions)")
+    p_di.add_argument("--lang", default="en", choices=list(SUPPORTED_PACK_LANGUAGES), help="Instructions language (en, de, fr)")
+    p_di.add_argument("--org", default=None, help="Organization legal name override")
+    p_di.add_argument("--embodiment", default=None, help="Embodiment name override")
+    p_di.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_di.set_defaults(func=_cmd_digital_instructions)
 
     p_interop = sub.add_parser(
         "interop",

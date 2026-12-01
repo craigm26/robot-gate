@@ -45,8 +45,10 @@ from .bounded_bridge import (
     validate_envelope_doc,
     verify_envelope_signature,
 )
+from .ai_act import build_ai_system_card, render_ai_oversight_summary_md
 from .changes import CHANGES_DIR, GENESIS, record_sha256, summarize_change_history
 from .cra_sbom import generate_cyclonedx_sbom, generate_openvex_doc, generate_spdx_sbom
+from .digital_instructions import render_digital_instructions
 from .eu_compliance import (
     EU_PROFILE_NAME,
     HARDWARE_BOUNDARY_FILENAME,
@@ -1341,7 +1343,7 @@ def generate_compliance_pack(
     out_dir = Path(output_dir).resolve() if output_dir is not None else (root / ".robot-gate" / "compliance_pack")
     out_dir.mkdir(parents=True, exist_ok=True)
     evidence_out_dir = out_dir / "evidence"
-    for stale_sub in ("annex_iv", "annex_v", "risk", "sbom"):
+    for stale_sub in ("annex_iv", "annex_v", "risk", "sbom", "ai_governance"):
         sub_p = out_dir / stale_sub
         if sub_p.exists():
             for existing in sorted(sub_p.rglob("*"), reverse=True):
@@ -2119,6 +2121,52 @@ def generate_compliance_pack(
             "sbom/vex.openvex.json",
             (json.dumps(openvex_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),
             "cra_openvex",
+        )
+
+        # EU AI Act (EU) 2024/1689 + Digital Omnibus Reg (EU) 2026/1744 Governance Card
+        ai_card = build_ai_system_card(
+            root,
+            cfg,
+            manifest_body,
+            change_history,
+            effective_hb_for_eu,
+        )
+        ai_md = render_ai_oversight_summary_md(normalized_lang, ai_card)
+        _stage_generated(
+            "ai_governance/ai_system_card.json",
+            (json.dumps(ai_card, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+            "eu_ai_act_system_card",
+        )
+        _stage_generated(
+            f"ai_governance/AI_OVERSIGHT_SUMMARY_{normalized_lang.upper()}.md",
+            ai_md.encode("utf-8"),
+            "eu_ai_act_oversight_summary",
+        )
+
+        # EU MR Art. 10(7) Digital Boundary Instructions (downloadable, storable, printable, zero-CDN)
+        env_sha_for_di = (
+            sha256_file(chosen_env_path) if (chosen_env_path is not None and chosen_env_path.is_file()) else None
+        )
+        di_md, di_html, _di_meta = render_digital_instructions(
+            lang=normalized_lang,
+            workspace_name=root.name,
+            embodiment=emb_name,
+            organization=org_name,
+            workspace_fingerprint=fp.digest,
+            robot_md_sha256=robot_md_sha256,
+            envelope_sha256=env_sha_for_di,
+            hardware_boundary=effective_hb_for_eu,
+            generated_at_utc=generated_at_utc,
+        )
+        _stage_generated(
+            f"annex_iv/DIGITAL_INSTRUCTIONS_{normalized_lang.upper()}.md",
+            di_md.encode("utf-8"),
+            "eu_digital_instructions_md",
+        )
+        _stage_generated(
+            f"annex_iv/DIGITAL_INSTRUCTIONS_{normalized_lang.upper()}.html",
+            di_html.encode("utf-8"),
+            "eu_digital_instructions_html",
         )
 
     if normalized_profile == EU_PROFILE_NAME or change_history["present"]:
