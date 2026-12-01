@@ -190,11 +190,26 @@ from .sensor_fabric import (
     SensorSpec,
     propose_robot_md_stanza,
 )
+from .cra_sbom import (
+    generate_cyclonedx_sbom,
+    generate_openvex_doc,
+    generate_spdx_sbom,
+    run_cra_hardening_check,
+)
 from .eu_compliance import (
     EU_PROFILE_NAME,
     HARDWARE_BOUNDARY_FILENAME,
+    SUPPORTED_PACK_LANGUAGES,
     build_hardware_safety_boundary_template,
     load_hardware_safety_boundary,
+)
+from .pld_evidence import export_pld_evidence_bundle, verify_pld_evidence_bundle
+from .spoc import (
+    VALID_SPOC_HOLDERS,
+    check_spoc_authority,
+    claim_spoc_lease,
+    load_spoc_lease,
+    release_spoc_lease,
 )
 from .trust import TrustLadder, TrustLevel
 from .vault_client import (
@@ -1886,6 +1901,7 @@ def _cmd_compliance_pack(args: argparse.Namespace) -> int:
             rrn=getattr(args, "rrn", None),
             profile=getattr(args, "profile", None),
             hardware_boundary_path=getattr(args, "boundary", None),
+            lang=getattr(args, "lang", "en"),
         )
     except Exception as exc:
         if args.json:
@@ -2064,6 +2080,139 @@ def _cmd_boundary(args: argparse.Namespace) -> int:
         for err in errs:
             print(f"  - {err}", file=sys.stderr)
     return 0 if valid else 1
+
+
+def _cmd_cra(args: argparse.Namespace) -> int:
+    root = Path(args.dir).resolve()
+    if args.cra_action == "hardening-check":
+        report = run_cra_hardening_check(root, bind_host=getattr(args, "bind_host", "127.0.0.1"))
+        if args.json:
+            print(json.dumps(report.to_dict(), indent=2))
+        else:
+            mark = _c("PASS", "32;1") if report.passed else _c("FAIL", "31;1")
+            print(f"robot-gate cra hardening-check: {mark} ({root})")
+            for chk in report.checks:
+                print(f"  [{chk.status:4s}] {chk.id} ({chk.clause}): {chk.summary}")
+                if chk.remediation:
+                    print(f"         -> {chk.remediation}")
+        return 0 if report.passed else 1
+
+    # cra sbom
+    out_dir = Path(args.out).expanduser().resolve() if getattr(args, "out", None) else (root / ".robot-gate" / "sbom")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    gate_yaml = root / "gate.yaml"
+    cfg = GateConfig.load(gate_yaml) if gate_yaml.is_file() else GateConfig()
+    emb = cfg.embodiment or "unknown"
+    cdx = generate_cyclonedx_sbom(root, embodiment=emb)
+    spdx = generate_spdx_sbom(root, embodiment=emb)
+    vex = generate_openvex_doc(root, embodiment=emb, cdx_sbom=cdx)
+    cdx_p = out_dir / "bom.cdx.json"
+    spdx_p = out_dir / "bom.spdx.json"
+    vex_p = out_dir / "vex.openvex.json"
+    cdx_p.write_text(json.dumps(cdx, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    spdx_p.write_text(json.dumps(spdx, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    vex_p.write_text(json.dumps(vex, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    summary = {
+        "ok": True,
+        "output_dir": str(out_dir),
+        "files": {"cyclonedx": str(cdx_p), "spdx": str(spdx_p), "openvex": str(vex_p)},
+        "components_count": len(cdx["components"]),
+    }
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(f"Generated CRA SBOM + OpenVEX ({len(cdx['components'])} components) in {out_dir}")
+        print(f"  CycloneDX 1.6: {cdx_p}")
+        print(f"  SPDX 2.3     : {spdx_p}")
+        print(f"  OpenVEX 0.2.0: {vex_p}")
+    return 0
+
+
+def _cmd_evidence_export(args: argparse.Namespace) -> int:
+    if getattr(args, "verify", None):
+        ver = verify_pld_evidence_bundle(
+            Path(args.verify).expanduser().resolve(),
+            public_key_path=getattr(args, "pubkey", None),
+        )
+        if args.json:
+            print(json.dumps(ver.to_dict(), indent=2))
+        elif ver.valid:
+            print(
+                f"[VERIFIED] PLD evidence bundle OK: {ver.entry_count} entry/entries, "
+                f"{ver.redacted_field_count} redacted field(s), head={str(ver.head_content_sha256 or '')[:16]}"
+            )
+        else:
+            print("[FAILED] PLD evidence bundle verification failed:", file=sys.stderr)
+            for err in ver.errors:
+                print(f"  - {err}", file=sys.stderr)
+        return 0 if ver.valid else 1
+
+    root = Path(args.dir).resolve()
+    out_p = Path(args.out).expanduser().resolve() if getattr(args, "out", None) else (root / ".robot-gate" / "pld_evidence_bundle.json")
+    bundle = export_pld_evidence_bundle(
+        root,
+        since=getattr(args, "since", None),
+        until=getattr(args, "until", None),
+        redact_secrets=bool(getattr(args, "redact_secrets", False)),
+        redact_fields=getattr(args, "redact_field", None) or None,
+        witness_path=getattr(args, "witness", None),
+        output_path=out_p,
+    )
+    if args.json:
+        print(json.dumps({"ok": True, "path": str(out_p), "bundle": bundle}, indent=2))
+    else:
+        print(
+            f"Exported PLD (EU) 2024/2853 evidence bundle: {out_p} "
+            f"({len(bundle['entries'])} entry/entries, redacted_fields={bundle['redacted_field_count']})"
+        )
+    return 0
+
+
+def _cmd_spoc(args: argparse.Namespace) -> int:
+    root = Path(args.dir).resolve()
+    action = args.spoc_action
+    if action == "claim":
+        if not getattr(args, "holder", None):
+            print("error: --holder is required for `robot-gate spoc claim`", file=sys.stderr)
+            return 2
+        try:
+            doc = claim_spoc_lease(
+                root,
+                args.holder,
+                actor=getattr(args, "by", None) or "operator",
+                ttl_s=int(getattr(args, "ttl_s", 3600)),
+                reason=getattr(args, "reason", None) or "",
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(doc, indent=2))
+        else:
+            print(f"SPOC lease CLAIMED by '{doc['holder']}' (actor={doc['actor']}, expires={doc['expires_at_utc']})")
+        return 0
+
+    if action == "release":
+        doc = release_spoc_lease(
+            root,
+            actor=getattr(args, "by", None) or "operator",
+            reason=getattr(args, "reason", None) or "",
+        )
+        if args.json:
+            print(json.dumps(doc, indent=2))
+        else:
+            print(f"SPOC lease RELEASED (actor={doc['actor']})")
+        return 0
+
+    requester = getattr(args, "requester", None) or "ai_planner"
+    res = check_spoc_authority(root, requester=requester)
+    lease_doc, _ = load_spoc_lease(root)
+    if args.json:
+        print(json.dumps({**res.to_dict(), "lease": lease_doc}, indent=2))
+    else:
+        mark = _c("ALLOWED", "32;1") if res.allowed else _c("DENIED", "31;1")
+        print(f"SPOC status for '{res.requester}': {mark} ({res.reason})")
+    return 0 if res.allowed else 1
 
 
 _CONNECT_CLOUD_CLIENTS: frozenset[str] = frozenset({"claude", "antigravity", "codex", "gemini"})
@@ -4543,6 +4692,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional path to hardware_safety_boundary.json declaration",
     )
     p_comp.add_argument(
+        "--lang",
+        default="en",
+        choices=list(SUPPORTED_PACK_LANGUAGES),
+        help="Language for executive summary and dossier headers (en, de, fr; default: en)",
+    )
+    p_comp.add_argument(
         "--verify",
         default=None,
         metavar="PATH",
@@ -4605,6 +4760,47 @@ def build_parser() -> argparse.ArgumentParser:
     p_bnd.add_argument("--force", action="store_true", help="Overwrite existing file (init)")
     p_bnd.add_argument("--json", action="store_true", help="Output structured JSON")
     p_bnd.set_defaults(func=_cmd_boundary)
+
+    p_cra = sub.add_parser(
+        "cra",
+        help="CRA (EU) 2024/2847 SBOM/OpenVEX generator and ISO 10218-1/-2:2025 Cl. 5.1.16/5.2.16 hardening check",
+    )
+    p_cra.add_argument("cra_action", choices=["hardening-check", "sbom"])
+    p_cra.add_argument("--dir", default=".", help="Workspace directory")
+    p_cra.add_argument("--bind-host", default="127.0.0.1", help="hardening-check: configured local console bind host")
+    p_cra.add_argument("--out", default=None, help="sbom: output directory for bom.cdx.json, bom.spdx.json, vex.openvex.json")
+    p_cra.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_cra.set_defaults(func=_cmd_cra)
+
+    p_ev = sub.add_parser(
+        "evidence-export",
+        help="Export or verify a Directive (EU) 2024/2853 (PLD) Art. 9(4) incident evidence bundle with optional trade-secret redaction",
+    )
+    p_ev.add_argument("--dir", default=".", help="Workspace directory")
+    p_ev.add_argument("--since", default=None, help="Start of UTC ISO window (e.g. 2026-12-01T00:00:00Z)")
+    p_ev.add_argument("--until", default=None, help="End of UTC ISO window")
+    p_ev.add_argument("--redact-secrets", action="store_true", help="Replace sensitive fields with Art. 9(4) SHA-256 redaction tombstones")
+    p_ev.add_argument("--redact-field", action="append", default=[], help="Additional field name to redact (repeatable)")
+    p_ev.add_argument("--witness", default=None, help="Optional witness heads JSONL path")
+    p_ev.add_argument("--out", default=None, help="Output bundle path (default: <dir>/.robot-gate/pld_evidence_bundle.json)")
+    p_ev.add_argument("--verify", default=None, metavar="PATH", help="Offline verify an existing PLD evidence bundle JSON")
+    p_ev.add_argument("--pubkey", default=None, help="verify: optional Ed25519 public key PEM")
+    p_ev.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_ev.set_defaults(func=_cmd_evidence_export)
+
+    p_spoc = sub.add_parser(
+        "spoc",
+        help="Single Point of Control (SPOC) authority lease (ISO 10218-2:2025; denies AI/MCP/ROS 2 when teach_pendant/safety_plc holds control)",
+    )
+    p_spoc.add_argument("spoc_action", choices=["status", "claim", "release"])
+    p_spoc.add_argument("--dir", default=".", help="Workspace directory")
+    p_spoc.add_argument("--holder", default=None, choices=sorted(VALID_SPOC_HOLDERS), help="claim: exclusive authority holder")
+    p_spoc.add_argument("--requester", default="ai_planner", help="status: requester to check authority for (default: ai_planner)")
+    p_spoc.add_argument("--by", default=None, help="Actor name or pseudonymized role token")
+    p_spoc.add_argument("--ttl-s", type=int, default=3600, help="claim: lease duration in seconds (default: 3600)")
+    p_spoc.add_argument("--reason", default="", help="Reason recorded in lease")
+    p_spoc.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_spoc.set_defaults(func=_cmd_spoc)
 
     p_interop = sub.add_parser(
         "interop",

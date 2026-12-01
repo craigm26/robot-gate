@@ -1992,15 +1992,177 @@ def evaluate_grasp_intent(
     )
 
 
+# ==============================================================================
+# ISO 10218-2:2025 Annex M (absorbing ISO/TS 15066:2016 Table A.2)
+# 29-Body-Region Quasi-Static & Transient Biomechanical Pre-Flight Reference Limits
+# Strictly 0 PL/SIL software pre-flight check; physical PFL validation required.
+# ==============================================================================
+
+
+@dataclass(frozen=True)
+class BiomechanicalRegionLimit:
+    region_id: str
+    body_area: str
+    quasi_static_pressure_n_cm2: float
+    quasi_static_force_n: float
+    transient_pressure_n_cm2: float | None  # None when transient contact is not permitted
+    transient_force_n: float | None
+
+
+# Complete 29 body regions from ISO 10218-2:2025 Annex M / ISO/TS 15066 Table A.2.
+# Skull, forehead, face, and front neck/larynx do not permit elevated transient contact limits.
+ISO_10218_2_2025_ANNEX_M_LIMITS: dict[str, BiomechanicalRegionLimit] = {
+    "skull_forehead": BiomechanicalRegionLimit("skull_forehead", "Skull and forehead", 130.0, 130.0, None, None),
+    "face": BiomechanicalRegionLimit("face", "Face", 110.0, 65.0, None, None),
+    "neck_muscles": BiomechanicalRegionLimit("neck_muscles", "Neck (sides and back)", 140.0, 150.0, 280.0, 300.0),
+    "neck_larynx": BiomechanicalRegionLimit("neck_larynx", "Neck (front / larynx)", 140.0, 35.0, None, None),
+    "back_shoulders": BiomechanicalRegionLimit("back_shoulders", "Back and shoulders", 210.0, 210.0, 420.0, 420.0),
+    "chest": BiomechanicalRegionLimit("chest", "Chest", 120.0, 140.0, 240.0, 280.0),
+    "abdomen": BiomechanicalRegionLimit("abdomen", "Abdomen", 140.0, 110.0, 280.0, 220.0),
+    "pelvis": BiomechanicalRegionLimit("pelvis", "Pelvis", 210.0, 180.0, 420.0, 360.0),
+    "upper_arm_elbow": BiomechanicalRegionLimit("upper_arm_elbow", "Upper arm and elbow joint", 190.0, 150.0, 380.0, 300.0),
+    "lower_arm_wrist": BiomechanicalRegionLimit("lower_arm_wrist", "Lower arm and wrist joint", 180.0, 160.0, 360.0, 320.0),
+    "hand_back_dominant": BiomechanicalRegionLimit("hand_back_dominant", "Back of dominant hand", 200.0, 140.0, 400.0, 280.0),
+    "hand_back_non_dominant": BiomechanicalRegionLimit("hand_back_non_dominant", "Back of non-dominant hand", 190.0, 140.0, 380.0, 280.0),
+    "hand_palm_dominant": BiomechanicalRegionLimit("hand_palm_dominant", "Palm of dominant hand", 260.0, 140.0, 520.0, 280.0),
+    "hand_palm_non_dominant": BiomechanicalRegionLimit("hand_palm_non_dominant", "Palm of non-dominant hand", 260.0, 140.0, 520.0, 280.0),
+    "index_finger_pad_dominant": BiomechanicalRegionLimit("index_finger_pad_dominant", "Index finger pad (dominant)", 300.0, 140.0, 600.0, 280.0),
+    "index_finger_pad_non_dominant": BiomechanicalRegionLimit("index_finger_pad_non_dominant", "Index finger pad (non-dominant)", 270.0, 140.0, 540.0, 280.0),
+    "index_finger_end_dominant": BiomechanicalRegionLimit("index_finger_end_dominant", "Index finger end joint (dominant)", 280.0, 140.0, 560.0, 280.0),
+    "index_finger_end_non_dominant": BiomechanicalRegionLimit("index_finger_end_non_dominant", "Index finger end joint (non-dominant)", 220.0, 140.0, 440.0, 280.0),
+    "thenar_eminence": BiomechanicalRegionLimit("thenar_eminence", "Thenar eminence (thumb base)", 200.0, 140.0, 400.0, 280.0),
+    "hypothenar_eminence": BiomechanicalRegionLimit("hypothenar_eminence", "Hypothenar eminence (palm edge)", 200.0, 140.0, 400.0, 280.0),
+    "thumb_pad": BiomechanicalRegionLimit("thumb_pad", "Thumb pad", 260.0, 140.0, 520.0, 280.0),
+    "middle_finger_pad": BiomechanicalRegionLimit("middle_finger_pad", "Middle finger pad", 280.0, 140.0, 560.0, 280.0),
+    "ring_finger_pad": BiomechanicalRegionLimit("ring_finger_pad", "Ring finger pad", 260.0, 140.0, 520.0, 280.0),
+    "little_finger_pad": BiomechanicalRegionLimit("little_finger_pad", "Little finger pad", 220.0, 140.0, 440.0, 280.0),
+    "thigh_knee": BiomechanicalRegionLimit("thigh_knee", "Thigh and knee", 250.0, 220.0, 500.0, 440.0),
+    "lower_leg": BiomechanicalRegionLimit("lower_leg", "Lower leg (shin/calf)", 220.0, 130.0, 440.0, 260.0),
+    "ankle_joint": BiomechanicalRegionLimit("ankle_joint", "Ankle joint", 200.0, 130.0, 400.0, 260.0),
+    "foot_dorsum": BiomechanicalRegionLimit("foot_dorsum", "Top of foot", 180.0, 130.0, 360.0, 260.0),
+    "lumbar_spine": BiomechanicalRegionLimit("lumbar_spine", "Lumbar spine / lower back", 210.0, 210.0, 420.0, 420.0),
+}
+
+
+@dataclass(frozen=True)
+class CollaborativeContactVerdict:
+    allowed: bool
+    body_region: str
+    contact_mode: str
+    force_n: float
+    max_force_n: float | None
+    pressure_n_cm2: float | None
+    max_pressure_n_cm2: float | None
+    reasons: list[str]
+    software_pl_sil_credit: int = 0
+    standard: str = "ISO 10218-2:2025 Annex M (pre-flight software reference only)"
+    note: str = (
+        "Deterministic software pre-flight check claiming 0 PL/SIL credit. Physical power and force "
+        "limiting (PFL) validation with calibrated biofidelic measuring equipment remains mandatory."
+    )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def check_collaborative_contact_limits(
+    body_region: str,
+    *,
+    force_n: float,
+    pressure_n_cm2: float | None = None,
+    contact_mode: str = "quasi_static",
+) -> CollaborativeContactVerdict:
+    """Evaluate force/pressure against ISO 10218-2:2025 Annex M 29-body-region reference limits (fail-closed)."""
+    mode = str(contact_mode).strip().lower()
+    if mode not in ("quasi_static", "transient"):
+        return CollaborativeContactVerdict(
+            allowed=False,
+            body_region=body_region,
+            contact_mode=mode,
+            force_n=float(force_n) if _is_finite_number(force_n) else 0.0,
+            max_force_n=None,
+            pressure_n_cm2=pressure_n_cm2 if _is_finite_number(pressure_n_cm2) else None,
+            max_pressure_n_cm2=None,
+            reasons=[f"INVALID_CONTACT_MODE: '{contact_mode}' must be 'quasi_static' or 'transient' (fail-closed)"],
+        )
+    if not _is_finite_number(force_n) or float(force_n) < 0.0:
+        return CollaborativeContactVerdict(
+            allowed=False,
+            body_region=body_region,
+            contact_mode=mode,
+            force_n=0.0,
+            max_force_n=None,
+            pressure_n_cm2=None,
+            max_pressure_n_cm2=None,
+            reasons=[f"INVALID_FORCE: force_n={force_n!r} must be a finite number >= 0 (fail-closed)"],
+        )
+    if pressure_n_cm2 is not None and (not _is_finite_number(pressure_n_cm2) or float(pressure_n_cm2) < 0.0):
+        return CollaborativeContactVerdict(
+            allowed=False,
+            body_region=body_region,
+            contact_mode=mode,
+            force_n=float(force_n),
+            max_force_n=None,
+            pressure_n_cm2=None,
+            max_pressure_n_cm2=None,
+            reasons=[f"INVALID_PRESSURE: pressure_n_cm2={pressure_n_cm2!r} must be finite >= 0 (fail-closed)"],
+        )
+
+    spec = ISO_10218_2_2025_ANNEX_M_LIMITS.get(str(body_region).strip().lower())
+    if spec is None:
+        return CollaborativeContactVerdict(
+            allowed=False,
+            body_region=body_region,
+            contact_mode=mode,
+            force_n=float(force_n),
+            max_force_n=None,
+            pressure_n_cm2=float(pressure_n_cm2) if pressure_n_cm2 is not None else None,
+            max_pressure_n_cm2=None,
+            reasons=[f"UNKNOWN_BODY_REGION: '{body_region}' is not in the 29 ISO 10218-2:2025 Annex M regions (fail-closed)"],
+        )
+
+    max_f = spec.quasi_static_force_n if mode == "quasi_static" else spec.transient_force_n
+    max_p = spec.quasi_static_pressure_n_cm2 if mode == "quasi_static" else spec.transient_pressure_n_cm2
+    reasons: list[str] = []
+
+    if mode == "transient" and (max_f is None or max_p is None):
+        reasons.append(
+            f"TRANSIENT_CONTACT_PROHIBITED: ISO 10218-2:2025 Annex M does not permit elevated transient contact for '{spec.region_id}' ({spec.body_area})"
+        )
+    else:
+        if max_f is not None and float(force_n) > max_f:
+            reasons.append(
+                f"FORCE_LIMIT_EXCEEDED: {float(force_n):.2f} N > {max_f:.2f} N ({mode} limit for {spec.region_id})"
+            )
+        if pressure_n_cm2 is not None and max_p is not None and float(pressure_n_cm2) > max_p:
+            reasons.append(
+                f"PRESSURE_LIMIT_EXCEEDED: {float(pressure_n_cm2):.2f} N/cm2 > {max_p:.2f} N/cm2 ({mode} limit for {spec.region_id})"
+            )
+
+    return CollaborativeContactVerdict(
+        allowed=len(reasons) == 0,
+        body_region=spec.region_id,
+        contact_mode=mode,
+        force_n=float(force_n),
+        max_force_n=max_f,
+        pressure_n_cm2=float(pressure_n_cm2) if pressure_n_cm2 is not None else None,
+        max_pressure_n_cm2=max_p,
+        reasons=reasons,
+    )
+
+
 __all__ = [
     "ALLOWED_BIMANUAL_PRIMITIVES",
     "ALLOWED_DEXTEROUS_PRIMITIVES",
+    "BiomechanicalRegionLimit",
+    "CollaborativeContactVerdict",
     "DEFAULT_VACUUM_LEAK_LIMITS_KPA_S",
     "EndEffectorConfig",
     "FingerLimit",
     "GRAVITY_MPS2",
     "GraspIntent",
     "GraspVerdict",
+    "ISO_10218_2_2025_ANNEX_M_LIMITS",
     "KnownPartSpec",
     "MATERIAL_LIBRARY",
     "MIN_FINGERS_FOR_PRIMITIVE",
@@ -2011,6 +2173,7 @@ __all__ = [
     "RobotCapacitySpec",
     "SUPPORTED_END_EFFECTOR_FAMILIES",
     "SURFACE_POROSITY_DERATING",
+    "check_collaborative_contact_limits",
     "evaluate_grasp_intent",
     "evaluate_mechanics",
     "parse_end_effector_config",

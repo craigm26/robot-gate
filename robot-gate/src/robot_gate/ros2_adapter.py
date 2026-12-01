@@ -3223,6 +3223,73 @@ AI / VLA Planner
     }
 
 
+def report_behaviour_sources(
+    workspace_root: Path | str,
+    sources: Sequence[Mapping[str, Any]],
+    *,
+    behaviour_path: str = "behaviour.yaml",
+    node_name: str = "graft_ros2_gate",
+) -> dict[str, Any]:
+    """Emit `behaviour.yaml` with SHA-256 hashes of active ROS 2 prompt/model/policy sources for Change Check.
+
+    Each source mapping must specify `name` and `kind` in `{"prompt", "model", "policy"}`, plus either:
+      - `path`: relative or absolute file path (hashed via SHA-256; relative paths stored as-is for `changes.py`), or
+      - `id`: model/policy identifier with optional `sha256` (or `text`/`bytes` to hash into `sha256`).
+    """
+    import hashlib as _hl
+
+    root = Path(workspace_root).resolve()
+    valid_kinds = {"prompt", "model", "policy"}
+    normalized: list[dict[str, Any]] = []
+    for i, src in enumerate(sources):
+        if not isinstance(src, Mapping):
+            raise ValueError(f"sources[{i}] must be a mapping")
+        name = str(src.get("name") or "").strip()
+        kind = str(src.get("kind") or "").strip().lower()
+        if not name or kind not in valid_kinds:
+            raise ValueError(f"sources[{i}] requires non-empty 'name' and 'kind' in {sorted(valid_kinds)}")
+        entry: dict[str, Any] = {"name": name, "kind": kind}
+        if isinstance(src.get("path"), str) and src["path"].strip():
+            raw_path = src["path"].strip()
+            resolved = (root / raw_path).resolve()
+            if resolved.is_file():
+                digest = _hl.sha256(resolved.read_bytes()).hexdigest()
+                try:
+                    rel_p = resolved.relative_to(root).as_posix()
+                except ValueError:
+                    rel_p = raw_path
+                entry["path"] = rel_p
+                entry["sha256"] = digest
+            else:
+                entry["path"] = raw_path
+        elif isinstance(src.get("id"), str) and src["id"].strip():
+            entry["id"] = src["id"].strip()
+            if isinstance(src.get("sha256"), str) and src["sha256"].strip():
+                entry["sha256"] = src["sha256"].strip().lower()
+            elif isinstance(src.get("text"), str):
+                entry["sha256"] = _hl.sha256(src["text"].encode("utf-8")).hexdigest()
+        else:
+            raise ValueError(f"sources[{i}] ({name}) requires 'path' or 'id'")
+        normalized.append(entry)
+
+    doc = {
+        "reported_by": str(node_name).strip() or "graft_ros2_gate",
+        "updated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "sources": normalized,
+    }
+    out_path = (root / behaviour_path).resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_yaml = yaml.safe_dump(doc, sort_keys=False)
+    out_path.write_text(raw_yaml, encoding="utf-8")
+    return {
+        "behaviour_path": str(out_path),
+        "behaviour_sha256": _hl.sha256(raw_yaml.encode("utf-8")).hexdigest(),
+        "reported_by": doc["reported_by"],
+        "sources_count": len(normalized),
+        "sources": normalized,
+    }
+
+
 def _main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m robot_gate.ros2_adapter",
@@ -3283,6 +3350,7 @@ __all__ = [
     "generate_ros2_launch_bundle",
     "load_ros2_gate_config_from_params",
     "rclpy_available",
+    "report_behaviour_sources",
     "resolve_default_fk",
     "run_ros2_gate_node",
 ]

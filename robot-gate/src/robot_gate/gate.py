@@ -397,6 +397,7 @@ def run_gate_check(
     sim_only: bool = False,
     record_audit: bool = True,
     enforce_change_check: bool = False,
+    spoc_requester: str = "ai_planner",
 ) -> GateReceipt:
     """Execute deterministic gate stages and emit a signed GateReceipt.
 
@@ -722,6 +723,28 @@ def run_gate_check(
                     "latest_seq": st.get("latest_seq"),
                     "latest_verdict": st.get("latest_verdict"),
                     "unrecorded_count": len(st.get("unrecorded_changes", [])),
+                },
+            )
+        )
+
+    # --- Optional SPOC Stage: Fail-closed Single Point of Control when spoc_lease.json exists ---
+    spoc_file = root / ".robot-gate" / "spoc_lease.json"
+    if spoc_file.is_file():
+        from .spoc import check_spoc_authority
+
+        spoc_res = check_spoc_authority(root, requester=spoc_requester)
+        stages.append(
+            StageReport(
+                name="spoc_authority",
+                passed=spoc_res.allowed,
+                status="PASS" if spoc_res.allowed else "FAIL",
+                summary=spoc_res.reason,
+                failures=[] if spoc_res.allowed else [spoc_res.reason],
+                metrics={
+                    "requester": spoc_res.requester,
+                    "active_holder": spoc_res.active_holder,
+                    "expired": spoc_res.expired,
+                    "lease_sha256": (spoc_res.lease_sha256 or "")[:16],
                 },
             )
         )

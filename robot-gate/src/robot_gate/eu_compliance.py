@@ -891,3 +891,255 @@ def build_iso12100_risk_register(
         "hazards": rows,
     }
     return json_doc, csv_text
+
+
+# ---------------------------------------------------------------- GDPR / Betriebsrat privacy scrubber
+
+SUPPORTED_PACK_LANGUAGES: tuple[str, ...] = ("en", "de", "fr")
+
+RAW_MEDIA_EXTENSIONS: frozenset[str] = frozenset(
+    {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif", ".mp4", ".avi", ".mkv", ".mov"}
+)
+
+UNMASKED_PII_KEYS: frozenset[str] = frozenset(
+    {
+        "email",
+        "phone",
+        "phone_number",
+        "ssn",
+        "social_security",
+        "personal_id",
+        "employee_name",
+        "full_name",
+        "home_address",
+        "date_of_birth",
+        "passport_number",
+    }
+)
+
+
+def _walk_pii_keys(obj: Any, rel_path: str, prefix: str, findings: list[dict[str, str]]) -> None:
+    if isinstance(obj, dict):
+        if obj.get("redacted") is True:
+            return
+        for k, v in obj.items():
+            key_low = str(k).strip().lower()
+            loc = f"{prefix}.{k}" if prefix else str(k)
+            if key_low in UNMASKED_PII_KEYS and v is not None:
+                if isinstance(v, dict) and v.get("redacted") is True:
+                    continue
+                s = str(v).strip()
+                if s and not s.startswith("role:") and not s.startswith("sha256:") and not s.startswith("["):
+                    findings.append({"path": rel_path, "field": loc, "key": key_low})
+            else:
+                _walk_pii_keys(v, rel_path, loc, findings)
+    elif isinstance(obj, list):
+        for i, item in enumerate(obj):
+            _walk_pii_keys(item, rel_path, f"{prefix}[{i}]", findings)
+
+
+def scan_workspace_privacy(
+    workspace_root: Path,
+    evidence_items: list[tuple[Path, str, str]],
+    change_history: dict[str, Any],
+) -> dict[str, Any]:
+    """Scan workspace & evidence for raw camera/video media and unmasked PII (GDPR / BetrVG)."""
+    import yaml as _yaml
+
+    root = workspace_root.resolve()
+    media_files: list[str] = []
+    for p in sorted(root.rglob("*")):
+        if not p.is_file():
+            continue
+        if any(part in {".git", "__pycache__", ".venv", "compliance_pack"} for part in p.parts):
+            continue
+        if p.suffix.lower() in RAW_MEDIA_EXTENSIONS:
+            media_files.append(p.resolve().relative_to(root).as_posix())
+
+    pii_findings: list[dict[str, str]] = []
+    for abs_p, rel, _cat in evidence_items:
+        suf = abs_p.suffix.lower()
+        if suf not in {".json", ".yaml", ".yml"}:
+            continue
+        try:
+            raw_text = abs_p.read_text(encoding="utf-8")
+            parsed = json.loads(raw_text) if suf == ".json" else _yaml.safe_load(raw_text)
+        except Exception:
+            continue
+        _walk_pii_keys(parsed, rel, "", pii_findings)
+
+    pseudonymized: list[str] = []
+    non_pseudonymized: list[str] = []
+    seen_actors: set[str] = set()
+    for rec in change_history.get("records") or []:
+        actor = rec.get("approver_id") or rec.get("confirmed_by") or rec.get("rejected_by")
+        if not isinstance(actor, str) or not actor.strip():
+            continue
+        a = actor.strip()
+        if a in seen_actors:
+            continue
+        seen_actors.add(a)
+        if a.startswith("role:"):
+            pseudonymized.append(a)
+        else:
+            non_pseudonymized.append(a)
+
+    status = "CLEAN" if (not media_files and not pii_findings) else "ATTENTION"
+    return {
+        "status": status,
+        "gdpr_reference": "Regulation (EU) 2016/679 Art. 5 & Art. 25; German BetrVG § 87 Abs. 1 Nr. 6",
+        "raw_media_excluded_from_pack": True,
+        "media_files_detected_count": len(media_files),
+        "media_files_detected": media_files[:25],
+        "pii_key_findings_count": len(pii_findings),
+        "pii_key_findings": pii_findings[:25],
+        "pseudonymized_role_tokens": sorted(pseudonymized),
+        "non_pseudonymized_approvers": sorted(non_pseudonymized),
+        "betrvg_role_tokens_used": len(pseudonymized) > 0,
+    }
+
+
+# ---------------------------------------------------------------- EN / DE / FR executive summaries
+
+
+def render_executive_summary_md(
+    lang: str,
+    manifest_body: dict[str, Any],
+    change_history: dict[str, Any],
+    hardware_boundary: dict[str, Any] | None,
+) -> str:
+    """Render a localized EN / DE / FR executive summary with 0 em-dashes and explicit 0 PL/SIL boundary."""
+    code = str(lang).strip().lower()
+    if code not in SUPPORTED_PACK_LANGUAGES:
+        raise ValueError(f"Unsupported language '{lang}'. Supported: {list(SUPPORTED_PACK_LANGUAGES)}")
+
+    ws = manifest_body.get("workspace") or {}
+    ws_name = str(ws.get("name") or "unknown")
+    emb = str(ws.get("embodiment") or "unknown")
+    org = str(ws.get("organization") or "Unspecified")
+    gen_utc = str(manifest_body.get("generated_at_utc") or "")
+    rec_count = int(change_history.get("record_count", 0))
+    chain_ok = bool(change_history.get("chain_valid", True))
+    open_rev = int(change_history.get("open_review_count", 0))
+    f_sha = str(change_history.get("foreseen_changes_sha256") or "none")
+    hb = hardware_boundary or {}
+    plc = hb.get("safety_plc") if isinstance(hb.get("safety_plc"), dict) else {}
+    estop = hb.get("estop_circuit") if isinstance(hb.get("estop_circuit"), dict) else {}
+    plc_str = f"{plc.get('manufacturer', 'Not declared')} {plc.get('model', '')}".strip()
+    estop_str = str(estop.get("circuit_id") or "Not declared")
+
+    if code == "de":
+        return "\n".join(
+            [
+                "# Zusammenfassung: Maschinenverordnung (EU) 2023/1230",
+                "",
+                f"**Status:** {DRAFT_BANNER}",
+                f"**Zelle / Arbeitsbereich:** `{ws_name}` | **Ausfuehrung:** `{emb}` | **Organisation:** {org}",
+                f"**Erstellt (UTC):** `{gen_utc}`",
+                "",
+                "## Hardware-Sicherheitsgrenze (0 PL/SIL-Anrechnung fuer Software)",
+                "",
+                "Graft Robotics (Craig Merry, Einzelunternehmer, Carmichael, Kalifornien) stellt deterministische "
+                "Pre-Flight-Pruefsoftware und signierte Nachweisaufzeichnungen bereit. Diese Software ist kein "
+                "Sicherheitsbauteil im Sinne der Maschinenverordnung (EU) 2023/1230, beansprucht 0 PL- und "
+                "0 SIL-Anrechnung und ersetzt keinen hartverdrahteten Not-Halt nach ISO 13850. Alle "
+                "sicherheitsgerichteten Funktionen beruhen auf der zertifizierten Sicherheits-SPS, dem "
+                "hartverdrahteten Not-Halt-Kreis, trennenden Schutzeinrichtungen und der Risikobeurteilung nach ISO 12100.",
+                "",
+                f"- Sicherheits-SPS (deklariert): `{plc_str}`",
+                f"- ISO 13850 Not-Halt-Kreis: `{estop_str}`",
+                "- Software-Anrechnung (PL/SIL): `0`",
+                "",
+                "## Aenderungsprotokoll (Change Check, Art. 3 Nr. 16)",
+                "",
+                f"- Kettenintegritaet: `{'GUELTIG' if chain_ok else 'UNGUELTIG'}` ({rec_count} Datensatz/Datensaetze)",
+                f"- Offene Pruefungen (review): `{open_rev}`",
+                f"- SHA-256 der deklarierten vorgesehenen Aenderungen (`foreseen_changes.yaml`): `{f_sha}`",
+                "",
+                "Hinweis: Jeder Aenderungsdatensatz dokumentiert ausschliesslich Fakten im Vergleich zu den "
+                "vorab deklarierten vorgesehenen Aenderungen. Ob eine wesentliche Veraenderung nach Artikel 3 Nr. 16 "
+                "vorliegt, entscheiden ausschliesslich Hersteller, Systemintegrator oder Sicherheitsberater.",
+                "",
+                "## Datenschutz und Betriebsrat (DSGVO / BetrVG § 87 Abs. 1 Nr. 6)",
+                "",
+                "Rohbilder und Videodateien werden nicht in dieses Nachweispaket aufgenommen. "
+                "Freigaben koennen mit pseudonymisierten Rollen-Tokens (z. B. `role:cell_tech_shift_a`) "
+                "signiert werden, um die Datensparsamkeit nach Art. 5 DSGVO zu unterstuetzen.",
+                "",
+            ]
+        )
+
+    if code == "fr":
+        return "\n".join(
+            [
+                "# Resume executif: Reglement Machines (UE) 2023/1230",
+                "",
+                f"**Statut:** {DRAFT_BANNER}",
+                f"**Cellule / Espace de travail:** `{ws_name}` | **Modele:** `{emb}` | **Organisation:** {org}",
+                f"**Genere (UTC):** `{gen_utc}`",
+                "",
+                "## Frontiere de securite materielle (credit 0 PL/SIL pour le logiciel)",
+                "",
+                "Graft Robotics (Craig Merry, entrepreneur individuel, Carmichael, Californie) fournit un logiciel "
+                "deterministe de verification prealable au mouvement et des enregistrements signes. Ce logiciel "
+                "n'est pas un composant de securite au sens du Reglement Machines (UE) 2023/1230, ne revendique "
+                "aucun credit PL ni SIL (0 PL/SIL) et ne remplace pas un arret d'urgence cable conforme a l'ISO 13850. "
+                "La reduction du risque repose sur l'automate de securite, le circuit d'arret d'urgence cable, "
+                "les protecteurs physiques et l'appreciation du risque ISO 12100 realisee par le fabricant ou l'integrateur.",
+                "",
+                f"- Automate de securite declare: `{plc_str}`",
+                f"- Circuit d'arret d'urgence ISO 13850: `{estop_str}`",
+                "- Credit logiciel (PL/SIL): `0`",
+                "",
+                "## Historique factuel des modifications (Change Check, Art. 3(16))",
+                "",
+                f"- Integrite de la chaine: `{'VALIDE' if chain_ok else 'INVALIDE'}` ({rec_count} enregistrement(s))",
+                f"- Revues ouvertes (review): `{open_rev}`",
+                f"- SHA-256 des modifications prevues (`foreseen_changes.yaml`): `{f_sha}`",
+                "",
+                "Remarque: chaque enregistrement enonce uniquement des faits par rapport aux modifications "
+                "prevues declarees. La qualification d'une modification substantielle au sens de l'article 3(16) "
+                "releve exclusivement du fabricant, de l'integrateur ou de son conseil securite.",
+                "",
+                "## Protection des donnees (RGPD Art. 5 et 25)",
+                "",
+                "Les images et videos brutes sont exclues de ce dossier. Les approbations peuvent utiliser des "
+                "jetons de role pseudonymises (ex. `role:cell_tech_shift_a`) afin de limiter la collecte de donnees personnelles.",
+                "",
+            ]
+        )
+
+    return "\n".join(
+        [
+            "# Executive Summary: EU Machinery Regulation (EU) 2023/1230",
+            "",
+            f"**Status:** {DRAFT_BANNER}",
+            f"**Workspace:** `{ws_name}` | **Embodiment:** `{emb}` | **Organization:** {org}",
+            f"**Generated UTC:** `{gen_utc}`",
+            "",
+            "## Hardware Safety Boundary (0 PL/SIL Credit for Software)",
+            "",
+            GRAFT_VENDOR_STATEMENT,
+            "",
+            f"- Declared Safety PLC: `{plc_str}`",
+            f"- Hardwired ISO 13850 E-Stop Circuit: `{estop_str}`",
+            "- Software PL/SIL Credit: `0`",
+            "",
+            "## Factual Change History (Change Check, Art. 3(16))",
+            "",
+            f"- Chain integrity: `{'VALID' if chain_ok else 'INVALID'}` ({rec_count} record(s))",
+            f"- Open reviews: `{open_rev}`",
+            f"- Foreseen changes SHA-256 (`foreseen_changes.yaml`): `{f_sha}`",
+            "",
+            "Note: Change records state factual alignment against declared foreseen changes and pre-flight check "
+            "results. The manufacturer, system integrator, or safety consultant decides whether any change "
+            "constitutes a substantial modification under Article 3(16).",
+            "",
+            "## Privacy and Works Council Posture (GDPR / BetrVG)",
+            "",
+            "Raw camera images and video files are excluded from this compliance pack. Change confirmations "
+            "support pseudonymized role tokens (for example `role:cell_tech_shift_a`) for GDPR data minimization.",
+            "",
+        ]
+    )
+

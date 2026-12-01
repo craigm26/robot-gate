@@ -46,9 +46,11 @@ from .bounded_bridge import (
     verify_envelope_signature,
 )
 from .changes import CHANGES_DIR, GENESIS, record_sha256, summarize_change_history
+from .cra_sbom import generate_cyclonedx_sbom, generate_openvex_doc, generate_spdx_sbom
 from .eu_compliance import (
     EU_PROFILE_NAME,
     HARDWARE_BOUNDARY_FILENAME,
+    SUPPORTED_PACK_LANGUAGES,
     build_annex_iv_index,
     build_annex_v_doc_draft,
     build_annex_v_doi_draft,
@@ -56,6 +58,8 @@ from .eu_compliance import (
     build_iso12100_risk_register,
     load_hardware_safety_boundary,
     render_annex_iv_checklist_md,
+    render_executive_summary_md,
+    scan_workspace_privacy,
 )
 from .fingerprint import compute_fingerprint, sha256_file
 from .gate import GateConfig, GateReceipt, verify_receipt_signature
@@ -861,8 +865,30 @@ def _render_compliance_dossier_html(manifest: dict[str, Any]) -> str:
         f"removed={len(fp_diff.get('removed', []))}"
     )
 
+    html_lang = str(manifest.get("lang") or "en").strip().lower()
+    if html_lang not in SUPPORTED_PACK_LANGUAGES:
+        html_lang = "en"
+    _hero_copy = {
+        "en": (
+            "GRAFT ROBOTICS · OFFLINE-VERIFIABLE COMPLIANCE DOSSIER",
+            "ISO 10218:2025 &amp; EU (2023/1230) Technical Readiness Report",
+            "MANDATORY HARDWARE SAFETY BOUNDARY (ZERO PL/SIL CREDIT CLAIMED):",
+        ),
+        "de": (
+            "GRAFT ROBOTICS · OFFLINE-PRUEFBARES NACHWEISDOSSIER (DE)",
+            "ISO 10218:2025 &amp; Maschinenverordnung (EU) 2023/1230: Technischer Nachweisbericht",
+            "VERBINDLICHE HARDWARE-SICHERHEITSGRENZE (0 PL/SIL-ANRECHNUNG FUER SOFTWARE):",
+        ),
+        "fr": (
+            "GRAFT ROBOTICS · DOSSIER DE PREUVES VERIFIABLE HORS LIGNE (FR)",
+            "ISO 10218:2025 &amp; Reglement Machines (UE) 2023/1230: Rapport de preparation technique",
+            "FRONTIERE DE SECURITE MATERIELLE OBLIGATOIRE (CREDIT 0 PL/SIL POUR LE LOGICIEL):",
+        ),
+    }
+    hero_eyebrow, hero_h1, boundary_heading = _hero_copy[html_lang]
+
     return f"""<!DOCTYPE html>
-<html lang="en">
+<html lang="{e(html_lang)}">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -1064,8 +1090,8 @@ def _render_compliance_dossier_html(manifest: dict[str, Any]) -> str:
 
   <header class="hero">
     <div>
-      <p class="eyebrow">GRAFT ROBOTICS · OFFLINE-VERIFIABLE COMPLIANCE DOSSIER</p>
-      <h1>ISO 10218:2025 &amp; EU (2023/1230) Technical Readiness Report</h1>
+      <p class="eyebrow">{hero_eyebrow}</p>
+      <h1>{hero_h1}</h1>
       <p class="subtitle">
         Workspace: <code>{e(str(ws['name']))}</code> ·
         Embodiment: <strong>{e(str(ws['embodiment']))}</strong> ·
@@ -1085,7 +1111,7 @@ def _render_compliance_dossier_html(manifest: dict[str, Any]) -> str:
   </header>
 
   <section class="boundary-banner" aria-label="Mandatory ISO 13850 and ISO 13849-1 Hardware Boundary">
-    <strong>MANDATORY HARDWARE SAFETY BOUNDARY (ZERO PL/SIL CREDIT CLAIMED):</strong>
+    <strong>{boundary_heading}</strong>
     <p style="margin:6px 0 0;">{e(ISO_13850_HARDWARE_BOUNDARY_ATTESTATION)}</p>
   </section>
 
@@ -1278,6 +1304,7 @@ def generate_compliance_pack(
     profile: str | None = None,
     hardware_boundary_path: Path | str | None = None,
     approver_public_keys: dict[str, Path] | Path | None = None,
+    lang: str = "en",
 ) -> CompliancePackResult:
     """Generate an offline-verifiable ISO 10218:2025 & EU 2023/1230 compliance pack.
 
@@ -1299,6 +1326,10 @@ def generate_compliance_pack(
         else:
             raise ValueError(f"Unsupported compliance pack profile '{profile}'. Supported: '{EU_PROFILE_NAME}'.")
 
+    normalized_lang = str(lang or "en").strip().lower()
+    if normalized_lang not in SUPPORTED_PACK_LANGUAGES:
+        raise ValueError(f"Unsupported language '{lang}'. Supported: {list(SUPPORTED_PACK_LANGUAGES)}")
+
     root = Path(workspace_dir).resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Workspace directory does not exist: {root}")
@@ -1310,7 +1341,7 @@ def generate_compliance_pack(
     out_dir = Path(output_dir).resolve() if output_dir is not None else (root / ".robot-gate" / "compliance_pack")
     out_dir.mkdir(parents=True, exist_ok=True)
     evidence_out_dir = out_dir / "evidence"
-    for stale_sub in ("annex_iv", "annex_v", "risk"):
+    for stale_sub in ("annex_iv", "annex_v", "risk", "sbom"):
         sub_p = out_dir / stale_sub
         if sub_p.exists():
             for existing in sorted(sub_p.rglob("*"), reverse=True):
@@ -1927,7 +1958,9 @@ def generate_compliance_pack(
         approver_public_keys=approver_public_keys,
     )
     manifest_body["profile"] = normalized_profile or "standard"
+    manifest_body["lang"] = normalized_lang
     manifest_body["change_history"] = change_history
+    manifest_body["privacy_audit"] = scan_workspace_privacy(root, evidence_items, change_history)
     manifest_body["clauses"]["eu_2023_1230_machinery_regulation"]["controls"][
         "substantial_modification_change_control"
     ]["change_history"] = {
@@ -2051,6 +2084,43 @@ def generate_compliance_pack(
         )
         _stage_generated("risk/iso12100_risk_register.csv", risk_csv.encode("utf-8"), "iso12100_risk_register")
 
+        # CRA (EU) 2024/2847 SBOM (CycloneDX 1.6 + SPDX 2.3) and OpenVEX v0.2.0
+        cdx_sbom = generate_cyclonedx_sbom(
+            root,
+            embodiment=emb_name,
+            organization=org_name,
+            evidence_files_meta=evidence_files_meta,
+            generated_at_utc=generated_at_utc,
+        )
+        spdx_sbom = generate_spdx_sbom(
+            root,
+            embodiment=emb_name,
+            organization=org_name,
+            evidence_files_meta=evidence_files_meta,
+            generated_at_utc=generated_at_utc,
+        )
+        openvex_doc = generate_openvex_doc(
+            root,
+            embodiment=emb_name,
+            cdx_sbom=cdx_sbom,
+            generated_at_utc=generated_at_utc,
+        )
+        _stage_generated(
+            "sbom/bom.cdx.json",
+            (json.dumps(cdx_sbom, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+            "cra_sbom_cyclonedx",
+        )
+        _stage_generated(
+            "sbom/bom.spdx.json",
+            (json.dumps(spdx_sbom, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+            "cra_sbom_spdx",
+        )
+        _stage_generated(
+            "sbom/vex.openvex.json",
+            (json.dumps(openvex_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+            "cra_openvex",
+        )
+
     if normalized_profile == EU_PROFILE_NAME or change_history["present"]:
         annex_iv_idx = build_annex_iv_index(
             manifest_body,
@@ -2067,6 +2137,19 @@ def generate_compliance_pack(
         if normalized_profile == EU_PROFILE_NAME:
             annex_iv_md = render_annex_iv_checklist_md(annex_iv_idx)
             _stage_generated("annex_iv/ANNEX_IV_CHECKLIST.md", annex_iv_md.encode("utf-8"), "eu_annex_iv_checklist")
+
+    if normalized_profile == EU_PROFILE_NAME or normalized_lang != "en":
+        exec_md = render_executive_summary_md(
+            normalized_lang,
+            manifest_body,
+            change_history,
+            effective_hb_for_eu,
+        )
+        _stage_generated(
+            f"annex_iv/EXECUTIVE_SUMMARY_{normalized_lang.upper()}.md",
+            exec_md.encode("utf-8"),
+            "eu_executive_summary",
+        )
 
     if eu_artifacts_map:
         manifest_body["eu_compliance_artifacts"] = dict(eu_artifacts_map)
