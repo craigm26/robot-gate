@@ -42,6 +42,7 @@ dependencies = [
     "bounded-embodiment>=0.1.1",
     "cryptography>=41",
     "PyYAML>=6.0",
+    "segno>=1.6",  # QR code for joining Graft Bench from a phone (pure Python, BSD-3)
     # Rust kernel, installed by default where graft-core ships a prebuilt wheel
     # (Linux x86_64/aarch64, glibc 2.17+ and musl; macOS arm64/x86_64; Windows
     # x86_64). Elsewhere (other CPUs) robot-gate uses its pure-Python fallback,

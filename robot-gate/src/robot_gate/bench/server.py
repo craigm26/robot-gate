@@ -20,6 +20,7 @@ records a camera attached to this machine.
 from __future__ import annotations
 
 import errno
+import io
 import ipaddress
 import json
 import os
@@ -42,6 +43,8 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
+
+import segno
 
 from robot_gate import __version__
 from robot_gate.bench.record import RECORD_NAME, verify_dir, write_record
@@ -122,6 +125,9 @@ class Camera:
 class Bench:
     def __init__(self, cfg: BenchConfig):
         self.cfg = cfg
+        self.join_url: str | None = (
+            None  # the address a phone should open (set by serve)
+        )
         self.lock = threading.RLock()
         self.confirm_re = re.compile(cfg.confirm_pattern)
         self.reset()
@@ -191,6 +197,7 @@ class Bench:
                 "device_cameras": [
                     c.partition("=")[2] or c for c in self.cfg.device_cameras
                 ],
+                "join": self.join_url.split("/?")[0] if self.join_url else None,
             }
 
     def _cmd(self, template: str) -> list[str]:
@@ -755,6 +762,16 @@ def make_handler(bench: Bench, token: str, secure: bool):
                 return self.send(200, page_bytes(), "text/html; charset=utf-8")
             if not self.authed():
                 return self.json_out({"error": "forbidden"}, 403)
+            if u.path == "/api/join.svg":
+                if not bench.join_url:
+                    return self.json_out(
+                        {"error": "start with --lan to join from a phone"}, 404
+                    )
+                svg = io.BytesIO()
+                segno.make(bench.join_url, error="m").save(
+                    svg, kind="svg", scale=6, border=2, dark="#181715", light="#fffdf9"
+                )
+                return self.send(200, svg.getvalue(), "image/svg+xml")
             if u.path == "/api/state":
                 return self.json_out(bench.snapshot())
             if u.path == "/api/record":
@@ -924,6 +941,35 @@ def lan_addresses() -> list[str]:
     return found
 
 
+def pick_join_url(urls: list[str]) -> str | None:
+    """The address a phone on the same network is most likely to reach: home LAN first, then a tailnet."""
+
+    def rank(u: str) -> int:
+        host = urlparse(u).hostname or ""
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            return 3
+        if ip.is_loopback:
+            return 9
+        if ip in ipaddress.ip_network("100.64.0.0/10"):
+            return 2  # Tailscale / CGNAT
+        return 1 if ip.is_private else 4
+
+    candidates = sorted((u for u in urls if rank(u) < 9), key=rank)
+    return candidates[0] if candidates else None
+
+
+def print_qr(url: str) -> None:
+    try:
+        segno.make(url, error="m").terminal(compact=True, border=2)
+    except (
+        OSError,
+        UnicodeEncodeError,
+    ):  # a terminal that cannot show block characters
+        print("  (this terminal cannot show the QR code; open the link above instead)")
+
+
 def serve(
     cfg: BenchConfig,
     host: str = "127.0.0.1",
@@ -975,6 +1021,11 @@ def serve(
     )
     for u in urls:
         print("  " + u)
+    if lan:
+        bench.join_url = pick_join_url(urls)
+        if bench.join_url:
+            print("Or scan this with your phone's camera:")
+            print_qr(bench.join_url)
     print(
         f"Records are written to {cfg.out_root.resolve()}/. Ctrl+C stops the server.",
         flush=True,

@@ -308,3 +308,32 @@ def test_busy_default_port_moves_to_the_next(tmp_path, monkeypatch, capsys):
         )
     finally:
         held.close()
+
+
+def test_join_url_prefers_the_home_network():
+    urls = [
+        "https://127.0.0.1:8765/?t=x",
+        "https://100.122.199.6:8765/?t=x",
+        "https://192.168.68.94:8765/?t=x",
+    ]
+    assert bench_server.pick_join_url(urls) == "https://192.168.68.94:8765/?t=x"
+    assert bench_server.pick_join_url(urls[:2]) == "https://100.122.199.6:8765/?t=x"
+    assert bench_server.pick_join_url(urls[:1]) is None
+
+
+def test_join_qr_is_served_only_with_a_join_url(tmp_path):
+    b = Bench(BenchConfig(out_root=tmp_path))
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(b, "tok", secure=False))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}/api/join.svg"
+    req = urllib.request.Request(url, headers={"X-Bench-Token": "tok"})
+    try:
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req)
+        assert e.value.code == 404
+        b.join_url = "https://192.168.1.5:8765/?t=tok"
+        body = urllib.request.urlopen(req).read()
+        assert body.startswith(b"<?xml") or b"<svg" in body[:200]
+        assert b.snapshot()["join"] == "https://192.168.1.5:8765"
+    finally:
+        srv.shutdown()
