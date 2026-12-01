@@ -4142,7 +4142,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--lan", action="store_true",
                          help="Serve HTTPS on your network so a phone can join as a camera (self-signed certificate)")
     p_bench.add_argument("--host", default="127.0.0.1")
-    p_bench.add_argument("--port", type=int, default=8765)
+    p_bench.add_argument("--port", type=int, default=None, help="Default 8765, or the next free port")
     p_bench.add_argument("--out", default="graft-bench", help="Directory for run folders (default ./graft-bench)")
     p_bench.add_argument("--camera", action="append", metavar="DEVICE",
                          help="Also record a camera attached to this machine: /dev/video0 or /dev/video0=Wrist camera (repeatable)")

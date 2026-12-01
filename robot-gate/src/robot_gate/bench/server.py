@@ -19,6 +19,7 @@ records a camera attached to this machine.
 
 from __future__ import annotations
 
+import errno
 import ipaddress
 import json
 import os
@@ -929,11 +930,24 @@ def serve(
     port: int = 8765,
     lan: bool = False,
     open_browser: bool = False,
+    port_is_default: bool = False,
 ) -> int:
     bench = Bench(cfg)
     token = secrets.token_urlsafe(24)
     bind = "0.0.0.0" if lan and host == "127.0.0.1" else host
-    srv = ThreadingHTTPServer((bind, port), make_handler(bench, token, secure=lan))
+    handler = make_handler(bench, token, secure=lan)
+    srv = None
+    for candidate in range(port, port + (20 if port_is_default else 1)):
+        try:
+            srv = ThreadingHTTPServer((bind, candidate), handler)
+            port = candidate
+            break
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE:
+                raise
+    if srv is None:
+        print(f"Port {port} is in use. Pick another with --port.", file=sys.stderr)
+        return 2
     scheme = "http"
     if lan:
         srv.socket = _tls_context().wrap_socket(srv.socket, server_side=True)
@@ -1020,5 +1034,10 @@ def main_from_args(args: Any) -> int:
         cwd=Path(args.cwd).resolve() if args.cwd else None,
     )
     return serve(
-        cfg, host=args.host, port=args.port, lan=args.lan, open_browser=args.open
+        cfg,
+        host=args.host,
+        port=args.port or 8765,
+        lan=args.lan,
+        open_browser=args.open,
+        port_is_default=args.port is None,
     )

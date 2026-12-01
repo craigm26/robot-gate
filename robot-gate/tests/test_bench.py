@@ -276,3 +276,35 @@ def test_device_camera_labels(tmp_path):
         )
     )
     assert b.snapshot()["device_cameras"] == ["Wrist camera", "/dev/video2"]
+
+
+def test_busy_default_port_moves_to_the_next(tmp_path, monkeypatch, capsys):
+    import socket
+
+    held = socket.socket()
+    held.bind(("127.0.0.1", 0))
+    held.listen()
+    busy = held.getsockname()[1]
+    started = {}
+
+    def fake_forever(self):
+        started["port"] = self.server_address[1]
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ThreadingHTTPServer, "serve_forever", fake_forever)
+    try:
+        assert (
+            bench_server.serve(
+                BenchConfig(out_root=tmp_path), port=busy, port_is_default=True
+            )
+            == 0
+        )
+        assert started["port"] != busy
+        assert (
+            bench_server.serve(
+                BenchConfig(out_root=tmp_path), port=busy, port_is_default=False
+            )
+            == 2
+        )
+    finally:
+        held.close()
