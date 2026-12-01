@@ -361,3 +361,11 @@ def test_join_qr_is_served_only_with_a_join_url(tmp_path):
         assert b.snapshot()["join"] == "https://192.168.1.5:8765"
     finally:
         srv.shutdown()
+
+
+def test_device_camera_size_is_live(tmp_path):
+    cam = bench_server.Camera("dev0", "Wrist camera", "device")
+    cam.file = tmp_path / "camera-dev0.mkv"
+    cam.recording = True
+    cam.file.write_bytes(b"x" * 2_500_000)
+    assert cam.public()["mb"] == 2.5

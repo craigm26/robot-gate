@@ -112,6 +112,11 @@ class Camera:
         self.device: str | None = None
 
     def public(self) -> dict[str, Any]:
+        if self.source == "device" and self.file is not None:
+            try:  # ffmpeg writes the file directly, so its size is the live count
+                self.bytes = self.file.stat().st_size
+            except OSError:
+                pass
         return {
             "id": self.id,
             "name": self.name,
