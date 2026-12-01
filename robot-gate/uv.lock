@@ -326,8 +326,14 @@ version = "0.2.0"
 source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/8f/cf/6e5e71c65e246997a5488c3fdd5b79161dc15ba13706ab02d34432c2b2d0/graft_core-0.2.0.tar.gz", hash = "sha256:c120297d50f2cf6f674c38ee6156fd36fee580554677bb13e6eb677f72f14310", size = 44554, upload-time = "2026-11-28T18:56:26.323Z" }
 wheels = [
+    { url = "https://files.pythonhosted.org/packages/ff/42/f812836da0d3f66e80b62acd18e6386977d14ab49f1bb4c929517b6d2c2f/graft_core-0.2.0-cp311-abi3-macosx_10_12_x86_64.whl", hash = "sha256:9633b85fcc9dc77fc777996f48b594f4b2ca5fa3d43a3f7d81b32d7af6498050", size = 418040, upload-time = "2026-12-01T00:19:10.598Z" },
     { url = "https://files.pythonhosted.org/packages/9c/ac/669c443c57271e99b9e4d32e90e98e9c764c410af7758aa1a964d4d23ee1/graft_core-0.2.0-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:9937ffc65aa9c9f1777e329d827cba59d7a71eed03eb6bc235129c7446b42cc2", size = 367454, upload-time = "2026-11-28T21:26:47.541Z" },
+    { url = "https://files.pythonhosted.org/packages/35/90/f814bd54e5054758cf87b13bb181d12ee5faae747d77b41bb6a19a9b797e/graft_core-0.2.0-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:d2f828ad21607146c3cd3291b7662c6be0862be861337b363e2f94267fe86919", size = 387673, upload-time = "2026-12-01T00:19:11.847Z" },
+    { url = "https://files.pythonhosted.org/packages/d7/94/8f8905491c6957871246d7dadfcee9a839e218e0611f6558aa85d4250782/graft_core-0.2.0-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:7bb4ee20a932401f70ed46fc058c539e1f4bbdf1037babc91af830c34aa9d384", size = 418333, upload-time = "2026-12-01T00:20:57.618Z" },
     { url = "https://files.pythonhosted.org/packages/78/7a/2981df05c3cfd4afaefadd65e46c1f58c6f6c5aaf57078100cd83061a011/graft_core-0.2.0-cp311-abi3-manylinux_2_34_aarch64.whl", hash = "sha256:f55fde42b57783b8db33a645f0b3dd76227adef8163a2fbad8227ffa39b80210", size = 399929, upload-time = "2026-11-28T18:56:25.349Z" },
+    { url = "https://files.pythonhosted.org/packages/0a/f3/03c92f67b4fa46a6f1505ea74fa7fac38c8a73e7a7caa4b3d34006dab133/graft_core-0.2.0-cp311-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:928b95b1083d4fa57dd75b617e675492487aa3ffdb40b0565d4774797cb7d5bc", size = 386364, upload-time = "2026-12-01T00:26:58.522Z" },
+    { url = "https://files.pythonhosted.org/packages/ee/32/0cf16d28e12187a3277b3de3a8270d3fdf616786ebeb823685c741f65e10/graft_core-0.2.0-cp311-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:7bfff1fed2a2ea456bfb795add0990888b6493cfe0b5da5a91c16b5308326aab", size = 417121, upload-time = "2026-12-01T00:27:00.171Z" },
+    { url = "https://files.pythonhosted.org/packages/be/bf/799605bd7718a3a08893b2fc56dfac255412c7766ed21144d38a7a936f10/graft_core-0.2.0-cp311-abi3-win_amd64.whl", hash = "sha256:af06bd5cfa674c8c4a567da67a0394b0d4b550259dedfa31459006feeed067d8", size = 317265, upload-time = "2026-12-01T04:18:38.154Z" },
 ]
 
 [[package]]
@@ -1377,12 +1383,12 @@ wheels = [
 
 [[package]]
 name = "robot-gate"
-version = "0.3.1"
+version = "0.3.2"
 source = { editable = "." }
 dependencies = [
     { name = "bounded-embodiment" },
     { name = "cryptography" },
-    { name = "graft-core", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')" },
+    { name = "graft-core", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine == 'x86_64' and sys_platform == 'win32')" },
     { name = "pyyaml" },
 ]
 
@@ -1417,7 +1423,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=41" },
     { name = "fastapi", marker = "extra == 'dev'", specifier = ">=0.110" },
     { name = "fastapi", marker = "extra == 'server'", specifier = ">=0.110" },
-    { name = "graft-core", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')", specifier = ">=0.2.0" },
+    { name = "graft-core", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine == 'x86_64' and sys_platform == 'win32')", specifier = ">=0.2.0" },
     { name = "graft-core", marker = "extra == 'dev'", specifier = ">=0.2.0" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27" },
     { name = "mujoco", marker = "extra == 'sim'", specifier = ">=4.0" },
