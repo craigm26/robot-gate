@@ -309,7 +309,7 @@ def _scenes(
 
 def _move_text(m: Move) -> tuple[str, str]:
     if m.allowed:
-        return "ALLOW", ("moving now" if m.hardware else "allowed")
+        return "ALLOW", ("allowed · running" if m.hardware else "allowed")
     return (
         "DENY",
         f"{REASONS.get(m.reason or '', (m.reason or '').lower())} · servos did not move",

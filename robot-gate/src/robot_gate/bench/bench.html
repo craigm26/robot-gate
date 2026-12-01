@@ -382,7 +382,7 @@ const fmtM = v => (v >= 0 ? "+" : "") + (v * 1000).toFixed(0) + " mm";
 function detail(m) {
   if (!m.allowed) return why(m) + (m.status === "held" ? " · servos did not move" : "");
   if (m.margin_m !== undefined) return "margin " + fmtM(m.margin_m);
-  if (m.status === "moving") return m.moves_hardware ? "moving now" : "allowed";
+  if (m.status === "moving") return m.moves_hardware ? "allowed · running" : "allowed";
   return m.moves_hardware ? "moved " + (m.max_delta_steps ?? 0) + " encoder steps" : "allowed";
 }
 function timing(m) { return m.check_us === undefined ? "" : " · checked in " + (m.check_us < 1000 ? m.check_us.toFixed(0) + " µs" : (m.check_us / 1000).toFixed(1) + " ms"); }
