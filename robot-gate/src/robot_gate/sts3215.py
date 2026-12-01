@@ -63,9 +63,13 @@ BOB_JOINT_LIMITS_DEG: dict[str, tuple[float, float]] = {
     "shoulder_lift": (-75.0, 55.0),
     "elbow_flex": (-65.0, 85.0),
     "wrist_flex": (-75.0, 75.0),
-    "wrist_roll": (-90.0, 90.0),
+    "wrist_roll": (-170.0, 90.0),  # widened 2026-11-30 (Craig) so the wrist camera can face the gripper side
     "gripper": (-30.0, 15.0),
 }
+
+# Encoder steps kept away from the 0/4095 wrap, per joint (default 512..3584).
+# wrist_roll goes to 256 (about 22 deg from the wrap) so the wrist camera can face the gripper side.
+BOB_STEP_GUARD: dict[str, tuple[int, int]] = {"wrist_roll": (256, 3584)}
 
 GRIPPER_SERVO_ID = 6
 GRIPPER_CLOSE_STEPS = 1200
@@ -944,7 +948,8 @@ class HardenedSTS3215Bus:
         if sid == GRIPPER_SERVO_ID:
             clamped_steps = max(self.close_steps, min(self.open_steps, raw_steps))
         else:
-            clamped_steps = max(512, min(3584, raw_steps))
+            lo_steps, hi_steps = BOB_STEP_GUARD.get(joint_name, (512, 3584))
+            clamped_steps = max(lo_steps, min(hi_steps, raw_steps))
         return clamped_steps, round(clamped_deg, 2)
 
     def _send_verified_write(self, handle: Any, sid: int, jname: str, params: Sequence[int]) -> None:

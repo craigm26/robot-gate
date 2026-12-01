@@ -1,5 +1,47 @@
 # Changelog
 
+## [0.4.0] - 2026-11-30
+
+### Added
+
+- **Graft Bench (`robot-gate bench`).** A local web page that runs a robot, films
+  it from every connected camera and signs one record of the run. Try it with no
+  robot: `uvx robot-gate bench --open` runs a simulated arm whose six planned
+  moves are each checked by the swept-path kernel before they run; two are
+  denied on purpose and never run.
+  - **Cameras:** any browser that opens the page records its own camera
+    (laptop webcam on localhost; phones over self-signed HTTPS with `--lan`,
+    joined by scanning the QR code the bench prints and shows).
+    `--camera /dev/video0=Wrist camera@180` records a camera on the host with
+    ffmpeg; the optional `@90/180/270` turns its picture upright.
+  - **Real hardware:** `--check` and `--run` wrap your scripts (`{out}` is the
+    run folder) and `--pause-service` stops a `systemd --user` unit for the
+    run. When your script asks for a typed confirmation (`Type 'YES'`), the
+    page shows the question and forwards exactly what the person types; the
+    bench never answers for them. Stop sends Ctrl+C and is not an emergency
+    stop.
+  - **Script events:** scripts can call `robot_gate.bench.events.emit(...)`
+    (`cell`, `telemetry`, `move`, `move_done`, `summary`). The page then shows
+    the real cell, each move with its verdict as it is checked, servo telemetry
+    and counters, and the events go into the signed record. The SO-ARM101 bench
+    suite emits them.
+  - **Signed record:** each run writes `bench-record.json` (Ed25519 over RFC
+    8785 canonical JSON, SHA-256 of every file in the run folder).
+    `robot-gate bench --verify DIR` re-checks it offline; `--trusted-key` pins
+    the signer.
+  - **Video:** `robot-gate bench --video DIR` turns a run into a wide
+    (1920x1080) and a vertical (1080x1920) video with overlays timed from the
+    signed record, the second camera as an inset, opening and closing cards
+    (`--story none` to drop the story), and stills. Output goes to `DIR-media/`
+    so the run folder still verifies. Needs ffmpeg.
+- New dependency: `segno` (pure Python QR codes, BSD-3).
+
+### Changed
+
+- SO-ARM101 (Bob) wrist roll may go to -170 deg (was -90), with a per-joint
+  encoder guard of 256 steps from the wrap for that joint only
+  (`BOB_STEP_GUARD`); every other joint keeps 512..3584.
+
 ## [0.3.2] - 2026-11-30
 
 ### Changed

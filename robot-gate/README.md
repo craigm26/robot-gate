@@ -8,6 +8,20 @@ Every time anything on a robot changes (`ROBOT.md` bounds, a skill/policy, an en
 
 ---
 
+## Graft Bench: run it, film it, sign it (`robot-gate bench`)
+
+```bash
+uvx robot-gate bench --open
+```
+
+A web page that runs a robot, films it from every camera you connect (laptop webcam, phones with `--lan`, or `--camera /dev/video0`), and signs one record of what happened. With no `--run` it is a demo: a simulated desk arm makes six planned moves, each checked by the swept-path kernel before it runs, and the two that break the cell's limits are denied and never run. Nothing talks to hardware.
+
+![Graft Bench running the demo](https://raw.githubusercontent.com/craigm26/robot-gate/main/docs/graft-bench.png)
+
+The run folder holds `bench-record.json`: every move and verdict, every camera recording and every file the run wrote, each with its SHA-256, signed with Ed25519 over RFC 8785 canonical JSON. `robot-gate bench --verify <folder>` re-checks it offline; `--trusted-key` pins the signer. For real hardware, `--check` and `--run` wrap your scripts (`{out}` is the run folder), `--pause-service` stops a `systemd --user` unit for the run, and a typed confirmation your script asks for (`Type 'YES'`) is shown on the page and forwarded exactly as typed. Stop on the page sends Ctrl+C to your script; it is not an emergency stop.
+
+---
+
 ## `<10s` Zero-ROS-Install Demo (`robot-gate demo --ros2`)
 
 Run the full ROS 2 & compliance pre-flight verification in one command, **zero ROS 2 or robot hardware required**:
