@@ -24,6 +24,13 @@ from typing import Any, Mapping, Sequence
 
 from .bounded_bridge import box_signed_distance_inside, graft_core_version, rust_kernel_active, sha256_canonical
 
+try:
+    import graft_core as _graft_core  # type: ignore[import-not-found]
+except Exception:  # noqa: BLE001
+    _graft_core = None
+
+_RUST_CHECK_ANNEX_M = getattr(_graft_core, "check_annex_m_contact", None) if _graft_core is not None else None
+
 GRAVITY_MPS2 = 9.81
 
 SUPPORTED_END_EFFECTOR_FAMILIES: frozenset[str] = frozenset(
@@ -2060,6 +2067,7 @@ class CollaborativeContactVerdict:
         "Deterministic software pre-flight check claiming 0 PL/SIL credit. Physical power and force "
         "limiting (PFL) validation with calibrated biofidelic measuring equipment remains mandatory."
     )
+    engine: str = "python:annex_m"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -2071,6 +2079,7 @@ def check_collaborative_contact_limits(
     force_n: float,
     pressure_n_cm2: float | None = None,
     contact_mode: str = "quasi_static",
+    force_python: bool = False,
 ) -> CollaborativeContactVerdict:
     """Evaluate force/pressure against ISO 10218-2:2025 Annex M 29-body-region reference limits (fail-closed)."""
     mode = str(contact_mode).strip().lower()
@@ -2085,6 +2094,36 @@ def check_collaborative_contact_limits(
             max_pressure_n_cm2=None,
             reasons=[f"INVALID_CONTACT_MODE: '{contact_mode}' must be 'quasi_static' or 'transient' (fail-closed)"],
         )
+
+    # Optional native Rust hot-path (`graft_core.check_annex_m_contact`) with clean pure-Python fallback.
+    if not force_python and _RUST_CHECK_ANNEX_M is not None:
+        rust_force = float(force_n) if isinstance(force_n, (int, float)) and not isinstance(force_n, bool) else float("nan")
+        if pressure_n_cm2 is None:
+            rust_pressure: float | None = None
+        elif isinstance(pressure_n_cm2, (int, float)) and not isinstance(pressure_n_cm2, bool):
+            rust_pressure = float(pressure_n_cm2)
+        else:
+            rust_pressure = float("nan")
+        rv = _RUST_CHECK_ANNEX_M(str(body_region), rust_force, rust_pressure, mode == "transient")
+        safe_force = float(force_n) if _is_finite_number(force_n) and float(force_n) >= 0.0 else 0.0
+        safe_pressure = (
+            float(pressure_n_cm2)
+            if (pressure_n_cm2 is not None and _is_finite_number(pressure_n_cm2) and float(pressure_n_cm2) >= 0.0)
+            else None
+        )
+        return CollaborativeContactVerdict(
+            allowed=bool(rv["allowed"]),
+            body_region=str(rv["body_region"]),
+            contact_mode=mode,
+            force_n=safe_force,
+            max_force_n=float(rv["max_force_n"]) if rv.get("max_force_n") is not None else None,
+            pressure_n_cm2=safe_pressure,
+            max_pressure_n_cm2=float(rv["max_pressure_n_cm2"]) if rv.get("max_pressure_n_cm2") is not None else None,
+            reasons=[str(r) for r in (rv.get("reasons") or [])],
+            software_pl_sil_credit=0,
+            engine=f"rust:graft_core:{graft_core_version() or 'unknown'}",
+        )
+
     if not _is_finite_number(force_n) or float(force_n) < 0.0:
         return CollaborativeContactVerdict(
             allowed=False,

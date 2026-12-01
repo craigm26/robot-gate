@@ -26,7 +26,14 @@ from pathlib import Path
 from typing import Any
 
 from . import SAFETY_BOUNDARY_STATEMENT
-from .bounded_bridge import canonical_json_bytes
+from .bounded_bridge import canonical_json_bytes, graft_core_version
+
+try:
+    import graft_core as _graft_core  # type: ignore[import-not-found]
+except Exception:  # noqa: BLE001
+    _graft_core = None
+
+_RUST_CHECK_SPOC = getattr(_graft_core, "check_spoc_authority", None) if _graft_core is not None else None
 
 SPOC_LEASE_REL_PATH = ".robot-gate/spoc_lease.json"
 SPOC_SCHEMA_VERSION = "0.1-draft"
@@ -38,6 +45,7 @@ VALID_SPOC_HOLDERS: frozenset[str] = frozenset(
         "local_operator",
         "ai_planner",
         "mcp_client",
+        "ros2_node",
         "ros2_bridge",
     }
 )
@@ -61,6 +69,7 @@ class SpocCheckResult:
     reason: str
     lease_sha256: str | None = None
     software_pl_sil_credit: int = 0
+    engine: str = "python:spoc"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -160,11 +169,61 @@ def load_spoc_lease(workspace_root: Path | str) -> tuple[dict[str, Any] | None, 
     return raw, None
 
 
+def _evaluate_spoc_rule(
+    active_holder: str | None,
+    norm_req: str,
+    *,
+    force_python: bool = False,
+) -> tuple[bool, str | None, str, str]:
+    """Evaluate pure SPOC authority rule via Rust `graft_core.check_spoc_authority` or Python fallback."""
+    if not force_python and _RUST_CHECK_SPOC is not None:
+        rv = _RUST_CHECK_SPOC(active_holder, norm_req)
+        return (
+            bool(rv["allowed"]),
+            str(rv["active_holder"]) if rv.get("active_holder") is not None else None,
+            str(rv["reason"]),
+            f"rust:graft_core:{graft_core_version() or 'unknown'}",
+        )
+
+    if not norm_req or norm_req not in VALID_SPOC_HOLDERS:
+        return (
+            False,
+            active_holder,
+            f"UNKNOWN_SPOC_REQUESTER: '{norm_req}' is not a recognized SPOC actor (fail-closed)",
+            "python:spoc",
+        )
+    if active_holder is None:
+        return True, None, "No exclusive SPOC lease active", "python:spoc"
+    if active_holder not in VALID_SPOC_HOLDERS:
+        return (
+            False,
+            active_holder,
+            f"UNKNOWN_SPOC_HOLDER: '{active_holder}' is not a recognized SPOC holder (fail-closed)",
+            "python:spoc",
+        )
+    if active_holder in EXCLUSIVE_HARDWARE_HOLDERS and norm_req != active_holder:
+        return (
+            False,
+            active_holder,
+            f"SPOC_EXCLUSIVE_LOCK: '{active_holder}' holds exclusive Single Point of Control authority; '{norm_req}' denied until released",
+            "python:spoc",
+        )
+    if active_holder != norm_req:
+        return (
+            False,
+            active_holder,
+            f"SPOC_CONFLICT: '{active_holder}' holds active control lease; '{norm_req}' denied",
+            "python:spoc",
+        )
+    return True, active_holder, f"SPOC authority held by '{active_holder}'", "python:spoc"
+
+
 def check_spoc_authority(
     workspace_root: Path | str,
     *,
     requester: str = "ai_planner",
     now_epoch: float | None = None,
+    force_python: bool = False,
 ) -> SpocCheckResult:
     """Check whether `requester` is permitted to run under the cell's active SPOC authority lease."""
     norm_req = str(requester).strip().lower()
@@ -179,75 +238,53 @@ def check_spoc_authority(
             expired=False,
             reason=f"SPOC_INTEGRITY_ERROR: {err}",
         )
-    if doc is None:
-        return SpocCheckResult(
-            allowed=True,
-            requester=norm_req,
-            active_holder=None,
-            lease_present=False,
-            expired=False,
-            reason="No exclusive SPOC lease active",
-        )
 
-    status = str(doc.get("status") or "").lower()
-    holder = str(doc.get("holder") or "").lower() or None
-    lease_sha = str(doc.get("lease_sha256") or "")
-    if status == "released" or holder is None:
-        return SpocCheckResult(
-            allowed=True,
-            requester=norm_req,
-            active_holder=None,
-            lease_present=True,
-            expired=False,
-            reason="SPOC lease is released",
-            lease_sha256=lease_sha,
-        )
+    lease_present = doc is not None
+    lease_sha: str | None = None
+    expired = False
+    active_holder: str | None = None
+    status_reason_override: str | None = None
 
-    exp_epoch = float(doc.get("expires_epoch_s") or 0.0)
-    if exp_epoch > 0.0 and now > exp_epoch:
-        return SpocCheckResult(
-            allowed=True,
-            requester=norm_req,
-            active_holder=None,
-            lease_present=True,
-            expired=True,
-            reason=f"Prior SPOC lease for '{holder}' expired",
-            lease_sha256=lease_sha,
-        )
+    if doc is not None:
+        status = str(doc.get("status") or "").lower()
+        holder = str(doc.get("holder") or "").strip().lower() or None
+        lease_sha = str(doc.get("lease_sha256") or "")
+        exp_epoch = float(doc.get("expires_epoch_s") or 0.0)
+        if status == "released" or holder is None:
+            status_reason_override = "SPOC lease is released"
+        elif exp_epoch > 0.0 and now > exp_epoch:
+            expired = True
+            status_reason_override = f"Prior SPOC lease for '{holder}' expired"
+        else:
+            active_holder = holder
 
-    if holder in EXCLUSIVE_HARDWARE_HOLDERS and norm_req != holder:
-        return SpocCheckResult(
-            allowed=False,
-            requester=norm_req,
-            active_holder=holder,
-            lease_present=True,
-            expired=False,
-            reason=(
-                f"SPOC_EXCLUSIVE_LOCK: '{holder}' holds active Single Point of Control authority "
-                f"(actor={doc.get('actor')}); '{norm_req}' commands denied until released"
-            ),
-            lease_sha256=lease_sha,
-        )
-
-    if holder != norm_req:
-        return SpocCheckResult(
-            allowed=False,
-            requester=norm_req,
-            active_holder=holder,
-            lease_present=True,
-            expired=False,
-            reason=f"SPOC_CONFLICT: '{holder}' holds active control lease; '{norm_req}' denied",
-            lease_sha256=lease_sha,
+    allowed, evaluated_holder, reason, engine = _evaluate_spoc_rule(
+        active_holder, norm_req, force_python=force_python
+    )
+    if allowed and status_reason_override is not None:
+        reason = status_reason_override
+    elif (
+        not allowed
+        and doc is not None
+        and active_holder is not None
+        and active_holder in EXCLUSIVE_HARDWARE_HOLDERS
+        and norm_req != active_holder
+        and doc.get("actor")
+    ):
+        reason = (
+            f"SPOC_EXCLUSIVE_LOCK: '{active_holder}' holds active Single Point of Control authority "
+            f"(actor={doc.get('actor')}); '{norm_req}' commands denied until released"
         )
 
     return SpocCheckResult(
-        allowed=True,
+        allowed=allowed,
         requester=norm_req,
-        active_holder=holder,
-        lease_present=True,
-        expired=False,
-        reason=f"SPOC authority held by '{holder}'",
+        active_holder=evaluated_holder,
+        lease_present=lease_present,
+        expired=expired,
+        reason=reason,
         lease_sha256=lease_sha,
+        engine=engine,
     )
 
 

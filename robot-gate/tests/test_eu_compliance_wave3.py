@@ -271,8 +271,6 @@ def test_mcp_server_exposes_all_7_new_eu_tools_preserving_existing_15(tmp_path: 
 
 def _find_graft_verify_bin() -> Path | None:
     candidates = (
-        Path("/home/craigm26/projects/robot-gate-wt-rust/graft-verify/target/release/graft-verify"),
-        Path("/home/craigm26/projects/robot-gate-wt-rust/graft-verify/target/debug/graft-verify"),
         Path(__file__).resolve().parents[2] / "graft-verify" / "target" / "release" / "graft-verify",
         Path(__file__).resolve().parents[2] / "graft-verify" / "target" / "debug" / "graft-verify",
     )
@@ -338,3 +336,100 @@ def test_ai_card_captures_per_approver_change_check_and_rust_cross_verifies_pack
     assert rust_res["files_verified"] >= 29
     assert rust_res["change_chain"]["chain_valid"] is True
     assert rust_res["hardware_safety_boundary"]["zero_pl_sil_credit"] is True
+
+
+# ---------------------------------------------------------------- 6. Python <-> Rust Hot-Path Parity (Annex M + SPOC)
+
+
+def test_python_rust_parity_annex_m_all_29_regions_and_spoc_states(tmp_path: Path) -> None:
+    import graft_core  # type: ignore[import-not-found]
+    from robot_gate.mechanics import ISO_10218_2_2025_ANNEX_M_LIMITS, check_collaborative_contact_limits
+    from robot_gate.spoc import VALID_SPOC_HOLDERS, check_spoc_authority, release_spoc_lease
+
+    assert hasattr(graft_core, "check_annex_m_contact")
+    assert hasattr(graft_core, "list_annex_m_regions")
+    assert hasattr(graft_core, "check_spoc_authority")
+
+    # 1. Exact 29-region Annex M table parity
+    rust_regions = {r["region_id"]: r for r in graft_core.list_annex_m_regions()}
+    assert len(rust_regions) == 29
+    assert set(rust_regions.keys()) == set(ISO_10218_2_2025_ANNEX_M_LIMITS.keys())
+
+    for rid, spec in ISO_10218_2_2025_ANNEX_M_LIMITS.items():
+        rr = rust_regions[rid]
+        assert rr["quasi_static_force_n"] == spec.quasi_static_force_n
+        assert rr["quasi_static_pressure_n_cm2"] == spec.quasi_static_pressure_n_cm2
+        assert rr["transient_force_n"] == spec.transient_force_n
+        assert rr["transient_pressure_n_cm2"] == spec.transient_pressure_n_cm2
+
+        cases: list[tuple[float, float | None, str]] = [
+            (spec.quasi_static_force_n, spec.quasi_static_pressure_n_cm2, "quasi_static"),
+            (spec.quasi_static_force_n + 0.1, spec.quasi_static_pressure_n_cm2, "quasi_static"),
+            (spec.quasi_static_force_n, spec.quasi_static_pressure_n_cm2 + 0.1, "quasi_static"),
+            (10.0, 10.0, "transient"),
+        ]
+        if spec.transient_force_n is not None and spec.transient_pressure_n_cm2 is not None:
+            cases.append((spec.transient_force_n, spec.transient_pressure_n_cm2, "transient"))
+            cases.append((spec.transient_force_n + 0.5, spec.transient_pressure_n_cm2, "transient"))
+
+        for force_n, pressure, mode in cases:
+            v_rust = check_collaborative_contact_limits(
+                rid, force_n=force_n, pressure_n_cm2=pressure, contact_mode=mode, force_python=False
+            )
+            v_py = check_collaborative_contact_limits(
+                rid, force_n=force_n, pressure_n_cm2=pressure, contact_mode=mode, force_python=True
+            )
+            assert v_rust.engine.startswith("rust:graft_core:")
+            assert v_py.engine == "python:annex_m"
+            assert v_rust.allowed == v_py.allowed, f"mismatch for {rid} {mode} F={force_n} P={pressure}"
+            assert v_rust.body_region == v_py.body_region
+            assert v_rust.max_force_n == v_py.max_force_n
+            assert v_rust.max_pressure_n_cm2 == v_py.max_pressure_n_cm2
+            assert v_rust.software_pl_sil_credit == 0 and v_py.software_pl_sil_credit == 0
+
+    # Fail-closed edge cases (unknown region, negative force, NaN)
+    for bad_region, bad_f, bad_p in (
+        ("robot_antenna", 10.0, 10.0),
+        ("chest", -1.0, 50.0),
+        ("chest", float("nan"), 50.0),
+        ("chest", 50.0, float("inf")),
+    ):
+        vr = check_collaborative_contact_limits(bad_region, force_n=bad_f, pressure_n_cm2=bad_p, force_python=False)
+        vp = check_collaborative_contact_limits(bad_region, force_n=bad_f, pressure_n_cm2=bad_p, force_python=True)
+        assert vr.allowed is False and vp.allowed is False
+
+    # 2. Exact SPOC parity across all 7 valid actors + unknown requester + released/expired states
+    requesters = sorted(VALID_SPOC_HOLDERS) + ["rogue_actor", ""]
+
+    # State A: no lease file
+    for req in requesters:
+        sr = check_spoc_authority(tmp_path, requester=req, force_python=False)
+        sp = check_spoc_authority(tmp_path, requester=req, force_python=True)
+        assert sr.engine.startswith("rust:graft_core:")
+        assert sp.engine == "python:spoc"
+        assert sr.allowed == sp.allowed, f"no-lease SPOC mismatch for {req}"
+        assert sr.active_holder == sp.active_holder
+
+    # State B: active lease for every valid holder
+    for holder in sorted(VALID_SPOC_HOLDERS):
+        claim_spoc_lease(tmp_path, holder, actor="role:test_op", ttl_s=600, now_epoch=1000.0)
+        for req in requesters:
+            sr = check_spoc_authority(tmp_path, requester=req, now_epoch=1010.0, force_python=False)
+            sp = check_spoc_authority(tmp_path, requester=req, now_epoch=1010.0, force_python=True)
+            assert sr.engine.startswith("rust:graft_core:")
+            assert sp.engine == "python:spoc"
+            assert sr.allowed == sp.allowed, f"active-lease SPOC mismatch holder={holder} req={req}"
+            assert sr.active_holder == sp.active_holder
+
+    # State C: expired lease
+    for req in requesters:
+        sr = check_spoc_authority(tmp_path, requester=req, now_epoch=5000.0, force_python=False)
+        sp = check_spoc_authority(tmp_path, requester=req, now_epoch=5000.0, force_python=True)
+        assert sr.allowed == sp.allowed and sr.expired is True and sp.expired is True
+
+    # State D: released lease
+    release_spoc_lease(tmp_path, actor="role:test_op", now_epoch=5010.0)
+    for req in requesters:
+        sr = check_spoc_authority(tmp_path, requester=req, now_epoch=5020.0, force_python=False)
+        sp = check_spoc_authority(tmp_path, requester=req, now_epoch=5020.0, force_python=True)
+        assert sr.allowed == sp.allowed and sr.active_holder is None and sp.active_holder is None
