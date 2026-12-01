@@ -1433,7 +1433,7 @@ requires-dist = [
     { name = "pydantic", marker = "extra == 'server'", specifier = ">=2.6" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pyyaml", specifier = ">=6.0" },
-    { name = "robot-md-gateway", marker = "extra == 'gateway'", specifier = ">=0.5.0a9" },
+    { name = "robot-md-gateway", marker = "extra == 'gateway'", specifier = ">=0.5.0a11" },
     { name = "segno", specifier = ">=1.6" },
     { name = "so-arm101-actuator", marker = "extra == 'so-arm101'", specifier = ">=0.3.0" },
     { name = "uvicorn", marker = "extra == 'dev'", specifier = ">=0.27" },
@@ -1443,21 +1443,22 @@ provides-extras = ["server", "gateway", "so-arm101", "sim", "dev"]
 
 [[package]]
 name = "robot-md-gateway"
-version = "0.5.0a9"
+version = "0.5.0a12"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "claude-agent-sdk" },
     { name = "cryptography" },
     { name = "fastapi" },
+    { name = "graft-core", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')" },
     { name = "jsonschema" },
     { name = "pydantic" },
     { name = "python-frontmatter" },
     { name = "rcan" },
     { name = "uvicorn", extra = ["standard"] },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/6f/b2/3be398dd288d340e164f516c6504905ad2639d753ed90fe16e5f017b033a/robot_md_gateway-0.5.0a9.tar.gz", hash = "sha256:f16fc0cb183b25005a7aba1b96bf5cbfa82fc928b90f50a54c5507d7affcf3d4", size = 250714, upload-time = "2026-10-10T01:28:34.967Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/03/99/ee0a0bdbdb050a95aeb075cc00635911d426370b0ccc1f7d38030fa09be8/robot_md_gateway-0.5.0a12.tar.gz", hash = "sha256:53522f866e0ec0ff67b1846ac095aee781d7ee3ba04d207ae65a2cb0e60c53b8", size = 376209, upload-time = "2026-12-01T00:36:47.973Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/77/c5/94ada5dde8e2e3cd24709dc97e0053083266eaa792f01deb57abefa95358/robot_md_gateway-0.5.0a9-py3-none-any.whl", hash = "sha256:9224c3193bcf8510b2e2109f79d687d37832918b911d82e90b86149951a90b5a", size = 89215, upload-time = "2026-10-10T01:28:33.145Z" },
+    { url = "https://files.pythonhosted.org/packages/8e/23/bee1a90fde5d0efcef9c67928ce3abbf63939a47ff529f516a3006386f41/robot_md_gateway-0.5.0a12-py3-none-any.whl", hash = "sha256:c052b55ce8db4c1090c21264881d6f880a7658c9b2dd508acc0ab15a67a7c1d4", size = 135568, upload-time = "2026-12-01T00:36:46.449Z" },
 ]
 
 [[package]]
