@@ -636,6 +636,26 @@ def story(
     """(opening cards, closing cards) with their durations in seconds."""
     if kind == "none":
         return [({"kind": "title"}, 3.0)], [({"kind": "end"}, 5.0)]
+    if kind == "eu":
+        opening, closing = story(meta, "graft")
+        opening[1] = (
+            {
+                "kind": "statement",
+                "eyebrow": "EU MACHINERY REGULATION 2023/1230",
+                "headline": "From 20 January 2027, it applies across the EU.",
+                "body": "It covers machinery with self-evolving behaviour and changes that substantially modify "
+                "a machine. Graft keeps signed records of what a robot may do, what ran and what changed.",
+            },
+            6.0,
+        )
+        spec = dict(closing[-1][0])
+        spec["footer"] = "graftrobotics.ai/eu  ·  support@graftrobotics.ai"
+        spec["fine"] = (
+            "Evidence for your technical file, not a conformity assessment. 0 PL/SIL credit; "
+            "it runs alongside a hardwired emergency stop."
+        )
+        closing[-1] = (spec, closing[-1][1])
+        return opening, closing
     live = "simulated" if meta["badge"] == "SIMULATED" else "live"
     opening = [
         ({"kind": "brand"}, 3.5),
@@ -717,12 +737,12 @@ def statement(f: Fonts, size: tuple[int, int], spec: dict[str, Any]) -> Any:
         d.text((cx, y), line, font=bf, fill=INK_SOFT)
         y += 60 * s
     if spec.get("footer"):
-        d.text(
-            (cx, H - (250 if W > H else 330) * s),
-            spec["footer"],
-            font=f.get(int(46 * s), 800),
-            fill=INK,
-        )
+        ff_ = f.get(int(46 * s), 800)
+        flines = _wrap(d, spec["footer"].replace("  ·  ", " · "), ff_, width)
+        fy = H - (250 if W > H else 330) * s - (len(flines) - 1) * 60 * s
+        for line in flines:
+            d.text((cx, fy), line, font=ff_, fill=INK)
+            fy += 60 * s
     if spec.get("fine"):
         ff = f.get(int(26 * s), 500)
         for i, line in enumerate(_wrap(d, spec["fine"], ff, width)):
