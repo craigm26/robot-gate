@@ -3,10 +3,14 @@
 //! Compiles both as a native Rust library (used by `graft-watchdog`) and as a
 //! zero-overhead Python extension module via PyO3 + maturin (`--features python`).
 
+pub mod annex_m;
 pub mod kernel;
+pub mod spoc;
 
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
+use pyo3::types::PyDict;
 
 #[cfg(feature = "python")]
 #[pyfunction]
@@ -67,6 +71,70 @@ fn build_voxel_mesh_obj(
 }
 
 #[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (body_region, force_n, pressure_n_cm2=None, transient=false))]
+fn check_annex_m_contact<'py>(
+    py: Python<'py>,
+    body_region: &str,
+    force_n: f64,
+    pressure_n_cm2: Option<f64>,
+    transient: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let v = annex_m::check_annex_m_contact(body_region, force_n, pressure_n_cm2, transient);
+    let d = PyDict::new(py);
+    d.set_item("allowed", v.allowed)?;
+    d.set_item("body_region", v.body_region)?;
+    d.set_item("body_area", v.body_area)?;
+    d.set_item("transient", v.transient)?;
+    d.set_item("force_n", v.force_n)?;
+    d.set_item("max_force_n", v.max_force_n)?;
+    d.set_item("force_margin_n", v.force_margin_n)?;
+    d.set_item("pressure_n_cm2", v.pressure_n_cm2)?;
+    d.set_item("max_pressure_n_cm2", v.max_pressure_n_cm2)?;
+    d.set_item("pressure_margin_n_cm2", v.pressure_margin_n_cm2)?;
+    d.set_item("reasons", v.reasons)?;
+    d.set_item("zero_pl_sil_credit", v.zero_pl_sil_credit)?;
+    d.set_item("disclaimer", v.disclaimer)?;
+    Ok(d)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn list_annex_m_regions<'py>(py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    let mut out = Vec::with_capacity(annex_m::ANNEX_M_REGIONS.len());
+    for r in annex_m::list_annex_m_regions() {
+        let d = PyDict::new(py);
+        d.set_item("region_id", r.region_id)?;
+        d.set_item("body_area", r.body_area)?;
+        d.set_item("quasi_static_pressure_n_cm2", r.quasi_static_pressure_n_cm2)?;
+        d.set_item("quasi_static_force_n", r.quasi_static_force_n)?;
+        d.set_item("transient_pressure_n_cm2", r.transient_pressure_n_cm2)?;
+        d.set_item("transient_force_n", r.transient_force_n)?;
+        out.push(d);
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (active_holder=None, requester="ai_planner"))]
+fn check_spoc_authority<'py>(
+    py: Python<'py>,
+    active_holder: Option<&str>,
+    requester: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let v = spoc::check_spoc_authority(active_holder, requester);
+    let d = PyDict::new(py);
+    d.set_item("allowed", v.allowed)?;
+    d.set_item("active_holder", v.active_holder)?;
+    d.set_item("requester", v.requester)?;
+    d.set_item("reason", v.reason)?;
+    d.set_item("zero_pl_sil_credit", v.zero_pl_sil_credit)?;
+    d.set_item("disclaimer", v.disclaimer)?;
+    Ok(d)
+}
+
+#[cfg(feature = "python")]
 #[pymodule]
 fn graft_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
@@ -74,6 +142,9 @@ fn graft_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(box_signed_distance, m)?)?;
     m.add_function(wrap_pyfunction!(check_swept_path, m)?)?;
     m.add_function(wrap_pyfunction!(build_voxel_mesh_obj, m)?)?;
+    m.add_function(wrap_pyfunction!(check_annex_m_contact, m)?)?;
+    m.add_function(wrap_pyfunction!(list_annex_m_regions, m)?)?;
+    m.add_function(wrap_pyfunction!(check_spoc_authority, m)?)?;
     Ok(())
 }
 
@@ -225,5 +296,149 @@ mod tests {
         assert!(!v_ws.allowed);
         assert_eq!(v_ws.violator.as_deref(), Some("WORKSPACE_BOUNDARY"));
         assert!((v_ws.min_margin_m - (-0.2)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_annex_m_all_29_regions_quasi_static_and_transient_boundaries() {
+        use super::annex_m::{check_annex_m_contact, list_annex_m_regions};
+        use std::collections::HashSet;
+
+        let regions = list_annex_m_regions();
+        assert_eq!(regions.len(), 29, "EN ISO 10218-2:2025 Annex M must contain all 29 regions");
+
+        let mut seen = HashSet::new();
+        for r in regions {
+            assert!(seen.insert(r.region_id), "duplicate region_id {}", r.region_id);
+
+            // Quasi-static exact boundary: allowed with margin 0.0
+            let qs_ok = check_annex_m_contact(
+                r.region_id,
+                r.quasi_static_force_n,
+                Some(r.quasi_static_pressure_n_cm2),
+                false,
+            );
+            assert!(qs_ok.allowed, "quasi-static exact limit should pass for {}", r.region_id);
+            assert_eq!(qs_ok.force_margin_n, Some(0.0));
+            assert_eq!(qs_ok.pressure_margin_n_cm2, Some(0.0));
+            assert!(qs_ok.zero_pl_sil_credit);
+            assert!(!qs_ok.disclaimer.contains('\u{2014}'));
+
+            // Quasi-static force exceeded -> denied
+            let qs_over_f = check_annex_m_contact(
+                r.region_id,
+                r.quasi_static_force_n + 0.1,
+                Some(r.quasi_static_pressure_n_cm2),
+                false,
+            );
+            assert!(!qs_over_f.allowed, "force over limit must deny for {}", r.region_id);
+            assert!(qs_over_f.reasons.iter().any(|m| m.starts_with("FORCE_LIMIT_EXCEEDED")));
+            assert!(qs_over_f.force_margin_n.unwrap() < 0.0);
+
+            // Quasi-static pressure exceeded -> denied
+            let qs_over_p = check_annex_m_contact(
+                r.region_id,
+                r.quasi_static_force_n,
+                Some(r.quasi_static_pressure_n_cm2 + 0.1),
+                false,
+            );
+            assert!(!qs_over_p.allowed, "pressure over limit must deny for {}", r.region_id);
+            assert!(qs_over_p.reasons.iter().any(|m| m.starts_with("PRESSURE_LIMIT_EXCEEDED")));
+
+            // Transient checks: skull/forehead/face/neck_larynx must deny transient contact;
+            // all other 26 regions have 2x transient limits.
+            match (r.transient_force_n, r.transient_pressure_n_cm2) {
+                (None, None) => {
+                    assert!(
+                        matches!(r.region_id, "skull_forehead" | "face" | "neck_larynx"),
+                        "unexpected transient prohibition on {}",
+                        r.region_id
+                    );
+                    let tr_denied = check_annex_m_contact(r.region_id, 1.0, Some(1.0), true);
+                    assert!(!tr_denied.allowed);
+                    assert!(tr_denied
+                        .reasons
+                        .iter()
+                        .any(|m| m.starts_with("TRANSIENT_CONTACT_PROHIBITED")));
+                }
+                (Some(tf), Some(tp)) => {
+                    assert!((tf - 2.0 * r.quasi_static_force_n).abs() < 1e-9);
+                    assert!((tp - 2.0 * r.quasi_static_pressure_n_cm2).abs() < 1e-9);
+                    let tr_ok = check_annex_m_contact(r.region_id, tf, Some(tp), true);
+                    assert!(tr_ok.allowed, "transient exact limit should pass for {}", r.region_id);
+                    let tr_over = check_annex_m_contact(r.region_id, tf + 1.0, Some(tp), true);
+                    assert!(!tr_over.allowed, "transient over limit must deny for {}", r.region_id);
+                }
+                _ => panic!("inconsistent transient tuple for {}", r.region_id),
+            }
+        }
+    }
+
+    #[test]
+    fn test_annex_m_unknown_region_and_non_finite_fail_closed() {
+        use super::annex_m::check_annex_m_contact;
+
+        let unk = check_annex_m_contact("robot_antenna", 10.0, Some(10.0), false);
+        assert!(!unk.allowed);
+        assert!(unk.reasons[0].starts_with("UNKNOWN_BODY_REGION"));
+        assert!(unk.zero_pl_sil_credit);
+
+        let nan_f = check_annex_m_contact("chest", f64::NAN, Some(50.0), false);
+        assert!(!nan_f.allowed);
+        assert!(nan_f.reasons[0].starts_with("INVALID_FORCE"));
+
+        let neg_f = check_annex_m_contact("chest", -1.0, Some(50.0), false);
+        assert!(!neg_f.allowed);
+        assert!(neg_f.reasons[0].starts_with("INVALID_FORCE"));
+
+        let inf_p = check_annex_m_contact("chest", 50.0, Some(f64::INFINITY), false);
+        assert!(!inf_p.allowed);
+        assert!(inf_p.reasons[0].starts_with("INVALID_PRESSURE"));
+
+        // Case-insensitive lookup works
+        let upper = check_annex_m_contact("  CHEST ", 100.0, None, false);
+        assert!(upper.allowed);
+        assert_eq!(upper.body_region, "chest");
+        assert_eq!(upper.force_margin_n, Some(40.0));
+    }
+
+    #[test]
+    fn test_spoc_authority_matrix_fail_closed() {
+        use super::spoc::check_spoc_authority;
+
+        // Exclusive hardware holders deny all software requesters
+        for holder in ["teach_pendant", "safety_plc", "local_operator"] {
+            for req in ["ai_planner", "mcp_client", "ros2_node", "ros2_bridge"] {
+                let v = check_spoc_authority(Some(holder), req);
+                assert!(!v.allowed, "{holder} must deny {req}");
+                assert!(v.reason.starts_with("SPOC_EXCLUSIVE_LOCK"), "{}", v.reason);
+                assert!(v.zero_pl_sil_credit);
+                assert!(!v.disclaimer.contains('\u{2014}'));
+            }
+            // Holder itself is allowed
+            let self_ok = check_spoc_authority(Some(holder), holder);
+            assert!(self_ok.allowed, "{holder} must allow itself");
+        }
+
+        // No active holder / released allows valid software requesters
+        for req in ["ai_planner", "mcp_client", "ros2_node", "ros2_bridge"] {
+            assert!(check_spoc_authority(None, req).allowed);
+            assert!(check_spoc_authority(Some("released"), req).allowed);
+            assert!(check_spoc_authority(Some("  "), req).allowed);
+            assert!(check_spoc_authority(Some(req), req).allowed);
+        }
+
+        // Cross-software lease conflict denied
+        let conflict = check_spoc_authority(Some("mcp_client"), "ai_planner");
+        assert!(!conflict.allowed);
+        assert!(conflict.reason.starts_with("SPOC_CONFLICT"));
+
+        // Unknown holder or unknown requester fails closed
+        let bad_req = check_spoc_authority(None, "rogue_agent");
+        assert!(!bad_req.allowed);
+        assert!(bad_req.reason.starts_with("UNKNOWN_SPOC_REQUESTER"));
+
+        let bad_holder = check_spoc_authority(Some("unknown_plc"), "ai_planner");
+        assert!(!bad_holder.allowed);
+        assert!(bad_holder.reason.starts_with("UNKNOWN_SPOC_HOLDER"));
     }
 }
