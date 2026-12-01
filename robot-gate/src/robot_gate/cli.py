@@ -4163,8 +4163,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--video-out", default=None, metavar="DIR", help="With --video: output folder (default DIR-media)")
     p_bench.add_argument("--formats", default="wide,vertical", help="With --video: wide, vertical or both")
     p_bench.add_argument("--main-camera", default=None, help="With --video: camera id to use as the main picture")
-    p_bench.add_argument("--story", default="graft", choices=["graft", "none"],
-                         help="With --video: graft adds the opening and closing story cards; none keeps title and end only")
+    p_bench.add_argument("--story", default="graft", choices=["graft", "eu", "none"],
+                         help="With --video: graft adds the opening and closing story cards (eu: EU Machinery Regulation framing); none keeps title and end only")
     p_bench.add_argument("--trusted-key", default=None, help="With --verify: public key (PEM) the record must be signed with")
     p_bench.set_defaults(func=_cmd_bench)
 
