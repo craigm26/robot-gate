@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_VAULT_URL = "https://graftrobotics.ai/api/vault/receipts"
+DEFAULT_VAULT_CHANGES_URL = "https://graftrobotics.ai/api/vault/changes"
 DEFAULT_COMPLIANCE_STANDARD = "ISO-10218:2025,EU-2023/1230"
 MAX_VAULT_PAYLOAD_BYTES = 128 * 1024  # 128 KB server cap
 _USER_AGENT = "robot-gate-vault-client/0.2"
@@ -667,3 +668,313 @@ def fetch_vault_status(
         receipts=receipts,
         alerts=alerts,
     )
+
+
+@dataclass(frozen=True)
+class VaultChangePushResult:
+    ok: bool
+    status: str  # "pushed" | "deduplicated" | "offline" | "error"
+    offline: bool = False
+    http_status: int | None = None
+    change_id: str | None = None
+    seq: int | None = None
+    verdict: str | None = None
+    record_sha256: str | None = None
+    retention_until: str | None = None
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "status": self.status,
+            "offline": self.offline,
+            "http_status": self.http_status,
+            "change_id": self.change_id,
+            "seq": self.seq,
+            "verdict": self.verdict,
+            "record_sha256": self.record_sha256,
+            "retention_until": self.retention_until,
+            "error": self.error,
+        }
+
+
+def _resolve_vault_changes_url(explicit_url: str | None) -> str:
+    if explicit_url is not None and explicit_url.strip():
+        raw = explicit_url.strip()
+    elif os.environ.get("GRAFT_VAULT_CHANGES_URL", "").strip():
+        raw = os.environ["GRAFT_VAULT_CHANGES_URL"].strip()
+    elif os.environ.get("GRAFT_VAULT_URL", "").strip():
+        base = os.environ["GRAFT_VAULT_URL"].strip()
+        parsed = urllib.parse.urlparse(base)
+        if parsed.path.rstrip("/").endswith("/receipts"):
+            new_path = parsed.path.rstrip("/")[: -len("/receipts")] + "/changes"
+            raw = urllib.parse.urlunparse(parsed._replace(path=new_path, query=""))
+        else:
+            raw = base
+    else:
+        raw = DEFAULT_VAULT_CHANGES_URL
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme not in ("https", "http") or not parsed.netloc:
+        raise ValueError(f"Invalid Vault changes URL '{raw}': must use http:// or https:// with a host.")
+    return raw
+
+
+def build_vault_change_payload(
+    record_or_workspace: Path | str | dict[str, Any],
+    *,
+    seq: int | None = None,
+    robot_id: str | None = None,
+    cell_name: str | None = None,
+) -> dict[str, Any]:
+    """Normalize a signed `.robot-gate/changes/<seq>.json` record for `POST /api/vault/changes`."""
+    from .bounded_bridge import canonical_json_bytes
+
+    workspace_dir: Path | None = None
+    if isinstance(record_or_workspace, dict):
+        rec = dict(record_or_workspace)
+    else:
+        target = Path(record_or_workspace)
+        if target.is_dir():
+            workspace_dir = target
+            changes_dir = target / ".robot-gate" / "changes"
+            if not changes_dir.is_dir():
+                raise FileNotFoundError(f"No change records directory found under '{target}'.")
+            if seq is not None:
+                rec_file = changes_dir / f"{int(seq)}.json"
+                if not rec_file.is_file():
+                    raise FileNotFoundError(f"Change record #{seq} not found: '{rec_file}'.")
+            else:
+                candidates = sorted(
+                    (
+                        p
+                        for p in changes_dir.glob("*.json")
+                        if not p.name.endswith(".state.json") and p.stem.isdigit()
+                    ),
+                    key=lambda p: int(p.stem),
+                )
+                if not candidates:
+                    raise FileNotFoundError(f"No change records found in '{changes_dir}'.")
+                rec_file = candidates[-1]
+        else:
+            rec_file = target
+            if not rec_file.is_file():
+                raise FileNotFoundError(f"Change record file not found: '{rec_file}'.")
+            if rec_file.parent.name == "changes" and rec_file.parent.parent.name == ".robot-gate":
+                workspace_dir = rec_file.parent.parent.parent
+        loaded = json.loads(rec_file.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise ValueError(f"Change record '{rec_file}' must contain a JSON object.")
+        rec = loaded
+
+    if "seq" not in rec or "verdict" not in rec or "prev_record_sha256" not in rec:
+        raise ValueError("Change record missing required fields ('seq', 'verdict', 'prev_record_sha256').")
+
+    canonical_bytes = canonical_json_bytes(rec)
+    rec_sha256 = hashlib.sha256(canonical_bytes).hexdigest()
+
+    foreseen_obj = rec.get("foreseen") if isinstance(rec.get("foreseen"), dict) else {}
+    foreseen_sha = rec.get("foreseen_changes_sha256") or foreseen_obj.get("sha256")
+
+    dec = rec.get("decision") if isinstance(rec.get("decision"), dict) else None
+    confirmed_by: str | None = None
+    approver_id: str | None = None
+    if dec is not None:
+        approver_id = str(dec.get("approver_id") or dec.get("by") or "").strip() or None
+        if str(rec.get("verdict")) == "confirmed":
+            confirmed_by = str(dec.get("by") or "").strip() or None
+
+    resolved_robot_id = (
+        (robot_id or "").strip()
+        or str(rec.get("embodiment") or "").strip()
+        or str(rec.get("rrn") or "").strip()
+        or "unknown-robot"
+    )
+    resolved_cell_name = (
+        cell_name.strip()
+        if isinstance(cell_name, str)
+        else (workspace_dir.name if workspace_dir is not None else "")
+    )
+
+    return {
+        "robot_id": resolved_robot_id,
+        "cell_name": resolved_cell_name,
+        "rrn": str(rec["rrn"]).strip() if rec.get("rrn") else None,
+        "seq": int(rec["seq"]),
+        "verdict": str(rec["verdict"]),
+        "record_sha256": rec_sha256,
+        "prev_record_sha256": str(rec["prev_record_sha256"]),
+        "foreseen_changes_sha256": str(foreseen_sha) if foreseen_sha else None,
+        "confirmed_by": confirmed_by,
+        "approver_id": approver_id,
+        "at": str(rec.get("at") or ""),
+        "raw_json": canonical_bytes.decode("utf-8"),
+    }
+
+
+def push_change_to_vault(
+    record_or_workspace: Path | str | dict[str, Any],
+    *,
+    seq: int | None = None,
+    robot_id: str | None = None,
+    cell_name: str | None = None,
+    api_key: str | None = None,
+    vault_url: str | None = None,
+    timeout_s: float = 10.0,
+) -> VaultChangePushResult:
+    """Push a signed Change Check record to the Hosted Fleet Vault (`POST /api/vault/changes`).
+
+    Strict Zero-Phone-Home Guarantee: when `GRAFT_VAULT_API_KEY` is unset and `api_key` is
+    None/blank, returns an offline `VaultChangePushResult` and makes ZERO network calls.
+    """
+    resolved_key = _resolve_api_key(api_key)
+    if not resolved_key:
+        return VaultChangePushResult(
+            ok=False,
+            status="offline",
+            offline=True,
+            error="GRAFT_VAULT_API_KEY is not set; fleet vault change sync is opt-in and disabled (zero network calls).",
+        )
+
+    try:
+        target_url = _resolve_vault_changes_url(vault_url)
+        payload = build_vault_change_payload(
+            record_or_workspace,
+            seq=seq,
+            robot_id=robot_id,
+            cell_name=cell_name,
+        )
+    except Exception as exc:
+        return VaultChangePushResult(ok=False, status="error", error=str(exc))
+
+    body_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if len(body_bytes) > MAX_VAULT_PAYLOAD_BYTES:
+        return VaultChangePushResult(
+            ok=False,
+            status="error",
+            http_status=413,
+            seq=payload["seq"],
+            verdict=payload["verdict"],
+            record_sha256=payload["record_sha256"],
+            error=f"Vault change payload ({len(body_bytes)} bytes) exceeds 128 KB limit ({MAX_VAULT_PAYLOAD_BYTES} bytes).",
+        )
+
+    req = urllib.request.Request(
+        url=target_url,
+        data=body_bytes,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {resolved_key}",
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "application/json",
+            "User-Agent": _USER_AGENT,
+        },
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            http_status = int(getattr(resp, "status", 200))
+            raw_resp = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        return VaultChangePushResult(
+            ok=False,
+            status="error",
+            http_status=int(exc.code),
+            seq=payload["seq"],
+            verdict=payload["verdict"],
+            record_sha256=payload["record_sha256"],
+            error=_extract_http_error_message(exc),
+        )
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return VaultChangePushResult(
+            ok=False,
+            status="error",
+            seq=payload["seq"],
+            verdict=payload["verdict"],
+            record_sha256=payload["record_sha256"],
+            error=f"Vault network error: {exc}",
+        )
+
+    try:
+        parsed = json.loads(raw_resp)
+    except json.JSONDecodeError as exc:
+        return VaultChangePushResult(
+            ok=False,
+            status="error",
+            http_status=http_status,
+            seq=payload["seq"],
+            verdict=payload["verdict"],
+            record_sha256=payload["record_sha256"],
+            error=f"Invalid JSON response from vault: {exc}",
+        )
+
+    if not isinstance(parsed, dict) or parsed.get("ok") is not True:
+        return VaultChangePushResult(
+            ok=False,
+            status="error",
+            http_status=http_status,
+            seq=payload["seq"],
+            verdict=payload["verdict"],
+            record_sha256=payload["record_sha256"],
+            error=str(parsed.get("error", "Vault returned non-ok response."))
+            if isinstance(parsed, dict)
+            else "Vault returned unexpected response shape.",
+        )
+
+    dedup = bool(parsed.get("deduplicated", False))
+    return VaultChangePushResult(
+        ok=True,
+        status="deduplicated" if dedup else "pushed",
+        offline=False,
+        http_status=http_status,
+        change_id=str(parsed.get("id", "")) or None,
+        seq=payload["seq"],
+        verdict=payload["verdict"],
+        record_sha256=payload["record_sha256"],
+        retention_until=str(parsed.get("retention_until", "")) or None,
+    )
+
+
+def push_change_chain_to_vault(
+    workspace_dir: Path | str,
+    *,
+    robot_id: str | None = None,
+    cell_name: str | None = None,
+    api_key: str | None = None,
+    vault_url: str | None = None,
+    timeout_s: float = 10.0,
+) -> list[VaultChangePushResult]:
+    """Push all `.robot-gate/changes/<seq>.json` records in sequence order (zero phone-home if key unset)."""
+    resolved_key = _resolve_api_key(api_key)
+    if not resolved_key:
+        return [
+            VaultChangePushResult(
+                ok=False,
+                status="offline",
+                offline=True,
+                error="GRAFT_VAULT_API_KEY is not set; fleet vault change sync is opt-in and disabled (zero network calls).",
+            )
+        ]
+    root = Path(workspace_dir).resolve()
+    changes_dir = root / ".robot-gate" / "changes"
+    if not changes_dir.is_dir():
+        return []
+    files = sorted(
+        (
+            p
+            for p in changes_dir.glob("*.json")
+            if not p.name.endswith(".state.json") and p.stem.isdigit()
+        ),
+        key=lambda p: int(p.stem),
+    )
+    results: list[VaultChangePushResult] = []
+    for rec_file in files:
+        res = push_change_to_vault(
+            rec_file,
+            robot_id=robot_id,
+            cell_name=cell_name or root.name,
+            api_key=resolved_key,
+            vault_url=vault_url,
+            timeout_s=timeout_s,
+        )
+        results.append(res)
+    return results

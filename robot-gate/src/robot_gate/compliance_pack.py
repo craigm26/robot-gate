@@ -17,6 +17,8 @@ unexpected, tampered, or private-key-contaminated file.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import html
 import json
@@ -29,16 +31,31 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from . import SAFETY_BOUNDARY_STATEMENT, __version__
 from .audit import sha256_canonical, verify_audit_chain
 from .bounded_bridge import (
     bounded_embodiment_version,
+    canonical_json_bytes,
     graft_core_version,
     public_pem_to_jwk,
     rust_kernel_active,
     validate_envelope_doc,
     verify_envelope_signature,
+)
+from .changes import CHANGES_DIR, GENESIS, record_sha256, summarize_change_history
+from .eu_compliance import (
+    EU_PROFILE_NAME,
+    HARDWARE_BOUNDARY_FILENAME,
+    build_annex_iv_index,
+    build_annex_v_doc_draft,
+    build_annex_v_doi_draft,
+    build_hardware_safety_boundary_template,
+    build_iso12100_risk_register,
+    load_hardware_safety_boundary,
+    render_annex_iv_checklist_md,
 )
 from .fingerprint import compute_fingerprint, sha256_file
 from .gate import GateConfig, GateReceipt, verify_receipt_signature
@@ -99,6 +116,8 @@ class CompliancePackResult:
     passport_path: Path | None = None
     verify_card_path: Path | None = None
     passport_sha256: str | None = None
+    profile: str | None = None
+    eu_artifacts: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -113,6 +132,8 @@ class CompliancePackResult:
             "passport_path": str(self.passport_path) if self.passport_path is not None else None,
             "verify_card_path": str(self.verify_card_path) if self.verify_card_path is not None else None,
             "passport_sha256": self.passport_sha256,
+            "profile": self.profile,
+            "eu_artifacts": dict(self.eu_artifacts),
             "clauses": {
                 k: {
                     "standard": v.get("standard"),
@@ -133,6 +154,8 @@ class ComplianceVerifyResult:
     warnings: list[str] = field(default_factory=list)
     passport_verified: bool | None = None
     passport_sha256: str | None = None
+    change_chain_verified: bool | None = None
+    change_records_verified: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -338,6 +361,18 @@ def _collect_evidence_candidates(
     _add(root / ".robot-gate" / "audit_log.jsonl", "audit_log")
     _add(root / "datums.yaml", "calibration")
     _add(root / "skill_pack.yaml", "skill_pack")
+    _add(root / cfg.foreseen_path, "foreseen_changes")
+    _add(root / cfg.behaviour_path, "behaviour")
+    _add(root / HARDWARE_BOUNDARY_FILENAME, "hardware_safety_boundary")
+    _add(root / ".robot-gate" / HARDWARE_BOUNDARY_FILENAME, "hardware_safety_boundary")
+
+    # Change Check M4 chain (.robot-gate/changes/<seq>.json and <seq>.state.json)
+    changes_dir = root / CHANGES_DIR
+    if changes_dir.is_dir():
+        for child in sorted(changes_dir.glob("*.json")):
+            if child.is_file():
+                cat = "change_state" if child.name.endswith(".state.json") else "change_record"
+                _add(child, cat)
 
     # Skills (*.yaml / *.yml)
     skills_dir = root / "skills"
@@ -497,9 +532,9 @@ def _read_recent_audit_events(audit_path: Path, limit: int = 12) -> list[dict[st
 
 def _badge_class(status: str) -> str:
     s = status.upper()
-    if s in {"PASS", "READY", "VALID", "ATTESTED", "VERIFIED", "INTACT"}:
+    if s in {"PASS", "READY", "VALID", "ATTESTED", "VERIFIED", "INTACT", "INSIDE", "CONFIRMED", "BASELINE"}:
         return "badge-pass"
-    if s in {"PARTIAL", "NEEDS_ATTENTION", "WARN", "SIM_OK"} or s.startswith("NOT_MEASURED"):
+    if s in {"PARTIAL", "NEEDS_ATTENTION", "WARN", "SIM_OK", "REVIEW", "DRAFT_TEMPLATE"} or s.startswith("NOT_MEASURED"):
         return "badge-warn"
     return "badge-fail"
 
@@ -717,11 +752,87 @@ def _render_compliance_dossier_html(manifest: dict[str, Any]) -> str:
             f"<td class='mono'>{e(str(ev.get('ts', '')))}</td>"
             f"<td><code>{e(str(ev.get('event', '')))}</code></td>"
             f"<td><span class='badge {_badge_class(dec)}'>{e(dec)}</span></td>"
-            f"<td class='mono'>{e(str(ev.get('hash', '')))}…</td>"
+            f"<td class='mono'>{e(str(ev.get('hash', '')))}...</td>"
             f"</tr>"
         )
     if not change_rows:
         change_rows = "<tr><td colspan='4' class='muted'>No audit_log.jsonl events recorded yet.</td></tr>"
+
+    # Build factual Change History rows (Change Check M4)
+    ch_hist = manifest.get("change_history") or {}
+    ch_records = ch_hist.get("records") or []
+    ch_chain_valid = bool(ch_hist.get("chain_valid", True))
+    ch_chain_label = "INTACT" if (ch_records and ch_chain_valid) else ("NO RECORDS" if not ch_records else "BROKEN")
+    ch_chain_badge = "badge-pass" if (ch_records and ch_chain_valid) else ("badge-warn" if not ch_records else "badge-fail")
+    ch_foreseen_sha = str(ch_hist.get("foreseen_changes_sha256") or "none")
+    ch_foreseen_meta = ch_hist.get("foreseen") or {}
+    ch_declared_by = str(ch_foreseen_meta.get("declared_by") or "not declared")
+    ch_declared_ref = str(ch_foreseen_meta.get("risk_assessment_ref") or "none")
+    ch_history_rows = ""
+    for rec in ch_records:
+        verdict = str(rec.get("verdict") or "unknown")
+        actor = str(rec.get("confirmed_by") or rec.get("rejected_by") or rec.get("approver_id") or "-")
+        if rec.get("signed_with"):
+            actor = f"{actor} ({rec['signed_with']})"
+        f_sha = str(rec.get("foreseen_changes_sha256") or "-")
+        p_sha = str(rec.get("prev_record_sha256") or "-")
+        ch_history_rows += (
+            f"<tr>"
+            f"<td class='mono'>#{int(rec.get('seq', 0))}</td>"
+            f"<td class='mono'>{e(str(rec.get('at', '')))}</td>"
+            f"<td><span class='badge {_badge_class(verdict)}'>{e(verdict.upper())}</span></td>"
+            f"<td>{e(actor)}</td>"
+            f"<td class='mono'>{e(f_sha[:16])}</td>"
+            f"<td class='mono'>{e(p_sha[:16])}</td>"
+            f"<td>{e(str(rec.get('factual_predicate', '') or rec.get('summary', '')))}</td>"
+            f"</tr>"
+        )
+    if ch_history_rows:
+        ch_history_block = (
+            '<div class="table-wrap"><table>'
+            "<thead><tr><th>Seq</th><th>UTC Timestamp</th><th>Verdict</th><th>Confirmed / Approver</th>"
+            "<th>Foreseen SHA-256</th><th>Prev SHA-256</th><th>Factual Predicate</th></tr></thead>"
+            f"<tbody>{ch_history_rows}</tbody></table></div>"
+        )
+    else:
+        ch_history_block = (
+            "<p class='muted' style='margin:8px 0 0;'>No signed Change Check records found under "
+            "<code>.robot-gate/changes/</code>. Run <code>robot-gate change</code> to record a baseline.</p>"
+        )
+
+    # Build Hardware Safety Boundary detail block if present
+    hb_doc = manifest.get("hardware_safety_boundary") or {}
+    hb_html = ""
+    if isinstance(hb_doc, dict) and hb_doc.get("present"):
+        hb_plc = hb_doc.get("safety_plc") or {}
+        hb_estop = hb_doc.get("estop_circuit") or {}
+        hb_fs = hb_doc.get("functional_safety") or {}
+        hb_status = str(hb_doc.get("status") or "declared")
+        hb_html = (
+            f"<h3>Hardware Safety Boundary Declaration "
+            f"<span class='badge {_badge_class(hb_status)}'>{e(hb_status.upper())}</span></h3>"
+            f"<div class='meta-grid'>"
+            f"<div class='kv'><div class='k'>Safety PLC</div><div class='v'>{e(str(hb_plc.get('manufacturer', '')))} {e(str(hb_plc.get('model', '')))}</div></div>"
+            f"<div class='kv'><div class='k'>ISO 13850 E-Stop Circuit</div><div class='v'><code>{e(str(hb_estop.get('circuit_id', 'unspecified')))}</code> (Cat {e(str(hb_estop.get('stop_category', '?')))})</div></div>"
+            f"<div class='kv'><div class='k'>ISO 13849-1 / SISTEMA</div><div class='v'>{e(str(hb_fs.get('target_pl', 'unspecified')))} / {e(str(hb_fs.get('category', 'unspecified')))}</div>"
+            f"<div class='muted' style='font-size:12px;margin-top:4px;'>SISTEMA SHA-256: <code>{e(str(hb_fs.get('sistema_sha256') or 'not supplied')[:24])}</code></div></div>"
+            f"<div class='kv'><div class='k'>Graft Software PL/SIL Credit</div><div class='v'><code>{int(hb_doc.get('software_pl_sil_credit', 0))}</code> (non-safety component)</div></div>"
+            f"</div>"
+        )
+
+    # Build EU 2023/1230 profile artifact listing if present
+    eu_art_map = manifest.get("eu_compliance_artifacts") or {}
+    eu_art_html = ""
+    if isinstance(eu_art_map, dict) and eu_art_map:
+        art_rows = ""
+        for rel_p, sha_v in sorted(eu_art_map.items()):
+            art_rows += f"<tr><td><code>{e(str(rel_p))}</code></td><td class='mono'>{e(str(sha_v))}</td></tr>"
+        eu_art_html = (
+            "<h3>EU 2023/1230 Structured Pack Artifacts</h3>"
+            '<div class="table-wrap"><table>'
+            "<thead><tr><th>Bundle Path</th><th>SHA-256 Digest</th></tr></thead>"
+            f"<tbody>{art_rows}</tbody></table></div>"
+        )
 
     # Build Integrator checklist items
     checklist_li = "".join(
@@ -739,7 +850,7 @@ def _render_compliance_dossier_html(manifest: dict[str, Any]) -> str:
     score_pct = int(manifest["readiness_score_pct"])
     hw_drift_status = str(latch.get("hardware_drift_status") or "UNKNOWN").upper()
     latch_mode_note = (
-        " · Stage 2 hardware_drift: NOT_MEASURED (sim_only — run robot-gate check --live before arming)"
+        " · Stage 2 hardware_drift: NOT_MEASURED (sim_only: run robot-gate check --live before arming)"
         if hw_drift_status == "NOT_MEASURED"
         else ""
     )
@@ -755,7 +866,7 @@ def _render_compliance_dossier_html(manifest: dict[str, Any]) -> str:
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Graft Robotics — Compliance Dossier ({e(str(ws['embodiment']))})</title>
+<title>Graft Robotics: Compliance Dossier ({e(str(ws['embodiment']))})</title>
 <style>
   :root {{
     --gr-paper: #f5f2eb;
@@ -974,13 +1085,13 @@ def _render_compliance_dossier_html(manifest: dict[str, Any]) -> str:
   </header>
 
   <section class="boundary-banner" aria-label="Mandatory ISO 13850 and ISO 13849-1 Hardware Boundary">
-    <strong>MANDATORY HARDWARE SAFETY BOUNDARY — ZERO PL/SIL CREDIT CLAIMED:</strong>
+    <strong>MANDATORY HARDWARE SAFETY BOUNDARY (ZERO PL/SIL CREDIT CLAIMED):</strong>
     <p style="margin:6px 0 0;">{e(ISO_13850_HARDWARE_BOUNDARY_ATTESTATION)}</p>
   </section>
 
   <section class="card">
     <h2>
-      <span>1. {e(str(iso['standard']))} — Safety Cybersecurity</span>
+      <span>1. {e(str(iso['standard']))}: Safety Cybersecurity</span>
       <span class="badge {_badge_class(str(iso['status']))}">{e(str(iso['status']))}</span>
     </h2>
     <div class="meta-grid">
@@ -1025,7 +1136,7 @@ def _render_compliance_dossier_html(manifest: dict[str, Any]) -> str:
 
   <section class="card">
     <h2>
-      <span>2. {e(str(eu['standard']))} — Annex III &amp; AI Behavior Bounding</span>
+      <span>2. {e(str(eu['standard']))}: Annex III &amp; AI Behavior Bounding</span>
       <span class="badge {_badge_class(str(eu['status']))}">{e(str(eu['status']))}</span>
     </h2>
     <div class="meta-grid">
@@ -1062,6 +1173,26 @@ def _render_compliance_dossier_html(manifest: dict[str, Any]) -> str:
       </table>
     </div>
 
+    <h3>Factual Change History (Change Check Chain)</h3>
+    <div class="meta-grid">
+      <div class="kv">
+        <div class="k">Change Chain Integrity</div>
+        <div class="v"><span class="badge {ch_chain_badge}">{e(ch_chain_label)}</span> · {int(ch_hist.get('record_count', 0))} record(s)</div>
+        <div class="muted" style="font-size:12px;margin-top:4px;">Open reviews: <strong>{int(ch_hist.get('open_review_count', 0))}</strong></div>
+      </div>
+      <div class="kv">
+        <div class="k">Declared Foreseen Changes</div>
+        <div class="v">{e(ch_declared_by)}</div>
+        <div class="muted" style="font-size:12px;margin-top:4px;">Ref: <code>{e(ch_declared_ref)}</code> · SHA-256: <code>{e(ch_foreseen_sha[:16])}</code></div>
+      </div>
+    </div>
+    <p class="muted" style="margin:8px 0 0;font-size:12px;">
+      Each record states factual alignment against the signed foreseen changes declaration and pre-flight check result.
+      Humans, integrators, or safety consultants decide whether a change is a substantial modification under Article 3(16).
+    </p>
+    {ch_history_block}
+    {eu_art_html}
+
     <h3>Substantial Modification &amp; Gate Change-Control Audit Log</h3>
     <div class="table-wrap">
       <table>
@@ -1073,11 +1204,12 @@ def _render_compliance_dossier_html(manifest: dict[str, Any]) -> str:
 
   <section class="card">
     <h2>
-      <span>3. {e(str(hw['standard']))} — Hardware Boundary &amp; Integrator Sign-Off</span>
+      <span>3. {e(str(hw['standard']))}: Hardware Boundary &amp; Integrator Sign-Off</span>
       <span class="badge {_badge_class(str(hw['status']))}">{e(str(hw['status']))}</span>
     </h2>
     <p>{e(str(hw['attestation']))}</p>
     <p class="muted"><strong>Software PL / SIL Credit Claimed:</strong> <code>{e(str(hw['pl_sil_credit_claimed']))}</code> (deterministic software boundary &amp; audit layer only).</p>
+    {hb_html}
     <h3>Mandatory Integrator &amp; EHS Verification Checklist</h3>
     <ul class="checklist">{checklist_li}</ul>
     <div class="signoff">
@@ -1131,7 +1263,7 @@ def _render_compliance_dossier_html(manifest: dict[str, Any]) -> str:
 </div>
 </body>
 </html>
-"""
+""".replace(" — ", ": ").replace("—", "-")
 
 
 def generate_compliance_pack(
@@ -1143,6 +1275,9 @@ def generate_compliance_pack(
     embodiment: str | None = None,
     integrator: dict[str, Any] | None = None,
     rrn: str | None = None,
+    profile: str | None = None,
+    hardware_boundary_path: Path | str | None = None,
+    approver_public_keys: dict[str, Path] | Path | None = None,
 ) -> CompliancePackResult:
     """Generate an offline-verifiable ISO 10218:2025 & EU 2023/1230 compliance pack.
 
@@ -1151,7 +1286,19 @@ def generate_compliance_pack(
       - `output_dir/compliance_dossier.html` (printable Warm Workshop HTML report, 0 CDN deps)
       - `output_dir/evidence/<rel_path>` (hashed copies of workspace evidence, 0 private keys)
       - `output_dir/<zip_filename>` (self-contained ZIP verified by `verify_compliance_pack()`)
+      - When `profile="eu-2023-1230"`, also emits `annex_iv/`, `annex_v/`, `risk/`, and
+        `hardware_safety_boundary.json` hashed into `bundle_files`.
     """
+    normalized_profile: str | None = None
+    if profile is not None and str(profile).strip():
+        p = str(profile).strip().lower()
+        if p in {"standard", "default"}:
+            normalized_profile = None
+        elif p == EU_PROFILE_NAME:
+            normalized_profile = EU_PROFILE_NAME
+        else:
+            raise ValueError(f"Unsupported compliance pack profile '{profile}'. Supported: '{EU_PROFILE_NAME}'.")
+
     root = Path(workspace_dir).resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Workspace directory does not exist: {root}")
@@ -1163,6 +1310,24 @@ def generate_compliance_pack(
     out_dir = Path(output_dir).resolve() if output_dir is not None else (root / ".robot-gate" / "compliance_pack")
     out_dir.mkdir(parents=True, exist_ok=True)
     evidence_out_dir = out_dir / "evidence"
+    for stale_sub in ("annex_iv", "annex_v", "risk"):
+        sub_p = out_dir / stale_sub
+        if sub_p.exists():
+            for existing in sorted(sub_p.rglob("*"), reverse=True):
+                if existing.is_file():
+                    existing.unlink()
+                elif existing.is_dir():
+                    try:
+                        existing.rmdir()
+                    except OSError:
+                        pass
+            try:
+                sub_p.rmdir()
+            except OSError:
+                pass
+    stale_hb = out_dir / HARDWARE_BOUNDARY_FILENAME
+    if stale_hb.is_file():
+        stale_hb.unlink()
 
     # 1. Inspect manifest (ROBOT.md) and Ed25519 signature
     manifest_path = root / cfg.manifest_path
@@ -1754,6 +1919,158 @@ def generate_compliance_pack(
         **({"hazard_registry": hazard_audit_summary} if hazard_audit_summary is not None else {}),
     }
 
+    # 10c. Inspect Change Check M4 chain & Hardware Safety Boundary, and emit EU 2023/1230 artifacts
+    change_history = summarize_change_history(
+        root,
+        cfg,
+        public_key_path=pub_key_path,
+        approver_public_keys=approver_public_keys,
+    )
+    manifest_body["profile"] = normalized_profile or "standard"
+    manifest_body["change_history"] = change_history
+    manifest_body["clauses"]["eu_2023_1230_machinery_regulation"]["controls"][
+        "substantial_modification_change_control"
+    ]["change_history"] = {
+        "present": change_history["present"],
+        "record_count": change_history["record_count"],
+        "chain_valid": change_history["chain_valid"],
+        "chain_error": change_history["chain_error"],
+        "open_review_count": change_history["open_review_count"],
+        "verdict_counts": change_history["verdict_counts"],
+        "foreseen_changes_sha256": change_history["foreseen_changes_sha256"],
+    }
+
+    hb_doc, hb_src_path, hb_errors = load_hardware_safety_boundary(root, hardware_boundary_path)
+    if hardware_boundary_path is not None and hb_errors:
+        raise ValueError(f"Invalid hardware safety boundary ({hardware_boundary_path}): {'; '.join(hb_errors)}")
+    if hb_doc is not None and not hb_errors:
+        manifest_body["hardware_safety_boundary"] = {
+            "present": True,
+            "valid": True,
+            "status": str(hb_doc.get("status") or "declared"),
+            "source_path": str(hb_src_path.name) if hb_src_path else HARDWARE_BOUNDARY_FILENAME,
+            "software_pl_sil_credit": int(hb_doc.get("software_pl_sil_credit", 0)),
+            "safety_plc": hb_doc.get("safety_plc"),
+            "estop_circuit": hb_doc.get("estop_circuit"),
+            "functional_safety": hb_doc.get("functional_safety"),
+            "risk_assessment": hb_doc.get("risk_assessment"),
+        }
+    elif hb_doc is not None and hb_errors:
+        manifest_body["hardware_safety_boundary"] = {
+            "present": True,
+            "valid": False,
+            "status": "invalid",
+            "errors": hb_errors,
+            "software_pl_sil_credit": 0,
+        }
+    else:
+        manifest_body["hardware_safety_boundary"] = {
+            "present": False,
+            "valid": None,
+            "status": "absent",
+            "software_pl_sil_credit": 0,
+        }
+
+    extra_generated_files: list[tuple[str, bytes, str]] = []
+    eu_artifacts_map: dict[str, str] = {}
+
+    def _stage_generated(rel_bundle: str, raw: bytes, category: str) -> str:
+        if _is_prohibited_key_artifact(rel_bundle, raw):
+            raise RuntimeError(f"SECURITY VIOLATION: private key material blocked from {rel_bundle}")
+        dest = out_dir / rel_bundle
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(raw)
+        digest = _sha256_bytes(raw)
+        bundle_files[rel_bundle] = {
+            "sha256": digest,
+            "size_bytes": len(raw),
+            "category": category,
+        }
+        extra_generated_files.append((rel_bundle, raw, category))
+        eu_artifacts_map[rel_bundle] = digest
+        return digest
+
+    effective_hb_for_eu = hb_doc
+    if normalized_profile == EU_PROFILE_NAME:
+        if effective_hb_for_eu is None:
+            effective_hb_for_eu = build_hardware_safety_boundary_template(
+                embodiment=emb_name,
+                organization=org_name,
+                rrn=effective_rrn,
+            )
+            manifest_body["hardware_safety_boundary"] = {
+                "present": True,
+                "valid": True,
+                "status": "draft_template",
+                "source_path": HARDWARE_BOUNDARY_FILENAME,
+                "software_pl_sil_credit": 0,
+                "safety_plc": effective_hb_for_eu["safety_plc"],
+                "estop_circuit": effective_hb_for_eu["estop_circuit"],
+                "functional_safety": effective_hb_for_eu["functional_safety"],
+                "risk_assessment": effective_hb_for_eu["risk_assessment"],
+            }
+        hb_bytes = (json.dumps(effective_hb_for_eu, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        _stage_generated(HARDWARE_BOUNDARY_FILENAME, hb_bytes, "hardware_safety_boundary")
+
+        doc_json, doc_md = build_annex_v_doc_draft(
+            manifest_body,
+            bundle_files,
+            effective_hb_for_eu,
+            rrn=effective_rrn,
+        )
+        _stage_generated(
+            "annex_v/EU_DoC_PartA_DRAFT.json",
+            (json.dumps(doc_json, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+            "eu_annex_v_doc_draft",
+        )
+        _stage_generated("annex_v/EU_DoC_PartA_DRAFT.md", doc_md.encode("utf-8"), "eu_annex_v_doc_draft")
+
+        doi_json, doi_md = build_annex_v_doi_draft(
+            manifest_body,
+            bundle_files,
+            effective_hb_for_eu,
+            rrn=effective_rrn,
+        )
+        _stage_generated(
+            "annex_v/EU_DoI_PartB_DRAFT.json",
+            (json.dumps(doi_json, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+            "eu_annex_v_doi_draft",
+        )
+        _stage_generated("annex_v/EU_DoI_PartB_DRAFT.md", doi_md.encode("utf-8"), "eu_annex_v_doi_draft")
+
+        risk_json, risk_csv = build_iso12100_risk_register(
+            manifest_body,
+            bundle_files,
+            effective_hb_for_eu,
+            change_history,
+        )
+        _stage_generated(
+            "risk/iso12100_risk_register.json",
+            (json.dumps(risk_json, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+            "iso12100_risk_register",
+        )
+        _stage_generated("risk/iso12100_risk_register.csv", risk_csv.encode("utf-8"), "iso12100_risk_register")
+
+    if normalized_profile == EU_PROFILE_NAME or change_history["present"]:
+        annex_iv_idx = build_annex_iv_index(
+            manifest_body,
+            bundle_files,
+            change_history,
+            effective_hb_for_eu,
+            profile=normalized_profile,
+        )
+        _stage_generated(
+            "annex_iv/annex_iv_index.json",
+            (json.dumps(annex_iv_idx, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+            "eu_annex_iv_index",
+        )
+        if normalized_profile == EU_PROFILE_NAME:
+            annex_iv_md = render_annex_iv_checklist_md(annex_iv_idx)
+            _stage_generated("annex_iv/ANNEX_IV_CHECKLIST.md", annex_iv_md.encode("utf-8"), "eu_annex_iv_checklist")
+
+    if eu_artifacts_map:
+        manifest_body["eu_compliance_artifacts"] = dict(eu_artifacts_map)
+
     # 11. Render Warm Workshop HTML dossier, hash it, and finalize bundle_files + manifest_sha256
     dossier_html = _render_compliance_dossier_html(manifest_body)
     dossier_bytes = dossier_html.encode("utf-8")
@@ -1780,6 +2097,8 @@ def generate_compliance_pack(
         zf.writestr("compliance_dossier.html", dossier_bytes)
         zf.writestr(PASSPORT_FILENAME, passport_bytes)
         zf.writestr(VERIFY_OFFLINE_FILENAME, verify_card_bytes)
+        for rel_bundle, gen_bytes, _cat in extra_generated_files:
+            zf.writestr(rel_bundle, gen_bytes)
         for ev in evidence_files_meta:
             rel_bundle = ev["bundle_path"]
             file_bytes = (out_dir / rel_bundle).read_bytes()
@@ -1808,6 +2127,8 @@ def generate_compliance_pack(
         passport_path=passport_out_path,
         verify_card_path=verify_card_out_path,
         passport_sha256=str(passport_doc["passport_sha256"]),
+        profile=normalized_profile,
+        eu_artifacts=eu_artifacts_map,
     )
 
 
@@ -1993,6 +2314,96 @@ def verify_compliance_pack(zip_or_dir: Path | str) -> ComplianceVerifyResult:
                 else:
                     passport_verified = True
 
+    # 6. Offline verification of bundled Change Check chain (evidence/.robot-gate/changes/*.json)
+    change_prefix = f"evidence/{CHANGES_DIR}/"
+    bundled_change_rec_paths = sorted(
+        (
+            rel
+            for rel in files_map
+            if rel.startswith(change_prefix) and rel.endswith(".json") and not rel.endswith(".state.json")
+        ),
+        key=lambda r: int(Path(r).stem) if Path(r).stem.isdigit() else 0,
+    )
+    change_chain_verified: bool | None = None
+    change_records_verified = 0
+    if bundled_change_rec_paths:
+        pub_jwk_for_ch = (
+            (manifest.get("clauses") or {})
+            .get("iso_10218_2025_cybersecurity", {})
+            .get("controls", {})
+            .get("ed25519_manifest_signature", {})
+            .get("public_key_jwk")
+        )
+        cell_pub: Ed25519PublicKey | None = None
+        if isinstance(pub_jwk_for_ch, dict) and pub_jwk_for_ch.get("kty") == "OKP" and pub_jwk_for_ch.get("crv") == "Ed25519":
+            raw_x = pub_jwk_for_ch.get("x")
+            if isinstance(raw_x, str) and raw_x:
+                try:
+                    padded = raw_x + "=" * (-len(raw_x) % 4)
+                    cell_pub = Ed25519PublicKey.from_public_bytes(base64.urlsafe_b64decode(padded.encode("ascii")))
+                except Exception:
+                    cell_pub = None
+        ch_errors_before = len(errors)
+        prev_sha = GENESIS
+        for idx, rel in enumerate(bundled_change_rec_paths, start=1):
+            try:
+                rec = json.loads(files_map[rel].decode("utf-8"))
+                if not isinstance(rec, dict):
+                    raise ValueError("change record must be a JSON object")
+            except Exception as exc:
+                errors.append(f"change chain {rel}: invalid JSON ({exc})")
+                break
+            seq = int(rec.get("seq", -1))
+            if seq != idx:
+                errors.append(f"change chain {rel}: sequence number is {seq}, expected {idx}")
+                break
+            if rec.get("prev_record_sha256") != prev_sha:
+                errors.append(f"change chain {rel}: broken prev_record_sha256 link")
+                break
+            sigs = rec.get("signature") or []
+            if not sigs:
+                errors.append(f"change chain {rel}: missing signature")
+                break
+            body_no_sig = {k: v for k, v in rec.items() if k != "signature"}
+            msg = canonical_json_bytes(body_no_sig)
+            cell_sigs = [s for s in sigs if isinstance(s, dict) and s.get("role") != "approver"]
+            for s in cell_sigs:
+                try:
+                    raw_sig = base64.b64decode(s.get("sig", ""), validate=True)
+                except (binascii.Error, ValueError):
+                    errors.append(f"change chain {rel}: malformed base64 signature")
+                    break
+                if s.get("alg") == "ed25519":
+                    if cell_pub is not None:
+                        try:
+                            cell_pub.verify(raw_sig, msg)
+                        except InvalidSignature:
+                            errors.append(f"change chain {rel}: Ed25519 signature invalid")
+                            break
+                elif s.get("alg") == "sha256":
+                    if cell_pub is not None:
+                        errors.append(f"change chain {rel}: unsigned sha256 downgrade in signed cell")
+                        break
+                    if raw_sig != hashlib.sha256(msg).digest():
+                        errors.append(f"change chain {rel}: sha256 digest mismatch")
+                        break
+            if len(errors) > ch_errors_before:
+                break
+            state_rel = f"{change_prefix}{seq}.state.json"
+            if state_rel in files_map:
+                try:
+                    st_doc = json.loads(files_map[state_rel].decode("utf-8"))
+                    st_sha = hashlib.sha256(canonical_json_bytes(st_doc)).hexdigest()
+                    if st_sha != (rec.get("after") or {}).get("state_sha256"):
+                        errors.append(f"change chain {state_rel}: state_sha256 mismatch")
+                        break
+                except Exception as exc:
+                    errors.append(f"change chain {state_rel}: invalid state JSON ({exc})")
+                    break
+            prev_sha = record_sha256(rec)
+            change_records_verified += 1
+        change_chain_verified = len(errors) == ch_errors_before
+
     return ComplianceVerifyResult(
         valid=(len(errors) == 0),
         target=target_str,
@@ -2002,6 +2413,8 @@ def verify_compliance_pack(zip_or_dir: Path | str) -> ComplianceVerifyResult:
         warnings=warnings,
         passport_verified=passport_verified,
         passport_sha256=passport_sha256,
+        change_chain_verified=change_chain_verified,
+        change_records_verified=change_records_verified,
     )
 
 

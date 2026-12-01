@@ -123,9 +123,12 @@ BOB_JOINT_LIMITS_DEG: dict[str, tuple[float, float]] = {
     "shoulder_lift": (-75.0, 55.0),
     "elbow_flex": (-65.0, 85.0),
     "wrist_flex": (-75.0, 75.0),
-    "wrist_roll": (-90.0, 90.0),
+    "wrist_roll": (-170.0, 90.0),  # widened 2026-11-30 to match sts3215.BOB_JOINT_LIMITS_DEG
     "gripper": (-30.0, 15.0),
 }
+
+# Encoder steps kept away from the 0/4095 wrap, per joint (default 512..3584).
+BOB_STEP_GUARD: dict[str, tuple[int, int]] = {"wrist_roll": (256, 3584)}
 
 # Safe desk-verified named poses for Bob (SO-ARM101) strictly inside Envelope 0.2 keep-in
 # and well above table_surface_keepout (Z > 0.00 m).
@@ -552,7 +555,8 @@ class FeetechSTS3215Bus:
         if sid == GRIPPER_SERVO_ID:
             clamped_steps = max(self.close_steps, min(self.open_steps, raw_steps))
         else:
-            clamped_steps = max(512, min(3584, raw_steps))
+            step_lo, step_hi = BOB_STEP_GUARD.get(joint_name, (512, 3584))
+            clamped_steps = max(step_lo, min(step_hi, raw_steps))
         return clamped_steps, round(clamped_deg, 2)
 
     def write_arm_goal_positions(

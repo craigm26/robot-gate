@@ -396,8 +396,14 @@ def run_gate_check(
     telemetry_provider: TelemetryProvider | None = None,
     sim_only: bool = False,
     record_audit: bool = True,
+    enforce_change_check: bool = False,
 ) -> GateReceipt:
-    """Execute all 4 deterministic gate stages and emit a signed GateReceipt."""
+    """Execute deterministic gate stages and emit a signed GateReceipt.
+
+    When `enforce_change_check` is True and `foreseen_changes.yaml` exists in the workspace,
+    appends a `change_control` stage that fails closed on unrecorded changes, open `review`
+    records, rejected/blocked verdicts, or a tampered change chain.
+    """
     root = workspace_root.resolve()
     manifest_path = root / config.manifest_path
     profile_path = root / config.hardware_profile_path
@@ -682,6 +688,43 @@ def run_gate_check(
             metrics={"record_count": audit_res.record_count, "head_hash": audit_res.head_hash[:16]},
         )
     )
+
+    # --- Optional Stage 5: Change Check enforcement when foreseen_changes.yaml is present ---
+    foreseen_file = root / config.foreseen_path
+    if enforce_change_check and foreseen_file.is_file():
+        from . import changes as _ch
+
+        chain_res = _ch.verify_change_log(root, pub_key_path)
+        st = _ch.status(root, config)
+        s5_failures: list[str] = []
+        if not chain_res.valid:
+            s5_failures.append(f"change log verification failed: {chain_res.error}")
+        if not st["ok_to_run"]:
+            s5_failures.append(str(st["reason"]))
+            for unrec in st.get("unrecorded_changes", [])[:5]:
+                s5_failures.append(f"unrecorded [{unrec.get('kind', '?')}]: {unrec.get('summary', '')}")
+        s5_passed = len(s5_failures) == 0
+        stages.append(
+            StageReport(
+                name="change_control",
+                passed=s5_passed,
+                status="PASS" if s5_passed else "FAIL",
+                summary=(
+                    f"Change check OK ({st['reason']}, {chain_res.count} signed record(s))"
+                    if s5_passed
+                    else s5_failures[0]
+                ),
+                failures=s5_failures,
+                metrics={
+                    "foreseen_path": config.foreseen_path,
+                    "chain_valid": chain_res.valid,
+                    "record_count": chain_res.count,
+                    "latest_seq": st.get("latest_seq"),
+                    "latest_verdict": st.get("latest_verdict"),
+                    "unrecorded_count": len(st.get("unrecorded_changes", [])),
+                },
+            )
+        )
 
     all_passed = all(s.status == "PASS" for s in stages)
     sim_only_passed = _compute_sim_only_passed(stages)

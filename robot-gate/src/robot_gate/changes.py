@@ -445,14 +445,40 @@ def _body(record: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in record.items() if k != "signature"}
 
 
-def _sign(body: dict[str, Any], private_key_path: Path | None, kid: str) -> list[dict[str, str]]:
+def _sign_ed25519(msg: bytes, private_key_path: Path) -> str:
+    priv = serialization.load_pem_private_key(private_key_path.read_bytes(), password=None)
+    if not isinstance(priv, Ed25519PrivateKey):
+        raise ValueError("change record signing key must be Ed25519")
+    return base64.b64encode(priv.sign(msg)).decode("ascii")
+
+
+def _sign(
+    body: dict[str, Any],
+    private_key_path: Path | None,
+    kid: str,
+    *,
+    approver_key_path: Path | None = None,
+    approver_kid: str | None = None,
+    approver_id: str | None = None,
+) -> list[dict[str, str]]:
     msg = canonical_json_bytes(body)
+    sigs: list[dict[str, str]] = []
     if private_key_path is not None and private_key_path.exists():
-        priv = serialization.load_pem_private_key(private_key_path.read_bytes(), password=None)
-        if not isinstance(priv, Ed25519PrivateKey):
-            raise ValueError("change record signing key must be Ed25519")
-        return [{"alg": "ed25519", "kid": kid, "sig": base64.b64encode(priv.sign(msg)).decode("ascii")}]
-    return [{"alg": "sha256", "kid": "none", "sig": base64.b64encode(hashlib.sha256(msg).digest()).decode("ascii")}]
+        sigs.append({"alg": "ed25519", "kid": kid, "sig": _sign_ed25519(msg, private_key_path)})
+    elif approver_key_path is None:
+        sigs.append({"alg": "sha256", "kid": "none", "sig": base64.b64encode(hashlib.sha256(msg).digest()).decode("ascii")})
+    if approver_key_path is not None:
+        resolved_kid = (approver_kid or "").strip() or (approver_id or "").strip() or "approver"
+        entry: dict[str, str] = {
+            "alg": "ed25519",
+            "kid": resolved_kid,
+            "role": "approver",
+            "sig": _sign_ed25519(msg, approver_key_path),
+        }
+        if approver_id and approver_id.strip():
+            entry["approver_id"] = approver_id.strip()
+        sigs.append(entry)
+    return sigs
 
 
 def _gate_result(receipt: GateReceipt | None, sim_only: bool) -> str:
@@ -491,7 +517,15 @@ def load_foreseen(root: Path, config: GateConfig) -> fs.Foreseen:
 
 
 def _write_record(
-    root: Path, config: GateConfig, prev: dict[str, Any] | None, state: dict[str, Any], body: dict[str, Any]
+    root: Path,
+    config: GateConfig,
+    prev: dict[str, Any] | None,
+    state: dict[str, Any],
+    body: dict[str, Any],
+    *,
+    approver_key_path: Path | None = None,
+    approver_kid: str | None = None,
+    approver_id: str | None = None,
 ) -> tuple[dict[str, Any], Path]:
     full: dict[str, Any] = {
         "change_record_version": CHANGE_RECORD_VERSION,
@@ -505,7 +539,17 @@ def _write_record(
         "safety_boundary": SAFETY_BOUNDARY_STATEMENT,
     }
     priv = (root / config.private_key_path) if config.private_key_path else None
-    record = {**full, "signature": _sign(full, priv, config.signing_kid)}
+    record = {
+        **full,
+        "signature": _sign(
+            full,
+            priv,
+            config.signing_kid,
+            approver_key_path=approver_key_path,
+            approver_kid=approver_kid,
+            approver_id=approver_id,
+        ),
+    }
     d = _changes_dir(root)
     d.mkdir(parents=True, exist_ok=True)
     seq = record["seq"]
@@ -582,8 +626,13 @@ def record_change(
             "so a named person must review this change."
         )
     elif all(m["result"] == "inside" for m in matched):
+        declared_clause = (
+            f"declared on {foreseen.declared_on} by {foreseen.declared_by}"
+            if foreseen.declared_on
+            else f"declared by {foreseen.declared_by}"
+        )
         verdict, note = "inside", (
-            f"Every change matches the foreseen changes declared by {foreseen.declared_by} "
+            f"Inside the foreseen changes {declared_clause} "
             f"({foreseen.risk_assessment_ref}), and the checks pass."
         )
     else:
@@ -604,6 +653,7 @@ def record_change(
                   "envelope_sha256": after.get("envelope_sha256")},
         "changes": matched,
         "foreseen": foreseen.summary(),
+        "foreseen_changes_sha256": foreseen.sha256,
         "gate": {
             "result": gate,
             "sim_only": bool(sim_only),
@@ -640,19 +690,24 @@ def decide(
     *,
     seq: int,
     decision: str,
-    by: str,
+    by: str = "",
     note: str = "",
+    approver_key_path: Path | str | None = None,
+    approver_id: str | None = None,
+    approver_kid: str | None = None,
     record_audit: bool = True,
 ) -> tuple[dict[str, Any], Path]:
-    """A named person confirms or rejects the latest `review` record. Written as its own record.
+    """A named person or pseudonymized role token confirms or rejects the latest `review` record.
 
-    Milestone 2 signs the decision with the cell's key and records the person's name; signing
-    with the person's own key comes later.
+    Written as its own hash-chained record. Supports optional per-approver Ed25519 signing
+    (`approver_key_path`) alongside the cell key for GDPR/Betriebsrat role-token workflows.
     """
     if decision not in ("confirmed", "rejected"):
         raise DecisionError("decision must be 'confirmed' or 'rejected'")
-    if not by.strip():
-        raise DecisionError("a decision needs the name of the person making it (--by)")
+    resolved_by = by.strip() or (approver_id or "").strip()
+    resolved_approver_id = (approver_id or "").strip() or resolved_by
+    if not resolved_by:
+        raise DecisionError("a decision needs the name or role token of the person making it (--by or --approver-id)")
     root = root.resolve()
     d = _changes_dir(root)
     records = list_records(root)
@@ -668,29 +723,76 @@ def decide(
         raise DecisionError(
             f"the cell has changed since record #{seq}; run `robot-gate change` first, then decide on the new record"
         )
+
+    approver_key: Path | None = None
+    if approver_key_path is not None:
+        approver_key = Path(approver_key_path).expanduser().resolve()
+        if not approver_key.is_file():
+            raise DecisionError(f"approver signing key not found: {approver_key}")
+        try:
+            loaded_priv = serialization.load_pem_private_key(approver_key.read_bytes(), password=None)
+        except Exception as exc:  # noqa: BLE001
+            raise DecisionError(f"approver signing key could not be loaded: {exc}") from exc
+        if not isinstance(loaded_priv, Ed25519PrivateKey):
+            raise DecisionError("approver signing key must be Ed25519")
+
+    cell_priv = (root / config.private_key_path) if config.private_key_path else None
+    has_cell_key = cell_priv is not None and cell_priv.exists()
+    if approver_key is not None:
+        signed_with = "cell+approver" if has_cell_key else "approver key"
+        resolved_approver_kid: str | None = (approver_kid or "").strip() or resolved_approver_id
+    else:
+        signed_with = "cell key"
+        resolved_approver_kid = None
+
+    foreseen_path = root / config.foreseen_path
+    foreseen_sha = sha256_file(foreseen_path) if foreseen_path.exists() else None
     body = {
         "before": None,
         "after": {"state_sha256": _sha(state), "fingerprint": state["fingerprint"],
                   "envelope_sha256": state.get("envelope_sha256")},
         "changes": [],
         "foreseen": None,
+        "foreseen_changes_sha256": foreseen_sha,
         "gate": {"result": "not_run", "sim_only": True, "receipt_sha256": None},
         "verdict": decision,
         "verdict_note": (
-            f"{by} {decision} the changes in record #{seq}."
+            f"{resolved_by} {decision} the changes in record #{seq}."
             + (" The cell may run." if decision == "confirmed" else
                " The cell must not run until the change is undone or a new change is confirmed.")
         ),
-        "decision": {"decides_seq": seq, "by": by.strip(), "note": note.strip(), "signed_with": "cell key"},
+        "decision": {
+            "decides_seq": seq,
+            "by": resolved_by,
+            "approver_id": resolved_approver_id,
+            "approver_kid": resolved_approver_kid,
+            "note": note.strip(),
+            "signed_with": signed_with,
+        },
     }
-    record, path = _write_record(root, config, latest, state, body)
+    record, path = _write_record(
+        root,
+        config,
+        latest,
+        state,
+        body,
+        approver_key_path=approver_key,
+        approver_kid=resolved_approver_kid,
+        approver_id=resolved_approver_id,
+    )
     if record_audit:
         append_audit_record(
             root / config.audit_path,
             event="change.decision",
             decision=decision.upper(),
-            details={"seq": record["seq"], "decides_seq": seq, "by": by.strip(),
-                     "record_sha256": record_sha256(record)[:16]},
+            details={
+                "seq": record["seq"],
+                "decides_seq": seq,
+                "by": resolved_by,
+                "approver_id": resolved_approver_id,
+                "signed_with": signed_with,
+                "record_sha256": record_sha256(record)[:16],
+            },
         )
     return record, path
 
@@ -724,17 +826,56 @@ class ChangeLogCheck:
     error: str | None = None
 
 
-def verify_change_log(root: Path, public_key_path: Path | None) -> ChangeLogCheck:
-    """Check every record's signature, the hash chain, sequence numbers and state files."""
+def _load_ed25519_pub(path: Path | None) -> Ed25519PublicKey | None:
+    if path is None or not path.is_file():
+        return None
+    loaded = serialization.load_pem_public_key(path.read_bytes())
+    return loaded if isinstance(loaded, Ed25519PublicKey) else None
+
+
+def _resolve_approver_pub(
+    sig: dict[str, Any],
+    approver_public_keys: dict[str, Path] | Path | None,
+) -> Ed25519PublicKey | None:
+    if approver_public_keys is None:
+        return None
+    if isinstance(approver_public_keys, Path):
+        if approver_public_keys.is_file():
+            return _load_ed25519_pub(approver_public_keys)
+        if approver_public_keys.is_dir():
+            for key_name in (sig.get("kid"), sig.get("approver_id")):
+                if not isinstance(key_name, str) or not key_name.strip():
+                    continue
+                safe = key_name.strip().replace(":", "_").replace("/", "_")
+                for cand in (
+                    approver_public_keys / f"{key_name}.pub.pem",
+                    approver_public_keys / f"{key_name}.pem",
+                    approver_public_keys / f"{safe}.pub.pem",
+                    approver_public_keys / f"{safe}.pem",
+                ):
+                    pub = _load_ed25519_pub(cand)
+                    if pub is not None:
+                        return pub
+        return None
+    for lookup in (sig.get("kid"), sig.get("approver_id")):
+        if isinstance(lookup, str) and lookup in approver_public_keys:
+            return _load_ed25519_pub(approver_public_keys[lookup])
+    return None
+
+
+def verify_change_log(
+    root: Path,
+    public_key_path: Path | None,
+    *,
+    approver_public_keys: dict[str, Path] | Path | None = None,
+    require_approver_keys: bool = False,
+) -> ChangeLogCheck:
+    """Check every record's signature(s), the hash chain, sequence numbers and state files."""
     root = root.resolve()
     d = _changes_dir(root)
     records = list_records(root)
     prev_sha = GENESIS
-    pub: Ed25519PublicKey | None = None
-    if public_key_path is not None and public_key_path.exists():
-        loaded = serialization.load_pem_public_key(public_key_path.read_bytes())
-        if isinstance(loaded, Ed25519PublicKey):
-            pub = loaded
+    pub = _load_ed25519_pub(public_key_path)
     for i, rec in enumerate(records, start=1):
         seq = int(rec.get("seq", -1))
         if seq != i:
@@ -744,26 +885,56 @@ def verify_change_log(root: Path, public_key_path: Path | None) -> ChangeLogChec
         sigs = rec.get("signature") or []
         if not sigs:
             return ChangeLogCheck(False, i - 1, f"record {i}: no signature")
-        sig = sigs[0]
         msg = canonical_json_bytes(_body(rec))
-        try:
-            raw = base64.b64decode(sig.get("sig", ""), validate=True)
-        except (binascii.Error, ValueError):
-            return ChangeLogCheck(False, i - 1, f"record {i}: signature is not valid base64")
-        if sig.get("alg") == "ed25519":
-            if pub is None:
-                return ChangeLogCheck(False, i - 1, f"record {i}: Ed25519 public key missing")
+        cell_sigs = [s for s in sigs if isinstance(s, dict) and s.get("role") != "approver"]
+        approver_sigs = [s for s in sigs if isinstance(s, dict) and s.get("role") == "approver"]
+        if not cell_sigs and not approver_sigs:
+            return ChangeLogCheck(False, i - 1, f"record {i}: no valid signature entry")
+        if pub is not None and not cell_sigs:
+            return ChangeLogCheck(False, i - 1, f"record {i}: cell Ed25519 signature missing in signed cell")
+        for sig in cell_sigs:
             try:
-                pub.verify(raw, msg)
-            except InvalidSignature:
-                return ChangeLogCheck(False, i - 1, f"record {i}: signature does not match (record changed)")
-        elif sig.get("alg") == "sha256":
-            if pub is not None:
-                return ChangeLogCheck(False, i - 1, f"record {i}: unsigned record in a signed cell (downgrade)")
-            if raw != hashlib.sha256(msg).digest():
-                return ChangeLogCheck(False, i - 1, f"record {i}: digest does not match (record changed)")
-        else:
-            return ChangeLogCheck(False, i - 1, f"record {i}: unknown signature algorithm {sig.get('alg')!r}")
+                raw = base64.b64decode(sig.get("sig", ""), validate=True)
+            except (binascii.Error, ValueError):
+                return ChangeLogCheck(False, i - 1, f"record {i}: signature is not valid base64")
+            if sig.get("alg") == "ed25519":
+                if pub is None:
+                    return ChangeLogCheck(False, i - 1, f"record {i}: Ed25519 public key missing")
+                try:
+                    pub.verify(raw, msg)
+                except InvalidSignature:
+                    return ChangeLogCheck(False, i - 1, f"record {i}: signature does not match (record changed)")
+            elif sig.get("alg") == "sha256":
+                if pub is not None:
+                    return ChangeLogCheck(False, i - 1, f"record {i}: unsigned record in a signed cell (downgrade)")
+                if raw != hashlib.sha256(msg).digest():
+                    return ChangeLogCheck(False, i - 1, f"record {i}: digest does not match (record changed)")
+            else:
+                return ChangeLogCheck(False, i - 1, f"record {i}: unknown signature algorithm {sig.get('alg')!r}")
+        for sig in approver_sigs:
+            try:
+                raw = base64.b64decode(sig.get("sig", ""), validate=True)
+            except (binascii.Error, ValueError):
+                return ChangeLogCheck(False, i - 1, f"record {i}: approver signature is not valid base64")
+            if sig.get("alg") != "ed25519":
+                return ChangeLogCheck(False, i - 1, f"record {i}: approver signature must use ed25519")
+            apub = _resolve_approver_pub(sig, approver_public_keys)
+            if apub is None:
+                if require_approver_keys or not cell_sigs:
+                    return ChangeLogCheck(
+                        False,
+                        i - 1,
+                        f"record {i}: approver Ed25519 public key missing for kid={sig.get('kid')!r}",
+                    )
+            else:
+                try:
+                    apub.verify(raw, msg)
+                except InvalidSignature:
+                    return ChangeLogCheck(
+                        False,
+                        i - 1,
+                        f"record {i}: approver signature does not match (record changed)",
+                    )
         state_path = d / f"{seq}.state.json"
         if not state_path.exists():
             return ChangeLogCheck(False, i - 1, f"record {i}: state file missing")
@@ -772,3 +943,155 @@ def verify_change_log(root: Path, public_key_path: Path | None) -> ChangeLogChec
             return ChangeLogCheck(False, i - 1, f"record {i}: state file does not match the record")
         prev_sha = record_sha256(rec)
     return ChangeLogCheck(True, len(records))
+
+
+def summarize_change_history(
+    root: Path,
+    config: GateConfig,
+    *,
+    public_key_path: Path | None = None,
+    approver_public_keys: dict[str, Path] | Path | None = None,
+) -> dict[str, Any]:
+    """Return a factual, offline-verified summary of `.robot-gate/changes/*.json` for packs and Annex IV."""
+    root = root.resolve()
+    records = list_records(root)
+    foreseen = load_foreseen(root, config)
+    pub = public_key_path
+    if pub is None and config.public_key_path:
+        cand = root / config.public_key_path
+        if cand.is_file():
+            pub = cand
+    chain_check = verify_change_log(root, pub, approver_public_keys=approver_public_keys)
+
+    # Map review seq -> confirming/rejecting decision actor
+    decided_by_seq: dict[int, dict[str, Any]] = {}
+    for rec in records:
+        dec = rec.get("decision")
+        if isinstance(dec, dict) and dec.get("decides_seq") is not None:
+            decided_by_seq[int(dec["decides_seq"])] = {
+                "verdict": rec.get("verdict"),
+                "by": dec.get("by"),
+                "approver_id": dec.get("approver_id") or dec.get("by"),
+                "approver_kid": dec.get("approver_kid"),
+                "signed_with": dec.get("signed_with"),
+                "decision_seq": int(rec["seq"]),
+                "at": rec.get("at"),
+            }
+
+    verdict_counts: dict[str, int] = {
+        "baseline": 0,
+        "inside": 0,
+        "review": 0,
+        "blocked": 0,
+        "confirmed": 0,
+        "rejected": 0,
+    }
+    entries: list[dict[str, Any]] = []
+    open_reviews: list[int] = []
+
+    for rec in records:
+        seq = int(rec["seq"])
+        verdict = str(rec.get("verdict") or "unknown")
+        if verdict in verdict_counts:
+            verdict_counts[verdict] += 1
+        rec_foreseen = rec.get("foreseen") if isinstance(rec.get("foreseen"), dict) else {}
+        foreseen_sha = rec.get("foreseen_changes_sha256") or rec_foreseen.get("sha256")
+        dec = rec.get("decision") if isinstance(rec.get("decision"), dict) else None
+
+        confirmed_by: str | None = None
+        rejected_by: str | None = None
+        approver_id: str | None = None
+        approver_kid: str | None = None
+        signed_with: str | None = None
+        if dec is not None:
+            approver_id = dec.get("approver_id") or dec.get("by")
+            approver_kid = dec.get("approver_kid")
+            signed_with = dec.get("signed_with")
+            if verdict == "confirmed":
+                confirmed_by = dec.get("by")
+            elif verdict == "rejected":
+                rejected_by = dec.get("by")
+        elif seq in decided_by_seq:
+            linked = decided_by_seq[seq]
+            approver_id = linked.get("approver_id")
+            approver_kid = linked.get("approver_kid")
+            signed_with = linked.get("signed_with")
+            if linked.get("verdict") == "confirmed":
+                confirmed_by = linked.get("by")
+            elif linked.get("verdict") == "rejected":
+                rejected_by = linked.get("by")
+
+        if verdict == "review" and seq not in decided_by_seq:
+            open_reviews.append(seq)
+
+        declared_by = rec_foreseen.get("declared_by") or foreseen.declared_by
+        declared_on = rec_foreseen.get("declared_on") or foreseen.declared_on
+        if verdict == "inside":
+            if declared_by and declared_on:
+                factual_predicate = f"inside the foreseen changes declared on {declared_on} by {declared_by}"
+            elif declared_by:
+                factual_predicate = f"inside the foreseen changes declared by {declared_by}"
+            else:
+                factual_predicate = "inside accepted state"
+        elif verdict == "review":
+            if confirmed_by:
+                factual_predicate = f"outside declared foreseen changes; confirmed by {confirmed_by}"
+            elif rejected_by:
+                factual_predicate = f"outside declared foreseen changes; rejected by {rejected_by}"
+            else:
+                factual_predicate = "outside declared foreseen changes; open review"
+        elif verdict == "blocked":
+            factual_predicate = "pre-flight checks failed; cell blocked"
+        elif verdict == "confirmed":
+            factual_predicate = f"review record #{dec.get('decides_seq') if dec else '?'} confirmed by {confirmed_by or 'unknown'}"
+        elif verdict == "rejected":
+            factual_predicate = f"review record #{dec.get('decides_seq') if dec else '?'} rejected by {rejected_by or 'unknown'}"
+        else:
+            factual_predicate = "initial baseline record for cell"
+
+        change_items = rec.get("changes") or []
+        entries.append(
+            {
+                "seq": seq,
+                "at": rec.get("at"),
+                "verdict": verdict,
+                "gate_result": (rec.get("gate") or {}).get("result"),
+                "changes_count": len(change_items),
+                "change_kinds": sorted({str(c.get("kind", "")) for c in change_items if isinstance(c, dict)}),
+                "summary": "; ".join(
+                    str(c.get("summary", "")) for c in change_items[:4] if isinstance(c, dict)
+                )
+                or str(rec.get("verdict_note", "")),
+                "confirmed_by": confirmed_by,
+                "rejected_by": rejected_by,
+                "approver_id": approver_id,
+                "approver_kid": approver_kid,
+                "signed_with": signed_with,
+                "foreseen_changes_sha256": foreseen_sha,
+                "prev_record_sha256": rec.get("prev_record_sha256"),
+                "record_sha256": record_sha256(rec),
+                "factual_predicate": factual_predicate,
+            }
+        )
+
+    st = status(root, config) if records else None
+    latest = records[-1] if records else None
+    return {
+        "present": len(records) > 0,
+        "record_count": len(records),
+        "chain_valid": chain_check.valid,
+        "chain_error": chain_check.error,
+        "head_seq": int(latest["seq"]) if latest is not None else None,
+        "head_sha256": record_sha256(latest) if latest is not None else None,
+        "latest_verdict": latest.get("verdict") if latest is not None else None,
+        "ok_to_run": st["ok_to_run"] if st is not None else None,
+        "status_reason": st["reason"] if st is not None else None,
+        "unrecorded_changes_count": len(st["unrecorded_changes"]) if st is not None else 0,
+        "open_review_seqs": open_reviews,
+        "open_review_count": len(open_reviews),
+        "verdict_counts": verdict_counts,
+        "foreseen": foreseen.summary(),
+        "foreseen_changes_sha256": foreseen.sha256,
+        "statement": RECORD_STATEMENT,
+        "records": entries,
+    }

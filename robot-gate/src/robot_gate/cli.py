@@ -190,8 +190,19 @@ from .sensor_fabric import (
     SensorSpec,
     propose_robot_md_stanza,
 )
+from .eu_compliance import (
+    EU_PROFILE_NAME,
+    HARDWARE_BOUNDARY_FILENAME,
+    build_hardware_safety_boundary_template,
+    load_hardware_safety_boundary,
+)
 from .trust import TrustLadder, TrustLevel
-from .vault_client import fetch_vault_status, push_receipt_to_vault
+from .vault_client import (
+    fetch_vault_status,
+    push_change_chain_to_vault,
+    push_change_to_vault,
+    push_receipt_to_vault,
+)
 from .onboard import (
     AI_TIER_CHOICES,
     HAND_FAMILY_CHOICES,
@@ -453,7 +464,13 @@ def _cmd_check(args: argparse.Namespace) -> int:
         provider = SOArm101LiveProvider(root / cfg.manifest_path, port=args.port, baud=args.baud)
 
     try:
-        receipt = run_gate_check(root, cfg, telemetry_provider=provider, sim_only=args.sim_only)
+        receipt = run_gate_check(
+            root,
+            cfg,
+            telemetry_provider=provider,
+            sim_only=args.sim_only,
+            enforce_change_check=not getattr(args, "skip_change_check", False),
+        )
     except Exception as exc:  # noqa: BLE001
         if not args.live:
             raise
@@ -505,7 +522,8 @@ def _cmd_change(args: argparse.Namespace) -> int:
     pub = (root / cfg.public_key_path) if cfg.public_key_path else None
 
     if args.action == "verify":
-        res = verify_change_log(root, pub)
+        approver_pub = Path(args.approver_pubkey).expanduser().resolve() if getattr(args, "approver_pubkey", None) else None
+        res = verify_change_log(root, pub, approver_public_keys=approver_pub, require_approver_keys=approver_pub is not None)
         if args.json:
             print(json.dumps({"valid": res.valid, "count": res.count, "error": res.error}, indent=2))
         elif res.valid:
@@ -530,17 +548,34 @@ def _cmd_change(args: argparse.Namespace) -> int:
             print(f"error: give the record number, e.g. `robot-gate change {args.action} 3 --by NAME`", file=sys.stderr)
             return 2
         try:
-            rec, path = decide(root, cfg, seq=int(args.target), by=args.by or "",
-                               decision="confirmed" if args.action == "confirm" else "rejected",
-                               note=args.note or "")
+            rec, path = decide(
+                root,
+                cfg,
+                seq=int(args.target),
+                by=args.by or "",
+                decision="confirmed" if args.action == "confirm" else "rejected",
+                note=args.note or "",
+                approver_key_path=getattr(args, "approver_key", None),
+                approver_id=getattr(args, "approver_id", None),
+                approver_kid=getattr(args, "approver_kid", None),
+            )
         except (DecisionError, ValueError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
+        vault_res = None
+        if getattr(args, "push_vault", False):
+            vault_res = push_change_to_vault(path, cell_name=root.name, vault_url=getattr(args, "vault_url", None))
         if args.json:
-            print(json.dumps(rec, indent=2))
+            if vault_res is not None:
+                print(json.dumps({"record": rec, "vault_push": vault_res.to_dict()}, indent=2))
+            else:
+                print(json.dumps(rec, indent=2))
         else:
             print(f"robot-gate change #{rec['seq']}: {rec['verdict'].upper()}  {rec['verdict_note']}")
-            print(f"Record ({rec['signature'][0]['alg']}): {path}")
+            sig_algs = ", ".join(s.get("alg", "?") for s in rec.get("signature", []))
+            print(f"Record ({sig_algs}): {path}")
+            if vault_res is not None:
+                print(f"Vault push [{vault_res.status.upper()}]: {vault_res.error or vault_res.change_id}")
         return 0
 
     if args.action == "log":
@@ -567,9 +602,15 @@ def _cmd_change(args: argparse.Namespace) -> int:
             provider = SOArm101LiveProvider(root / cfg.manifest_path, port=args.port, baud=args.baud)
         receipt = run_gate_check(root, cfg, telemetry_provider=provider, sim_only=sim_only)
     res = record_change(root, cfg, receipt=receipt, sim_only=sim_only)
+    vault_res = None
+    if res.record is not None and res.path is not None and getattr(args, "push_vault", False):
+        vault_res = push_change_to_vault(res.path, cell_name=root.name, vault_url=getattr(args, "vault_url", None))
 
     if args.json:
-        print(json.dumps(res.record, indent=2))
+        if vault_res is not None:
+            print(json.dumps({"record": res.record, "vault_push": vault_res.to_dict()}, indent=2))
+        else:
+            print(json.dumps(res.record, indent=2))
     elif res.record is None:
         print(f"No changes since change record #{res.previous_seq}. Nothing recorded.")
     else:
@@ -590,6 +631,8 @@ def _cmd_change(args: argparse.Namespace) -> int:
             print("  changed/added/removed = different, no stricter-or-looser judgement; logged = version only.")
             print("  " + rec["statement"])
         print(f"Record ({rec['signature'][0]['alg']}): {res.path}")
+        if vault_res is not None:
+            print(f"Vault push [{vault_res.status.upper()}]: {vault_res.error or vault_res.change_id}")
     if res.record is None:
         return 0
     return 1 if res.record["verdict"] == "blocked" else 0
@@ -1841,6 +1884,8 @@ def _cmd_compliance_pack(args: argparse.Namespace) -> int:
             embodiment=args.embodiment,
             integrator=_integrator_from_args(args),
             rrn=getattr(args, "rrn", None),
+            profile=getattr(args, "profile", None),
+            hardware_boundary_path=getattr(args, "boundary", None),
         )
     except Exception as exc:
         if args.json:
@@ -1866,6 +1911,8 @@ def _cmd_compliance_pack(args: argparse.Namespace) -> int:
         print(f"  Manifest    : {pack.manifest_path} ({pack.manifest_sha256})")
         print(f"  HTML dossier: {pack.dossier_html_path}")
         print(f"  Evidence    : {pack.evidence_count} hashed artifact(s) · 0 private keys bundled")
+        if pack.eu_artifacts:
+            print(f"  EU Artifacts: {len(pack.eu_artifacts)} file(s) (profile={pack.profile or 'standard'})")
         print(f"  Verify      : robot-gate compliance-pack --verify {pack.zip_path}")
         _print_next_actions_footer(root)
     return 0
@@ -1919,6 +1966,104 @@ def _cmd_vault_status(args: argparse.Namespace) -> int:
     else:
         print(f"Vault status [ERROR]: {res.error}", file=sys.stderr)
     return 0 if (res.ok or res.offline) else 1
+
+
+def _cmd_vault_push_changes(args: argparse.Namespace) -> int:
+    root = Path(args.dir).resolve()
+    if getattr(args, "all", False):
+        results = push_change_chain_to_vault(
+            root,
+            robot_id=args.robot_id,
+            cell_name=args.cell_name,
+            vault_url=args.vault_url,
+        )
+        if args.json:
+            print(json.dumps({"results": [r.to_dict() for r in results]}, indent=2))
+        else:
+            if not results:
+                print("No change records found under .robot-gate/changes/.")
+            for r in results:
+                if r.ok:
+                    print(f"Vault change push [{r.status.upper()}]: seq=#{r.seq} verdict={r.verdict} id={r.change_id}")
+                elif r.offline:
+                    print(f"Vault change push [OFFLINE]: {r.error}")
+                else:
+                    print(f"Vault change push [ERROR]: seq=#{r.seq} {r.error}", file=sys.stderr)
+        return 0 if all(r.ok or r.offline for r in results) else 1
+
+    res = push_change_to_vault(
+        root,
+        seq=getattr(args, "seq", None),
+        robot_id=args.robot_id,
+        cell_name=args.cell_name,
+        vault_url=args.vault_url,
+    )
+    if args.json:
+        print(json.dumps(res.to_dict(), indent=2))
+    elif res.ok:
+        print(
+            f"Vault change push [{res.status.upper()}]: seq=#{res.seq} verdict={res.verdict} "
+            f"id={res.change_id} sha256={str(res.record_sha256 or '')[:16]}"
+        )
+    elif res.offline:
+        print(f"Vault change push [OFFLINE]: {res.error}")
+    else:
+        print(f"Vault change push [ERROR]: {res.error}", file=sys.stderr)
+    return 0 if (res.ok or res.offline) else 1
+
+
+def _cmd_boundary(args: argparse.Namespace) -> int:
+    root = Path(args.dir).resolve()
+    target = Path(args.path).expanduser().resolve() if getattr(args, "path", None) else (root / HARDWARE_BOUNDARY_FILENAME)
+    if args.action == "init":
+        if target.exists() and not getattr(args, "force", False):
+            print(f"error: {target} already exists (use --force to overwrite)", file=sys.stderr)
+            return 2
+        emb = getattr(args, "embodiment", None) or "so_arm101"
+        org = getattr(args, "org", None) or "REPLACE: Manufacturer or System Integrator Legal Name"
+        rrn = getattr(args, "rrn", None)
+        gate_yaml = root / "gate.yaml"
+        if gate_yaml.is_file() and getattr(args, "embodiment", None) is None:
+            try:
+                cfg = GateConfig.load(gate_yaml)
+                if cfg.embodiment:
+                    emb = cfg.embodiment
+            except Exception:
+                pass
+        doc = build_hardware_safety_boundary_template(embodiment=emb, organization=org, rrn=rrn)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+        if args.json:
+            print(json.dumps({"ok": True, "path": str(target), "boundary": doc}, indent=2))
+        else:
+            print(f"Wrote hardware safety boundary draft: {target}")
+            print("Fill in your certified safety PLC, ISO 13850 E-stop circuit ID, and ISO 13849-1 / SISTEMA reference.")
+        return 0
+
+    doc, found_path, errs = load_hardware_safety_boundary(root, getattr(args, "path", None))
+    valid = doc is not None and len(errs) == 0
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "valid": valid,
+                    "present": doc is not None,
+                    "path": str(found_path) if found_path else None,
+                    "errors": errs,
+                    "boundary": doc,
+                },
+                indent=2,
+            )
+        )
+    elif valid:
+        print(f"Hardware safety boundary OK ({found_path}): software_pl_sil_credit=0, status={doc.get('status')}")
+    elif doc is None and not errs:
+        print(f"Hardware safety boundary not found in {root}. Run `robot-gate boundary init --dir {root}`.", file=sys.stderr)
+    else:
+        print(f"Hardware safety boundary INVALID ({found_path or args.path}):", file=sys.stderr)
+        for err in errs:
+            print(f"  - {err}", file=sys.stderr)
+    return 0 if valid else 1
 
 
 _CONNECT_CLOUD_CLIENTS: frozenset[str] = frozenset({"claude", "antigravity", "codex", "gemini"})
@@ -4034,6 +4179,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("--live", action="store_true", help="Probe live hardware bus for calibration drift")
     p_chk.add_argument("--port", default="/dev/ttyACM0")
     p_chk.add_argument("--baud", type=int, default=1_000_000)
+    p_chk.add_argument(
+        "--skip-change-check",
+        action="store_true",
+        help="Bypass Change Check enforcement when foreseen_changes.yaml is present",
+    )
     p_chk.add_argument("--json", action="store_true", help="Output full JSON receipt")
     p_chk.set_defaults(func=_cmd_check)
 
@@ -4054,7 +4204,27 @@ def build_parser() -> argparse.ArgumentParser:
                        help="record (default): write a record if anything changed; log: list records; verify: check "
                             "signatures and chain; status: may the cell run now; confirm/reject N: a person decides on a review")
     p_chg.add_argument("target", nargs="?", default=None, help="Record number for confirm or reject")
-    p_chg.add_argument("--by", default=None, help="Name of the person confirming or rejecting")
+    p_chg.add_argument("--by", default=None, help="Name or role token of the person confirming or rejecting")
+    p_chg.add_argument(
+        "--approver-id",
+        default=None,
+        help="Approver identifier or pseudonymized role token (e.g. role:cell_tech_shift_a) for confirm/reject",
+    )
+    p_chg.add_argument(
+        "--approver-key",
+        default=None,
+        help="Optional per-approver Ed25519 private key PEM to co-sign confirm/reject decisions",
+    )
+    p_chg.add_argument(
+        "--approver-kid",
+        default=None,
+        help="Optional key ID for per-approver Ed25519 signature (defaults to --approver-id)",
+    )
+    p_chg.add_argument(
+        "--approver-pubkey",
+        default=None,
+        help="verify: Ed25519 public key PEM file or directory of approver public keys",
+    )
     p_chg.add_argument("--note", default=None, help="Why (kept in the record)")
     p_chg.add_argument("--dir", default=".")
     p_chg.add_argument("--live", action="store_true", help="Re-run the checks against the live arm (default: simulation)")
@@ -4062,6 +4232,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_chg.add_argument("--baud", type=int, default=1_000_000)
     p_chg.add_argument("--no-gate", action="store_true", help="Record without re-running the checks (verdict is review)")
     p_chg.add_argument("--explain", action="store_true", help="Explain the directions and what the record does not decide")
+    p_chg.add_argument(
+        "--push-vault",
+        action="store_true",
+        help="Push newly written change record to Fleet Vault if GRAFT_VAULT_API_KEY is set (0 calls if unset)",
+    )
+    p_chg.add_argument("--vault-url", default=None, help="Override Fleet Vault changes API URL")
     p_chg.add_argument("--json", action="store_true")
     p_chg.set_defaults(func=_cmd_change)
 
@@ -4355,6 +4531,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument("--partner-id", default=None, help="Your Graft partner id, if you have one (with --integrator)")
     p_comp.add_argument("--rrn", default=None, help="The robot's RRF Robot Registration Number (default: `rrn` in ROBOT.md)")
     p_comp.add_argument(
+        "--profile",
+        default=None,
+        choices=["standard", EU_PROFILE_NAME],
+        help=f"Optional structured compliance profile (e.g. '{EU_PROFILE_NAME}' for Annex IV, Annex V drafts, ISO 12100 CSV, hardware boundary)",
+    )
+    p_comp.add_argument(
+        "--boundary",
+        default=None,
+        metavar="PATH",
+        help="Optional path to hardware_safety_boundary.json declaration",
+    )
+    p_comp.add_argument(
         "--verify",
         default=None,
         metavar="PATH",
@@ -4390,6 +4578,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_vs.add_argument("--vault-url", default=None, help="Override Vault API URL")
     p_vs.add_argument("--json", action="store_true", help="Output structured JSON")
     p_vs.set_defaults(func=_cmd_vault_status)
+
+    p_vc = vault_sub.add_parser(
+        "push-changes",
+        help="Push signed Change Check record(s) to Hosted Fleet Vault (POST /api/vault/changes; opt-in via GRAFT_VAULT_API_KEY)",
+    )
+    p_vc.add_argument("--dir", default=".", help="Workspace directory or change record JSON path")
+    p_vc.add_argument("--seq", type=int, default=None, help="Specific change record sequence number (default: latest)")
+    p_vc.add_argument("--all", action="store_true", help="Push every record in .robot-gate/changes/ in sequence order")
+    p_vc.add_argument("--robot-id", default=None, help="Override robot identifier")
+    p_vc.add_argument("--cell-name", default=None, help="Optional shop/cell label")
+    p_vc.add_argument("--vault-url", default=None, help="Override Vault changes API URL")
+    p_vc.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_vc.set_defaults(func=_cmd_vault_push_changes)
+
+    p_bnd = sub.add_parser(
+        "boundary",
+        help="Initialize or validate hardware_safety_boundary.json (ISO 13850 / ISO 13849-1 / 0 PL/SIL software declaration)",
+    )
+    p_bnd.add_argument("action", choices=["init", "check"])
+    p_bnd.add_argument("--dir", default=".", help="Workspace directory")
+    p_bnd.add_argument("--path", default=None, help="Explicit hardware_safety_boundary.json file path")
+    p_bnd.add_argument("--embodiment", default=None, help="Embodiment name override (init)")
+    p_bnd.add_argument("--org", default=None, help="Organization legal name (init)")
+    p_bnd.add_argument("--rrn", default=None, help="Optional RRN (init)")
+    p_bnd.add_argument("--force", action="store_true", help="Overwrite existing file (init)")
+    p_bnd.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_bnd.set_defaults(func=_cmd_boundary)
 
     p_interop = sub.add_parser(
         "interop",

@@ -23,6 +23,7 @@ import binascii
 import fnmatch
 import hashlib
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -62,6 +63,7 @@ class Foreseen:
     status: str  # valid | absent | unsigned | invalid_signature | invalid
     rules: list[dict[str, Any]] = field(default_factory=list)
     declared_by: str | None = None
+    declared_on: str | None = None
     risk_assessment_ref: str | None = None
     kid: str | None = None
     sha256: str | None = None
@@ -78,6 +80,7 @@ class Foreseen:
             "sha256": self.sha256,
             "kid": self.kid,
             "declared_by": self.declared_by,
+            "declared_on": self.declared_on,
             "risk_assessment_ref": self.risk_assessment_ref,
             "error": self.error,
         }
@@ -147,7 +150,10 @@ def load(path: Path, public_key_path: Path | None) -> Foreseen:
         rules = validate(data)
     except (yaml.YAMLError, ForeseenError) as exc:
         return Foreseen(path, "invalid", sha256=sha, kid=kid, error=str(exc))
+    raw_declared_on = data.get("declared_on")
+    declared_on = str(raw_declared_on).strip() if raw_declared_on is not None and str(raw_declared_on).strip() else None
     base = dict(path=path, rules=rules, declared_by=data["declared_by"],
+                declared_on=declared_on,
                 risk_assessment_ref=data["risk_assessment_ref"], kid=kid, sha256=sha)
     if sig is None:
         return Foreseen(status="unsigned", error="file has no FORESEEN-SIG footer; run `robot-gate foreseen sign`", **base)
@@ -199,6 +205,7 @@ def template(state: dict[str, Any]) -> str:
     doc = {
         "version": FORESEEN_VERSION,
         "declared_by": "REPLACE: the person or company that wrote the risk assessment",
+        "declared_on": time.strftime("%Y-%m-%d", time.gmtime()),
         "risk_assessment_ref": "REPLACE: document id and revision, e.g. RA-2027-014 rev B",
         "rules": rules,
     }
