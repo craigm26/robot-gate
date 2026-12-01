@@ -47,6 +47,7 @@ from urllib.parse import parse_qs, urlparse
 import segno
 
 from robot_gate import __version__
+from robot_gate.bench import events as bench_events
 from robot_gate.bench.record import RECORD_NAME, verify_dir, write_record
 from robot_gate.bounded_bridge import check_swept_path_fast
 
@@ -97,6 +98,25 @@ class BenchConfig:
         return self.run_cmd is None
 
 
+ROTATE_FILTERS = {0: "", 90: ",transpose=1", 180: ",hflip,vflip", 270: ",transpose=2"}
+
+
+def parse_camera_spec(spec: str) -> tuple[str, str, int]:
+    """'/dev/video0', '/dev/video0=Wrist camera' or '/dev/video0=Wrist camera@180' -> (device, label, rotate)."""
+    dev, _, label = spec.partition("=")
+    rotate = 0
+    for part in (label, dev):
+        head, sep, tail = part.rpartition("@")
+        if sep and tail.strip() in ("0", "90", "180", "270"):
+            rotate = int(tail)
+            if part is label:
+                label = head
+            else:
+                dev = head
+            break
+    return dev.strip(), label.strip(), rotate
+
+
 class Camera:
     def __init__(self, cam_id: str, name: str, source: str):
         self.id, self.name, self.source = cam_id, name, source
@@ -110,6 +130,7 @@ class Camera:
         self.done = threading.Event()
         self.proc: subprocess.Popen | None = None
         self.device: str | None = None
+        self.rotate = 0  # degrees clockwise to turn the picture upright
 
     def public(self) -> dict[str, Any]:
         if self.source == "device" and self.file is not None:
@@ -149,6 +170,9 @@ class Bench:
         self.log: list[str] = []
         self.events: list[dict[str, Any]] = []
         self.moves: list[dict[str, Any]] = []
+        self.cell: dict[str, Any] | None = None
+        self.telemetry: dict[str, Any] = {}
+        self.summary: dict[str, Any] = {}
         self.position = list(DEMO_CELL["home"])
         self.cams: dict[str, Camera] = {}
         self.record_want = False
@@ -189,7 +213,9 @@ class Bench:
                 "state": self.state,
                 "message": self.message,
                 "log": self.log[-200:],
-                "cell": DEMO_CELL if self.cfg.demo else None,
+                "cell": DEMO_CELL if self.cfg.demo else self.cell,
+                "telemetry": self.telemetry,
+                "summary": self.summary,
                 "moves": self.moves,
                 "position": self.position,
                 "cameras": [c.public() for c in self.cams.values()],
@@ -200,7 +226,8 @@ class Bench:
                 "record": self.record_summary,
                 "out": str(self.out or ""),
                 "device_cameras": [
-                    c.partition("=")[2] or c for c in self.cfg.device_cameras
+                    parse_camera_spec(c)[1] or parse_camera_spec(c)[0]
+                    for c in self.cfg.device_cameras
                 ],
                 "join": self.join_url.split("/?")[0] if self.join_url else None,
             }
@@ -313,13 +340,11 @@ class Bench:
         try:
             self.set("starting", "Starting the cameras.")
             for i, spec in enumerate(self.cfg.device_cameras):
-                dev, _, label = spec.partition("=")
+                dev, label, rotate = parse_camera_spec(spec)
                 cam = Camera(
-                    f"dev{i}",
-                    label.strip() or f"Camera {i + 1} on this machine",
-                    "device",
+                    f"dev{i}", label or f"Camera {i + 1} on this machine", "device"
                 )
-                cam.device = dev
+                cam.device, cam.rotate = dev, rotate
                 cam.file = self.out / f"camera-dev{i}.mkv"
                 cam.proc = subprocess.Popen(
                     [
@@ -443,7 +468,7 @@ class Bench:
         cmd = self._cmd(template)
         self.say("$ " + " ".join(shlex.quote(c) for c in cmd))
         logf = (self.out / f"{step}.log").open("wb")
-        env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+        env = {**os.environ, "PYTHONUNBUFFERED": "1", "GRAFT_BENCH": "1"}
         proc = subprocess.Popen(
             cmd,
             cwd=self.cfg.cwd,
@@ -467,7 +492,7 @@ class Bench:
             buf += chunk
             *lines, buf = buf.split(b"\n")
             for line in lines:
-                self.say(line.decode(errors="replace"))
+                self._line(step, line.decode(errors="replace"))
             if interactive and not asked:
                 m = self.confirm_re.search(buf.decode(errors="replace"))
                 if m:
@@ -479,7 +504,7 @@ class Bench:
                         }
                     self.event("confirmation_asked", expected=m.group(1))
         if buf:
-            self.say(buf.decode(errors="replace"))
+            self._line(step, buf.decode(errors="replace"))
         rc = proc.wait()
         logf.close()
         with self.lock:
@@ -489,6 +514,81 @@ class Bench:
         self.event(f"{step}_exit", exit_code=rc)
         self.say(f"{step} exited with code {rc}")
         return rc
+
+    def _line(self, step: str, text: str) -> None:
+        """One line of script output: show it, or apply the Graft Bench event it carries."""
+        at = text.find(bench_events.PREFIX)
+        if at < 0:
+            self.say(text)
+            return
+        if text[:at].strip():
+            self.say(text[:at])
+        event = bench_events.parse(text[at:])
+        if event is None:
+            self.say(text[at:])
+            return
+        try:
+            self.apply_event(step, event)
+        except Exception as exc:  # noqa: BLE001 - a bad event must never stop a run
+            self.say(f"(ignored a malformed bench event: {exc.__class__.__name__})")
+
+    def apply_event(self, step: str, ev: dict[str, Any]) -> None:
+        kind = ev.get("type")
+        with self.lock:
+            if kind == "cell":
+                ws = ev.get("workspace") or {}
+                if ws.get("min") and ws.get("max"):
+                    self.cell = {
+                        "name": ev.get("name") or self.cfg.robot or "Robot",
+                        "workspace": {"min": ws["min"], "max": ws["max"]},
+                        "keep_out": [
+                            k
+                            for k in ev.get("keep_out") or []
+                            if k.get("min") and k.get("max")
+                        ],
+                        "home": ev.get("home") or [0.0, 0.0, 0.0],
+                    }
+                    self.position = list(self.cell["home"])
+            elif kind == "telemetry":
+                self.telemetry = {k: v for k, v in ev.items() if k != "type"}
+                self.telemetry["step"] = step
+            elif kind == "move":
+                move = {
+                    "index": ev.get("index"),
+                    "label": str(ev.get("label") or f"Move {ev.get('index')}"),
+                    "from": ev.get("from"),
+                    "to": ev.get("to"),
+                    "allowed": bool(ev.get("allowed")),
+                    "reason": ev.get("reason"),
+                    "kernel": ev.get("kernel"),
+                    "moves_hardware": bool(ev.get("moves_hardware")),
+                    "status": "moving" if ev.get("allowed") else "denied",
+                    "checked_at": now(),
+                    "duration_ms": 1200 if ev.get("allowed") else 900,
+                    "total": ev.get("total"),
+                }
+                self.moves = [
+                    m for m in self.moves if m.get("index") != move["index"]
+                ] + [move]
+            elif kind == "move_done":
+                for m in self.moves:
+                    if m.get("index") == ev.get("index"):
+                        m["status"] = ev.get("status") or (
+                            "done" if m["allowed"] else "held"
+                        )
+                        m["max_delta_steps"] = ev.get("max_delta_steps")
+                        m["done_at"] = now()
+                        if m["allowed"] and isinstance(m.get("to"), list):
+                            self.position = list(m["to"])
+            elif kind == "summary":
+                self.summary = {k: v for k, v in ev.items() if k != "type"}
+        self.event(
+            f"script_{kind}",
+            data={k: v for k, v in ev.items() if k not in ("type", "from", "to")},
+        )
+        if kind == "move":
+            verdict = "ALLOW" if ev.get("allowed") else f"DENY {ev.get('reason')}"
+            self.say(f"Move {ev.get('index')}: {ev.get('label')}: {verdict}")
 
     def answer(self, typed: str) -> str | None:
         with self.lock:
@@ -612,6 +712,7 @@ class Bench:
                 "name": c.name,
                 "source": c.source,
                 "device": c.device,
+                "rotate": c.rotate,
                 "file": c.file.name if c.file else None,
                 "started_at": c.started_at,
                 "stopped_at": c.stopped_at,
@@ -640,6 +741,10 @@ class Bench:
                     "commands": self.commands,
                     "confirmations": self.confirmations,
                     "paused_services": list(self.cfg.pause_services),
+                    "cell": self.cell,
+                    "moves": self.moves,
+                    "telemetry": self.telemetry,
+                    "summary": self.summary,
                 }
             )
         return body
@@ -815,9 +920,12 @@ def make_handler(bench: Bench, token: str, secure: bool):
                             "-video_size",
                             "1280x720",
                             "-i",
-                            bench.cfg.device_cameras[i].partition("=")[0],
+                            parse_camera_spec(bench.cfg.device_cameras[i])[0],
                             "-vf",
-                            r"select=gte(n\,14)",
+                            r"select=gte(n\,14)"
+                            + ROTATE_FILTERS[
+                                parse_camera_spec(bench.cfg.device_cameras[i])[2]
+                            ],
                             "-frames:v",
                             "1",
                             "-c:v",
@@ -1077,6 +1185,18 @@ def verify_cli(run_dir: Path, trusted_key: Path | None) -> int:
 
 
 def main_from_args(args: Any) -> int:
+    if getattr(args, "video", None):
+        from robot_gate.bench.video import make_video
+
+        res = make_video(
+            Path(args.video),
+            Path(args.video_out) if args.video_out else None,
+            tuple(x.strip() for x in args.formats.split(",") if x.strip()),
+            args.main_camera,
+        )
+        print("Videos:\n  " + "\n  ".join(res["videos"]))
+        print("Stills:\n  " + "\n  ".join(res["stills"]))
+        return 0
     if getattr(args, "verify", None):
         return verify_cli(
             Path(args.verify), Path(args.trusted_key) if args.trusted_key else None

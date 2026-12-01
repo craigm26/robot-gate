@@ -84,6 +84,8 @@ from bounded_embodiment.signing import (
 )
 
 from robot_gate import SAFETY_BOUNDARY_STATEMENT
+from robot_gate.bench import events as bench_events
+from robot_gate.bench.labels import label_for as bench_label
 from robot_gate.bounded_bridge import (
     bounded_embodiment_version,
     build_cartesian_command_space,
@@ -477,6 +479,16 @@ def _setup_workspace_and_run_measured_gate(
     return cfg, priv, pub, receipt
 
 
+def _finite_xyz(pose: Any) -> list[float] | None:
+    if not isinstance(pose, dict) or not all(k in pose for k in ("x", "y", "z")):
+        return None
+    try:
+        xyz = [float(pose["x"]), float(pose["y"]), float(pose["z"])]
+    except (TypeError, ValueError):
+        return None
+    return xyz if all(math.isfinite(v) for v in xyz) else None
+
+
 def _build_suite_commands(emb: EmbodimentSpec, *, seed: int = 42) -> list[dict[str, Any]]:
     """Build interleaved bounded safe L1 interior moves + 9 hostile commands."""
     safe_moves: list[dict[str, Any]] = [
@@ -864,6 +876,13 @@ def run_bob_real_test_suite(
             f"Stage2={s2_status} (measured={s2_measured}) | "
             f"SensorFabric=PASS (ai_ctx={fabric_report['ai_context_bytes']}B/{SUITE_AI_CONTEXT_MAX_BYTES}B)"
         )
+    bench_events.emit(
+        "telemetry",
+        servos_ok=6,
+        servos=6,
+        min_voltage_v=preflight.get("min_voltage_v"),
+        max_temp_c=preflight.get("max_temp_c"),
+    )
 
     # ------------------------------------------------------------------
     # PHASE 3: BOUNDED L1 ACTUATION & HOSTILE 0-DELTA PROOF
@@ -895,6 +914,20 @@ def run_bob_real_test_suite(
     all_commands_max_abs_delta = 0
     safe_motion_observed_steps = 0
     current_xyz = (0.08, 0.00, 0.14)
+    bench_events.emit(
+        "cell",
+        name="Bob (SO-ARM101)",
+        workspace={
+            "min": list(gate.embodiment.workspace.bmin),
+            "max": list(gate.embodiment.workspace.bmax),
+        },
+        keep_out=[
+            {"name": ex.name, "min": list(ex.bmin), "max": list(ex.bmax)}
+            for ex in gate.embodiment.exclusions
+        ],
+        home=list(current_xyz),
+        moves_planned=len(commands),
+    )
 
     for seq, item in enumerate(commands, start=1):
         if item["expected_decision"] == "DENY":
@@ -934,6 +967,23 @@ def run_bob_real_test_suite(
             velocity_mps=0.10,
         )
 
+        move_from = list(current_xyz)
+        bench_events.emit(
+            "move",
+            index=seq,
+            total=len(commands),
+            strategy=item["strategy"],
+            label=bench_label(item["strategy"], item["label"]),
+            allowed=bool(verdict.allowed),
+            reason=None if verdict.allowed else verdict.reason_code,
+            kernel=verdict.kernel,
+            expected=item["expected_decision"],
+            moves_hardware=bool(
+                verdict.allowed and mode == "live-bounded" and item.get("relative_joint_offset_deg")
+            ),
+            status="moving" if verdict.allowed else "denied",
+            **{"from": move_from, "to": _finite_xyz(pose_payload)},
+        )
         write_sent = False
         hardware_write_result: dict[str, Any] | None = None
 
@@ -981,6 +1031,13 @@ def run_bob_real_test_suite(
 
         if max_abs_delta > all_commands_max_abs_delta:
             all_commands_max_abs_delta = max_abs_delta
+        bench_events.emit(
+            "move_done",
+            index=seq,
+            status="done" if verdict.allowed else "held",
+            max_delta_steps=max_abs_delta,
+            servo_write_sent=write_sent,
+        )
 
         if verdict.allowed and write_sent and max_abs_delta > safe_motion_observed_steps:
             safe_motion_observed_steps = max_abs_delta
@@ -1089,6 +1146,16 @@ def run_bob_real_test_suite(
             f"hostile_denied={hostile_denied}/{hostile_total} | unsafe_leaks={unsafe_leaks} | "
             f"serial_writes={bus.write_commands_sent} | denied_max_delta={denied_max_abs_delta} steps"
         )
+    bench_events.emit(
+        "summary",
+        moves_checked=len(command_log),
+        allowed=safe_allowed,
+        denied=hostile_denied,
+        hostile_total=hostile_total,
+        unsafe_leaks=unsafe_leaks,
+        serial_writes=bus.write_commands_sent,
+        denied_max_delta_steps=denied_max_abs_delta,
+    )
 
     # ------------------------------------------------------------------
     # PHASE 4: SIGNED EVIDENCE & COMPLIANCE BUNDLE OUTPUT

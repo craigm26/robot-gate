@@ -191,6 +191,7 @@ footer { margin-top:22px; color:var(--ink-muted); font-size:12.5px; max-width:82
           <p class="note" id="stopNote"></p>
         </div>
 
+        <div class="stats hidden" id="telemetry"></div>
         <div class="stats hidden" id="stats">
           <div class="stat"><b id="sChecked">0</b><span>moves checked</span></div>
           <div class="stat"><b id="sAllowed" style="color:var(--moss)">0</b><span>allowed</span></div>
@@ -307,10 +308,10 @@ const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).
 let anim = { pos: null, from: null, to: null, t0: 0, dur: 0, key: "" };
 function bounds(cell, ax) {
   const pts = [cell.workspace.min, cell.workspace.max];
-  (S.moves || []).forEach(m => pts.push(m.to));
+  if (S.mode === "demo") (S.moves || []).forEach(m => { if (m.to) pts.push(m.to); });
   let lo = [Infinity, Infinity], hi = [-Infinity, -Infinity];
   pts.forEach(p => { ax.forEach((a, k) => { lo[k] = Math.min(lo[k], p[a]); hi[k] = Math.max(hi[k], p[a]); }); });
-  const span = Math.max(hi[0] - lo[0], hi[1] - lo[1]) * 1.18, c = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2];
+  const span = Math.max(hi[0] - lo[0], hi[1] - lo[1]) * (S.mode === "demo" ? 1.18 : 1.45), c = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2];
   return { c, span };
 }
 function draw(id, ax) {
@@ -328,16 +329,23 @@ function draw(id, ax) {
   g.setLineDash([8, 6]); g.strokeStyle = css("--line-strong"); g.lineWidth = 2; g.strokeRect(...r); g.setLineDash([]);
   // keep-out
   cell.keep_out.forEach(k => {
-    const q = box(k.min, k.max);
+    // a keep-out entirely under the workspace floor (a table) would cover the whole top view
+    if (ax[1] === 1 && k.max[2] <= cell.workspace.min[2]) return;
+    let q = box(k.min, k.max);
+    const x0 = Math.max(0, q[0]), y0 = Math.max(0, q[1]);
+    q = [x0, y0, Math.min(W, q[0] + q[2]) - x0, Math.min(H, q[1] + q[3]) - y0];
+    if (q[2] <= 0 || q[3] <= 0) return;
     g.fillStyle = css("--verm-soft"); g.fillRect(...q);
     g.save(); g.beginPath(); g.rect(...q); g.clip(); g.strokeStyle = css("--verm"); g.globalAlpha = .35; g.lineWidth = 2;
     for (let x = q[0] - q[3]; x < q[0] + q[2]; x += 14) { g.beginPath(); g.moveTo(x, q[1] + q[3]); g.lineTo(x + q[3], q[1]); g.stroke(); }
     g.restore(); g.strokeStyle = css("--verm"); g.lineWidth = 2; g.strokeRect(...q);
-    g.fillStyle = css("--verm-ink"); g.font = "600 20px " + css("--mono"); g.fillText(k.name.replace("_", " "), q[0] + 8, q[1] + 24);
+    g.fillStyle = css("--verm-ink"); g.font = "600 20px " + css("--mono"); g.fillText(k.name.replace(/_/g, " "), Math.min(q[0] + 8, W - 220), Math.max(q[1] + 24, 24));
   });
   // paths
+  const clampPt = q => [Math.max(14, Math.min(W - 14, q[0])), Math.max(14, Math.min(H - 14, q[1]))];
   (S.moves || []).forEach(m => {
-    const a = P(m.from), z = P(m.to);
+    if (!m.from || !m.to) return;
+    const a = P(m.from), z = clampPt(P(m.to));
     g.lineWidth = m.allowed ? 4 : 3; g.lineCap = "round";
     g.strokeStyle = m.allowed ? css("--moss") : css("--verm");
     g.setLineDash(m.allowed ? [] : [10, 8]); g.globalAlpha = m.allowed ? (m.status === "moving" ? 1 : .55) : .9;
@@ -371,8 +379,15 @@ requestAnimationFrame(frame);
 
 // ------------------------------------------------------------------ render state
 const fmtM = v => (v >= 0 ? "+" : "") + (v * 1000).toFixed(0) + " mm";
-const reasons = { "WORKSPACE_BOUNDARY": "leaves the workspace" };
-function why(m) { if (!m.reason) return ""; if (m.reason.startsWith("KEEPOUT:")) return "enters " + m.reason.slice(8).replace("_", " "); return reasons[m.reason] || m.reason; }
+function detail(m) {
+  if (!m.allowed) return why(m) + (m.status === "held" ? " · servos did not move" : "");
+  if (m.margin_m !== undefined) return "margin " + fmtM(m.margin_m);
+  if (m.status === "moving") return m.moves_hardware ? "moving now" : "allowed";
+  return m.moves_hardware ? "moved " + (m.max_delta_steps ?? 0) + " encoder steps" : "allowed";
+}
+function timing(m) { return m.check_us === undefined ? "" : " · checked in " + (m.check_us < 1000 ? m.check_us.toFixed(0) + " µs" : (m.check_us / 1000).toFixed(1) + " ms"); }
+const reasons = { "WORKSPACE_BOUNDARY": "leaves the workspace", "WORKSPACE_VIOLATION": "outside the limits: workspace wall or keep-out zone", "NON_FINITE_COMMAND": "not a valid number" };
+function why(m) { if (!m.reason) return ""; if (m.reason.startsWith("KEEPOUT:")) return "enters " + m.reason.slice(8).replace(/_/g, " "); return reasons[m.reason] || m.reason; }
 function setSteps(state, demo) {
   const order = ["check", "go", "run", "sign"];
   const at = { idle: -1, checking: 0, ready: 1, stopping: 1, starting: 2, running: 2, finishing: 3, done: 4, failed: -2 }[state];
@@ -383,14 +398,20 @@ function setSteps(state, demo) {
 }
 function render() {
   const demo = S.mode === "demo";
-  const kernel = (S.check && S.check.kernel) || (S.result && S.result.kernel) || "";
+  const kernel = (S.check && S.check.kernel) || (S.result && S.result.kernel) || ((S.moves || []).find(m => m.kernel) || {}).kernel || "";
   $("badges").innerHTML =
     `<span class="badge ${demo ? "demo" : "live"}">${demo ? "DEMO · simulated arm" : "LIVE · real hardware"}</span>` +
     (kernel ? `<span class="badge ${kernel.startsWith("rust") ? "rust" : ""}">${kernel.startsWith("rust") ? "Rust kernel" : "Python kernel"} · ${kernel.split(":").pop()}</span>` : "") +
     `<span class="badge">robot-gate ${S.version}</span>`;
-  $("cellTitle").textContent = S.robot;
-  $("cellCard").classList.toggle("hidden", !demo);
-  $("consoleCard").classList.toggle("hidden", demo);
+  $("cellTitle").textContent = S.cell && S.cell.name ? S.cell.name : S.robot;
+  $("cellCard").classList.toggle("hidden", !S.cell);
+  $("consoleCard").classList.toggle("hidden", !!S.cell);
+  const tm = S.telemetry || {};
+  $("telemetry").classList.toggle("hidden", !tm.servos);
+  if (tm.servos) $("telemetry").innerHTML =
+    `<div class="stat"><b style="color:var(--moss)">${tm.servos_ok}/${tm.servos}</b><span>servos healthy</span></div>` +
+    `<div class="stat"><b>${tm.min_voltage_v ?? "–"} V</b><span>lowest bus voltage</span></div>` +
+    `<div class="stat"><b>${tm.max_temp_c ?? "–"} °C</b><span>hottest servo</span></div>`;
   const labels = { idle: "Ready to start", checking: "Checking", ready: "Waiting for you", starting: "Starting cameras", running: demo ? "Running" : "Live run", finishing: "Signing", done: "Done", failed: "Stopped", stopping: "Stopping" };
   $("status").textContent = labels[S.state] || S.state;
   $("status").className = "status" + (S.state === "done" ? " ok" : S.state === "failed" ? " bad" : "");
@@ -408,10 +429,10 @@ function render() {
   $("stopNote").textContent = demo ? "Stops the remaining moves." : "Sends Ctrl+C to the script. Not an emergency stop: use the hardwired stop.";
   // moves
   const ms = S.moves || [];
-  $("movesCard").classList.toggle("hidden", !demo || !ms.length);
-  $("stats").classList.toggle("hidden", !demo || !ms.length);
+  $("movesCard").classList.toggle("hidden", !ms.length);
+  $("stats").classList.toggle("hidden", !ms.length);
   $("sChecked").textContent = ms.length; $("sAllowed").textContent = ms.filter(m => m.allowed).length; $("sDenied").textContent = ms.filter(m => !m.allowed).length;
-  $("moves").innerHTML = ms.map(m => `<li><span class="i">${m.index}</span><span class="l">${m.label}<small>${m.allowed ? "margin " + fmtM(m.margin_m) : why(m)} · checked in ${m.check_us < 1000 ? m.check_us.toFixed(0) + " µs" : (m.check_us / 1000).toFixed(1) + " ms"}</small></span><span class="chip ${m.allowed ? "allow" : "deny"}">${m.allowed ? (m.status === "moving" ? "ALLOW · moving" : "ALLOW") : "DENY · held"}</span></li>`).join("");
+  $("moves").innerHTML = ms.map(m => `<li><span class="i">${m.index}</span><span class="l">${m.label}<small>${detail(m)}${timing(m)}</small></span><span class="chip ${m.allowed ? "allow" : "deny"}">${m.allowed ? (m.status === "moving" ? "ALLOW · moving" : "ALLOW") : "DENY · held"}</span></li>`).join("");
   // cameras
   const cams = S.cameras || [];
   $("cams").innerHTML = cams.length ? cams.map(c => `<div class="cam"><span class="dot ${c.recording ? "rec" : ""}"></span><span style="flex:1;min-width:0">${c.name}${c.id === cam.id ? " (this device)" : ""}</span><span class="chip wait">${c.recording ? "REC · " + c.mb + " MB" : c.file ? c.mb + " MB saved" : "ready"}</span></div>`).join("")

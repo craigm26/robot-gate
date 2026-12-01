@@ -4158,6 +4158,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--robot", default=None, help="Robot name shown on the page and in the record")
     p_bench.add_argument("--key", default=None, help="Ed25519 private key (PEM) to sign with; default a one-off key")
     p_bench.add_argument("--verify", default=None, metavar="DIR", help="Verify a run folder offline and exit")
+    p_bench.add_argument("--video", default=None, metavar="DIR",
+                         help="Make a finished video (wide and vertical) and stills from a run folder, then exit")
+    p_bench.add_argument("--video-out", default=None, metavar="DIR", help="With --video: output folder (default DIR-media)")
+    p_bench.add_argument("--formats", default="wide,vertical", help="With --video: wide, vertical or both")
+    p_bench.add_argument("--main-camera", default=None, help="With --video: camera id to use as the main picture")
     p_bench.add_argument("--trusted-key", default=None, help="With --verify: public key (PEM) the record must be signed with")
     p_bench.set_defaults(func=_cmd_bench)
 
