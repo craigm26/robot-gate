@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.3.2] - 2026-11-30
+
+### Changed
+
+- **The Rust kernel (`graft-core`) also installs by default on Windows x86_64.**
+  graft-core 0.2.0 now has a prebuilt Windows wheel. It was cross-built and
+  checked (64-bit, exports the module entry point, links only Windows system
+  libraries and `python3.dll`) but has not yet been run on Windows. If it fails
+  to load, robot-gate uses the Python fallback, same verdicts; please report it.
+
 ## [0.3.1] - 2026-11-30
 
 ### Changed
