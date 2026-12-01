@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **Graft Bench (`robot-gate bench`).** A local web page that runs a robot, films
+  it from every connected camera and signs one record of the run. Without
+  `--run` it is a demo with a simulated arm: six planned moves, each checked by
+  the swept-path kernel before it runs, two denied on purpose. Browsers record
+  their own camera (localhost, or phones over self-signed HTTPS with `--lan`);
+  `--camera DEVICE` records a camera on the host with ffmpeg. `--check`/`--run`
+  wrap hardware scripts and forward typed confirmations from the page without
+  ever answering for the operator. Each run writes `bench-record.json` (Ed25519
+  over RFC 8785 canonical JSON, SHA-256 of every file) and
+  `robot-gate bench --verify DIR` re-checks it offline. Standard library HTTP
+  server, no new dependencies.
+
 ## [0.3.2] - 2026-11-30
 
 ### Changed

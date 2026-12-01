@@ -1,0 +1,445 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Graft Bench</title>
+<style>
+:root {
+  --paper:#f5f2eb; --card:#fffdf9; --sand:#eae4d7; --line:#dad2c3; --line-strong:#bfb5a3;
+  --ink:#181715; --ink-soft:#57524a; --ink-muted:#847d72;
+  --moss:#1f6f4a; --moss-soft:#e3f2ea; --verm:#e85d2a; --verm-soft:#fdebe4; --verm-ink:#b53e14;
+  --ochre:#c27803; --ochre-soft:#fef3db; --cobalt:#2563eb; --cobalt-soft:#e8f0fe; --cobalt-ink:#1d4ed8;
+  --shadow:0 2px 0 rgba(24,23,21,.06), 0 12px 32px rgba(24,23,21,.05);
+  --sans:"Plus Jakarta Sans","Inter",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  --mono:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper:#141311; --card:#1d1b18; --sand:#26231f; --line:#302d28; --line-strong:#4d473e;
+    --ink:#f3efe6; --ink-soft:#c5beb1; --ink-muted:#938c7f;
+    --moss:#36b37e; --moss-soft:rgba(54,179,126,.16); --verm:#ff7442; --verm-soft:rgba(255,116,66,.16); --verm-ink:#ff956e;
+    --ochre:#e5a024; --ochre-soft:rgba(229,160,36,.18); --cobalt:#60a5fa; --cobalt-soft:rgba(96,165,250,.16); --cobalt-ink:#93c5fd;
+    --shadow:0 2px 0 rgba(0,0,0,.28), 0 12px 30px rgba(0,0,0,.34);
+  }
+}
+* { box-sizing:border-box; }
+html { -webkit-text-size-adjust:100%; }
+body { margin:0; background:var(--paper); color:var(--ink); font:15px/1.5 var(--sans); }
+.wrap { max-width:1180px; margin:0 auto; padding:20px 16px 40px; }
+header { display:flex; flex-wrap:wrap; align-items:center; gap:12px 16px; margin-bottom:6px; }
+.brand { display:flex; align-items:center; gap:10px; font-weight:700; font-size:20px; letter-spacing:-.01em; }
+.brand svg { width:30px; height:30px; }
+.badges { display:flex; gap:8px; flex-wrap:wrap; }
+.badge { font:600 12px/1 var(--mono); padding:6px 9px; border-radius:999px; border:1px solid var(--line-strong); color:var(--ink-soft); background:var(--card); }
+.badge.demo { color:var(--cobalt-ink); background:var(--cobalt-soft); border-color:transparent; }
+.badge.live { color:var(--verm-ink); background:var(--verm-soft); border-color:transparent; }
+.badge.rust { color:var(--moss); background:var(--moss-soft); border-color:transparent; }
+.tagline { color:var(--ink-soft); margin:2px 0 18px; font-size:16px; }
+.steps { display:grid; grid-template-columns:repeat(4,1fr); gap:6px; margin-bottom:16px; }
+.step { display:flex; align-items:center; gap:8px; padding:9px 10px; border-radius:10px; background:var(--sand); color:var(--ink-muted); font-weight:600; font-size:13px; min-width:0; }
+.step span.n { flex:none; width:22px; height:22px; border-radius:50%; display:grid; place-items:center; font:600 12px/1 var(--mono); border:1.5px solid currentColor; }
+.step .t { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.step.on { background:var(--ink); color:var(--paper); }
+.step.ok { background:var(--moss-soft); color:var(--moss); }
+.step.bad { background:var(--verm-soft); color:var(--verm-ink); }
+.grid { display:grid; grid-template-columns:minmax(0,1.35fr) minmax(0,1fr); gap:16px; align-items:start; }
+@media (max-width:860px) {
+  .grid { grid-template-columns:minmax(0,1fr); }
+  .grid > div { display:contents; }
+  #controlCard { order:1; } #camCard { order:2; } #movesCard { order:3; } #cellCard, #consoleCard { order:4; }
+  #recordCard { order:5; } #logCard { order:6; }
+  .card + .card { margin-top:0; }
+  .steps .t { font-size:12px; }
+}
+@media (max-width:480px) { .step .t { display:none; } .step { justify-content:center; } }
+.card { background:var(--card); border:1px solid var(--line); border-radius:12px; box-shadow:var(--shadow); padding:16px; min-width:0; }
+.card + .card { margin-top:16px; }
+.card h2 { font-size:13px; text-transform:none; letter-spacing:0; color:var(--ink-muted); margin:0 0 10px; font-weight:600; }
+.views { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+@media (max-width:520px) { .views { grid-template-columns:1fr; } }
+.view { background:var(--paper); border:1px solid var(--line); border-radius:10px; padding:6px; }
+.view canvas { width:100%; height:auto; display:block; aspect-ratio: 1 / 1; }
+.view .cap { font:600 11px/1 var(--mono); color:var(--ink-muted); padding:4px 4px 2px; }
+.legend { display:flex; flex-wrap:wrap; gap:14px; margin-top:10px; color:var(--ink-soft); font-size:12.5px; }
+.legend i { display:inline-block; width:12px; height:12px; border-radius:3px; vertical-align:-2px; margin-right:6px; }
+.status { font-size:17px; font-weight:600; margin:0 0 4px; }
+.status.ok { color:var(--moss); } .status.bad { color:var(--verm-ink); }
+.sub { color:var(--ink-soft); margin:0 0 12px; }
+button { font:600 15px/1 var(--sans); padding:12px 18px; border-radius:10px; border:1px solid var(--ink); background:var(--ink); color:var(--paper); cursor:pointer; box-shadow:0 2px 0 rgba(24,23,21,.14); }
+button.ghost { background:transparent; color:var(--ink); border-color:var(--line-strong); box-shadow:none; }
+button.stop { background:var(--verm); border-color:var(--verm); color:#fff; width:100%; }
+button:disabled { opacity:.45; cursor:default; }
+.row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+input[type=text] { font:600 16px/1 var(--mono); padding:11px 12px; border-radius:10px; border:1px solid var(--line-strong); background:var(--paper); color:var(--ink); width:9em; text-transform:uppercase; }
+.checklist { margin:6px 0 12px; padding-left:20px; color:var(--ink-soft); }
+.note { font-size:12.5px; color:var(--ink-muted); margin-top:8px; }
+.moves { list-style:none; margin:0; padding:0; }
+.moves li { display:grid; grid-template-columns:26px minmax(0,1fr) auto; gap:10px; align-items:center; padding:9px 0; border-top:1px solid var(--line); }
+.moves li:first-child { border-top:0; }
+.moves .i { font:600 12px/1 var(--mono); color:var(--ink-muted); }
+.moves .l { min-width:0; }
+.moves .l small { display:block; color:var(--ink-muted); font:12px/1.4 var(--mono); overflow-wrap:anywhere; }
+.chip { font:700 11.5px/1 var(--mono); padding:6px 8px; border-radius:6px; white-space:nowrap; }
+.chip.allow { color:var(--moss); background:var(--moss-soft); }
+.chip.deny { color:var(--verm-ink); background:var(--verm-soft); }
+.chip.wait { color:var(--ink-muted); background:var(--sand); }
+.stats { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin-top:12px; }
+.stat { background:var(--paper); border:1px solid var(--line); border-radius:10px; padding:10px; }
+.stat b { display:block; font:700 22px/1.1 var(--mono); }
+.stat span { font-size:12px; color:var(--ink-muted); }
+.cams { display:grid; gap:8px; }
+.cam { display:flex; align-items:center; gap:10px; padding:8px 10px; background:var(--paper); border:1px solid var(--line); border-radius:10px; }
+.dot { width:10px; height:10px; border-radius:50%; background:var(--line-strong); flex:none; }
+.dot.rec { background:var(--verm); animation:pulse 1.2s infinite; }
+@keyframes pulse { 50% { opacity:.35; } }
+video, img.snap { width:100%; border-radius:10px; background:#000; margin-top:10px; display:block; }
+.record { border:1.5px solid var(--moss); }
+.record .big { display:flex; align-items:center; gap:10px; font-size:18px; font-weight:700; color:var(--moss); }
+.kv { display:grid; grid-template-columns:auto minmax(0,1fr); gap:4px 12px; margin:12px 0; font-size:13px; }
+.kv dt { color:var(--ink-muted); } .kv dd { margin:0; font-family:var(--mono); overflow-wrap:anywhere; }
+pre.cmd { font:13px/1.5 var(--mono); background:var(--sand); padding:10px 12px; border-radius:8px; overflow-x:auto; margin:0 0 10px; white-space:pre-wrap; word-break:break-all; }
+pre.log { font:12px/1.5 var(--mono); background:var(--paper); border:1px solid var(--line); padding:10px; border-radius:8px; max-height:360px; overflow:auto; white-space:pre-wrap; word-break:break-word; margin:0; }
+details summary { cursor:pointer; color:var(--ink-soft); font-weight:600; }
+footer { margin-top:22px; color:var(--ink-muted); font-size:12.5px; max-width:820px; }
+.hidden { display:none !important; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect x="1" y="1" width="30" height="30" rx="8" fill="var(--ink)"/><path d="M9 22 L16 10 L23 22" stroke="var(--paper)" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/><circle cx="16" cy="10" r="2.6" fill="var(--verm)"/><path d="M12 18 H20" stroke="var(--moss)" stroke-width="2.6" stroke-linecap="round"/></svg>
+      Graft Bench
+    </div>
+    <div class="badges" id="badges"></div>
+  </header>
+  <p class="tagline">Every move checked before it runs. Filmed from every camera. One signed record you can verify offline.</p>
+
+  <div class="steps" id="steps">
+    <div class="step" data-s="check"><span class="n">1</span><span class="t">Check</span></div>
+    <div class="step" data-s="go"><span class="n">2</span><span class="t">Confirm</span></div>
+    <div class="step" data-s="run"><span class="n">3</span><span class="t">Run &amp; film</span></div>
+    <div class="step" data-s="sign"><span class="n">4</span><span class="t">Signed record</span></div>
+  </div>
+
+  <div class="grid">
+    <div>
+      <div class="card" id="cellCard">
+        <h2 id="cellTitle">The cell</h2>
+        <div class="views">
+          <div class="view"><div class="cap">FROM ABOVE</div><canvas id="top" width="560" height="560"></canvas></div>
+          <div class="view"><div class="cap">FROM THE SIDE</div><canvas id="side" width="560" height="560"></canvas></div>
+        </div>
+        <div class="legend">
+          <span><i style="background:var(--sand);border:1px dashed var(--line-strong)"></i>Workspace</span>
+          <span><i style="background:var(--verm-soft);border:1px solid var(--verm)"></i>Keep-out zone</span>
+          <span><i style="background:var(--moss)"></i>Allowed path</span>
+          <span><i style="background:var(--verm)"></i>Denied, never ran</span>
+        </div>
+      </div>
+      <div class="card hidden" id="consoleCard">
+        <h2>Run output</h2>
+        <pre class="log" id="console"></pre>
+      </div>
+      <div class="card" id="camCard">
+        <h2>Cameras</h2>
+        <div class="cams" id="cams"></div>
+        <div class="row" style="margin-top:10px">
+          <button class="ghost" id="useCam">Use this device's camera</button>
+          <select id="camPick" class="hidden" style="font:inherit;padding:10px;border-radius:10px;border:1px solid var(--line-strong);background:var(--paper);color:var(--ink);max-width:100%"></select>
+        </div>
+        <video id="preview" class="hidden" playsinline muted autoplay></video>
+        <div id="devSnaps"></div>
+        <p class="note" id="camHint">Open this page on more devices to film from more angles. Each one records its own camera and uploads it here when the run starts.</p>
+      </div>
+    </div>
+
+    <div>
+      <div class="card" id="controlCard">
+        <p class="status" id="status">…</p>
+        <p class="sub" id="message"></p>
+
+        <div id="startBox"><button id="start">Start</button></div>
+
+        <div id="goBox" class="hidden">
+          <strong>Before anything moves</strong>
+          <ul class="checklist" id="checklist"></ul>
+          <div class="row"><input type="text" id="goText" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="GO" aria-label="Type GO"><button id="go">Send</button></div>
+          <p class="note">Type GO to start the cameras and the run. Anything else stops here, before any motion.</p>
+        </div>
+
+        <div id="confirmBox" class="hidden">
+          <strong>The script asks:</strong>
+          <pre class="cmd" id="confirmPrompt"></pre>
+          <div class="row"><input type="text" id="confirmText" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Your answer"><button id="confirm">Send</button></div>
+          <p class="note">Your answer goes to the script exactly as typed. The script decides.</p>
+        </div>
+
+        <div id="stopBox" class="hidden" style="margin-top:12px">
+          <button class="stop" id="stop">Stop</button>
+          <p class="note" id="stopNote"></p>
+        </div>
+
+        <div class="stats hidden" id="stats">
+          <div class="stat"><b id="sChecked">0</b><span>moves checked</span></div>
+          <div class="stat"><b id="sAllowed" style="color:var(--moss)">0</b><span>allowed</span></div>
+          <div class="stat"><b id="sDenied" style="color:var(--verm-ink)">0</b><span>denied</span></div>
+        </div>
+      </div>
+
+      <div class="card hidden" id="movesCard">
+        <h2>Moves, checked before they run</h2>
+        <ul class="moves" id="moves"></ul>
+      </div>
+
+      <div class="card record hidden" id="recordCard">
+        <div class="big"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="11" fill="var(--moss)"/><path d="M7 12.5l3.2 3.2L17 9" stroke="#fff" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg><span id="recordTitle">Signed record</span></div>
+        <dl class="kv">
+          <dt>Signed with</dt><dd id="rKey"></dd>
+          <dt>Files</dt><dd id="rFiles"></dd>
+          <dt>Record</dt><dd id="rPath"></dd>
+        </dl>
+        <p class="sub" style="margin-bottom:6px">Anyone can re-check it offline. Change one byte of a video or log and it fails.</p>
+        <pre class="cmd" id="rCmd"></pre>
+        <div class="row"><button class="ghost" id="copyCmd">Copy command</button><a id="dl" href="/api/record" download><button class="ghost">Download record</button></a></div>
+      </div>
+
+      <div class="card" id="logCard">
+        <details><summary>Log</summary><pre class="log" id="log" style="margin-top:10px"></pre></details>
+      </div>
+    </div>
+  </div>
+
+  <footer id="footer">Graft Bench is part of robot-gate (Apache-2.0). It is software with 0 PL/SIL credit: not an emergency stop, and it does not make a robot safe, certified or compliant. Use it alongside a hardwired emergency stop and a risk assessment.</footer>
+</div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let S = null;
+
+async function post(path, body) {
+  try {
+    const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+    return await r.json();
+  } catch (e) { return { error: String(e) }; }
+}
+function flash(msg) { if (msg) $("message").textContent = msg; }
+
+$("start").onclick = async () => flash((await post("/api/start")).error);
+$("go").onclick = async () => { const t = $("goText").value; $("goText").value = ""; flash((await post("/api/go", { typed: t })).error); };
+$("goText").onkeydown = e => { if (e.key === "Enter") $("go").click(); };
+$("confirm").onclick = async () => { const t = $("confirmText").value; $("confirmText").value = ""; flash((await post("/api/answer", { typed: t })).error); };
+$("confirmText").onkeydown = e => { if (e.key === "Enter") $("confirm").click(); };
+$("stop").onclick = () => post("/api/stop");
+$("copyCmd").onclick = async () => { try { await navigator.clipboard.writeText($("rCmd").textContent); $("copyCmd").textContent = "Copied"; } catch (e) {} };
+
+// ------------------------------------------------------------------ this device's camera
+let cam = { id: null, stream: null, rec: null, seq: 0, queue: Promise.resolve(), mime: "" };
+async function openCamera(deviceId) {
+  if (cam.stream) cam.stream.getTracks().forEach(t => t.stop());
+  const video = deviceId ? { deviceId: { exact: deviceId } } : { facingMode: "environment" };
+  Object.assign(video, { width: { ideal: 1920 }, height: { ideal: 1080 } });
+  cam.stream = await navigator.mediaDevices.getUserMedia({ video, audio: true });
+  $("preview").srcObject = cam.stream; $("preview").classList.remove("hidden");
+}
+$("useCam").onclick = async () => {
+  if (!navigator.mediaDevices || !window.isSecureContext) {
+    flash("This browser can only use its camera over HTTPS or on localhost. Start the bench with --lan and open the https link.");
+    return;
+  }
+  try { await openCamera(null); } catch (e) { flash("Camera not available: " + e.message); return; }
+  const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "videoinput");
+  if (devs.length > 1) {
+    const pick = $("camPick"); pick.innerHTML = "";
+    devs.forEach((d, i) => { const o = document.createElement("option"); o.value = d.deviceId; o.textContent = d.label || ("Camera " + (i + 1)); pick.appendChild(o); });
+    pick.classList.remove("hidden");
+    pick.onchange = () => openCamera(pick.value).catch(e => flash(e.message));
+  }
+  const name = (/iPhone|iPad|Android/.exec(navigator.userAgent) || ["Browser"])[0] + " camera";
+  const r = await post("/api/camera/register", { name });
+  if (r.error) { flash(r.error); return; }
+  cam.id = r.id;
+  $("useCam").textContent = "Camera connected"; $("useCam").disabled = true;
+  try { await navigator.wakeLock.request("screen"); } catch (e) {}
+};
+function upload(blob, n) {
+  cam.queue = cam.queue.then(async () => {
+    for (let i = 0; i < 5; i++) {
+      try {
+        const r = await fetch(`/api/camera/chunk?id=${cam.id}&seq=${n}`, { method: "POST", headers: { "Content-Type": cam.mime }, body: blob });
+        if (r.ok) return;
+      } catch (e) {}
+      await new Promise(r => setTimeout(r, 800));
+    }
+  });
+}
+function startRec() {
+  const types = ["video/mp4", "video/webm;codecs=vp9,opus", "video/webm"];
+  cam.mime = types.find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || "";
+  cam.rec = new MediaRecorder(cam.stream, cam.mime ? { mimeType: cam.mime } : {});
+  cam.mime = cam.rec.mimeType || cam.mime || "video/mp4";
+  cam.seq = 0;
+  cam.rec.ondataavailable = e => { if (e.data && e.data.size) upload(e.data, cam.seq++); };
+  cam.rec.onstop = async () => {
+    await cam.queue;
+    await post("/api/camera/status", { id: cam.id, recording: false, clock: new Date().toISOString() });
+    await post("/api/camera/done", { id: cam.id });
+  };
+  cam.rec.start(1000);
+  post("/api/camera/status", { id: cam.id, recording: true, clock: new Date().toISOString() });
+}
+
+// ------------------------------------------------------------------ drawing
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+let anim = { pos: null, from: null, to: null, t0: 0, dur: 0, key: "" };
+function bounds(cell, ax) {
+  const pts = [cell.workspace.min, cell.workspace.max];
+  (S.moves || []).forEach(m => pts.push(m.to));
+  let lo = [Infinity, Infinity], hi = [-Infinity, -Infinity];
+  pts.forEach(p => { ax.forEach((a, k) => { lo[k] = Math.min(lo[k], p[a]); hi[k] = Math.max(hi[k], p[a]); }); });
+  const span = Math.max(hi[0] - lo[0], hi[1] - lo[1]) * 1.18, c = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2];
+  return { c, span };
+}
+function draw(id, ax) {
+  const cv = $(id), g = cv.getContext("2d"), W = cv.width, H = cv.height, cell = S.cell;
+  g.clearRect(0, 0, W, H);
+  const b = bounds(cell, ax), sc = W / b.span;
+  const P = p => [W / 2 + (p[ax[0]] - b.c[0]) * sc, H / 2 - (p[ax[1]] - b.c[1]) * sc];
+  const box = (lo, hi) => { const a = P(lo), z = P(hi); return [Math.min(a[0], z[0]), Math.min(a[1], z[1]), Math.abs(z[0] - a[0]), Math.abs(z[1] - a[1])]; };
+  // grid
+  g.strokeStyle = css("--line"); g.lineWidth = 1;
+  for (let v = -1; v <= 1.0001; v += 0.05) { const a = P([v, v, v]); g.beginPath(); g.moveTo(a[0], 0); g.lineTo(a[0], H); g.moveTo(0, a[1]); g.lineTo(W, a[1]); g.globalAlpha = .45; g.stroke(); g.globalAlpha = 1; }
+  // workspace
+  let r = box(cell.workspace.min, cell.workspace.max);
+  g.fillStyle = css("--sand"); g.fillRect(...r);
+  g.setLineDash([8, 6]); g.strokeStyle = css("--line-strong"); g.lineWidth = 2; g.strokeRect(...r); g.setLineDash([]);
+  // keep-out
+  cell.keep_out.forEach(k => {
+    const q = box(k.min, k.max);
+    g.fillStyle = css("--verm-soft"); g.fillRect(...q);
+    g.save(); g.beginPath(); g.rect(...q); g.clip(); g.strokeStyle = css("--verm"); g.globalAlpha = .35; g.lineWidth = 2;
+    for (let x = q[0] - q[3]; x < q[0] + q[2]; x += 14) { g.beginPath(); g.moveTo(x, q[1] + q[3]); g.lineTo(x + q[3], q[1]); g.stroke(); }
+    g.restore(); g.strokeStyle = css("--verm"); g.lineWidth = 2; g.strokeRect(...q);
+    g.fillStyle = css("--verm-ink"); g.font = "600 20px " + css("--mono"); g.fillText(k.name.replace("_", " "), q[0] + 8, q[1] + 24);
+  });
+  // paths
+  (S.moves || []).forEach(m => {
+    const a = P(m.from), z = P(m.to);
+    g.lineWidth = m.allowed ? 4 : 3; g.lineCap = "round";
+    g.strokeStyle = m.allowed ? css("--moss") : css("--verm");
+    g.setLineDash(m.allowed ? [] : [10, 8]); g.globalAlpha = m.allowed ? (m.status === "moving" ? 1 : .55) : .9;
+    g.beginPath(); g.moveTo(...a); g.lineTo(...z); g.stroke(); g.setLineDash([]); g.globalAlpha = 1;
+    if (!m.allowed) { g.strokeStyle = css("--verm"); g.lineWidth = 4; const s = 10; g.beginPath(); g.moveTo(z[0] - s, z[1] - s); g.lineTo(z[0] + s, z[1] + s); g.moveTo(z[0] + s, z[1] - s); g.lineTo(z[0] - s, z[1] + s); g.stroke(); }
+  });
+  // arm: base, elbow, tool
+  const base = P([0, 0, 0]), tool = P(anim.pos || S.position);
+  const mx = (base[0] + tool[0]) / 2, my = (base[1] + tool[1]) / 2, dx = tool[0] - base[0], dy = tool[1] - base[1];
+  const L = Math.hypot(dx, dy) || 1, bend = Math.max(0, 150 - L * .5) * .55, elbow = [mx - dy / L * bend, my + dx / L * bend];
+  g.strokeStyle = css("--ink"); g.lineWidth = 12; g.lineCap = "round"; g.lineJoin = "round";
+  g.beginPath(); g.moveTo(...base); g.lineTo(...elbow); g.lineTo(...tool); g.stroke();
+  g.fillStyle = css("--ink"); g.beginPath(); g.arc(...base, 16, 0, 7); g.fill();
+  g.fillStyle = css("--card"); g.beginPath(); g.arc(...elbow, 6, 0, 7); g.fill();
+  g.fillStyle = css("--verm"); g.beginPath(); g.arc(...tool, 9, 0, 7); g.fill();
+}
+function frame(ts) {
+  if (S && S.cell) {
+    const moving = (S.moves || []).find(m => m.status === "moving");
+    if (moving) {
+      const key = moving.index + ":" + moving.checked_at;
+      if (anim.key !== key) anim = { key, from: moving.from, to: moving.to, t0: ts, dur: moving.duration_ms, pos: moving.from };
+      const t = Math.min(1, (ts - anim.t0) / anim.dur), e = t < .5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+      anim.pos = anim.from.map((v, i) => v + (anim.to[i] - v) * e);
+    } else anim.pos = null;
+    draw("top", [0, 1]); draw("side", [0, 2]);
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// ------------------------------------------------------------------ render state
+const fmtM = v => (v >= 0 ? "+" : "") + (v * 1000).toFixed(0) + " mm";
+const reasons = { "WORKSPACE_BOUNDARY": "leaves the workspace" };
+function why(m) { if (!m.reason) return ""; if (m.reason.startsWith("KEEPOUT:")) return "enters " + m.reason.slice(8).replace("_", " "); return reasons[m.reason] || m.reason; }
+function setSteps(state, demo) {
+  const order = ["check", "go", "run", "sign"];
+  const at = { idle: -1, checking: 0, ready: 1, stopping: 1, starting: 2, running: 2, finishing: 3, done: 4, failed: -2 }[state];
+  document.querySelectorAll(".step").forEach((el, i) => {
+    el.className = "step" + (at === -2 ? (i === 3 && S.record ? " ok" : "") : i < at ? " ok" : i === at ? " on" : "");
+  });
+  if (at === -2) { const k = S.record ? 2 : 1; document.querySelectorAll(".step")[k].classList.add("bad"); }
+}
+function render() {
+  const demo = S.mode === "demo";
+  const kernel = (S.check && S.check.kernel) || (S.result && S.result.kernel) || "";
+  $("badges").innerHTML =
+    `<span class="badge ${demo ? "demo" : "live"}">${demo ? "DEMO · simulated arm" : "LIVE · real hardware"}</span>` +
+    (kernel ? `<span class="badge ${kernel.startsWith("rust") ? "rust" : ""}">${kernel.startsWith("rust") ? "Rust kernel" : "Python kernel"} · ${kernel.split(":").pop()}</span>` : "") +
+    `<span class="badge">robot-gate ${S.version}</span>`;
+  $("cellTitle").textContent = S.robot;
+  $("cellCard").classList.toggle("hidden", !demo);
+  $("consoleCard").classList.toggle("hidden", demo);
+  const labels = { idle: "Ready to start", checking: "Checking", ready: "Waiting for you", starting: "Starting cameras", running: demo ? "Running" : "Live run", finishing: "Signing", done: "Done", failed: "Stopped", stopping: "Stopping" };
+  $("status").textContent = labels[S.state] || S.state;
+  $("status").className = "status" + (S.state === "done" ? " ok" : S.state === "failed" ? " bad" : "");
+  $("message").textContent = S.message;
+  setSteps(S.state, demo);
+  $("startBox").classList.toggle("hidden", !["idle", "done", "failed"].includes(S.state));
+  $("start").textContent = ["done", "failed"].includes(S.state) ? "Run again" : "Start";
+  $("goBox").classList.toggle("hidden", S.state !== "ready");
+  $("checklist").innerHTML = demo
+    ? "<li>This is a simulation. Nothing here talks to hardware.</li><li>Six planned moves. Two of them break the cell's limits on purpose.</li><li>Connected cameras start recording when you type GO.</li>"
+    : "<li>The hardwired emergency stop is within reach of your free hand, and in the shot.</li><li>Nothing and no one is near the robot.</li><li>The cameras show the robot and the stop.</li>";
+  $("confirmBox").classList.toggle("hidden", !S.confirm);
+  if (S.confirm) $("confirmPrompt").textContent = S.confirm.prompt;
+  $("stopBox").classList.toggle("hidden", !["checking", "starting", "running"].includes(S.state));
+  $("stopNote").textContent = demo ? "Stops the remaining moves." : "Sends Ctrl+C to the script. Not an emergency stop: use the hardwired stop.";
+  // moves
+  const ms = S.moves || [];
+  $("movesCard").classList.toggle("hidden", !demo || !ms.length);
+  $("stats").classList.toggle("hidden", !demo || !ms.length);
+  $("sChecked").textContent = ms.length; $("sAllowed").textContent = ms.filter(m => m.allowed).length; $("sDenied").textContent = ms.filter(m => !m.allowed).length;
+  $("moves").innerHTML = ms.map(m => `<li><span class="i">${m.index}</span><span class="l">${m.label}<small>${m.allowed ? "margin " + fmtM(m.margin_m) : why(m)} · checked in ${m.check_us < 1000 ? m.check_us.toFixed(0) + " µs" : (m.check_us / 1000).toFixed(1) + " ms"}</small></span><span class="chip ${m.allowed ? "allow" : "deny"}">${m.allowed ? (m.status === "moving" ? "ALLOW · moving" : "ALLOW") : "DENY · held"}</span></li>`).join("");
+  // cameras
+  const cams = S.cameras || [];
+  $("cams").innerHTML = cams.length ? cams.map(c => `<div class="cam"><span class="dot ${c.recording ? "rec" : ""}"></span><span style="flex:1;min-width:0">${c.name}${c.id === cam.id ? " (this device)" : ""}</span><span class="chip wait">${c.recording ? "REC · " + c.mb + " MB" : c.file ? c.mb + " MB saved" : "ready"}</span></div>`).join("")
+    : `<div class="cam"><span class="dot"></span><span style="flex:1">No cameras yet</span></div>`;
+  if (!$("devSnaps").dataset.done) {
+    $("devSnaps").dataset.done = "1";
+    (S.device_cameras || []).forEach((d, i) => {
+      const b = document.createElement("button"); b.className = "ghost"; b.style.marginTop = "10px"; b.textContent = "Show a frame from " + (d.startsWith("/") ? d.split("/").pop() : d);
+      const img = document.createElement("img"); img.className = "snap hidden"; img.alt = "Camera frame";
+      b.onclick = async () => { const r = await fetch(`/api/device/${i}.jpg`); if (!r.ok) return flash("No frame from that camera."); img.src = URL.createObjectURL(await r.blob()); img.classList.remove("hidden"); };
+      $("devSnaps").append(b, img);
+    });
+  }
+  // record
+  const rec = S.record;
+  $("recordCard").classList.toggle("hidden", !rec);
+  if (rec) {
+    $("recordTitle").textContent = rec.verified ? "Signed record · verified" : "Signed record · check failed";
+    $("rKey").textContent = rec.key_id + " (" + rec.key_origin + ")";
+    $("rFiles").textContent = rec.files + (rec.files === 1 ? " file" : " files") + ", each with its SHA-256";
+    $("rPath").textContent = rec.path;
+    $("rCmd").textContent = rec.verify_cmd;
+  }
+  // logs
+  const lines = S.log.join("\n");
+  for (const id of ["log", "console"]) { const el = $(id), end = el.scrollTop + el.clientHeight >= el.scrollHeight - 30; if (el.textContent !== lines) { el.textContent = lines; if (end) el.scrollTop = el.scrollHeight; } }
+  // drive this device's recorder
+  if (cam.id && cam.stream) {
+    const mine = cams.find(c => c.id === cam.id);
+    if (S.record_want && mine && (!cam.rec || cam.rec.state === "inactive")) startRec();
+    if (!S.record_want && cam.rec && cam.rec.state === "recording") cam.rec.stop();
+  }
+}
+async function tick() {
+  try { S = await (await fetch("/api/state")).json(); render(); } catch (e) {}
+  setTimeout(tick, 400);
+}
+tick();
+</script>
+</body>
+</html>

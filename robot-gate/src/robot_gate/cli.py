@@ -1297,6 +1297,12 @@ def _run_ros2_zero_install_demo(args: argparse.Namespace) -> int:
     return 0 if overall_passed else 1
 
 
+def _cmd_bench(args: argparse.Namespace) -> int:
+    from robot_gate.bench.server import main_from_args
+
+    return main_from_args(args)
+
+
 def _cmd_demo(args: argparse.Namespace) -> int:
     """Zero-friction 1-command local demo: Graft Cell Console or `--ros2` zero-ROS-install demo."""
     if getattr(args, "ros2", False):
@@ -4122,6 +4128,38 @@ def build_parser() -> argparse.ArgumentParser:
         help="Open the local Graft Cell Console in your default browser after startup",
     )
     p_srv.set_defaults(func=_cmd_serve)
+
+    p_bench = sub.add_parser(
+        "bench",
+        help="Run a robot from a web page, film it from any camera (phone, webcam), and sign one record",
+        description=(
+            "Graft Bench. Without --run it is a demo: a simulated arm whose every move is checked "
+            "before it runs (try `robot-gate bench --open`). With --check/--run it wraps your own "
+            "hardware scripts and forwards typed confirmations from the page. Not an emergency stop."
+        ),
+    )
+    p_bench.add_argument("--open", action="store_true", help="Open the page in your browser")
+    p_bench.add_argument("--lan", action="store_true",
+                         help="Serve HTTPS on your network so a phone can join as a camera (self-signed certificate)")
+    p_bench.add_argument("--host", default="127.0.0.1")
+    p_bench.add_argument("--port", type=int, default=8765)
+    p_bench.add_argument("--out", default="graft-bench", help="Directory for run folders (default ./graft-bench)")
+    p_bench.add_argument("--camera", action="append", metavar="DEVICE",
+                         help="Also record a camera attached to this machine: /dev/video0 or /dev/video0=Wrist camera (repeatable)")
+    p_bench.add_argument("--check", default=None, metavar="CMD",
+                         help="Read-only check to run first; must exit 0 ({out} is the run folder)")
+    p_bench.add_argument("--run", default=None, metavar="CMD",
+                         help="The run itself ({out} is the run folder). Omit for the demo")
+    p_bench.add_argument("--confirm-pattern", default=r"Type '([A-Za-z]+)'",
+                         help="Regex for the run's confirmation question; group 1 is the expected word")
+    p_bench.add_argument("--pause-service", action="append", metavar="UNIT",
+                         help="systemd --user unit to stop for the run and restart after (repeatable)")
+    p_bench.add_argument("--cwd", default=None, help="Working directory for --check and --run")
+    p_bench.add_argument("--robot", default=None, help="Robot name shown on the page and in the record")
+    p_bench.add_argument("--key", default=None, help="Ed25519 private key (PEM) to sign with; default a one-off key")
+    p_bench.add_argument("--verify", default=None, metavar="DIR", help="Verify a run folder offline and exit")
+    p_bench.add_argument("--trusted-key", default=None, help="With --verify: public key (PEM) the record must be signed with")
+    p_bench.set_defaults(func=_cmd_bench)
 
     p_demo = sub.add_parser(
         "demo",
