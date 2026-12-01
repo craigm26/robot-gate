@@ -8,6 +8,8 @@ It checks:
 
 - **a cell passport**: its hash, and its Ed25519 signature over RFC 8785 canonical JSON;
 - **change-record chains**: every change record's RFC 8785 digest, Ed25519 signatures (cell key and optional per-approver key), unbroken `prev_record_sha256` linkage from genesis, open reviews, and `foreseen_changes.yaml` hash/signature binding;
+- **compliance packs**: `compliance_manifest.json` RFC 8785 digest, every bundled file SHA-256, private-key exclusion, cell passport, bundled change chain, `hardware_safety_boundary.json` (0 PL/SIL demarcation), and CycloneDX/SPDX SBOM structure;
+- **PLD redacted evidence bundles** (Directive (EU) 2024/2853 Art. 9(4)): RFC 8785 content hashes, unbroken `prev_sha256` chain linkage, structured trade-secret redaction tombstones, optional Ed25519 signatures, and witness head checks;
 - **who published the key**: the supplier's RCAN §5.8 `/.well-known/rcan-keys.json`, the
   key's `domain_proof`, and that the key was valid when the passport was signed;
 - **revisions**: that a passport is the next revision of an earlier one;
@@ -30,6 +32,8 @@ graft-verify passport cell_passport.json --signer example-integrator.com --keys 
 graft-verify passport cell_passport.json --key cell_passport_key.json --previous earlier_passport.json
 graft-verify change-chain .robot-gate/changes --pubkey .robot-gate/cell.pub --foreseen foreseen_changes.yaml
 graft-verify change-chain change_chain.json --pubkey cell.pub --approver-pubkey role:cell_tech_shift_a=approver.pub --json
+graft-verify compliance-pack ./extracted-pack --pubkey cell.pub --approver-pubkey role:cell_tech_shift_a=approver.pub
+graft-verify pld-bundle ./pld_bundle.json --pubkey cell.pub --witness heads.jsonl
 graft-verify log entries.json --witness heads.jsonl
 graft-verify signer example-integrator.com rcan-keys.json
 graft-verify canon anything.json           # RFC 8785 form, for comparing implementations

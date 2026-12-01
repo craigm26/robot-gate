@@ -18,7 +18,19 @@
 //! A passing check says the record is intact and was signed by the key. It says nothing about
 //! whether a robot cell is safe.
 
+pub mod compliance_pack;
+pub mod pld_bundle;
 pub mod wasm;
+
+pub use compliance_pack::{
+    validate_hardware_safety_boundary, validate_sbom_json, verify_compliance_pack,
+    CheckedCompliancePack, CompliancePackFileInfo, CompliancePackInput, CompliancePackOptions,
+    HardwareBoundarySummary, SbomSummary,
+};
+pub use pld_bundle::{
+    verify_pld_bundle, CheckedPldBundle, CheckedPldEntry, PldBundleOptions, RedactedFieldRef,
+    WitnessHead,
+};
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -173,7 +185,7 @@ fn is_rrn(s: &str) -> bool {
     s.len() == 16 && s.starts_with("RRN-") && s[4..].bytes().all(|b| b.is_ascii_digit())
 }
 
-fn has_private_key(v: &Value) -> bool {
+pub(crate) fn has_private_key(v: &Value) -> bool {
     match v {
         Value::String(s) => {
             // /-----BEGIN [A-Z ]*PRIVATE KEY-----/
@@ -200,7 +212,7 @@ fn has_private_key(v: &Value) -> bool {
     }
 }
 
-fn without(o: &Map<String, Value>, drop: &[&str]) -> Value {
+pub(crate) fn without(o: &Map<String, Value>, drop: &[&str]) -> Value {
     Value::Object(o.iter().filter(|(k, _)| !drop.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect())
 }
 
@@ -596,7 +608,7 @@ const ED25519_SPKI_PREFIX: [u8; 12] = [
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
 ];
 
-fn has_private_key_str(s: &str) -> bool {
+pub(crate) fn has_private_key_str(s: &str) -> bool {
     let mut rest = s;
     while let Some(i) = rest.find("-----BEGIN ") {
         let after = &rest[i + 11..];
@@ -613,11 +625,11 @@ fn has_private_key_str(s: &str) -> bool {
     false
 }
 
-fn decode_base64_any(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_base64_any(s: &str) -> Option<Vec<u8>> {
     b64url_decode(s).or_else(|| STANDARD.decode(s).ok())
 }
 
-fn is_hex64(s: &str) -> bool {
+pub(crate) fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
