@@ -145,6 +145,9 @@ def test_material_strength_crush_limit_payload_and_wet_coolant_slip() -> None:
 
 
 def test_verify_probe_against_mujoco_mesh_lru_cached_sub_ms(tmp_path: Path) -> None:
+    import pytest
+
+    pytest.importorskip("mujoco")  # the `sim` extra; without it the probe falls back to AABB
     builder = LiveVoxelMeshBuilder(voxel_size_m=0.05)
     pts = [
         (0.60 + dx, 0.20 + dy, 0.95 + dz)
