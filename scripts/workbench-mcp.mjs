@@ -100,6 +100,39 @@ const DRIVER_SIGNATURES = Object.freeze([
     notes: "6-DoF serial bus servos; pair with L0_OBSERVE read-only telemetry before arming.",
   },
   {
+    id: "microduck",
+    label: "Pollen Robotics MicroDuck (14-DoF Biped)",
+    category: "biped",
+    presetHint: "microduck",
+    patterns: [/microduck/i, /pollen[-_ ]?robotics/i, /duckbench/i, /duck-studio/i, /bno055/i],
+    packages: ["microduck", "onnxruntime", "castor-hal", "robot-gate[server]"],
+    installCmd: 'uv pip install onnxruntime castor-hal && uv tool install "robot-gate[server]"',
+    checkKey: "microduck",
+    notes: "50 Hz ONNX walking policies (alpha_walking.onnx) + Feetech/BNO055 runtime or duckbench.",
+  },
+  {
+    id: "asimov-1",
+    label: "Menlo.ai Asimov 1 (25-DoF Humanoid)",
+    category: "humanoid",
+    presetHint: "asimov-1",
+    patterns: [/asimov[-_ ]?1?/i, /menlo\.?ai/i, /robstride/i, /ethercat/i],
+    packages: ["castor-hal", "mujoco", "robot-gate[server]"],
+    installCmd: 'uv pip install castor-hal mujoco && uv tool install "robot-gate[server]"',
+    checkKey: "asimov",
+    notes: "25-DoF humanoid (48V bus / castor_hal.drivers.asimov1_mujoco + ROS 2 / SocketCAN bridge).",
+  },
+  {
+    id: "bittle-x",
+    label: "Petoi Bittle X (Quadruped Robot Dog · BiBoard)",
+    category: "quadruped",
+    presetHint: "bittle-x",
+    patterns: [/bittle/i, /petoi/i, /biboard/i, /opencat/i, /303a:1001/i, /esp32.*bittle/i],
+    packages: ["pyserial", "bleak", "castor-hal", "robot-gate[server]"],
+    installCmd: 'uv pip install pyserial bleak castor-hal && uv tool install "robot-gate[server]"',
+    checkKey: "bittleX",
+    notes: "OpenCat serial (115200 baud USB-C BiBoard) or BLE quadruped controller; starts in L0_OBSERVE.",
+  },
+  {
     id: "dynamixel",
     label: "Dynamixel / U2D2 / FTDI Servo Bus",
     category: "arm",
@@ -189,12 +222,13 @@ const DRIVER_SIGNATURES = Object.freeze([
   },
 ]);
 
-function matchHardwareDrivers({ usbLines = [], serialPorts = [], cameras = [], canIfaces = [], installed = {} } = {}) {
+function matchHardwareDrivers({ usbLines = [], serialPorts = [], cameras = [], canIfaces = [], services = [], installed = {} } = {}) {
   const haystack = [
     ...usbLines,
     ...serialPorts,
     ...cameras,
     ...canIfaces,
+    ...services,
   ].filter(Boolean);
 
   const matches = [];
@@ -224,9 +258,10 @@ function matchHardwareDrivers({ usbLines = [], serialPorts = [], cameras = [], c
 }
 
 async function probeLocalDriverMatches(hwLocal = null) {
-  const [usbRes, canRes, ffmpegBin, aplayBin, rgBin, canBin] = await Promise.all([
+  const [usbRes, canRes, svcRes, ffmpegBin, aplayBin, rgBin, canBin] = await Promise.all([
     execFileAsync("lsusb", [], { timeout: 1000, maxBuffer: 256 * 1024 }).catch(() => ({ stdout: "" })),
     execFileAsync("ip", ["-o", "link", "show", "type", "can"], { timeout: 800 }).catch(() => ({ stdout: "" })),
+    execFileAsync("systemctl", ["--user", "list-units", "--type=service", "--state=active", "--no-legend"], { timeout: 800 }).catch(() => ({ stdout: "" })),
     cmdExistsLocal("ffmpeg"),
     cmdExistsLocal("aplay"),
     cmdExistsLocal("robot-gate"),
@@ -241,6 +276,13 @@ async function probeLocalDriverMatches(hwLocal = null) {
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
+  const services = [
+    os.hostname(),
+    ...String(svcRes.stdout || "")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean),
+  ];
 
   // Check if so-arm101-actuator is installed alongside robot-gate uv tool or python3
   let hasSoArm101 = false;
@@ -286,6 +328,7 @@ async function probeLocalDriverMatches(hwLocal = null) {
     serialPorts,
     cameras,
     canIfaces,
+    services,
     installed: {
       soArm101: hasSoArm101,
       ffmpeg: Boolean(ffmpegBin),
@@ -603,6 +646,7 @@ async function probeRemoteSshHost(rawTarget) {
       serialPorts: devices.filter((d) => d.includes("tty") || d.includes("serial")),
       cameras: devices.filter((d) => d.includes("video")),
       canIfaces,
+      services: [kv.HOST || hostSpec],
       installed: { ffmpeg: hasFfmpeg },
     });
     return {
@@ -1401,7 +1445,7 @@ const TOOL_DEFINITIONS = [
       properties: {
         preset: {
           type: "string",
-          enum: ["demo-arm", "so-arm101", "ur5e", "fairino-fr5", "xarm6", "asimov-1"],
+          enum: ["demo-arm", "so-arm101", "ur5e", "fairino-fr5", "xarm6", "asimov-1", "microduck", "bittle-x"],
           description: "Robot embodiment preset.",
         },
         cellName: {

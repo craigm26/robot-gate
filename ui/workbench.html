@@ -2979,14 +2979,40 @@
     "asimov-1": {
       id: "asimov-1",
       label: "Asimov 1",
-      spec: "7-DOF · 0.80m · Open",
+      spec: "25-DOF · 1.35m · Humanoid",
       maxSpeed: 0.20,
       maxForce: 30,
-      workspace: { min: [-0.08, -0.52, 0.03], max: [0.60, 0.52, 0.62] },
-      home: [0.30, 0.0, 0.32],
+      workspace: { min: [-0.45, -0.55, 0.55], max: [0.65, 0.55, 1.45] },
+      home: [0.28, -0.22, 0.95],
       keepOuts: [
-        { id: "floor_table", label: "Bench Plane", min: [-0.75, -0.75, -0.05], max: [0.75, 0.75, 0.02] },
-        { id: "lidar_mast", label: "Depth Sensor Mast", min: [0.32, 0.22, 0.03], max: [0.46, 0.38, 0.45] }
+        { id: "torso_self_collision", label: "Torso Envelope", min: [-0.18, -0.20, 0.60], max: [0.14, 0.20, 1.35] },
+        { id: "head_sensor_pod", label: "Head Sensor Pod", min: [-0.15, -0.15, 1.35], max: [0.16, 0.15, 1.70] }
+      ]
+    },
+    "microduck": {
+      id: "microduck",
+      label: "MicroDuck",
+      spec: "14-DOF · 0.25m · Pollen Biped",
+      maxSpeed: 0.25,
+      maxForce: 8,
+      workspace: { min: [-0.60, -0.60, 0.0], max: [0.60, 0.60, 0.35] },
+      home: [0.0, 0.0, 0.244],
+      keepOuts: [
+        { id: "floor_plane", label: "Floor Plane", min: [-0.65, -0.65, -0.05], max: [0.65, 0.65, 0.0] },
+        { id: "bench_edge", label: "Bench Drop-Off", min: [0.55, -0.65, -0.05], max: [0.75, 0.65, 0.35] }
+      ]
+    },
+    "bittle-x": {
+      id: "bittle-x",
+      label: "Bittle X",
+      spec: "9-DOF · BiBoard · Petoi Dog",
+      maxSpeed: 0.30,
+      maxForce: 10,
+      workspace: { min: [-0.50, -0.50, 0.0], max: [0.50, 0.50, 0.25] },
+      home: [0.0, 0.0, 0.14],
+      keepOuts: [
+        { id: "floor_plane", label: "Floor Plane", min: [-0.55, -0.55, -0.05], max: [0.55, 0.55, 0.0] },
+        { id: "table_dropoff", label: "Table Drop-Off", min: [0.46, -0.55, -0.05], max: [0.65, 0.55, 0.25] }
       ]
     }
   };
@@ -4484,7 +4510,7 @@
     const poseTitle = document.getElementById("bobPosesTitle");
     if (poseTitle) {
       const pid = state.presetId || state.preset || "demo-arm";
-      const presetMap = { "demo-arm": "DEMO ARM", "so-arm101": "SO-ARM101", ur5e: "UR5E", "fairino-fr5": "FR5", xarm6: "XARM 6", "asimov-1": "ASIMOV 1" };
+      const presetMap = { "demo-arm": "DEMO ARM", "so-arm101": "SO-ARM101", ur5e: "UR5E", "fairino-fr5": "FR5", xarm6: "XARM 6", "asimov-1": "ASIMOV 1", microduck: "MICRODUCK", "bittle-x": "BITTLE X" };
       const label = (state.mode === "live_bridge" && pid === "demo-arm") ? "BOB" : (presetMap[pid] || String(pid || "ARM").toUpperCase());
       poseTitle.textContent = label + " POSES";
     }

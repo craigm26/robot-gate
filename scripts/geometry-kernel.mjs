@@ -511,6 +511,105 @@ export const PRESETS = Object.freeze({
       makeJoint("r_knee", 5, 0, 125, { voltageV: 48.0 }),
     ],
   },
+
+  microduck: {
+    id: "microduck",
+    name: "Pollen Robotics MicroDuck",
+    label: "Pollen Robotics MicroDuck (14-DoF Biped)",
+    embodiment: "microduck",
+    driver: "castor_hal.drivers.microduck",
+    environment: "lab",
+    dof: 14,
+    frameId: "base_link",
+    workspace: {
+      min_m: [-0.60, -0.60, 0.0],
+      max_m: [0.60, 0.60, 0.35],
+    },
+    keepOuts: [
+      {
+        id: "floor_plane",
+        min_m: [-0.65, -0.65, -0.05],
+        max_m: [0.65, 0.65, 0.0],
+      },
+      {
+        id: "bench_edge",
+        min_m: [0.55, -0.65, -0.05],
+        max_m: [0.75, 0.65, 0.35],
+      },
+    ],
+    home_m: [0.0, 0.0, 0.244],
+    v_max: 0.25,
+    f_max: 8.0,
+    limits: {
+      maxVelocityMps: 0.25,
+      maxForceN: 8.0,
+    },
+    busVoltageMinV: 6.8,
+    maxTempC: 55.0,
+    joints: [
+      makeJoint("left_hip_yaw", 0, -45, 45, { voltageV: 7.4 }),
+      makeJoint("left_hip_roll", 0, -35, 35, { voltageV: 7.4 }),
+      makeJoint("left_hip_pitch", -15, -75, 65, { voltageV: 7.4 }),
+      makeJoint("left_knee", 30, 0, 110, { voltageV: 7.4 }),
+      makeJoint("left_ankle", -15, -55, 55, { voltageV: 7.4 }),
+      makeJoint("right_hip_yaw", 0, -45, 45, { voltageV: 7.4 }),
+      makeJoint("right_hip_roll", 0, -35, 35, { voltageV: 7.4 }),
+      makeJoint("right_hip_pitch", -15, -75, 65, { voltageV: 7.4 }),
+      makeJoint("right_knee", 30, 0, 110, { voltageV: 7.4 }),
+      makeJoint("right_ankle", -15, -55, 55, { voltageV: 7.4 }),
+      makeJoint("neck_pitch", 0, -35, 35, { voltageV: 7.4 }),
+      makeJoint("head_pitch", 0, -40, 40, { voltageV: 7.4 }),
+      makeJoint("head_yaw", 0, -60, 60, { voltageV: 7.4 }),
+      makeJoint("head_roll", 0, -30, 30, { voltageV: 7.4 }),
+    ],
+  },
+
+  "bittle-x": {
+    id: "bittle-x",
+    name: "Petoi Bittle X",
+    label: "Petoi Bittle X (9-DoF Quadruped Robot Dog)",
+    embodiment: "bittle-x",
+    driver: "castor_hal.drivers.petoi_bittle_x",
+    environment: "lab",
+    dof: 9,
+    frameId: "base_link",
+    workspace: {
+      min_m: [-0.50, -0.50, 0.0],
+      max_m: [0.50, 0.50, 0.25],
+    },
+    keepOuts: [
+      {
+        id: "floor_plane",
+        min_m: [-0.55, -0.55, -0.05],
+        max_m: [0.55, 0.55, 0.0],
+      },
+      {
+        id: "table_dropoff",
+        min_m: [0.46, -0.55, -0.05],
+        max_m: [0.65, 0.55, 0.25],
+      },
+    ],
+    home_m: [0.0, 0.0, 0.14],
+    v_max: 0.30,
+    f_max: 10.0,
+    limits: {
+      maxVelocityMps: 0.30,
+      maxForceN: 10.0,
+    },
+    busVoltageMinV: 6.8,
+    maxTempC: 55.0,
+    joints: [
+      makeJoint("head_pan", 0, -70, 70, { voltageV: 7.4 }),
+      makeJoint("fl_shoulder", 30, -60, 90, { voltageV: 7.4 }),
+      makeJoint("fl_knee", -30, -90, 60, { voltageV: 7.4 }),
+      makeJoint("fr_shoulder", 30, -60, 90, { voltageV: 7.4 }),
+      makeJoint("fr_knee", -30, -90, 60, { voltageV: 7.4 }),
+      makeJoint("bl_shoulder", 30, -60, 90, { voltageV: 7.4 }),
+      makeJoint("bl_knee", -30, -90, 60, { voltageV: 7.4 }),
+      makeJoint("br_shoulder", 30, -60, 90, { voltageV: 7.4 }),
+      makeJoint("br_knee", -30, -90, 60, { voltageV: 7.4 }),
+    ],
+  },
 });
 
 const PRESET_ALIASES = Object.freeze({
@@ -529,6 +628,17 @@ const PRESET_ALIASES = Object.freeze({
   asimov1: "asimov-1",
   "asimov-1": "asimov-1",
   asimov_1: "asimov-1",
+  asimov: "asimov-1",
+  microduck: "microduck",
+  "micro-duck": "microduck",
+  micro_duck: "microduck",
+  "pollen-microduck": "microduck",
+  bittle: "bittle-x",
+  "bittle-x": "bittle-x",
+  bittle_x: "bittle-x",
+  bittlex: "bittle-x",
+  petoi: "bittle-x",
+  "petoi-bittle-x": "bittle-x",
 });
 
 export function normalizePresetId(id) {
