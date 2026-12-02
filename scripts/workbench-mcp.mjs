@@ -2981,6 +2981,59 @@ const TOOL_DEFINITIONS = [
   },
 ];
 
+/** MCP protocol versions this server speaks, newest first. */
+const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze(["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]);
+
+/*
+ * MCP tool annotations (spec 2025-03-26+): a title plus behaviour hints for every tool.
+ * readOnlyHint: changes nothing. destructiveHint: can move hardware, loosen limits or
+ * re-enable motion. openWorldHint: reaches past this machine (a robot arm, the LAN).
+ * Hints guide the client's confirmation UI; they never replace the server's own checks.
+ */
+const RO = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
+const HOLD = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const LIMITS = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
+const MOTION = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
+const TOOL_ANNOTATIONS = Object.freeze({
+  open_workbench: { title: "Open the Workbench", ...RO },
+  propose_motion: { title: "Check a proposed move", ...WRITE },
+  execute_verified_motion: { title: "Run a checked move on the robot", ...MOTION },
+  scaffold_robot_cell: { title: "Set up a robot cell", ...WRITE },
+  software_hold: { title: "Engage software hold", ...HOLD },
+  get_cell_status: { title: "Read cell status", ...RO },
+  open_charter_viewer: { title: "Open the ROBOT.md viewer", ...RO },
+  run_compliance_check: { title: "Run offline checks", ...RO },
+  check_annex_m_contact: { title: "Check contact force limits (Annex M)", ...RO },
+  export_compliance_bundle: { title: "Export an evidence bundle", ...WRITE },
+  app_get_state: { title: "Read cell state", ...RO },
+  app_probe_hardware: { title: "Probe local and LAN hardware", ...WRITE, openWorldHint: true },
+  app_scaffold_cell: { title: "Write a signed robot cell", ...WRITE },
+  app_preview_motion: { title: "Preview a move", ...RO },
+  app_execute_motion: { title: "Run a checked move", ...MOTION },
+  app_run_demo_sequence: { title: "Run the demo sequence", ...MOTION },
+  app_update_bounds: { title: "Change workspace bounds", ...LIMITS },
+  app_set_trust_tier: { title: "Change trust tier", ...LIMITS },
+  app_software_hold: { title: "Engage software hold", ...HOLD },
+  app_clear_software_hold: { title: "Clear software hold", ...LIMITS },
+  app_get_camera_frame: { title: "Read a camera frame", ...RO },
+  app_bob_move_pose: { title: "Move the arm to a named pose", ...MOTION },
+  app_command_gripper: { title: "Command the gripper", ...MOTION },
+  app_arm_hardware: { title: "Arm or disarm actuators", ...MOTION },
+  app_run_compliance: { title: "Run checks or export evidence", ...WRITE },
+});
+for (const tool of TOOL_DEFINITIONS) {
+  const annotations = TOOL_ANNOTATIONS[tool.name];
+  if (!annotations) throw new Error(`workbench-mcp: tool ${tool.name} has no annotations`);
+  tool.title = annotations.title;
+  tool.annotations = { ...annotations };
+}
+for (const name of Object.keys(TOOL_ANNOTATIONS)) {
+  if (!TOOL_DEFINITIONS.some((tool) => tool.name === name)) {
+    throw new Error(`workbench-mcp: annotations for unknown tool ${name}`);
+  }
+}
+
 /* -------------------------------------------------------------------------- */
 /*  Shared Tool Logic Implementations                                         */
 /* -------------------------------------------------------------------------- */
@@ -5480,10 +5533,12 @@ async function handleRequest(req) {
   try {
     switch (method) {
       case "initialize": {
-        const protocolVersion =
-          typeof params?.protocolVersion === "string" && params.protocolVersion.trim()
-            ? params.protocolVersion.trim()
-            : "2025-03-26";
+        // Answer with the client's version when we support it, otherwise our latest (MCP lifecycle spec).
+        const requestedVersion =
+          typeof params?.protocolVersion === "string" ? params.protocolVersion.trim() : "";
+        const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)
+          ? requestedVersion
+          : SUPPORTED_PROTOCOL_VERSIONS[0];
         const clientExtensions =
           params?.capabilities?.extensions && typeof params.capabilities.extensions === "object"
             ? params.capabilities.extensions
