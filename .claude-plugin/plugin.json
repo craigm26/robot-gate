@@ -13,7 +13,7 @@
     "robotics",
     "robot-md",
     "mcp-apps",
-    "safety-gate",
+    "pre-flight-check",
     "claude-code",
     "pre-flight",
     "iso-10218",
@@ -22,6 +22,8 @@
   "mcpServers": "./.mcp.json",
   "hooks": "./hooks/claude-hooks.json",
   "skills": "./skills/",
-  "agents": "./agents/",
+  "agents": [
+    "./agents/cell-auditor.md"
+  ],
   "commands": "./commands/"
 }

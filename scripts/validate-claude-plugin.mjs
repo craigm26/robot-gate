@@ -260,11 +260,16 @@ async function main() {
       const pathFields = ["mcpServers", "hooks", "skills", "agents", "commands"];
       const verifiedPaths = [];
       for (const field of pathFields) {
-        const rel = manifest[field];
-        assert(typeof rel === "string" && rel.startsWith("./"), `plugin.json.${field} must be a relative './...' path, got '${rel}'`);
-        const abs = path.resolve(PLUGIN_ROOT, rel);
-        assert(fs.existsSync(abs), `plugin.json.${field} target missing on disk: ${rel}`);
-        verifiedPaths.push(`${field}=${rel}`);
+        // Claude Code accepts a path string or an array of paths; agents must name .md files.
+        const rels = Array.isArray(manifest[field]) ? manifest[field] : [manifest[field]];
+        assert(rels.length > 0, `plugin.json.${field} must not be empty`);
+        for (const rel of rels) {
+          assert(typeof rel === "string" && rel.startsWith("./"), `plugin.json.${field} must be a relative './...' path, got '${rel}'`);
+          if (field === "agents") assert(rel.endsWith(".md"), `plugin.json.agents entries must end with .md (Claude Code rejects a directory), got '${rel}'`);
+          const abs = path.resolve(PLUGIN_ROOT, rel);
+          assert(fs.existsSync(abs), `plugin.json.${field} target missing on disk: ${rel}`);
+        }
+        verifiedPaths.push(`${field}=${rels.join("+")}`);
       }
       return `v${manifest.version}, ${verifiedPaths.join(", ")}`;
     });

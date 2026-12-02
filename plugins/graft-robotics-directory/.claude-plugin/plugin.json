@@ -1,0 +1,23 @@
+{
+  "name": "graft-robotics",
+  "version": "0.6.0",
+  "description": "Skills and playbooks for robot-gate, Graft Robotics' open-source software check for robot cells: run the pre-flight checks before motion, read why a check failed, record and sign changes to a cell, and build and verify an evidence pack for ISO 10218:2025 and EU 2023/1230 reviews. Software checks only; they claim no PL or SIL and do not replace hardwired E-stops or a risk assessment. This version ships no MCP server; /graft-robotics:connect-server says how to add robot-gate's server yourself.",
+  "author": {
+    "name": "Graft Robotics",
+    "url": "https://graftrobotics.ai"
+  },
+  "homepage": "https://graftrobotics.ai/docs/",
+  "repository": "https://github.com/craigm26/robot-gate",
+  "license": "Apache-2.0",
+  "keywords": [
+    "robotics",
+    "robot-gate",
+    "ros2",
+    "robot-md",
+    "bounded-embodiment",
+    "iso-10218",
+    "eu-2023-1230",
+    "audit"
+  ],
+  "privacyPolicyUrl": "https://graftrobotics.ai/privacy"
+}
