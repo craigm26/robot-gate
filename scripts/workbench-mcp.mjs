@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * Graft Robotics Workbench MCP Server — Zero-Dependency Node.js ESM (>=20)
+ * Graft Robotics Workbench MCP Server - Zero-Dependency Node.js ESM (>=20)
  *
  * Newline-delimited JSON-RPC 2.0 stdio MCP server exposing:
- * - 7 model-callable tools + 14 app-only tools (_meta.ui.visibility: ["app"]) = 21 total
+ * - 10 model-callable tools + 15 app-only tools (_meta.ui.visibility: ["app"]) = 25 total
  * - 3 ui:// MCP App HTML resources (strict CSP, text/html;profile=mcp-app) + graft://cell/state
  * - Real live HTTP bridging to `robot-gate serve` (:8785) and `robot-md-gateway` (:8080)
  *   with automatic sim/offline fallback, live STS3215 telemetry, camera frames, and Bob poses
@@ -1531,7 +1531,8 @@ function resolveLiveCellDir(probeResult) {
   const candidates = [];
   if (process.env.GRAFT_LIVE_CELL_DIR) candidates.push(process.env.GRAFT_LIVE_CELL_DIR);
   candidates.push(path.join(os.homedir(), "bob"));
-  candidates.push("/home/craigm26/bob");
+  candidates.push(path.join(os.homedir(), "robot"));
+  candidates.push(path.join(os.homedir(), "cell"));
 
   const seen = new Set();
   for (const cand of candidates) {
@@ -2149,7 +2150,7 @@ function readUiHtml(uri) {
 }
 
 /* -------------------------------------------------------------------------- */
-/*  MCP Tool Definitions (EXACTLY 7 Model-Callable + 14 App-Only = 21 Tools)  */
+/*  MCP Tool Definitions (EXACTLY 10 Model-Callable + 15 App-Only = 25 Tools) */
 /* -------------------------------------------------------------------------- */
 
 const APP_ONLY_META = Object.freeze({ ui: { visibility: ["app"] } });
@@ -2158,10 +2159,11 @@ const WORKBENCH_APP_ONLY_META = Object.freeze({
     resourceUri: "ui://graft-robotics/workbench.html",
     visibility: ["app"],
   },
+  "ui/resourceUri": "ui://graft-robotics/workbench.html",
 });
 
 const TOOL_DEFINITIONS = [
-  /* --- 7 Model-Callable Tools --- */
+  /* --- 10 Model-Callable Tools --- */
   {
     name: "open_workbench",
     description:
@@ -2188,7 +2190,9 @@ const TOOL_DEFINITIONS = [
     _meta: {
       ui: {
         resourceUri: "ui://graft-robotics/workbench.html",
+        visibility: ["model", "app"],
       },
+      "ui/resourceUri": "ui://graft-robotics/workbench.html",
       "com.google.antigravity/ui": {
         entrypoints: [
           { type: "global", title: "Graft Robotics Workbench" },
@@ -2271,7 +2275,9 @@ const TOOL_DEFINITIONS = [
     _meta: {
       ui: {
         resourceUri: "ui://graft-robotics/motion-approval.html",
+        visibility: ["model", "app"],
       },
+      "ui/resourceUri": "ui://graft-robotics/motion-approval.html",
     },
   },
   {
@@ -2342,7 +2348,9 @@ const TOOL_DEFINITIONS = [
     _meta: {
       ui: {
         resourceUri: "ui://graft-robotics/cell-scaffolder.html",
+        visibility: ["model", "app"],
       },
+      "ui/resourceUri": "ui://graft-robotics/cell-scaffolder.html",
     },
   },
   {
@@ -2394,7 +2402,9 @@ const TOOL_DEFINITIONS = [
     _meta: {
       ui: {
         resourceUri: "ui://graft-robotics/workbench.html",
+        visibility: ["model", "app"],
       },
+      "ui/resourceUri": "ui://graft-robotics/workbench.html",
       "com.google.antigravity/ui": {
         entrypoints: [
           {
@@ -3339,6 +3349,10 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
     forwardedToBridge = true;
   }
 
+  if (dryRunRequested && state.bridge?.reachable && typeof bridge.recordTrustRun === "function") {
+    await bridge.recordTrustRun({ skill_name: "workbench_verified_dry_run" }).catch(() => {});
+  }
+
   if (!dryRunRequested && state.bridge?.gatewayReachable) {
     const gwRes = await bridge.dispatchGateway({
       planHash: proposal.planHash,
@@ -3884,6 +3898,13 @@ async function handleToolCall(name, rawArgs) {
           ...prevProbes.filter((p) => p && p.target !== compactProbe.target),
         ].slice(0, 10);
         writeWorkbenchContext(effectiveDir, { lastSshProbes: mergedProbes });
+      }
+
+      if (liveCheckResult?.passed && bridgeProbe.bridgeReachable && typeof bridge.recordTrustRun === "function") {
+        const recRun = await bridge.recordTrustRun({ skill_name: "workbench_l0_live_hardware_check" });
+        if (recRun.ok && recRun.data) {
+          liveCheckResult.recordedCleanRun = recRun.data;
+        }
       }
 
       const state = enrichCellState(effectiveDir, loadCellState(effectiveDir, STATE_DIR), {
@@ -5301,8 +5322,29 @@ async function handleRequest(req) {
       case "initialize": {
         const protocolVersion =
           typeof params?.protocolVersion === "string" && params.protocolVersion.trim()
-            ? params.protocolVersion
+            ? params.protocolVersion.trim()
             : "2025-03-26";
+        const clientExtensions =
+          params?.capabilities?.extensions && typeof params.capabilities.extensions === "object"
+            ? params.capabilities.extensions
+            : null;
+        const clientMcpUi =
+          clientExtensions?.["io.modelcontextprotocol/ui"] &&
+          typeof clientExtensions["io.modelcontextprotocol/ui"] === "object"
+            ? clientExtensions["io.modelcontextprotocol/ui"]
+            : null;
+        const negotiatedMimeTypes =
+          Array.isArray(clientMcpUi?.mimeTypes) && clientMcpUi.mimeTypes.includes(MCP_APP_MIME)
+            ? [MCP_APP_MIME]
+            : [MCP_APP_MIME];
+        const extensions = {
+          "io.modelcontextprotocol/ui": {
+            mimeTypes: negotiatedMimeTypes,
+          },
+          "com.google.antigravity/ui": {
+            entrypoints: ["aux_pane", "global", "file"],
+          },
+        };
         if (!isNotification) {
           writeResult(id, {
             protocolVersion,
@@ -5310,14 +5352,7 @@ async function handleRequest(req) {
               tools: {},
               resources: {},
               prompts: {},
-              extensions: {
-                "io.modelcontextprotocol/ui": {
-                  mimeTypes: [MCP_APP_MIME],
-                },
-                "com.google.antigravity/ui": {
-                  entrypoints: ["aux_pane", "global", "file"],
-                },
-              },
+              extensions,
             },
             serverInfo: {
               name: SERVER_NAME,
@@ -5333,6 +5368,7 @@ async function handleRequest(req) {
       case "notifications/initialized":
       case "initialized":
       case "notifications/cancelled":
+      case "notifications/roots/list_changed":
       case "$/cancelRequest":
         return;
 
@@ -5368,6 +5404,7 @@ async function handleRequest(req) {
               name: meta.name,
               description: meta.description,
               mimeType: meta.mimeType,
+              _meta: UI_CSP_META,
             })),
             {
               uri: "graft://cell/state",

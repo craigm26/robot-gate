@@ -30,6 +30,46 @@ robot-gate bench --lan --camera /dev/video0 \
   --run   "python scripts/my_run.py --out {out}/run"
 ```
 
+## Claude Code & Claude Desktop (Anthropic)
+
+Connect Anthropic Claude Code or Claude Desktop to the Graft Robotics Workbench MCP Apps server (`io.modelcontextprotocol/ui`) for interactive swept-path collision previews, Ed25519-signed `ROBOT.md` cells, and offline compliance checks. Every session starts in read-only **`L0_OBSERVE`** mode (**0 PL/SIL** credit; keep a hardwired **ISO 13850** E-stop within reach whenever hardware has power).
+
+**Claude Code Plugin (recommended):**
+
+```text
+/plugin marketplace add craigm26/robot-gate
+/plugin install graft-robotics@graft-robotics
+```
+
+This installs the `graft-robotics` MCP server (`.mcp.json`), SessionStart and PreToolUse safety hooks (`hooks/claude-hooks.json`), skills, `cell-auditor` agent, and slash commands (`/graft-robotics:setup-cell`, `/graft-robotics:preflight`, `/graft-robotics:diagnose`, `/graft-robotics:compliance`, `/graft-robotics:hold`).
+
+**Claude Code CLI (`claude mcp add`):**
+
+```bash
+claude mcp add graft-robotics \
+  -e GRAFT_CELL_URL=http://127.0.0.1:8785 \
+  -e GRAFT_GATEWAY_URL=http://127.0.0.1:8080 \
+  -- node /path/to/robot-gate/scripts/workbench-mcp.mjs
+```
+
+**Claude Desktop (`claude_desktop_config.json`):**
+
+```bash
+# Preview the config snippet for macOS, Linux, or Windows (no files modified)
+node scripts/install-claude-desktop.mjs
+
+# Merge graft-robotics into claude_desktop_config.json with backup
+node scripts/install-claude-desktop.mjs --write
+```
+
+See [docs/CLAUDE_DESKTOP.md](docs/CLAUDE_DESKTOP.md) for OS-specific config paths, manual JSON snippets, and MCP Apps UI details.
+
+## Antigravity & Gemini CLI
+
+- **Antigravity Plugin:** Configured via [`.antigravity-plugin/plugin.json`](.antigravity-plugin/plugin.json), [`mcp_config.json`](mcp_config.json), and [`hooks.json`](hooks.json).
+- **Gemini CLI Extension:** Configured via [`gemini-extension.json`](gemini-extension.json) and [`GEMINI.md`](GEMINI.md).
+- **Interactive Setup Guides:** <https://graftrobotics.ai/connect/>
+
 ## What it is not
 
 Software only, with no PL or SIL rating. It does not make a robot compliant, certified or safe. Keep a hardwired emergency stop within reach whenever a robot has power, and do your own risk assessment.

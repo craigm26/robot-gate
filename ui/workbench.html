@@ -3218,7 +3218,7 @@
             Any device that can accept LLM/agentic harness commands counts as a robot node (including a laptop with a webcam, workstation, Raspberry Pi, Jetson, or arm controller). Scan LAN, Tailscale, mDNS, and <span class="mono">~/.ssh/config</span>, probe read-only for cameras/hardware and installed packages, then provision <span class="mono">robot-md-gateway</span>, <span class="mono">robot-gate</span>, and Antigravity (<span class="mono">agy</span>) starting in <span class="mono">L0_OBSERVE</span>.
           </p>
           <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
-            <input class="input mono" id="sshCustomTarget" type="text" placeholder="user@host-or-ip (e.g. craigm26@laptop.local or 192.168.68.88)" style="flex:1;min-width:240px">
+            <input class="input mono" id="sshCustomTarget" type="text" placeholder="user@host-or-ip (e.g. operator@laptop.local or 192.168.1.50)" style="flex:1;min-width:240px">
             <button type="button" class="btn btn-sm" id="btnProbeCustomSsh">Probe SSH</button>
             <button type="button" class="btn btn-sm btn-accent" id="btnOpenCustomSsh">Open SSH IDE</button>
             <button type="button" class="btn btn-sm" id="btnBootstrapCustomSsh">Copy Robot-MD Setup</button>
@@ -3794,6 +3794,8 @@
       this.nextId = 1;
       this.pending = new Map();
       this.lastSize = { w: 0, h: 0 };
+      this._appliedHostVars = new Set();
+      this._lastTheme = null;
       this._onMessage = this._onMessage.bind(this);
       window.addEventListener("message", this._onMessage);
     }
@@ -3814,6 +3816,7 @@
           this.applyHostContext(res.hostContext);
         }
         this._notify("ui/notifications/initialized", {});
+        this._emitSize();
         if (this.handlers.onInitialized) this.handlers.onInitialized(res);
       }).catch(() => {
         // Embedded preview host without SEP-1865 listener: run local engine seamlessly
@@ -3821,55 +3824,80 @@
       });
     }
 
+    _emitSize() {
+      if (!this.isEmbedded || !this.initialized) return;
+      const root = document.getElementById("appRoot") || document.body;
+      if (!root) return;
+      const w = Math.ceil(document.documentElement.scrollWidth);
+      const h = Math.ceil(Math.max(root.scrollHeight, document.body.scrollHeight));
+      if (Math.abs(w - this.lastSize.w) >= 1 || Math.abs(h - this.lastSize.h) >= 1) {
+        this.lastSize = { w, h };
+        this._notify("ui/notifications/size-changed", { width: w, height: h });
+      }
+    }
+
     _setupResizeObserver() {
       if (typeof ResizeObserver === "undefined") return;
       let raf = 0;
-      const sendSize = () => {
-        raf = 0;
-        const el = document.documentElement;
-        const w = Math.ceil(el.scrollWidth);
-        const h = Math.ceil(document.body.scrollHeight);
-        if (Math.abs(w - this.lastSize.w) >= 1 || Math.abs(h - this.lastSize.h) >= 1) {
-          this.lastSize = { w, h };
-          if (this.isEmbedded && this.initialized) {
-            this._notify("ui/notifications/size-changed", { width: w, height: h });
-          }
-        }
-      };
       const ro = new ResizeObserver(() => {
-        if (!raf) raf = requestAnimationFrame(sendSize);
+        if (!raf) raf = requestAnimationFrame(() => { raf = 0; this._emitSize(); });
       });
-      ro.observe(document.body);
+      const target = document.getElementById("appRoot") || document.body;
+      if (target) ro.observe(target);
     }
 
     applyHostContext(ctx) {
-      if (!ctx) return;
-      if (ctx.theme === "light" || ctx.theme === "dark") {
-        document.documentElement.setAttribute("data-theme", ctx.theme);
-      }
+      if (!ctx || typeof ctx !== "object") return;
+      const rootStyle = document.documentElement.style;
       const vars = ctx.styles && ctx.styles.variables;
-      if (vars && typeof vars === "object") {
-        const rootStyle = document.documentElement.style;
+      const hasVars = Boolean(vars && typeof vars === "object" && Object.keys(vars).length > 0);
+      if (ctx.theme === "light" || ctx.theme === "dark") {
+        if (this._lastTheme && this._lastTheme !== ctx.theme && !hasVars) {
+          for (const prop of this._appliedHostVars) rootStyle.removeProperty(prop);
+          this._appliedHostVars.clear();
+        }
+        this._lastTheme = ctx.theme;
+        document.documentElement.setAttribute("data-theme", ctx.theme);
+        rootStyle.colorScheme = ctx.theme;
+      }
+      if (hasVars) {
         const map = {
           "--color-background-primary": "--bg-canvas",
           "--color-background-secondary": "--bg-chrome",
           "--color-background-tertiary": "--bg-card",
           "--color-text-primary": "--text-primary",
           "--color-text-secondary": "--text-secondary",
+          "--color-text-tertiary": "--text-muted",
           "--color-border-primary": "--border",
+          "--color-border-secondary": "--border-subtle",
           "--font-sans": "--host-font-sans",
-          "--font-mono": "--host-font-mono"
+          "--font-mono": "--host-font-mono",
+          "--border-radius-sm": "--radius-sm",
+          "--border-radius-md": "--radius-md",
+          "--border-radius-lg": "--radius-lg"
         };
         for (const key of Object.keys(vars)) {
           if (vars[key]) {
             rootStyle.setProperty(key, vars[key]);
-            if (map[key]) rootStyle.setProperty(map[key], vars[key]);
+            this._appliedHostVars.add(key);
+            if (map[key]) {
+              rootStyle.setProperty(map[key], vars[key]);
+              this._appliedHostVars.add(map[key]);
+            }
+          }
+        }
+      }
+      if (ctx.safeAreaInsets && typeof ctx.safeAreaInsets === "object") {
+        for (const side of ["top", "right", "bottom", "left"]) {
+          if (typeof ctx.safeAreaInsets[side] === "number") {
+            rootStyle.setProperty("--host-safe-area-" + side, ctx.safeAreaInsets[side] + "px");
           }
         }
       }
       if (this.handlers.onHostContextChanged) {
         this.handlers.onHostContextChanged(ctx);
       }
+      if (this.initialized) this._emitSize();
     }
 
     _post(payload) {
@@ -3896,8 +3924,9 @@
     }
 
     _onMessage(ev) {
+      if (ev.source === window) return;
       const msg = ev.data;
-      if (!msg || msg.jsonrpc !== "2.0") return;
+      if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
 
       if (msg.id !== undefined && !msg.method) {
         const entry = this.pending.get(msg.id);
@@ -3912,13 +3941,25 @@
 
       if (msg.method === "ui/notifications/tool-input") {
         if (this.handlers.onToolInput) this.handlers.onToolInput(msg.params || {});
+      } else if (msg.method === "ui/notifications/tool-input-partial") {
+        if (this.handlers.onToolInputPartial) this.handlers.onToolInputPartial(msg.params || {});
       } else if (msg.method === "ui/notifications/tool-result") {
         const sc = this._extractStructured(msg.params);
         if (this.handlers.onToolResult) this.handlers.onToolResult(sc, msg.params || {});
+      } else if (msg.method === "ui/notifications/tool-cancelled") {
+        if (this.handlers.onToolCancelled) this.handlers.onToolCancelled(msg.params || {});
       } else if (msg.method === "ui/notifications/host-context-changed") {
         this.applyHostContext(msg.params || {});
+      } else if (msg.method === "ping" && msg.id !== undefined) {
+        this._post({ jsonrpc: "2.0", id: msg.id, result: {} });
       } else if (msg.method === "ui/resource-teardown" && msg.id !== undefined) {
         this._post({ jsonrpc: "2.0", id: msg.id, result: {} });
+      } else if (msg.id !== undefined && msg.method) {
+        this._post({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32601, message: "Method not found: " + msg.method }
+        });
       }
     }
 
@@ -4474,6 +4515,9 @@
 
   function explainTrustError(errorMsg) {
     const s = String(errorMsg || "");
+    if (/EVIDENCE_INCOMPLETE|clean verified runs/i.test(s)) {
+      return "Bob needs at least 1 clean verified L0 run logged on :8785 before promoting to L1. Click 'Run Live Check (L0)' below (read-only, motors stay locked) to verify hardware and log a clean L0 run, then click Apply Tier again.";
+    }
     if (/expired/i.test(s)) {
       return "Your 4-stage gate receipt exceeded its TTL. Click 'Run Live Check (L0)' below to refresh it (read-only, motors stay locked), then click Apply Tier again.";
     }
@@ -4510,7 +4554,7 @@
     if (hintEl) hintEl.textContent = explainTrustError(msgStr);
     if (rawEl) rawEl.textContent = msgStr;
     if (fixBtn) {
-      const needsCheck = /HARD_RECEIPT_LATCH_INVALID|expired|NOT_MEASURED|hardware_drift|receipt|robot-gate check/i.test(msgStr);
+      const needsCheck = /EVIDENCE_INCOMPLETE|clean verified runs|HARD_RECEIPT_LATCH_INVALID|expired|NOT_MEASURED|hardware_drift|receipt|robot-gate check/i.test(msgStr);
       fixBtn.style.display = needsCheck ? "inline-flex" : "none";
     }
     if (box) box.classList.add("show");

@@ -1,11 +1,17 @@
 #!/usr/bin/env node
 /**
- * Graft Robotics — SessionStart pre-flight hook.
+ * Graft Robotics - SessionStart pre-flight hook.
  *
  * Inspects active workspaces for robot cell manifests (ROBOT.md, gate.yaml,
  * envelope.json, .robot-gate/trust_ladder.json) and local serial/camera device
  * nodes (/dev/ttyACM*, /dev/video*), then injects a concise safety-posture
  * reminder into the session context. Never crashes on missing files or malformed stdin.
+ *
+ * Supports BOTH Antigravity (injectSteps JSON) and Anthropic Claude Code
+ * (hook_event_name === "SessionStart" -> hookSpecificOutput.additionalContext).
+ *
+ * Notice: Software checks provide 0 PL/SIL safety credit and never replace a
+ * hardwired physical ISO 13850 E-stop.
  */
 
 import fs from 'node:fs';
@@ -27,6 +33,21 @@ function safeJsonParse(raw) {
   } catch {
     return {};
   }
+}
+
+function isClaudeCodeSessionStart(payload) {
+  if (!payload || typeof payload !== 'object') return false;
+  if (payload.hook_event_name === 'SessionStart') return true;
+  if (
+    typeof payload.session_id === 'string' &&
+    payload.session_id.trim().length > 0 &&
+    !Array.isArray(payload.workspacePaths) &&
+    !Array.isArray(payload.workspace_paths) &&
+    typeof payload.workspacePath !== 'string'
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function extractWorkspacePaths(payload) {
@@ -231,13 +252,25 @@ function buildMessage(payload) {
 }
 
 function main() {
+  let payload = {};
   let systemMessage;
   try {
-    const payload = safeJsonParse(readStdinSync());
+    payload = safeJsonParse(readStdinSync());
     systemMessage = buildMessage(payload);
   } catch {
     systemMessage =
       '[Graft Robotics Pre-Flight]\nSafety posture: software checks provide 0 PL/SIL safety credit and never replace a physical ISO 13850 E-stop. Start in L0_OBSERVE and run propose_motion before any physical motion.';
+  }
+
+  if (isClaudeCodeSessionStart(payload)) {
+    const claudeOutput = {
+      hookSpecificOutput: {
+        hookEventName: 'SessionStart',
+        additionalContext: systemMessage,
+      },
+    };
+    process.stdout.write(`${JSON.stringify(claudeOutput)}\n`);
+    return;
   }
 
   const output = {

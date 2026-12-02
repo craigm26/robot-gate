@@ -1,0 +1,27 @@
+{
+  "name": "graft-robotics",
+  "version": "0.6.1",
+  "description": "Visual robot workbench, deterministic swept-path pre-flight collision checks, Ed25519-signed ROBOT.md cells, and offline compliance tooling starting in read-only L0_OBSERVE mode (0 PL/SIL; pair with a hardwired ISO 13850 E-stop).",
+  "author": {
+    "name": "Graft Robotics",
+    "url": "https://graftrobotics.ai"
+  },
+  "homepage": "https://graftrobotics.ai/connect/",
+  "repository": "https://github.com/craigm26/robot-gate",
+  "license": "Apache-2.0",
+  "keywords": [
+    "robotics",
+    "robot-md",
+    "mcp-apps",
+    "safety-gate",
+    "claude-code",
+    "pre-flight",
+    "iso-10218",
+    "compliance"
+  ],
+  "mcpServers": "./.mcp.json",
+  "hooks": "./hooks/claude-hooks.json",
+  "skills": "./skills/",
+  "agents": "./agents/",
+  "commands": "./commands/"
+}

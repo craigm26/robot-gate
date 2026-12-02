@@ -724,6 +724,8 @@
       this.nextId = 1;
       this.pending = new Map();
       this.lastSize = { w: 0, h: 0 };
+      this._appliedHostVars = new Set();
+      this._lastTheme = null;
       this._onMessage = this._onMessage.bind(this);
       window.addEventListener("message", this._onMessage);
     }
@@ -737,7 +739,7 @@
       this._request("ui/initialize", {
         protocolVersion: "2026-01-26",
         appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] },
-        appInfo: { name: this.appName, version: "0.6.2" }
+        appInfo: { name: this.appName, version: "0.6.1" }
       }, 4000).then((res) => {
         this.initialized = true;
         if (res && res.hostContext) this.applyHostContext(res.hostContext);
@@ -745,11 +747,12 @@
         this._emitSize();
         if (this.handlers.onInitialized) this.handlers.onInitialized(res);
       }).catch(() => {
-        if (!this.isEmbedded && this.handlers.onStandalone) this.handlers.onStandalone();
+        if (this.handlers.onStandalone) this.handlers.onStandalone();
       });
     }
 
     _emitSize() {
+      if (!this.isEmbedded || !this.initialized) return;
       const el = document.getElementById("cardRoot");
       if (!el) return;
       const rect = el.getBoundingClientRect();
@@ -757,9 +760,7 @@
       const h = Math.ceil(rect.height + 2);
       if (Math.abs(w - this.lastSize.w) >= 1 || Math.abs(h - this.lastSize.h) >= 1) {
         this.lastSize = { w, h };
-        if (this.isEmbedded && this.initialized) {
-          this._notify("ui/notifications/size-changed", { width: w, height: h });
-        }
+        this._notify("ui/notifications/size-changed", { width: w, height: h });
       }
     }
 
@@ -769,34 +770,60 @@
       const ro = new ResizeObserver(() => {
         if (!raf) raf = requestAnimationFrame(() => { raf = 0; this._emitSize(); });
       });
-      ro.observe(document.getElementById("cardRoot"));
+      const el = document.getElementById("cardRoot");
+      if (el) ro.observe(el);
     }
 
     applyHostContext(ctx) {
-      if (!ctx) return;
-      if (ctx.theme === "light" || ctx.theme === "dark") {
-        document.documentElement.setAttribute("data-theme", ctx.theme);
-      }
+      if (!ctx || typeof ctx !== "object") return;
+      const rs = document.documentElement.style;
       const vars = ctx.styles && ctx.styles.variables;
-      if (vars && typeof vars === "object") {
-        const rs = document.documentElement.style;
+      const hasVars = Boolean(vars && typeof vars === "object" && Object.keys(vars).length > 0);
+      if (ctx.theme === "light" || ctx.theme === "dark") {
+        if (this._lastTheme && this._lastTheme !== ctx.theme && !hasVars) {
+          for (const prop of this._appliedHostVars) rs.removeProperty(prop);
+          this._appliedHostVars.clear();
+        }
+        this._lastTheme = ctx.theme;
+        document.documentElement.setAttribute("data-theme", ctx.theme);
+        rs.colorScheme = ctx.theme;
+      }
+      if (hasVars) {
         const map = {
           "--color-background-primary": "--bg-canvas",
           "--color-background-secondary": "--bg-chrome",
           "--color-background-tertiary": "--bg-card",
           "--color-text-primary": "--text-primary",
           "--color-text-secondary": "--text-secondary",
+          "--color-text-tertiary": "--text-muted",
           "--color-border-primary": "--border",
+          "--color-border-secondary": "--border-subtle",
           "--font-sans": "--host-font-sans",
-          "--font-mono": "--host-font-mono"
+          "--font-mono": "--host-font-mono",
+          "--border-radius-sm": "--radius-sm",
+          "--border-radius-md": "--radius-md",
+          "--border-radius-lg": "--radius-lg"
         };
         for (const k of Object.keys(vars)) {
           if (vars[k]) {
             rs.setProperty(k, vars[k]);
-            if (map[k]) rs.setProperty(map[k], vars[k]);
+            this._appliedHostVars.add(k);
+            if (map[k]) {
+              rs.setProperty(map[k], vars[k]);
+              this._appliedHostVars.add(map[k]);
+            }
           }
         }
       }
+      if (ctx.safeAreaInsets && typeof ctx.safeAreaInsets === "object") {
+        for (const side of ["top", "right", "bottom", "left"]) {
+          if (typeof ctx.safeAreaInsets[side] === "number") {
+            rs.setProperty("--host-safe-area-" + side, ctx.safeAreaInsets[side] + "px");
+          }
+        }
+      }
+      if (this.handlers.onHostContextChanged) this.handlers.onHostContextChanged(ctx);
+      if (this.initialized) this._emitSize();
     }
 
     _post(payload) {
@@ -821,8 +848,9 @@
     }
 
     _onMessage(ev) {
+      if (ev.source === window) return;
       const msg = ev.data;
-      if (!msg || msg.jsonrpc !== "2.0") return;
+      if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
       if (msg.id !== undefined && !msg.method) {
         const entry = this.pending.get(msg.id);
         if (entry) {
@@ -835,13 +863,25 @@
       }
       if (msg.method === "ui/notifications/tool-input") {
         if (this.handlers.onToolInput) this.handlers.onToolInput(msg.params || {});
+      } else if (msg.method === "ui/notifications/tool-input-partial") {
+        if (this.handlers.onToolInputPartial) this.handlers.onToolInputPartial(msg.params || {});
       } else if (msg.method === "ui/notifications/tool-result") {
         const sc = this._extractStructured(msg.params);
         if (this.handlers.onToolResult) this.handlers.onToolResult(sc, msg.params || {});
+      } else if (msg.method === "ui/notifications/tool-cancelled") {
+        if (this.handlers.onToolCancelled) this.handlers.onToolCancelled(msg.params || {});
       } else if (msg.method === "ui/notifications/host-context-changed") {
         this.applyHostContext(msg.params || {});
+      } else if (msg.method === "ping" && msg.id !== undefined) {
+        this._post({ jsonrpc: "2.0", id: msg.id, result: {} });
       } else if (msg.method === "ui/resource-teardown" && msg.id !== undefined) {
         this._post({ jsonrpc: "2.0", id: msg.id, result: {} });
+      } else if (msg.id !== undefined && msg.method) {
+        this._post({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32601, message: "Method not found: " + msg.method }
+        });
       }
     }
 

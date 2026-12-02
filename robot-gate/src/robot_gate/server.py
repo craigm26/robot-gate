@@ -5864,7 +5864,16 @@ def create_app(
     @app.post("/v1/trust/demote")
     def post_trust_demote(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
         raw_target = payload.get("target_level")
-        target = int(raw_target) if raw_target is not None else None
+        target: int | None = None
+        if raw_target is not None:
+            if isinstance(raw_target, str):
+                s = raw_target.strip().upper()
+                if s.startswith("L") and len(s) >= 2 and s[1].isdigit():
+                    target = int(s[1])
+                else:
+                    target = int(s)
+            else:
+                target = int(raw_target)
         return runtime.trust_demote(
             robot_id=payload.get("robot_id"),
             operator=str(payload.get("operator") or "shop_operator"),

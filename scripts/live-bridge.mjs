@@ -744,12 +744,32 @@ export function createLiveBridge({
   }
 
   async function demoteTrust({ target_level, reason, operator } = {}) {
+    let numericLevel = target_level;
+    if (typeof target_level === "string") {
+      const m = target_level.trim().toUpperCase().match(/^L?([0-3])/);
+      numericLevel = m ? Number(m[1]) : 0;
+    }
     const body = stripUndefined({
-      target_level,
+      target_level: numericLevel,
       reason,
       operator,
     });
     return requestJson(resolvedCellUrl, "/v1/trust/demote", {
+      method: "POST",
+      body,
+      timeoutMs: callTimeoutMs,
+    });
+  }
+
+  async function recordTrustRun({
+    skill_name = "workbench_verified_l0_run",
+    robot_id = undefined,
+  } = {}) {
+    const body = stripUndefined({
+      skill_name: String(skill_name || "workbench_verified_l0_run"),
+      robot_id,
+    });
+    return requestJson(resolvedCellUrl, "/v1/trust/record-run", {
       method: "POST",
       body,
       timeoutMs: callTimeoutMs,
@@ -882,6 +902,7 @@ export function createLiveBridge({
     commandGripper,
     promoteTrust,
     demoteTrust,
+    recordTrustRun,
     arm,
     disarm,
     engageHold,

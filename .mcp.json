@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "graft-robotics": {
+      "command": "node",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/scripts/workbench-mcp.mjs"
+      ],
+      "env": {
+        "GRAFT_DATA_DIR": "${CLAUDE_PLUGIN_DATA}",
+        "GRAFT_CELL_URL": "http://127.0.0.1:8785",
+        "GRAFT_GATEWAY_URL": "http://127.0.0.1:8080"
+      }
+    }
+  }
+}

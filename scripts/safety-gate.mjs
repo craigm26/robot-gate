@@ -1,22 +1,30 @@
 #!/usr/bin/env node
 /**
- * Graft Robotics — PreToolUse deterministic safety gate hook.
+ * Graft Robotics - PreToolUse deterministic safety gate hook.
  *
- * Reads Antigravity PreToolUse stdin JSON ({ toolCall: { name, args } }) and emits:
- * - {"decision": "deny", "reason": "..."} when run_command attempts direct motor
- *   actuation bypassing robot-gate, unauthorized ROBOT.md edits without re-signing,
- *   or safety-flag bypasses.
- * - {"decision": "force_ask", "reason": "..."} on physical actuation or trust-tier
- *   elevation MCP tools (execute_verified_motion, robot_execute_plan, app_set_trust_tier,
- *   plus live hardware invocations of app_bob_move_pose, app_command_gripper, app_arm_hardware),
- *   requiring explicit human approval even if "Always Allow" was previously granted.
- * - {"decision": "allow"} otherwise.
+ * Supports BOTH Antigravity and Anthropic Claude Code PreToolUse stdin/stdout schemas:
  *
- * Notice: Software hooks provide 0 PL/SIL safety credit and do not replace a
- * physical ISO 13850 E-stop.
+ * 1. Antigravity mode (default):
+ *    Reads { toolCall: { name, args } } and emits:
+ *    - {"decision": "deny", "reason": "..."} on direct motor actuation bypassing
+ *      robot-gate, unsigned ROBOT.md shell edits, or safety-flag bypasses.
+ *    - {"decision": "force_ask", "reason": "..."} on physical actuation or trust-tier
+ *      elevation MCP tools, requiring explicit human confirmation.
+ *    - {"decision": "allow"} otherwise.
+ *
+ * 2. Claude Code mode (detected via hook_event_name === "PreToolUse" or Claude tool names):
+ *    Reads { hook_event_name, session_id, tool_name, tool_input } and emits:
+ *    - {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow" | "deny" | "ask", "permissionDecisionReason": "..."}}
+ *    Enforces shell denies on Bash, edit confirmations (ask) on Write/Edit/MultiEdit
+ *    targeting ROBOT.md or envelope.json, and physical actuation confirmations (ask)
+ *    on mcp__graft-robotics__* / mcp__robot-gate__* tools.
+ *
+ * Notice: Software hooks provide 0 PL/SIL safety credit and never replace a
+ * hardwired physical ISO 13850 E-stop.
  */
 
 import fs from 'node:fs';
+import path from 'node:path';
 
 const ALWAYS_FORCE_ASK_TOOLS = new Set([
   'execute_verified_motion',
@@ -35,6 +43,31 @@ const FORCE_ASK_TOOLS = new Set([
   ...CONDITIONAL_FORCE_ASK_TOOLS,
 ]);
 
+const CLAUDE_CODE_DIRECT_TOOLS = new Set([
+  'Bash',
+  'Write',
+  'Edit',
+  'MultiEdit',
+]);
+
+const SHELL_TOOL_NAMES = new Set([
+  'run_command',
+  'bash',
+  'execute_command',
+  'Bash',
+]);
+
+const FILE_EDIT_TOOL_NAMES = new Set([
+  'Write',
+  'Edit',
+  'MultiEdit',
+]);
+
+const PROTECTED_MANIFEST_BASENAMES = new Set([
+  'robot.md',
+  'envelope.json',
+]);
+
 function readStdinSync() {
   try {
     return fs.readFileSync(0, 'utf8');
@@ -47,14 +80,75 @@ function emit(obj) {
   process.stdout.write(`${JSON.stringify(obj)}\n`);
 }
 
+function emitDecision(claudeMode, decision, reason) {
+  if (claudeMode) {
+    const permissionDecision = decision === 'force_ask' ? 'ask' : decision;
+    const permissionDecisionReason =
+      reason ||
+      'Allowed by Graft Robotics safety gate (read-only or non-actuating operation; software checks provide 0 PL/SIL credit).';
+    emit({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision,
+        permissionDecisionReason,
+      },
+    });
+    return;
+  }
+
+  if (reason) {
+    emit({ decision, reason });
+  } else {
+    emit({ decision });
+  }
+}
+
+function isClaudeCodeToolName(name) {
+  if (typeof name !== 'string') return false;
+  const trimmed = name.trim();
+  if (!trimmed) return false;
+  if (CLAUDE_CODE_DIRECT_TOOLS.has(trimmed)) return true;
+  if (trimmed.startsWith('mcp__')) return true;
+  return false;
+}
+
+function isClaudeCodePayload(payload) {
+  if (!payload || typeof payload !== 'object') return false;
+  if (payload.hook_event_name === 'PreToolUse') return true;
+  if (
+    typeof payload.session_id === 'string' &&
+    payload.session_id.trim().length > 0 &&
+    typeof payload.tool_name === 'string' &&
+    isClaudeCodeToolName(payload.tool_name)
+  ) {
+    return true;
+  }
+  if (
+    !payload.toolCall &&
+    !payload.tool_call &&
+    typeof payload.tool_name === 'string' &&
+    isClaudeCodeToolName(payload.tool_name)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function normalizeToolBasename(name) {
   if (typeof name !== 'string') return '';
   const trimmed = name.trim();
   if (!trimmed) return '';
   if (FORCE_ASK_TOOLS.has(trimmed)) return trimmed;
   // Handle prefixed MCP tool names such as mcp_graft-robotics_execute_verified_motion
+  // or Claude Code names such as mcp__graft-robotics__execute_verified_motion.
   for (const target of FORCE_ASK_TOOLS) {
-    if (trimmed === target || trimmed.endsWith(`_${target}`) || trimmed.endsWith(`:${target}`) || trimmed.endsWith(`/${target}`)) {
+    if (
+      trimmed === target ||
+      trimmed.endsWith(`__${target}`) ||
+      trimmed.endsWith(`_${target}`) ||
+      trimmed.endsWith(`:${target}`) ||
+      trimmed.endsWith(`/${target}`)
+    ) {
       return target;
     }
   }
@@ -79,7 +173,7 @@ function normalizeTargetTier(raw) {
 function shortPlanId(planId) {
   const s = String(planId || '').trim();
   if (!s) return '';
-  return s.length > 12 ? `${s.slice(0, 12)}…` : s;
+  return s.length > 12 ? `${s.slice(0, 12)}...` : s;
 }
 
 function extractCommandString(args) {
@@ -95,6 +189,59 @@ function extractCommandString(args) {
     if (typeof c === 'string' && c.trim()) return c;
   }
   return '';
+}
+
+function extractEditedFilePaths(args) {
+  const found = [];
+  if (!args || typeof args !== 'object') return found;
+  const directFields = [
+    args.file_path,
+    args.filePath,
+    args.path,
+    args.target_file,
+    args.TargetFile,
+  ];
+  for (const candidate of directFields) {
+    if (typeof candidate === 'string' && candidate.trim()) {
+      found.push(candidate.trim());
+    }
+  }
+  if (Array.isArray(args.edits)) {
+    for (const edit of args.edits) {
+      if (edit && typeof edit === 'object') {
+        const p = edit.file_path || edit.filePath || edit.path;
+        if (typeof p === 'string' && p.trim()) found.push(p.trim());
+      }
+    }
+  }
+  if (Array.isArray(args.files)) {
+    for (const entry of args.files) {
+      if (typeof entry === 'string' && entry.trim()) {
+        found.push(entry.trim());
+      } else if (entry && typeof entry === 'object') {
+        const p = entry.file_path || entry.filePath || entry.path;
+        if (typeof p === 'string' && p.trim()) found.push(p.trim());
+      }
+    }
+  }
+  return found;
+}
+
+function checkProtectedManifestEdit(args) {
+  const filePaths = extractEditedFilePaths(args);
+  for (const rawPath of filePaths) {
+    const normalized = rawPath.replace(/\\/g, '/');
+    const base = path.posix.basename(normalized);
+    if (PROTECTED_MANIFEST_BASENAMES.has(base.toLowerCase())) {
+      return (
+        `Confirm direct edit to ${base} (${rawPath}). ` +
+        `Modifying ${base} directly invalidates its Ed25519 signature and locks out robot motion until re-signed. ` +
+        'Prefer the Workbench Bounds editor via open_workbench(tab="bounds"), or re-sign immediately with `robot-gate sign` after saving. ' +
+        'Software checks provide 0 PL/SIL safety credit and never replace a hardwired ISO 13850 E-stop.'
+      );
+    }
+  }
+  return null;
 }
 
 function extractMcpTargetTool(toolName, args) {
@@ -292,7 +439,7 @@ function formatForceAskReason(matchedTool, nestedArgs) {
 function main() {
   const raw = readStdinSync();
   if (!raw || !raw.trim()) {
-    emit({ decision: 'allow' });
+    emitDecision(false, 'allow');
     return;
   }
 
@@ -300,18 +447,22 @@ function main() {
   try {
     payload = JSON.parse(raw);
   } catch {
+    const rawLooksClaude =
+      /"hook_event_name"\s*:\s*"PreToolUse"|mcp__(?:graft-robotics|robot-gate)__/.test(raw);
     // Fallback check on unparseable payload so actuation tools never fail open silently
     if (/\b(?:execute_verified_motion|robot_execute_plan|app_set_trust_tier|app_bob_move_pose|app_command_gripper|app_arm_hardware)\b/.test(raw)) {
-      emit({
-        decision: 'force_ask',
-        reason:
-          'Confirm physical robot action (hook payload could not be parsed). Verify workspace clearance and immediate access to your hardwired ISO 13850 E-stop before approving (0 PL/SIL).',
-      });
+      emitDecision(
+        rawLooksClaude,
+        'force_ask',
+        'Confirm physical robot action (hook payload could not be parsed). Verify workspace clearance and immediate access to your hardwired ISO 13850 E-stop before approving (0 PL/SIL).'
+      );
       return;
     }
-    emit({ decision: 'allow' });
+    emitDecision(rawLooksClaude, 'allow');
     return;
   }
+
+  const claudeMode = isClaudeCodePayload(payload);
 
   const toolCall =
     (payload && typeof payload.toolCall === 'object' && payload.toolCall) ||
@@ -330,27 +481,33 @@ function main() {
     payload.toolInput ||
     {};
 
-  // Always enforce force_ask on physical actuation and trust-tier elevation tools
+  // Always enforce force_ask / ask on physical actuation and trust-tier elevation tools
   const { matched, nestedArgs } = extractMcpTargetTool(toolName, args);
   if (matched && shouldForceAsk(matched, nestedArgs)) {
-    emit({
-      decision: 'force_ask',
-      reason: formatForceAskReason(matched, nestedArgs),
-    });
+    emitDecision(claudeMode, 'force_ask', formatForceAskReason(matched, nestedArgs));
     return;
   }
 
-  // Enforce hard denies on direct motor bypasses / unsigned ROBOT.md tampering / safety flag skips
-  if (toolName === 'run_command' || toolName === 'bash' || toolName === 'execute_command') {
-    const cmd = extractCommandString(args);
-    const denyReason = checkRunCommandViolation(cmd);
-    if (denyReason) {
-      emit({ decision: 'deny', reason: denyReason });
+  // Require confirmation when Claude Code Write/Edit/MultiEdit targets signed manifests
+  if (FILE_EDIT_TOOL_NAMES.has(toolName)) {
+    const editAskReason = checkProtectedManifestEdit(args);
+    if (editAskReason) {
+      emitDecision(claudeMode, 'force_ask', editAskReason);
       return;
     }
   }
 
-  emit({ decision: 'allow' });
+  // Enforce hard denies on direct motor bypasses / unsigned ROBOT.md tampering / safety flag skips
+  if (SHELL_TOOL_NAMES.has(toolName)) {
+    const cmd = extractCommandString(args);
+    const denyReason = checkRunCommandViolation(cmd);
+    if (denyReason) {
+      emitDecision(claudeMode, 'deny', denyReason);
+      return;
+    }
+  }
+
+  emitDecision(claudeMode, 'allow');
 }
 
 main();

@@ -1,0 +1,39 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "graft-robotics",
+  "owner": {
+    "name": "Graft Robotics",
+    "email": "support@graftrobotics.ai",
+    "url": "https://graftrobotics.ai"
+  },
+  "metadata": {
+    "description": "Graft Robotics plugin marketplace for deterministic pre-flight motion checks, Ed25519-signed ROBOT.md cells, interactive MCP Apps Workbench UI, and offline compliance bundles (0 PL/SIL; hardwired ISO 13850 E-stop required).",
+    "version": "0.6.1"
+  },
+  "plugins": [
+    {
+      "name": "graft-robotics",
+      "source": "./",
+      "description": "Visual robot workbench, deterministic swept-path pre-flight collision checks, Ed25519-signed ROBOT.md cells, and offline compliance tooling starting in read-only L0_OBSERVE mode (0 PL/SIL; hardwired ISO 13850 E-stop required).",
+      "version": "0.6.1",
+      "author": {
+        "name": "Graft Robotics",
+        "url": "https://graftrobotics.ai"
+      },
+      "homepage": "https://graftrobotics.ai/connect/",
+      "repository": "https://github.com/craigm26/robot-gate",
+      "license": "Apache-2.0",
+      "category": "robotics",
+      "keywords": [
+        "robotics",
+        "robot-md",
+        "mcp-apps",
+        "safety-gate",
+        "claude-code",
+        "pre-flight",
+        "iso-10218",
+        "compliance"
+      ]
+    }
+  ]
+}
