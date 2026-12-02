@@ -2727,7 +2727,14 @@
               Generates and Ed25519-signs ROBOT.md v1.1, envelope.json, gate.yaml, hardware_safety_boundary.json, and gateway configs.
             </div>
 
-            <div class="preset-grid" id="charterPresetGrid"></div>
+            <div class="nav-tabs" id="charterPresetFilter" style="margin-bottom:8px;flex-wrap:wrap">
+              <button type="button" class="nav-tab active" data-cat="all">All (28)</button>
+              <button type="button" class="nav-tab" data-cat="cobot">Cobots</button>
+              <button type="button" class="nav-tab" data-cat="robot">Robots</button>
+              <button type="button" class="nav-tab" data-cat="cnc">CNC</button>
+              <button type="button" class="nav-tab" data-cat="ag">Agriculture</button>
+            </div>
+            <div class="preset-grid" id="charterPresetGrid" style="max-height:240px;overflow-y:auto;padding-right:2px"></div>
 
             <div class="field" style="margin-bottom:10px">
               <label for="scaffoldCellName">Cell Name</label>
@@ -3004,6 +3011,7 @@
     },
     "bittle-x": {
       id: "bittle-x",
+      cat: "robot",
       label: "Bittle X",
       spec: "9-DOF · BiBoard · Petoi Dog",
       maxSpeed: 0.30,
@@ -3014,6 +3022,146 @@
         { id: "floor_plane", label: "Floor Plane", min: [-0.55, -0.55, -0.05], max: [0.55, 0.55, 0.0] },
         { id: "table_dropoff", label: "Table Drop-Off", min: [0.46, -0.55, -0.05], max: [0.65, 0.55, 0.25] }
       ]
+    },
+    "ur10e": {
+      id: "ur10e", cat: "cobot", label: "UR10e", spec: "6-DOF · 1.30m · RTDE",
+      maxSpeed: 0.50, maxForce: 80,
+      workspace: { min: [-1.10, -1.00, 0.05], max: [1.10, 1.00, 1.35] },
+      home: [0.0, -0.55, 0.65],
+      keepOuts: [{ id: "worktable", label: "Worktable", min: [-1.15, -1.05, -0.08], max: [1.15, 1.05, 0.04] }]
+    },
+    "franka-fr3": {
+      id: "franka-fr3", cat: "cobot", label: "Franka FR3", spec: "7-DOF · 0.85m · FCI",
+      maxSpeed: 0.40, maxForce: 50,
+      workspace: { min: [-0.72, -0.72, 0.04], max: [0.72, 0.72, 0.92] },
+      home: [0.32, 0.0, 0.48],
+      keepOuts: [{ id: "lab_bench", label: "Lab Bench", min: [-0.80, -0.80, -0.05], max: [0.80, 0.80, 0.03] }]
+    },
+    "kinova-gen3": {
+      id: "kinova-gen3", cat: "cobot", label: "Kinova Gen3", spec: "7-DOF · 0.90m · Kortex",
+      maxSpeed: 0.40, maxForce: 45,
+      workspace: { min: [-0.75, -0.75, 0.05], max: [0.75, 0.75, 0.95] },
+      home: [0.35, 0.0, 0.42],
+      keepOuts: [{ id: "table_surface", label: "Table", min: [-0.80, -0.80, -0.05], max: [0.80, 0.80, 0.04] }]
+    },
+    "fanuc-crx10": {
+      id: "fanuc-crx10", cat: "cobot", label: "FANUC CRX-10", spec: "6-DOF · 1.42m · Cobot",
+      maxSpeed: 0.50, maxForce: 75,
+      workspace: { min: [-1.20, -1.10, 0.05], max: [1.20, 1.10, 1.45] },
+      home: [0.45, 0.0, 0.65],
+      keepOuts: [{ id: "cell_table", label: "Cell Table", min: [-1.25, -1.15, -0.08], max: [1.25, 1.15, 0.04] }]
+    },
+    "kuka-iiwa14": {
+      id: "kuka-iiwa14", cat: "cobot", label: "KUKA iiwa 14", spec: "7-DOF · 0.82m · FRI",
+      maxSpeed: 0.45, maxForce: 60,
+      workspace: { min: [-0.75, -0.75, 0.05], max: [0.75, 0.75, 0.95] },
+      home: [0.35, 0.0, 0.52],
+      keepOuts: [{ id: "bench_plane", label: "Bench Plane", min: [-0.80, -0.80, -0.05], max: [0.80, 0.80, 0.04] }]
+    },
+    "abb-gofa": {
+      id: "abb-gofa", cat: "cobot", label: "ABB GoFa", spec: "6-DOF · 0.95m · EGM",
+      maxSpeed: 0.50, maxForce: 65,
+      workspace: { min: [-0.85, -0.85, 0.05], max: [0.85, 0.85, 1.05] },
+      home: [0.38, 0.0, 0.52],
+      keepOuts: [{ id: "cell_table", label: "Cell Table", min: [-0.90, -0.90, -0.06], max: [0.90, 0.90, 0.04] }]
+    },
+    "doosan-m1013": {
+      id: "doosan-m1013", cat: "cobot", label: "Doosan M1013", spec: "6-DOF · 1.30m · Cobot",
+      maxSpeed: 0.50, maxForce: 75,
+      workspace: { min: [-1.10, -1.00, 0.05], max: [1.10, 1.00, 1.35] },
+      home: [0.42, 0.0, 0.60],
+      keepOuts: [{ id: "worktable", label: "Worktable", min: [-1.15, -1.05, -0.06], max: [1.15, 1.05, 0.04] }]
+    },
+    "aloha-bimanual": {
+      id: "aloha-bimanual", cat: "cobot", label: "ALOHA Bimanual", spec: "14-DOF · ViperX · DXL",
+      maxSpeed: 0.35, maxForce: 25,
+      workspace: { min: [-0.45, -0.65, 0.02], max: [0.55, 0.65, 0.55] },
+      home: [0.22, 0.0, 0.26],
+      keepOuts: [{ id: "bench_top", label: "Bench Top", min: [-0.50, -0.70, -0.05], max: [0.60, 0.70, 0.015] }]
+    },
+    "unitree-go2": {
+      id: "unitree-go2", cat: "robot", label: "Unitree Go2", spec: "12-DOF · Quadruped · DDS",
+      maxSpeed: 0.60, maxForce: 45,
+      workspace: { min: [-1.50, -1.50, 0.0], max: [1.50, 1.50, 0.65] },
+      home: [0.0, 0.0, 0.34],
+      keepOuts: [{ id: "floor_plane", label: "Floor", min: [-1.60, -1.60, -0.05], max: [1.60, 1.60, 0.0] }]
+    },
+    "unitree-g1": {
+      id: "unitree-g1", cat: "robot", label: "Unitree G1", spec: "29-DOF · Humanoid · DDS",
+      maxSpeed: 0.35, maxForce: 35,
+      workspace: { min: [-0.55, -0.60, 0.45], max: [0.70, 0.60, 1.45] },
+      home: [0.28, -0.20, 0.88],
+      keepOuts: [{ id: "torso_keepout", label: "Torso", min: [-0.18, -0.20, 0.55], max: [0.16, 0.20, 1.25] }]
+    },
+    "boston-spot": {
+      id: "boston-spot", cat: "robot", label: "Spot", spec: "12-DOF · Boston Dyn",
+      maxSpeed: 0.80, maxForce: 60,
+      workspace: { min: [-2.00, -2.00, 0.0], max: [2.00, 2.00, 1.00] },
+      home: [0.0, 0.0, 0.52],
+      keepOuts: [{ id: "floor_plane", label: "Floor", min: [-2.10, -2.10, -0.05], max: [2.10, 2.10, 0.0] }]
+    },
+    "turtlebot4": {
+      id: "turtlebot4", cat: "robot", label: "TurtleBot 4", spec: "AMR · OAK-D + LiDAR",
+      maxSpeed: 0.45, maxForce: 15,
+      workspace: { min: [-2.50, -2.50, 0.0], max: [2.50, 2.50, 0.50] },
+      home: [0.0, 0.0, 0.20],
+      keepOuts: [{ id: "desk_zone", label: "Desk Zone", min: [1.50, -0.80, 0.0], max: [2.50, 0.80, 0.50] }]
+    },
+    "clearpath-husky": {
+      id: "clearpath-husky", cat: "robot", label: "Clearpath Husky", spec: "4WD · Outdoor UGV",
+      maxSpeed: 0.80, maxForce: 120,
+      workspace: { min: [-5.00, -5.00, 0.0], max: [5.00, 5.00, 1.00] },
+      home: [0.0, 0.0, 0.39],
+      keepOuts: [{ id: "perimeter_fence", label: "Perimeter", min: [4.20, -5.00, 0.0], max: [5.20, 5.00, 1.20] }]
+    },
+    "cnc-haas-vf2": {
+      id: "cnc-haas-vf2", cat: "cnc", label: "Haas VF-2 VMC", spec: "3-Axis CNC · MTConnect",
+      maxSpeed: 0.25, maxForce: 250,
+      workspace: { min: [0.0, 0.0, 0.0], max: [0.762, 0.406, 0.508] },
+      home: [0.38, 0.20, 0.42],
+      keepOuts: [{ id: "kurt_vise_jaws", label: "Kurt Vise", min: [0.22, 0.10, 0.0], max: [0.42, 0.28, 0.11] }]
+    },
+    "cnc-tormach-1100mx": {
+      id: "cnc-tormach-1100mx", cat: "cnc", label: "Tormach 1100MX", spec: "3-Axis CNC · PathPilot",
+      maxSpeed: 0.20, maxForce: 180,
+      workspace: { min: [0.0, 0.0, 0.0], max: [0.457, 0.279, 0.412] },
+      home: [0.23, 0.14, 0.35],
+      keepOuts: [{ id: "machinist_vise", label: "Vise", min: [0.14, 0.07, 0.0], max: [0.30, 0.20, 0.095] }]
+    },
+    "cnc-grbl-mill": {
+      id: "cnc-grbl-mill", cat: "cnc", label: "GRBL / Shapeoko", spec: "3-Axis USB CNC · G-Code",
+      maxSpeed: 0.12, maxForce: 60,
+      workspace: { min: [0.0, 0.0, 0.0], max: [0.40, 0.40, 0.10] },
+      home: [0.20, 0.20, 0.08],
+      keepOuts: [{ id: "spoilboard_clamps", label: "Clamps", min: [0.0, 0.0, 0.0], max: [0.06, 0.40, 0.025] }]
+    },
+    "cnc-fanuc-robodrill": {
+      id: "cnc-fanuc-robodrill", cat: "cnc", label: "FANUC ROBODRILL", spec: "3-Axis CNC · FOCAS",
+      maxSpeed: 0.30, maxForce: 250,
+      workspace: { min: [0.0, 0.0, 0.0], max: [0.70, 0.40, 0.33] },
+      home: [0.35, 0.20, 0.28],
+      keepOuts: [{ id: "rotary_trunnion", label: "Trunnion", min: [0.20, 0.10, 0.0], max: [0.50, 0.30, 0.14] }]
+    },
+    "ag-isobus-tractor": {
+      id: "ag-isobus-tractor", cat: "ag", label: "ISOBUS Tractor", spec: "ISO 11783 / J1939 + RTK",
+      maxSpeed: 1.50, maxForce: 500,
+      workspace: { min: [-25.0, -25.0, 0.0], max: [25.0, 25.0, 3.5] },
+      home: [0.0, 0.0, 1.8],
+      keepOuts: [{ id: "headland_ditch", label: "Headland Ditch", min: [22.0, -25.0, 0.0], max: [26.0, 25.0, 3.5] }]
+    },
+    "ag-orchard-rover": {
+      id: "ag-orchard-rover", cat: "ag", label: "Orchard Rover", spec: "4WD Ag UGV · CAN + RTK",
+      maxSpeed: 1.00, maxForce: 200,
+      workspace: { min: [-12.0, -12.0, 0.0], max: [12.0, 12.0, 1.8] },
+      home: [0.0, 0.0, 0.65],
+      keepOuts: [{ id: "trellis_row_north", label: "Trellis Row", min: [-12.0, 2.2, 0.0], max: [12.0, 3.2, 1.8] }]
+    },
+    "ag-greenhouse-gantry": {
+      id: "ag-greenhouse-gantry", cat: "ag", label: "Greenhouse Gantry", spec: "3-Axis FarmBot / Seeder",
+      maxSpeed: 0.30, maxForce: 40,
+      workspace: { min: [0.0, 0.0, 0.0], max: [3.00, 1.50, 0.55] },
+      home: [0.50, 0.75, 0.42],
+      keepOuts: [{ id: "tool_bay", label: "Tool Bay", min: [0.0, 0.0, 0.0], max: [0.22, 1.50, 0.16] }]
     }
   };
 
@@ -3489,6 +3637,7 @@
     charterSignedAt: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
     charterDoc: "robot_md",
     charterPresetSel: "so-arm101",
+    charterPresetCat: "all",
     receiptFilter: "ALL",
     receipts: [],
     selectedPromoTier: "L0_OBSERVE",
@@ -4895,8 +5044,11 @@
 
     const pGrid = document.getElementById("charterPresetGrid");
     pGrid.innerHTML = "";
+    const catFilter = state.charterPresetCat || "all";
     for (const key of Object.keys(PRESETS)) {
       const p = PRESETS[key];
+      const pCat = p.cat || ((key === "asimov-1" || key === "microduck" || key === "bittle-x") ? "robot" : "cobot");
+      if (catFilter !== "all" && pCat !== catFilter) continue;
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "preset-pill" + (state.charterPresetSel === key ? " selected" : "");
@@ -6771,6 +6923,13 @@
     });
 
     // Charter doc switcher & scaffold
+    document.querySelectorAll("#charterPresetFilter .nav-tab").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.charterPresetCat = b.getAttribute("data-cat") || "all";
+        document.querySelectorAll("#charterPresetFilter .nav-tab").forEach((t) => t.classList.toggle("active", t === b));
+        renderCharter();
+      });
+    });
     document.querySelectorAll("#charterDocTabs .nav-tab").forEach((b) => {
       b.addEventListener("click", () => {
         state.charterDoc = b.getAttribute("data-doc");

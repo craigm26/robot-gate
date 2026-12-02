@@ -586,7 +586,7 @@
           <span class="sec-label">Robot Preset</span>
           <span class="mono preset-limits" id="presetLimitsSummary">0.15 m/s · 15 N</span>
         </div>
-        <div class="preset-grid" id="presetGrid" role="radiogroup" aria-label="Robot Preset"></div>
+        <div class="preset-grid" id="presetGrid" role="radiogroup" aria-label="Robot Preset" style="max-height:220px;overflow-y:auto;padding-right:2px"></div>
       </div>
 
       <div class="field">
@@ -657,11 +657,31 @@
     { id: "so-arm101", label: "SO-ARM101", spec: "6-DOF · 0.35m · STS3215", limits: "0.15 m/s · 15 N" },
     { id: "demo-arm", label: "Demo Arm", spec: "6-DOF · 0.35m · Sim", limits: "0.30 m/s · 25 N" },
     { id: "ur5e", label: "UR5e", spec: "6-DOF · 0.85m · RTDE", limits: "0.25 m/s · 50 N" },
+    { id: "ur10e", label: "UR10e", spec: "6-DOF · 1.30m · RTDE", limits: "0.50 m/s · 80 N" },
+    { id: "franka-fr3", label: "Franka FR3", spec: "7-DOF · 0.85m · FCI", limits: "0.40 m/s · 50 N" },
+    { id: "kinova-gen3", label: "Kinova Gen3", spec: "7-DOF · 0.90m · Kortex", limits: "0.40 m/s · 45 N" },
     { id: "fairino-fr5", label: "FR5", spec: "6-DOF · 0.92m · Fairino", limits: "0.25 m/s · 45 N" },
     { id: "xarm6", label: "xArm 6", spec: "6-DOF · 0.70m · UFactory", limits: "0.22 m/s · 35 N" },
+    { id: "fanuc-crx10", label: "FANUC CRX-10", spec: "6-DOF · 1.42m · Cobot", limits: "0.50 m/s · 75 N" },
+    { id: "kuka-iiwa14", label: "KUKA iiwa 14", spec: "7-DOF · 0.82m · FRI", limits: "0.45 m/s · 60 N" },
+    { id: "abb-gofa", label: "ABB GoFa", spec: "6-DOF · 0.95m · EGM", limits: "0.50 m/s · 65 N" },
+    { id: "doosan-m1013", label: "Doosan M1013", spec: "6-DOF · 1.30m · Cobot", limits: "0.50 m/s · 75 N" },
+    { id: "aloha-bimanual", label: "ALOHA Bimanual", spec: "14-DOF · ViperX · DXL", limits: "0.35 m/s · 25 N" },
     { id: "asimov-1", label: "Asimov 1", spec: "25-DOF · 1.35m · Humanoid", limits: "0.20 m/s · 30 N" },
     { id: "microduck", label: "MicroDuck", spec: "14-DOF · 0.25m · Pollen Biped", limits: "0.25 m/s · 8 N" },
-    { id: "bittle-x", label: "Bittle X", spec: "9-DOF · BiBoard · Petoi Dog", limits: "0.30 m/s · 10 N" }
+    { id: "bittle-x", label: "Bittle X", spec: "9-DOF · BiBoard · Petoi Dog", limits: "0.30 m/s · 10 N" },
+    { id: "unitree-go2", label: "Unitree Go2", spec: "12-DOF · Quadruped · DDS", limits: "0.60 m/s · 45 N" },
+    { id: "unitree-g1", label: "Unitree G1", spec: "29-DOF · Humanoid · DDS", limits: "0.35 m/s · 35 N" },
+    { id: "boston-spot", label: "Spot", spec: "12-DOF · Boston Dyn", limits: "0.80 m/s · 60 N" },
+    { id: "turtlebot4", label: "TurtleBot 4", spec: "AMR · OAK-D + LiDAR", limits: "0.45 m/s · 15 N" },
+    { id: "clearpath-husky", label: "Clearpath Husky", spec: "4WD · Outdoor UGV", limits: "0.80 m/s · 120 N" },
+    { id: "cnc-haas-vf2", label: "Haas VF-2 VMC", spec: "3-Axis CNC · MTConnect", limits: "0.25 m/s · 250 N" },
+    { id: "cnc-tormach-1100mx", label: "Tormach 1100MX", spec: "3-Axis CNC · PathPilot", limits: "0.20 m/s · 180 N" },
+    { id: "cnc-grbl-mill", label: "GRBL / Shapeoko", spec: "3-Axis USB CNC · G-Code", limits: "0.12 m/s · 60 N" },
+    { id: "cnc-fanuc-robodrill", label: "FANUC ROBODRILL", spec: "3-Axis CNC · FOCAS", limits: "0.30 m/s · 250 N" },
+    { id: "ag-isobus-tractor", label: "ISOBUS Tractor", spec: "ISO 11783 / J1939 + RTK", limits: "1.50 m/s · 500 N" },
+    { id: "ag-orchard-rover", label: "Orchard Rover", spec: "4WD Ag UGV · CAN + RTK", limits: "1.00 m/s · 200 N" },
+    { id: "ag-greenhouse-gantry", label: "Greenhouse Gantry", spec: "3-Axis FarmBot / Seeder", limits: "0.30 m/s · 40 N" }
   ];
 
   const ARTIFACT_FILES = [
