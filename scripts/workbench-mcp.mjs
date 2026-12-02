@@ -1,0 +1,3526 @@
+#!/usr/bin/env node
+/**
+ * Graft Robotics Workbench MCP Server — Zero-Dependency Node.js ESM (>=20)
+ *
+ * Newline-delimited JSON-RPC 2.0 stdio MCP server exposing:
+ * - 7 model-callable tools + 14 app-only tools (_meta.ui.visibility: ["app"]) = 21 total
+ * - 3 ui:// MCP App HTML resources (strict CSP, text/html;profile=mcp-app) + graft://cell/state
+ * - Real live HTTP bridging to `robot-gate serve` (:8785) and `robot-md-gateway` (:8080)
+ *   with automatic sim/offline fallback, live STS3215 telemetry, camera frames, and Bob poses
+ * - Exact Kay-Kajiya 5-stage swept-path evaluation, Ed25519 cell scaffolding,
+ *   Tighten/Widen auto-demotion, and persistent state under GRAFT_DATA_DIR.
+ *
+ * Hardware Safety Boundary: 0 PL/SIL software pre-flight check only.
+ * Never replaces hardwired ISO 13850 emergency stops or ISO 13849-1 safety relays.
+ */
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import { fileURLToPath } from "node:url";
+
+import {
+  DEMO_MOVES,
+  PRESET_LIST,
+  SAFETY_NOTICE,
+  TRUST_ORDER,
+  buildDemoMovesForEnvelope,
+  computeAnalyticalJoints,
+  evaluateSweptPlan,
+  getPreset,
+  getTrustTier,
+  isValidBox,
+  normalizePresetId,
+  normalizeTrustLevel,
+  probeLocalHardware,
+  sha256Hex,
+} from "./geometry-kernel.mjs";
+
+import {
+  appendAuditEntry,
+  computeBoundsDiff,
+  getDefaultStateDir,
+  incrementCleanRunsOnDisk,
+  loadCellState,
+  patchRuntimeState,
+  readRuntimeState,
+  recordSignedReceiptOnDisk,
+  scaffoldCell,
+  setTrustTierOnDisk,
+  updateBoundsAndResign,
+} from "./cell-scaffolder.mjs";
+
+import {
+  BOB_NAMED_POSES,
+  createLiveBridge,
+} from "./live-bridge.mjs";
+
+const SERVER_NAME = "graft-robotics-workbench";
+const SERVER_VERSION = "0.6.1";
+const MCP_APP_MIME = "text/html;profile=mcp-app";
+
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const UI_DIR = path.resolve(SCRIPT_DIR, "../ui");
+const STATE_DIR = getDefaultStateDir(
+  path.join(process.env.GRAFT_DATA_DIR || os.tmpdir(), "graft-robotics-state"),
+);
+const ACTIVE_WORKSPACE_FILE = path.join(STATE_DIR, "active-workspace.json");
+
+const UI_CSP_META = Object.freeze({
+  ui: {
+    csp: {
+      connectDomains: [],
+      resourceDomains: [],
+      frameDomains: [],
+      baseUriDomains: [],
+    },
+    prefersBorder: false,
+  },
+});
+
+/* -------------------------------------------------------------------------- */
+/*  Workspace Resolution & State Persistence                                  */
+/* -------------------------------------------------------------------------- */
+
+function getActiveWorkspaceDir() {
+  try {
+    const raw = fs.readFileSync(ACTIVE_WORKSPACE_FILE, "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.workspaceDir === "string" && parsed.workspaceDir.trim()) {
+      return path.resolve(parsed.workspaceDir);
+    }
+  } catch {
+    // fallback below
+  }
+  return path.resolve(process.env.GRAFT_WORKSPACE_DIR || process.cwd());
+}
+
+function setActiveWorkspaceDir(workspaceDir) {
+  if (!workspaceDir || typeof workspaceDir !== "string") return getActiveWorkspaceDir();
+  const abs = path.resolve(workspaceDir);
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    fs.writeFileSync(
+      ACTIVE_WORKSPACE_FILE,
+      JSON.stringify({ workspaceDir: abs, updatedAt: new Date().toISOString() }, null, 2) + "\n",
+      { mode: 0o600 },
+    );
+  } catch {
+    // non-fatal
+  }
+  return abs;
+}
+
+function resolveWorkspaceDir(args) {
+  const raw =
+    args?.workspaceDir ||
+    args?.workspace_dir ||
+    (args?.filePath ? path.dirname(path.resolve(args.filePath)) : null);
+  if (raw && typeof raw === "string" && raw.trim()) {
+    return setActiveWorkspaceDir(raw.trim());
+  }
+  return getActiveWorkspaceDir();
+}
+
+function pushRuntimeReceipt(workspaceDir, receipt) {
+  const rt = readRuntimeState(workspaceDir, STATE_DIR);
+  const prev = Array.isArray(rt.receipts) ? rt.receipts : [];
+  const deduped = prev.filter(
+    (r) => (r.receiptId || r.planHash) !== (receipt.receiptId || receipt.planHash),
+  );
+  const next = [receipt, ...deduped].slice(0, 100);
+  patchRuntimeState(workspaceDir, STATE_DIR, { receipts: next });
+  return next;
+}
+
+function toStageMap(stages) {
+  const byId = new Map((Array.isArray(stages) ? stages : []).map((s) => [s.id, s]));
+  const pick = (id) => {
+    const s = byId.get(id);
+    return s ? { ok: Boolean(s.passed), passed: Boolean(s.passed), code: s.code, detail: s.detail } : { ok: true, passed: true, code: "OK", detail: "" };
+  };
+  return {
+    charter: pick("charter"),
+    bounds: pick("workspace"),
+    keep_out: pick("keepout"),
+    vel_force: pick("limits"),
+    trust: pick("trust"),
+  };
+}
+
+function clampPct(value, fallback = 50) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.round(Math.max(0, Math.min(100, n)) * 10) / 10;
+}
+
+function readGatewayBearerToken(workspaceDir) {
+  const envToken = process.env.GRAFT_GATEWAY_TOKEN || process.env.ROBOT_MD_GATEWAY_TOKEN;
+  if (envToken && envToken.trim()) return envToken.trim();
+  try {
+    const bearersPath = path.join(path.resolve(workspaceDir), "gateway", "bearers.yaml");
+    const raw = fs.readFileSync(bearersPath, "utf8");
+    const m = /^\s*token:\s*["']?([^"'\n#]+)["']?/m.exec(raw);
+    return m ? m[1].trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function createBridgeForState(workspaceDir, stateLike = null) {
+  return createLiveBridge({
+    cellUrl: stateLike?.cellUrl || process.env.GRAFT_CELL_URL || "http://127.0.0.1:8785",
+    gatewayUrl: stateLike?.gatewayUrl || process.env.GRAFT_GATEWAY_URL || "http://127.0.0.1:8080",
+    bearerToken: readGatewayBearerToken(workspaceDir),
+  });
+}
+
+function mergeJointsWithLiveAndGripper(baseJoints, { liveJoints = null, poseJointsDeg = null, gripperPct = 50 } = {}) {
+  const hasLive = Array.isArray(liveJoints) && liveJoints.length > 0;
+  const liveById = new Map();
+  const liveByName = new Map();
+  if (hasLive) {
+    for (const lj of liveJoints) {
+      if (lj.id !== undefined && lj.id !== null) liveById.set(Number(lj.id), lj);
+      if (lj.name) liveByName.set(String(lj.name).toLowerCase(), lj);
+    }
+  }
+
+  const base = Array.isArray(baseJoints) ? baseJoints : [];
+  if (base.length === 0 && hasLive) {
+    return liveJoints.map((lj) => {
+      const deg = Number(lj.deg ?? 0);
+      const loadRatio = Number(lj.loadRatio ?? 0);
+      return {
+        id: lj.id,
+        servoId: lj.id,
+        name: lj.name,
+        deg: Number(deg.toFixed(2)),
+        rad: Number(((deg * Math.PI) / 180).toFixed(4)),
+        minDeg: lj.name === "gripper" ? 0 : -180,
+        maxDeg: lj.name === "gripper" ? 100 : 180,
+        tempC: lj.tempC ?? 31.5,
+        voltageV: lj.voltageV ?? 12.0,
+        loadRatio,
+        loadPct: Number((Math.abs(loadRatio) * 100).toFixed(1)),
+        online: Boolean(lj.online),
+        model: "STS3215",
+      };
+    });
+  }
+
+  return base.map((j, idx) => {
+    const id = j.servoId ?? j.id ?? idx + 1;
+    const nameKey = String(j.name || "").toLowerCase();
+    const lj = hasLive ? (liveById.get(Number(id)) || liveByName.get(nameKey)) : null;
+
+    if (lj) {
+      const deg = Number.isFinite(lj.deg) ? Number(lj.deg) : Number(j.deg ?? 0);
+      const loadRatio = Number.isFinite(lj.loadRatio)
+        ? Number(lj.loadRatio)
+        : Number(((j.loadPct ?? 0) / 100).toFixed(3));
+      return {
+        ...j,
+        id: lj.id ?? id,
+        servoId: lj.id ?? id,
+        name: lj.name || j.name,
+        deg: Number(deg.toFixed(2)),
+        rad: Number(((deg * Math.PI) / 180).toFixed(4)),
+        tempC: lj.tempC !== null && lj.tempC !== undefined ? lj.tempC : j.tempC,
+        voltageV: lj.voltageV !== null && lj.voltageV !== undefined ? lj.voltageV : j.voltageV,
+        loadRatio,
+        loadPct: Number((Math.abs(loadRatio) * 100).toFixed(1)),
+        online: Boolean(lj.online),
+        model: j.model || "STS3215",
+      };
+    }
+
+    let deg = Number(j.deg ?? 0);
+    if (poseJointsDeg && typeof poseJointsDeg === "object" && Number.isFinite(Number(poseJointsDeg[j.name]))) {
+      deg = Number(poseJointsDeg[j.name]);
+    } else if (idx === 5 || nameKey === "gripper") {
+      deg = clampPct(gripperPct, deg);
+    }
+
+    const loadRatio = Number.isFinite(Number(j.loadRatio))
+      ? Number(j.loadRatio)
+      : Number(((Number(j.loadPct ?? 0)) / 100).toFixed(3));
+
+    return {
+      ...j,
+      id,
+      deg: Number(deg.toFixed(2)),
+      rad: Number(((deg * Math.PI) / 180).toFixed(4)),
+      loadRatio,
+      online: Boolean(j.online ?? false),
+    };
+  });
+}
+
+function scanLocalDevDevices() {
+  const serialSet = new Set();
+  const cameraSet = new Set();
+  try {
+    for (const entry of fs.readdirSync("/dev/serial/by-id")) {
+      serialSet.add(path.posix.join("/dev/serial/by-id", entry));
+    }
+  } catch {
+    // ignore missing /dev/serial/by-id
+  }
+  try {
+    for (const entry of fs.readdirSync("/dev")) {
+      if (/^tty(?:ACM|USB)\d+$/.test(entry)) {
+        serialSet.add(path.posix.join("/dev", entry));
+      } else if (/^video\d+$/.test(entry)) {
+        cameraSet.add(path.posix.join("/dev", entry));
+      }
+    }
+  } catch {
+    // ignore non-Linux or restricted /dev
+  }
+  return {
+    serialPorts: Array.from(serialSet).sort(),
+    cameras: Array.from(cameraSet).sort(),
+  };
+}
+
+function enrichCellState(
+  workspaceDir,
+  baseState,
+  { probeResult = null, liveServos = null, localDev = null } = {},
+) {
+  const runtime = readRuntimeState(workspaceDir, STATE_DIR);
+  const bridgeReachable = probeResult
+    ? Boolean(probeResult.bridgeReachable)
+    : Boolean(runtime.bridge?.reachable ?? baseState.hardware?.bridgeReachable);
+  const gatewayReachable = probeResult
+    ? Boolean(probeResult.gatewayReachable)
+    : Boolean(runtime.bridge?.gatewayReachable ?? baseState.hardware?.gatewayReachable);
+
+  const mode = bridgeReachable ? "live_bridge" : "sim";
+
+  let armed = Boolean(runtime.armed ?? false);
+  if (probeResult?.bridgeReachable) {
+    if (typeof probeResult.bobStatus?.armed === "boolean") {
+      armed = probeResult.bobStatus.armed;
+    } else if (typeof probeResult.health?.armed === "boolean") {
+      armed = probeResult.health.armed;
+    }
+  }
+  if (baseState.estop?.softwareHold) {
+    armed = false;
+  }
+
+  let gripperPct = Number.isFinite(Number(runtime.gripperPct))
+    ? clampPct(runtime.gripperPct, 50)
+    : 50;
+  if (probeResult?.bridgeReachable && Number.isFinite(Number(probeResult.bobStatus?.gripper_pct))) {
+    gripperPct = clampPct(probeResult.bobStatus.gripper_pct, gripperPct);
+  }
+
+  const bridge = {
+    cellUrl: baseState.cellUrl,
+    gatewayUrl: baseState.gatewayUrl,
+    reachable: bridgeReachable,
+    latencyMs: probeResult ? probeResult.bridgeLatencyMs : (runtime.bridge?.latencyMs ?? null),
+    version:
+      probeResult?.health?.version ??
+      probeResult?.health?.robot_gate_version ??
+      runtime.bridge?.version ??
+      null,
+    gatewayReachable,
+    gatewayLatencyMs: probeResult ? probeResult.gatewayLatencyMs : (runtime.bridge?.gatewayLatencyMs ?? null),
+    cameraConnected: Boolean(
+      probeResult
+        ? (probeResult.cameraStatus?.connected ?? probeResult.health?.camera_connected ?? false)
+        : (runtime.bridge?.cameraConnected ?? false),
+    ),
+    cameraDevice:
+      probeResult?.cameraStatus?.device ??
+      probeResult?.cameraStatus?.video_device ??
+      probeResult?.health?.camera_device ??
+      runtime.bridge?.cameraDevice ??
+      null,
+  };
+
+  const liveJoints =
+    liveServos?.ok && Array.isArray(liveServos.joints) && liveServos.joints.length > 0
+      ? liveServos.joints
+      : bridgeReachable && Array.isArray(runtime.liveJoints) && runtime.liveJoints.length > 0
+        ? runtime.liveJoints
+        : null;
+
+  const joints = mergeJointsWithLiveAndGripper(baseState.joints, {
+    liveJoints,
+    poseJointsDeg: runtime.poseJointsDeg || null,
+    gripperPct,
+  });
+
+  const serialPorts = localDev
+    ? localDev.serialPorts
+    : Array.isArray(baseState.hardware?.serialPorts)
+      ? baseState.hardware.serialPorts
+      : [];
+  const cameras = localDev
+    ? localDev.cameras
+    : Array.isArray(baseState.hardware?.cameras)
+      ? baseState.hardware.cameras
+      : [];
+
+  return {
+    ...baseState,
+    mode,
+    armed,
+    gripperPct,
+    namedPoses: BOB_NAMED_POSES,
+    bridge,
+    hardware: {
+      ...baseState.hardware,
+      serialPorts,
+      cameras,
+      bridgeReachable,
+      gatewayReachable,
+    },
+    joints,
+  };
+}
+
+async function loadEnrichedCellState(workspaceDir, { probeLive = false, readServos = false } = {}) {
+  const baseState = loadCellState(workspaceDir, STATE_DIR);
+  const localDev = scanLocalDevDevices();
+  if (!probeLive) {
+    return enrichCellState(workspaceDir, baseState, { localDev });
+  }
+
+  const bridge = createBridgeForState(workspaceDir, baseState);
+  const probeResult = await bridge.probe();
+  let liveServos = null;
+  if (probeResult.bridgeReachable && readServos) {
+    liveServos = await bridge.readLiveServos();
+  }
+
+  const rt = readRuntimeState(workspaceDir, STATE_DIR);
+  const nextBridge = {
+    cellUrl: baseState.cellUrl,
+    gatewayUrl: baseState.gatewayUrl,
+    reachable: probeResult.bridgeReachable,
+    latencyMs: probeResult.bridgeLatencyMs,
+    version:
+      probeResult.health?.version ??
+      probeResult.health?.robot_gate_version ??
+      null,
+    gatewayReachable: probeResult.gatewayReachable,
+    gatewayLatencyMs: probeResult.gatewayLatencyMs,
+    cameraConnected: Boolean(
+      probeResult.cameraStatus?.connected ?? probeResult.health?.camera_connected ?? false,
+    ),
+    cameraDevice:
+      probeResult.cameraStatus?.device ??
+      probeResult.cameraStatus?.video_device ??
+      probeResult.health?.camera_device ??
+      null,
+  };
+
+  const patch = {
+    bridge: nextBridge,
+    hardware: {
+      ...(rt.hardware || baseState.hardware),
+      serialPorts: localDev.serialPorts,
+      cameras: localDev.cameras,
+      bridgeReachable: probeResult.bridgeReachable,
+      gatewayReachable: probeResult.gatewayReachable,
+      probedAt: probeResult.probedAt,
+    },
+  };
+
+  if (liveServos?.ok && Array.isArray(liveServos.joints) && liveServos.joints.length > 0) {
+    patch.liveJoints = liveServos.joints;
+  } else if (!probeResult.bridgeReachable) {
+    patch.liveJoints = null;
+  }
+
+  if (probeResult.bridgeReachable && probeResult.bobStatus) {
+    if (typeof probeResult.bobStatus.armed === "boolean") {
+      patch.armed = baseState.estop?.softwareHold ? false : probeResult.bobStatus.armed;
+    }
+    if (Number.isFinite(Number(probeResult.bobStatus.gripper_pct))) {
+      patch.gripperPct = clampPct(probeResult.bobStatus.gripper_pct, rt.gripperPct ?? 50);
+    }
+  }
+
+  patchRuntimeState(workspaceDir, STATE_DIR, patch);
+  return enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR), {
+    probeResult,
+    liveServos,
+    localDev,
+  });
+}
+
+function formatTrustBrief(trust) {
+  const level = trust?.level || "L0_OBSERVE";
+  const descriptions = {
+    L0_OBSERVE: "Read-only Observe, motors locked",
+    L1_ATOMIC: "Single-move confirm, 30% speed / 50% force",
+    L2_SUPERVISED: "Supervised sequence, 60% speed / 75% force",
+    L3_FROZEN: "Frozen skills only, 100% within signed limits",
+  };
+  return `${level} · ${descriptions[level] || "Read-only Observe"}`;
+}
+
+function formatStateSummary(state, { compact = false } = {}) {
+  const ws = state.envelope.workspace;
+  const koNames = state.envelope.keepOuts.map((k) => k.id).join(", ") || "none";
+  const tcp = state.tcp_m.map((v) => `${(v * 1000).toFixed(1)}mm`).join(", ");
+  const modeLabel = state.mode === "live_bridge"
+    ? `Live bridge (${state.armed ? "ARMED" : "disarmed"})`
+    : "Simulation";
+  const serialCount = state.hardware?.serialPorts?.length || 0;
+  const camCount = state.hardware?.cameras?.length || 0;
+  const holdSummary = state.estop.softwareHold
+    ? `Software HOLD latched (${state.estop.holdReason || "operator"})`
+    : "Software HOLD clear";
+
+  if (compact) {
+    return [
+      `Cell: ${state.cellName} (${state.preset}, ${state.initialized ? "signed on disk" : "demo preview"}) · ${modeLabel}`,
+      `Trust: ${formatTrustBrief(state.trust)} · ${holdSummary}`,
+      `TCP: [${tcp}] · Keep-outs: ${koNames} · Local devices: ${serialCount} serial, ${camCount} camera`,
+      `Safety note: software checks give 0 PL/SIL credit; keep a physical ISO 13850 E-stop within reach.`,
+    ].join("\n");
+  }
+
+  const bridgeSummary = state.bridge?.reachable
+    ? `LIVE (${state.bridge.latencyMs ?? "?"}ms${state.bridge.version ? `, v${state.bridge.version}` : ""})`
+    : "offline";
+  const serialSummary = serialCount > 0 ? state.hardware.serialPorts.join(", ") : "none";
+  const camSummary = camCount > 0 ? state.hardware.cameras.join(", ") : "none";
+  return [
+    `Cell: ${state.cellName} (${state.preset}, ${state.initialized ? "signed on disk" : "zero-hardware demo"}) · ${modeLabel} · ${state.workspaceDir}`,
+    `Trust: ${formatTrustBrief(state.trust)} · ${holdSummary} · Gripper: ${state.gripperPct ?? 50}%`,
+    `Bridge (:8785): ${bridgeSummary} · Gateway (:8080): ${state.bridge?.gatewayReachable ? `LIVE (${state.bridge.gatewayLatencyMs ?? "?"}ms)` : "offline"} · Local /dev: serial=[${serialSummary}], cameras=[${camSummary}]`,
+    `Charter: ${state.charter.signed ? `Ed25519 verified (kid=${state.charter.kid})` : state.initialized ? "UNSIGNED / TAMPERED" : "preview (not yet scaffolded)"} · Audit chain: ${state.auditChainValid ? "VALID" : "BROKEN"} · Receipts: ${state.receipts.length}`,
+    `TCP: [${tcp}] · Workspace: [${ws.min_m.join(", ")}]..[${ws.max_m.join(", ")}] m · Keep-outs: ${koNames} · Limits: <= ${state.limits.maxVelocityMps} m/s, <= ${state.limits.maxForceN} N`,
+    `Safety note: software checks provide 0 PL/SIL credit and never replace a physical ISO 13850 E-stop.`,
+  ].join("\n");
+}
+
+function buildDenyRemediation(proposal, state) {
+  const tips = [];
+  const ws = state.envelope.workspace;
+  const hitSeg = (proposal.segments || []).find((s) => s.hitBox);
+  if (proposal.denyCodes.includes("KEEPOUT_VIOLATION")) {
+    if (hitSeg?.hitBox?.safeZLiftM !== null && hitSeg?.hitBox?.safeZLiftM !== undefined) {
+      tips.push(
+        `Raise target Z to at least ${hitSeg.hitBox.safeZLiftM} m to clear '${hitSeg.hitBox.id}' by 50 mm, or route around it.`,
+      );
+    } else if (hitSeg?.hitBox) {
+      tips.push(`Route the path around keep-out '${hitSeg.hitBox.id}' outside its X/Y bounds.`);
+    } else {
+      tips.push("Adjust waypoints to stay clear of all keep-out zones.");
+    }
+  }
+  if (proposal.denyCodes.includes("WORKSPACE_VIOLATION")) {
+    tips.push(
+      `Keep targets inside workspace X [${ws.min_m[0]}..${ws.max_m[0]}] m, Y [${ws.min_m[1]}..${ws.max_m[1]}] m, Z [${ws.min_m[2]}..${ws.max_m[2]}] m.`,
+    );
+  }
+  if (
+    proposal.denyCodes.includes("VELOCITY_LIMIT_EXCEEDED") ||
+    proposal.denyCodes.includes("FORCE_LIMIT_EXCEEDED")
+  ) {
+    tips.push(
+      `Stay within signed limits (<= ${state.limits.maxVelocityMps} m/s, <= ${state.limits.maxForceN} N).`,
+    );
+  }
+  if (proposal.denyCodes.includes("ERR_INVALID_SIGNATURE")) {
+    tips.push('Re-sign ROBOT.md via open_workbench(tab="bounds") or run `robot-gate sign` before moving.');
+  }
+  if (proposal.denyCodes.includes("SOFTWARE_ESTOP_LATCHED")) {
+    tips.push("Clear Software HOLD in the Workbench after verifying physical clearance and E-stop.");
+  }
+  return tips.join(" ");
+}
+
+function formatProposalSummary(proposal, state) {
+  const verdict = proposal.approved ? "ALLOW" : "DENY";
+  const shortHash = proposal.planHash.slice(0, 12);
+  const modeLabel = state.mode === "live_bridge"
+    ? `Live (${state.armed ? "ARMED" : "disarmed"})`
+    : "Sim";
+  const stageLines = proposal.stages
+    .map((s) => `  - [${s.status}] ${s.name}: ${s.detail}`)
+    .join("\n");
+  const lines = [
+    `Pre-Flight ${verdict} (${shortHash}…) · ${proposal.goal}${proposal.denyCodes.length ? ` [${proposal.denyCodes.join(", ")}]` : ""}`,
+    `Margin: ${proposal.minMarginMm} mm · Latency: ${proposal.checkLatencyUs} µs · Mode: ${modeLabel} · Trust: ${state.trust.level}`,
+    `Plan Hash: ${proposal.planHash}`,
+    `Swept-Path Gate:\n${stageLines}`,
+  ];
+  if (!proposal.approved) {
+    const fix = buildDenyRemediation(proposal, state);
+    if (fix) lines.push(`Suggested fix: ${fix}`);
+  } else if (state.trust.level === "L0_OBSERVE") {
+    lines.push(
+      'Preview passed in read-only Observe mode (L0_OBSERVE). Motors stay locked until you promote to L1_ATOMIC in the Workbench.',
+    );
+  }
+  lines.push("Safety note: software pre-flight checks carry 0 PL/SIL credit; keep a physical ISO 13850 E-stop within reach.");
+  return lines.join("\n");
+}
+
+/* -------------------------------------------------------------------------- */
+/*  UI Resource Loader with Graceful Fallback                                 */
+/* -------------------------------------------------------------------------- */
+
+const UI_RESOURCES = Object.freeze({
+  "ui://graft-robotics/workbench.html": {
+    filename: "workbench.html",
+    name: "Graft Robotics Workbench",
+    description:
+      "Interactive swept-path safety cockpit, bounds editor, Ed25519 charter viewer, receipt ledger, and bench toolkit.",
+    mimeType: MCP_APP_MIME,
+  },
+  "ui://graft-robotics/motion-approval.html": {
+    filename: "motion-approval.html",
+    name: "Graft Motion Approval Card",
+    description:
+      "Inline chat card displaying 5-stage deterministic swept-path verdict and human-in-the-loop motion confirmation.",
+    mimeType: MCP_APP_MIME,
+  },
+  "ui://graft-robotics/cell-scaffolder.html": {
+    filename: "cell-scaffolder.html",
+    name: "Graft Cell Scaffolder Card",
+    description:
+      "Inline chat card for choosing a robot preset and scaffolding an Ed25519-signed L0_OBSERVE cell workspace.",
+    mimeType: MCP_APP_MIME,
+  },
+});
+
+function buildFallbackHtml(title, uri, filename) {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${title}</title>
+  <style>
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; padding: 20px; }
+    .card { max-width: 680px; margin: 0 auto; background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 20px; }
+    h1 { font-size: 18px; margin: 0 0 8px; }
+    p { font-size: 13px; color: #94a3b8; line-height: 1.5; }
+    code { background: #0f172a; padding: 2px 6px; border-radius: 4px; color: #38bdf8; }
+    .warn { margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: #451a03; border: 1px solid #b45309; color: #fde68a; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>${title}</h1>
+    <p>MCP App resource <code>${uri}</code> is served by <code>${SERVER_NAME} v${SERVER_VERSION}</code>. Asset <code>ui/${filename}</code> was not present on disk when read; reload once built or inspect state via <code>get_cell_status</code>.</p>
+    <div class="warn">${SAFETY_NOTICE}</div>
+  </div>
+</body>
+</html>
+`;
+}
+
+function readUiHtml(uri) {
+  const meta = UI_RESOURCES[uri];
+  if (!meta) return null;
+  const fullPath = path.join(UI_DIR, meta.filename);
+  try {
+    return fs.readFileSync(fullPath, "utf8");
+  } catch {
+    return buildFallbackHtml(meta.name, uri, meta.filename);
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/*  MCP Tool Definitions (EXACTLY 7 Model-Callable + 14 App-Only = 21 Tools)  */
+/* -------------------------------------------------------------------------- */
+
+const APP_ONLY_META = Object.freeze({ ui: { visibility: ["app"] } });
+const WORKBENCH_APP_ONLY_META = Object.freeze({
+  ui: {
+    resourceUri: "ui://graft-robotics/workbench.html",
+    visibility: ["app"],
+  },
+});
+
+const TOOL_DEFINITIONS = [
+  /* --- 7 Model-Callable Tools --- */
+  {
+    name: "open_workbench",
+    description:
+      "Open the interactive Graft Robotics Workbench UI (swept-path cockpit, bounds editor, signed charter viewer, receipt ledger, and bench hardware tools). Works immediately in zero-hardware simulation or with a live robot cell.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tab: {
+          type: "string",
+          enum: ["cell", "bounds", "charter", "receipts", "bench"],
+          description: "Initial tab to focus (cell, bounds, charter, receipts, bench).",
+        },
+        openTrust: {
+          type: "string",
+          description: "Optional Trust Ladder target hint (e.g. 'L1_ATOMIC') to focus promotion controls in the Workbench.",
+        },
+        workspaceDir: {
+          type: "string",
+          description: "Optional path to the robot cell workspace directory.",
+        },
+      },
+      additionalProperties: true,
+    },
+    _meta: {
+      ui: {
+        resourceUri: "ui://graft-robotics/workbench.html",
+      },
+      "com.google.antigravity/ui": {
+        entrypoints: [
+          { type: "global", title: "Graft Robotics Workbench" },
+          { type: "aux_pane", title: "Graft Robotics Workbench" },
+        ],
+      },
+    },
+  },
+  {
+    name: "propose_motion",
+    description:
+      "Run the deterministic 5-stage swept-path pre-flight check on a proposed move and render an inline Motion Approval card. Accepts a named pose (home, ready, inspect_mat, retract), single target_m [x, y, z], multi-step waypoints (steps), or a 1-turn demoMove. Does NOT actuate motors; always call this before execute_verified_motion.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        goal: {
+          type: "string",
+          description: "Short human-readable description of the motion goal (auto-filled when pose, target_m, or demoMove is provided).",
+        },
+        pose: {
+          type: "string",
+          enum: ["home", "ready", "inspect_mat", "retract"],
+          description: "Named pose shorthand (resolves from Bob named poses or preset home_m).",
+        },
+        target_m: {
+          type: "array",
+          items: { type: "number" },
+          minItems: 3,
+          maxItems: 3,
+          description: "Single-point target TCP [x, y, z] in metres.",
+        },
+        velocity_mps: {
+          type: "number",
+          default: 0.15,
+          description: "Optional speed in m/s when using target_m or pose shorthand.",
+        },
+        force_n: {
+          type: "number",
+          default: 5.0,
+          description: "Optional force cap in N when using target_m or pose shorthand.",
+        },
+        label: {
+          type: "string",
+          description: "Optional short step label when using target_m shorthand.",
+        },
+        demoMove: {
+          type: "string",
+          enum: ["safe_approach", "over_tray", "tray_collision", "workspace_breach", "home"],
+          description: "1-turn pre-flight demo move to test an ALLOW or DENY approval card.",
+        },
+        steps: {
+          type: "array",
+          minItems: 1,
+          description: "Ordered Cartesian waypoints checked continuously from current TCP.",
+          items: {
+            type: "object",
+            required: ["target_m"],
+            properties: {
+              label: { type: "string" },
+              tool: { type: "string", default: "arm.move_bounded" },
+              target_m: {
+                type: "array",
+                items: { type: "number" },
+                minItems: 3,
+                maxItems: 3,
+                description: "Target TCP [x, y, z] in metres.",
+              },
+              velocity_mps: { type: "number", default: 0.15 },
+              force_n: { type: "number", default: 5.0 },
+            },
+          },
+        },
+        workspaceDir: {
+          type: "string",
+          description: "Optional robot cell workspace directory.",
+        },
+      },
+      additionalProperties: true,
+    },
+    _meta: {
+      ui: {
+        resourceUri: "ui://graft-robotics/motion-approval.html",
+      },
+    },
+  },
+  {
+    name: "execute_verified_motion",
+    description:
+      "Execute a previously proposed and ALLOW-verified motion plan identified by planHash. Fails closed unless humanConfirmed=true, estopVerified=true, softwareHold is clear, trust level is L1_ATOMIC or higher (L0_OBSERVE refuses actuation), and live bridge motors are armed.",
+    inputSchema: {
+      type: "object",
+      required: ["planHash", "humanConfirmed", "estopVerified"],
+      properties: {
+        planHash: {
+          type: "string",
+          description: "Exact SHA-256 planHash returned by propose_motion.",
+        },
+        humanConfirmed: {
+          type: "boolean",
+          description: "Must be true only after explicit human operator confirmation.",
+        },
+        estopVerified: {
+          type: "boolean",
+          description: "Must be true only after confirming a hardwired ISO 13850 E-stop is present and within reach.",
+        },
+        workspaceDir: {
+          type: "string",
+          description: "Optional robot cell workspace directory.",
+        },
+      },
+      additionalProperties: true,
+    },
+  },
+  {
+    name: "scaffold_robot_cell",
+    description:
+      "Open the inline Cell Scaffolder card or immediately write an Ed25519-signed L0_OBSERVE robot cell (ROBOT.md v1.1, Envelope 0.2, gate.yaml, hardware_safety_boundary.json, loopback gateway scripts, trust ladder, and SHA-256 audit log).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        preset: {
+          type: "string",
+          enum: ["demo-arm", "so-arm101", "ur5e", "fairino-fr5", "xarm6", "asimov-1"],
+          description: "Robot embodiment preset.",
+        },
+        cellName: {
+          type: "string",
+          description: "Human-readable name for the robot cell.",
+        },
+        organization: {
+          type: "string",
+          description: "Organization or lab name recorded in ROBOT.md.",
+        },
+        workspaceDir: {
+          type: "string",
+          description: "Directory where cell files will be written.",
+        },
+        writeNow: {
+          type: "boolean",
+          description: "If true, writes and Ed25519-signs all cell files immediately; if false/omitted, previews in the inline scaffolder card.",
+        },
+      },
+      additionalProperties: true,
+    },
+    _meta: {
+      ui: {
+        resourceUri: "ui://graft-robotics/cell-scaffolder.html",
+      },
+    },
+  },
+  {
+    name: "software_hold",
+    description:
+      "Immediately latch the software HOLD gate to block all subsequent software-dispatched motion commands and record an audit entry. Note: software HOLD claims 0 PL/SIL credit and NEVER replaces a hardwired ISO 13850 E-stop.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        reason: {
+          type: "string",
+          description: "Reason for engaging software HOLD.",
+        },
+        workspaceDir: {
+          type: "string",
+          description: "Optional robot cell workspace directory.",
+        },
+      },
+      additionalProperties: true,
+    },
+  },
+  {
+    name: "get_cell_status",
+    description:
+      "Read the complete Graft Robotics CellState including workspace bounds, keep-out zones, trust tier, Ed25519 charter signature verification, audit chain validity, TCP/joints, local USB/camera scan, bridge status, and recent receipts.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceDir: {
+          type: "string",
+          description: "Optional robot cell workspace directory.",
+        },
+      },
+      additionalProperties: true,
+    },
+  },
+  {
+    name: "open_charter_viewer",
+    description:
+      "Open the Graft Robotics Workbench directly on the signed ROBOT.md v1.1 Charter & Envelope 0.2 viewer for inspecting or opening .robotmd / .graftfork files.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceDir: { type: "string" },
+        filePath: { type: "string" },
+      },
+      additionalProperties: true,
+    },
+    _meta: {
+      ui: {
+        resourceUri: "ui://graft-robotics/workbench.html",
+      },
+      "com.google.antigravity/ui": {
+        entrypoints: [
+          {
+            type: "file",
+            title: "Robot-MD Charter",
+            extensions: [".robotmd", ".graftfork"],
+          },
+        ],
+      },
+    },
+  },
+
+  /* --- 14 App-Only Tools (_meta.ui.visibility: ["app"]) --- */
+  {
+    name: "app_get_state",
+    description: "App-only: retrieve current CellState (optionally switching uninitialized demo preset).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceDir: { type: "string" },
+        preset: { type: "string" },
+      },
+      additionalProperties: true,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_probe_hardware",
+    description: "App-only: probe local serial buses, V4L2 cameras, cell bridge (:8785), and enforcement gateway (:8080).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceDir: { type: "string" },
+      },
+      additionalProperties: true,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_scaffold_cell",
+    description: "App-only: scaffold and Ed25519-sign a complete L0_OBSERVE robot cell workspace on disk.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceDir: { type: "string" },
+        preset: { type: "string" },
+        cellName: { type: "string" },
+        organization: { type: "string" },
+      },
+      additionalProperties: true,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_preview_motion",
+    description: "App-only: run 5-stage deterministic swept-path pre-flight preview without actuating motors.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        goal: { type: "string" },
+        pose: { type: "string" },
+        demoMove: { type: "string" },
+        steps: { type: "array" },
+        start: { type: "array" },
+        target: { type: "array" },
+        target_m: { type: "array" },
+        target_xyz: { type: "array" },
+        velocity_mps: { type: "number" },
+        force_n: { type: "number" },
+        label: { type: "string" },
+        workspaceDir: { type: "string" },
+      },
+      additionalProperties: true,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_execute_motion",
+    description: "App-only: execute verified motion plan (or L0 dry-run simulation when dry_run=true).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        planHash: { type: "string" },
+        plan_hash: { type: "string" },
+        humanConfirmed: { type: "boolean" },
+        estopVerified: { type: "boolean" },
+        dry_run: { type: "boolean" },
+        hold_ms: { type: "number" },
+        workspaceDir: { type: "string" },
+      },
+      additionalProperties: true,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_run_demo_sequence",
+    description: "App-only: run the exact 6-move demo-arm sequence (4 ALLOW + 2 DENY) and emit receipts.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceDir: { type: "string" },
+      },
+      additionalProperties: true,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_update_bounds",
+    description: "App-only: update workspace and keep-out boxes, compute Tighten vs Widen diff, Ed25519 re-sign, and auto-demote to L0_OBSERVE on widen.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceDir: { type: "string" },
+        workspace: { type: "object" },
+        keepOuts: { type: "array" },
+        keep_outs: { type: "array" },
+        bounds: { type: "object" },
+        limits: { type: "object" },
+      },
+      additionalProperties: true,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_set_trust_tier",
+    description: "App-only: promote (requires humanConfirmed/workspaceClear + estopVerified) or demote the cell Trust Ladder tier.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceDir: { type: "string" },
+        level: {
+          oneOf: [
+            {
+              type: "string",
+              enum: ["L0_OBSERVE", "L1_ATOMIC", "L1_ATOMIC_ASSIST", "L2_SUPERVISED", "L2_SKILL", "L3_FROZEN"],
+            },
+            {
+              type: "integer",
+              enum: [0, 1, 2, 3],
+            },
+          ],
+        },
+        humanConfirmed: { type: "boolean" },
+        workspaceClear: { type: "boolean" },
+        estopVerified: { type: "boolean" },
+        reason: { type: "string" },
+        leaseMinutes: { type: "number" },
+      },
+      additionalProperties: true,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_software_hold",
+    description: "App-only: engage software HOLD latch (0 PL/SIL).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceDir: { type: "string" },
+        reason: { type: "string" },
+      },
+      additionalProperties: true,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_clear_software_hold",
+    description: "App-only: clear software HOLD latch (requires humanConfirmed + estopVerified).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceDir: { type: "string" },
+        humanConfirmed: { type: "boolean" },
+        estopVerified: { type: "boolean" },
+        reason: { type: "string" },
+      },
+      additionalProperties: true,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_get_camera_frame",
+    description: "App-only: fetch the latest JPEG camera frame from robot-gate (:8785) or return an inline offline fallback SVG data URI.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+    _meta: WORKBENCH_APP_ONLY_META,
+  },
+  {
+    name: "app_bob_move_pose",
+    description: "App-only: evaluate swept path and move Bob to a named pose (home, ready, inspect_mat, retract) in sim or live hardware mode.",
+    inputSchema: {
+      type: "object",
+      required: ["pose"],
+      properties: {
+        pose: {
+          type: "string",
+          enum: ["home", "ready", "inspect_mat", "retract"],
+          description: "Target Bob named pose.",
+        },
+        liveHardware: {
+          type: "boolean",
+          description: "If true, dispatch live hardware actuation to :8785 (requires L1+ and estopVerified=true).",
+        },
+        estopVerified: {
+          type: "boolean",
+          description: "Must be true when liveHardware=true to confirm hardwired ISO 13850 E-stop.",
+        },
+        speedPct: {
+          type: "number",
+          description: "Speed percentage (1-100).",
+        },
+        gripperPct: {
+          type: "number",
+          description: "Gripper opening percentage (0-100).",
+        },
+        workspaceDir: {
+          type: "string",
+          description: "Optional robot cell workspace directory.",
+        },
+      },
+      additionalProperties: false,
+    },
+    _meta: WORKBENCH_APP_ONLY_META,
+  },
+  {
+    name: "app_command_gripper",
+    description: "App-only: command Bob's STS3215 gripper (set, open, close) in simulation or live hardware mode.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["set", "open", "close"],
+          description: "Gripper command action.",
+        },
+        positionPct: {
+          type: "number",
+          description: "Target gripper opening percentage [0..100] when action is set.",
+        },
+        liveHardware: {
+          type: "boolean",
+          description: "If true, dispatch live gripper command to :8785 (requires L1+ and estopVerified=true).",
+        },
+        estopVerified: {
+          type: "boolean",
+          description: "Must be true when liveHardware=true to confirm hardwired ISO 13850 E-stop.",
+        },
+        workspaceDir: {
+          type: "string",
+          description: "Optional robot cell workspace directory.",
+        },
+      },
+      additionalProperties: false,
+    },
+    _meta: WORKBENCH_APP_ONLY_META,
+  },
+  {
+    name: "app_arm_hardware",
+    description: "App-only: arm or disarm hardware actuators via robot-gate (:8785). Arming requires L1+, estopVerified=true, and clear softwareHold.",
+    inputSchema: {
+      type: "object",
+      required: ["armed"],
+      properties: {
+        armed: {
+          type: "boolean",
+          description: "True to arm hardware actuators, false to disarm.",
+        },
+        estopVerified: {
+          type: "boolean",
+          description: "Must be true when armed=true to confirm hardwired ISO 13850 E-stop.",
+        },
+        workspaceDir: {
+          type: "string",
+          description: "Optional robot cell workspace directory.",
+        },
+      },
+      additionalProperties: false,
+    },
+    _meta: WORKBENCH_APP_ONLY_META,
+  },
+];
+
+/* -------------------------------------------------------------------------- */
+/*  Shared Tool Logic Implementations                                         */
+/* -------------------------------------------------------------------------- */
+
+function normalizeTabName(tab) {
+  if (!tab || typeof tab !== "string") return "cell";
+  const t = tab.trim().toLowerCase();
+  const map = {
+    cell: "cell",
+    overview: "cell",
+    motion: "cell",
+    trust: "cell",
+    estop: "cell",
+    status: "cell",
+    bounds: "bounds",
+    envelope: "bounds",
+    keepouts: "bounds",
+    zones: "bounds",
+    obstacles: "bounds",
+    charter: "charter",
+    receipts: "receipts",
+    audit: "receipts",
+    logs: "receipts",
+    history: "receipts",
+    bench: "bench",
+    hardware: "bench",
+    camera: "bench",
+    servos: "bench",
+    probe: "bench",
+  };
+  return map[t] || "cell";
+}
+
+const DEMO_MOVE_INDEX_BY_KEY = Object.freeze({
+  safe_approach: 0,
+  over_tray: 1,
+  tray_collision: 2,
+  workspace_breach: 4,
+  home: 5,
+});
+
+function formatWorkspaceBoundsHint(state) {
+  const ws = state?.envelope?.workspace;
+  if (!ws || !Array.isArray(ws.min_m) || !Array.isArray(ws.max_m)) return "unknown";
+  return `X [${ws.min_m[0]}..${ws.max_m[0]}] m, Y [${ws.min_m[1]}..${ws.max_m[1]}] m, Z [${ws.min_m[2]}..${ws.max_m[2]}] m`;
+}
+
+function resolveMotionPlanInput(args, state) {
+  if (Array.isArray(args?.steps) && args.steps.length > 0) {
+    return {
+      steps: args.steps,
+      goal:
+        args?.goal ||
+        (args.steps.length === 1 && Array.isArray(args.steps[0]?.target_m)
+          ? `Move to [${args.steps[0].target_m.map((n) => Number(n).toFixed(3)).join(", ")}] m`
+          : "Bounded motion plan"),
+    };
+  }
+
+  const rawDemoMove = args?.demoMove ?? args?.demo_move;
+  if (typeof rawDemoMove === "string" && rawDemoMove.trim()) {
+    const key = rawDemoMove.trim().toLowerCase();
+    if (!(key in DEMO_MOVE_INDEX_BY_KEY)) {
+      return {
+        code: "INVALID_DEMO_MOVE",
+        error: `Unknown demoMove '${rawDemoMove}'. Choose one of: ${Object.keys(DEMO_MOVE_INDEX_BY_KEY).join(", ")}.`,
+      };
+    }
+    const presetObj = getPreset(state.preset);
+    const demoMoves = buildDemoMovesForEnvelope({
+      presetId: state.preset,
+      envelope: state.envelope,
+      limits: state.limits,
+      home_m: presetObj.home_m,
+    });
+    const picked = demoMoves[DEMO_MOVE_INDEX_BY_KEY[key]] || demoMoves[0];
+    return {
+      steps: picked.steps.map((s) => ({ ...s, target_m: [...s.target_m] })),
+      goal: args?.goal || picked.goal || picked.label,
+    };
+  }
+
+  if (typeof args?.pose === "string" && args.pose.trim()) {
+    const poseKey = args.pose.trim().toLowerCase();
+    const poseSpec = BOB_NAMED_POSES[poseKey];
+    if (!poseSpec) {
+      return {
+        code: "INVALID_POSE",
+        error: `Unknown pose '${args.pose}'. Available named poses: ${Object.keys(BOB_NAMED_POSES).join(", ")}. Active workspace bounds: ${formatWorkspaceBoundsHint(state)}.`,
+      };
+    }
+    const presetObj = getPreset(state.preset);
+    const target_m =
+      poseKey === "home" && Array.isArray(presetObj.home_m) && presetObj.home_m.length === 3
+        ? [...presetObj.home_m]
+        : [...poseSpec.tcp_xyz_m];
+    const velDefault = Math.min(0.15, Number(state.limits?.maxVelocityMps || 0.3));
+    return {
+      steps: [
+        {
+          label: args?.label || poseSpec.label,
+          tool: poseKey === "home" ? "arm.home" : args?.tool || "arm.move_bounded",
+          target_m,
+          velocity_mps: args?.velocity_mps ?? args?.speed_m_s ?? velDefault,
+          force_n: args?.force_n ?? 5.0,
+        },
+      ],
+      goal: args?.goal || `Move to ${poseKey} pose (${poseSpec.label})`,
+    };
+  }
+
+  const target = args?.target_m || args?.target || args?.target_xyz;
+  if (Array.isArray(target) && target.length === 3) {
+    const coords = target.map(Number);
+    return {
+      steps: [
+        {
+          label: args?.label || "Target waypoint",
+          tool: args?.tool || "arm.move_bounded",
+          target_m: coords,
+          velocity_mps: args?.velocity_mps ?? args?.speed_m_s ?? 0.15,
+          force_n: args?.force_n ?? 5.0,
+        },
+      ],
+      goal:
+        args?.goal ||
+        `Move to [${coords.map((n) => (Number.isFinite(n) ? n.toFixed(3) : String(n))).join(", ")}] m`,
+    };
+  }
+
+  return {
+    code: "MISSING_MOTION_TARGET",
+    error: [
+      "Provide a motion target using pose, target_m, steps, or demoMove.",
+      `Named poses: ${Object.keys(BOB_NAMED_POSES).join(", ")} (example: propose_motion({ pose: "ready" })).`,
+      `Demo moves: ${Object.keys(DEMO_MOVE_INDEX_BY_KEY).join(", ")} (example: propose_motion({ demoMove: "over_tray" })).`,
+      `Active workspace bounds: ${formatWorkspaceBoundsHint(state)}.`,
+    ].join("\n"),
+  };
+}
+
+function runPreviewInternal(workspaceDir, args, isWorkbenchPointPreview = false) {
+  const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+  const resolved = resolveMotionPlanInput(args, state);
+  if (resolved.error) {
+    return {
+      isError: true,
+      content: [{ type: "text", text: resolved.error }],
+      structuredContent: {
+        ...state,
+        mode: state.mode,
+        armed: state.armed,
+        softwareHold: Boolean(state.estop?.softwareHold),
+        approved: false,
+        verdict: "DENY",
+        denyCodes: [resolved.code || "MISSING_MOTION_TARGET"],
+        reason: resolved.error,
+      },
+    };
+  }
+
+  const { steps, goal } = resolved;
+  const startTcp =
+    Array.isArray(args?.startTcp_m) && args.startTcp_m.length === 3
+      ? args.startTcp_m.map(Number)
+      : Array.isArray(args?.start) && args.start.length === 3
+        ? args.start.map(Number)
+        : state.tcp_m;
+
+  const proposal = evaluateSweptPlan({
+    goal,
+    steps,
+    startTcp_m: startTcp,
+    envelope: state.envelope,
+    limits: state.limits,
+    trustLevel: state.trust.level,
+    signatureValid: state.initialized ? state.charter.signed : true,
+    softwareHold: state.estop.softwareHold,
+    mode: "preview",
+    initialized: state.initialized,
+  });
+
+  // Persist proposal + preview receipt
+  patchRuntimeState(workspaceDir, STATE_DIR, { lastProposal: proposal });
+  const receiptRecord = {
+    ...proposal.receiptPreview,
+    receiptId: `rcpt-${sha256Hex(proposal.planHash + proposal.tsUtc).slice(0, 12)}`,
+    kind: "PREFLIGHT",
+  };
+  pushRuntimeReceipt(workspaceDir, receiptRecord);
+
+  const updatedState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+  const firstSeg = proposal.segments[0] || null;
+  const hitSeg = proposal.segments.find((s) => s.hitBox) || firstSeg;
+  const firstHitBox = hitSeg?.hitBox || null;
+  const firstBreach = hitSeg?.breaches?.[0] || firstSeg?.breaches?.[0] || null;
+  const lastStep = proposal.normalizedSteps[proposal.normalizedSteps.length - 1] || null;
+  const verdict = proposal.approved ? "ALLOW" : "DENY";
+  const failedStage = proposal.stages.find((s) => !s.passed);
+
+  const structured = {
+    ...updatedState,
+    mode: updatedState.mode,
+    armed: updatedState.armed,
+    softwareHold: Boolean(updatedState.estop?.softwareHold),
+    proposal,
+    planHash: proposal.planHash,
+    goal: proposal.goal,
+    approved: proposal.approved,
+    verdict,
+    trustTier: updatedState.trust.level,
+    kid: updatedState.charter.kid || "unsigned-demo",
+    denyCodes: proposal.denyCodes,
+    minMarginMm: proposal.minMarginMm,
+    clearanceMm: proposal.minMarginMm,
+    breachMm: proposal.approved ? 0 : Math.abs(proposal.minMarginMm),
+    breachedBox: firstBreach?.boxId || firstHitBox?.id || null,
+    hitBox: firstHitBox,
+    safeZLiftM: firstHitBox?.safeZLiftM ?? null,
+    entryPoint: firstBreach?.entryPoint || null,
+    exitPoint: firstBreach?.exitPoint || null,
+    reason: failedStage ? failedStage.detail : `Pre-flight cleared (${proposal.minMarginMm} mm margin)`,
+    start: startTcp,
+    target: lastStep?.target_m || startTcp,
+    checkLatencyUs: proposal.checkLatencyUs,
+    stages: isWorkbenchPointPreview ? toStageMap(proposal.stages) : proposal.stages,
+    stageList: proposal.stages,
+    stageMap: toStageMap(proposal.stages),
+    segments: proposal.segments,
+    receiptPreview: proposal.receiptPreview,
+    tsUtc: proposal.tsUtc,
+  };
+
+  return {
+    content: [{ type: "text", text: formatProposalSummary(proposal, updatedState) }],
+    structuredContent: structured,
+  };
+}
+
+async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
+  const state = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: false });
+  const planHash = String(args?.planHash || args?.plan_hash || "").trim();
+  const dryRunRequested = Boolean(allowUiDryRun && args?.dry_run);
+  const holdMs = Number(args?.hold_ms || 0);
+  const humanConfirmed = Boolean(
+    args?.humanConfirmed ?? args?.human_confirmed ?? (allowUiDryRun && holdMs >= 500),
+  );
+  const estopVerified = Boolean(
+    args?.estopVerified ??
+      args?.estop_verified ??
+      (allowUiDryRun && (dryRunRequested || state.estop.hardwareStatus === "VERIFIED_OPERATOR")),
+  );
+
+  // Locate matching proposal (must have been pre-evaluated and non-empty planHash, fail-closed!)
+  let proposal = state.lastProposal;
+  if (!planHash || !proposal || proposal.planHash !== planHash) {
+    const denyReceipt = {
+      schema: "graft.gate_receipt/0.2",
+      receiptId: `rcpt-${sha256Hex("mismatch" + planHash + Date.now()).slice(0, 12)}`,
+      verdict: "DENY",
+      denyCodes: ["PLAN_HASH_MISMATCH"],
+      planHash: planHash || "missing",
+      goal: "Unverified execution attempt",
+      trustLevel: state.trust.level,
+      minMarginMm: 0,
+      checkLatencyUs: 0.1,
+      tsUtc: new Date().toISOString(),
+      safetyBoundary: SAFETY_NOTICE,
+    };
+    pushRuntimeReceipt(workspaceDir, denyReceipt);
+    if (state.initialized) {
+      recordSignedReceiptOnDisk({ workspaceDir, receipt: denyReceipt });
+    }
+    const nextState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+    return {
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: `DENY (PLAN_HASH_MISMATCH): planHash '${planHash || "(empty)"}' is missing or does not match the last evaluated proposal. Call propose_motion first and pass its exact planHash.`,
+        },
+      ],
+      structuredContent: {
+        ...nextState,
+        executed: false,
+        verdict: "DENY",
+        denyCodes: ["PLAN_HASH_MISMATCH"],
+        execution: {
+          executed: false,
+          verdict: "DENY",
+          denyCodes: ["PLAN_HASH_MISMATCH"],
+          receipt: denyReceipt,
+          forwardedToBridge: false,
+          forwardedToGateway: false,
+        },
+      },
+    };
+  }
+
+  // Re-evaluate deterministically against current state, bounds, charter signature & execute mode
+  const recheck = evaluateSweptPlan({
+    goal: proposal.goal,
+    steps: proposal.normalizedSteps || proposal.segments.map((s) => ({
+      label: s.label,
+      tool: s.tool,
+      target_m: s.to_m,
+      velocity_mps: s.velocity_mps,
+      force_n: s.force_n,
+    })),
+    startTcp_m: state.tcp_m,
+    envelope: state.envelope,
+    limits: state.limits,
+    trustLevel: state.trust.level,
+    signatureValid: state.initialized ? state.charter.signed : true,
+    softwareHold: state.estop.softwareHold,
+    mode: dryRunRequested ? "preview" : "execute",
+    initialized: state.initialized,
+  });
+
+  const denyCodes = [...recheck.denyCodes];
+  if (!dryRunRequested) {
+    if (!humanConfirmed && !denyCodes.includes("HITL_CONFIRMATION_REQUIRED")) {
+      denyCodes.push("HITL_CONFIRMATION_REQUIRED");
+    }
+    if (!estopVerified && !denyCodes.includes("ESTOP_VERIFICATION_REQUIRED")) {
+      denyCodes.push("ESTOP_VERIFICATION_REQUIRED");
+    }
+    if (state.mode === "live_bridge" && !state.armed && !denyCodes.includes("HARDWARE_DISARMED")) {
+      denyCodes.push("HARDWARE_DISARMED");
+    }
+  }
+
+  if (!recheck.approved || denyCodes.length > 0) {
+    const denyReceipt = {
+      ...recheck.receiptPreview,
+      receiptId: `rcpt-${sha256Hex(recheck.planHash + Date.now()).slice(0, 12)}`,
+      verdict: "DENY",
+      denyCodes,
+      executed: false,
+    };
+    pushRuntimeReceipt(workspaceDir, denyReceipt);
+    if (state.initialized) {
+      recordSignedReceiptOnDisk({ workspaceDir, receipt: denyReceipt });
+    }
+    const nextState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+    let nextStep = "Action required: Resolve all failed gate stages before retrying.";
+    if (denyCodes.includes("L0_OBSERVE_SHADOW_DENY")) {
+      nextStep =
+        'Next step: Motors stay locked in read-only Observe mode (L0_OBSERVE). Open the Workbench Trust Ladder (open_workbench(tab="cell")), verify workspace clearance and your physical ISO 13850 E-stop, then promote to L1_ATOMIC.';
+    } else if (denyCodes.includes("HARDWARE_DISARMED")) {
+      nextStep =
+        "Next step: Motors are disarmed. Click 'Arm Motors' in the Workbench (after confirming physical E-stop) or run a dry-run preview.";
+    } else if (denyCodes.includes("SOFTWARE_ESTOP_LATCHED")) {
+      nextStep =
+        'Next step: Software HOLD is latched. Verify physical clearance and your ISO 13850 E-stop, then clear HOLD in open_workbench(tab="cell").';
+    }
+    return {
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: [
+            `EXECUTION DENIED (${denyCodes.join(", ")})`,
+            `Goal: ${recheck.goal}`,
+            `Plan Hash: ${proposal.planHash}`,
+            `Mode: ${state.mode} (${state.armed ? "ARMED" : "disarmed"}) | Trust: ${state.trust.level} | Software HOLD: ${state.estop.softwareHold ? "LATCHED" : "clear"}`,
+            `Human Confirmed: ${humanConfirmed} | ISO 13850 E-Stop Verified: ${estopVerified}`,
+            nextStep,
+          ].join("\n"),
+        },
+      ],
+      structuredContent: {
+        ...nextState,
+        executed: false,
+        verdict: "DENY",
+        denyCodes,
+        execution: {
+          executed: false,
+          verdict: "DENY",
+          denyCodes,
+          receipt: denyReceipt,
+          forwardedToBridge: false,
+          forwardedToGateway: false,
+        },
+      },
+    };
+  }
+
+  const finalSeg = recheck.segments[recheck.segments.length - 1];
+  const nextTcp = finalSeg ? finalSeg.to_m : state.tcp_m;
+
+  // Verified ALLOW — forward to live robot-gate (:8785) and/or robot-md-gateway (:8080) if reachable
+  const bridge = createBridgeForState(workspaceDir, state);
+  let forwardedToBridge = false;
+  let bridgeResponse = null;
+  let forwardedToGateway = false;
+  let gatewayResponse = null;
+
+  if (!dryRunRequested && state.bridge?.reachable && state.armed === true) {
+    const planPayload = {
+      goal: proposal.goal,
+      plan_hash: proposal.planHash,
+      planHash: proposal.planHash,
+      steps: recheck.normalizedSteps,
+      trust_level: state.trust.level,
+      human_confirmed: true,
+      confirm_hardware_estop: true,
+      live_hardware: true,
+    };
+
+    let res = await bridge.executePlan(planPayload);
+    // Fallback to /v1/bob/move if bridge does not mount /v1/plan/dry-run
+    if (!res.ok && res.status === 404) {
+      const speedPct = clampPct(
+        ((finalSeg?.velocity_mps ?? 0.15) / Math.max(0.01, state.limits.maxVelocityMps)) * 100,
+        30,
+      );
+      res = await bridge.moveBob({
+        xyz_m: nextTcp,
+        gripper_pct: state.gripperPct,
+        speed_pct: speedPct,
+        force_n: finalSeg?.force_n ?? 5.0,
+        live_hardware: true,
+        confirm_hardware_estop: true,
+      });
+    }
+
+    bridgeResponse = res;
+    if (!res.ok) {
+      const bridgeDenyCodes = ["BRIDGE_EXECUTION_DENIED"];
+      const denyReceipt = {
+        ...recheck.receiptPreview,
+        receiptId: `rcpt-${sha256Hex(proposal.planHash + "bridge-deny" + Date.now()).slice(0, 12)}`,
+        verdict: "DENY",
+        denyCodes: bridgeDenyCodes,
+        executed: false,
+        bridgeError: res.error,
+      };
+      pushRuntimeReceipt(workspaceDir, denyReceipt);
+      if (state.initialized) {
+        recordSignedReceiptOnDisk({ workspaceDir, receipt: denyReceipt });
+      }
+      const nextState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+      return {
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: `EXECUTION DENIED BY LIVE BRIDGE (${res.error || "bridge rejected motion"}).\nPlan Hash: ${proposal.planHash}`,
+          },
+        ],
+        structuredContent: {
+          ...nextState,
+          executed: false,
+          verdict: "DENY",
+          denyCodes: bridgeDenyCodes,
+          execution: {
+            executed: false,
+            verdict: "DENY",
+            denyCodes: bridgeDenyCodes,
+            receipt: denyReceipt,
+            forwardedToBridge: false,
+            bridgeResponse,
+            forwardedToGateway: false,
+          },
+        },
+      };
+    }
+    forwardedToBridge = true;
+  }
+
+  if (!dryRunRequested && state.bridge?.gatewayReachable) {
+    const gwRes = await bridge.dispatchGateway({
+      planHash: proposal.planHash,
+      plan_hash: proposal.planHash,
+      goal: proposal.goal,
+      steps: recheck.normalizedSteps,
+      trustLevel: state.trust.level,
+      trust_level: state.trust.level,
+      humanConfirmed: true,
+      estopVerified: true,
+    });
+    forwardedToGateway = gwRes.ok;
+    gatewayResponse = gwRes;
+  }
+
+  let liveServos = null;
+  if (forwardedToBridge) {
+    liveServos = await bridge.readLiveServos();
+  }
+
+  const nextJoints = computeAnalyticalJoints(state.preset, nextTcp, state.joints);
+  const nextCleanRuns = (state.trust.cleanRuns || 0) + (dryRunRequested ? 0 : 1);
+  const rt = readRuntimeState(workspaceDir, STATE_DIR);
+  patchRuntimeState(workspaceDir, STATE_DIR, {
+    tcp_m: nextTcp,
+    joints: nextJoints,
+    poseJointsDeg: null,
+    ...(liveServos?.ok && liveServos.joints.length > 0 ? { liveJoints: liveServos.joints } : {}),
+    estop: {
+      ...(rt.estop || {}),
+      hardwareStatus: estopVerified ? "VERIFIED_OPERATOR" : state.estop.hardwareStatus,
+      softwareHold: false,
+    },
+    trust: {
+      ...(rt.trust || {}),
+      level: state.trust.level,
+      cleanRuns: nextCleanRuns,
+    },
+  });
+
+  if (state.initialized && !dryRunRequested) {
+    incrementCleanRunsOnDisk(workspaceDir);
+  }
+
+  let receipt = {
+    ...recheck.receiptPreview,
+    receiptId: `rcpt-${sha256Hex(proposal.planHash + Date.now()).slice(0, 12)}`,
+    verdict: "ALLOW",
+    denyCodes: [],
+    executed: true,
+    dryRun: dryRunRequested,
+    forwardedToBridge,
+    forwardedToGateway,
+    finalTcp_m: nextTcp,
+    humanConfirmed,
+    estopVerified,
+  };
+
+  if (state.initialized) {
+    receipt = recordSignedReceiptOnDisk({ workspaceDir, receipt });
+  }
+  pushRuntimeReceipt(workspaceDir, receipt);
+
+  const nextState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR), { liveServos });
+  const dispatchLabel = forwardedToBridge
+    ? forwardedToGateway
+      ? "dispatched to robot-gate :8785 + robot-md-gateway :8080"
+      : "dispatched to robot-gate :8785"
+    : forwardedToGateway
+      ? "forwarded to robot-md-gateway :8080"
+      : "simulation kinematics";
+  const summary = [
+    dryRunRequested
+      ? `DRY-RUN PREVIEW COMPLETE (L0_OBSERVE, 0% physical actuation)`
+      : `VERIFIED MOTION EXECUTED (${dispatchLabel})`,
+    `Goal: ${proposal.goal} (${proposal.planHash.slice(0, 12)}…)`,
+    `Plan Hash: ${proposal.planHash}`,
+    `Final TCP: [${nextTcp.map((v) => `${(v * 1000).toFixed(1)}mm`).join(", ")}] · Min Margin: ${recheck.minMarginMm} mm · Latency: ${recheck.checkLatencyUs} µs`,
+    `Receipt: ${receipt.receiptId}${receipt.signature ? ` (Ed25519 signed, kid=${receipt.signature.kid})` : ""} · Clean Runs: ${nextState.trust.cleanRuns}`,
+    `Safety note: software checks provide 0 PL/SIL credit; keep a physical ISO 13850 E-stop within reach.`,
+  ].join("\n");
+
+  return {
+    content: [{ type: "text", text: summary }],
+    structuredContent: {
+      ...nextState,
+      executed: true,
+      dry_run: dryRunRequested,
+      verdict: "ALLOW",
+      final_tcp: nextTcp,
+      planHash: proposal.planHash,
+      clearanceMm: recheck.minMarginMm,
+      checkLatencyUs: recheck.checkLatencyUs,
+      execution: {
+        executed: true,
+        dryRun: dryRunRequested,
+        verdict: "ALLOW",
+        denyCodes: [],
+        finalTcp_m: nextTcp,
+        receipt,
+        forwardedToBridge,
+        bridgeResponse,
+        forwardedToGateway,
+        gatewayResponse,
+      },
+    },
+  };
+}
+
+async function engageSoftwareHold(workspaceDir, reason) {
+  const holdReason = (reason && String(reason).trim()) || "Operator software HOLD engaged";
+  const state = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: false });
+  const rt = readRuntimeState(workspaceDir, STATE_DIR);
+  patchRuntimeState(workspaceDir, STATE_DIR, {
+    armed: false,
+    estop: {
+      ...(rt.estop || {}),
+      hardwareStatus: state.estop.hardwareStatus,
+      softwareHold: true,
+      holdReason,
+    },
+  });
+
+  if (state.initialized) {
+    appendAuditEntry(workspaceDir, "SOFTWARE_HOLD_ENGAGED", { reason: holdReason }, "graft-workbench");
+  }
+
+  const bridge = createBridgeForState(workspaceDir, state);
+  let bridgeForwarded = false;
+  let bridgeResponse = null;
+  if (state.bridge?.reachable) {
+    bridgeResponse = await bridge.engageHold(holdReason);
+    bridgeForwarded = Boolean(bridgeResponse.ok);
+  }
+
+  // Best-effort loopback gateway stop notification
+  if (state.bridge?.gatewayReachable) {
+    await bridge.dispatchGateway({ action: "software_hold", reason: holdReason, source: "software_hold" });
+  }
+
+  const nextState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+  return {
+    content: [
+      {
+        type: "text",
+        text: `SOFTWARE HOLD LATCHED: ${holdReason}${bridgeForwarded ? " (forwarded to robot-gate :8785)" : ""}\nAll software motion dispatch is blocked until explicitly cleared.\nIMPORTANT: Software HOLD provides 0 PL/SIL credit and NEVER replaces pressing your hardwired physical ISO 13850 E-stop button.`,
+      },
+    ],
+    structuredContent: {
+      ...nextState,
+      holdAction: {
+        ok: true,
+        softwareHold: true,
+        reason: holdReason,
+        bridgeForwarded,
+        ...(bridgeResponse ? { bridgeResponse } : {}),
+      },
+    },
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Tool Dispatcher                                                           */
+/* -------------------------------------------------------------------------- */
+
+async function handleToolCall(name, rawArgs) {
+  const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
+  const workspaceDir = resolveWorkspaceDir(args);
+
+  switch (name) {
+    /* -------------------- 7 Model-Callable Tools -------------------- */
+    case "open_workbench": {
+      const tab = normalizeTabName(args.tab);
+      const openTrust =
+        typeof args.openTrust === "string" && args.openTrust.trim()
+          ? args.openTrust.trim()
+          : null;
+      const state = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: true });
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Opened Graft Robotics Workbench (tab: ${tab}).\n${formatStateSummary(state, { compact: true })}`,
+          },
+        ],
+        structuredContent: {
+          ...state,
+          tab,
+          activeTab: tab,
+          openTrust,
+          trustTier: state.trust.level,
+          tcp: state.tcp_m,
+          bounds: {
+            workspace: { min: state.envelope.workspace.min_m, max: state.envelope.workspace.max_m },
+            keepOuts: state.envelope.keepOuts.map((k) => ({ id: k.id, label: k.id, min: k.min_m, max: k.max_m })),
+          },
+          presets: PRESET_LIST,
+          demoMoves: DEMO_MOVES,
+        },
+      };
+    }
+
+    case "open_charter_viewer": {
+      const state = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: true });
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Opened ROBOT.md Charter v1.1 viewer.\n${formatStateSummary(state, { compact: true })}`,
+          },
+        ],
+        structuredContent: {
+          ...state,
+          tab: "charter",
+          activeTab: "charter",
+          trustTier: state.trust.level,
+          tcp: state.tcp_m,
+          bounds: {
+            workspace: { min: state.envelope.workspace.min_m, max: state.envelope.workspace.max_m },
+            keepOuts: state.envelope.keepOuts.map((k) => ({ id: k.id, label: k.id, min: k.min_m, max: k.max_m })),
+          },
+        },
+      };
+    }
+
+    case "get_cell_status": {
+      const state = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: true });
+      return {
+        content: [{ type: "text", text: formatStateSummary(state) }],
+        structuredContent: state,
+      };
+    }
+
+    case "propose_motion": {
+      return runPreviewInternal(workspaceDir, args, false);
+    }
+
+    case "execute_verified_motion": {
+      return await runExecuteInternal(workspaceDir, args, false);
+    }
+
+    case "scaffold_robot_cell": {
+      const presetId = normalizePresetId(args.preset || "demo-arm");
+      const presetObj = getPreset(presetId);
+      const cellName = (args.cellName || args.cell_name || `${presetId}-cell-01`).trim();
+      const organization = (args.organization || args.org || "Graft Robotics Lab").trim();
+      const writeNow = Boolean(args.writeNow ?? args.write_now);
+
+      if (writeNow) {
+        const result = scaffoldCell({
+          workspaceDir,
+          preset: presetId,
+          cellName,
+          organization,
+        });
+        patchRuntimeState(workspaceDir, STATE_DIR, {
+          preset: presetId,
+          cellName: result.cellName,
+          organization: result.organization,
+          tcp_m: presetObj.home_m,
+          joints: computeAnalyticalJoints(presetId, presetObj.home_m),
+          poseJointsDeg: null,
+          armed: false,
+          gripperPct: 50,
+          lastProposal: null,
+          trust: { level: "L0_OBSERVE", cleanRuns: 0, leaseExpiresAt: null },
+        });
+        pushRuntimeReceipt(workspaceDir, result.receipt);
+        const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+        return {
+          content: [
+            {
+              type: "text",
+              text: [
+                `Scaffolded & Ed25519-signed robot cell '${result.cellName}' (${presetId}) in ${result.workspaceDir}`,
+                `Trust Tier: L0_OBSERVE (0% motion) | Key ID: ${result.kid}`,
+                `Files written (${result.files.length}): ${result.files.join(", ")}`,
+                `Safety Boundary: ${SAFETY_NOTICE}`,
+              ].join("\n"),
+            },
+          ],
+          structuredContent: {
+            ...state,
+            scaffoldResult: { written: true, ...result },
+            presets: PRESET_LIST,
+          },
+        };
+      }
+
+      const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+      return {
+        content: [
+          {
+            type: "text",
+            text: [
+              `Cell Scaffolder ready for preset '${presetId}' (${presetObj.label}) -> ${workspaceDir}`,
+              `Proposed Cell Name: ${cellName} | Organization: ${organization}`,
+              `Workspace: [${presetObj.workspace.min_m.join(", ")}]..[${presetObj.workspace.max_m.join(", ")}] m`,
+              `Keep-Outs: ${presetObj.keepOuts.map((k) => k.id).join(", ")} | Limits: <= ${presetObj.v_max} m/s, <= ${presetObj.f_max} N`,
+              `Confirm in the inline card or call scaffold_robot_cell with writeNow=true to write & Ed25519-sign files in L0_OBSERVE.`,
+            ].join("\n"),
+          },
+        ],
+        structuredContent: {
+          ...state,
+          scaffoldPreview: {
+            written: false,
+            preset: presetId,
+            cellName,
+            organization,
+            workspaceDir,
+            presetSpec: presetObj,
+          },
+          presets: PRESET_LIST,
+        },
+      };
+    }
+
+    case "software_hold": {
+      return await engageSoftwareHold(workspaceDir, args.reason);
+    }
+
+    /* -------------------- 14 App-Only Tools -------------------- */
+    case "app_get_state": {
+      if (args.preset) {
+        const cur = loadCellState(workspaceDir, STATE_DIR);
+        if (!cur.initialized) {
+          const pid = normalizePresetId(args.preset);
+          const presetObj = getPreset(pid);
+          patchRuntimeState(workspaceDir, STATE_DIR, {
+            preset: pid,
+            cellName: `${pid}-demo`,
+            envelope: { workspace: presetObj.workspace, keepOuts: presetObj.keepOuts },
+            limits: { maxVelocityMps: presetObj.limits.maxVelocityMps, maxForceN: presetObj.limits.maxForceN },
+            tcp_m: presetObj.home_m,
+            joints: computeAnalyticalJoints(pid, presetObj.home_m),
+            poseJointsDeg: null,
+            lastProposal: null,
+          });
+        }
+      }
+      const state = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: true });
+      return {
+        content: [{ type: "text", text: formatStateSummary(state, { compact: true }) }],
+        structuredContent: {
+          ...state,
+          presets: PRESET_LIST,
+          demoMoves: DEMO_MOVES,
+        },
+      };
+    }
+
+    case "app_probe_hardware": {
+      const stateBefore = loadCellState(workspaceDir, STATE_DIR);
+      const bridge = createBridgeForState(workspaceDir, stateBefore);
+      const [hwLocal, bridgeProbe] = await Promise.all([
+        probeLocalHardware({
+          cellUrl: stateBefore.cellUrl,
+          gatewayUrl: stateBefore.gatewayUrl,
+          timeoutMs: 350,
+        }),
+        bridge.probe(),
+      ]);
+
+      let liveServos = null;
+      if (bridgeProbe.bridgeReachable) {
+        liveServos = await bridge.readLiveServos();
+      }
+
+      const mergedHw = {
+        ...hwLocal,
+        bridgeReachable: bridgeProbe.bridgeReachable,
+        gatewayReachable: bridgeProbe.gatewayReachable,
+        probedAt: bridgeProbe.probedAt,
+      };
+      const nextBridge = {
+        cellUrl: stateBefore.cellUrl,
+        gatewayUrl: stateBefore.gatewayUrl,
+        reachable: bridgeProbe.bridgeReachable,
+        latencyMs: bridgeProbe.bridgeLatencyMs,
+        version:
+          bridgeProbe.health?.version ??
+          bridgeProbe.health?.robot_gate_version ??
+          null,
+        gatewayReachable: bridgeProbe.gatewayReachable,
+        gatewayLatencyMs: bridgeProbe.gatewayLatencyMs,
+        cameraConnected: Boolean(
+          bridgeProbe.cameraStatus?.connected ?? bridgeProbe.health?.camera_connected ?? false,
+        ),
+        cameraDevice:
+          bridgeProbe.cameraStatus?.device ??
+          bridgeProbe.cameraStatus?.video_device ??
+          bridgeProbe.health?.camera_device ??
+          null,
+      };
+
+      const rt = readRuntimeState(workspaceDir, STATE_DIR);
+      const patch = {
+        hardware: mergedHw,
+        bridge: nextBridge,
+        liveJoints: liveServos?.ok && liveServos.joints.length > 0 ? liveServos.joints : null,
+      };
+      if (bridgeProbe.bridgeReachable && bridgeProbe.bobStatus) {
+        if (typeof bridgeProbe.bobStatus.armed === "boolean") {
+          patch.armed = stateBefore.estop?.softwareHold ? false : bridgeProbe.bobStatus.armed;
+        }
+        if (Number.isFinite(Number(bridgeProbe.bobStatus.gripper_pct))) {
+          patch.gripperPct = clampPct(bridgeProbe.bobStatus.gripper_pct, rt.gripperPct ?? 50);
+        }
+      }
+      patchRuntimeState(workspaceDir, STATE_DIR, patch);
+
+      const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR), {
+        probeResult: bridgeProbe,
+        liveServos,
+      });
+      return {
+        content: [
+          {
+            type: "text",
+            text: [
+              `Hardware Probe (${os.hostname()}):`,
+              `  Serial ports: ${mergedHw.serialPorts.length ? mergedHw.serialPorts.join(", ") : "none detected"}`,
+              `  Cameras: ${mergedHw.cameras.length ? mergedHw.cameras.join(", ") : "none detected"}`,
+              `  Cell Bridge (${state.cellUrl}): ${bridgeProbe.bridgeReachable ? `REACHABLE (${bridgeProbe.bridgeLatencyMs}ms)` : "offline"}`,
+              `  Enforcement Gateway (${state.gatewayUrl}): ${bridgeProbe.gatewayReachable ? `REACHABLE (${bridgeProbe.gatewayLatencyMs}ms)` : "offline"}`,
+              `  Camera Feed: ${state.bridge.cameraConnected ? (state.bridge.cameraDevice || "connected") : "offline"}`,
+              `  Active Mode: ${state.mode}`,
+            ].join("\n"),
+          },
+        ],
+        structuredContent: {
+          ...state,
+          host: os.hostname(),
+          serials: mergedHw.serialPorts.map((p) => ({ path: p, desc: "USB Serial Bus" })),
+          serial_ports: mergedHw.serialPorts,
+          cameras: mergedHw.cameras.map((p) => ({ path: p, desc: "V4L2 Camera" })),
+          video_devices: mergedHw.cameras.map((p) => ({ path: p, desc: "V4L2 Camera" })),
+        },
+      };
+    }
+
+    case "app_scaffold_cell": {
+      const presetId = normalizePresetId(args.preset || "demo-arm");
+      const presetObj = getPreset(presetId);
+      const cellName = (args.cellName || args.cell_name || `${presetId}-cell-01`).trim();
+      const organization = (args.organization || args.org || "Graft Robotics Lab").trim();
+      const result = scaffoldCell({
+        workspaceDir,
+        preset: presetId,
+        cellName,
+        organization,
+      });
+      patchRuntimeState(workspaceDir, STATE_DIR, {
+        preset: presetId,
+        cellName: result.cellName,
+        organization: result.organization,
+        tcp_m: presetObj.home_m,
+        joints: computeAnalyticalJoints(presetId, presetObj.home_m),
+        poseJointsDeg: null,
+        armed: false,
+        gripperPct: 50,
+        lastProposal: null,
+        trust: { level: "L0_OBSERVE", cleanRuns: 0, leaseExpiresAt: null },
+      });
+      pushRuntimeReceipt(workspaceDir, result.receipt);
+      const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Scaffolded & Ed25519-signed '${result.cellName}' (${presetId}) in ${result.workspaceDir} at L0_OBSERVE (kid=${result.kid}).`,
+          },
+        ],
+        structuredContent: {
+          ...state,
+          ok: true,
+          trustTier: "L0_OBSERVE",
+          sha256: result.robotMdSha256,
+          kid: result.kid,
+          scaffoldResult: { written: true, ...result },
+        },
+      };
+    }
+
+    case "app_preview_motion": {
+      const isPointPreview = !Array.isArray(args.steps) && Boolean(args.target || args.target_xyz);
+      return runPreviewInternal(workspaceDir, args, isPointPreview);
+    }
+
+    case "app_execute_motion": {
+      return await runExecuteInternal(workspaceDir, args, true);
+    }
+
+    case "app_run_demo_sequence": {
+      const state0 = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+      const useDemoEnvelope = state0.preset === "demo-arm" || !state0.initialized;
+      const activePreset = getPreset(useDemoEnvelope ? "demo-arm" : state0.preset);
+      const evalEnvelope = useDemoEnvelope
+        ? { workspace: activePreset.workspace, keepOuts: activePreset.keepOuts }
+        : state0.envelope;
+      const evalLimits = useDemoEnvelope ? activePreset.limits : state0.limits;
+      const demoMoves = buildDemoMovesForEnvelope({
+        presetId: activePreset.id,
+        envelope: evalEnvelope,
+        limits: evalLimits,
+        home_m: activePreset.home_m,
+      });
+
+      let simTcp = activePreset.home_m.slice();
+      const results = [];
+      let allowedCount = 0;
+      let deniedCount = 0;
+
+      for (const move of demoMoves) {
+        const ev = evaluateSweptPlan({
+          goal: move.goal,
+          steps: move.steps,
+          startTcp_m: simTcp,
+          envelope: evalEnvelope,
+          limits: evalLimits,
+          trustLevel: state0.trust.level,
+          signatureValid: state0.initialized ? state0.charter.signed : true,
+          softwareHold: state0.estop.softwareHold,
+          mode: "preview",
+          initialized: state0.initialized,
+        });
+
+        if (ev.approved) {
+          allowedCount += 1;
+          simTcp = ev.segments[ev.segments.length - 1].to_m.slice();
+        } else {
+          deniedCount += 1;
+        }
+
+        const rcpt = {
+          ...ev.receiptPreview,
+          receiptId: `rcpt-${sha256Hex(move.id + ev.planHash + ev.tsUtc).slice(0, 12)}`,
+          moveId: move.id,
+          label: move.label,
+        };
+        pushRuntimeReceipt(workspaceDir, rcpt);
+        results.push({
+          moveId: move.id,
+          label: move.label,
+          expectedVerdict: move.expectedVerdict,
+          verdict: ev.approved ? "ALLOW" : "DENY",
+          ...ev,
+          receipt: rcpt,
+        });
+      }
+
+      const lastEv = results[results.length - 1];
+      patchRuntimeState(workspaceDir, STATE_DIR, {
+        tcp_m: simTcp,
+        joints: computeAnalyticalJoints(state0.preset, simTcp, state0.joints),
+        poseJointsDeg: null,
+        lastProposal: lastEv,
+      });
+
+      const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+      const lines = results.map(
+        (r, i) =>
+          `  ${i + 1}. [${r.verdict}] ${r.label} — margin ${r.minMarginMm} mm (${r.checkLatencyUs} µs)${r.denyCodes.length ? ` [${r.denyCodes.join(", ")}]` : ""}`,
+      );
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Demo Sequence Complete: ${allowedCount} ALLOW / ${deniedCount} DENY (6 moves total)\n${lines.join("\n")}`,
+          },
+        ],
+        structuredContent: {
+          ...state,
+          demoSummary: {
+            total: results.length,
+            allowed: allowedCount,
+            denied: deniedCount,
+            moves: results,
+          },
+          moves: results,
+        },
+      };
+    }
+
+    case "app_update_bounds": {
+      const stateBefore = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+      const rawWs = args.workspace || args.bounds?.workspace;
+      const rawKeepOuts = args.keepOuts || args.keep_outs || args.bounds?.keepOuts || args.bounds?.keep_outs || [];
+      const limits = args.limits || null;
+
+      if (!rawWs || !isValidBox(rawWs)) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "DENY (INVALID_ENVELOPE_BOX): workspace must have finite min < max on all 3 axes." }],
+          structuredContent: { ...stateBefore, ok: false, code: "INVALID_ENVELOPE_BOX" },
+        };
+      }
+
+      const normalizedWs = {
+        min_m: (rawWs.min_m || rawWs.min).map(Number),
+        max_m: (rawWs.max_m || rawWs.max).map(Number),
+      };
+      const normalizedKeepOuts = rawKeepOuts.map((k, idx) => ({
+        id: String(k.id || k.name || `keepout_${idx + 1}`),
+        min_m: (k.min_m || k.min).map(Number),
+        max_m: (k.max_m || k.max).map(Number),
+      }));
+
+      for (const ko of normalizedKeepOuts) {
+        if (!isValidBox(ko)) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `DENY (INVALID_ENVELOPE_BOX): keep-out '${ko.id}' has invalid bounds.` }],
+            structuredContent: { ...stateBefore, ok: false, code: "INVALID_ENVELOPE_BOX" },
+          };
+        }
+      }
+
+      if (stateBefore.initialized) {
+        const res = updateBoundsAndResign({
+          workspaceDir,
+          workspace: normalizedWs,
+          keepOuts: normalizedKeepOuts,
+          limits,
+        });
+        if (!res.ok) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `Bounds update failed (${res.code}): ${res.error}` }],
+            structuredContent: { ...stateBefore, ...res },
+          };
+        }
+        if (res.receipt) pushRuntimeReceipt(workspaceDir, res.receipt);
+        if (res.demotedToL0) {
+          const rt = readRuntimeState(workspaceDir, STATE_DIR);
+          patchRuntimeState(workspaceDir, STATE_DIR, {
+            armed: false,
+            trust: { ...(rt.trust || {}), level: "L0_OBSERVE", leaseExpiresAt: null, cleanRuns: 0 },
+          });
+          const bridge = createBridgeForState(workspaceDir, stateBefore);
+          const probe = await bridge.probe();
+          if (probe.bridgeReachable) {
+            await Promise.all([
+              bridge.demoteTrust({ target_level: "L0_OBSERVE", reason: "bounds_widened_auto_demote", operator: "graft-workbench" }),
+              bridge.disarm(),
+            ]);
+          }
+        }
+        const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+        return {
+          content: [
+            {
+              type: "text",
+              text: [
+                `Bounds ${res.classification} & Ed25519 Re-Signed (kid=${res.kid})`,
+                res.demotedToL0
+                  ? `AUTO-DEMOTED to L0_OBSERVE because bounds were widened or a keep-out was shrunk/removed.`
+                  : `Trust tier preserved (${state.trust.level}).`,
+                `Changes (${res.changes.length}): ${res.changes.map((c) => `${c.target} (${c.direction})`).join(", ") || "none"}`,
+              ].join("\n"),
+            },
+          ],
+          structuredContent: {
+            ...state,
+            ok: true,
+            widened: res.widened,
+            classification: res.classification,
+            demotedToL0: res.demotedToL0,
+            trustTier: state.trust.level,
+            sha256: res.robotMdSha256,
+            boundsDiff: res,
+          },
+        };
+      }
+
+      // Uninitialized demo mode: compute exact Tighten vs Widen diff and auto-demote to L0 on widen
+      const diff = computeBoundsDiff(
+        stateBefore.envelope,
+        { workspace: normalizedWs, keepOuts: normalizedKeepOuts },
+        stateBefore.limits,
+        limits || stateBefore.limits,
+      );
+      const demotedToL0 = diff.widened;
+      const rt = readRuntimeState(workspaceDir, STATE_DIR);
+      patchRuntimeState(workspaceDir, STATE_DIR, {
+        envelope: { workspace: normalizedWs, keepOuts: normalizedKeepOuts },
+        ...(limits ? { limits: { ...stateBefore.limits, ...limits } } : {}),
+        ...(demotedToL0
+          ? { armed: false, trust: { ...(rt.trust || {}), level: "L0_OBSERVE", leaseExpiresAt: null, cleanRuns: 0 } }
+          : {}),
+      });
+      const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Demo Bounds ${diff.classification}.${demotedToL0 ? " Trust auto-demoted to L0_OBSERVE." : ""} Scaffold the cell to Ed25519-sign on disk.`,
+          },
+        ],
+        structuredContent: {
+          ...state,
+          ok: true,
+          widened: diff.widened,
+          classification: diff.classification,
+          demotedToL0,
+          trustTier: state.trust.level,
+          sha256: state.charter.sha256,
+          boundsDiff: { ...diff, demotedToL0 },
+        },
+      };
+    }
+
+    case "app_set_trust_tier": {
+      const stateBefore = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: false });
+      const rawTarget = args.level ?? args.tier ?? args.targetLevel;
+      const targetLevel = normalizeTrustLevel(rawTarget);
+      if (!targetLevel || !TRUST_ORDER.includes(targetLevel)) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: `Invalid trust level '${String(rawTarget ?? "")}'. Expected one of: ${TRUST_ORDER.join(", ")} (or 0-3).` }],
+          structuredContent: { ...stateBefore, trustChange: { ok: false, error: "Invalid trust level" } },
+        };
+      }
+
+      const curIdx = TRUST_ORDER.indexOf(stateBefore.trust.level);
+      const nextIdx = TRUST_ORDER.indexOf(targetLevel);
+      const isPromotion = nextIdx > curIdx;
+      const isDemotion = nextIdx < curIdx;
+      const humanConfirmed = Boolean(
+        args.humanConfirmed ??
+          args.human_confirmed ??
+          args.confirmed ??
+          args.workspaceClear ??
+          args.workspace_clear,
+      );
+      const estopVerified = Boolean(args.estopVerified ?? args.estop_verified ?? args.estopConfirmed);
+      const reason = String(args.reason || (isPromotion ? "operator_promotion" : "operator_demotion"));
+      const operator = String(args.operator || "graft-workbench");
+
+      if (isPromotion) {
+        if (stateBefore.estop.softwareHold) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: "DENY (SOFTWARE_ESTOP_LATCHED): Cannot promote trust tier while software HOLD is active." }],
+            structuredContent: {
+              ...stateBefore,
+              trustChange: { ok: false, from: stateBefore.trust.level, to: targetLevel, error: "SOFTWARE_ESTOP_LATCHED" },
+            },
+          };
+        }
+        if (stateBefore.initialized && !stateBefore.charter.signed) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: "DENY (ERR_INVALID_SIGNATURE): Cannot promote trust tier while ROBOT.md/envelope.json signature is invalid." }],
+            structuredContent: {
+              ...stateBefore,
+              trustChange: { ok: false, from: stateBefore.trust.level, to: targetLevel, error: "ERR_INVALID_SIGNATURE" },
+            },
+          };
+        }
+        if (!humanConfirmed || !estopVerified) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `DENY: Promoting from ${stateBefore.trust.level} to ${targetLevel} requires humanConfirmed/workspaceClear=true AND estopVerified=true (physical ISO 13850 E-stop confirmed).`,
+              },
+            ],
+            structuredContent: {
+              ...stateBefore,
+              trustChange: {
+                ok: false,
+                from: stateBefore.trust.level,
+                to: targetLevel,
+                error: "Requires humanConfirmed/workspaceClear=true and estopVerified=true",
+              },
+            },
+          };
+        }
+      }
+
+      // Forward to live robot-gate (:8785) if reachable
+      let bridgeForwarded = false;
+      let bridgeResponse = null;
+      if (stateBefore.bridge?.reachable) {
+        const bridge = createBridgeForState(workspaceDir, stateBefore);
+        if (isPromotion) {
+          bridgeResponse = await bridge.promoteTrust({
+            target_level: targetLevel,
+            hardware_estop_verified: estopVerified,
+            confirm_hardware_estop: estopVerified,
+            operator_signoff: humanConfirmed,
+            operator,
+            sim_only: Boolean(args.simOnly ?? args.sim_only ?? false),
+          });
+          if (!bridgeResponse.ok || bridgeResponse.data?.ok === false) {
+            return {
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: `DENY BY LIVE BRIDGE: Trust promotion to ${targetLevel} rejected (${bridgeResponse.error || "bridge error"}).`,
+                },
+              ],
+              structuredContent: {
+                ...stateBefore,
+                trustChange: {
+                  ok: false,
+                  from: stateBefore.trust.level,
+                  to: targetLevel,
+                  error: bridgeResponse.error || "Live bridge rejected trust promotion",
+                  bridgeForwarded: false,
+                  bridgeResponse,
+                },
+              },
+            };
+          }
+          bridgeForwarded = true;
+        } else if (isDemotion) {
+          bridgeResponse = await bridge.demoteTrust({
+            target_level: targetLevel,
+            reason,
+            operator,
+          });
+          bridgeForwarded = Boolean(bridgeResponse.ok);
+        }
+      }
+
+      const leaseMinutes = Number(args.leaseMinutes ?? args.ttlMinutes ?? 30);
+      const leaseExpiresAt =
+        targetLevel === "L0_OBSERVE"
+          ? null
+          : new Date(Date.now() + Math.max(1, Math.min(240, leaseMinutes)) * 60_000).toISOString();
+
+      const rt = readRuntimeState(workspaceDir, STATE_DIR);
+      patchRuntimeState(workspaceDir, STATE_DIR, {
+        ...(targetLevel === "L0_OBSERVE" ? { armed: false } : {}),
+        trust: {
+          ...(rt.trust || {}),
+          level: targetLevel,
+          leaseExpiresAt,
+          cleanRuns: stateBefore.trust.cleanRuns,
+        },
+        estop: {
+          ...(rt.estop || {}),
+          hardwareStatus: estopVerified ? "VERIFIED_OPERATOR" : stateBefore.estop.hardwareStatus,
+          softwareHold: stateBefore.estop.softwareHold,
+          holdReason: stateBefore.estop.holdReason,
+        },
+      });
+
+      if (stateBefore.initialized) {
+        setTrustTierOnDisk({
+          workspaceDir,
+          level: targetLevel,
+          reason,
+          leaseExpiresAt,
+        });
+      }
+
+      const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+      const tier = getTrustTier(targetLevel);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Trust Tier updated: ${stateBefore.trust.level} -> ${tier.level} (${tier.label})${leaseExpiresAt ? ` | Lease expires: ${leaseExpiresAt}` : ""}${bridgeForwarded ? " | Synced with robot-gate :8785" : ""}`,
+          },
+        ],
+        structuredContent: {
+          ...state,
+          trustTier: state.trust.level,
+          trustChange: {
+            ok: true,
+            from: stateBefore.trust.level,
+            to: targetLevel,
+            reason,
+            leaseExpiresAt,
+            bridgeForwarded,
+            ...(bridgeResponse ? { bridgeResponse } : {}),
+          },
+        },
+      };
+    }
+
+    case "app_software_hold": {
+      return await engageSoftwareHold(workspaceDir, args.reason);
+    }
+
+    case "app_clear_software_hold": {
+      const stateBefore = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: false });
+      const humanConfirmed = Boolean(args.humanConfirmed ?? args.human_confirmed);
+      const estopVerified = Boolean(args.estopVerified ?? args.estop_verified);
+      const reason = String(args.reason || "Operator cleared software HOLD after physical check");
+      const operator = String(args.operator || "graft-workbench");
+
+      if (!humanConfirmed || !estopVerified) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: "DENY: Clearing software HOLD requires humanConfirmed=true AND estopVerified=true (confirm physical cell & ISO 13850 E-stop loop first).",
+            },
+          ],
+          structuredContent: {
+            ...stateBefore,
+            holdAction: {
+              ok: false,
+              softwareHold: stateBefore.estop.softwareHold,
+              error: "Requires humanConfirmed=true and estopVerified=true",
+            },
+          },
+        };
+      }
+
+      let bridgeForwarded = false;
+      let bridgeResponse = null;
+      if (stateBefore.bridge?.reachable) {
+        const bridge = createBridgeForState(workspaceDir, stateBefore);
+        bridgeResponse = await bridge.releaseHold({
+          operator,
+          physical_estop_verified: true,
+        });
+        if (!bridgeResponse.ok || bridgeResponse.data?.ok === false) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `DENY BY LIVE BRIDGE: Could not release software HOLD (${bridgeResponse.error || "bridge refused release"}).`,
+              },
+            ],
+            structuredContent: {
+              ...stateBefore,
+              holdAction: {
+                ok: false,
+                softwareHold: stateBefore.estop.softwareHold,
+                error: bridgeResponse.error || "Live bridge refused hold release",
+                bridgeForwarded: false,
+                bridgeResponse,
+              },
+            },
+          };
+        }
+        bridgeForwarded = true;
+      }
+
+      const rt = readRuntimeState(workspaceDir, STATE_DIR);
+      patchRuntimeState(workspaceDir, STATE_DIR, {
+        estop: {
+          ...(rt.estop || {}),
+          hardwareStatus: "VERIFIED_OPERATOR",
+          softwareHold: false,
+          holdReason: null,
+        },
+      });
+
+      if (stateBefore.initialized) {
+        appendAuditEntry(workspaceDir, "SOFTWARE_HOLD_CLEARED", { reason, humanConfirmed, estopVerified, bridgeForwarded }, "graft-workbench");
+      }
+
+      const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Software HOLD cleared (${reason})${bridgeForwarded ? " | Released on robot-gate :8785" : ""}. Active trust tier: ${state.trust.level}.`,
+          },
+        ],
+        structuredContent: {
+          ...state,
+          holdAction: {
+            ok: true,
+            softwareHold: false,
+            reason,
+            bridgeForwarded,
+            ...(bridgeResponse ? { bridgeResponse } : {}),
+          },
+        },
+      };
+    }
+
+    case "app_get_camera_frame": {
+      const bridge = createBridgeForState(workspaceDir);
+      const frame = await bridge.fetchCameraFrame();
+      const payload = {
+        connected: Boolean(frame.connected),
+        device: frame.device ?? null,
+        dataUri: frame.dataUri,
+        bytes: frame.bytes,
+        source: frame.source,
+        fetchedAt: frame.fetchedAt,
+      };
+      return {
+        content: [
+          {
+            type: "text",
+            text: payload.connected
+              ? `Live camera frame captured from ${payload.device || "camera"} (${payload.bytes} bytes).`
+              : `Camera offline (${payload.source}): inline fallback SVG returned (${payload.bytes} bytes).`,
+          },
+        ],
+        structuredContent: payload,
+      };
+    }
+
+    case "app_bob_move_pose": {
+      const pose = String(args.pose || "").trim();
+      const poseSpec = BOB_NAMED_POSES[pose];
+      const stateBefore = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: false });
+
+      if (!poseSpec) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `DENY (INVALID_POSE): Unknown pose '${pose}'. Expected one of: ${Object.keys(BOB_NAMED_POSES).join(", ")}.`,
+            },
+          ],
+          structuredContent: {
+            moved: false,
+            pose,
+            liveDispatched: false,
+            proposal: null,
+            state: stateBefore,
+          },
+        };
+      }
+
+      const liveHardware = Boolean(args.liveHardware);
+      const estopVerified = Boolean(args.estopVerified);
+      const rawSpeed = Number(args.speedPct);
+      const speedPct = Number.isFinite(rawSpeed)
+        ? Math.max(1, Math.min(100, rawSpeed))
+        : Math.max(10, Math.round((stateBefore.trust.speedScale || 0.3) * 100));
+      const targetGripperPct =
+        args.gripperPct !== undefined ? clampPct(args.gripperPct, poseSpec.gripper_pct) : poseSpec.gripper_pct;
+
+      const velocity_mps = Math.max(
+        0.01,
+        Number(((speedPct / 100) * stateBefore.limits.maxVelocityMps).toFixed(4)),
+      );
+      const force_n = Math.min(5.0, stateBefore.limits.maxForceN);
+
+      // FIRST check swept path from current tcp_m to target named pose via evaluateSweptPlan (fail-closed!)
+      const proposal = evaluateSweptPlan({
+        goal: `Move Bob to pose '${pose}' (${poseSpec.label})`,
+        steps: [
+          {
+            label: poseSpec.label,
+            tool: pose === "home" ? "arm.home" : "arm.move_bounded",
+            target_m: [...poseSpec.tcp_xyz_m],
+            velocity_mps,
+            force_n,
+          },
+        ],
+        startTcp_m: stateBefore.tcp_m,
+        envelope: stateBefore.envelope,
+        limits: stateBefore.limits,
+        trustLevel: stateBefore.trust.level,
+        signatureValid: stateBefore.initialized ? stateBefore.charter.signed : true,
+        softwareHold: stateBefore.estop.softwareHold,
+        mode: liveHardware ? "execute" : "preview",
+        initialized: stateBefore.initialized,
+      });
+
+      const denyCodes = [...proposal.denyCodes];
+      if (liveHardware) {
+        if (stateBefore.trust.levelNumber < 1 && !denyCodes.includes("L0_OBSERVE_SHADOW_DENY")) {
+          denyCodes.push("L0_OBSERVE_SHADOW_DENY");
+        }
+        if (!estopVerified && !denyCodes.includes("ESTOP_VERIFICATION_REQUIRED")) {
+          denyCodes.push("ESTOP_VERIFICATION_REQUIRED");
+        }
+      }
+
+      if (!proposal.approved || denyCodes.length > 0) {
+        const denyProposal = { ...proposal, approved: false, denyCodes };
+        const denyReceipt = {
+          ...proposal.receiptPreview,
+          receiptId: `rcpt-${sha256Hex(proposal.planHash + pose + Date.now()).slice(0, 12)}`,
+          verdict: "DENY",
+          denyCodes,
+          executed: false,
+          pose,
+          liveHardware,
+        };
+        pushRuntimeReceipt(workspaceDir, denyReceipt);
+        if (stateBefore.initialized) {
+          recordSignedReceiptOnDisk({ workspaceDir, receipt: denyReceipt });
+        }
+        const nextState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+        const recoveryLine = denyCodes.includes("L0_OBSERVE_SHADOW_DENY")
+          ? '\nNext step: Motors stay locked in read-only Observe mode (L0_OBSERVE). Open the Workbench Trust Ladder (open_workbench(tab="cell")), verify workspace clearance and your physical ISO 13850 E-stop, then promote to L1_ATOMIC.'
+          : "";
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `POSE MOVE DENIED (${denyCodes.join(", ")}): '${pose}' (${poseSpec.label}) blocked by pre-flight gate.\nTrust: ${stateBefore.trust.level} | Software HOLD: ${stateBefore.estop.softwareHold ? "LATCHED" : "clear"} | liveHardware: ${liveHardware} | estopVerified: ${estopVerified}${recoveryLine}`,
+            },
+          ],
+          structuredContent: {
+            moved: false,
+            pose,
+            liveDispatched: false,
+            proposal: denyProposal,
+            state: nextState,
+          },
+        };
+      }
+
+      const bridge = createBridgeForState(workspaceDir, stateBefore);
+      let liveDispatched = false;
+      let bridgeResponse = null;
+
+      if (liveHardware && stateBefore.bridge?.reachable) {
+        bridgeResponse = await bridge.moveBob({
+          pose,
+          xyz_m: [...poseSpec.tcp_xyz_m],
+          joints_deg: { ...poseSpec.joints_deg },
+          gripper_pct: targetGripperPct,
+          speed_pct: speedPct,
+          force_n,
+          live_hardware: true,
+          confirm_hardware_estop: true,
+        });
+        if (!bridgeResponse.ok || bridgeResponse.data?.ok === false) {
+          const denyReceipt = {
+            ...proposal.receiptPreview,
+            receiptId: `rcpt-${sha256Hex(proposal.planHash + "bridge-pose-deny" + Date.now()).slice(0, 12)}`,
+            verdict: "DENY",
+            denyCodes: ["BRIDGE_EXECUTION_DENIED"],
+            executed: false,
+            pose,
+            liveHardware: true,
+            bridgeError: bridgeResponse.error,
+          };
+          pushRuntimeReceipt(workspaceDir, denyReceipt);
+          if (stateBefore.initialized) {
+            recordSignedReceiptOnDisk({ workspaceDir, receipt: denyReceipt });
+          }
+          const nextState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `LIVE POSE MOVE DENIED BY BRIDGE: '${pose}' rejected (${bridgeResponse.error || "bridge error"}).`,
+              },
+            ],
+            structuredContent: {
+              moved: false,
+              pose,
+              liveDispatched: false,
+              proposal,
+              bridgeResponse,
+              state: nextState,
+            },
+          };
+        }
+        liveDispatched = true;
+      }
+
+      let liveServos = null;
+      if (liveDispatched) {
+        liveServos = await bridge.readLiveServos();
+      }
+
+      const nextTcp = [...poseSpec.tcp_xyz_m];
+      const nextJoints = mergeJointsWithLiveAndGripper(
+        computeAnalyticalJoints(stateBefore.preset, nextTcp, stateBefore.joints),
+        {
+          liveJoints: liveServos?.ok ? liveServos.joints : null,
+          poseJointsDeg: poseSpec.joints_deg,
+          gripperPct: targetGripperPct,
+        },
+      );
+
+      const rt = readRuntimeState(workspaceDir, STATE_DIR);
+      patchRuntimeState(workspaceDir, STATE_DIR, {
+        tcp_m: nextTcp,
+        joints: nextJoints,
+        poseJointsDeg: { ...poseSpec.joints_deg },
+        gripperPct: targetGripperPct,
+        lastProposal: proposal,
+        ...(liveServos?.ok && liveServos.joints.length > 0 ? { liveJoints: liveServos.joints } : {}),
+        ...(liveHardware && estopVerified
+          ? {
+              estop: {
+                ...(rt.estop || {}),
+                hardwareStatus: "VERIFIED_OPERATOR",
+                softwareHold: false,
+              },
+            }
+          : {}),
+      });
+
+      if (stateBefore.initialized && liveDispatched) {
+        incrementCleanRunsOnDisk(workspaceDir);
+      }
+
+      let receipt = {
+        ...proposal.receiptPreview,
+        receiptId: `rcpt-${sha256Hex(proposal.planHash + pose + Date.now()).slice(0, 12)}`,
+        verdict: "ALLOW",
+        denyCodes: [],
+        executed: true,
+        pose,
+        liveHardware,
+        liveDispatched,
+        finalTcp_m: nextTcp,
+        gripperPct: targetGripperPct,
+        estopVerified,
+      };
+      if (stateBefore.initialized) {
+        receipt = recordSignedReceiptOnDisk({ workspaceDir, receipt });
+        appendAuditEntry(
+          workspaceDir,
+          "BOB_MOVE_POSE",
+          {
+            pose,
+            label: poseSpec.label,
+            tcp_m: nextTcp,
+            gripperPct: targetGripperPct,
+            speedPct,
+            liveHardware,
+            liveDispatched,
+            planHash: proposal.planHash,
+          },
+          "graft-workbench",
+        );
+      }
+      pushRuntimeReceipt(workspaceDir, receipt);
+
+      const nextState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR), { liveServos });
+      return {
+        content: [
+          {
+            type: "text",
+            text: [
+              `Bob pose '${pose}' (${poseSpec.label}) ${liveDispatched ? "DISPATCHED TO LIVE HARDWARE (:8785)" : "updated in simulation"}.`,
+              `TCP: [${nextTcp.map((v) => `${(v * 1000).toFixed(1)}mm`).join(", ")}] | Gripper: ${targetGripperPct}% | Margin: ${proposal.minMarginMm} mm`,
+              `Receipt: ${receipt.receiptId}${receipt.signature ? ` (Ed25519 signed, kid=${receipt.signature.kid})` : ""}`,
+            ].join("\n"),
+          },
+        ],
+        structuredContent: {
+          moved: true,
+          pose,
+          liveDispatched,
+          proposal,
+          ...(bridgeResponse ? { bridgeResponse } : {}),
+          state: nextState,
+        },
+      };
+    }
+
+    case "app_command_gripper": {
+      const stateBefore = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: false });
+      const action = String(args.action || "set").trim().toLowerCase();
+      if (!["set", "open", "close"].includes(action)) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: `DENY: Invalid gripper action '${action}'. Expected 'set', 'open', or 'close'.` }],
+          structuredContent: {
+            gripperPct: stateBefore.gripperPct,
+            liveDispatched: false,
+            state: stateBefore,
+          },
+        };
+      }
+
+      const targetPct =
+        action === "open"
+          ? 95
+          : action === "close"
+            ? 10
+            : clampPct(args.positionPct, stateBefore.gripperPct ?? 50);
+
+      const liveHardware = Boolean(args.liveHardware);
+      const estopVerified = Boolean(args.estopVerified);
+
+      if (stateBefore.estop.softwareHold) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "DENY (SOFTWARE_ESTOP_LATCHED): Cannot command gripper while software HOLD is active." }],
+          structuredContent: {
+            gripperPct: stateBefore.gripperPct,
+            liveDispatched: false,
+            state: stateBefore,
+          },
+        };
+      }
+
+      if (liveHardware) {
+        if (stateBefore.initialized && !stateBefore.charter.signed) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: "DENY (ERR_INVALID_SIGNATURE): Cannot actuate live gripper while charter signature is invalid." }],
+            structuredContent: {
+              gripperPct: stateBefore.gripperPct,
+              liveDispatched: false,
+              state: stateBefore,
+            },
+          };
+        }
+        if (stateBefore.trust.levelNumber < 1 || !estopVerified) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `DENY: Live gripper actuation requires trust >= L1_ATOMIC (current: ${stateBefore.trust.level}) AND estopVerified=true.`,
+              },
+            ],
+            structuredContent: {
+              gripperPct: stateBefore.gripperPct,
+              liveDispatched: false,
+              state: stateBefore,
+            },
+          };
+        }
+      }
+
+      const bridge = createBridgeForState(workspaceDir, stateBefore);
+      let liveDispatched = false;
+      let bridgeResponse = null;
+
+      if (liveHardware && stateBefore.bridge?.reachable) {
+        bridgeResponse = await bridge.commandGripper({
+          action,
+          position_pct: targetPct,
+          live_hardware: true,
+          confirm_hardware_estop: true,
+          force_n: Math.min(5.0, stateBefore.limits.maxForceN),
+        });
+        if (!bridgeResponse.ok || bridgeResponse.data?.ok === false) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `LIVE GRIPPER COMMAND DENIED BY BRIDGE: ${bridgeResponse.error || "bridge rejected gripper command"}`,
+              },
+            ],
+            structuredContent: {
+              gripperPct: stateBefore.gripperPct,
+              liveDispatched: false,
+              bridgeResponse,
+              state: stateBefore,
+            },
+          };
+        }
+        liveDispatched = true;
+      }
+
+      let liveServos = null;
+      if (liveDispatched) {
+        liveServos = await bridge.readLiveServos();
+      }
+
+      const nextJoints = stateBefore.joints.map((j, idx) =>
+        idx === 5 || String(j.name || "").toLowerCase() === "gripper"
+          ? {
+              ...j,
+              deg: Number(targetPct.toFixed(2)),
+              rad: Number(((targetPct * Math.PI) / 180).toFixed(4)),
+            }
+          : j,
+      );
+
+      patchRuntimeState(workspaceDir, STATE_DIR, {
+        gripperPct: targetPct,
+        joints: nextJoints,
+        ...(liveServos?.ok && liveServos.joints.length > 0 ? { liveJoints: liveServos.joints } : {}),
+      });
+
+      if (stateBefore.initialized) {
+        appendAuditEntry(
+          workspaceDir,
+          "GRIPPER_COMMAND",
+          { action, positionPct: targetPct, liveHardware, liveDispatched },
+          "graft-workbench",
+        );
+      }
+
+      const nextState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR), { liveServos });
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Gripper ${action} -> ${targetPct}% (${liveDispatched ? "dispatched to robot-gate :8785" : "simulation"}).`,
+          },
+        ],
+        structuredContent: {
+          gripperPct: targetPct,
+          liveDispatched,
+          ...(bridgeResponse ? { bridgeResponse } : {}),
+          state: nextState,
+        },
+      };
+    }
+
+    case "app_arm_hardware": {
+      if (typeof args.armed !== "boolean") {
+        const stateBefore = await loadEnrichedCellState(workspaceDir, { probeLive: false });
+        return {
+          isError: true,
+          content: [{ type: "text", text: "DENY: 'armed' boolean parameter is required." }],
+          structuredContent: {
+            armed: stateBefore.armed,
+            liveDispatched: false,
+            state: stateBefore,
+          },
+        };
+      }
+
+      const targetArmed = args.armed;
+      const estopVerified = Boolean(args.estopVerified);
+      const stateBefore = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: false });
+
+      if (targetArmed) {
+        if (stateBefore.estop.softwareHold) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: "DENY (SOFTWARE_ESTOP_LATCHED): Cannot arm hardware while software HOLD is active." }],
+            structuredContent: {
+              armed: false,
+              liveDispatched: false,
+              state: stateBefore,
+            },
+          };
+        }
+        if (stateBefore.initialized && !stateBefore.charter.signed) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: "DENY (ERR_INVALID_SIGNATURE): Cannot arm hardware while charter signature is invalid." }],
+            structuredContent: {
+              armed: false,
+              liveDispatched: false,
+              state: stateBefore,
+            },
+          };
+        }
+        if (stateBefore.trust.levelNumber < 1 || !estopVerified) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `DENY: Arming hardware requires trust >= L1_ATOMIC (current: ${stateBefore.trust.level}) AND estopVerified=true.`,
+              },
+            ],
+            structuredContent: {
+              armed: false,
+              liveDispatched: false,
+              state: stateBefore,
+            },
+          };
+        }
+      }
+
+      let liveDispatched = false;
+      let bridgeResponse = null;
+      if (stateBefore.bridge?.reachable) {
+        const bridge = createBridgeForState(workspaceDir, stateBefore);
+        bridgeResponse = targetArmed
+          ? await bridge.arm({ estop_verified: estopVerified, confirm_hardware_estop: estopVerified })
+          : await bridge.disarm();
+        if (targetArmed && (!bridgeResponse.ok || bridgeResponse.data?.ok === false)) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `ARM DENIED BY LIVE BRIDGE: ${bridgeResponse.error || "bridge refused arm request"}`,
+              },
+            ],
+            structuredContent: {
+              armed: stateBefore.armed,
+              liveDispatched: false,
+              bridgeResponse,
+              state: stateBefore,
+            },
+          };
+        }
+        liveDispatched = Boolean(bridgeResponse.ok);
+      }
+
+      const rt = readRuntimeState(workspaceDir, STATE_DIR);
+      patchRuntimeState(workspaceDir, STATE_DIR, {
+        armed: targetArmed,
+        ...(targetArmed && estopVerified
+          ? {
+              estop: {
+                ...(rt.estop || {}),
+                hardwareStatus: "VERIFIED_OPERATOR",
+                softwareHold: false,
+              },
+            }
+          : {}),
+      });
+
+      if (stateBefore.initialized) {
+        appendAuditEntry(
+          workspaceDir,
+          targetArmed ? "HARDWARE_ARMED" : "HARDWARE_DISARMED",
+          { armed: targetArmed, estopVerified, liveDispatched },
+          "graft-workbench",
+        );
+      }
+
+      const nextState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Hardware ${targetArmed ? "ARMED" : "DISARMED"}${liveDispatched ? " on robot-gate :8785" : " (local simulation state)"}.`,
+          },
+        ],
+        structuredContent: {
+          armed: targetArmed,
+          liveDispatched,
+          ...(bridgeResponse ? { bridgeResponse } : {}),
+          state: nextState,
+        },
+      };
+    }
+
+    default:
+      throw Object.assign(new Error(`Unknown tool: ${name}`), { jsonRpcCode: -32601 });
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/*  JSON-RPC 2.0 Stdio Protocol Engine                                        */
+/* -------------------------------------------------------------------------- */
+
+function writeMessage(msg) {
+  process.stdout.write(`${JSON.stringify(msg)}\n`);
+}
+
+function writeResult(id, result) {
+  writeMessage({ jsonrpc: "2.0", id, result });
+}
+
+function writeError(id, code, message, data = undefined) {
+  const err = { code, message };
+  if (data !== undefined) err.data = data;
+  writeMessage({ jsonrpc: "2.0", id, error: err });
+}
+
+const MCP_PROMPTS = Object.freeze([
+  {
+    name: "setup-robot-cell",
+    description:
+      "Scan connected arms or cameras and open the visual Cell Scaffolder to create a signed read-only (L0_OBSERVE) robot cell.",
+    arguments: [
+      {
+        name: "preset",
+        description:
+          "Optional robot preset (demo-arm, so-arm101, ur5e, fairino-fr5, xarm6, asimov-1).",
+        required: false,
+      },
+    ],
+  },
+  {
+    name: "preview-safe-move",
+    description:
+      "Run a swept-path collision preview to a named pose or target point in the inline Motion Approval card before energizing motors.",
+    arguments: [
+      {
+        name: "pose",
+        description: "Optional named pose (home, ready, inspect_mat, retract).",
+        required: false,
+      },
+    ],
+  },
+  {
+    name: "check-cell-health",
+    description:
+      "Run a read-only check of USB serial arms, cameras, bridge health, ROBOT.md signature, and active fault logs.",
+    arguments: [],
+  },
+  {
+    name: "record-phone-bench",
+    description:
+      "Open the Workbench Bench tab and start a read-only bench observation and signed receipt recording session (with optional LAN phone viewing).",
+    arguments: [
+      {
+        name: "lan",
+        description: "Set to 'true' to include LAN phone viewing commands on a trusted bench network.",
+        required: false,
+      },
+    ],
+  },
+]);
+
+function buildPromptMessages(name, args = {}) {
+  const a = args && typeof args === "object" ? args : {};
+  switch (name) {
+    case "setup-robot-cell": {
+      const presetHint = typeof a.preset === "string" && a.preset.trim()
+        ? ` using preset "${a.preset.trim()}"`
+        : "";
+      return {
+        description: MCP_PROMPTS[0].description,
+        messages: [
+          {
+            role: "user",
+            content: {
+              type: "text",
+              text:
+                `Call get_cell_status first to check existing files and scan local USB arms and cameras. ` +
+                `If no cell is initialized yet, immediately open scaffold_robot_cell (writeNow: false)${presetHint} ` +
+                `so I can review and sign a new read-only L0_OBSERVE cell visually. Keep your reply to 2-4 plain-English lines.`,
+            },
+          },
+        ],
+      };
+    }
+    case "preview-safe-move": {
+      const pose = typeof a.pose === "string" && a.pose.trim() ? a.pose.trim() : "ready";
+      return {
+        description: MCP_PROMPTS[1].description,
+        messages: [
+          {
+            role: "user",
+            content: {
+              type: "text",
+              text:
+                `Call propose_motion({ pose: "${pose}" }) to preview a swept-path collision check to the ${pose} pose ` +
+                `in the inline Motion Approval card without energizing motors. Summarize the verdict, clearance margin, and whether ` +
+                `motors are locked in read-only Observe mode (L0_OBSERVE) in 2-4 plain-English lines.`,
+            },
+          },
+        ],
+      };
+    }
+    case "check-cell-health": {
+      return {
+        description: MCP_PROMPTS[2].description,
+        messages: [
+          {
+            role: "user",
+            content: {
+              type: "text",
+              text:
+                `Run read-only diagnostics in L0_OBSERVE: call get_cell_status and open_workbench(tab="bench") to inspect ` +
+                `connected USB serial devices, V4L2 cameras, local bridge (:8785) / gateway (:8080) reachability, ROBOT.md ` +
+                `Ed25519 signature status, and any .robot-gate/fault.json file. Summarize actionable findings concisely without actuating motors.`,
+            },
+          },
+        ],
+      };
+    }
+    case "record-phone-bench": {
+      const wantLan = String(a.lan || "").toLowerCase() === "true";
+      return {
+        description: MCP_PROMPTS[3].description,
+        messages: [
+          {
+            role: "user",
+            content: {
+              type: "text",
+              text:
+                `Call get_cell_status and open_workbench(tab="bench") to check live camera and servo telemetry in read-only Observe mode, ` +
+                `then provide the ${wantLan ? "LAN bench (--open --lan) and agy remote-control" : "local bench (--open)"} commands ` +
+                `with uvx fallback and confirm receipts append to .robot-gate/gate_receipt.json and .robot-gate/audit_log.jsonl.`,
+            },
+          },
+        ],
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+async function handleRequest(req) {
+  const { id, method, params } = req;
+  const isNotification = id === undefined || id === null;
+
+  try {
+    switch (method) {
+      case "initialize": {
+        const protocolVersion =
+          typeof params?.protocolVersion === "string" && params.protocolVersion.trim()
+            ? params.protocolVersion
+            : "2025-03-26";
+        if (!isNotification) {
+          writeResult(id, {
+            protocolVersion,
+            capabilities: {
+              tools: {},
+              resources: {},
+              prompts: {},
+              extensions: {
+                "io.modelcontextprotocol/ui": {
+                  mimeTypes: [MCP_APP_MIME],
+                },
+                "com.google.antigravity/ui": {
+                  entrypoints: ["aux_pane", "global", "file"],
+                },
+              },
+            },
+            serverInfo: {
+              name: SERVER_NAME,
+              version: SERVER_VERSION,
+            },
+            instructions:
+              "Graft Robotics Workbench MCP server (0 PL/SIL software boundary; never replaces a physical ISO 13850 E-stop). Prefer opening inline visual cards (open_workbench, scaffold_robot_cell preview, propose_motion) instead of dumping raw JSON or joint arrays into chat. When a visual card renders, keep your chat response to 2-4 concise plain-English lines. Explain L0_OBSERVE as read-only Observe mode for newcomers so they know motors stay locked until they verify workspace clearance and E-stop and promote to L1_ATOMIC. Always call propose_motion before execute_verified_motion, and never claim software_hold replaces a physical E-stop.",
+          });
+        }
+        return;
+      }
+
+      case "notifications/initialized":
+      case "initialized":
+      case "notifications/cancelled":
+      case "$/cancelRequest":
+        return;
+
+      case "ping": {
+        if (!isNotification) writeResult(id, {});
+        return;
+      }
+
+      case "tools/list": {
+        if (!isNotification) {
+          writeResult(id, { tools: TOOL_DEFINITIONS });
+        }
+        return;
+      }
+
+      case "tools/call": {
+        const toolName = params?.name;
+        const toolArgs = params?.arguments || {};
+        if (!toolName || typeof toolName !== "string") {
+          if (!isNotification) writeError(id, -32602, "Invalid params: missing tool name");
+          return;
+        }
+        const result = await handleToolCall(toolName, toolArgs);
+        if (!isNotification) writeResult(id, result);
+        return;
+      }
+
+      case "resources/list": {
+        if (!isNotification) {
+          const resources = [
+            ...Object.entries(UI_RESOURCES).map(([uri, meta]) => ({
+              uri,
+              name: meta.name,
+              description: meta.description,
+              mimeType: meta.mimeType,
+            })),
+            {
+              uri: "graft://cell/state",
+              name: "Graft Cell State",
+              description:
+                "Current robot cell envelope, trust ladder tier, Ed25519 charter status, hardware probe, and receipts (JSON).",
+              mimeType: "application/json",
+            },
+          ];
+          writeResult(id, { resources });
+        }
+        return;
+      }
+
+      case "resources/read": {
+        const uri = params?.uri;
+        if (!uri || typeof uri !== "string") {
+          if (!isNotification) writeError(id, -32602, "Invalid params: missing resource uri");
+          return;
+        }
+        if (uri in UI_RESOURCES) {
+          const html = readUiHtml(uri);
+          if (!isNotification) {
+            writeResult(id, {
+              contents: [
+                {
+                  uri,
+                  mimeType: MCP_APP_MIME,
+                  text: html,
+                  _meta: UI_CSP_META,
+                },
+              ],
+            });
+          }
+          return;
+        }
+        if (uri === "graft://cell/state") {
+          const state = await loadEnrichedCellState(getActiveWorkspaceDir(), { probeLive: true, readServos: true });
+          if (!isNotification) {
+            writeResult(id, {
+              contents: [
+                {
+                  uri,
+                  mimeType: "application/json",
+                  text: JSON.stringify(state, null, 2),
+                },
+              ],
+            });
+          }
+          return;
+        }
+        if (!isNotification) {
+          writeError(id, -32002, `Resource not found: ${uri}`);
+        }
+        return;
+      }
+
+      case "resources/templates/list": {
+        if (!isNotification) writeResult(id, { resourceTemplates: [] });
+        return;
+      }
+
+      case "prompts/list": {
+        if (!isNotification) writeResult(id, { prompts: MCP_PROMPTS });
+        return;
+      }
+
+      case "prompts/get": {
+        const promptName = params?.name;
+        const promptResult = typeof promptName === "string" ? buildPromptMessages(promptName, params?.arguments) : null;
+        if (!promptResult) {
+          if (!isNotification) writeError(id, -32602, `Unknown prompt: ${String(promptName || "")}`);
+          return;
+        }
+        if (!isNotification) writeResult(id, promptResult);
+        return;
+      }
+
+      default: {
+        if (!isNotification) {
+          writeError(id, -32601, `Method not found: ${method}`);
+        }
+      }
+    }
+  } catch (err) {
+    if (!isNotification) {
+      const code = typeof err?.jsonRpcCode === "number" ? err.jsonRpcCode : -32603;
+      writeError(id, code, err?.message || "Internal server error");
+    }
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Main Stdio Loop                                                           */
+/* -------------------------------------------------------------------------- */
+
+const rl = readline.createInterface({
+  input: process.stdin,
+  crlfDelay: Infinity,
+});
+
+// Serialize message handling so stateful tool calls never race
+let queue = Promise.resolve();
+
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+
+  let msg;
+  try {
+    msg = JSON.parse(trimmed);
+  } catch (err) {
+    writeError(null, -32700, `Parse error: ${err.message}`);
+    return;
+  }
+
+  if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
+    if (msg && msg.id !== undefined) {
+      writeError(msg.id, -32600, "Invalid JSON-RPC 2.0 request");
+    }
+    return;
+  }
+
+  queue = queue.then(() => handleRequest(msg)).catch((err) => {
+    process.stderr.write(`[graft-mcp] unhandled error: ${err?.stack || err}\n`);
+  });
+});
+
+rl.on("close", () => {
+  queue.finally(() => process.exit(0));
+});

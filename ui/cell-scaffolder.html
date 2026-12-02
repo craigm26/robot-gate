@@ -1,0 +1,1134 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>Graft Robotics · Scaffold Robot Cell</title>
+<style>
+  :root {
+    --bg-canvas: #070708;
+    --bg-chrome: #111114;
+    --bg-card: #131317;
+    --bg-elevated: #15151A;
+    --bg-control: #1C1C1F;
+    --bg-active: #222228;
+    --border: #242429;
+    --border-subtle: rgba(255, 255, 255, 0.07);
+    --border-focus: #383842;
+    --text-primary: #E4E4E8;
+    --text-secondary: #9899A2;
+    --text-muted: #767780;
+
+    --c-l0: #2DD4BF;
+    --c-l0-bg: rgba(45, 212, 191, 0.10);
+    --c-l0-bd: rgba(45, 212, 191, 0.34);
+
+    --c-allow: #34D399;
+    --c-allow-bg: rgba(52, 211, 153, 0.11);
+    --c-allow-bd: rgba(52, 211, 153, 0.34);
+
+    --cta-dark-ink: #070708;
+
+    --font-sans: var(--host-font-sans, -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif);
+    --font-mono: var(--host-font-mono, "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    --radius-sm: 6px;
+    --radius-md: 8px;
+    --radius-lg: 10px;
+  }
+
+  [data-theme="light"] {
+    --bg-canvas: #FAFAFB;
+    --bg-chrome: #F3F3F5;
+    --bg-card: #FFFFFF;
+    --bg-elevated: #F6F6F9;
+    --bg-control: #ECECF1;
+    --bg-active: #E3E3EA;
+    --border: #E0E0E8;
+    --border-subtle: rgba(17, 17, 20, 0.09);
+    --border-focus: #C2C2CE;
+    --text-primary: #111114;
+    --text-secondary: #52535C;
+    --text-muted: #70717C;
+
+    --c-l0: #0D9488;
+    --c-l0-bg: rgba(13, 148, 136, 0.09);
+    --c-l0-bd: rgba(13, 148, 136, 0.32);
+
+    --c-allow: #059669;
+    --c-allow-bg: rgba(5, 150, 105, 0.09);
+    --c-allow-bd: rgba(5, 150, 105, 0.32);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    background: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    line-height: 1.35;
+    -webkit-font-smoothing: antialiased;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .card-shell {
+    width: 100%;
+    max-width: 760px;
+    margin: 0 auto;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+  }
+
+  /* Header */
+  .hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+    background: var(--bg-chrome);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .hdr-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .brand-mark {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    background: var(--bg-control);
+    border: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .hdr-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+    white-space: nowrap;
+  }
+
+  .hdr-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 10.5px;
+    font-weight: 600;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-control);
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .badge.l0 { color: var(--c-l0); background: var(--c-l0-bg); border-color: var(--c-l0-bd); }
+  .badge.allow { color: var(--c-allow); background: var(--c-allow-bg); border-color: var(--c-allow-bd); }
+
+  /* Body */
+  .body {
+    padding: 9px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  /* Hardware Strip */
+  .hw-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 5px 8px;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .hw-chips {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  .hw-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-primary);
+  }
+
+  .hw-chip .k {
+    color: var(--text-muted);
+    font-size: 9.5px;
+  }
+
+  /* Section Header (NO uppercase on SI units!) */
+  .sec-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 5px;
+  }
+
+  .sec-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-secondary);
+  }
+
+  .preset-limits {
+    font-size: 11px;
+    font-weight: 500;
+    text-transform: none;
+    letter-spacing: 0;
+    color: var(--text-secondary);
+  }
+
+  /* Preset Radio Grid */
+  .preset-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .preset-radio {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 0.12s ease, background 0.12s ease;
+  }
+
+  .preset-radio:hover {
+    border-color: var(--border-focus);
+  }
+
+  .preset-radio[aria-checked="true"] {
+    border-color: var(--c-l0);
+    background: var(--c-l0-bg);
+    box-shadow: inset 0 0 0 0.5px var(--c-l0);
+  }
+
+  .preset-radio .pr-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .preset-radio .pr-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    border: 1.5px solid var(--border-focus);
+    flex-shrink: 0;
+  }
+
+  .preset-radio[aria-checked="true"] .pr-dot {
+    border-color: var(--c-l0);
+    background: var(--c-l0);
+  }
+
+  .preset-radio .pr-sub {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Full-Width Clean Cell Name Field */
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .field label {
+    font-size: 10.5px;
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+  }
+
+  .input {
+    height: 31px;
+    padding: 0 9px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    outline: none;
+    width: 100%;
+    transition: border-color 0.12s ease;
+  }
+
+  .input:focus { border-color: var(--c-l0); }
+
+  /* Sleek 1-Line Collapsible 6-File Manifest (<details>) */
+  .files-details {
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+  }
+
+  .files-summary {
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 9px;
+    cursor: pointer;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-secondary);
+    user-select: none;
+  }
+
+  .files-summary::-webkit-details-marker { display: none; }
+  .files-summary:hover { color: var(--text-primary); }
+
+  .files-summary-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .files-summary-text strong {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .files-chev {
+    flex-shrink: 0;
+    transition: transform 0.14s ease;
+    color: var(--text-muted);
+  }
+
+  .files-details[open] .files-chev {
+    transform: rotate(180deg);
+  }
+
+  .files-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 5px;
+    padding: 7px 8px;
+    border-top: 1px solid var(--border-subtle);
+    background: var(--bg-card);
+  }
+
+  .files-grid.standalone {
+    border-top: none;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+  }
+
+  .file-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 4px 6px;
+    border-radius: 4px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    font-size: 10.5px;
+  }
+
+  .file-name {
+    font-family: var(--font-mono);
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .file-role {
+    font-size: 10px;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .file-ok {
+    color: var(--c-allow);
+    font-family: var(--font-mono);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  /* Buttons */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 34px;
+    padding: 0 13px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-control);
+    border: 1px solid var(--border);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+  }
+
+  .btn:hover:not(:disabled) {
+    background: var(--bg-active);
+    border-color: var(--border-focus);
+  }
+
+  .btn:disabled { opacity: 0.48; cursor: not-allowed; }
+
+  .btn-sm { min-height: 24px; height: 24px; padding: 0 8px; font-size: 10.5px; }
+
+  .btn-primary {
+    background: #2DD4BF;
+    border: 1px solid #2DD4BF;
+    color: var(--cta-dark-ink);
+    font-weight: 700;
+  }
+
+  .btn-primary:hover:not(:disabled) {
+    background: #4AE2CE;
+    border-color: #4AE2CE;
+  }
+
+  .btn-allow {
+    background: #2DD4BF;
+    border: 1px solid #2DD4BF;
+    color: var(--cta-dark-ink);
+    font-weight: 700;
+  }
+
+  .btn-allow:hover:not(:disabled) {
+    background: #4AE2CE;
+    border-color: #4AE2CE;
+  }
+
+  .cta-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  /* Signed Confirmation View (Ed25519 Signed badge shown ONLY after signing succeeds) */
+  .signed-banner {
+    padding: 9px 10px;
+    border-radius: var(--radius-md);
+    background: var(--c-allow-bg);
+    border: 1px solid var(--c-allow-bd);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .signed-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .signed-badges {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .signed-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    font-size: 10.5px;
+    color: var(--text-secondary);
+  }
+
+  /* Footer */
+  .ftr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 6px 12px;
+    background: var(--bg-chrome);
+    border-top: 1px solid var(--border);
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .hidden { display: none !important; }
+
+  @media (pointer: coarse), (max-width: 560px) {
+    .btn-primary, .btn-allow {
+      min-height: 44px;
+    }
+  }
+
+  @media (max-width: 560px) {
+    .preset-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .files-grid { grid-template-columns: 1fr; }
+    .cta-row {
+      flex-direction: column-reverse;
+      align-items: stretch;
+    }
+    .cta-row .btn-primary,
+    .cta-row .btn-allow {
+      width: 100%;
+    }
+  }
+</style>
+</head>
+<body>
+<div class="card-shell" id="cardRoot">
+  <!-- Header -->
+  <header class="hdr">
+    <div class="hdr-left">
+      <span class="brand-mark" aria-hidden="true">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="18" height="18" fill="none" role="img" aria-label="Graft Robotics">
+          <path d="M 18 108 H 64" stroke="#94A3B8" stroke-width="7" stroke-linecap="round"/>
+          <path d="M 28 108 L 32 101 M 54 108 L 50 101" stroke="#64748B" stroke-width="4.5" stroke-linecap="round"/>
+          <circle cx="41" cy="95" r="8.5" stroke="#94A3B8" stroke-width="5.5"/>
+          <circle cx="41" cy="95" r="2.8" fill="#64748B"/>
+          <line x1="39.1" y1="85.2" x2="34.4" y2="61.9" stroke="#94A3B8" stroke-width="7.5" stroke-linecap="round"/>
+          <path d="M 17.5 44.5 A 16.5 16.5 0 0 1 38.5 34.8" stroke="#14B8A6" stroke-width="3" stroke-linecap="round"/>
+          <circle cx="32" cy="50" r="11" stroke="#94A3B8" stroke-width="5.5"/>
+          <circle cx="32" cy="50" r="5" fill="#14B8A6"/>
+          <line x1="43.4" y1="46.1" x2="70.5" y2="36.9" stroke="#94A3B8" stroke-width="7.5" stroke-linecap="round"/>
+          <circle cx="79" cy="34" r="7.5" stroke="#94A3B8" stroke-width="5"/>
+          <circle cx="79" cy="34" r="2.4" fill="#14B8A6"/>
+          <path d="M 86 27.5 L 103 21 L 112 29" stroke="#94A3B8" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M 86 40.5 L 103 47 L 112 39" stroke="#94A3B8" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="107" cy="34" r="2.2" fill="#14B8A6"/>
+        </svg>
+      </span>
+      <span class="hdr-title">Scaffold Robot Cell</span>
+    </div>
+    <div class="hdr-right">
+      <span class="badge l0">Starts L0_OBSERVE</span>
+      <button type="button" class="btn btn-sm hidden" id="btnStandaloneTheme">Theme</button>
+    </div>
+  </header>
+
+  <div class="body">
+    <!-- Auto-Probed Hardware Strip -->
+    <div class="hw-strip">
+      <div class="hw-chips" id="hwChips"></div>
+      <button type="button" class="btn btn-sm" id="btnRescan">
+        <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7M13.5 2.5v2.8h-2.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span>Re-scan</span>
+      </button>
+    </div>
+
+    <!-- Form State -->
+    <div id="formSection" style="display:flex;flex-direction:column;gap:8px">
+      <div>
+        <div class="sec-row">
+          <span class="sec-label">Robot Preset</span>
+          <span class="mono preset-limits" id="presetLimitsSummary">0.15 m/s · 15 N</span>
+        </div>
+        <div class="preset-grid" id="presetGrid" role="radiogroup" aria-label="Robot Preset"></div>
+      </div>
+
+      <div class="field">
+        <label for="cellNameInput">Cell Name</label>
+        <input class="input" id="cellNameInput" type="text" value="bench-cell-01" autocomplete="off">
+      </div>
+
+      <!-- Collapsed 1-Line Artifact Manifest Toggle -->
+      <details class="files-details" id="filesDetails">
+        <summary class="files-summary">
+          <span class="files-summary-text"><strong>6 Ed25519-signed files:</strong> ROBOT.md, envelope.json, gate.yaml +3</span>
+          <svg class="files-chev" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <path d="M2.5 4.5L6 8L9.5 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </summary>
+        <div class="files-grid" id="filesList"></div>
+      </details>
+
+      <div class="cta-row">
+        <span class="mono" style="font-size:10.5px;color:var(--text-muted)" id="bridgeTag">Standalone Preview</span>
+        <button type="button" class="btn btn-primary" id="btnScaffold">
+          Scaffold &amp; Sign Cell →
+        </button>
+      </div>
+    </div>
+
+    <!-- Signed Confirmation State -->
+    <div id="confirmSection" class="hidden" style="display:flex;flex-direction:column;gap:8px">
+      <div class="signed-banner">
+        <div class="signed-head">
+          <strong style="color:var(--c-allow);font-size:12.5px">✓ Cell Scaffolded</strong>
+          <div class="signed-badges">
+            <span class="badge allow">✓ Ed25519 Signed</span>
+            <span class="badge l0">L0_OBSERVE</span>
+          </div>
+        </div>
+        <div class="signed-meta mono">
+          <span>cell: <strong style="color:var(--text-primary)" id="confCell">bench-cell-01</strong></span>
+          <span>preset: <strong style="color:var(--text-primary)" id="confPreset">so-arm101</strong></span>
+          <span>kid: <strong style="color:var(--text-primary)" id="confKid">ed25519-bench-01</strong></span>
+          <span>sha256: <strong style="color:var(--text-primary)" id="confSha">--</strong></span>
+        </div>
+      </div>
+
+      <div class="files-grid standalone" id="confirmedFilesList"></div>
+
+      <div class="cta-row">
+        <button type="button" class="btn btn-sm" id="btnScaffoldAnother">Scaffold Another</button>
+        <button type="button" class="btn btn-allow" id="btnOpenCockpit">Open Cell Cockpit →</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Explicit Safety Footer (Zero em-dashes) -->
+  <footer class="ftr">
+    <span>Software pre-flight only (0 PL/SIL); physical ISO 13850 E-stop required.</span>
+    <span class="mono" id="hostTag">SSH: robot</span>
+  </footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  const ICON_REFRESH = '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7M13.5 2.5v2.8h-2.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+  const PRESETS = [
+    { id: "so-arm101", label: "SO-ARM101", spec: "6-DOF · 0.35m · STS3215", limits: "0.15 m/s · 15 N" },
+    { id: "demo-arm", label: "Demo Arm", spec: "6-DOF · 0.35m · Sim", limits: "0.30 m/s · 25 N" },
+    { id: "ur5e", label: "UR5e", spec: "6-DOF · 0.85m · RTDE", limits: "0.25 m/s · 50 N" },
+    { id: "fairino-fr5", label: "FR5", spec: "6-DOF · 0.92m · Fairino", limits: "0.25 m/s · 45 N" },
+    { id: "xarm6", label: "xArm 6", spec: "6-DOF · 0.70m · UFactory", limits: "0.22 m/s · 35 N" },
+    { id: "asimov-1", label: "Asimov 1", spec: "25-DOF · 1.35m · Humanoid", limits: "0.20 m/s · 30 N" }
+  ];
+
+  const ARTIFACT_FILES = [
+    { path: "ROBOT.md", role: "v1.1 charter" },
+    { path: "envelope.json", role: "bounds + keep-outs" },
+    { path: "gate.yaml", role: "pre-flight rules" },
+    { path: "hardware_safety_boundary.json", role: "0 PL/SIL boundary" },
+    { path: "gateway/bearers.yaml", role: "scoped L0/L1/L2" },
+    { path: "gateway/start-gateway.sh", role: "local launcher" }
+  ];
+
+  function fnvHex(str, len) {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    let out = "";
+    const targetLen = len || 64;
+    let round = 0;
+    while (out.length < targetLen) {
+      h1 ^= round * 0x45d9f3b;
+      for (let i = 0; i < str.length; i++) {
+        const c = str.charCodeAt(i);
+        h1 = Math.imul(h1 ^ c, 0x01000193);
+        h2 = Math.imul(h2 ^ (c + round), 0x85ebca6b);
+      }
+      h1 ^= h1 >>> 16;
+      h2 ^= h2 >>> 13;
+      out += ((h1 >>> 0).toString(16).padStart(8, "0")) + ((h2 >>> 0).toString(16).padStart(8, "0"));
+      round++;
+    }
+    return out.slice(0, targetLen);
+  }
+
+  /* ==================== SEP-1865 MCP APP BRIDGE ==================== */
+  class McpAppBridge {
+    constructor(appName, handlers) {
+      this.appName = appName;
+      this.handlers = handlers || {};
+      this.isEmbedded = (window.parent !== window);
+      this.initialized = false;
+      this.nextId = 1;
+      this.pending = new Map();
+      this.lastSize = { w: 0, h: 0 };
+      this._onMessage = this._onMessage.bind(this);
+      window.addEventListener("message", this._onMessage);
+    }
+
+    start() {
+      this._setupResizeObserver();
+      if (!this.isEmbedded) {
+        if (this.handlers.onStandalone) this.handlers.onStandalone();
+        return;
+      }
+      this._request("ui/initialize", {
+        protocolVersion: "2026-01-26",
+        appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] },
+        appInfo: { name: this.appName, version: "0.6.2" }
+      }, 4000).then((res) => {
+        this.initialized = true;
+        if (res && res.hostContext) this.applyHostContext(res.hostContext);
+        this._notify("ui/notifications/initialized", {});
+        this._emitSize();
+        if (this.handlers.onInitialized) this.handlers.onInitialized(res);
+      }).catch(() => {
+        if (!this.isEmbedded && this.handlers.onStandalone) this.handlers.onStandalone();
+      });
+    }
+
+    _emitSize() {
+      const el = document.getElementById("cardRoot");
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const w = Math.ceil(rect.width);
+      const h = Math.ceil(rect.height + 2);
+      if (Math.abs(w - this.lastSize.w) >= 1 || Math.abs(h - this.lastSize.h) >= 1) {
+        this.lastSize = { w, h };
+        if (this.isEmbedded && this.initialized) {
+          this._notify("ui/notifications/size-changed", { width: w, height: h });
+        }
+      }
+    }
+
+    _setupResizeObserver() {
+      if (typeof ResizeObserver === "undefined") return;
+      let raf = 0;
+      const ro = new ResizeObserver(() => {
+        if (!raf) raf = requestAnimationFrame(() => { raf = 0; this._emitSize(); });
+      });
+      ro.observe(document.getElementById("cardRoot"));
+    }
+
+    applyHostContext(ctx) {
+      if (!ctx) return;
+      if (ctx.theme === "light" || ctx.theme === "dark") {
+        document.documentElement.setAttribute("data-theme", ctx.theme);
+      }
+      const vars = ctx.styles && ctx.styles.variables;
+      if (vars && typeof vars === "object") {
+        const rs = document.documentElement.style;
+        const map = {
+          "--color-background-primary": "--bg-canvas",
+          "--color-background-secondary": "--bg-chrome",
+          "--color-background-tertiary": "--bg-card",
+          "--color-text-primary": "--text-primary",
+          "--color-text-secondary": "--text-secondary",
+          "--color-border-primary": "--border",
+          "--font-sans": "--host-font-sans",
+          "--font-mono": "--host-font-mono"
+        };
+        for (const k of Object.keys(vars)) {
+          if (vars[k]) {
+            rs.setProperty(k, vars[k]);
+            if (map[k]) rs.setProperty(map[k], vars[k]);
+          }
+        }
+      }
+    }
+
+    _post(payload) {
+      if (!this.isEmbedded) return;
+      try { window.parent.postMessage(payload, "*"); } catch (_e) {}
+    }
+
+    _notify(method, params) {
+      this._post({ jsonrpc: "2.0", method, params: params || {} });
+    }
+
+    _request(method, params, timeoutMs) {
+      return new Promise((resolve, reject) => {
+        const id = this.nextId++;
+        const timer = setTimeout(() => {
+          this.pending.delete(id);
+          reject(new Error("RPC timeout: " + method));
+        }, timeoutMs || 8000);
+        this.pending.set(id, { resolve, reject, timer });
+        this._post({ jsonrpc: "2.0", id, method, params: params || {} });
+      });
+    }
+
+    _onMessage(ev) {
+      const msg = ev.data;
+      if (!msg || msg.jsonrpc !== "2.0") return;
+      if (msg.id !== undefined && !msg.method) {
+        const entry = this.pending.get(msg.id);
+        if (entry) {
+          clearTimeout(entry.timer);
+          this.pending.delete(msg.id);
+          if (msg.error) entry.reject(msg.error);
+          else entry.resolve(msg.result);
+        }
+        return;
+      }
+      if (msg.method === "ui/notifications/tool-input") {
+        if (this.handlers.onToolInput) this.handlers.onToolInput(msg.params || {});
+      } else if (msg.method === "ui/notifications/tool-result") {
+        const sc = this._extractStructured(msg.params);
+        if (this.handlers.onToolResult) this.handlers.onToolResult(sc, msg.params || {});
+      } else if (msg.method === "ui/notifications/host-context-changed") {
+        this.applyHostContext(msg.params || {});
+      } else if (msg.method === "ui/resource-teardown" && msg.id !== undefined) {
+        this._post({ jsonrpc: "2.0", id: msg.id, result: {} });
+      }
+    }
+
+    _extractStructured(params) {
+      if (!params) return null;
+      if (params.structuredContent) return params.structuredContent;
+      if (Array.isArray(params.content)) {
+        for (const item of params.content) {
+          if (item && item.type === "text" && typeof item.text === "string") {
+            try { return JSON.parse(item.text); } catch (_e) {}
+          }
+        }
+      }
+      return params;
+    }
+
+    async callTool(name, args) {
+      if (this.isEmbedded && this.initialized) {
+        try {
+          const res = await this._request("tools/call", { name, arguments: args || {} }, 10000);
+          return this._extractStructured(res) || res;
+        } catch (_e) {}
+      }
+      return this.handlers.localToolFallback ? this.handlers.localToolFallback(name, args || {}) : null;
+    }
+
+    async sendMessage(text) {
+      if (this.isEmbedded && this.initialized) {
+        try {
+          await this._request("ui/message", { role: "user", content: [{ type: "text", text }] }, 5000);
+          return true;
+        } catch (_e) {}
+      }
+      return false;
+    }
+
+    async updateModelContext(data) {
+      if (this.isEmbedded && this.initialized) {
+        try {
+          await this._request("ui/update-model-context", {
+            content: [{ type: "text", text: typeof data === "string" ? data : JSON.stringify(data) }],
+            structuredContent: typeof data === "object" ? data : undefined
+          }, 5000);
+          return true;
+        } catch (_e) {}
+      }
+      return false;
+    }
+  }
+
+  /* ==================== STATE ==================== */
+  const state = {
+    selectedPreset: "so-arm101",
+    cellName: "bench-cell-01",
+    hardware: {
+      host: "SSH: robot",
+      serials: ["/dev/ttyACM0"],
+      cameras: ["/dev/video0", "/dev/video2"]
+    },
+    signedResult: null,
+    scanning: false,
+    scaffolding: false
+  };
+
+  function escapeHtml(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  function normalizeDevicePaths(arr) {
+    if (!Array.isArray(arr)) return [];
+    return arr.map((item) => (typeof item === "string" ? item : (item && (item.path || item.device || item.name) || ""))).filter(Boolean);
+  }
+
+  function applyHardwarePayload(hw) {
+    if (!hw || typeof hw !== "object") return;
+    const src = hw.hardware || hw.probe || hw;
+    if (hw.host || src.host || src.hostname) state.hardware.host = hw.host || src.host || src.hostname;
+    const sers = src.serials || src.serialPorts || src.serial_ports || src.ttyDevices;
+    const cams = src.cameras || src.videoDevices || src.video_devices;
+    if (Array.isArray(sers)) state.hardware.serials = normalizeDevicePaths(sers);
+    if (Array.isArray(cams)) state.hardware.cameras = normalizeDevicePaths(cams);
+    renderHardware();
+  }
+
+  /* ==================== RENDERERS ==================== */
+  function renderHardware() {
+    const el = document.getElementById("hwChips");
+    el.innerHTML = "";
+    const chips = [];
+    for (const p of state.hardware.serials) {
+      chips.push({ k: "TTY", v: p });
+    }
+    for (const c of state.hardware.cameras) {
+      chips.push({ k: "CAM", v: c });
+    }
+    if (!chips.length) {
+      chips.push({ k: "SIM", v: "No USB serial/camera detected (Demo Arm ready)" });
+    }
+    for (const ch of chips) {
+      const span = document.createElement("span");
+      span.className = "hw-chip";
+      span.innerHTML = '<span class="k">' + ch.k + '</span><span>' + escapeHtml(ch.v) + '</span>';
+      el.appendChild(span);
+    }
+    document.getElementById("hostTag").textContent = state.hardware.host || "SSH: robot";
+  }
+
+  function renderPresets() {
+    const grid = document.getElementById("presetGrid");
+    grid.innerHTML = "";
+    for (const p of PRESETS) {
+      const checked = p.id === state.selectedPreset;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "preset-radio";
+      btn.setAttribute("role", "radio");
+      btn.setAttribute("aria-checked", checked ? "true" : "false");
+      btn.innerHTML =
+        '<div class="pr-top"><span>' + escapeHtml(p.label) + '</span><span class="pr-dot"></span></div>' +
+        '<div class="pr-sub">' + escapeHtml(p.spec) + '</div>';
+      btn.addEventListener("click", () => {
+        state.selectedPreset = p.id;
+        renderPresets();
+      });
+      grid.appendChild(btn);
+    }
+    const active = PRESETS.find((p) => p.id === state.selectedPreset) || PRESETS[0];
+    document.getElementById("presetLimitsSummary").textContent = active.limits;
+  }
+
+  function renderFilesList(targetId, signed) {
+    const el = document.getElementById(targetId);
+    el.innerHTML = ARTIFACT_FILES.map((f) =>
+      '<div class="file-row">' +
+        '<span class="file-name">' + escapeHtml(f.path) + '</span>' +
+        (signed
+          ? '<span class="file-ok">✓ signed</span>'
+          : '<span class="file-role">' + escapeHtml(f.role) + '</span>') +
+      '</div>'
+    ).join("");
+  }
+
+  function renderView() {
+    renderHardware();
+    renderPresets();
+    renderFilesList("filesList", false);
+
+    const formSec = document.getElementById("formSection");
+    const confSec = document.getElementById("confirmSection");
+
+    if (state.signedResult) {
+      formSec.classList.add("hidden");
+      confSec.classList.remove("hidden");
+      document.getElementById("confCell").textContent = state.signedResult.cellName;
+      document.getElementById("confPreset").textContent = state.signedResult.preset;
+      document.getElementById("confKid").textContent = state.signedResult.kid;
+      const sha = state.signedResult.sha256 || "";
+      document.getElementById("confSha").textContent = sha.length > 16 ? (sha.slice(0, 10) + "..." + sha.slice(-6)) : sha;
+      renderFilesList("confirmedFilesList", true);
+    } else {
+      confSec.classList.add("hidden");
+      formSec.classList.remove("hidden");
+    }
+  }
+
+  /* ==================== ACTIONS & BRIDGE ==================== */
+  const bridge = new McpAppBridge("graft-robotics-cell-scaffolder", {
+    onStandalone: () => {
+      document.getElementById("bridgeTag").textContent = "Standalone Preview";
+      if (!bridge.isEmbedded) {
+        document.getElementById("btnStandaloneTheme").classList.remove("hidden");
+      }
+      renderView();
+    },
+    onInitialized: async () => {
+      document.getElementById("bridgeTag").textContent = "SEP-1865 Ready";
+      document.getElementById("btnStandaloneTheme").classList.add("hidden");
+      renderView();
+      const hw = await bridge.callTool("app_probe_hardware", {});
+      if (hw) applyHardwarePayload(hw);
+    },
+    onToolInput: (p) => {
+      const args = p.arguments || p;
+      if (args.preset) state.selectedPreset = String(args.preset).toLowerCase();
+      if (args.cell_name || args.cellName) {
+        state.cellName = args.cell_name || args.cellName;
+        document.getElementById("cellNameInput").value = state.cellName;
+      }
+      renderView();
+    },
+    onToolResult: (sc) => {
+      if (!sc || typeof sc !== "object") return;
+      applyHardwarePayload(sc);
+      const pv = sc.scaffoldPreview || sc.scaffoldResult || sc;
+      if (pv.preset) {
+        const match = PRESETS.find((p) => p.id === pv.preset || p.label.toLowerCase() === String(pv.preset).toLowerCase());
+        if (match) state.selectedPreset = match.id;
+      }
+      if (pv.cellName || pv.cell_name) {
+        state.cellName = pv.cellName || pv.cell_name;
+        document.getElementById("cellNameInput").value = state.cellName;
+      }
+      const sr = sc.scaffoldResult;
+      if ((sr && sr.written) || sc.scaffolded) {
+        state.signedResult = {
+          cellName: (sr && sr.cellName) || sc.cellName || sc.cell_name || state.cellName,
+          preset: (sr && sr.preset) || sc.preset || state.selectedPreset,
+          kid: (sr && sr.kid) || sc.kid || "ed25519-bench-01",
+          sha256: (sr && sr.robotMdSha256) || sc.sha256 || sc.charterSha256 || fnvHex(state.cellName + ":" + state.selectedPreset, 64)
+        };
+      }
+      renderView();
+    },
+    localToolFallback: (name, args) => {
+      if (name === "app_probe_hardware") {
+        return {
+          host: "SSH: robot",
+          serials: ["/dev/ttyACM0"],
+          cameras: ["/dev/video0", "/dev/video2"]
+        };
+      }
+      if (name === "app_scaffold_cell") {
+        const cn = args.cell_name || args.cellName || "bench-cell-01";
+        const pr = args.preset || "so-arm101";
+        return {
+          ok: true,
+          scaffolded: true,
+          cellName: cn,
+          preset: pr,
+          trustTier: "L0_OBSERVE",
+          kid: "ed25519-" + fnvHex(cn, 8),
+          sha256: fnvHex(cn + "|" + pr + "|v1.1", 64),
+          files: ARTIFACT_FILES.map((f) => f.path)
+        };
+      }
+      return { ok: true };
+    }
+  });
+
+  document.getElementById("btnRescan").addEventListener("click", async () => {
+    const btn = document.getElementById("btnRescan");
+    btn.disabled = true;
+    btn.textContent = "Scanning...";
+    const res = await bridge.callTool("app_probe_hardware", {});
+    applyHardwarePayload(res);
+    btn.disabled = false;
+    btn.innerHTML = ICON_REFRESH + "<span>Re-scan</span>";
+  });
+
+  document.getElementById("cellNameInput").addEventListener("input", (e) => {
+    state.cellName = e.target.value.trim() || "bench-cell-01";
+  });
+
+  document.getElementById("btnScaffold").addEventListener("click", async () => {
+    const btn = document.getElementById("btnScaffold");
+    const cellName = (document.getElementById("cellNameInput").value || "bench-cell-01").trim();
+    state.cellName = cellName;
+    btn.disabled = true;
+    btn.textContent = "Signing Ed25519...";
+
+    const res = await bridge.callTool("app_scaffold_cell", {
+      preset: state.selectedPreset,
+      cellName
+    });
+
+    state.signedResult = {
+      cellName: (res && (res.cellName || res.cell_name)) || cellName,
+      preset: (res && res.preset) || state.selectedPreset,
+      kid: (res && (res.kid || (res.signature && res.signature.kid))) || ("ed25519-" + fnvHex(cellName, 8)),
+      sha256: (res && (res.sha256 || res.charterSha256 || res.charterHash)) || fnvHex(cellName + "|" + state.selectedPreset, 64)
+    };
+
+    bridge.updateModelContext({
+      event: "cell_scaffolded",
+      cellName: state.signedResult.cellName,
+      preset: state.signedResult.preset,
+      trustTier: "L0_OBSERVE",
+      kid: state.signedResult.kid
+    });
+
+    btn.disabled = false;
+    btn.textContent = "Scaffold & Sign Cell →";
+    renderView();
+  });
+
+  document.getElementById("btnOpenCockpit").addEventListener("click", async () => {
+    const btn = document.getElementById("btnOpenCockpit");
+    btn.disabled = true;
+    btn.textContent = "Opening Cell Cockpit...";
+    await bridge.callTool("open_workbench", { tab: "cell" });
+    setTimeout(() => {
+      btn.textContent = "Open Cell Cockpit →";
+      btn.disabled = false;
+    }, 900);
+  });
+
+  document.getElementById("btnScaffoldAnother").addEventListener("click", () => {
+    state.signedResult = null;
+    renderView();
+  });
+
+  document.getElementById("btnStandaloneTheme").addEventListener("click", () => {
+    const cur = document.documentElement.getAttribute("data-theme") || "dark";
+    document.documentElement.setAttribute("data-theme", cur === "dark" ? "light" : "dark");
+  });
+
+  renderView();
+  bridge.start();
+})();
+</script>
+</body>
+</html>

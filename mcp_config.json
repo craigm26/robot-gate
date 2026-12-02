@@ -1,0 +1,33 @@
+{
+  "mcpServers": {
+    "graft-robotics": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/workbench-mcp.mjs"
+      ],
+      "cwd": "${PLUGIN_ROOT}",
+      "env": {
+        "GRAFT_DATA_DIR": "${PLUGIN_DATA}",
+        "GRAFT_CELL_URL": "http://127.0.0.1:8785",
+        "GRAFT_GATEWAY_URL": "http://127.0.0.1:8080"
+      },
+      "tools": {
+        "open_workbench": {
+          "eager": true
+        },
+        "propose_motion": {
+          "eager": true
+        },
+        "scaffold_robot_cell": {
+          "eager": true
+        },
+        "software_hold": {
+          "eager": true
+        },
+        "get_cell_status": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

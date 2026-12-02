@@ -1,0 +1,9 @@
+{
+  "display_name": "Graft Robot-Gate Bridge",
+  "description": "Serves the local robot-gate bridge on 127.0.0.1:8785 when robot-gate/uvx and gate.yaml are present, or runs a low-overhead hardware and fault watchdog.",
+  "command": "/bin/sh",
+  "args": [
+    "./run-sidecar.sh"
+  ],
+  "restart_policy": "on-failure"
+}

@@ -1,0 +1,2415 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>Graft Robotics · Motion Approval</title>
+<style>
+  :root {
+    --bg-canvas: #070708;
+    --bg-chrome: #111114;
+    --bg-card: #131317;
+    --bg-elevated: #15151A;
+    --bg-control: #1C1C1F;
+    --bg-active: #222228;
+    --border: #242429;
+    --border-subtle: rgba(255, 255, 255, 0.07);
+    --border-focus: #383842;
+    --grid-line: #17171D;
+    --grid-axis: #2A2A34;
+    --text-primary: #E4E4E8;
+    --text-secondary: #9899A2;
+    --text-muted: #767780;
+
+    --c-l0: #2DD4BF;
+    --c-l0-bg: rgba(45, 212, 191, 0.10);
+    --c-l0-bd: rgba(45, 212, 191, 0.34);
+
+    --c-l1: #E5A93B;
+    --c-l1-bg: rgba(229, 169, 59, 0.11);
+    --c-l1-bd: rgba(229, 169, 59, 0.36);
+
+    --c-l2: #60A5FA;
+    --c-l2-bg: rgba(96, 165, 250, 0.11);
+    --c-l2-bd: rgba(96, 165, 250, 0.36);
+
+    --c-live: #F97316;
+    --c-live-bg: rgba(249, 115, 22, 0.14);
+    --c-live-bd: rgba(249, 115, 22, 0.48);
+
+    --c-allow: #34D399;
+    --c-allow-bg: rgba(52, 211, 153, 0.11);
+    --c-allow-bd: rgba(52, 211, 153, 0.34);
+
+    --c-deny: #F05252;
+    --c-deny-bg: rgba(240, 82, 82, 0.13);
+    --c-deny-bd: rgba(240, 82, 82, 0.42);
+
+    --canvas-bg: #0A0A0D;
+    --canvas-pill-bg: rgba(10, 10, 13, 0.88);
+    --canvas-keepout: rgba(240, 82, 82, 0.15);
+    --canvas-keepout-soft: rgba(240, 82, 82, 0.06);
+    --canvas-keepout-stroke: #E05257;
+    --canvas-arm-link: #9CA0AC;
+    --canvas-arm-joint: #E4E4E8;
+    --canvas-pedestal: #3F424E;
+    --canvas-tick: #626470;
+
+    --cta-dark-ink: #070708;
+
+    --font-sans: var(--host-font-sans, -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif);
+    --font-mono: var(--host-font-mono, "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    --radius-sm: 6px;
+    --radius-md: 8px;
+    --radius-lg: 10px;
+  }
+
+  [data-theme="light"] {
+    --bg-canvas: #FAFAFB;
+    --bg-chrome: #F3F3F5;
+    --bg-card: #FFFFFF;
+    --bg-elevated: #F6F6F9;
+    --bg-control: #ECECF1;
+    --bg-active: #E3E3EA;
+    --border: #E0E0E8;
+    --border-subtle: rgba(17, 17, 20, 0.08);
+    --border-focus: #C2C2CE;
+    --grid-line: #ECECF2;
+    --grid-axis: #D1D1DC;
+    --text-primary: #111114;
+    --text-secondary: #52535C;
+    --text-muted: #70717C;
+
+    --c-l0: #0D9488;
+    --c-l0-bg: rgba(13, 148, 136, 0.09);
+    --c-l0-bd: rgba(13, 148, 136, 0.32);
+
+    --c-l1: #B45309;
+    --c-l1-bg: rgba(180, 83, 9, 0.09);
+    --c-l1-bd: rgba(180, 83, 9, 0.32);
+
+    --c-l2: #2563EB;
+    --c-l2-bg: rgba(37, 99, 235, 0.09);
+    --c-l2-bd: rgba(37, 99, 235, 0.32);
+
+    --c-live: #EA580C;
+    --c-live-bg: rgba(234, 88, 12, 0.11);
+    --c-live-bd: rgba(234, 88, 12, 0.42);
+
+    --c-allow: #059669;
+    --c-allow-bg: rgba(5, 150, 105, 0.09);
+    --c-allow-bd: rgba(5, 150, 105, 0.32);
+
+    --c-deny: #DC2626;
+    --c-deny-bg: rgba(220, 38, 38, 0.09);
+    --c-deny-bd: rgba(220, 38, 38, 0.36);
+
+    --canvas-bg: #FFFFFF;
+    --canvas-pill-bg: rgba(255, 255, 255, 0.92);
+    --canvas-keepout: rgba(220, 38, 38, 0.10);
+    --canvas-keepout-soft: rgba(220, 38, 38, 0.04);
+    --canvas-keepout-stroke: #DC2626;
+    --canvas-arm-link: #52535C;
+    --canvas-arm-joint: #111114;
+    --canvas-pedestal: #9CA3AF;
+    --canvas-tick: #8A8C98;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    background: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    line-height: 1.35;
+    -webkit-font-smoothing: antialiased;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .card-shell {
+    width: 100%;
+    max-width: 780px;
+    margin: 0 auto;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+  }
+
+  /* Standalone-only switcher (auto-hidden when embedded) */
+  .standalone-bar {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 4px 10px;
+    background: var(--bg-elevated);
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .standalone-bar.visible { display: flex; }
+
+  .standalone-btns {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  /* Header */
+  .hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 11px;
+    background: var(--bg-chrome);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .hdr-left {
+    display: flex;
+    align-items: baseline;
+    gap: 7px;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .goal-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .goal-sub {
+    font-size: 10.5px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .hdr-right {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-control);
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .badge.allow { color: var(--c-allow); background: var(--c-allow-bg); border-color: var(--c-allow-bd); }
+  .badge.deny { color: var(--c-deny); background: var(--c-deny-bg); border-color: var(--c-deny-bd); }
+  .badge.l0 { color: var(--c-l0); background: var(--c-l0-bg); border-color: var(--c-l0-bd); }
+  .badge.l1 { color: var(--c-l1); background: var(--c-l1-bg); border-color: var(--c-l1-bd); }
+  .badge.l2 { color: var(--c-l2); background: var(--c-l2-bg); border-color: var(--c-l2-bd); }
+  .badge.sim { color: var(--c-l0); background: rgba(45, 212, 191, 0.07); border-color: rgba(45, 212, 191, 0.24); }
+  .badge.live-disarmed { color: var(--c-l2); background: var(--c-l2-bg); border-color: var(--c-l2-bd); }
+  .badge.live-armed { color: var(--cta-dark-ink); background: #F97316; border-color: #F97316; }
+
+  .pill-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+    flex-shrink: 0;
+  }
+
+  /* Body */
+  .body {
+    padding: 8px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  /* Dual Compact XY + XZ Orthographic Canvases */
+  .canvas-pair {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .ortho-frame {
+    background: var(--canvas-bg);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .ortho-cap {
+    height: 20px;
+    padding: 0 7px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    background: var(--bg-elevated);
+    border-bottom: 1px solid var(--border-subtle);
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 10px;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+
+  .ortho-cap-title {
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ortho-cap-stat {
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  .ortho-cap-stat.allow { color: var(--c-allow); }
+  .ortho-cap-stat.deny { color: var(--c-deny); }
+
+  .ortho-canvas {
+    display: block;
+    width: 100%;
+    height: 140px;
+  }
+
+  /* Replay Scrubber Strip */
+  .scrub-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .scrub-slider {
+    flex: 1;
+    accent-color: var(--c-l0);
+    height: 4px;
+    cursor: pointer;
+    min-width: 60px;
+  }
+
+  .scrub-readout {
+    font-size: 10.5px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  /* Calm Borderless Gate Checks (Red Bordered Pill Strictly on Fail) */
+  .stages-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px 10px;
+    min-height: 22px;
+  }
+
+  .stages-inline {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 6px;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 10.5px;
+  }
+
+  .stage-ok {
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .stage-ok .chk {
+    color: var(--c-allow);
+    font-weight: 700;
+  }
+
+  .stage-sep {
+    color: var(--text-muted);
+    opacity: 0.55;
+    user-select: none;
+  }
+
+  .stage-fail {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    color: var(--c-deny);
+    border: 1px solid var(--c-deny-bd);
+    background: var(--c-deny-bg);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .breach-note {
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .breach-note.deny {
+    color: var(--c-deny);
+    font-weight: 500;
+  }
+
+  /* Expandable 1-line Ed25519 Receipt Preview */
+  .receipt-box {
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+  }
+
+  .receipt-toggle {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 9px;
+    background: transparent;
+    border: none;
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 10.5px;
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .receipt-toggle:hover { color: var(--text-primary); }
+
+  .receipt-summary-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .chev-icon {
+    transition: transform 0.14s ease;
+    flex-shrink: 0;
+  }
+
+  .receipt-box.open .chev-icon {
+    transform: rotate(90deg);
+  }
+
+  .receipt-pre {
+    display: none;
+    padding: 7px 9px;
+    background: var(--canvas-bg);
+    border-top: 1px solid var(--border-subtle);
+    font-family: var(--font-mono);
+    font-size: 10px;
+    line-height: 1.4;
+    max-height: 150px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-all;
+    color: var(--text-secondary);
+  }
+
+  .receipt-box.open .receipt-pre { display: block; }
+
+  /* Execution Result Banner */
+  .exec-result {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 9px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--c-allow-bd);
+    background: var(--c-allow-bg);
+    color: var(--c-allow);
+    font-size: 11px;
+  }
+
+  .exec-result.visible { display: flex; }
+  .exec-result.cancelled {
+    border-color: var(--border);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+  }
+
+  /* Action Row */
+  .actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .action-left, .action-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    min-height: 32px;
+    padding: 0 11px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-control);
+    border: 1px solid var(--border);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+  }
+
+  .btn:hover:not(:disabled) {
+    background: var(--bg-active);
+    border-color: var(--border-focus);
+  }
+
+  .btn:disabled { opacity: 0.48; cursor: not-allowed; }
+
+  .btn-sm { min-height: 24px; height: 24px; padding: 0 8px; font-size: 10.5px; }
+
+  .btn-accent {
+    background: var(--c-l0-bg);
+    border-color: var(--c-l0-bd);
+    color: var(--c-l0);
+    font-weight: 600;
+  }
+
+  .btn-accent:hover:not(:disabled) {
+    background: rgba(45, 212, 191, 0.17);
+    border-color: var(--c-l0);
+  }
+
+  .btn-solid-teal {
+    background: #2DD4BF;
+    border: 1px solid #2DD4BF;
+    color: var(--cta-dark-ink);
+    font-weight: 700;
+  }
+
+  .btn-solid-teal:hover:not(:disabled) {
+    background: #46E0CD;
+    border-color: #46E0CD;
+  }
+
+  .btn-locked-hold {
+    background: var(--c-l1-bg);
+    border: 1px solid var(--c-l1-bd);
+    color: var(--c-l1);
+    font-family: var(--font-mono);
+    font-weight: 600;
+    cursor: not-allowed;
+    opacity: 1 !important;
+  }
+
+  /* Bulletproof 0.6s Hold-to-Execute CTA */
+  .btn-hold {
+    position: relative;
+    overflow: hidden;
+    min-height: 44px;
+    padding: 0 14px;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    touch-action: none;
+    font-weight: 700;
+    min-width: 218px;
+  }
+
+  .btn-hold.hold-sim {
+    background: #2DD4BF;
+    border: 1px solid #2DD4BF;
+    color: var(--cta-dark-ink);
+  }
+
+  .btn-hold.hold-sim:hover:not(:disabled) {
+    background: #46E0CD;
+    border-color: #46E0CD;
+  }
+
+  .btn-hold.hold-live {
+    background: #F97316;
+    border: 1px solid #F97316;
+    color: var(--cta-dark-ink);
+  }
+
+  .btn-hold.hold-live:hover:not(:disabled) {
+    background: #FB842D;
+    border-color: #FB842D;
+  }
+
+  .btn-hold.hold-disarmed {
+    background: var(--c-l2-bg);
+    border: 1px solid var(--c-l2-bd);
+    color: var(--c-l2);
+    font-weight: 600;
+  }
+
+  .btn-hold.hold-disarmed:hover:not(:disabled) {
+    background: rgba(96, 165, 250, 0.18);
+    border-color: var(--c-l2);
+  }
+
+  .btn-hold .hold-fill {
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 0%;
+    background: rgba(7, 7, 8, 0.24);
+    pointer-events: none;
+  }
+
+  .btn-hold.hold-disarmed .hold-fill {
+    background: rgba(96, 165, 250, 0.26);
+  }
+
+  .btn-hold .hold-text {
+    position: relative;
+    z-index: 1;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  /* Explicit Safety Footer */
+  .ftr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding: 6px 11px;
+    background: var(--bg-chrome);
+    border-top: 1px solid var(--border);
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .estop-mini {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-card);
+    color: var(--c-l1);
+    font-family: var(--font-mono);
+    font-size: 10px;
+    cursor: default;
+    user-select: none;
+  }
+
+  .estop-mini[data-hw="CLOSED"] { color: var(--c-allow); border-color: var(--c-allow-bd); }
+  .estop-mini[data-hw="OPEN"] { color: var(--c-deny); border-color: var(--c-deny-bd); background: var(--c-deny-bg); }
+
+  @media (pointer: coarse), (max-width: 520px) {
+    .btn-hold {
+      min-height: 48px;
+    }
+  }
+
+  @media (max-width: 480px) {
+    .hdr {
+      flex-wrap: wrap;
+      padding: 6px 10px;
+      gap: 4px 8px;
+    }
+    .hdr-left {
+      width: 100%;
+    }
+    .hdr-right {
+      width: 100%;
+      flex-wrap: wrap;
+    }
+    .body {
+      padding: 7px 10px;
+      gap: 6px;
+    }
+    .ortho-cap {
+      padding: 0 5px;
+      font-size: 9.5px;
+    }
+    .actions {
+      flex-direction: column-reverse;
+      align-items: stretch;
+      gap: 5px;
+    }
+    .action-right, .action-left {
+      width: 100%;
+    }
+    .action-right .btn {
+      flex: 1 1 100%;
+      width: 100%;
+    }
+    .action-right .btn-hold,
+    .action-right .btn-solid-teal,
+    .action-right .btn-accent {
+      min-height: 48px;
+    }
+    .action-left .btn {
+      flex: 1 1 auto;
+    }
+    .ftr {
+      padding: 5px 10px;
+      font-size: 10px;
+    }
+  }
+
+  @media (max-width: 379px) {
+    .canvas-pair {
+      grid-template-columns: 1fr;
+    }
+    .ortho-canvas {
+      height: 128px;
+    }
+  }
+</style>
+</head>
+<body>
+<div class="card-shell" id="cardRoot">
+  <!-- Standalone Demo Controls (strictly hidden inside embedded iframe) -->
+  <div class="standalone-bar" id="standaloneBar">
+    <span class="mono">Standalone Preview</span>
+    <div class="standalone-btns">
+      <button type="button" class="btn btn-sm" id="btnDemoAllow">ALLOW Sim</button>
+      <button type="button" class="btn btn-sm" id="btnDemoLive">LIVE Armed</button>
+      <button type="button" class="btn btn-sm" id="btnDemoL0">L0</button>
+      <button type="button" class="btn btn-sm" id="btnDemoDeny">DENY</button>
+      <button type="button" class="btn btn-sm" id="btnDemoTheme">Theme</button>
+    </div>
+  </div>
+
+  <!-- Compact Header -->
+  <header class="hdr">
+    <div class="hdr-left">
+      <span class="goal-title" id="goalTitle">High transit over parts_tray</span>
+      <span class="goal-sub mono" id="goalCoords">(160, 170, 240) mm</span>
+    </div>
+    <div class="hdr-right">
+      <span class="badge sim" id="targetPill"><span class="pill-dot"></span><span>SIM ONLY</span></span>
+      <span class="badge l1" id="trustPill">L1 · ATOMIC</span>
+      <span class="badge allow" id="verdictPill">✓ ALLOW</span>
+    </div>
+  </header>
+
+  <div class="body">
+    <!-- Dual Compact XY + XZ Swept-Path Canvases (slim 20px borderless caption bar) -->
+    <div class="canvas-pair">
+      <div class="ortho-frame">
+        <div class="ortho-cap">
+          <span class="ortho-cap-title">XY Top-Down · 50 mm</span>
+          <span class="ortho-cap-stat allow" id="calloutXY">+80.0 mm clear</span>
+        </div>
+        <canvas class="ortho-canvas" id="canvasXY"></canvas>
+      </div>
+      <div class="ortho-frame">
+        <div class="ortho-cap">
+          <span class="ortho-cap-title">XZ Side · 50 mm</span>
+          <span class="ortho-cap-stat allow" id="calloutXZ">+120 mm Z-clr</span>
+        </div>
+        <canvas class="ortho-canvas" id="canvasXZ"></canvas>
+      </div>
+    </div>
+
+    <!-- Replay Scrubber -->
+    <div class="scrub-row">
+      <button type="button" class="btn btn-sm" id="btnReplay" aria-label="Replay swept path"></button>
+      <input type="range" class="scrub-slider" id="scrubRange" min="0" max="100" value="100" aria-label="Swept path progress">
+      <span class="scrub-readout mono" id="scrubReadout">t=1.00 · (160, 170, 240) mm</span>
+    </div>
+
+    <!-- Calm Inline Gate Checks (Red Bordered Pill Reserved Strictly for Failed Stages) -->
+    <div class="stages-row" id="stagesRow"></div>
+
+    <!-- Expandable 1-Line Ed25519 Receipt Preview -->
+    <div class="receipt-box" id="receiptBox">
+      <button type="button" class="receipt-toggle" id="receiptToggle" aria-expanded="false">
+        <span class="receipt-summary-left">
+          <svg class="chev-icon" width="10" height="10" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <path d="M4.2 2.5L7.8 6L4.2 9.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span id="receiptSummary">Ed25519 · planHash -- · -- µs</span>
+        </span>
+        <span style="color:var(--text-muted);flex-shrink:0">Inspect JSON</span>
+      </button>
+      <pre class="receipt-pre" id="receiptPre"></pre>
+    </div>
+
+    <!-- Live Execution Result Banner -->
+    <div class="exec-result" id="execResult" role="status" aria-live="polite">
+      <span class="mono" id="execResultText"></span>
+      <span class="badge allow" id="execResultBadge">DONE</span>
+    </div>
+
+    <!-- Dynamic Gated Action Bar -->
+    <div class="actions" id="actionBar"></div>
+  </div>
+
+  <!-- Explicit Safety Footer (Zero em-dashes) -->
+  <footer class="ftr">
+    <span>Software pre-flight only (0 PL/SIL). Keep physical ISO 13850 E-stop within reach.</span>
+    <span class="estop-mini" id="estopMini" data-hw="UNMONITORED" role="status" title="Read-only hardware status. Never clickable to clear hardware safety.">ISO 13850 E-STOP: UNMONITORED</span>
+  </footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  const ICON_PLAY = '<svg width="10" height="10" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 2.2L9.8 6L3 9.8V2.2Z" fill="currentColor"/></svg>';
+  const ICON_PAUSE = '<svg width="10" height="10" viewBox="0 0 12 12" fill="none" aria-hidden="true"><rect x="2.4" y="2.2" width="2.6" height="7.6" rx="0.7" fill="currentColor"/><rect x="7" y="2.2" width="2.6" height="7.6" rx="0.7" fill="currentColor"/></svg>';
+  const ICON_LIFT = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M6 9.5V2.5M6 2.5L3 5.5M6 2.5L9 5.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const ICON_LOCK = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><rect x="2.5" y="5.5" width="7" height="4.8" rx="1.2" stroke="currentColor" stroke-width="1.3"/><path d="M4 5.5V4a2 2 0 1 1 4 0v1.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>';
+
+  function setReplayButton(isPlaying) {
+    const btn = document.getElementById("btnReplay");
+    if (!btn) return;
+    btn.innerHTML = (isPlaying ? ICON_PAUSE : ICON_PLAY) + "<span>" + (isPlaying ? "Pause" : "Replay") + "</span>";
+  }
+
+  function fnvHex(str, len) {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    let out = "";
+    const targetLen = len || 64;
+    let round = 0;
+    while (out.length < targetLen) {
+      h1 ^= round * 0x45d9f3b;
+      for (let i = 0; i < str.length; i++) {
+        const c = str.charCodeAt(i);
+        h1 = Math.imul(h1 ^ c, 0x01000193);
+        h2 = Math.imul(h2 ^ (c + round), 0x85ebca6b);
+      }
+      h1 ^= h1 >>> 16;
+      h2 ^= h2 >>> 13;
+      out += ((h1 >>> 0).toString(16).padStart(8, "0")) + ((h2 >>> 0).toString(16).padStart(8, "0"));
+      round++;
+    }
+    return out.slice(0, targetLen);
+  }
+
+  function isFloorKeepOut(box, ws) {
+    if (!box) return false;
+    const bMax = box.max_m || box.max;
+    const wMin = ws ? (ws.min_m || ws.min) : [0, 0, 0];
+    const id = String(box.id || "").toLowerCase();
+    if (!bMax) return false;
+    if (bMax[2] <= 0.022) return true;
+    if ((id.includes("floor") || id.includes("table")) && bMax[2] <= wMin[2] + 0.015) return true;
+    return false;
+  }
+
+  /* ==================== KAY-KAJIYA & 2D OVERLAP HELPERS ==================== */
+  function pointToAabbDist(p, minB, maxB) {
+    let d2 = 0;
+    for (let i = 0; i < 3; i++) {
+      if (p[i] < minB[i]) { const d = minB[i] - p[i]; d2 += d * d; }
+      else if (p[i] > maxB[i]) { const d = p[i] - maxB[i]; d2 += d * d; }
+    }
+    return Math.sqrt(d2);
+  }
+
+  function kayKajiya(p0, p1, bMin, bMax) {
+    const d = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+    let tMin = 0, tMax = 1;
+    for (let i = 0; i < 3; i++) {
+      if (Math.abs(d[i]) < 1e-9) {
+        if (p0[i] < bMin[i] || p0[i] > bMax[i]) return { hit: false, tMin: 0, tMax: 0 };
+      } else {
+        let t1 = (bMin[i] - p0[i]) / d[i];
+        let t2 = (bMax[i] - p0[i]) / d[i];
+        if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+        tMin = Math.max(tMin, t1);
+        tMax = Math.min(tMax, t2);
+        if (tMin > tMax) return { hit: false, tMin: 0, tMax: 0 };
+      }
+    }
+    const entry = [p0[0] + d[0] * tMin, p0[1] + d[1] * tMin, p0[2] + d[2] * tMin];
+    const exit = [p0[0] + d[0] * tMax, p0[1] + d[1] * tMax, p0[2] + d[2] * tMax];
+    const mid = [(entry[0] + exit[0]) * 0.5, (entry[1] + exit[1]) * 0.5, (entry[2] + exit[2]) * 0.5];
+    const depth = Math.min(
+      mid[0] - bMin[0], bMax[0] - mid[0],
+      mid[1] - bMin[1], bMax[1] - mid[1],
+      mid[2] - bMin[2], bMax[2] - mid[2]
+    );
+    return { hit: true, tMin, tMax, entry, exit, depthM: Math.max(depth, 0.002) };
+  }
+
+  function segmentOverBoxXY(p0, p1, bMin, bMax) {
+    const d0 = p1[0] - p0[0];
+    const d1 = p1[1] - p0[1];
+    let tMin = 0, tMax = 1;
+    const dims = [[p0[0], d0, bMin[0], bMax[0]], [p0[1], d1, bMin[1], bMax[1]]];
+    for (const [o, d, lo, hi] of dims) {
+      if (Math.abs(d) < 1e-9) {
+        if (o < lo || o > hi) return null;
+      } else {
+        let t1 = (lo - o) / d;
+        let t2 = (hi - o) / d;
+        if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+        tMin = Math.max(tMin, t1);
+        tMax = Math.min(tMax, t2);
+        if (tMin > tMax) return null;
+      }
+    }
+    const tMid = (tMin + tMax) * 0.5;
+    const z0 = p0[2] + (p1[2] - p0[2]) * tMin;
+    const z1 = p0[2] + (p1[2] - p0[2]) * tMax;
+    const minZ = Math.min(z0, z1);
+    const xAtMin = z0 <= z1 ? (p0[0] + d0 * tMin) : (p0[0] + d0 * tMax);
+    const xMid = p0[0] + d0 * tMid;
+    const zMid = p0[2] + (p1[2] - p0[2]) * tMid;
+    return { tMin, tMax, minZ, xAtMin, xMid, zMid, zClearM: minZ - bMax[2] };
+  }
+
+  /* ==================== REAL 2-LINK IK (WITH XZ PEDESTAL) ==================== */
+  function solve2LinkArm(tcp) {
+    const baseZ = 0.075;
+    const L1 = 0.185;
+    const L2 = 0.175;
+    const rHoriz = Math.hypot(tcp[0], tcp[1]);
+    const dirX = rHoriz > 1e-5 ? (tcp[0] / rHoriz) : (tcp[0] < 0 ? -1 : 1);
+    const dirY = rHoriz > 1e-5 ? (tcp[1] / rHoriz) : 0;
+
+    const dz = tcp[2] - baseZ;
+    const d = Math.min(L1 + L2 - 0.004, Math.max(0.035, Math.hypot(rHoriz, dz)));
+    const a = (L1 * L1 - L2 * L2 + d * d) / (2 * d);
+    const h = Math.sqrt(Math.max(0, L1 * L1 - a * a));
+    const rm = (a * rHoriz) / d;
+    const zm = baseZ + (a * dz) / d;
+    // Elbow-up configuration in radial plane (r >= 0)
+    const er = rm - (h * dz) / d;
+    const ez = zm + (h * rHoriz) / d;
+
+    const ex = er * dirX;
+    const ey = er * dirY;
+    return {
+      pedestal: [0, 0, 0],
+      shoulder: [0, 0, baseZ],
+      elbow: [ex, ey, ez],
+      tcp: [tcp[0], tcp[1], tcp[2]]
+    };
+  }
+
+  function findKeepOutById(kos, id) {
+    if (!id || !Array.isArray(kos)) return null;
+    return kos.find((b) => b && b.id === id) || null;
+  }
+
+  function computeSafeZLift(start, target, ws, hitBoxObj) {
+    if (!hitBoxObj || !ws) return null;
+    const bMax = hitBoxObj.max_m || hitBoxObj.max;
+    const wMax = ws.max_m || ws.max;
+    if (!bMax || !wMax) return null;
+    const desired = Math.max(bMax[2] + 0.12, start[2], bMax[2] + 0.06);
+    const clamped = Math.min(wMax[2] - 0.02, desired);
+    if (clamped <= bMax[2] + 0.02) return null;
+    return Number(clamped.toFixed(3));
+  }
+
+  function buildLocalEvaluation(goal, start, target, ws, keepOuts, ctx) {
+    const wMin = ws.min_m || ws.min;
+    const wMax = ws.max_m || ws.max;
+    let hitBoxObj = null;
+    let hitSlab = null;
+    let minKoClearM = Infinity;
+
+    for (const box of keepOuts) {
+      const bMin = box.min_m || box.min;
+      const bMax = box.max_m || box.max;
+      const slab = kayKajiya(start, target, bMin, bMax);
+      if (slab.hit && !hitSlab) {
+        hitSlab = slab;
+        hitBoxObj = box;
+      }
+      if (!isFloorKeepOut(box, ws)) {
+        for (let s = 0; s <= 32; s++) {
+          const t = s / 32;
+          const p = [
+            start[0] + (target[0] - start[0]) * t,
+            start[1] + (target[1] - start[1]) * t,
+            start[2] + (target[2] - start[2]) * t
+          ];
+          minKoClearM = Math.min(minKoClearM, pointToAabbDist(p, bMin, bMax));
+        }
+      }
+    }
+
+    const wsMarginM = Math.min(
+      target[0] - wMin[0], wMax[0] - target[0],
+      target[1] - wMin[1], wMax[1] - target[1],
+      target[2] - wMin[2], wMax[2] - target[2]
+    );
+    const boundsOk = wsMarginM >= 0;
+    const keepOutOk = !hitSlab;
+    const holdActive = Boolean(ctx && ctx.softwareHold);
+    const isDeny = !boundsOk || !keepOutOk || holdActive;
+
+    let marginMm = 0;
+    let breachMm = 0;
+    if (!keepOutOk) {
+      breachMm = Math.round((hitSlab.depthM || 0.042) * 10000) / 10;
+      marginMm = -breachMm;
+    } else if (!boundsOk) {
+      breachMm = Math.round(Math.abs(wsMarginM) * 10000) / 10;
+      marginMm = -breachMm;
+    } else {
+      marginMm = Math.round(Math.min(minKoClearM, wsMarginM) * 10000) / 10;
+    }
+
+    const safeZLiftM = hitBoxObj ? computeSafeZLift(start, target, ws, hitBoxObj) : null;
+    const planHash = fnvHex(JSON.stringify({ goal, start, target }), 64);
+    const trustTier = (ctx && ctx.trustTier) || "L1_ATOMIC";
+    const mode = (ctx && ctx.mode) || "sim";
+    const armed = Boolean(ctx && ctx.armed);
+
+    let reason = "Clear swept path (+" + marginMm.toFixed(1) + " mm min margin)";
+    if (holdActive) {
+      reason = "SW HOLD is latched (0 PL/SIL)";
+    } else if (!keepOutOk && hitBoxObj) {
+      const topMm = Math.round((hitBoxObj.max_m || hitBoxObj.max)[2] * 1000);
+      reason = "Hits " + hitBoxObj.id + " by " + Math.round(breachMm) + " mm; tray top is " + topMm + " mm";
+    } else if (!boundsOk) {
+      reason = "Exceeds signed workspace bounds by " + Math.round(breachMm) + " mm";
+    }
+
+    return {
+      cellName: (ctx && ctx.cellName) || "bench-cell-01",
+      goal,
+      trustTier,
+      mode,
+      armed,
+      softwareHold: holdActive,
+      estopState: (ctx && ctx.estopState) || "UNMONITORED",
+      verdict: isDeny ? "DENY" : "ALLOW",
+      start: start.slice(),
+      target: target.slice(),
+      workspace: ws,
+      keepOuts,
+      clearanceMm: marginMm,
+      breachMm: isDeny ? breachMm : 0,
+      breachedBox: hitBoxObj ? hitBoxObj.id : null,
+      hitBox: hitBoxObj ? hitBoxObj.id : null,
+      safeZLiftM,
+      entryPoint: hitSlab ? hitSlab.entry : null,
+      exitPoint: hitSlab ? hitSlab.exit : null,
+      reason,
+      checkLatencyUs: isDeny ? 94 : 112,
+      planHash,
+      kid: "ed25519-bench-01",
+      ed25519Signature: "ed25519:" + fnvHex("sig:" + planHash, 96),
+      stages: [
+        { id: "charter", label: "Charter", ok: true, detail: "ROBOT.md v1.1 Ed25519 valid" },
+        { id: "bounds", label: "Bounds", ok: boundsOk, detail: (boundsOk ? "+" : "-") + Math.round(Math.abs(wsMarginM) * 1000) + " mm workspace" },
+        { id: "keep_out", label: "Keep-Out", ok: keepOutOk, detail: !keepOutOk ? (hitBoxObj.id + " -" + breachMm.toFixed(1) + " mm") : ("+" + Math.round(minKoClearM * 1000) + " mm clear") },
+        { id: "vel_force", label: "Vel/Force", ok: true, detail: "0.15 m/s · 5.0 N" },
+        { id: "trust", label: "Trust", ok: !holdActive, detail: holdActive ? "SW HOLD latched" : trustTier }
+      ]
+    };
+  }
+
+  function buildDemoScenario(kind, overrides) {
+    const ws = { min_m: [-0.25, -0.25, 0.0], max_m: [0.25, 0.25, 0.35] };
+    const keepOuts = [
+      { id: "floor_table", min_m: [-0.35, -0.35, -0.05], max_m: [0.35, 0.35, 0.015] },
+      { id: "parts_tray", min_m: [0.08, 0.10, 0.0], max_m: [0.24, 0.24, 0.12] }
+    ];
+    const start = [0.0, -0.12, 0.20];
+    const target = kind === "DENY" ? [0.16, 0.17, 0.06] : [0.16, 0.17, 0.24];
+    const goal = kind === "DENY" ? "Low pass through parts_tray" : "High transit over parts_tray";
+    return buildLocalEvaluation(goal, start, target, ws, keepOuts, Object.assign({
+      trustTier: "L1_ATOMIC",
+      mode: "sim",
+      armed: false,
+      softwareHold: false,
+      estopState: "UNMONITORED"
+    }, overrides || {}));
+  }
+
+  /* ==================== SEP-1865 MCP APP BRIDGE ==================== */
+  class McpAppBridge {
+    constructor(appName, handlers) {
+      this.appName = appName;
+      this.handlers = handlers || {};
+      this.isEmbedded = (window.parent !== window);
+      this.initialized = false;
+      this.nextId = 1;
+      this.pending = new Map();
+      this.lastSize = { w: 0, h: 0 };
+      this._onMessage = this._onMessage.bind(this);
+      window.addEventListener("message", this._onMessage);
+    }
+
+    start() {
+      this._setupResizeObserver();
+      if (!this.isEmbedded) {
+        if (this.handlers.onStandalone) this.handlers.onStandalone();
+        return;
+      }
+      this._request("ui/initialize", {
+        protocolVersion: "2026-01-26",
+        appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] },
+        appInfo: { name: this.appName, version: "0.6.2" }
+      }, 4000).then((res) => {
+        this.initialized = true;
+        if (res && res.hostContext) this.applyHostContext(res.hostContext);
+        this._notify("ui/notifications/initialized", {});
+        this._emitSize();
+        if (this.handlers.onInitialized) this.handlers.onInitialized(res);
+      }).catch(() => {
+        if (!this.isEmbedded && this.handlers.onStandalone) this.handlers.onStandalone();
+      });
+    }
+
+    _emitSize() {
+      const card = document.getElementById("cardRoot");
+      if (!card) return;
+      const rect = card.getBoundingClientRect();
+      const w = Math.ceil(rect.width);
+      const h = Math.ceil(rect.height + 2);
+      if (Math.abs(w - this.lastSize.w) >= 1 || Math.abs(h - this.lastSize.h) >= 1) {
+        this.lastSize = { w, h };
+        if (this.isEmbedded && this.initialized) {
+          this._notify("ui/notifications/size-changed", { width: w, height: h });
+        }
+      }
+    }
+
+    _setupResizeObserver() {
+      if (typeof ResizeObserver === "undefined") return;
+      let raf = 0;
+      const ro = new ResizeObserver(() => {
+        if (!raf) raf = requestAnimationFrame(() => { raf = 0; this._emitSize(); });
+      });
+      ro.observe(document.getElementById("cardRoot"));
+    }
+
+    applyHostContext(ctx) {
+      if (!ctx) return;
+      if (ctx.theme === "light" || ctx.theme === "dark") {
+        document.documentElement.setAttribute("data-theme", ctx.theme);
+      }
+      const vars = ctx.styles && ctx.styles.variables;
+      if (vars && typeof vars === "object") {
+        const rs = document.documentElement.style;
+        const map = {
+          "--color-background-primary": "--bg-canvas",
+          "--color-background-secondary": "--bg-chrome",
+          "--color-background-tertiary": "--bg-card",
+          "--color-text-primary": "--text-primary",
+          "--color-text-secondary": "--text-secondary",
+          "--color-border-primary": "--border",
+          "--font-sans": "--host-font-sans",
+          "--font-mono": "--host-font-mono"
+        };
+        for (const k of Object.keys(vars)) {
+          if (vars[k]) {
+            rs.setProperty(k, vars[k]);
+            if (map[k]) rs.setProperty(map[k], vars[k]);
+          }
+        }
+      }
+      if (this.handlers.onHostContextChanged) this.handlers.onHostContextChanged(ctx);
+    }
+
+    _post(payload) {
+      if (!this.isEmbedded) return;
+      try { window.parent.postMessage(payload, "*"); } catch (_e) {}
+    }
+
+    _notify(method, params) {
+      this._post({ jsonrpc: "2.0", method, params: params || {} });
+    }
+
+    _request(method, params, timeoutMs) {
+      return new Promise((resolve, reject) => {
+        const id = this.nextId++;
+        const timer = setTimeout(() => {
+          this.pending.delete(id);
+          reject(new Error("RPC timeout: " + method));
+        }, timeoutMs || 8000);
+        this.pending.set(id, { resolve, reject, timer });
+        this._post({ jsonrpc: "2.0", id, method, params: params || {} });
+      });
+    }
+
+    _onMessage(ev) {
+      const msg = ev.data;
+      if (!msg || msg.jsonrpc !== "2.0") return;
+      if (msg.id !== undefined && !msg.method) {
+        const entry = this.pending.get(msg.id);
+        if (entry) {
+          clearTimeout(entry.timer);
+          this.pending.delete(msg.id);
+          if (msg.error) entry.reject(msg.error);
+          else entry.resolve(msg.result);
+        }
+        return;
+      }
+      if (msg.method === "ui/notifications/tool-input") {
+        if (this.handlers.onToolInput) this.handlers.onToolInput(msg.params || {});
+      } else if (msg.method === "ui/notifications/tool-result") {
+        const sc = this._extractStructured(msg.params);
+        if (this.handlers.onToolResult) this.handlers.onToolResult(sc, msg.params || {});
+      } else if (msg.method === "ui/notifications/host-context-changed") {
+        this.applyHostContext(msg.params || {});
+      } else if (msg.method === "ui/resource-teardown" && msg.id !== undefined) {
+        this._post({ jsonrpc: "2.0", id: msg.id, result: {} });
+      }
+    }
+
+    _extractStructured(params) {
+      if (!params) return null;
+      if (params.structuredContent) return params.structuredContent;
+      if (Array.isArray(params.content)) {
+        for (const item of params.content) {
+          if (item && item.type === "text" && typeof item.text === "string") {
+            try { return JSON.parse(item.text); } catch (_e) {}
+          }
+        }
+      }
+      return params;
+    }
+
+    async callTool(name, args) {
+      if (this.isEmbedded && this.initialized) {
+        try {
+          const res = await this._request("tools/call", { name, arguments: args || {} }, 10000);
+          return this._extractStructured(res) || res;
+        } catch (_e) {}
+      }
+      return this.handlers.localToolFallback ? this.handlers.localToolFallback(name, args || {}) : null;
+    }
+
+    async sendMessage(text) {
+      if (this.isEmbedded && this.initialized) {
+        try {
+          await this._request("ui/message", { role: "user", content: [{ type: "text", text }] }, 5000);
+          return true;
+        } catch (_e) {}
+      }
+      return false;
+    }
+
+    async updateModelContext(data) {
+      if (this.isEmbedded && this.initialized) {
+        try {
+          await this._request("ui/update-model-context", {
+            content: [{ type: "text", text: typeof data === "string" ? data : JSON.stringify(data) }],
+            structuredContent: typeof data === "object" ? data : undefined
+          }, 5000);
+          return true;
+        } catch (_e) {}
+      }
+      return false;
+    }
+  }
+
+  /* ==================== DATA NORMALIZATION ==================== */
+  let model = buildDemoScenario("ALLOW");
+  let scrubT = 1.0;
+  let playing = false;
+  let playRaf = 0;
+  let executionState = "idle"; // idle | executed | dry_run | denied | cancelled
+  let executionMessage = "";
+  let activeHoldCleanup = null;
+
+  function normalizeMode(raw, ev) {
+    const rawMode = raw.mode || (ev && ev.mode);
+    if (typeof rawMode === "string") {
+      const m = rawMode.toLowerCase();
+      if (m.includes("live") || m.includes("bridge") || m.includes("hw")) return "live_bridge";
+      if (m.includes("sim") || m.includes("demo") || m.includes("preview")) return "sim";
+    }
+    if (raw.bridge && raw.bridge.reachable) return "live_bridge";
+    return model.mode || "sim";
+  }
+
+  function normalizePayload(raw) {
+    if (!raw || typeof raw !== "object") return;
+    const ev = raw.proposal || raw.evaluation || raw.plan || raw;
+    const segs = Array.isArray(ev.segments) ? ev.segments : (Array.isArray(raw.segments) ? raw.segments : []);
+    const firstSeg = segs[0] || null;
+    const lastSeg = segs.length ? segs[segs.length - 1] : null;
+
+    const start = (firstSeg && firstSeg.from_m) || raw.start || ev.start || ev.startTcp_m || ev.start_xyz || model.start;
+    const target = (lastSeg && lastSeg.to_m) || raw.target || ev.target || ev.target_m || ev.target_xyz || model.target;
+
+    const verdictRaw = raw.verdict || ev.verdict || ev.decision || (ev.approved === true ? "ALLOW" : (ev.approved === false ? "DENY" : model.verdict));
+    const verdict = String(verdictRaw).toUpperCase().includes("ALLOW") ? "ALLOW" : "DENY";
+
+    const ws = (raw.envelope && raw.envelope.workspace) || raw.workspace || (raw.bounds && raw.bounds.workspace) || model.workspace;
+    const kos = (raw.envelope && (raw.envelope.keepOuts || raw.envelope.keep_outs)) || raw.keepOuts || raw.keep_outs || (raw.bounds && (raw.bounds.keepOuts || raw.bounds.keep_outs)) || model.keepOuts;
+
+    let breach = null;
+    let segHitBox = null;
+    let segSafeZLift = null;
+    for (const s of segs) {
+      if (!segHitBox && s.hitBox) segHitBox = typeof s.hitBox === "string" ? s.hitBox : s.hitBox.id;
+      if (segSafeZLift === null && Number.isFinite(Number(s.safeZLiftM))) segSafeZLift = Number(s.safeZLiftM);
+      if (s.breaches && s.breaches.length && !breach) {
+        breach = s.breaches[0];
+      }
+    }
+
+    const marginVal = Number(raw.minMarginMm ?? ev.minMarginMm ?? raw.clearanceMm ?? ev.clearanceMm ?? ev.clearance_mm ?? (lastSeg ? lastSeg.minMarginMm : model.clearanceMm));
+    const stagesIn = raw.stageList || ev.stages || raw.stages;
+    let stagesOut = model.stages;
+    if (Array.isArray(stagesIn) && stagesIn.length) {
+      const labelMap = { charter: "Charter", workspace: "Bounds", bounds: "Bounds", keepout: "Keep-Out", keep_out: "Keep-Out", limits: "Vel/Force", vel_force: "Vel/Force", trust: "Trust" };
+      stagesOut = stagesIn.map((st) => ({
+        id: st.id || "stage",
+        label: labelMap[st.id] || st.name || st.label || st.id,
+        ok: st.passed !== undefined ? !!st.passed : (st.ok !== undefined ? !!st.ok : st.status === "PASS"),
+        detail: st.detail || st.code || ""
+      }));
+    } else if (stagesIn && typeof stagesIn === "object") {
+      const keys = [["charter", "Charter"], ["bounds", "Bounds"], ["keep_out", "Keep-Out"], ["vel_force", "Vel/Force"], ["trust", "Trust"]];
+      stagesOut = keys.map(([k, lbl]) => ({
+        id: k,
+        label: lbl,
+        ok: !stagesIn[k] || stagesIn[k].ok !== false,
+        detail: stagesIn[k] ? (stagesIn[k].detail || "") : ""
+      }));
+    }
+
+    const receipt = raw.receipt || raw.receiptPreview || ev.receipt || ev.receiptPreview || {};
+    const hwStatus = (raw.estop && raw.estop.hardwareStatus) || raw.estopState || raw.estop_state || model.estopState;
+    const normHw = hwStatus === "CLOSED" || hwStatus === "OPEN" ? hwStatus : "UNMONITORED";
+    const mode = normalizeMode(raw, ev);
+    const armed = typeof raw.armed === "boolean"
+      ? raw.armed
+      : (typeof ev.armed === "boolean" ? ev.armed : (raw.bridge && typeof raw.bridge.armed === "boolean" ? raw.bridge.armed : Boolean(model.armed)));
+    const softwareHold = Boolean(
+      (raw.estop && raw.estop.softwareHold) ??
+      raw.softwareHold ??
+      raw.software_hold ??
+      (ev && ev.softwareHold) ??
+      false
+    );
+
+    const hitBoxId = segHitBox || (breach && breach.boxId) || (raw.hitBox && (typeof raw.hitBox === "string" ? raw.hitBox : raw.hitBox.id)) || raw.breachedBox || ev.breachedBox || ev.breached_box || null;
+    const hitBoxObj = findKeepOutById(kos, hitBoxId);
+    const explicitSafeZ = Number(segSafeZLift ?? raw.safeZLiftM ?? ev.safeZLiftM);
+    const safeZLiftM = Number.isFinite(explicitSafeZ) && explicitSafeZ > 0
+      ? explicitSafeZ
+      : computeSafeZLift(start, target, ws, hitBoxObj);
+
+    const breachMm = verdict === "DENY" ? Math.abs(breach ? breach.breachDepthMm : marginVal) : 0;
+
+    model = {
+      cellName: raw.cellName || raw.cell_name || model.cellName,
+      goal: raw.goal || ev.goal || (firstSeg && firstSeg.label) || model.goal,
+      trustTier: (raw.trust && raw.trust.level) || raw.trustTier || raw.trustLevel || raw.trust_tier || ev.trustLevel || model.trustTier,
+      mode,
+      armed: softwareHold ? false : armed,
+      softwareHold,
+      estopState: normHw,
+      verdict,
+      start: start.slice(),
+      target: target.slice(),
+      workspace: ws,
+      keepOuts: kos,
+      clearanceMm: Number.isFinite(marginVal) ? marginVal : 0,
+      breachMm: Number.isFinite(breachMm) ? breachMm : 0,
+      breachedBox: hitBoxId,
+      hitBox: hitBoxId,
+      safeZLiftM,
+      entryPoint: (breach && breach.entryPoint) || raw.entryPoint || ev.entryPoint || ev.entry_point || null,
+      exitPoint: (breach && breach.exitPoint) || raw.exitPoint || ev.exitPoint || ev.exit_point || null,
+      reason: raw.reason || ev.reason || ev.summary || (verdict === "ALLOW" ? "Pre-flight cleared" : "Gate denied motion"),
+      checkLatencyUs: Number(raw.checkLatencyUs ?? ev.checkLatencyUs ?? ev.check_latency_us ?? receipt.checkLatencyUs ?? 108),
+      planHash: raw.planHash || ev.planHash || ev.plan_hash || receipt.planHash || fnvHex(JSON.stringify({ start, target }), 64),
+      kid: (raw.charter && raw.charter.kid) || receipt.kid || ev.kid || raw.kid || "ed25519-bench-01",
+      ed25519Signature: (receipt.signature && (typeof receipt.signature === "string" ? receipt.signature : receipt.signature.sig)) || receipt.ed25519Signature || ev.ed25519Signature || ("ed25519:" + fnvHex("sig:" + (raw.planHash || ev.planHash || ""), 96)),
+      stages: stagesOut
+    };
+    executionState = "idle";
+    executionMessage = "";
+    scrubT = 1.0;
+    document.getElementById("scrubRange").value = "100";
+    renderAll();
+  }
+
+  /* ==================== CLEARANCE & PLAIN-ENGLISH HELPERS ==================== */
+  function getOverBoxInfo() {
+    if (model.verdict !== "ALLOW" || !Array.isArray(model.keepOuts)) return null;
+    for (const box of model.keepOuts) {
+      if (isFloorKeepOut(box, model.workspace)) continue;
+      const bMin = box.min_m || box.min;
+      const bMax = box.max_m || box.max;
+      const ov = segmentOverBoxXY(model.start, model.target, bMin, bMax);
+      if (ov && ov.zClearM > 0.005) {
+        return { box, bMin, bMax, ov };
+      }
+    }
+    return null;
+  }
+
+  function buildPlainEnglishDenyNote() {
+    if (model.softwareHold) {
+      return "SW HOLD is latched (0 PL/SIL); clear hold in Workbench";
+    }
+    const hitBoxObj = findKeepOutById(model.keepOuts, model.hitBox || model.breachedBox);
+    if (hitBoxObj) {
+      const bMax = hitBoxObj.max_m || hitBoxObj.max;
+      const depthMm = Math.max(1, Math.round(model.breachMm || Math.abs(model.clearanceMm)));
+      const topMm = Math.round(bMax[2] * 1000);
+      const shortWord = String(hitBoxObj.id || "box").includes("tray") ? "tray" : "zone";
+      return "Hits " + hitBoxObj.id + " by " + depthMm + " mm; " + shortWord + " top is " + topMm + " mm";
+    }
+    const wMin = model.workspace.min_m || model.workspace.min;
+    const wMax = model.workspace.max_m || model.workspace.max;
+    const axes = ["X", "Y", "Z"];
+    for (let i = 0; i < 3; i++) {
+      if (model.target[i] > wMax[i]) {
+        const overMm = Math.round((model.target[i] - wMax[i]) * 1000);
+        return "Exceeds +" + axes[i] + " limit by " + overMm + " mm (max " + Math.round(wMax[i] * 1000) + " mm)";
+      }
+      if (model.target[i] < wMin[i]) {
+        const overMm = Math.round((wMin[i] - model.target[i]) * 1000);
+        return "Exceeds -" + axes[i] + " limit by " + overMm + " mm (min " + Math.round(wMin[i] * 1000) + " mm)";
+      }
+    }
+    return model.reason || "Blocked by pre-flight gate";
+  }
+
+  /* ==================== CANVAS DRAWING ==================== */
+  function getCssVar(name) {
+    return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  }
+
+  function makeHatch(ctx, strokeCol, fillCol, alpha) {
+    const c = document.createElement("canvas");
+    c.width = 8; c.height = 8;
+    const x = c.getContext("2d");
+    x.fillStyle = fillCol;
+    x.fillRect(0, 0, 8, 8);
+    x.strokeStyle = strokeCol;
+    x.globalAlpha = alpha !== undefined ? alpha : 0.42;
+    x.lineWidth = 1;
+    x.beginPath();
+    x.moveTo(-2, 8); x.lineTo(8, -2);
+    x.moveTo(0, 10); x.lineTo(10, 0);
+    x.stroke();
+    return ctx.createPattern(c, "repeat");
+  }
+
+  function drawPillLabel(ctx, text, cx, cy, textCol, bgCol, borderCol, canvasW, canvasH, alignLeft) {
+    ctx.save();
+    ctx.font = '600 9.5px "JetBrains Mono", ui-monospace, monospace';
+    const tw = Math.ceil(ctx.measureText(text).width);
+    const pw = tw + 8;
+    const ph = 14;
+    let x = alignLeft ? cx : (cx - pw * 0.5);
+    let y = cy - ph * 0.5;
+    x = Math.max(4, Math.min(canvasW - pw - 4, x));
+    y = Math.max(4, Math.min(canvasH - ph - 4, y));
+
+    ctx.fillStyle = bgCol;
+    ctx.beginPath();
+    ctx.roundRect ? ctx.roundRect(x, y, pw, ph, 3) : ctx.rect(x, y, pw, ph);
+    ctx.fill();
+    if (borderCol) {
+      ctx.strokeStyle = borderCol;
+      ctx.lineWidth = 0.8;
+      ctx.stroke();
+    }
+    ctx.fillStyle = textCol;
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, x + 4, y + ph * 0.5 + 0.5);
+    ctx.restore();
+  }
+
+  function drawPlane(canvasId, plane, overInfo) {
+    const canvas = document.getElementById(canvasId);
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(150, Math.floor(rect.width));
+    const h = Math.max(110, Math.floor(rect.height));
+    const dpr = window.devicePixelRatio || 1;
+    if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+      canvas.width = Math.floor(w * dpr);
+      canvas.height = Math.floor(h * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const wsMin = model.workspace.min_m || model.workspace.min;
+    const wsMax = model.workspace.max_m || model.workspace.max;
+    const uIdx = 0;
+    const vIdx = plane === "XY" ? 1 : 2;
+
+    let uMin = Math.min(wsMin[uIdx], model.start[uIdx], model.target[uIdx], -0.05);
+    let uMax = Math.max(wsMax[uIdx], model.start[uIdx], model.target[uIdx], 0.25);
+    let vMin = Math.min(wsMin[vIdx], model.start[vIdx], model.target[vIdx], plane === "XY" ? -0.25 : -0.02);
+    let vMax = Math.max(wsMax[vIdx], model.start[vIdx], model.target[vIdx], plane === "XY" ? 0.25 : 0.35);
+
+    const padM = Math.max(uMax - uMin, vMax - vMin) * 0.08;
+    uMin -= padM; uMax += padM; vMin -= padM; vMax += padM;
+
+    const padPx = 14;
+    const scale = Math.min((w - padPx * 2) / (uMax - uMin), (h - padPx * 2) / (vMax - vMin));
+    const ox = (w - (uMax - uMin) * scale) * 0.5 - uMin * scale;
+    const oy = (h + (vMax - vMin) * scale) * 0.5 + vMin * scale;
+    const toPx = (u, v) => [ox + u * scale, oy - v * scale];
+
+    const bg = getCssVar("--canvas-bg");
+    const pillBg = getCssVar("--canvas-pill-bg");
+    const gridCol = getCssVar("--grid-line");
+    const axisCol = getCssVar("--grid-axis");
+    const tickCol = getCssVar("--canvas-tick");
+    const cL0 = getCssVar("--c-l0");
+    const cAllow = getCssVar("--c-allow");
+    const cDeny = getCssVar("--c-deny");
+    const cKeepFill = getCssVar("--canvas-keepout");
+    const cKeepSoft = getCssVar("--canvas-keepout-soft");
+    const cKeepStroke = getCssVar("--canvas-keepout-stroke");
+    const cLink = getCssVar("--canvas-arm-link");
+    const cJoint = getCssVar("--canvas-arm-joint");
+    const cPedestal = getCssVar("--canvas-pedestal");
+
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    // 50 mm metric grid
+    ctx.strokeStyle = gridCol;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let u = Math.floor(uMin / 0.05) * 0.05; u <= uMax; u += 0.05) {
+      const [px] = toPx(u, 0);
+      ctx.moveTo(Math.round(px) + 0.5, 0); ctx.lineTo(Math.round(px) + 0.5, h);
+    }
+    for (let v = Math.floor(vMin / 0.05) * 0.05; v <= vMax; v += 0.05) {
+      const [, py] = toPx(0, v);
+      ctx.moveTo(0, Math.round(py) + 0.5); ctx.lineTo(w, Math.round(py) + 0.5);
+    }
+    ctx.stroke();
+
+    // Subtle 100 mm axis ticks
+    ctx.save();
+    ctx.fillStyle = tickCol;
+    ctx.font = '8.5px "JetBrains Mono", ui-monospace, monospace';
+    ctx.textBaseline = "bottom";
+    for (let u = Math.ceil(uMin / 0.1) * 0.1; u <= uMax - 0.01; u += 0.1) {
+      const ru = Math.round(u * 1000);
+      if (Math.abs(ru) > 400) continue;
+      const [px] = toPx(u, 0);
+      if (px > 18 && px < w - 18) {
+        ctx.fillText(String(ru), px - 7, h - 2);
+      }
+    }
+    ctx.textBaseline = "middle";
+    for (let v = Math.ceil(vMin / 0.1) * 0.1; v <= vMax - 0.01; v += 0.1) {
+      const rv = Math.round(v * 1000);
+      if (rv === 0 && plane === "XY") continue;
+      const [, py] = toPx(0, v);
+      if (py > 10 && py < h - 12) {
+        ctx.fillText(String(rv), 3, py);
+      }
+    }
+    ctx.restore();
+
+    // Origin axes
+    const [ax, ay] = toPx(0, 0);
+    ctx.strokeStyle = axisCol;
+    ctx.beginPath();
+    ctx.moveTo(ax, 0); ctx.lineTo(ax, h);
+    ctx.moveTo(0, ay); ctx.lineTo(w, ay);
+    ctx.stroke();
+
+    // Dashed workspace envelope
+    const [wx0, wy1] = toPx(wsMin[uIdx], wsMin[vIdx]);
+    const [wx1, wy0] = toPx(wsMax[uIdx], wsMax[vIdx]);
+    ctx.save();
+    ctx.strokeStyle = cL0;
+    ctx.globalAlpha = 0.85;
+    ctx.lineWidth = 1.2;
+    ctx.setLineDash([4, 3]);
+    ctx.strokeRect(wx0, wy0, wx1 - wx0, wy1 - wy0);
+    ctx.restore();
+
+    // Keep-outs (filter floor in XY; softer dashed opacity in XY when path clears above)
+    const hatchSolid = makeHatch(ctx, cKeepStroke, cKeepFill, 0.40);
+    const hatchSoft = makeHatch(ctx, cKeepStroke, cKeepSoft, 0.20);
+    for (const box of model.keepOuts) {
+      const floorBox = isFloorKeepOut(box, model.workspace);
+      if (plane === "XY" && floorBox) continue;
+      const bMin = box.min_m || box.min;
+      const bMax = box.max_m || box.max;
+      const [bx0, by1] = toPx(bMin[uIdx], bMin[vIdx]);
+      const [bx1, by0] = toPx(bMax[uIdx], bMax[vIdx]);
+      const bw = bx1 - bx0;
+      const bh = by1 - by0;
+      const clearedBelow = plane === "XY" && overInfo && overInfo.box === box;
+
+      ctx.save();
+      if (clearedBelow) {
+        ctx.globalAlpha = 0.55;
+        ctx.fillStyle = hatchSoft;
+        ctx.fillRect(bx0, by0, bw, bh);
+        ctx.strokeStyle = cKeepStroke;
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 3]);
+        ctx.strokeRect(bx0, by0, bw, bh);
+      } else {
+        ctx.fillStyle = floorBox ? cKeepSoft : hatchSolid;
+        ctx.fillRect(bx0, by0, bw, bh);
+        ctx.strokeStyle = cKeepStroke;
+        ctx.globalAlpha = floorBox ? 0.55 : 0.95;
+        ctx.lineWidth = floorBox ? 1 : 1.2;
+        ctx.strokeRect(bx0, by0, bw, bh);
+      }
+      ctx.restore();
+
+      // Pill-backed keep-out label (never overflows box or canvas)
+      if (!floorBox && bw > 14 && bh > 10) {
+        const lbl = box.id || "keepout";
+        const labelX = bx0 + bw * 0.5;
+        const labelY = clearedBelow ? (by1 + 9) : (by0 + Math.min(bh * 0.5, 11));
+        drawPillLabel(
+          ctx,
+          clearedBelow ? (lbl + " (below)") : lbl,
+          labelX,
+          labelY,
+          clearedBelow ? tickCol : cKeepStroke,
+          pillBg,
+          clearedBelow ? axisCol : "rgba(224, 82, 87, 0.35)",
+          w,
+          h,
+          false
+        );
+      } else if (floorBox && plane === "XZ") {
+        drawPillLabel(ctx, "floor", bx0 + 22, by0 + bh * 0.5, tickCol, pillBg, null, w, h, false);
+      }
+    }
+
+    // Swept path corridor
+    const pCol = model.verdict === "ALLOW" ? cAllow : cDeny;
+    const [sx, sy] = toPx(model.start[uIdx], model.start[vIdx]);
+    const [tx, ty] = toPx(model.target[uIdx], model.target[vIdx]);
+
+    ctx.save();
+    ctx.strokeStyle = pCol;
+    ctx.globalAlpha = 0.22;
+    ctx.lineWidth = 10;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(sx, sy); ctx.lineTo(tx, ty);
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.save();
+    ctx.strokeStyle = pCol;
+    ctx.lineWidth = 2;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(sx, sy); ctx.lineTo(tx, ty);
+    ctx.stroke();
+    ctx.restore();
+
+    // XZ Vertical Dashed Green Z-Clearance Callout when clearing above parts_tray
+    if (plane === "XZ" && overInfo) {
+      const xDim = overInfo.ov.xMid;
+      const zBot = overInfo.bMax[2];
+      const zTop = overInfo.ov.zMid;
+      const [dxPx, dyBot] = toPx(xDim, zBot);
+      const [, dyTop] = toPx(xDim, zTop);
+      const zClrMm = Math.round(overInfo.ov.zClearM * 1000);
+
+      ctx.save();
+      ctx.strokeStyle = cAllow;
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([3, 2]);
+      ctx.beginPath();
+      ctx.moveTo(dxPx, dyBot - 1);
+      ctx.lineTo(dxPx, dyTop + 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      // End ticks
+      ctx.beginPath();
+      ctx.moveTo(dxPx - 3.5, dyBot - 1); ctx.lineTo(dxPx + 3.5, dyBot - 1);
+      ctx.moveTo(dxPx - 3.5, dyTop + 2); ctx.lineTo(dxPx + 3.5, dyTop + 2);
+      ctx.stroke();
+      ctx.restore();
+
+      const shortName = String(overInfo.box.id || "box").includes("tray") ? "tray" : overInfo.box.id;
+      const calloutLabel = "+" + zClrMm + " mm above " + shortName;
+      drawPillLabel(ctx, calloutLabel, dxPx, (dyBot + dyTop) * 0.5, cAllow, pillBg, "rgba(52, 211, 153, 0.40)", w, h, false);
+    }
+
+    // Breach intersection cross
+    if (model.verdict === "DENY" && model.entryPoint) {
+      const [ix, iy] = toPx(model.entryPoint[uIdx], model.entryPoint[vIdx]);
+      ctx.strokeStyle = cDeny;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(ix - 5, iy - 5); ctx.lineTo(ix + 5, iy + 5);
+      ctx.moveTo(ix + 5, iy - 5); ctx.lineTo(ix - 5, iy + 5);
+      ctx.stroke();
+    }
+
+    // Real 2-link IK arm & grounded XZ pedestal at scrubT
+    const cur = [
+      model.start[0] + (model.target[0] - model.start[0]) * scrubT,
+      model.start[1] + (model.target[1] - model.start[1]) * scrubT,
+      model.start[2] + (model.target[2] - model.start[2]) * scrubT
+    ];
+    const ik = solve2LinkArm(cur);
+
+    if (plane === "XY") {
+      const [bx, by] = toPx(0, 0);
+      const [ex, ey] = toPx(ik.elbow[0], ik.elbow[1]);
+      const [cx, cy] = toPx(cur[0], cur[1]);
+
+      // Base mount ring
+      ctx.fillStyle = cPedestal;
+      ctx.strokeStyle = cLink;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.arc(bx, by, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // 2-Link projection
+      ctx.strokeStyle = cLink;
+      ctx.lineWidth = 2.8;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.beginPath();
+      ctx.moveTo(bx, by);
+      ctx.lineTo(ex, ey);
+      ctx.lineTo(cx, cy);
+      ctx.stroke();
+
+      // Elbow joint
+      ctx.fillStyle = cJoint;
+      ctx.beginPath();
+      ctx.arc(ex, ey, 2.8, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      const [px0, py0] = toPx(0, 0);
+      const [flL] = toPx(-0.028, 0);
+      const [flR] = toPx(0.028, 0);
+      const [bx, by] = toPx(ik.shoulder[0], ik.shoulder[2]);
+      const [ex, ey] = toPx(ik.elbow[0], ik.elbow[2]);
+      const [cx, cy] = toPx(cur[0], cur[2]);
+
+      // Grounded base flange + pedestal column
+      ctx.strokeStyle = cPedestal;
+      ctx.lineWidth = 3;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(flL, py0); ctx.lineTo(flR, py0);
+      ctx.stroke();
+
+      ctx.lineWidth = 5.5;
+      ctx.beginPath();
+      ctx.moveTo(px0, py0); ctx.lineTo(bx, by);
+      ctx.stroke();
+
+      // 2-Link IK arm
+      ctx.strokeStyle = cLink;
+      ctx.lineWidth = 2.8;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.beginPath();
+      ctx.moveTo(bx, by);
+      ctx.lineTo(ex, ey);
+      ctx.lineTo(cx, cy);
+      ctx.stroke();
+
+      // Shoulder & elbow joints
+      ctx.fillStyle = cJoint;
+      ctx.beginPath(); ctx.arc(bx, by, 3, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(ex, ey, 2.8, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // Start, target & scrubbed TCP markers
+    const [cx, cy] = toPx(cur[uIdx], cur[vIdx]);
+    ctx.fillStyle = axisCol;
+    ctx.beginPath(); ctx.arc(sx, sy, 3, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = pCol;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.arc(tx, ty, 4.6, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = pCol;
+    ctx.beginPath(); ctx.arc(cx, cy, 3.8, 0, Math.PI * 2); ctx.fill();
+  }
+
+  function renderCanvases() {
+    const overInfo = getOverBoxInfo();
+    drawPlane("canvasXY", "XY", overInfo);
+    drawPlane("canvasXZ", "XZ", overInfo);
+    const cur = [
+      model.start[0] + (model.target[0] - model.start[0]) * scrubT,
+      model.start[1] + (model.target[1] - model.start[1]) * scrubT,
+      model.start[2] + (model.target[2] - model.start[2]) * scrubT
+    ];
+    document.getElementById("scrubReadout").textContent =
+      "t=" + scrubT.toFixed(2) + " · (" + cur.map((n) => Math.round(n * 1000)).join(", ") + ") mm";
+  }
+
+  /* ==================== UI RENDERING ==================== */
+  function escapeHtml(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  function renderExecutionTargetPill() {
+    const el = document.getElementById("targetPill");
+    if (!el) return;
+    if (model.mode === "live_bridge" && model.armed) {
+      el.className = "badge live-armed";
+      el.innerHTML = '<span class="pill-dot"></span><span>LIVE · ARMED</span>';
+    } else if (model.mode === "live_bridge") {
+      el.className = "badge live-disarmed";
+      el.innerHTML = '<span class="pill-dot"></span><span>LIVE · DISARMED</span>';
+    } else {
+      el.className = "badge sim";
+      el.innerHTML = '<span class="pill-dot"></span><span>SIM ONLY</span>';
+    }
+  }
+
+  function renderAll() {
+    document.getElementById("goalTitle").textContent = model.goal;
+    document.getElementById("goalCoords").textContent =
+      "(" + model.target.map((n) => Math.round(n * 1000)).join(", ") + ") mm";
+
+    renderExecutionTargetPill();
+
+    const tp = document.getElementById("trustPill");
+    const tCls = model.trustTier === "L1_ATOMIC" ? "l1" : (model.trustTier.startsWith("L2") || model.trustTier.startsWith("L3") ? "l2" : "l0");
+    tp.className = "badge " + tCls;
+    tp.textContent = model.trustTier.replace("_", " · ");
+
+    const vp = document.getElementById("verdictPill");
+    const isAllow = model.verdict === "ALLOW";
+    vp.className = "badge " + (isAllow ? "allow" : "deny");
+    vp.textContent = isAllow ? "✓ ALLOW" : "✕ DENY";
+
+    const overInfo = getOverBoxInfo();
+    const cXY = document.getElementById("calloutXY");
+    const cXZ = document.getElementById("calloutXZ");
+    cXY.className = "ortho-cap-stat " + (isAllow ? "allow" : "deny");
+    cXZ.className = "ortho-cap-stat " + (isAllow ? "allow" : "deny");
+    if (isAllow) {
+      cXY.textContent = "+" + model.clearanceMm.toFixed(1) + " mm clear";
+      cXZ.textContent = overInfo ? ("+" + Math.round(overInfo.ov.zClearM * 1000) + " mm Z-clr") : "SWEPT CLEAR";
+    } else {
+      cXY.textContent = "-" + model.breachMm.toFixed(1) + " mm breach";
+      cXZ.textContent = (model.hitBox || model.breachedBox) ? ("HIT: " + (model.hitBox || model.breachedBox)) : "OUT OF BOUNDS";
+    }
+
+    // Calm borderless inline stage checks on ALLOW; red bordered pill strictly on failed stage
+    const sRow = document.getElementById("stagesRow");
+    const stageHtml = model.stages.map((st, idx) => {
+      const sep = idx > 0 ? '<span class="stage-sep" aria-hidden="true">·</span>' : "";
+      if (st.ok) {
+        return sep + '<span class="stage-ok" title="' + escapeHtml(st.detail) + '"><span class="chk">✓</span> ' + escapeHtml(st.label) + '</span>';
+      }
+      return sep + '<span class="stage-fail" title="' + escapeHtml(st.detail) + '">✕ ' + escapeHtml(st.label) + '</span>';
+    }).join("");
+
+    const noteText = isAllow
+      ? ("+" + model.clearanceMm.toFixed(1) + " mm min margin")
+      : buildPlainEnglishDenyNote();
+    sRow.innerHTML =
+      '<div class="stages-inline">' + stageHtml + '</div>' +
+      '<span class="breach-note mono ' + (isAllow ? "" : "deny") + '">' + escapeHtml(noteText) + '</span>';
+
+    // Receipt preview
+    const shortHash = model.planHash.slice(0, 10) + "..." + model.planHash.slice(-6);
+    document.getElementById("receiptSummary").textContent =
+      "Ed25519 · planHash " + shortHash + " · " + model.checkLatencyUs + " µs · " + model.kid;
+    document.getElementById("receiptPre").textContent = JSON.stringify({
+      cell: model.cellName,
+      mode: model.mode,
+      armed: model.armed,
+      softwareHold: model.softwareHold,
+      verdict: model.verdict,
+      trustTier: model.trustTier,
+      planHash: model.planHash,
+      clearanceMm: model.clearanceMm,
+      breachedBox: model.breachedBox,
+      safeZLiftM: model.safeZLiftM,
+      checkLatencyUs: model.checkLatencyUs,
+      kid: model.kid,
+      ed25519Signature: model.ed25519Signature
+    }, null, 2);
+
+    // Hardware E-stop mini status (read-only)
+    const em = document.getElementById("estopMini");
+    em.setAttribute("data-hw", model.estopState);
+    em.textContent = "ISO 13850 E-STOP: " + model.estopState;
+
+    // Execution result banner
+    const resEl = document.getElementById("execResult");
+    resEl.classList.remove("visible", "cancelled");
+    const resBadge = document.getElementById("execResultBadge");
+    resBadge.className = "badge allow";
+    if (executionState === "executed") {
+      resEl.classList.add("visible");
+      document.getElementById("execResultText").textContent =
+        executionMessage || ("✓ Executed · TCP (" + model.target.map((n) => (n * 1000).toFixed(0)).join(", ") + ") mm · plan " + model.planHash.slice(0, 8));
+      resBadge.textContent = model.mode === "live_bridge" && model.armed ? "LIVE DONE" : "SIM DONE";
+    } else if (executionState === "dry_run") {
+      resEl.classList.add("visible");
+      document.getElementById("execResultText").textContent =
+        executionMessage || ("✓ Dry-run verified (0% motors) · +" + model.clearanceMm.toFixed(1) + " mm clear");
+      resBadge.textContent = "DRY-RUN";
+    } else if (executionState === "denied") {
+      resEl.classList.add("visible", "cancelled");
+      document.getElementById("execResultText").textContent =
+        executionMessage || "Execution blocked by gate. Check trust tier and software hold.";
+      resBadge.className = "badge deny";
+      resBadge.textContent = "BLOCKED";
+    } else if (executionState === "cancelled") {
+      resEl.classList.add("visible", "cancelled");
+      document.getElementById("execResultText").textContent = "Motion proposal cancelled by operator.";
+      resBadge.className = "badge";
+      resBadge.textContent = "CANCELLED";
+    }
+
+    renderActions();
+    renderCanvases();
+  }
+
+  function renderActions() {
+    if (activeHoldCleanup) {
+      activeHoldCleanup();
+      activeHoldCleanup = null;
+    }
+    const bar = document.getElementById("actionBar");
+    bar.innerHTML = "";
+
+    const left = document.createElement("div");
+    left.className = "action-left";
+    const right = document.createElement("div");
+    right.className = "action-right";
+
+    if (model.verdict === "ALLOW") {
+      const done = executionState === "executed" || executionState === "dry_run" || executionState === "cancelled";
+
+      const btnCancel = document.createElement("button");
+      btnCancel.type = "button";
+      btnCancel.className = "btn";
+      btnCancel.textContent = "Cancel";
+      btnCancel.disabled = done;
+      btnCancel.addEventListener("click", () => {
+        executionState = "cancelled";
+        bridge.updateModelContext({ event: "motion_cancelled", planHash: model.planHash });
+        renderAll();
+      });
+
+      const runDryRun = async (triggerBtn) => {
+        if (triggerBtn) triggerBtn.disabled = true;
+        await bridge.callTool("app_execute_motion", {
+          planHash: model.planHash,
+          dry_run: true,
+          humanConfirmed: true,
+          estopVerified: true
+        });
+        executionState = "dry_run";
+        executionMessage = "";
+        startReplay();
+        renderAll();
+      };
+
+      const tierShort = model.trustTier.startsWith("L3") ? "L3" : (model.trustTier.startsWith("L2") ? "L2" : "L1");
+
+      // Dynamic safety-first CTA gating
+      if (model.softwareHold) {
+        const lockedBtn = document.createElement("button");
+        lockedBtn.type = "button";
+        lockedBtn.className = "btn btn-locked-hold";
+        lockedBtn.disabled = true;
+        lockedBtn.innerHTML = ICON_LOCK + "<span>SW HOLD Latched</span>";
+
+        const btnWb = document.createElement("button");
+        btnWb.type = "button";
+        btnWb.className = "btn btn-accent";
+        btnWb.textContent = "Open Workbench";
+        btnWb.addEventListener("click", async () => {
+          btnWb.disabled = true;
+          btnWb.textContent = "Opening Workbench...";
+          await bridge.callTool("open_workbench", { tab: "cell" });
+          btnWb.textContent = "Open Workbench";
+          btnWb.disabled = false;
+        });
+
+        left.appendChild(btnCancel);
+        left.appendChild(lockedBtn);
+        right.appendChild(btnWb);
+      } else if (model.trustTier === "L0_OBSERVE") {
+        const btnDry = document.createElement("button");
+        btnDry.type = "button";
+        btnDry.className = "btn";
+        btnDry.textContent = "Run Sim Dry-Run";
+        btnDry.disabled = done;
+        btnDry.addEventListener("click", () => runDryRun(btnDry));
+
+        const btnPromote = document.createElement("button");
+        btnPromote.type = "button";
+        btnPromote.className = "btn btn-solid-teal";
+        btnPromote.textContent = "Promote to L1 in Workbench";
+        btnPromote.addEventListener("click", async () => {
+          btnPromote.disabled = true;
+          btnPromote.textContent = "Opening Workbench...";
+          await bridge.callTool("open_workbench", { tab: "cell" });
+          btnPromote.textContent = "Promote to L1 in Workbench";
+          btnPromote.disabled = false;
+        });
+
+        left.appendChild(btnCancel);
+        left.appendChild(btnDry);
+        right.appendChild(btnPromote);
+      } else if (model.mode === "live_bridge" && !model.armed) {
+        const btnArmWb = document.createElement("button");
+        btnArmWb.type = "button";
+        btnArmWb.className = "btn";
+        btnArmWb.textContent = "Open Workbench to Arm";
+        btnArmWb.addEventListener("click", async () => {
+          btnArmWb.disabled = true;
+          btnArmWb.textContent = "Opening Workbench...";
+          await bridge.callTool("open_workbench", { tab: "cell" });
+          btnArmWb.textContent = "Open Workbench to Arm";
+          btnArmWb.disabled = false;
+        });
+
+        const holdLabel = "Hold 0.6s · Dry-Run (Disarmed)";
+        const holdBtn = document.createElement("button");
+        holdBtn.type = "button";
+        holdBtn.className = "btn btn-hold hold-disarmed";
+        holdBtn.disabled = done;
+        holdBtn.innerHTML = '<span class="hold-fill"></span><span class="hold-text">' + holdLabel + '</span>';
+        activeHoldCleanup = wireHoldToExecute(holdBtn, { idleLabel: holdLabel, dryRun: true });
+
+        left.appendChild(btnCancel);
+        left.appendChild(btnArmWb);
+        right.appendChild(holdBtn);
+      } else if (model.mode === "live_bridge" && model.armed) {
+        const btnDry = document.createElement("button");
+        btnDry.type = "button";
+        btnDry.className = "btn";
+        btnDry.textContent = "Dry-Run";
+        btnDry.disabled = done;
+        btnDry.addEventListener("click", () => runDryRun(btnDry));
+
+        const holdLabel = "Hold 0.6s · MOVE LIVE ROBOT (" + tierShort + ")";
+        const holdBtn = document.createElement("button");
+        holdBtn.type = "button";
+        holdBtn.className = "btn btn-hold hold-live";
+        holdBtn.disabled = done;
+        holdBtn.innerHTML = '<span class="hold-fill"></span><span class="hold-text">' + holdLabel + '</span>';
+        activeHoldCleanup = wireHoldToExecute(holdBtn, { idleLabel: holdLabel, dryRun: false });
+
+        left.appendChild(btnCancel);
+        left.appendChild(btnDry);
+        right.appendChild(holdBtn);
+      } else {
+        // Sim mode in L1+
+        const btnDry = document.createElement("button");
+        btnDry.type = "button";
+        btnDry.className = "btn";
+        btnDry.textContent = "Dry-Run";
+        btnDry.disabled = done;
+        btnDry.addEventListener("click", () => runDryRun(btnDry));
+
+        const holdLabel = "Hold 0.6s · Simulate " + tierShort + " (No Motors)";
+        const holdBtn = document.createElement("button");
+        holdBtn.type = "button";
+        holdBtn.className = "btn btn-hold hold-sim";
+        holdBtn.disabled = done;
+        holdBtn.innerHTML = '<span class="hold-fill"></span><span class="hold-text">' + holdLabel + '</span>';
+        activeHoldCleanup = wireHoldToExecute(holdBtn, { idleLabel: holdLabel, dryRun: false });
+
+        left.appendChild(btnCancel);
+        left.appendChild(btnDry);
+        right.appendChild(holdBtn);
+      }
+    } else {
+      // DENY: Execute CTA is completely absent from DOM
+      const hitBoxObj = findKeepOutById(model.keepOuts, model.hitBox || model.breachedBox);
+      if (hitBoxObj && Number.isFinite(model.safeZLiftM)) {
+        const btnLift = document.createElement("button");
+        btnLift.type = "button";
+        btnLift.className = "btn btn-solid-teal";
+        const liftDefaultHtml = ICON_LIFT + "<span>Preview Safe Z-Lift</span>";
+        btnLift.innerHTML = liftDefaultHtml;
+        btnLift.addEventListener("click", async () => {
+          btnLift.disabled = true;
+          btnLift.textContent = "Computing Z-Lift...";
+          const safeTarget = [model.target[0], model.target[1], model.safeZLiftM];
+          const res = await bridge.callTool("app_preview_motion", {
+            goal: "Safe Z-lift over " + hitBoxObj.id,
+            start: model.start.slice(),
+            target: safeTarget
+          });
+          btnLift.innerHTML = liftDefaultHtml;
+          btnLift.disabled = false;
+          if (res && typeof res === "object") {
+            normalizePayload(res);
+          }
+        });
+        right.appendChild(btnLift);
+      }
+
+      const btnReplan = document.createElement("button");
+      btnReplan.type = "button";
+      btnReplan.className = "btn btn-accent";
+      btnReplan.textContent = "Ask Agent to Replan Clear Path";
+      btnReplan.addEventListener("click", async () => {
+        btnReplan.disabled = true;
+        const msg = "Motion plan " + model.planHash.slice(0, 10) + " was DENIED (" + buildPlainEnglishDenyNote() + "). Please replan a clear multi-waypoint path around '" + (model.hitBox || model.breachedBox || "workspace boundary") + "' to reach (" + model.target.map((n) => Math.round(n * 1000)).join(", ") + ") mm.";
+        const ok = await bridge.sendMessage(msg);
+        btnReplan.textContent = ok ? "✓ Replan Requested" : "✓ Prompt Queued";
+        setTimeout(() => {
+          if (btnReplan.isConnected) {
+            btnReplan.textContent = "Ask Agent to Replan Clear Path";
+            btnReplan.disabled = false;
+          }
+        }, 1800);
+      });
+
+      const btnBounds = document.createElement("button");
+      btnBounds.type = "button";
+      btnBounds.className = "btn";
+      btnBounds.textContent = "Open Bounds Editor";
+      btnBounds.addEventListener("click", async () => {
+        btnBounds.disabled = true;
+        btnBounds.textContent = "Opening Bounds...";
+        await bridge.callTool("open_workbench", { tab: "bounds" });
+        btnBounds.textContent = "Open Bounds Editor";
+        btnBounds.disabled = false;
+      });
+
+      left.appendChild(btnReplan);
+      left.appendChild(btnBounds);
+    }
+
+    bar.appendChild(left);
+    bar.appendChild(right);
+  }
+
+  function wireHoldToExecute(btn, opts) {
+    const fill = btn.querySelector(".hold-fill");
+    const txt = btn.querySelector(".hold-text");
+    const idleLabel = opts.idleLabel;
+    const isDryRun = Boolean(opts.dryRun);
+    const HOLD_MS = 600;
+    const MOVE_TOLERANCE_PX = 24;
+
+    let raf = 0;
+    let t0 = 0;
+    let active = false;
+    let pointerId = null;
+    let startX = 0;
+    let startY = 0;
+
+    const releaseCapture = () => {
+      if (pointerId !== null) {
+        try {
+          if (btn.hasPointerCapture && btn.hasPointerCapture(pointerId)) {
+            btn.releasePointerCapture(pointerId);
+          }
+        } catch (_e) {}
+        pointerId = null;
+      }
+    };
+
+    const cancel = () => {
+      if (!active) return;
+      active = false;
+      cancelAnimationFrame(raf);
+      raf = 0;
+      releaseCapture();
+      fill.style.width = "0%";
+      txt.textContent = idleLabel;
+    };
+
+    const finish = async () => {
+      active = false;
+      cancelAnimationFrame(raf);
+      raf = 0;
+      releaseCapture();
+      btn.disabled = true;
+      fill.style.width = "100%";
+      txt.textContent = isDryRun ? "Running Dry-Run..." : "Executing...";
+      if (navigator.vibrate) {
+        try { navigator.vibrate([20, 30, 20]); } catch (_e) {}
+      }
+
+      const res = await bridge.callTool("app_execute_motion", {
+        planHash: model.planHash,
+        dry_run: isDryRun,
+        humanConfirmed: true,
+        estopVerified: true,
+        hold_ms: HOLD_MS
+      });
+
+      if (res && res.executed === false) {
+        const codes = Array.isArray(res.denyCodes) && res.denyCodes.length ? res.denyCodes.join(", ") : "GATE_DENY";
+        executionState = "denied";
+        executionMessage = "Execution blocked (" + codes + "). Promote to L1_ATOMIC and clear SW HOLD to actuate.";
+        renderAll();
+        return;
+      }
+
+      executionState = isDryRun ? "dry_run" : "executed";
+      executionMessage = "";
+      startReplay();
+      bridge.updateModelContext({
+        event: isDryRun ? "motion_dry_run" : "motion_executed",
+        planHash: model.planHash,
+        targetMm: model.target.map((n) => Math.round(n * 1000))
+      });
+      renderAll();
+    };
+
+    const tick = (now) => {
+      if (!active) return;
+      const elapsed = now - t0;
+      const pct = Math.min(100, (elapsed / HOLD_MS) * 100);
+      fill.style.width = pct + "%";
+      txt.textContent = "Holding " + Math.max(0, (HOLD_MS - elapsed) / 1000).toFixed(1) + "s...";
+      if (elapsed >= HOLD_MS) {
+        finish();
+      } else {
+        raf = requestAnimationFrame(tick);
+      }
+    };
+
+    const beginPointer = (e) => {
+      if (btn.disabled || active) return;
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      e.preventDefault();
+      active = true;
+      t0 = performance.now();
+      pointerId = e.pointerId;
+      startX = e.clientX;
+      startY = e.clientY;
+      try { btn.setPointerCapture(e.pointerId); } catch (_err) {}
+      if (navigator.vibrate) {
+        try { navigator.vibrate(12); } catch (_err) {}
+      }
+      raf = requestAnimationFrame(tick);
+    };
+
+    const movePointer = (e) => {
+      if (!active || e.pointerId !== pointerId) return;
+      if (Math.hypot(e.clientX - startX, e.clientY - startY) > MOVE_TOLERANCE_PX) {
+        cancel();
+      }
+    };
+
+    const endPointer = (e) => {
+      if (!active) return;
+      if (pointerId === null || e.pointerId === pointerId) cancel();
+    };
+
+    const onVisibility = () => {
+      if (document.hidden) cancel();
+    };
+
+    const preventNative = (e) => e.preventDefault();
+
+    btn.addEventListener("pointerdown", beginPointer);
+    btn.addEventListener("pointermove", movePointer);
+    btn.addEventListener("pointerup", endPointer);
+    btn.addEventListener("pointercancel", endPointer);
+    btn.addEventListener("lostpointercapture", cancel);
+    btn.addEventListener("contextmenu", preventNative);
+    btn.addEventListener("selectstart", preventNative);
+    btn.addEventListener("keydown", (e) => {
+      if ((e.key === " " || e.key === "Enter") && !e.repeat && !btn.disabled && !active) {
+        e.preventDefault();
+        active = true;
+        t0 = performance.now();
+        if (navigator.vibrate) {
+          try { navigator.vibrate(12); } catch (_err) {}
+        }
+        raf = requestAnimationFrame(tick);
+      }
+    });
+    btn.addEventListener("keyup", (e) => {
+      if (e.key === " " || e.key === "Enter") cancel();
+    });
+    window.addEventListener("blur", cancel);
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      cancel();
+      window.removeEventListener("blur", cancel);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }
+
+  /* ==================== REPLAY ANIMATION ==================== */
+  function startReplay() {
+    cancelAnimationFrame(playRaf);
+    playing = true;
+    scrubT = 0;
+    setReplayButton(true);
+    const t0 = performance.now();
+    const dur = 1100;
+    const step = (now) => {
+      if (!playing) return;
+      scrubT = Math.min(1, (now - t0) / dur);
+      document.getElementById("scrubRange").value = String(Math.round(scrubT * 100));
+      renderCanvases();
+      if (scrubT < 1) {
+        playRaf = requestAnimationFrame(step);
+      } else {
+        playing = false;
+        setReplayButton(false);
+      }
+    };
+    playRaf = requestAnimationFrame(step);
+  }
+
+  /* ==================== BRIDGE & EVENTS ==================== */
+  const bridge = new McpAppBridge("graft-robotics-motion-approval", {
+    onStandalone: () => {
+      if (!bridge.isEmbedded) {
+        document.getElementById("standaloneBar").classList.add("visible");
+      }
+      renderAll();
+    },
+    onInitialized: () => {
+      document.getElementById("standaloneBar").classList.remove("visible");
+      renderAll();
+    },
+    onHostContextChanged: () => {
+      renderCanvases();
+    },
+    onToolInput: (p) => normalizePayload(p.arguments || p),
+    onToolResult: (sc) => normalizePayload(sc),
+    localToolFallback: (name, args) => {
+      if (name === "app_execute_motion") {
+        if (!args.dry_run && (model.softwareHold || model.trustTier === "L0_OBSERVE")) {
+          return {
+            ok: false,
+            executed: false,
+            denyCodes: [model.softwareHold ? "SOFTWARE_HOLD_ACTIVE" : "L0_OBSERVE_ONLY"]
+          };
+        }
+        return { ok: true, executed: true, dry_run: !!args.dry_run, planHash: model.planHash, final_tcp: model.target };
+      }
+      if (name === "app_preview_motion") {
+        const s = Array.isArray(args.start) ? args.start : model.start;
+        const t = Array.isArray(args.target) ? args.target : model.target;
+        return buildLocalEvaluation(args.goal || "Safe Z-lift preview", s, t, model.workspace, model.keepOuts, {
+          cellName: model.cellName,
+          trustTier: model.trustTier,
+          mode: model.mode,
+          armed: model.armed,
+          softwareHold: model.softwareHold,
+          estopState: model.estopState
+        });
+      }
+      return { ok: true };
+    }
+  });
+
+  document.getElementById("btnReplay").addEventListener("click", () => {
+    if (playing) {
+      playing = false;
+      cancelAnimationFrame(playRaf);
+      setReplayButton(false);
+    } else {
+      startReplay();
+    }
+  });
+
+  document.getElementById("scrubRange").addEventListener("input", (e) => {
+    playing = false;
+    cancelAnimationFrame(playRaf);
+    setReplayButton(false);
+    scrubT = Number(e.target.value) / 100;
+    renderCanvases();
+  });
+
+  document.getElementById("receiptToggle").addEventListener("click", () => {
+    const box = document.getElementById("receiptBox");
+    const open = box.classList.toggle("open");
+    document.getElementById("receiptToggle").setAttribute("aria-expanded", open ? "true" : "false");
+  });
+
+  document.getElementById("btnDemoAllow").addEventListener("click", () => {
+    model = buildDemoScenario("ALLOW", { mode: "sim", armed: false, trustTier: "L1_ATOMIC" });
+    executionState = "idle";
+    renderAll();
+  });
+  document.getElementById("btnDemoLive").addEventListener("click", () => {
+    model = buildDemoScenario("ALLOW", { mode: "live_bridge", armed: true, trustTier: "L1_ATOMIC" });
+    executionState = "idle";
+    renderAll();
+  });
+  document.getElementById("btnDemoL0").addEventListener("click", () => {
+    model = buildDemoScenario("ALLOW", { mode: "sim", armed: false, trustTier: "L0_OBSERVE" });
+    executionState = "idle";
+    renderAll();
+  });
+  document.getElementById("btnDemoDeny").addEventListener("click", () => {
+    model = buildDemoScenario("DENY", { mode: "sim", armed: false, trustTier: "L1_ATOMIC" });
+    executionState = "idle";
+    renderAll();
+  });
+  document.getElementById("btnDemoTheme").addEventListener("click", () => {
+    const cur = document.documentElement.getAttribute("data-theme") || "dark";
+    document.documentElement.setAttribute("data-theme", cur === "dark" ? "light" : "dark");
+    renderCanvases();
+  });
+
+  window.addEventListener("resize", () => requestAnimationFrame(renderCanvases));
+
+  setReplayButton(false);
+  renderAll();
+  bridge.start();
+})();
+</script>
+</body>
+</html>

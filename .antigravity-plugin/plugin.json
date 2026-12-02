@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "graft-robotics",
+  "displayName": "Graft Robotics",
+  "version": "0.6.1",
+  "description": "Visual robot workbench and pre-flight collision checks for arms and benches. Preview every move safely in read-only mode before energizing motors.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Graft Robotics Workbench and scan for connected arms or cameras",
+    "Set up a safe robot workspace for my arm (starts in read-only Observe mode)",
+    "Preview a safe move to the Ready pose and check for obstacle collisions"
+  ],
+  "author": {
+    "name": "Graft Robotics",
+    "url": "https://graftrobotics.ai"
+  },
+  "homepage": "https://graftrobotics.ai/connect/",
+  "repository": "https://github.com/craigm26/robot-gate",
+  "license": "Apache-2.0",
+  "keywords": [
+    "robotics",
+    "robot-md",
+    "mcp-apps",
+    "safety-gate",
+    "pre-flight"
+  ]
+}

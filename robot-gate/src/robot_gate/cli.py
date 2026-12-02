@@ -4322,7 +4322,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_conn.add_argument(
         "--airgapped",
         action="store_true",
-        help="ITAR/EAR 100% air-gapped LAN mode (prohibits cloud LLMs & disables Vault)",
+        help="ITAR/EAR 100%% air-gapped LAN mode (prohibits cloud LLMs & disables Vault)",
     )
     p_conn.add_argument("--json", action="store_true", help="Output structured JSON")
     p_conn.set_defaults(func=_cmd_connect)

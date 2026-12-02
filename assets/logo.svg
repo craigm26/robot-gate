@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none" role="img" aria-label="Graft Robotics">
+  <!-- Base pedestal (high-contrast neutral slate legible on dark #111114 and light #F3F3F5) -->
+  <path d="M 18 108 H 64" stroke="#94A3B8" stroke-width="7" stroke-linecap="round"/>
+  <path d="M 28 108 L 32 101 M 54 108 L 50 101" stroke="#64748B" stroke-width="4.5" stroke-linecap="round"/>
+
+  <!-- Shoulder joint ring (transparent interior for dual-theme clarity) -->
+  <circle cx="41" cy="95" r="8.5" stroke="#94A3B8" stroke-width="5.5"/>
+  <circle cx="41" cy="95" r="2.8" fill="#64748B"/>
+
+  <!-- Link 1: shoulder perimeter to elbow perimeter -->
+  <line x1="39.1" y1="85.2" x2="34.4" y2="61.9" stroke="#94A3B8" stroke-width="7.5" stroke-linecap="round"/>
+
+  <!-- Precision elbow motion arc & focal joint (#14B8A6 accent) -->
+  <path d="M 17.5 44.5 A 16.5 16.5 0 0 1 38.5 34.8" stroke="#14B8A6" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="32" cy="50" r="11" stroke="#94A3B8" stroke-width="5.5"/>
+  <circle cx="32" cy="50" r="5" fill="#14B8A6"/>
+
+  <!-- Link 2: elbow perimeter to wrist perimeter -->
+  <line x1="43.4" y1="46.1" x2="70.5" y2="36.9" stroke="#94A3B8" stroke-width="7.5" stroke-linecap="round"/>
+
+  <!-- Wrist joint -->
+  <circle cx="79" cy="34" r="7.5" stroke="#94A3B8" stroke-width="5"/>
+  <circle cx="79" cy="34" r="2.4" fill="#14B8A6"/>
+
+  <!-- Articulated 2-jaw gripper -->
+  <path d="M 86 27.5 L 103 21 L 112 29" stroke="#94A3B8" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 86 40.5 L 103 47 L 112 39" stroke="#94A3B8" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="107" cy="34" r="2.2" fill="#14B8A6"/>
+</svg>

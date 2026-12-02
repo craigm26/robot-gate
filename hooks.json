@@ -1,0 +1,24 @@
+{
+  "graft-robotics-safety": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./scripts/session-preflight.mjs",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command|bash|execute_command|call_mcp_tool|mcp_graft-robotics_.*|mcp_graft-workbench_.*|mcp_robot-gate_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/safety-gate.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

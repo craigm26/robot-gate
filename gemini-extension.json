@@ -1,0 +1,32 @@
+{
+  "name": "robot-gate",
+  "version": "0.5.1",
+  "description": "Scaffold signed ROBOT.md v1.1 bounds, gateway config, and deterministic pre-flight motion checks (0 PL/SIL; pair with hardwired ISO 13850 E-stop).",
+  "contextFileName": "GEMINI.md",
+  "mcpServers": {
+    "robot-gate": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "robot-gate>=0.5.1",
+        "robot-gate",
+        "mcp",
+        "--dir",
+        "${workspacePath}"
+      ],
+      "cwd": "${workspacePath}"
+    },
+    "graft-workbench": {
+      "command": "node",
+      "args": [
+        "${extensionPath}/scripts/workbench-mcp.mjs"
+      ],
+      "cwd": "${workspacePath}",
+      "env": {
+        "GRAFT_WORKSPACE_DIR": "${workspacePath}",
+        "GRAFT_CELL_URL": "http://127.0.0.1:8785",
+        "GRAFT_GATEWAY_URL": "http://127.0.0.1:8080"
+      }
+    }
+  }
+}
