@@ -2581,6 +2581,7 @@
             </div>
             <div class="card-body">
               <div class="hw-list" id="hwList"></div>
+              <div id="driverMatchList" style="margin-top:8px;display:flex;flex-direction:column;gap:5px"></div>
             </div>
           </div>
         </div>
@@ -3443,6 +3444,7 @@
       serials: [],
       cameras: []
     },
+    recommendedDrivers: [],
     networkHosts: [],
     networkScanned: false,
     sshProbes: {},
@@ -4588,6 +4590,32 @@
       chip.innerHTML = '<span class="hw-kind">' + it.kind + '</span><span>' + escapeHtml(it.text) + '</span>';
       hwEl.appendChild(chip);
     }
+
+    const drvEl = document.getElementById("driverMatchList");
+    if (drvEl) {
+      const drvs = Array.isArray(state.recommendedDrivers) ? state.recommendedDrivers : [];
+      if (!drvs.length) {
+        drvEl.innerHTML = "";
+      } else {
+        drvEl.innerHTML =
+          '<div class="mono" style="font-size:10px;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.04em;margin-top:2px">Matched Drivers (Auto-Detected)</div>' +
+          drvs.map((d, i) => {
+            const stBadge = d.installed === true
+              ? '<span class="badge allow">READY</span>'
+              : (d.installed === false ? '<span class="badge warn">INSTALL</span>' : '<span class="badge">MATCHED</span>');
+            return '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 7px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--bg-elevated);font-size:11px">' +
+              '<div style="min-width:0">' +
+                '<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap"><strong>' + escapeHtml(d.label) + '</strong> ' + stBadge + '</div>' +
+                '<div class="mono" style="font-size:10px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + escapeHtml(d.matchedBy || "") + '">' + escapeHtml((d.packages || []).join(", ")) + '</div>' +
+              '</div>' +
+              '<div style="display:flex;gap:4px;flex-shrink:0">' +
+                '<button type="button" class="btn btn-sm" data-drv-action="copy" data-drv-idx="' + i + '" title="' + escapeHtml(d.installCmd || "") + '">Copy Cmd</button>' +
+                '<button type="button" class="btn btn-sm" data-drv-action="chat" data-drv-idx="' + i + '">Install</button>' +
+              '</div>' +
+            '</div>';
+          }).join("");
+      }
+    }
   }
 
   function renderPreviewBanner() {
@@ -5015,12 +5043,22 @@
         statusHtml = '<span class="badge deny" title="' + escapeHtml(probe.error || "SSH failed") + '">SSH FAILED</span>' +
           '<div style="font-size:10.5px;color:var(--text-muted);margin-top:2px">' + escapeHtml(probe.error || "Check SSH key/user") + "</div>";
       } else if (hasAgy === true) {
+        const rDrvs = (probe && Array.isArray(probe.recommendedDrivers)) ? probe.recommendedDrivers : [];
+        const drvLine = rDrvs.length
+          ? '<div class="mono" style="font-size:10px;color:var(--c-l0);margin-top:2px">Drivers: ' + escapeHtml(rDrvs.map((d) => d.packages[0]).join(", ")) + "</div>"
+          : "";
         statusHtml = '<span class="badge allow">AGY READY</span>' +
           (hasRg ? ' <span class="badge l0">robot-gate</span>' : ' <span class="badge warn">needs robot-gate</span>') +
-          (devices.length ? '<div class="mono" style="font-size:10px;color:var(--text-muted);margin-top:2px">' + escapeHtml(devices.join(", ")) + "</div>" : "");
+          (devices.length ? '<div class="mono" style="font-size:10px;color:var(--text-muted);margin-top:2px">' + escapeHtml(devices.join(", ")) + "</div>" : "") +
+          drvLine;
       } else if (hasAgy === false) {
+        const rDrvs = (probe && Array.isArray(probe.recommendedDrivers)) ? probe.recommendedDrivers : [];
+        const drvLine = rDrvs.length
+          ? '<div class="mono" style="font-size:10px;color:var(--c-l0);margin-top:2px">Drivers: ' + escapeHtml(rDrvs.map((d) => d.packages[0]).join(", ")) + "</div>"
+          : "";
         statusHtml = '<span class="badge warn">NEEDS AGY</span>' +
-          (hasRg ? ' <span class="badge l0">robot-gate</span>' : "");
+          (hasRg ? ' <span class="badge l0">robot-gate</span>' : "") +
+          drvLine;
       } else {
         statusHtml = '<span class="badge ' + (h.online ? "l0" : "") + '">' + (h.online ? "ONLINE" : "OFFLINE") + "</span>" +
           (h.os ? ' <span class="mono" style="font-size:10.5px;color:var(--text-muted)">' + escapeHtml(h.os) + "</span>" : "");
@@ -5295,6 +5333,9 @@
     }
     if (data.namedPoses && typeof data.namedPoses === "object") {
       state.namedPoses = data.namedPoses;
+    }
+    if (Array.isArray(data.recommendedDrivers)) {
+      state.recommendedDrivers = data.recommendedDrivers;
     }
     if (data.bridge && typeof data.bridge === "object") {
       state.bridge = {
@@ -6776,6 +6817,25 @@
       copyText(JSON.stringify(state.receipts, null, 2), "receipt chain JSON");
     });
 
+    const driverMatchList = document.getElementById("driverMatchList");
+    if (driverMatchList) {
+      driverMatchList.addEventListener("click", async (ev) => {
+        const btn = ev.target.closest("button[data-drv-action]");
+        if (!btn) return;
+        const action = btn.getAttribute("data-drv-action");
+        const drv = state.recommendedDrivers[Number(btn.getAttribute("data-drv-idx"))];
+        if (!drv) return;
+        if (action === "copy") {
+          copyText(drv.installCmd, drv.label + " install command");
+        } else if (action === "chat") {
+          const prompt = "Install and verify the matched driver for " + drv.label + " (detected via `" + drv.matchedBy + "`): `" + drv.installCmd + "`. Keep the robot cell in read-only L0_OBSERVE (0 PL/SIL) and re-run get_cell_status after installation.";
+          const sent = await bridge.sendMessage(prompt);
+          if (sent) showToast("Sent driver setup request to chat: " + drv.label);
+          else copyText(drv.installCmd, drv.label + " install command");
+        }
+      });
+    }
+
     // Bench copy, SSH fleet actions & QR live update
     const btnOpenSshFleet = document.getElementById("btnOpenSshFleet");
     if (btnOpenSshFleet) {
@@ -6817,8 +6877,13 @@
         } else if (action === "open") {
           await openSshHost(target);
         } else if (action === "setup") {
-          const cmd = (hostEntry && hostEntry.bootstrapCmd) || ('ssh -t ' + target + ' \'agy plugin install https://github.com/craigm26/robot-gate && uv tool install "robot-gate[server]"\'');
-          const prompt = "SSH into " + target + ", verify if Antigravity (agy), graft-robotics plugin, and robot-gate[server] are installed, install any missing pieces, and leave the cell in L0_OBSERVE.";
+          const probe = state.sshProbes[target];
+          const rDrvs = (probe && Array.isArray(probe.recommendedDrivers)) ? probe.recommendedDrivers : [];
+          const extraDrvCmds = rDrvs.map((d) => d.installCmd).filter(Boolean).join(" && ");
+          const baseCmd = (hostEntry && hostEntry.bootstrapCmd) || ('ssh -t ' + target + ' \'agy plugin install https://github.com/craigm26/robot-gate && uv tool install "robot-gate[server]"\'');
+          const cmd = extraDrvCmds ? (baseCmd + " # Matched drivers: " + extraDrvCmds) : baseCmd;
+          const drvDesc = rDrvs.length ? (" Also install matched hardware drivers: " + rDrvs.map((d) => d.label + " (`" + d.installCmd + "`)").join(", ") + ".") : "";
+          const prompt = "SSH into " + target + ", verify if Antigravity (agy), graft-robotics plugin, and robot-gate[server] are installed, install any missing pieces," + drvDesc + " and leave the cell in L0_OBSERVE (0 PL/SIL).";
           const sent = await bridge.sendMessage(prompt);
           if (sent) {
             showToast("Sent SSH setup request to chat for " + target);

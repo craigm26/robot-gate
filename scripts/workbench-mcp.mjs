@@ -84,6 +84,220 @@ const UI_CSP_META = Object.freeze({
 });
 
 /* -------------------------------------------------------------------------- */
+/*  Hardware-to-Driver Matcher (Local + Fleet SSH, Read-Only)                 */
+/* -------------------------------------------------------------------------- */
+
+const DRIVER_SIGNATURES = Object.freeze([
+  {
+    id: "so-arm101",
+    label: "SO-ARM101 / Feetech STS3215 Bus",
+    category: "arm",
+    presetHint: "so-arm101",
+    patterns: [/1a86:55d3/i, /1a86:7523/i, /1a86_usb_single_serial/i, /feetech/i, /sts3215/i, /ch343/i],
+    packages: ["robot-gate[server,so-arm101]", "so-arm101-actuator", "castor-hal"],
+    installCmd: 'uv tool install --force "robot-gate[server,so-arm101]"',
+    checkKey: "soArm101",
+    notes: "6-DoF serial bus servos; pair with L0_OBSERVE read-only telemetry before arming.",
+  },
+  {
+    id: "dynamixel",
+    label: "Dynamixel / U2D2 / FTDI Servo Bus",
+    category: "arm",
+    presetHint: "so-arm101",
+    patterns: [/0403:6014/i, /0403:6001/i, /robotis/i, /u2d2/i, /ftdi_usb/i, /dynamixel/i],
+    packages: ["dynamixel-sdk", "castor-hal", "robot-gate[server]"],
+    installCmd: 'uv pip install dynamixel-sdk castor-hal && uv tool install "robot-gate[server]"',
+    checkKey: "dynamixel",
+    notes: "Robotis/FTDI TTL/RS-485 bus.",
+  },
+  {
+    id: "oak-d",
+    label: "Luxonis OAK-D / DepthAI (MyriadX)",
+    category: "depth-camera",
+    presetHint: null,
+    patterns: [/03e7:2485/i, /03e7:f63b/i, /movidius/i, /luxonis/i, /myriad/i],
+    packages: ["depthai", "opencv-python-headless"],
+    installCmd: "uv pip install depthai opencv-python-headless",
+    checkKey: "depthai",
+    notes: "Stereo depth + RGB camera.",
+  },
+  {
+    id: "realsense",
+    label: "Intel RealSense Depth Camera",
+    category: "depth-camera",
+    presetHint: null,
+    patterns: [/8086:0b[0-9a-f]{2}/i, /realsense/i],
+    packages: ["pyrealsense2"],
+    installCmd: "uv pip install pyrealsense2",
+    checkKey: "realsense",
+    notes: "Intel D4xx/L515 RGB-D sensor.",
+  },
+  {
+    id: "v4l2-camera",
+    label: "USB V4L2 Bench / Wrist Camera",
+    category: "camera",
+    presetHint: null,
+    patterns: [/\/dev\/video0\b/i, /usb2\.0_cam/i, /arc international camera/i, /webcam/i, /uvc/i],
+    packages: ["ffmpeg", "v4l-utils"],
+    installCmd: "sudo apt-get install -y ffmpeg v4l-utils",
+    checkKey: "ffmpeg",
+    notes: "Streams MJPEG frames into Workbench Live Feed & Overhead Underlay.",
+  },
+  {
+    id: "socketcan",
+    label: "CAN / J1939 Mobile Base / Actuator Bus",
+    category: "can-bus",
+    presetHint: null,
+    patterns: [/\bcan\d+\b/i, /1d50:606f/i, /0c72:000c/i, /gs_usb/i, /pcan/i, /canable/i],
+    packages: ["python-can", "castor-hal", "can-utils"],
+    installCmd: "uv pip install python-can castor-hal && sudo apt-get install -y can-utils",
+    checkKey: "canUtils",
+    notes: "SocketCAN / J1939 motor & chassis interface.",
+  },
+  {
+    id: "lidar",
+    label: "2D Serial LiDAR (RPLIDAR / YDLIDAR / CP210x)",
+    category: "lidar",
+    presetHint: null,
+    patterns: [/10c4:ea60/i, /slab_usb_to_uart/i, /rplidar/i, /ydlidar/i, /slamtec/i],
+    packages: ["rplidar-roboticia", "pyserial"],
+    installCmd: "uv pip install rplidar-roboticia pyserial",
+    checkKey: "pyserial",
+    notes: "2D planar LiDAR for keep-out / obstacle feeds.",
+  },
+  {
+    id: "esp32-mcu",
+    label: "ESP32 / Arduino Robot Controller",
+    category: "mcu",
+    presetHint: null,
+    patterns: [/303a:[0-9a-f]{4}/i, /2341:[0-9a-f]{4}/i, /espressif/i, /arduino/i],
+    packages: ["pyserial", "esptool", "castor-hal"],
+    installCmd: "uv pip install pyserial esptool castor-hal",
+    checkKey: "pyserial",
+    notes: "Microcontroller bridge (Pup/Carbot/custom GPIO).",
+  },
+  {
+    id: "usb-audio",
+    label: "USB Audio / Voice Speaker & Mic",
+    category: "audio",
+    presetHint: null,
+    patterns: [/1908:2070/i, /usb speaker/i, /usb audio/i, /microphone/i],
+    packages: ["alsa-utils"],
+    installCmd: "sudo apt-get install -y alsa-utils",
+    checkKey: "aplay",
+    notes: "Local voice prompts and bench audio alerts.",
+  },
+]);
+
+function matchHardwareDrivers({ usbLines = [], serialPorts = [], cameras = [], canIfaces = [], installed = {} } = {}) {
+  const haystack = [
+    ...usbLines,
+    ...serialPorts,
+    ...cameras,
+    ...canIfaces,
+  ].filter(Boolean);
+
+  const matches = [];
+  for (const sig of DRIVER_SIGNATURES) {
+    let matchedLine = null;
+    for (const line of haystack) {
+      if (sig.patterns.some((re) => re.test(line))) {
+        matchedLine = line.trim();
+        break;
+      }
+    }
+    if (!matchedLine) continue;
+    const isInstalled = typeof installed[sig.checkKey] === "boolean" ? installed[sig.checkKey] : null;
+    matches.push({
+      id: sig.id,
+      label: sig.label,
+      category: sig.category,
+      matchedBy: matchedLine,
+      packages: sig.packages,
+      installed: isInstalled,
+      installCmd: sig.installCmd,
+      presetHint: sig.presetHint,
+      notes: sig.notes,
+    });
+  }
+  return matches;
+}
+
+async function probeLocalDriverMatches(hwLocal = null) {
+  const [usbRes, canRes, ffmpegBin, aplayBin, rgBin, canBin] = await Promise.all([
+    execFileAsync("lsusb", [], { timeout: 1000, maxBuffer: 256 * 1024 }).catch(() => ({ stdout: "" })),
+    execFileAsync("ip", ["-o", "link", "show", "type", "can"], { timeout: 800 }).catch(() => ({ stdout: "" })),
+    cmdExistsLocal("ffmpeg"),
+    cmdExistsLocal("aplay"),
+    cmdExistsLocal("robot-gate"),
+    cmdExistsLocal("candump"),
+  ]);
+
+  const usbLines = String(usbRes.stdout || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const canIfaces = String(canRes.stdout || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  // Check if so-arm101-actuator is installed alongside robot-gate uv tool or python3
+  let hasSoArm101 = false;
+  if (rgBin) {
+    const toolSite = path.join(os.homedir(), ".local/share/uv/tools/robot-gate");
+    try {
+      const { stdout } = await execFileAsync(
+        path.join(toolSite, "bin/python"),
+        ["-c", "import so_arm101_actuator; print('OK')"],
+        { timeout: 1200 },
+      );
+      hasSoArm101 = stdout.trim() === "OK";
+    } catch {
+      hasSoArm101 = false;
+    }
+  }
+
+  let serialPorts = Array.isArray(hwLocal?.serialPorts) ? hwLocal.serialPorts.slice() : [];
+  try {
+    if (fs.existsSync("/dev/serial/by-id")) {
+      for (const f of fs.readdirSync("/dev/serial/by-id")) {
+        serialPorts.push(`/dev/serial/by-id/${f}`);
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  const cameras = Array.isArray(hwLocal?.cameras) ? hwLocal.cameras.slice() : [];
+  for (let i = 0; i < 2; i += 1) {
+    try {
+      const namePath = `/sys/class/video4linux/video${i}/name`;
+      if (fs.existsSync(namePath)) {
+        cameras.push(`/dev/video${i} ${fs.readFileSync(namePath, "utf8").trim()}`);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const recommendedDrivers = matchHardwareDrivers({
+    usbLines,
+    serialPorts,
+    cameras,
+    canIfaces,
+    installed: {
+      soArm101: hasSoArm101,
+      ffmpeg: Boolean(ffmpegBin),
+      aplay: Boolean(aplayBin),
+      canUtils: Boolean(canBin),
+    },
+  });
+
+  return { usbLines, canIfaces, recommendedDrivers };
+}
+
+/* -------------------------------------------------------------------------- */
 /*  Network Robot & SSH Host Discovery (Read-Only)                            */
 /* -------------------------------------------------------------------------- */
 
@@ -348,27 +562,49 @@ async function probeRemoteSshHost(rawTarget) {
   ];
   if (port) sshArgs.push("-p", String(port));
   const remoteCmd =
-    'printf "HOST=%s\\nOS=%s\\nAGY=%s\\nRG=%s\\nPLUGIN=%s\\nDEV=%s\\n" ' +
+    'printf "HOST=%s\\nOS=%s\\nAGY=%s\\nRG=%s\\nPLUGIN=%s\\nFFMPEG=%s\\nDEV=%s\\nCAN=%s\\nUSB_START\\n" ' +
     '"$(hostname 2>/dev/null || echo unknown)" ' +
     '"$(uname -s 2>/dev/null || echo unknown)" ' +
     '"$(command -v agy 2>/dev/null || echo MISSING)" ' +
     '"$(command -v robot-gate 2>/dev/null || echo MISSING)" ' +
     '"$(test -f "$HOME/.gemini/config/plugins/graft-robotics/plugin.json" && echo INSTALLED || echo MISSING)" ' +
-    '"$(ls /dev/ttyACM* /dev/ttyUSB* /dev/video0 2>/dev/null | tr \'\\n\' \',\')"';
+    '"$(command -v ffmpeg 2>/dev/null || echo MISSING)" ' +
+    '"$(ls /dev/serial/by-id/* /dev/ttyACM* /dev/ttyUSB* /dev/video0 2>/dev/null | tr \'\\n\' \',\')" ' +
+    '"$(ip -o link show type can 2>/dev/null | awk -F: \'{print $2}\' | tr \'\\n\' \',\')"; ' +
+    'lsusb 2>/dev/null || true';
   sshArgs.push(hostSpec, remoteCmd);
 
   const cmds = buildHostCommands(target, hostSpec.replace(/^.*@/, ""));
   try {
-    const { stdout } = await execFileAsync("ssh", sshArgs, { timeout: 6000, maxBuffer: 128 * 1024 });
+    const { stdout } = await execFileAsync("ssh", sshArgs, { timeout: 6500, maxBuffer: 256 * 1024 });
     const kv = {};
+    const usbLines = [];
+    let inUsb = false;
     for (const line of stdout.split(/\r?\n/)) {
+      if (line.trim() === "USB_START") {
+        inUsb = true;
+        continue;
+      }
+      if (inUsb) {
+        if (line.trim()) usbLines.push(line.trim());
+        continue;
+      }
       const idx = line.indexOf("=");
       if (idx > 0) kv[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
     }
     const devices = (kv.DEV || "").split(",").map((s) => s.trim()).filter(Boolean);
+    const canIfaces = (kv.CAN || "").split(",").map((s) => s.trim()).filter(Boolean);
     const hasAgy = Boolean(kv.AGY && kv.AGY !== "MISSING");
     const hasRobotGate = Boolean(kv.RG && kv.RG !== "MISSING");
     const hasPlugin = kv.PLUGIN === "INSTALLED";
+    const hasFfmpeg = Boolean(kv.FFMPEG && kv.FFMPEG !== "MISSING");
+    const recommendedDrivers = matchHardwareDrivers({
+      usbLines,
+      serialPorts: devices.filter((d) => d.includes("tty") || d.includes("serial")),
+      cameras: devices.filter((d) => d.includes("video")),
+      canIfaces,
+      installed: { ffmpeg: hasFfmpeg },
+    });
     return {
       ok: true,
       target,
@@ -381,6 +617,8 @@ async function probeRemoteSshHost(rawTarget) {
       robotGatePath: hasRobotGate ? kv.RG : null,
       hasPlugin,
       devices,
+      usbCount: usbLines.length,
+      recommendedDrivers,
       ...cmds,
     };
   } catch (err) {
@@ -2226,10 +2464,19 @@ async function handleToolCall(name, rawArgs) {
     }
 
     case "get_cell_status": {
-      const state = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: true });
+      const [state, driverScan] = await Promise.all([
+        loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: true }),
+        probeLocalDriverMatches(),
+      ]);
+      const driverSummary = driverScan.recommendedDrivers.length
+        ? `\nMatched Drivers: ${driverScan.recommendedDrivers.map((d) => `${d.label} [${d.packages[0]}${d.installed === true ? " OK" : d.installed === false ? " MISSING" : ""}]`).join(" · ")}`
+        : "";
       return {
-        content: [{ type: "text", text: formatStateSummary(state) }],
-        structuredContent: state,
+        content: [{ type: "text", text: formatStateSummary(state) + driverSummary }],
+        structuredContent: {
+          ...state,
+          recommendedDrivers: driverScan.recommendedDrivers,
+        },
       };
     }
 
@@ -2341,11 +2588,15 @@ async function handleToolCall(name, rawArgs) {
           });
         }
       }
-      const state = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: true });
+      const [state, driverScan] = await Promise.all([
+        loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: true }),
+        probeLocalDriverMatches(),
+      ]);
       return {
         content: [{ type: "text", text: formatStateSummary(state, { compact: true }) }],
         structuredContent: {
           ...state,
+          recommendedDrivers: driverScan.recommendedDrivers,
           presets: PRESET_LIST,
           demoMoves: DEMO_MOVES,
         },
@@ -2417,7 +2668,8 @@ async function handleToolCall(name, rawArgs) {
         liveServos,
       });
 
-      const [networkHosts, sshProbe, sshLaunch] = await Promise.all([
+      const [driverScan, networkHosts, sshProbe, sshLaunch] = await Promise.all([
+        probeLocalDriverMatches(mergedHw),
         args.includeNetwork ? discoverNetworkHosts() : Promise.resolve(null),
         args.probeSshHost ? probeRemoteSshHost(args.probeSshHost) : Promise.resolve(null),
         args.openSshHost ? launchAntigravitySshWindow(args.openSshHost) : Promise.resolve(null),
@@ -2435,8 +2687,11 @@ async function handleToolCall(name, rawArgs) {
               `  Enforcement Gateway (${state.gatewayUrl}): ${bridgeProbe.gatewayReachable ? `REACHABLE (${bridgeProbe.gatewayLatencyMs}ms)` : "offline"}`,
               `  Camera Feed: ${state.bridge.cameraConnected ? (state.bridge.cameraDevice || "connected") : "offline"}`,
               `  Active Mode: ${state.mode}`,
+              driverScan.recommendedDrivers.length
+                ? `  Matched Drivers: ${driverScan.recommendedDrivers.map((d) => `${d.label} (${d.packages[0]}${d.installed === true ? " OK" : d.installed === false ? " MISSING" : ""})`).join("; ")}`
+                : null,
               networkHosts ? `  Network Hosts: ${networkHosts.length} discovered` : null,
-              sshProbe ? `  SSH Probe (${sshProbe.target}): ${sshProbe.reachable ? `ONLINE (agy=${sshProbe.hasAgy ? "yes" : "needs install"}, robot-gate=${sshProbe.hasRobotGate ? "yes" : "needs install"})` : `UNREACHABLE (${sshProbe.error})`}` : null,
+              sshProbe ? `  SSH Probe (${sshProbe.target}): ${sshProbe.reachable ? `ONLINE (agy=${sshProbe.hasAgy ? "yes" : "needs install"}, robot-gate=${sshProbe.hasRobotGate ? "yes" : "needs install"}, drivers=${(sshProbe.recommendedDrivers || []).map((d) => d.id).join(",") || "none"})` : `UNREACHABLE (${sshProbe.error})`}` : null,
               sshLaunch ? `  SSH Launch (${sshLaunch.target}): ${sshLaunch.launched ? "opened Antigravity SSH window" : (sshLaunch.reason || sshLaunch.error || "command ready")}` : null,
             ].filter(Boolean).join("\n"),
           },
@@ -2448,6 +2703,7 @@ async function handleToolCall(name, rawArgs) {
           serial_ports: mergedHw.serialPorts,
           cameras: mergedHw.cameras.map((p) => ({ path: p, desc: "V4L2 Camera" })),
           video_devices: mergedHw.cameras.map((p) => ({ path: p, desc: "V4L2 Camera" })),
+          recommendedDrivers: driverScan.recommendedDrivers,
           ...(networkHosts ? { networkHosts } : {}),
           ...(sshProbe ? { sshProbe } : {}),
           ...(sshLaunch ? { sshLaunch } : {}),
