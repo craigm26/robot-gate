@@ -35,7 +35,11 @@ def test_every_listed_tool_has_title_and_all_hints(tmp_path: Path) -> None:
 def test_motion_is_destructive_and_checks_are_read_only() -> None:
     assert TOOL_ANNOTATIONS["robot_execute_plan"]["destructiveHint"] is True
     assert TOOL_ANNOTATIONS["robot_execute_plan"]["openWorldHint"] is True
-    for name in ("robot_get_status", "robot_dry_run_plan", "graft_passport_verify", "change_status"):
+    assert TOOL_ANNOTATIONS["robot_scaffold_cell"]["destructiveHint"] is True
+    assert TOOL_ANNOTATIONS["robot_dry_run_plan"]["readOnlyHint"] is False
+    assert TOOL_ANNOTATIONS["robot_get_status"]["openWorldHint"] is True
+    assert TOOL_ANNOTATIONS["robot_estop"]["openWorldHint"] is True
+    for name in ("robot_get_status", "robot_verify_audit", "graft_passport_verify", "change_status"):
         assert TOOL_ANNOTATIONS[name]["readOnlyHint"] is True, name
 
 

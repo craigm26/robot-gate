@@ -1417,13 +1417,13 @@ _HOLD = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True
 _MOTION = {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True}
 
 TOOL_ANNOTATIONS: dict[str, dict[str, Any]] = {
-    "robot_get_status": {"title": "Read robot status", **_RO},
-    "robot_scaffold_cell": {"title": "Set up a robot cell", **_WRITE},
+    "robot_get_status": {"title": "Read robot status", **_RO, "openWorldHint": True},
+    "robot_scaffold_cell": {"title": "Set up a robot cell", **_WRITE, "destructiveHint": True},
     "robot_run_gate_check": {"title": "Run the pre-flight gate", **_WRITE},
-    "robot_dry_run_plan": {"title": "Dry-run a motion plan", **_RO},
+    "robot_dry_run_plan": {"title": "Dry-run a motion plan", **_WRITE},
     "robot_execute_plan": {"title": "Run a checked plan on the robot", **_MOTION},
     "robot_freeze_skill": {"title": "Save a verified plan as a skill", **_WRITE},
-    "robot_estop": {"title": "Engage software hold", **_HOLD},
+    "robot_estop": {"title": "Engage software hold", **_HOLD, "openWorldHint": True},
     "robot_verify_audit": {"title": "Verify the audit log", **_RO},
     "compliance_pack": {"title": "Build an evidence pack", **_WRITE},
     "ros2_generate_bundle": {"title": "Generate a ROS 2 launch bundle", **_WRITE},

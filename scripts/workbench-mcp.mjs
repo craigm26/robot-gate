@@ -2991,32 +2991,35 @@ const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze(["2025-11-25", "2025-06-18", "
  * Hints guide the client's confirmation UI; they never replace the server's own checks.
  */
 const RO = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const RO_BRIDGE = { ...RO, openWorldHint: true };
 const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
-const HOLD = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const OVERWRITE = { ...WRITE, destructiveHint: true };
+const HOLD = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 const LIMITS = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
+const LIMITS_BRIDGE = { ...LIMITS, openWorldHint: true };
 const MOTION = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
 const TOOL_ANNOTATIONS = Object.freeze({
-  open_workbench: { title: "Open the Workbench", ...RO },
+  open_workbench: { title: "Open the Workbench", ...RO_BRIDGE },
   propose_motion: { title: "Check a proposed move", ...WRITE },
   execute_verified_motion: { title: "Run a checked move on the robot", ...MOTION },
-  scaffold_robot_cell: { title: "Set up a robot cell", ...WRITE },
+  scaffold_robot_cell: { title: "Set up a robot cell", ...OVERWRITE },
   software_hold: { title: "Engage software hold", ...HOLD },
-  get_cell_status: { title: "Read cell status", ...RO },
-  open_charter_viewer: { title: "Open the ROBOT.md viewer", ...RO },
+  get_cell_status: { title: "Read cell status", ...RO_BRIDGE },
+  open_charter_viewer: { title: "Open the ROBOT.md viewer", ...RO_BRIDGE },
   run_compliance_check: { title: "Run offline checks", ...RO },
   check_annex_m_contact: { title: "Check contact force limits (Annex M)", ...RO },
   export_compliance_bundle: { title: "Export an evidence bundle", ...WRITE },
-  app_get_state: { title: "Read cell state", ...RO },
+  app_get_state: { title: "Read cell state", ...WRITE, openWorldHint: true },
   app_probe_hardware: { title: "Probe local and LAN hardware", ...WRITE, openWorldHint: true },
-  app_scaffold_cell: { title: "Write a signed robot cell", ...WRITE },
-  app_preview_motion: { title: "Preview a move", ...RO },
+  app_scaffold_cell: { title: "Write a signed robot cell", ...OVERWRITE },
+  app_preview_motion: { title: "Preview a move", ...WRITE },
   app_execute_motion: { title: "Run a checked move", ...MOTION },
   app_run_demo_sequence: { title: "Run the demo sequence", ...MOTION },
   app_update_bounds: { title: "Change workspace bounds", ...LIMITS },
-  app_set_trust_tier: { title: "Change trust tier", ...LIMITS },
+  app_set_trust_tier: { title: "Change trust tier", ...LIMITS_BRIDGE },
   app_software_hold: { title: "Engage software hold", ...HOLD },
-  app_clear_software_hold: { title: "Clear software hold", ...LIMITS },
-  app_get_camera_frame: { title: "Read a camera frame", ...RO },
+  app_clear_software_hold: { title: "Clear software hold", ...LIMITS_BRIDGE },
+  app_get_camera_frame: { title: "Read a camera frame", ...RO_BRIDGE },
   app_bob_move_pose: { title: "Move the arm to a named pose", ...MOTION },
   app_command_gripper: { title: "Command the gripper", ...MOTION },
   app_arm_hardware: { title: "Arm or disarm actuators", ...MOTION },
