@@ -2469,6 +2469,7 @@
               <span class="card-title">Detected Hardware</span>
               <div style="display:flex;align-items:center;gap:6px">
                 <span class="badge" id="sshHostBadge">Local Sim</span>
+                <button type="button" class="btn btn-sm" id="btnOpenSshFleet" title="Open Network Robots &amp; SSH Fleet">SSH Fleet →</button>
                 <button type="button" class="btn btn-sm" id="btnProbeHw">
                   <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                     <path d="M13 8A5 5 0 1 1 11.4 4.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
@@ -2671,6 +2672,47 @@
 
     <!-- ==================== TAB 5: BENCH & PHONE ==================== -->
     <section class="tab-pane" id="tab-bench" role="tabpanel">
+      <div class="card" style="margin-bottom:10px">
+        <div class="card-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="card-title">Network Robots &amp; SSH Fleet</span>
+            <span class="badge" id="sshFleetCountBadge">Not scanned</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px">
+            <button type="button" class="btn btn-sm" id="btnScanNetworkHosts">Scan Network</button>
+          </div>
+        </div>
+        <div class="card-body">
+          <p style="font-size:12px;color:var(--text-secondary);margin-bottom:8px">
+            Connect to any known robot or machine on your LAN, Tailscale tailnet, or <span class="mono">~/.ssh/config</span>. Probe read-only to check if Antigravity (<span class="mono">agy</span>) and <span class="mono">robot-gate</span> are installed, launch an SSH window, or copy the 1-line bootstrap command.
+          </p>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
+            <input class="input mono" id="sshCustomTarget" type="text" placeholder="user@host-or-ip (e.g. craigm26@rover.local or 192.168.68.88)" style="flex:1;min-width:240px">
+            <button type="button" class="btn btn-sm" id="btnProbeCustomSsh">Probe SSH</button>
+            <button type="button" class="btn btn-sm btn-accent" id="btnOpenCustomSsh">Open SSH IDE</button>
+            <button type="button" class="btn btn-sm" id="btnBootstrapCustomSsh">Copy Setup Cmd</button>
+          </div>
+          <div id="sshProbeBanner" style="display:none;margin-bottom:10px;padding:8px 10px;border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--bg-elevated);font-size:11.5px"></div>
+          <div class="table-scroll">
+            <table class="manifest-table">
+              <thead>
+                <tr>
+                  <th>Machine / Target</th>
+                  <th>Source</th>
+                  <th>Antigravity &amp; Robot Status</th>
+                  <th style="text-align:right">Quick Actions</th>
+                </tr>
+              </thead>
+              <tbody id="sshFleetBody">
+                <tr>
+                  <td colspan="4" style="color:var(--text-muted);font-size:11.5px">Click <strong>Scan Network</strong> to discover Tailscale peers, ~/.ssh/config hosts, mDNS SSH hosts, and LAN neighbors.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
       <div class="bench-grid">
         <div class="card">
           <div class="card-head">
@@ -3297,6 +3339,9 @@
       serials: [],
       cameras: []
     },
+    networkHosts: [],
+    networkScanned: false,
+    sshProbes: {},
     bounds: {
       workspace: clone(defaultPreset.workspace),
       keepOuts: clone(defaultPreset.keepOuts)
@@ -4630,6 +4675,129 @@
     ).join("");
   }
 
+  function renderSshFleet() {
+    const body = document.getElementById("sshFleetBody");
+    const badge = document.getElementById("sshFleetCountBadge");
+    if (!body) return;
+    const hosts = Array.isArray(state.networkHosts) ? state.networkHosts : [];
+    if (badge) {
+      badge.textContent = state.networkScanned ? (hosts.length + " machines") : "Not scanned";
+    }
+    if (!hosts.length) {
+      body.innerHTML = '<tr><td colspan="4" style="color:var(--text-muted);font-size:11.5px">' +
+        (state.networkScanned ? "No network hosts discovered yet. Enter any user@host or IP above." : "Click Scan Network to list Tailscale, ~/.ssh/config, mDNS, and LAN machines.") +
+        "</td></tr>";
+      return;
+    }
+    body.innerHTML = hosts.map((h) => {
+      const probe = state.sshProbes[h.target] || null;
+      const hasAgy = probe ? probe.hasAgy : h.hasAgy;
+      const hasRg = probe ? probe.hasRobotGate : h.hasRobotGate;
+      const devices = (probe && Array.isArray(probe.devices)) ? probe.devices : (h.devices || []);
+      let statusHtml = "";
+      if (probe && !probe.reachable) {
+        statusHtml = '<span class="badge deny" title="' + escapeHtml(probe.error || "SSH failed") + '">SSH FAILED</span>' +
+          '<div style="font-size:10.5px;color:var(--text-muted);margin-top:2px">' + escapeHtml(probe.error || "Check SSH key/user") + "</div>";
+      } else if (hasAgy === true) {
+        statusHtml = '<span class="badge allow">AGY READY</span>' +
+          (hasRg ? ' <span class="badge l0">robot-gate</span>' : ' <span class="badge warn">needs robot-gate</span>') +
+          (devices.length ? '<div class="mono" style="font-size:10px;color:var(--text-muted);margin-top:2px">' + escapeHtml(devices.join(", ")) + "</div>" : "");
+      } else if (hasAgy === false) {
+        statusHtml = '<span class="badge warn">NEEDS AGY</span>' +
+          (hasRg ? ' <span class="badge l0">robot-gate</span>' : "");
+      } else {
+        statusHtml = '<span class="badge ' + (h.online ? "l0" : "") + '">' + (h.online ? "ONLINE" : "OFFLINE") + "</span>" +
+          (h.os ? ' <span class="mono" style="font-size:10.5px;color:var(--text-muted)">' + escapeHtml(h.os) + "</span>" : "");
+      }
+      const tgtEsc = escapeHtml(h.target);
+      const nameEsc = escapeHtml(h.name || h.target);
+      const ipLine = h.ip ? (' · ' + escapeHtml(h.ip)) : "";
+      return '<tr>' +
+        '<td><div style="font-weight:600">' + nameEsc + '</div><div class="mono" style="font-size:10.5px;color:var(--text-muted)">' + tgtEsc + ipLine + '</div></td>' +
+        '<td><span class="badge">' + escapeHtml(h.source || "NET") + '</span></td>' +
+        '<td>' + statusHtml + '</td>' +
+        '<td style="text-align:right;white-space:nowrap">' +
+          '<button type="button" class="btn btn-sm" data-ssh-action="probe" data-ssh-target="' + tgtEsc + '">Probe</button> ' +
+          '<button type="button" class="btn btn-sm btn-accent" data-ssh-action="open" data-ssh-target="' + tgtEsc + '">Open SSH</button> ' +
+          '<button type="button" class="btn btn-sm" data-ssh-action="setup" data-ssh-target="' + tgtEsc + '">Setup AGY</button> ' +
+          '<button type="button" class="btn btn-sm" data-ssh-action="tunnel" data-ssh-target="' + tgtEsc + '">Tunnel :8785</button>' +
+        '</td>' +
+      '</tr>';
+    }).join("");
+  }
+
+  async function scanNetworkHosts(silent) {
+    const btn = document.getElementById("btnScanNetworkHosts");
+    if (btn) { btn.disabled = true; btn.textContent = "Scanning..."; }
+    try {
+      const res = await bridge.callTool("app_probe_hardware", withWorkspace({ includeNetwork: true }));
+      if (res && Array.isArray(res.networkHosts)) {
+        state.networkHosts = res.networkHosts;
+        state.networkScanned = true;
+      }
+      renderSshFleet();
+      if (!silent) showToast("Found " + state.networkHosts.length + " network machine(s)");
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = "Scan Network"; }
+    }
+  }
+
+  async function runSshProbe(target) {
+    const clean = String(target || "").trim();
+    if (!clean) { showToast("Enter a user@host or IP first"); return; }
+    const banner = document.getElementById("sshProbeBanner");
+    if (banner) {
+      banner.style.display = "block";
+      banner.textContent = "Probing " + clean + " over SSH (read-only)...";
+    }
+    const res = await bridge.callTool("app_probe_hardware", withWorkspace({ probeSshHost: clean }));
+    const p = res && res.sshProbe ? res.sshProbe : null;
+    if (p) {
+      state.sshProbes[clean] = p;
+      if (!state.networkHosts.some((h) => h.target === clean)) {
+        state.networkHosts.unshift({
+          id: clean,
+          name: p.hostname || clean,
+          target: clean,
+          ip: null,
+          source: "CUSTOM",
+          online: Boolean(p.reachable),
+          os: p.os || null,
+          hasAgy: p.hasAgy,
+          hasRobotGate: p.hasRobotGate,
+          devices: p.devices || [],
+          sshCmd: p.sshCmd,
+          ideCmd: p.ideCmd,
+          tunnelCmd: p.tunnelCmd,
+          bootstrapCmd: p.bootstrapCmd
+        });
+        state.networkScanned = true;
+      }
+      if (banner) {
+        banner.style.display = "block";
+        banner.innerHTML = p.reachable
+          ? ('<strong>' + escapeHtml(p.hostname || clean) + '</strong> reachable · Antigravity: <strong>' + (p.hasAgy ? "INSTALLED" : "NEEDS INSTALL") + '</strong> · robot-gate: <strong>' + (p.hasRobotGate ? "INSTALLED" : "NEEDS INSTALL") + '</strong>' + (p.devices && p.devices.length ? (' · Hardware: <span class="mono">' + escapeHtml(p.devices.join(", ")) + "</span>") : ""))
+          : ('<strong>' + escapeHtml(clean) + '</strong> SSH probe failed: <span class="mono">' + escapeHtml(p.error || "unreachable") + "</span>");
+      }
+      renderSshFleet();
+      showToast(p.reachable ? ("SSH OK: " + (p.hostname || clean)) : ("SSH failed: " + clean));
+    }
+  }
+
+  async function openSshHost(target) {
+    const clean = String(target || "").trim();
+    if (!clean) { showToast("Enter a user@host or IP first"); return; }
+    const res = await bridge.callTool("app_probe_hardware", withWorkspace({ openSshHost: clean }));
+    const launch = res && res.sshLaunch ? res.sshLaunch : null;
+    const hostEntry = state.networkHosts.find((h) => h.target === clean);
+    const sshCmd = (launch && launch.sshCmd) || (hostEntry && hostEntry.sshCmd) || ("ssh -t " + clean + " 'agy || bash -l'");
+    if (launch && launch.launched) {
+      showToast("Opened Antigravity IDE SSH window for " + clean);
+    } else {
+      copyText(sshCmd, "SSH command for " + clean);
+    }
+  }
+
   function renderBench() {
     const inputEl = document.getElementById("lanHostInput");
     const url = (inputEl && inputEl.value) || "https://robot.local:8765/bench";
@@ -4639,6 +4807,7 @@
     if (qrBox && typeof renderOfflineQrSvg === "function") {
       qrBox.innerHTML = renderOfflineQrSvg(url);
     }
+    renderSshFleet();
     renderManifest();
   }
 
@@ -5110,7 +5279,7 @@
   /* ==================== TAB SWITCHING ==================== */
   function switchTab(tab) {
     state.activeTab = tab;
-    document.querySelectorAll(".topbar .nav-tab").forEach((btn) => {
+    document.querySelectorAll("#mainNavTabs .nav-tab").forEach((btn) => {
       const active = btn.getAttribute("data-tab") === tab;
       btn.classList.toggle("active", active);
       btn.setAttribute("aria-selected", active ? "true" : "false");
@@ -5121,7 +5290,10 @@
     if (tab === "bounds") renderBoundsEditor();
     if (tab === "charter") renderCharter();
     if (tab === "receipts") renderReceipts();
-    if (tab === "bench") renderBench();
+    if (tab === "bench") {
+      renderBench();
+      if (!state.networkScanned) scanNetworkHosts(true);
+    }
     requestAnimationFrame(renderCanvases);
   }
 
@@ -5588,7 +5760,7 @@
     }
 
     // Top nav tabs
-    document.querySelectorAll(".topbar .nav-tab").forEach((btn) => {
+    document.querySelectorAll("#mainNavTabs .nav-tab").forEach((btn) => {
       btn.addEventListener("click", () => switchTab(btn.getAttribute("data-tab")));
     });
 
@@ -6004,7 +6176,68 @@
       copyText(JSON.stringify(state.receipts, null, 2), "receipt chain JSON");
     });
 
-    // Bench copy & QR live update
+    // Bench copy, SSH fleet actions & QR live update
+    const btnOpenSshFleet = document.getElementById("btnOpenSshFleet");
+    if (btnOpenSshFleet) {
+      btnOpenSshFleet.addEventListener("click", () => switchTab("bench"));
+    }
+    const btnScanNetwork = document.getElementById("btnScanNetworkHosts");
+    if (btnScanNetwork) {
+      btnScanNetwork.addEventListener("click", () => scanNetworkHosts(false));
+    }
+    const sshInput = document.getElementById("sshCustomTarget");
+    const btnProbeCustom = document.getElementById("btnProbeCustomSsh");
+    if (btnProbeCustom) {
+      btnProbeCustom.addEventListener("click", () => runSshProbe(sshInput && sshInput.value));
+    }
+    const btnOpenCustom = document.getElementById("btnOpenCustomSsh");
+    if (btnOpenCustom) {
+      btnOpenCustom.addEventListener("click", () => openSshHost(sshInput && sshInput.value));
+    }
+    const btnBootCustom = document.getElementById("btnBootstrapCustomSsh");
+    if (btnBootCustom) {
+      btnBootCustom.addEventListener("click", async () => {
+        const tgt = String((sshInput && sshInput.value) || "").trim();
+        if (!tgt) { showToast("Enter a user@host or IP first"); return; }
+        const name = tgt.replace(/^.*@/, "").replace(/:.*$/, "").replace(/[^a-zA-Z0-9._-]/g, "-") || "robot";
+        const cmd = 'ssh -t ' + tgt + ' \'agy plugin install https://github.com/craigm26/robot-gate && uv tool install "robot-gate[server]" && agy remote-control start --name "' + name + '"\'';
+        copyText(cmd, "Antigravity + robot-gate setup command");
+      });
+    }
+    const sshFleetBody = document.getElementById("sshFleetBody");
+    if (sshFleetBody) {
+      sshFleetBody.addEventListener("click", async (ev) => {
+        const btn = ev.target.closest("button[data-ssh-action]");
+        if (!btn) return;
+        const action = btn.getAttribute("data-ssh-action");
+        const target = btn.getAttribute("data-ssh-target");
+        const hostEntry = state.networkHosts.find((h) => h.target === target);
+        if (action === "probe") {
+          await runSshProbe(target);
+        } else if (action === "open") {
+          await openSshHost(target);
+        } else if (action === "setup") {
+          const cmd = (hostEntry && hostEntry.bootstrapCmd) || ('ssh -t ' + target + ' \'agy plugin install https://github.com/craigm26/robot-gate && uv tool install "robot-gate[server]"\'');
+          const prompt = "SSH into " + target + ", verify if Antigravity (agy), graft-robotics plugin, and robot-gate[server] are installed, install any missing pieces, and leave the cell in L0_OBSERVE.";
+          const sent = await bridge.sendMessage(prompt);
+          if (sent) {
+            showToast("Sent SSH setup request to chat for " + target);
+          } else {
+            copyText(cmd, "setup command for " + target);
+          }
+        } else if (action === "tunnel") {
+          const cmd = (hostEntry && hostEntry.tunnelCmd) || ("ssh -N -L 8785:127.0.0.1:8785 -L 8080:127.0.0.1:8080 " + target);
+          copyText(cmd, "SSH bridge tunnel (:8785/:8080)");
+        }
+      });
+    }
+    const btnCopyLanUrl = document.getElementById("btnCopyLanUrl");
+    if (btnCopyLanUrl) {
+      btnCopyLanUrl.addEventListener("click", () => {
+        const el = document.getElementById("lanHostInput");
+        if (el) copyText(el.value.trim(), "Bench LAN URL");
+      });
+    }
     document.querySelectorAll("[data-copy]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const el = document.getElementById(btn.getAttribute("data-copy"));

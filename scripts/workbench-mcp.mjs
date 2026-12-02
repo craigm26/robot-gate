@@ -14,11 +14,15 @@
  * Never replaces hardwired ISO 13850 emergency stops or ISO 13849-1 safety relays.
  */
 
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 import {
   DEMO_MOVES,
@@ -78,6 +82,367 @@ const UI_CSP_META = Object.freeze({
     prefersBorder: false,
   },
 });
+
+/* -------------------------------------------------------------------------- */
+/*  Network Robot & SSH Host Discovery (Read-Only)                            */
+/* -------------------------------------------------------------------------- */
+
+const SAFE_SSH_TARGET_RE = /^[a-zA-Z0-9][a-zA-Z0-9._@:-]{0,127}$/;
+
+function sanitizeSshTarget(raw) {
+  const s = String(raw || "").trim();
+  if (!s || s.startsWith("-") || !SAFE_SSH_TARGET_RE.test(s)) return null;
+  if (s.includes("..") || /\s/.test(s)) return null;
+  return s;
+}
+
+function splitSshTargetPort(target) {
+  const idx = target.lastIndexOf(":");
+  if (idx > 0 && /^\d{1,5}$/.test(target.slice(idx + 1))) {
+    const portNum = Number(target.slice(idx + 1));
+    if (portNum >= 1 && portNum <= 65535) {
+      return { hostSpec: target.slice(0, idx), port: portNum };
+    }
+  }
+  return { hostSpec: target, port: null };
+}
+
+function buildHostCommands(target, displayName) {
+  const { hostSpec, port } = splitSshTargetPort(target);
+  const pFlag = port ? ` -p ${port}` : "";
+  const safeName = String(displayName || hostSpec.replace(/^.*@/, "")).replace(/[^a-zA-Z0-9._-]/g, "-") || "robot";
+  return {
+    sshCmd: `ssh${pFlag} -t ${hostSpec} 'agy || bash -l'`,
+    ideCmd: `antigravity --new-window --remote ssh-remote+${hostSpec}`,
+    tunnelCmd: `ssh${pFlag} -N -L 8785:127.0.0.1:8785 -L 8080:127.0.0.1:8080 ${hostSpec}`,
+    bootstrapCmd: `ssh${pFlag} -t ${hostSpec} 'agy plugin install https://github.com/craigm26/robot-gate && uv tool install "robot-gate[server]" && agy remote-control start --name "${safeName}"'`,
+  };
+}
+
+function parseSshConfigFile(filePath, seen = new Set()) {
+  const resolved = path.resolve(filePath.replace(/^~(?=\/|$)/, os.homedir()));
+  if (seen.has(resolved) || !fs.existsSync(resolved)) return [];
+  seen.add(resolved);
+  let text = "";
+  try {
+    text = fs.readFileSync(resolved, "utf8");
+  } catch {
+    return [];
+  }
+  const hosts = [];
+  let current = null;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, "").trim();
+    if (!line) continue;
+    const m = line.match(/^(\S+)\s+(.+)$/);
+    if (!m) continue;
+    const key = m[1].toLowerCase();
+    const val = m[2].trim().replace(/^["']|["']$/g, "");
+    if (key === "include") {
+      for (const inc of val.split(/\s+/)) {
+        const incPath = inc.startsWith("/") || inc.startsWith("~")
+          ? inc
+          : path.join(os.homedir(), ".ssh", inc);
+        hosts.push(...parseSshConfigFile(incPath, seen));
+      }
+      continue;
+    }
+    if (key === "host") {
+      const aliases = val.split(/\s+/).filter((a) => a && !a.includes("*") && !a.includes("?") && !a.startsWith("!"));
+      current = aliases.length ? { aliases, hostname: null, user: null, port: null } : null;
+      if (current) hosts.push(current);
+      continue;
+    }
+    if (!current) continue;
+    if (key === "hostname") current.hostname = val;
+    else if (key === "user") current.user = val;
+    else if (key === "port" && /^\d+$/.test(val)) current.port = Number(val);
+  }
+  return hosts;
+}
+
+async function cmdExistsLocal(bin) {
+  try {
+    const { stdout } = await execFileAsync("sh", ["-c", `command -v "$1" 2>/dev/null || true`, "_", bin], { timeout: 1000 });
+    return stdout.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+async function discoverNetworkHosts() {
+  const byKey = new Map();
+  const addHost = (entry) => {
+    const key = String(entry.ip || entry.target || entry.name || "").toLowerCase();
+    if (!key) return;
+    const existing = byKey.get(key);
+    if (existing) {
+      if (!existing.ip && entry.ip) existing.ip = entry.ip;
+      if (entry.online && !existing.online) existing.online = true;
+      if (existing.source === "LAN" && entry.source !== "LAN") {
+        existing.source = entry.source;
+        existing.name = entry.name || existing.name;
+        existing.target = entry.target || existing.target;
+      }
+      return;
+    }
+    const cmds = buildHostCommands(entry.target, entry.name);
+    byKey.set(key, {
+      id: key,
+      name: entry.name,
+      target: entry.target,
+      ip: entry.ip || null,
+      source: entry.source,
+      online: Boolean(entry.online),
+      os: entry.os || null,
+      hasAgy: entry.hasAgy ?? null,
+      hasRobotGate: entry.hasRobotGate ?? null,
+      devices: entry.devices || [],
+      ...cmds,
+    });
+  };
+
+  // 1. Local host
+  const localHostname = os.hostname();
+  const localUser = os.userInfo().username || "robot";
+  let localIp = "127.0.0.1";
+  try {
+    const ifaces = os.networkInterfaces();
+    for (const list of Object.values(ifaces)) {
+      for (const addr of list || []) {
+        if (addr && addr.family === "IPv4" && !addr.internal) {
+          localIp = addr.address;
+          break;
+        }
+      }
+      if (localIp !== "127.0.0.1") break;
+    }
+  } catch {
+    // ignore
+  }
+  const [localAgy, localRg] = await Promise.all([
+    cmdExistsLocal("agy"),
+    cmdExistsLocal("robot-gate"),
+  ]);
+  addHost({
+    name: `${localHostname} (this host)`,
+    target: `${localUser}@${localHostname}.local`,
+    ip: localIp,
+    source: "LOCAL",
+    online: true,
+    os: os.platform(),
+    hasAgy: Boolean(localAgy),
+    hasRobotGate: Boolean(localRg),
+  });
+
+  // 2. ~/.ssh/config (+ includes)
+  for (const cfg of parseSshConfigFile(path.join(os.homedir(), ".ssh", "config"))) {
+    for (const alias of cfg.aliases) {
+      const target = cfg.port ? `${alias}:${cfg.port}` : alias;
+      addHost({
+        name: alias,
+        target,
+        ip: cfg.hostname && /^\d+\.\d+\.\d+\.\d+$/.test(cfg.hostname) ? cfg.hostname : null,
+        source: "SSH CONFIG",
+        online: true,
+        os: null,
+      });
+    }
+  }
+
+  // 3. Parallel fast probes: Tailscale peers, Avahi mDNS SSH, LAN ARP neighbors
+  const [tsRes, avahiRes, neighRes] = await Promise.allSettled([
+    execFileAsync("tailscale", ["status", "--json"], { timeout: 1400, maxBuffer: 1024 * 1024 }),
+    execFileAsync("avahi-browse", ["-rt", "_ssh._tcp", "--parsable"], { timeout: 1200, maxBuffer: 512 * 1024 }),
+    execFileAsync("ip", ["-4", "neigh", "show"], { timeout: 800, maxBuffer: 512 * 1024 }),
+  ]);
+
+  if (tsRes.status === "fulfilled" && tsRes.value.stdout) {
+    try {
+      const ts = JSON.parse(tsRes.value.stdout);
+      for (const peer of Object.values(ts.Peer || {})) {
+        const ip = Array.isArray(peer.TailscaleIPs) ? peer.TailscaleIPs[0] : null;
+        const dns = typeof peer.DNSName === "string" ? peer.DNSName.replace(/\.$/, "") : null;
+        const shortName = peer.HostName || (dns ? dns.split(".")[0] : ip);
+        if (!shortName) continue;
+        // Skip mobile phones from SSH target list unless online Linux/macOS/Windows
+        const osName = String(peer.OS || "").toLowerCase();
+        if (osName === "ios" || osName === "android") continue;
+        addHost({
+          name: shortName,
+          target: `${localUser}@${dns || ip || shortName}`,
+          ip,
+          source: "TAILSCALE",
+          online: Boolean(peer.Online),
+          os: peer.OS || null,
+        });
+      }
+    } catch {
+      // ignore invalid JSON
+    }
+  }
+
+  if (avahiRes.status === "fulfilled" && avahiRes.value.stdout) {
+    for (const line of avahiRes.value.stdout.split(/\r?\n/)) {
+      if (!line.startsWith("=")) continue;
+      const parts = line.split(";");
+      if (parts.length < 9) continue;
+      const svcName = parts[3] || "";
+      const hostFqdn = parts[6] || "";
+      const ip = parts[7] || "";
+      const port = Number(parts[8] || 22);
+      if (!ip || ip.includes(":")) continue;
+      const hostTarget = hostFqdn || ip;
+      const target = port && port !== 22 ? `${localUser}@${hostTarget}:${port}` : `${localUser}@${hostTarget}`;
+      addHost({
+        name: svcName || hostFqdn.replace(/\.local$/, "") || ip,
+        target,
+        ip,
+        source: "mDNS",
+        online: true,
+        os: "linux",
+      });
+    }
+  }
+
+  if (neighRes.status === "fulfilled" && neighRes.value.stdout) {
+    let lanCount = 0;
+    for (const line of neighRes.value.stdout.split(/\r?\n/)) {
+      const m = line.match(/^(\d+\.\d+\.\d+\.\d+)\s+dev\s+\S+\s+lladdr\s+\S+\s+(\S+)/);
+      if (!m) continue;
+      const ip = m[1];
+      const st = m[2].toUpperCase();
+      if (st === "FAILED" || st === "INCOMPLETE" || ip.endsWith(".1")) continue;
+      if (byKey.has(ip)) continue;
+      if (lanCount >= 12) break;
+      lanCount += 1;
+      addHost({
+        name: ip,
+        target: `${localUser}@${ip}`,
+        ip,
+        source: "LAN",
+        online: st === "REACHABLE" || st === "DELAY",
+        os: null,
+      });
+    }
+  }
+
+  return Array.from(byKey.values());
+}
+
+async function probeRemoteSshHost(rawTarget) {
+  const target = sanitizeSshTarget(rawTarget);
+  if (!target) {
+    return {
+      ok: false,
+      target: String(rawTarget || ""),
+      reachable: false,
+      error: "Invalid SSH target. Use format user@host, alias, or IP[:port].",
+    };
+  }
+  const { hostSpec, port } = splitSshTargetPort(target);
+  const sshArgs = [
+    "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=4",
+    "-o", "StrictHostKeyChecking=accept-new",
+  ];
+  if (port) sshArgs.push("-p", String(port));
+  const remoteCmd =
+    'printf "HOST=%s\\nOS=%s\\nAGY=%s\\nRG=%s\\nPLUGIN=%s\\nDEV=%s\\n" ' +
+    '"$(hostname 2>/dev/null || echo unknown)" ' +
+    '"$(uname -s 2>/dev/null || echo unknown)" ' +
+    '"$(command -v agy 2>/dev/null || echo MISSING)" ' +
+    '"$(command -v robot-gate 2>/dev/null || echo MISSING)" ' +
+    '"$(test -f "$HOME/.gemini/config/plugins/graft-robotics/plugin.json" && echo INSTALLED || echo MISSING)" ' +
+    '"$(ls /dev/ttyACM* /dev/ttyUSB* /dev/video0 2>/dev/null | tr \'\\n\' \',\')"';
+  sshArgs.push(hostSpec, remoteCmd);
+
+  const cmds = buildHostCommands(target, hostSpec.replace(/^.*@/, ""));
+  try {
+    const { stdout } = await execFileAsync("ssh", sshArgs, { timeout: 6000, maxBuffer: 128 * 1024 });
+    const kv = {};
+    for (const line of stdout.split(/\r?\n/)) {
+      const idx = line.indexOf("=");
+      if (idx > 0) kv[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+    }
+    const devices = (kv.DEV || "").split(",").map((s) => s.trim()).filter(Boolean);
+    const hasAgy = Boolean(kv.AGY && kv.AGY !== "MISSING");
+    const hasRobotGate = Boolean(kv.RG && kv.RG !== "MISSING");
+    const hasPlugin = kv.PLUGIN === "INSTALLED";
+    return {
+      ok: true,
+      target,
+      reachable: true,
+      hostname: kv.HOST || hostSpec,
+      os: kv.OS || null,
+      hasAgy,
+      agyPath: hasAgy ? kv.AGY : null,
+      hasRobotGate,
+      robotGatePath: hasRobotGate ? kv.RG : null,
+      hasPlugin,
+      devices,
+      ...cmds,
+    };
+  } catch (err) {
+    const stderr = String(err?.stderr || err?.message || "SSH probe failed").trim();
+    const firstLine = stderr.split(/\r?\n/)[0] || "SSH probe failed";
+    return {
+      ok: false,
+      target,
+      reachable: false,
+      hasAgy: null,
+      hasRobotGate: null,
+      hasPlugin: null,
+      devices: [],
+      error: firstLine,
+      ...cmds,
+    };
+  }
+}
+
+async function launchAntigravitySshWindow(rawTarget) {
+  const target = sanitizeSshTarget(rawTarget);
+  if (!target) {
+    return { ok: false, launched: false, error: "Invalid SSH target." };
+  }
+  const { hostSpec } = splitSshTargetPort(target);
+  const cmds = buildHostCommands(target, hostSpec.replace(/^.*@/, ""));
+  const ideBin = (await cmdExistsLocal("antigravity")) || (await cmdExistsLocal("antigravity-ide"));
+  const hasGui = Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY);
+  if (!ideBin || !hasGui) {
+    return {
+      ok: true,
+      launched: false,
+      target,
+      reason: !ideBin
+        ? "antigravity IDE binary not found on PATH; use the copied SSH command."
+        : "Headless session (no DISPLAY/WAYLAND); run the copied command on your workstation.",
+      ...cmds,
+    };
+  }
+  try {
+    const child = spawn(ideBin, ["--new-window", "--remote", `ssh-remote+${hostSpec}`], {
+      detached: true,
+      stdio: "ignore",
+    });
+    child.unref();
+    return {
+      ok: true,
+      launched: true,
+      target,
+      message: `Opened Antigravity IDE SSH window for ${hostSpec}`,
+      ...cmds,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      launched: false,
+      target,
+      error: err instanceof Error ? err.message : String(err),
+      ...cmds,
+    };
+  }
+}
 
 /* -------------------------------------------------------------------------- */
 /*  Workspace Resolution & State Persistence                                  */
@@ -904,11 +1269,14 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_probe_hardware",
-    description: "App-only: probe local serial buses, V4L2 cameras, cell bridge (:8785), and enforcement gateway (:8080).",
+    description: "App-only: probe local serial buses, V4L2 cameras, cell bridge (:8785), enforcement gateway (:8080), and optional LAN/Tailscale/SSH robot fleet hosts.",
     inputSchema: {
       type: "object",
       properties: {
         workspaceDir: { type: "string" },
+        includeNetwork: { type: "boolean" },
+        probeSshHost: { type: "string" },
+        openSshHost: { type: "string" },
       },
       additionalProperties: true,
     },
@@ -2048,6 +2416,13 @@ async function handleToolCall(name, rawArgs) {
         probeResult: bridgeProbe,
         liveServos,
       });
+
+      const [networkHosts, sshProbe, sshLaunch] = await Promise.all([
+        args.includeNetwork ? discoverNetworkHosts() : Promise.resolve(null),
+        args.probeSshHost ? probeRemoteSshHost(args.probeSshHost) : Promise.resolve(null),
+        args.openSshHost ? launchAntigravitySshWindow(args.openSshHost) : Promise.resolve(null),
+      ]);
+
       return {
         content: [
           {
@@ -2060,7 +2435,10 @@ async function handleToolCall(name, rawArgs) {
               `  Enforcement Gateway (${state.gatewayUrl}): ${bridgeProbe.gatewayReachable ? `REACHABLE (${bridgeProbe.gatewayLatencyMs}ms)` : "offline"}`,
               `  Camera Feed: ${state.bridge.cameraConnected ? (state.bridge.cameraDevice || "connected") : "offline"}`,
               `  Active Mode: ${state.mode}`,
-            ].join("\n"),
+              networkHosts ? `  Network Hosts: ${networkHosts.length} discovered` : null,
+              sshProbe ? `  SSH Probe (${sshProbe.target}): ${sshProbe.reachable ? `ONLINE (agy=${sshProbe.hasAgy ? "yes" : "needs install"}, robot-gate=${sshProbe.hasRobotGate ? "yes" : "needs install"})` : `UNREACHABLE (${sshProbe.error})`}` : null,
+              sshLaunch ? `  SSH Launch (${sshLaunch.target}): ${sshLaunch.launched ? "opened Antigravity SSH window" : (sshLaunch.reason || sshLaunch.error || "command ready")}` : null,
+            ].filter(Boolean).join("\n"),
           },
         ],
         structuredContent: {
@@ -2070,6 +2448,9 @@ async function handleToolCall(name, rawArgs) {
           serial_ports: mergedHw.serialPorts,
           cameras: mergedHw.cameras.map((p) => ({ path: p, desc: "V4L2 Camera" })),
           video_devices: mergedHw.cameras.map((p) => ({ path: p, desc: "V4L2 Camera" })),
+          ...(networkHosts ? { networkHosts } : {}),
+          ...(sshProbe ? { sshProbe } : {}),
+          ...(sshLaunch ? { sshLaunch } : {}),
         },
       };
     }
