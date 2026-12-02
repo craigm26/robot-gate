@@ -24,8 +24,10 @@ These read files and print results. They don't touch hardware or change the work
 - `robot-gate verify --dir <cell>`: checks ROBOT.md, envelope.json and the audit log offline.
 - `robot-gate why --dir <cell>`: explains the latest gate receipt's failures and the files that changed.
 - `robot-gate verify-audit --dir <cell>`: checks the hash-chained audit log.
+- `robot-gate change status --dir <cell>`: checks whether unrecorded changes exist and whether the cell may run.
+- `robot-gate change verify --dir <cell>` / `robot-gate change log --dir <cell>`: verifies signed change-record signatures and lists the change chain under `.robot-gate/changes/`.
 - `robot-gate compliance-pack --verify <pack.zip>`: checks an evidence pack offline.
-- `robot-gate stack`: lists which components are active.
+- `robot-gate stack`: lists which components are active (core vs. opt-in layers).
 
 Report what the command printed. A failure is a result to explain, not something to work around.
 
@@ -35,7 +37,7 @@ Give these to the user to run at the cell. Don't run them yourself, even if aske
 
 - `robot-gate init --dir <cell> --preset <so-arm101|ur5e|fairino-fr5|xarm6|asimov-1> --sign`: creates ROBOT.md, gate.yaml and an Ed25519 key.
 - `robot-gate check --dir <cell> --sim-only`: the four-stage check without the live bus. `--live --port <port>` probes the arm.
-- `robot-gate change --dir <cell> --by <name> --note "<why>"`: records what changed since the last record, re-runs the checks and signs the record.
+- `robot-gate change --dir <cell>`: records what changed since the last record, re-runs the checks and signs the change record. For records requiring human review, run `robot-gate change confirm <N> --dir <cell> --by "<name or role>" --note "<why>"` (or `reject <N>`).
 - `robot-gate sign --dir <cell>`: re-signs ROBOT.md after an intended edit.
 - `robot-gate compliance-pack --dir <cell> --out <pack.zip>`: builds the evidence pack.
 
