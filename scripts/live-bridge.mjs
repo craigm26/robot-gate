@@ -370,14 +370,40 @@ export function createLiveBridge({
     }
   }
 
+  function normalizeSpocStatus(rawSpoc, fallbackState = null) {
+    if (typeof rawSpoc === "string" && rawSpoc.trim()) {
+      return rawSpoc.trim();
+    }
+    if (rawSpoc && typeof rawSpoc === "object") {
+      if (typeof rawSpoc.status === "string" && rawSpoc.status.trim()) {
+        if (rawSpoc.active_holder) {
+          return `${rawSpoc.status.trim().toUpperCase()} (${rawSpoc.active_holder})`;
+        }
+        return rawSpoc.status.trim();
+      }
+      if (rawSpoc.active_holder) {
+        return `LOCKED (${rawSpoc.active_holder})`;
+      }
+      if (rawSpoc.allowed === false) return "LOCKED";
+      if (rawSpoc.allowed === true) return "CLEAR";
+    }
+    if (typeof fallbackState === "string" && fallbackState.trim()) {
+      return fallbackState.trim();
+    }
+    return null;
+  }
+
   async function probeGateway() {
-    const paths = ["/healthz", "/health", "/"];
+    // Keep /healthz FIRST for validate-plugin.mjs mock & legacy dispatcher compatibility,
+    // then probe real robot-md-gateway status/health/OpenAPI routes on 401/403/404/405.
+    const paths = ["/healthz", "/v1/status", "/health", "/status", "/openapi.json", "/"];
     let last = {
       ok: false,
       reachable: false,
       status: 0,
       latencyMs: null,
       data: null,
+      endpoint: null,
       error: "Gateway unreachable",
     };
 
@@ -386,15 +412,21 @@ export function createLiveBridge({
         method: "GET",
         timeoutMs: healthTimeoutMs,
       });
-      last = res;
+      last = { ...res, endpoint: p };
       if (!res.reachable) {
         // Host/port unreachable or timed out — do not repeat timeouts across fallback paths
         break;
       }
       if (res.ok) {
-        return res;
+        if (p === "/openapi.json") {
+          const d = res.data;
+          if (!d || typeof d !== "object" || (!d.openapi && !d.paths && !d.info)) {
+            continue;
+          }
+        }
+        return last;
       }
-      if (res.status !== 404 && res.status !== 405) {
+      if (![401, 403, 404, 405].includes(res.status)) {
         break;
       }
     }
@@ -435,6 +467,81 @@ export function createLiveBridge({
     }
 
     const gatewayReachable = Boolean(gwRes.ok);
+    const gwData = gatewayReachable && gwRes.data && typeof gwRes.data === "object" ? gwRes.data : null;
+    const isOpenApi = Boolean(
+      gatewayReachable && (gwRes.endpoint === "/openapi.json" || (gwData?.openapi && gwData?.paths)),
+    );
+
+    let gatewayService = gwData?.service ?? gwData?.info?.title ?? (gatewayReachable ? "robot-md-gateway" : null);
+    let gatewayVersion = gwData?.version ?? gwData?.info?.version ?? null;
+    let gatewayAttestationKid =
+      gwData?.attestation_kid ??
+      gwData?.attestationKid ??
+      gwData?.signing_kid ??
+      gwData?.signingKid ??
+      gwData?.kid ??
+      null;
+    let gatewayBearerTier =
+      gwData?.bearer_tier ??
+      gwData?.bearerTier ??
+      gwData?.tier ??
+      null;
+    let spocStatus = normalizeSpocStatus(
+      gwData?.spoc_status ?? gwData?.spocStatus ?? gwData?.spoc ?? null,
+      gwData?.safety_state ?? gwData?.state ?? null,
+    );
+
+    // For real FastAPI robot-md-gateway (receiver.py), optionally query read-only /v1/audit/last
+    // when a bearer token is configured to read attestation kid / bearer tier without actuation.
+    if (gatewayReachable && isOpenApi && gwData?.paths?.["/v1/audit/last"]) {
+      const token = bearerToken && String(bearerToken).trim() ? String(bearerToken).trim() : null;
+      if (token) {
+        const auditRes = await requestJson(resolvedGatewayUrl, "/v1/audit/last", {
+          method: "GET",
+          headers: { Authorization: `Bearer ${token}` },
+          timeoutMs: healthTimeoutMs,
+        });
+        if (auditRes.ok && auditRes.data && typeof auditRes.data === "object") {
+          gatewayAttestationKid ||=
+            auditRes.data.attestation_kid ??
+            auditRes.data.signer_kid ??
+            auditRes.data.kid ??
+            auditRes.data.envelope_kid ??
+            null;
+          gatewayBearerTier ||= auditRes.data.tier ?? null;
+        }
+      }
+      if (!spocStatus && (gwData.paths["/v1/safety/clear"] || gwData.paths["/v1/safety/heartbeat"])) {
+        spocStatus = "SAFETY_MONITOR_ACTIVE";
+      }
+    }
+
+    if (!spocStatus && bridgeReachable) {
+      spocStatus = normalizeSpocStatus(
+        bobStatus?.spoc_status ??
+          bobStatus?.spocStatus ??
+          bobStatus?.spoc ??
+          healthRes.data?.spoc_status ??
+          healthRes.data?.spocStatus ??
+          healthRes.data?.spoc ??
+          null,
+      );
+    }
+
+    const activeCellDir = bridgeReachable
+      ? (bobStatus?.workspace_dir ??
+          bobStatus?.cell_dir ??
+          bobStatus?.root_dir ??
+          bobStatus?.dir ??
+          healthRes.data?.workspace_dir ??
+          healthRes.data?.cell_dir ??
+          healthRes.data?.root_dir ??
+          healthRes.data?.dir ??
+          null)
+      : null;
+    const activeEmbodiment = bridgeReachable
+      ? (bobStatus?.embodiment ?? healthRes.data?.embodiment ?? null)
+      : null;
 
     return {
       bridgeReachable,
@@ -442,9 +549,17 @@ export function createLiveBridge({
       health: bridgeReachable ? healthRes.data : null,
       bobStatus,
       cameraStatus,
+      activeCellDir,
+      activeEmbodiment,
       gatewayReachable,
       gatewayLatencyMs: gatewayReachable ? gwRes.latencyMs : null,
       gatewayHealth: gatewayReachable ? gwRes.data : null,
+      gatewayEndpoint: gatewayReachable ? (gwRes.endpoint || null) : null,
+      gatewayService,
+      gatewayVersion,
+      gatewayAttestationKid,
+      gatewayBearerTier,
+      spocStatus,
       cellUrl: resolvedCellUrl,
       gatewayUrl: resolvedGatewayUrl,
       probedAt: new Date().toISOString(),

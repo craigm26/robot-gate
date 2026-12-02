@@ -48,11 +48,17 @@ import {
   incrementCleanRunsOnDisk,
   loadCellState,
   patchRuntimeState,
+  readCameraCalibration,
+  readGateReceiptSummary,
+  readGatewayConfigHints,
   readRuntimeState,
+  readWorkbenchContext,
   recordSignedReceiptOnDisk,
   scaffoldCell,
   setTrustTierOnDisk,
   updateBoundsAndResign,
+  writeCameraCalibration,
+  writeWorkbenchContext,
 } from "./cell-scaffolder.mjs";
 
 import {
@@ -1042,10 +1048,168 @@ function scanLocalDevDevices() {
   };
 }
 
+function readGateEmbodiment(dirPath) {
+  try {
+    const gatePath = path.join(dirPath, "gate.yaml");
+    if (!fs.existsSync(gatePath)) return null;
+    const raw = fs.readFileSync(gatePath, "utf8");
+    const m = /^\s*embodiment:\s*["']?([^"'\r\n#]+)["']?/m.exec(raw);
+    return m ? m[1].trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasCellCharterOnDisk(dirPath) {
+  try {
+    return (
+      fs.existsSync(path.join(dirPath, "ROBOT.md")) ||
+      fs.existsSync(path.join(dirPath, ".robot-gate", "envelope.json")) ||
+      fs.existsSync(path.join(dirPath, "envelope.json"))
+    );
+  } catch {
+    return false;
+  }
+}
+
+function resolveLiveCellDir(probeResult) {
+  if (!probeResult?.bridgeReachable) return null;
+
+  const reported = probeResult.activeCellDir;
+  if (typeof reported === "string" && reported.trim()) {
+    const abs = path.resolve(reported.trim());
+    if (hasCellCharterOnDisk(abs)) return abs;
+  }
+
+  const liveEmb =
+    typeof probeResult.activeEmbodiment === "string"
+      ? probeResult.activeEmbodiment.trim().toLowerCase()
+      : "";
+  if (!liveEmb) return null;
+
+  const candidates = [];
+  if (process.env.GRAFT_LIVE_CELL_DIR) candidates.push(process.env.GRAFT_LIVE_CELL_DIR);
+  candidates.push(path.join(os.homedir(), "bob"));
+  candidates.push("/home/craigm26/bob");
+
+  const seen = new Set();
+  for (const cand of candidates) {
+    if (!cand) continue;
+    const abs = path.resolve(cand);
+    if (seen.has(abs)) continue;
+    seen.add(abs);
+    if (!hasCellCharterOnDisk(abs)) continue;
+    const gateEmb = readGateEmbodiment(abs);
+    if (gateEmb && gateEmb.toLowerCase() === liveEmb) {
+      return abs;
+    }
+  }
+  return null;
+}
+
+async function resolveRobotGateBin() {
+  const fromPath = await cmdExistsLocal("robot-gate");
+  if (fromPath) return fromPath;
+  const localBin = path.join(os.homedir(), ".local", "bin", "robot-gate");
+  if (fs.existsSync(localBin)) return localBin;
+  return null;
+}
+
+async function runLiveHardwareCheck(cellDir) {
+  const absDir = path.resolve(cellDir);
+  const tsUtc = new Date().toISOString();
+  if (!hasCellCharterOnDisk(absDir) && !fs.existsSync(path.join(absDir, "gate.yaml"))) {
+    return {
+      ok: false,
+      passed: false,
+      readOnlyL0: true,
+      cellDir: absDir,
+      stages: [],
+      output: `Cell directory '${absDir}' has no ROBOT.md or gate.yaml. Scaffold or bind a live cell first.`,
+      error: "CELL_NOT_INITIALIZED",
+      tsUtc,
+    };
+  }
+
+  const rgBin = await resolveRobotGateBin();
+  if (!rgBin) {
+    return {
+      ok: false,
+      passed: false,
+      readOnlyL0: true,
+      cellDir: absDir,
+      stages: [],
+      output: "robot-gate CLI not found on PATH or ~/.local/bin/robot-gate.",
+      error: "ROBOT_GATE_NOT_FOUND",
+      tsUtc,
+    };
+  }
+
+  // Strictly read-only L0_OBSERVE commands via execFile (no shell, never energizes motors)
+  let snapshotOut = "";
+  let snapshotOk = false;
+  try {
+    const res = await execFileAsync(rgBin, ["snapshot", "--dir", absDir, "--live"], {
+      timeout: 20000,
+      maxBuffer: 1024 * 1024,
+    });
+    snapshotOk = true;
+    snapshotOut = [res.stdout, res.stderr].filter(Boolean).join("\n").trim();
+  } catch (err) {
+    snapshotOk = false;
+    snapshotOut = [err?.stdout, err?.stderr, err?.message].filter(Boolean).join("\n").trim();
+  }
+
+  let checkOut = "";
+  let checkOk = false;
+  let checkExitCode = 0;
+  try {
+    const res = await execFileAsync(rgBin, ["check", "--dir", absDir, "--live"], {
+      timeout: 25000,
+      maxBuffer: 1024 * 1024,
+    });
+    checkOk = true;
+    checkOut = [res.stdout, res.stderr].filter(Boolean).join("\n").trim();
+  } catch (err) {
+    checkOk = false;
+    checkExitCode = typeof err?.code === "number" ? err.code : 1;
+    checkOut = [err?.stdout, err?.stderr, err?.message].filter(Boolean).join("\n").trim();
+  }
+
+  const receiptSummary = readGateReceiptSummary(absDir);
+  const output = [
+    `$ robot-gate snapshot --dir ${absDir} --live (${snapshotOk ? "OK" : "ERROR"})`,
+    snapshotOut || "(no output)",
+    "",
+    `$ robot-gate check --dir ${absDir} --live (${checkOk ? "PASS" : `EXIT ${checkExitCode}`})`,
+    checkOut || "(no output)",
+  ].join("\n");
+
+  return {
+    ok: true,
+    passed: Boolean(checkOk && receiptSummary.passed),
+    snapshotOk,
+    checkExitCode,
+    readOnlyL0: true,
+    cellDir: absDir,
+    stages: receiptSummary.stageDetails,
+    stageMap: receiptSummary.stages,
+    hardware_drift: receiptSummary.hardware_drift,
+    output,
+    tsUtc,
+  };
+}
+
 function enrichCellState(
   workspaceDir,
   baseState,
-  { probeResult = null, liveServos = null, localDev = null } = {},
+  {
+    probeResult = null,
+    liveServos = null,
+    localDev = null,
+    liveCellDir = undefined,
+    autoBoundLiveCell = false,
+  } = {},
 ) {
   const runtime = readRuntimeState(workspaceDir, STATE_DIR);
   const bridgeReachable = probeResult
@@ -1076,6 +1240,42 @@ function enrichCellState(
     gripperPct = clampPct(probeResult.bobStatus.gripper_pct, gripperPct);
   }
 
+  const gatewayHints = readGatewayConfigHints(workspaceDir);
+  const gatewayAttestationKid =
+    probeResult?.gatewayAttestationKid ??
+    runtime.bridge?.gatewayAttestationKid ??
+    gatewayHints.attestationKid ??
+    null;
+  const gatewayBearerTier =
+    probeResult?.gatewayBearerTier ??
+    runtime.bridge?.gatewayBearerTier ??
+    null;
+  const spocStatus =
+    probeResult?.spocStatus ??
+    runtime.bridge?.spocStatus ??
+    gatewayHints.spocStatus ??
+    null;
+  const gatewayEndpoint =
+    probeResult?.gatewayEndpoint ??
+    runtime.bridge?.gatewayEndpoint ??
+    null;
+  const gatewayService =
+    probeResult?.gatewayService ??
+    runtime.bridge?.gatewayService ??
+    null;
+  const gatewayVersion =
+    probeResult?.gatewayVersion ??
+    runtime.bridge?.gatewayVersion ??
+    null;
+  const resolvedLiveCellDir =
+    liveCellDir !== undefined
+      ? liveCellDir
+      : (probeResult ? resolveLiveCellDir(probeResult) : (runtime.bridge?.liveCellDir ?? null));
+  const activeEmbodiment =
+    probeResult?.activeEmbodiment ??
+    runtime.bridge?.activeEmbodiment ??
+    null;
+
   const bridge = {
     cellUrl: baseState.cellUrl,
     gatewayUrl: baseState.gatewayUrl,
@@ -1088,6 +1288,14 @@ function enrichCellState(
       null,
     gatewayReachable,
     gatewayLatencyMs: probeResult ? probeResult.gatewayLatencyMs : (runtime.bridge?.gatewayLatencyMs ?? null),
+    gatewayEndpoint,
+    gatewayService,
+    gatewayVersion,
+    gatewayAttestationKid,
+    gatewayBearerTier,
+    spocStatus,
+    activeEmbodiment,
+    liveCellDir: resolvedLiveCellDir,
     cameraConnected: Boolean(
       probeResult
         ? (probeResult.cameraStatus?.connected ?? probeResult.health?.camera_connected ?? false)
@@ -1100,6 +1308,23 @@ function enrichCellState(
       runtime.bridge?.cameraDevice ??
       null,
   };
+
+  const gatewayInfo = {
+    url: baseState.gatewayUrl,
+    reachable: gatewayReachable,
+    latencyMs: bridge.gatewayLatencyMs,
+    endpoint: gatewayEndpoint,
+    service: gatewayService,
+    version: gatewayVersion,
+    attestationKid: gatewayAttestationKid,
+    bearerTier: gatewayBearerTier,
+    spocStatus,
+    spocLease: gatewayHints.spocLease || null,
+  };
+
+  const workbenchContext = readWorkbenchContext(workspaceDir);
+  const cameraCalibration = readCameraCalibration(workspaceDir);
+  const gateReceiptStages = readGateReceiptSummary(workspaceDir);
 
   const liveJoints =
     liveServos?.ok && Array.isArray(liveServos.joints) && liveServos.joints.length > 0
@@ -1132,6 +1357,12 @@ function enrichCellState(
     gripperPct,
     namedPoses: BOB_NAMED_POSES,
     bridge,
+    gatewayInfo,
+    workbenchContext,
+    cameraCalibration,
+    gateReceiptStages,
+    liveCellDir: resolvedLiveCellDir,
+    autoBoundLiveCell: Boolean(autoBoundLiveCell),
     hardware: {
       ...baseState.hardware,
       serialPorts,
@@ -1143,21 +1374,40 @@ function enrichCellState(
   };
 }
 
-async function loadEnrichedCellState(workspaceDir, { probeLive = false, readServos = false } = {}) {
-  const baseState = loadCellState(workspaceDir, STATE_DIR);
+async function loadEnrichedCellState(
+  workspaceDir,
+  { probeLive = false, readServos = false, allowAutoBind = false } = {},
+) {
+  let effectiveDir = workspaceDir;
+  let baseState = loadCellState(effectiveDir, STATE_DIR);
   const localDev = scanLocalDevDevices();
   if (!probeLive) {
-    return enrichCellState(workspaceDir, baseState, { localDev });
+    return enrichCellState(effectiveDir, baseState, { localDev });
   }
 
-  const bridge = createBridgeForState(workspaceDir, baseState);
+  let bridge = createBridgeForState(effectiveDir, baseState);
   const probeResult = await bridge.probe();
+  const liveCellDir = resolveLiveCellDir(probeResult);
+
+  let autoBoundLiveCell = false;
+  if (
+    allowAutoBind &&
+    !baseState.initialized &&
+    liveCellDir &&
+    path.resolve(liveCellDir) !== path.resolve(effectiveDir)
+  ) {
+    effectiveDir = setActiveWorkspaceDir(liveCellDir);
+    baseState = loadCellState(effectiveDir, STATE_DIR);
+    bridge = createBridgeForState(effectiveDir, baseState);
+    autoBoundLiveCell = true;
+  }
+
   let liveServos = null;
   if (probeResult.bridgeReachable && readServos) {
     liveServos = await bridge.readLiveServos();
   }
 
-  const rt = readRuntimeState(workspaceDir, STATE_DIR);
+  const rt = readRuntimeState(effectiveDir, STATE_DIR);
   const nextBridge = {
     cellUrl: baseState.cellUrl,
     gatewayUrl: baseState.gatewayUrl,
@@ -1169,6 +1419,14 @@ async function loadEnrichedCellState(workspaceDir, { probeLive = false, readServ
       null,
     gatewayReachable: probeResult.gatewayReachable,
     gatewayLatencyMs: probeResult.gatewayLatencyMs,
+    gatewayEndpoint: probeResult.gatewayEndpoint ?? null,
+    gatewayService: probeResult.gatewayService ?? null,
+    gatewayVersion: probeResult.gatewayVersion ?? null,
+    gatewayAttestationKid: probeResult.gatewayAttestationKid ?? null,
+    gatewayBearerTier: probeResult.gatewayBearerTier ?? null,
+    spocStatus: probeResult.spocStatus ?? null,
+    activeEmbodiment: probeResult.activeEmbodiment ?? null,
+    liveCellDir,
     cameraConnected: Boolean(
       probeResult.cameraStatus?.connected ?? probeResult.health?.camera_connected ?? false,
     ),
@@ -1206,11 +1464,13 @@ async function loadEnrichedCellState(workspaceDir, { probeLive = false, readServ
     }
   }
 
-  patchRuntimeState(workspaceDir, STATE_DIR, patch);
-  return enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR), {
+  patchRuntimeState(effectiveDir, STATE_DIR, patch);
+  return enrichCellState(effectiveDir, loadCellState(effectiveDir, STATE_DIR), {
     probeResult,
     liveServos,
     localDev,
+    liveCellDir,
+    autoBoundLiveCell,
   });
 }
 
@@ -1250,13 +1510,49 @@ function formatStateSummary(state, { compact = false } = {}) {
   const bridgeSummary = state.bridge?.reachable
     ? `LIVE (${state.bridge.latencyMs ?? "?"}ms${state.bridge.version ? `, v${state.bridge.version}` : ""})`
     : "offline";
+  const gwParts = [
+    state.bridge?.gatewayReachable
+      ? `LIVE (${state.bridge.gatewayLatencyMs ?? "?"}ms)`
+      : "offline",
+  ];
+  if (state.gatewayInfo?.attestationKid) gwParts.push(`kid=${state.gatewayInfo.attestationKid}`);
+  if (state.gatewayInfo?.bearerTier) gwParts.push(`tier=${state.gatewayInfo.bearerTier}`);
+  if (state.gatewayInfo?.spocStatus) gwParts.push(`SPOC=${state.gatewayInfo.spocStatus}`);
+  const gatewaySummary = gwParts.join(", ");
+
+  const wpCount = Array.isArray(state.workbenchContext?.teachWaypoints)
+    ? state.workbenchContext.teachWaypoints.length
+    : 0;
+  const posed = state.workbenchContext?.posedJoints;
+  const posedKeys = posed && typeof posed === "object" && !Array.isArray(posed) ? Object.keys(posed) : [];
+  const camCalSummary = state.cameraCalibration?.calibrated
+    ? "calibrated (4-corner)"
+    : state.cameraCalibration
+      ? "saved"
+      : "uncalibrated";
+  const hwDriftStatus = state.gateReceiptStages?.hardware_drift || "NOT_MEASURED";
+  const gwCtxSummary = [
+    state.gatewayInfo?.attestationKid ? `kid=${state.gatewayInfo.attestationKid}` : null,
+    state.gatewayInfo?.spocStatus ? `SPOC=${state.gatewayInfo.spocStatus}` : null,
+  ].filter(Boolean).join(" ") || (state.bridge?.gatewayReachable ? "live" : "offline");
+  const workbenchContextLine =
+    `Workbench Context: teach=${wpCount} waypoint${wpCount === 1 ? "" : "s"} · ` +
+    `posedJoints=${posedKeys.length > 0 ? `modified (${posedKeys.length})` : "live/home"} · ` +
+    `camCal=${camCalSummary} · Stage 2 hardware_drift=${hwDriftStatus} · gateway=${gwCtxSummary}` +
+    (state.autoBoundLiveCell
+      ? ` · autoBound=${state.workspaceDir}`
+      : state.liveCellDir && state.liveCellDir !== state.workspaceDir
+        ? ` · liveCellDir=${state.liveCellDir}`
+        : "");
+
   const serialSummary = serialCount > 0 ? state.hardware.serialPorts.join(", ") : "none";
   const camSummary = camCount > 0 ? state.hardware.cameras.join(", ") : "none";
   return [
     `Cell: ${state.cellName} (${state.preset}, ${state.initialized ? "signed on disk" : "zero-hardware demo"}) · ${modeLabel} · ${state.workspaceDir}`,
     `Trust: ${formatTrustBrief(state.trust)} · ${holdSummary} · Gripper: ${state.gripperPct ?? 50}%`,
-    `Bridge (:8785): ${bridgeSummary} · Gateway (:8080): ${state.bridge?.gatewayReachable ? `LIVE (${state.bridge.gatewayLatencyMs ?? "?"}ms)` : "offline"} · Local /dev: serial=[${serialSummary}], cameras=[${camSummary}]`,
+    `Bridge (:8785): ${bridgeSummary} · Gateway (:8080): ${gatewaySummary} · Local /dev: serial=[${serialSummary}], cameras=[${camSummary}]`,
     `Charter: ${state.charter.signed ? `Ed25519 verified (kid=${state.charter.kid})` : state.initialized ? "UNSIGNED / TAMPERED" : "preview (not yet scaffolded)"} · Audit chain: ${state.auditChainValid ? "VALID" : "BROKEN"} · Receipts: ${state.receipts.length}`,
+    workbenchContextLine,
     `TCP: [${tcp}] · Workspace: [${ws.min_m.join(", ")}]..[${ws.max_m.join(", ")}] m · Keep-outs: ${koNames} · Limits: <= ${state.limits.maxVelocityMps} m/s, <= ${state.limits.maxForceN} N`,
     `Safety note: software checks provide 0 PL/SIL credit and never replace a physical ISO 13850 E-stop.`,
   ].join("\n");
@@ -1265,16 +1561,19 @@ function formatStateSummary(state, { compact = false } = {}) {
 function buildDenyRemediation(proposal, state) {
   const tips = [];
   const ws = state.envelope.workspace;
-  const hitSeg = (proposal.segments || []).find((s) => s.hitBox);
+  const hitSeg = (proposal.segments || []).find((s) => s.hitBox || s.collidingLink);
   if (proposal.denyCodes.includes("KEEPOUT_VIOLATION")) {
+    const linkPrefix = proposal.collidingLink && proposal.collidingLink !== "TCP"
+      ? `${proposal.collisionType || "LINK_COLLISION"} on ${proposal.collidingLink}: `
+      : "";
     if (hitSeg?.hitBox?.safeZLiftM !== null && hitSeg?.hitBox?.safeZLiftM !== undefined) {
       tips.push(
-        `Raise target Z to at least ${hitSeg.hitBox.safeZLiftM} m to clear '${hitSeg.hitBox.id}' by 50 mm, or route around it.`,
+        `${linkPrefix}Raise target Z to at least ${hitSeg.hitBox.safeZLiftM} m to clear '${hitSeg.hitBox.id}' by 50 mm, or route around it.`,
       );
     } else if (hitSeg?.hitBox) {
-      tips.push(`Route the path around keep-out '${hitSeg.hitBox.id}' outside its X/Y bounds.`);
+      tips.push(`${linkPrefix}Route the path around keep-out '${hitSeg.hitBox.id}' outside its X/Y bounds.`);
     } else {
-      tips.push("Adjust waypoints to stay clear of all keep-out zones.");
+      tips.push(`${linkPrefix}Adjust waypoints to stay clear of all keep-out zones.`);
     }
   }
   if (proposal.denyCodes.includes("WORKSPACE_VIOLATION")) {
@@ -1308,9 +1607,12 @@ function formatProposalSummary(proposal, state) {
   const stageLines = proposal.stages
     .map((s) => `  - [${s.status}] ${s.name}: ${s.detail}`)
     .join("\n");
+  const collisionPart = proposal.collisionType || proposal.collidingLink
+    ? ` · Collision: ${proposal.collisionType || "KEEPOUT_VIOLATION"} (${proposal.collidingLink || "TCP"})`
+    : "";
   const lines = [
     `Pre-Flight ${verdict} (${shortHash}…) · ${proposal.goal}${proposal.denyCodes.length ? ` [${proposal.denyCodes.join(", ")}]` : ""}`,
-    `Margin: ${proposal.minMarginMm} mm · Latency: ${proposal.checkLatencyUs} µs · Mode: ${modeLabel} · Trust: ${state.trust.level}`,
+    `Margin: ${proposal.minMarginMm} mm${collisionPart} · Latency: ${proposal.checkLatencyUs} µs · Mode: ${modeLabel} · Trust: ${state.trust.level}`,
     `Plan Hash: ${proposal.planHash}`,
     `Swept-Path Gate:\n${stageLines}`,
   ];
@@ -1667,7 +1969,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_probe_hardware",
-    description: "App-only: probe local serial buses, V4L2 cameras, cell bridge (:8785), enforcement gateway (:8080), and optional LAN/Tailscale/SSH robot fleet hosts.",
+    description: "App-only: probe local serial buses, V4L2 cameras, cell bridge (:8785), enforcement gateway (:8080), LAN/Tailscale/SSH hosts, persist Workbench context/camera calibration, or run read-only L0 live hardware check.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1675,6 +1977,18 @@ const TOOL_DEFINITIONS = [
         includeNetwork: { type: "boolean" },
         probeSshHost: { type: "string" },
         openSshHost: { type: "string" },
+        saveContext: {
+          type: "object",
+          description: "Persist shared Workbench context (posedJoints, teachWaypoints, lastSshProbes, etc.) to .robot-gate/workbench_context.json.",
+        },
+        cameraCalibration: {
+          type: "object",
+          description: "Persist 4-corner overhead camera calibration transform/points to .robot-gate/camera_cal.json (pass { reset: true } to clear).",
+        },
+        runLiveCheck: {
+          type: "boolean",
+          description: "Run read-only L0_OBSERVE live hardware verification (robot-gate snapshot --live && robot-gate check --live) without energizing motors.",
+        },
       },
       additionalProperties: true,
     },
@@ -1697,15 +2011,19 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_preview_motion",
-    description: "App-only: run 5-stage deterministic swept-path pre-flight preview without actuating motors.",
+    description: "App-only: run 5-stage deterministic swept-path pre-flight preview (single target or multi-step steps array) without actuating motors.",
     inputSchema: {
       type: "object",
       properties: {
         goal: { type: "string" },
         pose: { type: "string" },
         demoMove: { type: "string" },
-        steps: { type: "array" },
+        steps: {
+          type: "array",
+          description: "Ordered multi-step waypoints ([{ target_m, label, velocity_mps?, force_n? }]) verified sequentially in one call.",
+        },
         start: { type: "array" },
+        startTcp_m: { type: "array" },
         target: { type: "array" },
         target_m: { type: "array" },
         target_xyz: { type: "array" },
@@ -1976,13 +2294,26 @@ function formatWorkspaceBoundsHint(state) {
 
 function resolveMotionPlanInput(args, state) {
   if (Array.isArray(args?.steps) && args.steps.length > 0) {
+    const velDefault = Math.min(0.15, Number(state.limits?.maxVelocityMps || 0.3));
+    const forceDefault = Math.min(5.0, Number(state.limits?.maxForceN || 10.0));
+    const normalizedInputSteps = args.steps.map((s, idx) => {
+      const rawTarget = s?.target_m || s?.target || s?.tcp_m || s?.xyz_m;
+      return {
+        ...s,
+        label: s?.label || s?.name || `Leg ${idx + 1}`,
+        tool: s?.tool || "arm.move_bounded",
+        target_m: Array.isArray(rawTarget) ? rawTarget.map(Number) : rawTarget,
+        velocity_mps: s?.velocity_mps ?? s?.speed_m_s ?? args?.velocity_mps ?? velDefault,
+        force_n: s?.force_n ?? args?.force_n ?? forceDefault,
+      };
+    });
     return {
-      steps: args.steps,
+      steps: normalizedInputSteps,
       goal:
         args?.goal ||
-        (args.steps.length === 1 && Array.isArray(args.steps[0]?.target_m)
-          ? `Move to [${args.steps[0].target_m.map((n) => Number(n).toFixed(3)).join(", ")}] m`
-          : "Bounded motion plan"),
+        (normalizedInputSteps.length === 1 && Array.isArray(normalizedInputSteps[0]?.target_m)
+          ? `Move to [${normalizedInputSteps[0].target_m.map((n) => Number(n).toFixed(3)).join(", ")}] m`
+          : `Multi-step plan (${normalizedInputSteps.length} legs)`),
     };
   }
 
@@ -2083,6 +2414,10 @@ function runPreviewInternal(workspaceDir, args, isWorkbenchPointPreview = false)
         approved: false,
         verdict: "DENY",
         denyCodes: [resolved.code || "MISSING_MOTION_TARGET"],
+        collidingLink: null,
+        collisionType: null,
+        linkClearancesMm: null,
+        legVerdicts: [],
         reason: resolved.error,
       },
     };
@@ -2107,6 +2442,7 @@ function runPreviewInternal(workspaceDir, args, isWorkbenchPointPreview = false)
     softwareHold: state.estop.softwareHold,
     mode: "preview",
     initialized: state.initialized,
+    presetId: state.preset,
   });
 
   // Persist proposal + preview receipt
@@ -2120,12 +2456,34 @@ function runPreviewInternal(workspaceDir, args, isWorkbenchPointPreview = false)
 
   const updatedState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
   const firstSeg = proposal.segments[0] || null;
-  const hitSeg = proposal.segments.find((s) => s.hitBox) || firstSeg;
+  const hitSeg = proposal.segments.find((s) => s.hitBox || s.collidingLink) || firstSeg;
   const firstHitBox = hitSeg?.hitBox || null;
   const firstBreach = hitSeg?.breaches?.[0] || firstSeg?.breaches?.[0] || null;
   const lastStep = proposal.normalizedSteps[proposal.normalizedSteps.length - 1] || null;
   const verdict = proposal.approved ? "ALLOW" : "DENY";
   const failedStage = proposal.stages.find((s) => !s.passed);
+  const collidingLink = proposal.collidingLink ?? hitSeg?.collidingLink ?? null;
+  const collisionType = proposal.collisionType ?? hitSeg?.collisionType ?? null;
+  const linkClearancesMm =
+    proposal.linkClearancesMm ?? hitSeg?.linkClearancesMm ?? firstSeg?.linkClearancesMm ?? null;
+  const wholeArmChecked = Boolean(proposal.wholeArmChecked);
+  const legVerdicts = (proposal.segments || []).map((seg, idx) => ({
+    index: seg.index ?? idx,
+    label: seg.label || `Leg ${idx + 1}`,
+    from_m: seg.from_m,
+    to_m: seg.to_m,
+    approved: Boolean(seg.approved),
+    verdict: seg.approved ? "ALLOW" : "DENY",
+    minMarginMm: seg.minMarginMm,
+    workspaceMarginMm: seg.workspaceMarginMm,
+    keepOutClearanceMm: seg.keepOutClearanceMm,
+    denyCodes: seg.denyCodes || [],
+    hitBox: seg.hitBox || null,
+    collidingLink: seg.collidingLink ?? null,
+    collisionType: seg.collisionType ?? null,
+    linkClearancesMm: seg.linkClearancesMm ?? null,
+    breaches: seg.breaches || [],
+  }));
 
   const structured = {
     ...updatedState,
@@ -2145,6 +2503,10 @@ function runPreviewInternal(workspaceDir, args, isWorkbenchPointPreview = false)
     breachMm: proposal.approved ? 0 : Math.abs(proposal.minMarginMm),
     breachedBox: firstBreach?.boxId || firstHitBox?.id || null,
     hitBox: firstHitBox,
+    collidingLink,
+    collisionType,
+    linkClearancesMm,
+    wholeArmChecked,
     safeZLiftM: firstHitBox?.safeZLiftM ?? null,
     entryPoint: firstBreach?.entryPoint || null,
     exitPoint: firstBreach?.exitPoint || null,
@@ -2156,6 +2518,9 @@ function runPreviewInternal(workspaceDir, args, isWorkbenchPointPreview = false)
     stageList: proposal.stages,
     stageMap: toStageMap(proposal.stages),
     segments: proposal.segments,
+    legVerdicts,
+    stepCount: legVerdicts.length,
+    allLegsAllowed: Boolean(proposal.approved && legVerdicts.every((l) => l.approved)),
     receiptPreview: proposal.receiptPreview,
     tsUtc: proposal.tsUtc,
   };
@@ -2244,6 +2609,7 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
     softwareHold: state.estop.softwareHold,
     mode: dryRunRequested ? "preview" : "execute",
     initialized: state.initialized,
+    presetId: state.preset,
   });
 
   const denyCodes = [...recheck.denyCodes];
@@ -2338,20 +2704,27 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
     };
 
     let res = await bridge.executePlan(planPayload);
-    // Fallback to /v1/bob/move if bridge does not mount /v1/plan/dry-run
+    // Fallback to sequential /v1/bob/move legs if bridge does not mount /v1/plan/dry-run
     if (!res.ok && res.status === 404) {
-      const speedPct = clampPct(
-        ((finalSeg?.velocity_mps ?? 0.15) / Math.max(0.01, state.limits.maxVelocityMps)) * 100,
-        30,
-      );
-      res = await bridge.moveBob({
-        xyz_m: nextTcp,
-        gripper_pct: state.gripperPct,
-        speed_pct: speedPct,
-        force_n: finalSeg?.force_n ?? 5.0,
-        live_hardware: true,
-        confirm_hardware_estop: true,
-      });
+      const segs =
+        recheck.segments.length > 0
+          ? recheck.segments
+          : [{ to_m: nextTcp, velocity_mps: 0.15, force_n: 5.0 }];
+      for (const seg of segs) {
+        const speedPct = clampPct(
+          ((seg?.velocity_mps ?? 0.15) / Math.max(0.01, state.limits.maxVelocityMps)) * 100,
+          30,
+        );
+        res = await bridge.moveBob({
+          xyz_m: seg.to_m,
+          gripper_pct: state.gripperPct,
+          speed_pct: speedPct,
+          force_n: seg?.force_n ?? 5.0,
+          live_hardware: true,
+          confirm_hardware_estop: true,
+        });
+        if (!res.ok) break;
+      }
     }
 
     bridgeResponse = res;
@@ -2565,6 +2938,11 @@ async function engageSoftwareHold(workspaceDir, reason) {
 
 async function handleToolCall(name, rawArgs) {
   const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
+  const hasExplicitWorkspace = Boolean(
+    (typeof args.workspaceDir === "string" && args.workspaceDir.trim()) ||
+    (typeof args.workspace_dir === "string" && args.workspace_dir.trim()) ||
+    (typeof args.filePath === "string" && args.filePath.trim()),
+  );
   const workspaceDir = resolveWorkspaceDir(args);
 
   switch (name) {
@@ -2575,7 +2953,11 @@ async function handleToolCall(name, rawArgs) {
         typeof args.openTrust === "string" && args.openTrust.trim()
           ? args.openTrust.trim()
           : null;
-      const state = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: true });
+      const state = await loadEnrichedCellState(workspaceDir, {
+        probeLive: true,
+        readServos: true,
+        allowAutoBind: !hasExplicitWorkspace,
+      });
       return {
         content: [
           {
@@ -2601,7 +2983,11 @@ async function handleToolCall(name, rawArgs) {
     }
 
     case "open_charter_viewer": {
-      const state = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: true });
+      const state = await loadEnrichedCellState(workspaceDir, {
+        probeLive: true,
+        readServos: true,
+        allowAutoBind: !hasExplicitWorkspace,
+      });
       return {
         content: [
           {
@@ -2625,7 +3011,11 @@ async function handleToolCall(name, rawArgs) {
 
     case "get_cell_status": {
       const [state, driverScan] = await Promise.all([
-        loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: true }),
+        loadEnrichedCellState(workspaceDir, {
+          probeLive: true,
+          readServos: true,
+          allowAutoBind: !hasExplicitWorkspace,
+        }),
         probeLocalDriverMatches(),
       ]);
       const driverSummary = driverScan.recommendedDrivers.length
@@ -2749,7 +3139,11 @@ async function handleToolCall(name, rawArgs) {
         }
       }
       const [state, driverScan] = await Promise.all([
-        loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: true }),
+        loadEnrichedCellState(workspaceDir, {
+          probeLive: true,
+          readServos: true,
+          allowAutoBind: !hasExplicitWorkspace && !args.preset,
+        }),
         probeLocalDriverMatches(),
       ]);
       return {
@@ -2764,8 +3158,51 @@ async function handleToolCall(name, rawArgs) {
     }
 
     case "app_probe_hardware": {
-      const stateBefore = loadCellState(workspaceDir, STATE_DIR);
-      const bridge = createBridgeForState(workspaceDir, stateBefore);
+      const hasSaveContext = args.saveContext && typeof args.saveContext === "object" && !Array.isArray(args.saveContext);
+      const hasCameraCalibration = args.cameraCalibration !== undefined;
+      const runLiveCheckFlag = Boolean(args.runLiveCheck);
+      const saveOnly =
+        (hasSaveContext || hasCameraCalibration) &&
+        !runLiveCheckFlag &&
+        !args.includeNetwork &&
+        !args.probeSshHost &&
+        !args.openSshHost;
+
+      if (saveOnly) {
+        if (hasSaveContext) {
+          writeWorkbenchContext(workspaceDir, args.saveContext);
+        }
+        if (hasCameraCalibration) {
+          writeCameraCalibration(workspaceDir, args.cameraCalibration);
+        }
+        const localDev = scanLocalDevDevices();
+        const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR), { localDev });
+        return {
+          content: [
+            {
+              type: "text",
+              text: [
+                hasSaveContext ? `Saved Workbench context to ${path.join(workspaceDir, ".robot-gate", "workbench_context.json")}.` : null,
+                hasCameraCalibration ? `Updated camera calibration in ${path.join(workspaceDir, ".robot-gate", "camera_cal.json")}.` : null,
+              ].filter(Boolean).join("\n"),
+            },
+          ],
+          structuredContent: {
+            ...state,
+            host: os.hostname(),
+            serials: localDev.serialPorts.map((p) => ({ path: p, desc: "USB Serial Bus" })),
+            serial_ports: localDev.serialPorts,
+            cameras: localDev.cameras.map((p) => ({ path: p, desc: "V4L2 Camera" })),
+            video_devices: localDev.cameras.map((p) => ({ path: p, desc: "V4L2 Camera" })),
+            contextSaved: hasSaveContext,
+            cameraCalibrationSaved: hasCameraCalibration,
+          },
+        };
+      }
+
+      let effectiveDir = workspaceDir;
+      let stateBefore = loadCellState(effectiveDir, STATE_DIR);
+      let bridge = createBridgeForState(effectiveDir, stateBefore);
       const [hwLocal, bridgeProbe] = await Promise.all([
         probeLocalHardware({
           cellUrl: stateBefore.cellUrl,
@@ -2774,6 +3211,27 @@ async function handleToolCall(name, rawArgs) {
         }),
         bridge.probe(),
       ]);
+
+      const liveCellDir = resolveLiveCellDir(bridgeProbe);
+      let autoBoundLiveCell = false;
+      if (
+        !hasExplicitWorkspace &&
+        !stateBefore.initialized &&
+        liveCellDir &&
+        path.resolve(liveCellDir) !== path.resolve(effectiveDir)
+      ) {
+        effectiveDir = setActiveWorkspaceDir(liveCellDir);
+        stateBefore = loadCellState(effectiveDir, STATE_DIR);
+        bridge = createBridgeForState(effectiveDir, stateBefore);
+        autoBoundLiveCell = true;
+      }
+
+      if (hasSaveContext) {
+        writeWorkbenchContext(effectiveDir, args.saveContext);
+      }
+      if (hasCameraCalibration) {
+        writeCameraCalibration(effectiveDir, args.cameraCalibration);
+      }
 
       let liveServos = null;
       if (bridgeProbe.bridgeReachable) {
@@ -2797,6 +3255,14 @@ async function handleToolCall(name, rawArgs) {
           null,
         gatewayReachable: bridgeProbe.gatewayReachable,
         gatewayLatencyMs: bridgeProbe.gatewayLatencyMs,
+        gatewayEndpoint: bridgeProbe.gatewayEndpoint ?? null,
+        gatewayService: bridgeProbe.gatewayService ?? null,
+        gatewayVersion: bridgeProbe.gatewayVersion ?? null,
+        gatewayAttestationKid: bridgeProbe.gatewayAttestationKid ?? null,
+        gatewayBearerTier: bridgeProbe.gatewayBearerTier ?? null,
+        spocStatus: bridgeProbe.spocStatus ?? null,
+        activeEmbodiment: bridgeProbe.activeEmbodiment ?? null,
+        liveCellDir,
         cameraConnected: Boolean(
           bridgeProbe.cameraStatus?.connected ?? bridgeProbe.health?.camera_connected ?? false,
         ),
@@ -2807,7 +3273,7 @@ async function handleToolCall(name, rawArgs) {
           null,
       };
 
-      const rt = readRuntimeState(workspaceDir, STATE_DIR);
+      const rt = readRuntimeState(effectiveDir, STATE_DIR);
       const patch = {
         hardware: mergedHw,
         bridge: nextBridge,
@@ -2821,19 +3287,44 @@ async function handleToolCall(name, rawArgs) {
           patch.gripperPct = clampPct(bridgeProbe.bobStatus.gripper_pct, rt.gripperPct ?? 50);
         }
       }
-      patchRuntimeState(workspaceDir, STATE_DIR, patch);
+      patchRuntimeState(effectiveDir, STATE_DIR, patch);
 
-      const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR), {
-        probeResult: bridgeProbe,
-        liveServos,
-      });
+      const liveCheckDir = hasCellCharterOnDisk(effectiveDir) || fs.existsSync(path.join(effectiveDir, "gate.yaml"))
+        ? effectiveDir
+        : (liveCellDir || effectiveDir);
 
-      const [driverScan, networkHosts, sshProbe, sshLaunch] = await Promise.all([
+      const [driverScan, networkHosts, sshProbe, sshLaunch, liveCheckResult] = await Promise.all([
         probeLocalDriverMatches(mergedHw),
         args.includeNetwork ? discoverNetworkHosts() : Promise.resolve(null),
         args.probeSshHost ? probeRemoteSshHost(args.probeSshHost) : Promise.resolve(null),
         args.openSshHost ? launchAntigravitySshWindow(args.openSshHost) : Promise.resolve(null),
+        runLiveCheckFlag ? runLiveHardwareCheck(liveCheckDir) : Promise.resolve(null),
       ]);
+
+      if (sshProbe && (stateBefore.initialized || hasCellCharterOnDisk(effectiveDir))) {
+        const prevCtx = readWorkbenchContext(effectiveDir);
+        const prevProbes = Array.isArray(prevCtx.lastSshProbes) ? prevCtx.lastSshProbes : [];
+        const compactProbe = {
+          target: sshProbe.target,
+          reachable: Boolean(sshProbe.reachable),
+          hostname: sshProbe.hostname || null,
+          hasAgy: sshProbe.hasAgy ?? null,
+          hasRobotGate: sshProbe.hasRobotGate ?? null,
+          probedAt: new Date().toISOString(),
+        };
+        const mergedProbes = [
+          compactProbe,
+          ...prevProbes.filter((p) => p && p.target !== compactProbe.target),
+        ].slice(0, 10);
+        writeWorkbenchContext(effectiveDir, { lastSshProbes: mergedProbes });
+      }
+
+      const state = enrichCellState(effectiveDir, loadCellState(effectiveDir, STATE_DIR), {
+        probeResult: bridgeProbe,
+        liveServos,
+        liveCellDir,
+        autoBoundLiveCell,
+      });
 
       return {
         content: [
@@ -2844,7 +3335,7 @@ async function handleToolCall(name, rawArgs) {
               `  Serial ports: ${mergedHw.serialPorts.length ? mergedHw.serialPorts.join(", ") : "none detected"}`,
               `  Cameras: ${mergedHw.cameras.length ? mergedHw.cameras.join(", ") : "none detected"}`,
               `  Cell Bridge (${state.cellUrl}): ${bridgeProbe.bridgeReachable ? `REACHABLE (${bridgeProbe.bridgeLatencyMs}ms)` : "offline"}`,
-              `  Enforcement Gateway (${state.gatewayUrl}): ${bridgeProbe.gatewayReachable ? `REACHABLE (${bridgeProbe.gatewayLatencyMs}ms)` : "offline"}`,
+              `  Enforcement Gateway (${state.gatewayUrl}): ${bridgeProbe.gatewayReachable ? `REACHABLE (${bridgeProbe.gatewayLatencyMs}ms)` : "offline"}${state.gatewayInfo?.attestationKid ? ` [kid=${state.gatewayInfo.attestationKid}]` : ""}${state.gatewayInfo?.spocStatus ? ` [SPOC=${state.gatewayInfo.spocStatus}]` : ""}`,
               `  Camera Feed: ${state.bridge.cameraConnected ? (state.bridge.cameraDevice || "connected") : "offline"}`,
               `  Active Mode: ${state.mode}`,
               driverScan.recommendedDrivers.length
@@ -2853,6 +3344,7 @@ async function handleToolCall(name, rawArgs) {
               networkHosts ? `  Network Hosts: ${networkHosts.length} discovered` : null,
               sshProbe ? `  SSH Probe (${sshProbe.target}): ${sshProbe.reachable ? `ONLINE (agy=${sshProbe.hasAgy ? "yes" : "needs install"}, robot-gate=${sshProbe.hasRobotGate ? "yes" : "needs install"}, drivers=${(sshProbe.recommendedDrivers || []).map((d) => d.id).join(",") || "none"})` : `UNREACHABLE (${sshProbe.error})`}` : null,
               sshLaunch ? `  SSH Launch (${sshLaunch.target}): ${sshLaunch.launched ? "opened Antigravity SSH window" : (sshLaunch.reason || sshLaunch.error || "command ready")}` : null,
+              liveCheckResult ? `  Live Hardware Check (L0 read-only): ${liveCheckResult.passed ? "PASS" : "FAIL"} (Stage 2 hardware_drift=${state.gateReceiptStages?.hardware_drift || "NOT_MEASURED"})` : null,
             ].filter(Boolean).join("\n"),
           },
         ],
@@ -2864,9 +3356,12 @@ async function handleToolCall(name, rawArgs) {
           cameras: mergedHw.cameras.map((p) => ({ path: p, desc: "V4L2 Camera" })),
           video_devices: mergedHw.cameras.map((p) => ({ path: p, desc: "V4L2 Camera" })),
           recommendedDrivers: driverScan.recommendedDrivers,
+          ...(hasSaveContext ? { contextSaved: true } : {}),
+          ...(hasCameraCalibration ? { cameraCalibrationSaved: true } : {}),
           ...(networkHosts ? { networkHosts } : {}),
           ...(sshProbe ? { sshProbe } : {}),
           ...(sshLaunch ? { sshLaunch } : {}),
+          ...(liveCheckResult ? { liveCheckResult } : {}),
         },
       };
     }
@@ -2955,6 +3450,7 @@ async function handleToolCall(name, rawArgs) {
           softwareHold: state0.estop.softwareHold,
           mode: "preview",
           initialized: state0.initialized,
+          presetId: activePreset.id,
         });
 
         if (ev.approved) {
@@ -3497,6 +3993,7 @@ async function handleToolCall(name, rawArgs) {
         softwareHold: stateBefore.estop.softwareHold,
         mode: liveHardware ? "execute" : "preview",
         initialized: stateBefore.initialized,
+        presetId: stateBefore.preset,
       });
 
       const denyCodes = [...proposal.denyCodes];
@@ -4227,7 +4724,11 @@ async function handleRequest(req) {
           return;
         }
         if (uri === "graft://cell/state") {
-          const state = await loadEnrichedCellState(getActiveWorkspaceDir(), { probeLive: true, readServos: true });
+          const state = await loadEnrichedCellState(getActiveWorkspaceDir(), {
+            probeLive: true,
+            readServos: true,
+            allowAutoBind: true,
+          });
           if (!isNotification) {
             writeResult(id, {
               contents: [

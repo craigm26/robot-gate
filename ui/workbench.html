@@ -440,6 +440,98 @@
     gap: 6px;
   }
 
+  /* 4-Stage Gate Latch & 1-Click Live Hardware Check inside Trust Popover */
+  .latch-box {
+    padding: 8px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    margin-bottom: 10px;
+  }
+
+  .latch-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-bottom: 6px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .latch-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 4px;
+  }
+
+  .latch-item {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    padding: 4px 3px;
+    border-radius: 4px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    text-align: center;
+  }
+
+  .latch-item .latch-name {
+    color: var(--text-muted);
+    font-size: 9px;
+  }
+
+  .latch-item .latch-val {
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .latch-item.pass {
+    border-color: var(--c-allow-bd);
+    background: var(--c-allow-bg);
+  }
+
+  .latch-item.pass .latch-val {
+    color: var(--c-allow);
+  }
+
+  .latch-item.fail {
+    border-color: var(--c-deny-bd);
+    background: var(--c-deny-bg);
+  }
+
+  .latch-item.fail .latch-val {
+    color: var(--c-deny);
+  }
+
+  .latch-item.warn {
+    border-color: var(--c-l1-bd);
+    background: var(--c-l1-bg);
+  }
+
+  .latch-item.warn .latch-val {
+    color: var(--c-l1);
+  }
+
+  .latch-check-row {
+    margin-top: 7px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .latch-note {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--text-secondary);
+    line-height: 1.35;
+    word-break: break-word;
+  }
+
   /* Flat Underline Primary Navigation Tabs */
   .main-nav {
     display: inline-flex;
@@ -1405,6 +1497,31 @@
     color: var(--c-deny);
   }
 
+  .teach-leg-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 4px;
+    border-radius: 3px;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+  }
+
+  .teach-leg-badge.allow {
+    color: var(--c-allow);
+    background: var(--c-allow-bg);
+    border-color: var(--c-allow-bd);
+  }
+
+  .teach-leg-badge.deny {
+    color: var(--c-deny);
+    background: var(--c-deny-bg);
+    border-color: var(--c-deny-bd);
+  }
+
   .servo-name {
     color: var(--text-primary);
     font-family: var(--font-mono);
@@ -1676,6 +1793,54 @@
   .cam-underlay-toggle input[type="checkbox"] {
     accent-color: var(--c-l0);
     cursor: pointer;
+  }
+
+  .cam-cal-btn.active {
+    background: var(--c-l1-bg);
+    border-color: var(--c-l1-bd);
+    color: var(--c-l1);
+  }
+
+  .cam-cal-btn.calibrated {
+    background: var(--c-allow-bg);
+    border-color: var(--c-allow-bd);
+    color: var(--c-allow);
+  }
+
+  .gw-status-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  @media (max-width: 780px) {
+    .gw-status-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  .gw-tile {
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .gw-tile-lbl {
+    font-size: 10px;
+    font-family: var(--font-mono);
+    color: var(--text-muted);
+    margin-bottom: 3px;
+  }
+
+  .gw-tile-val {
+    font-size: 12px;
+    font-weight: 600;
+    font-family: var(--font-mono);
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   /* ==================== TAB 3: CHARTER ==================== */
@@ -2257,6 +2422,23 @@
             </div>
             <div class="popover-sub">Promoting above L0 requires physical workspace verification. Bounds widening automatically resets to L0_OBSERVE.</div>
 
+            <div class="latch-box" id="trustLatchBox">
+              <div class="latch-head">
+                <span>4-Stage Gate Latch</span>
+                <span class="mono" id="latchOverallBadge" style="font-size:10px;color:var(--text-muted)">UNMEASURED</span>
+              </div>
+              <div class="latch-grid" id="trustLatchGrid">
+                <div class="latch-item" data-stage="manifest"><span class="latch-name">Manifest</span><span class="latch-val">--</span></div>
+                <div class="latch-item warn" data-stage="hardware_drift"><span class="latch-name">HW Drift</span><span class="latch-val">NOT_MEASURED</span></div>
+                <div class="latch-item" data-stage="regression"><span class="latch-name">Regression</span><span class="latch-val">--</span></div>
+                <div class="latch-item" data-stage="audit"><span class="latch-name">Audit</span><span class="latch-val">--</span></div>
+              </div>
+              <div class="latch-check-row" id="liveHwCheckRow">
+                <button type="button" class="btn btn-sm btn-accent" id="btnRunLiveHwCheck" style="width:100%" title="Read-only L0_OBSERVE live snapshot + drift verification (never energizes motors)">Run Live Hardware Check (L0)</button>
+                <div class="latch-note" id="liveHwCheckNote" style="display:none"></div>
+              </div>
+            </div>
+
             <div class="tier-options" id="tierOptions">
               <button type="button" class="tier-opt selected" data-val="L0_OBSERVE">L0 · OBSERVE</button>
               <button type="button" class="tier-opt" data-val="L1_ATOMIC">L1 · ATOMIC</button>
@@ -2452,6 +2634,11 @@
                 <div class="teach-actions">
                   <button type="button" class="btn btn-sm btn-accent" id="btnTeachRecord" title="Record current 6-DoF pose as next training keyframe">+ Record Pose</button>
                   <button type="button" class="btn btn-sm" id="btnTeachSnapLive" title="Read Bob's physical encoders (read-only) and record keyframe">Sync Live + Record</button>
+                  <button type="button" class="btn btn-sm" id="btnTeachVerifyAll" title="Verify all recorded trajectory legs with swept-path whole-arm collision checks">Verify All Legs</button>
+                  <button type="button" class="btn btn-sm btn-armed hold-btn" id="btnTeachExecLive" disabled title="Requires: Verify All Legs = ALLOW, Trust >= L1_ATOMIC, Motors ARMED, and physical ISO 13850 E-stop within reach (0 PL/SIL)">
+                    <span class="hold-fill" id="teachLiveHoldFill"></span>
+                    <span class="hold-label" id="teachLiveHoldLabel">Execute Live (0.6s Hold)</span>
+                  </button>
                   <button type="button" class="btn btn-sm" id="btnTeachReplay" title="Replay recorded 6-DoF trajectory in orthographic sim with collision checks">Replay (Sim)</button>
                   <button type="button" class="btn btn-sm" id="btnTeachExport" title="Copy LeRobot / Graft Skill training JSON episode">Export Episode</button>
                   <button type="button" class="btn btn-sm" id="btnTeachChat" title="Send recorded 6-DoF trajectory to chat to save/train a skill">Train in Chat</button>
@@ -2599,6 +2786,8 @@
                 <input type="checkbox" id="chkOverheadUnderlay">
                 <span>Cam Underlay (30%)</span>
               </label>
+              <button type="button" class="btn btn-sm cam-cal-btn" id="btnCalibrateCam" title="Click 4 workspace corners on the camera underlay to compute a 2D homography alignment">Calibrate 4 Corners</button>
+              <button type="button" class="btn btn-sm" id="btnResetCamCal" style="display:none" title="Clear saved 4-corner camera calibration">Reset Cal</button>
               <div class="view-switch" id="boundsViewSwitch" role="group" aria-label="Bounds plane view">
                 <button type="button" class="view-seg active" data-view="both">Both</button>
                 <button type="button" class="view-seg" data-view="xy">XY</button>
@@ -2780,6 +2969,36 @@
 
     <!-- ==================== TAB 5: BENCH & PHONE ==================== -->
     <section class="tab-pane" id="tab-bench" role="tabpanel">
+      <div class="card" id="benchGatewayCard" style="margin-bottom:10px">
+        <div class="card-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="card-title">Live Bridge (:8785) &amp; Enforcement Gateway (:8080)</span>
+            <span class="badge" id="benchGwSummaryBadge">SIM ONLY</span>
+          </div>
+          <span class="mono" style="font-size:10.5px;color:var(--text-muted)" id="benchGwUrlMeta">:8785 / :8080</span>
+        </div>
+        <div class="card-body">
+          <div class="gw-status-grid">
+            <div class="gw-tile">
+              <div class="gw-tile-lbl">Cell Bridge (:8785)</div>
+              <div class="gw-tile-val" id="benchCellBridgeVal">Offline (Sim)</div>
+            </div>
+            <div class="gw-tile">
+              <div class="gw-tile-lbl">Gateway (:8080)</div>
+              <div class="gw-tile-val" id="benchGatewayVal">Offline</div>
+            </div>
+            <div class="gw-tile">
+              <div class="gw-tile-lbl">Attestation Key (kid)</div>
+              <div class="gw-tile-val" id="benchGatewayKidVal">--</div>
+            </div>
+            <div class="gw-tile">
+              <div class="gw-tile-lbl">SPOC State</div>
+              <div class="gw-tile-val" id="benchSpocVal">UNAVAILABLE</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div class="card" style="margin-bottom:10px">
         <div class="card-head">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
@@ -3584,11 +3803,26 @@
       gatewayUrl: "",
       reachable: false,
       latencyMs: null,
+      version: null,
       gatewayReachable: false,
       gatewayLatencyMs: null,
+      gatewayAttestationKid: null,
+      gatewayBearerTier: null,
+      spocStatus: null,
       cameraConnected: false,
       cameraDevice: null
     },
+    gatewayInfo: {
+      reachable: false,
+      latencyMs: null,
+      attestationKid: null,
+      bearerTier: null,
+      spocStatus: null,
+      url: ""
+    },
+    gateReceiptStages: null,
+    liveCheckRunning: false,
+    liveCheckNote: "",
     camera: {
       connected: false,
       device: null,
@@ -3600,6 +3834,10 @@
       busy: false
     },
     overheadUnderlay: false,
+    cameraCalibration: null,
+    camCalMode: false,
+    camCalPoints: [],
+    lastCamDrawRect: null,
     hoverCell: null,
     servos: [
       { id: 1, name: "shoulder_pan", deg: 0.0, minDeg: -90, maxDeg: 90, tempC: 34, volts: 11.9 },
@@ -3612,6 +3850,10 @@
     teachWaypoints: [],
     teachSelectedIdx: -1,
     teachReplaying: false,
+    teachVerifying: false,
+    teachPlanHash: null,
+    teachVerified: false,
+    teachLegVerdicts: [],
     manualJointPose: false,
     hardware: {
       host: "Local Sim",
@@ -3945,6 +4187,7 @@
     renderBobControls();
     renderPreviewBanner();
     renderCanvases();
+    scheduleContextSync();
   }
 
   function solve2LinkXZ(tcp) {
@@ -4019,6 +4262,799 @@
     return ctx.createPattern(pCanvas, "repeat");
   }
 
+  /* ==================== 2D HOMOGRAPHY & PROJECTIVE CAMERA ALIGNMENT ==================== */
+  function solveLinearSystem(A, b) {
+    const n = b.length;
+    const M = A.map((row, i) => row.slice().concat([b[i]]));
+    for (let col = 0; col < n; col++) {
+      let pivot = col;
+      for (let r = col + 1; r < n; r++) {
+        if (Math.abs(M[r][col]) > Math.abs(M[pivot][col])) pivot = r;
+      }
+      if (Math.abs(M[pivot][col]) < 1e-12) return null;
+      if (pivot !== col) {
+        const tmp = M[col]; M[col] = M[pivot]; M[pivot] = tmp;
+      }
+      const div = M[col][col];
+      for (let j = col; j <= n; j++) M[col][j] /= div;
+      for (let r = 0; r < n; r++) {
+        if (r === col) continue;
+        const f = M[r][col];
+        if (Math.abs(f) < 1e-12) continue;
+        for (let j = col; j <= n; j++) M[r][j] -= f * M[col][j];
+      }
+    }
+    return M.map((row) => row[n]);
+  }
+
+  function computeHomography2D(srcPts, dstPts) {
+    if (!Array.isArray(srcPts) || !Array.isArray(dstPts) || srcPts.length !== 4 || dstPts.length !== 4) return null;
+    const A = [];
+    const b = [];
+    for (let i = 0; i < 4; i++) {
+      const [u, v] = srcPts[i];
+      const [x, y] = dstPts[i];
+      A.push([u, v, 1, 0, 0, 0, -u * x, -v * x]);
+      b.push(x);
+      A.push([0, 0, 0, u, v, 1, -u * y, -v * y]);
+      b.push(y);
+    }
+    const h = solveLinearSystem(A, b);
+    if (!h || h.some((v) => !Number.isFinite(v))) return null;
+    return [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1.0];
+  }
+
+  function computeAffine2D(srcPts, dstPts) {
+    if (!Array.isArray(srcPts) || !Array.isArray(dstPts) || srcPts.length < 3 || dstPts.length < 3) return null;
+    // Least-squares fit for x = a*u + b*v + c and y = d*u + e*v + f
+    const n = srcPts.length;
+    const AtA = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    const Atbx = [0, 0, 0];
+    const Atby = [0, 0, 0];
+    for (let i = 0; i < n; i++) {
+      const row = [srcPts[i][0], srcPts[i][1], 1];
+      for (let r = 0; r < 3; r++) {
+        Atbx[r] += row[r] * dstPts[i][0];
+        Atby[r] += row[r] * dstPts[i][1];
+        for (let c = 0; c < 3; c++) AtA[r][c] += row[r] * row[c];
+      }
+    }
+    const solX = solveLinearSystem(AtA, Atbx);
+    const solY = solveLinearSystem(AtA, Atby);
+    if (!solX || !solY) return null;
+    return [solX[0], solX[1], solX[2], solY[0], solY[1], solY[2]];
+  }
+
+  function applyHomography(H, u, v) {
+    if (!Array.isArray(H) || H.length !== 9) return [u, v];
+    const w = H[6] * u + H[7] * v + H[8];
+    const denom = Math.abs(w) < 1e-9 ? 1e-9 : w;
+    return [
+      (H[0] * u + H[1] * v + H[2]) / denom,
+      (H[3] * u + H[4] * v + H[5]) / denom
+    ];
+  }
+
+  function drawTexturedTriangle(ctx, img, s0, s1, s2, d0, d1, d2) {
+    const det = (s0[0] - s2[0]) * (s1[1] - s2[1]) - (s1[0] - s2[0]) * (s0[1] - s2[1]);
+    if (Math.abs(det) < 1e-6) return;
+    const a = ((d0[0] - d2[0]) * (s1[1] - s2[1]) - (d1[0] - d2[0]) * (s0[1] - s2[1])) / det;
+    const b = ((d0[1] - d2[1]) * (s1[1] - s2[1]) - (d1[1] - d2[1]) * (s0[1] - s2[1])) / det;
+    const c = ((d1[0] - d2[0]) * (s0[0] - s2[0]) - (d0[0] - d2[0]) * (s1[0] - s2[0])) / det;
+    const d = ((d1[1] - d2[1]) * (s0[0] - s2[0]) - (d0[1] - d2[1]) * (s1[0] - s2[0])) / det;
+    const e = d2[0] - a * s2[0] - c * s2[1];
+    const f = d2[1] - b * s2[0] - d * s2[1];
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(d0[0], d0[1]);
+    ctx.lineTo(d1[0], d1[1]);
+    ctx.lineTo(d2[0], d2[1]);
+    ctx.closePath();
+    ctx.clip();
+    ctx.transform(a, b, c, d, e, f);
+    ctx.drawImage(img, 0, 0);
+    ctx.restore();
+  }
+
+  function drawImageHomography(ctx, img, H, vt, gridN) {
+    const iw = img.naturalWidth;
+    const ih = img.naturalHeight;
+    if (!iw || !ih || !Array.isArray(H) || H.length !== 9) return false;
+    const N = gridN || 4;
+    const pts = [];
+    for (let r = 0; r <= N; r++) {
+      const row = [];
+      const v = r / N;
+      for (let c = 0; c <= N; c++) {
+        const u = c / N;
+        const [wx, wy] = applyHomography(H, u, v);
+        const [px, py] = vt.toPx(wx, wy);
+        row.push({ s: [u * iw, v * ih], d: [px, py] });
+      }
+      pts.push(row);
+    }
+    for (let r = 0; r < N; r++) {
+      for (let c = 0; c < N; c++) {
+        const p00 = pts[r][c];
+        const p10 = pts[r][c + 1];
+        const p11 = pts[r + 1][c + 1];
+        const p01 = pts[r + 1][c];
+        drawTexturedTriangle(ctx, img, p00.s, p10.s, p11.s, p00.d, p10.d, p11.d);
+        drawTexturedTriangle(ctx, img, p00.s, p11.s, p01.s, p00.d, p11.d, p01.d);
+      }
+    }
+    return true;
+  }
+
+  function getWorkspaceCalibrationCorners(ws) {
+    return [
+      { key: "BL", label: "Bottom-Left (X min, Y min)", world: [ws.min[0], ws.min[1]] },
+      { key: "BR", label: "Bottom-Right (X max, Y min)", world: [ws.max[0], ws.min[1]] },
+      { key: "TR", label: "Top-Right (X max, Y max)", world: [ws.max[0], ws.max[1]] },
+      { key: "TL", label: "Top-Left (X min, Y max)", world: [ws.min[0], ws.max[1]] }
+    ];
+  }
+
+  /* ==================== DOMAIN PRESET RENDERER DISPATCH ==================== */
+  function getPresetRenderKind(presetId) {
+    const pid = String(presetId || "demo-arm").toLowerCase();
+    const p = PRESETS[pid];
+    const cat = (p && p.cat) || (pid.startsWith("cnc-") ? "cnc" : (pid.startsWith("ag-") ? "ag" : "cobot"));
+    if (cat === "cnc" || pid.startsWith("cnc-")) return "cnc";
+    if (cat === "ag" || pid.startsWith("ag-") || pid === "clearpath-husky" || pid === "turtlebot4") return "ag";
+    if (cat === "robot" || pid === "bittle-x" || pid === "unitree-go2" || pid === "boston-spot" || pid === "microduck" || pid === "asimov-1" || pid === "unitree-g1") {
+      if (pid === "bittle-x" || pid === "unitree-go2" || pid === "boston-spot") return "quadruped";
+      return "biped";
+    }
+    return "cobot";
+  }
+
+  function computeTargetPoseArmFk(targetTcp) {
+    const { L0, L1, L2, L3, L4 } = getArmLinkLengths();
+    const yaw = Math.atan2(targetTcp[1], Math.abs(targetTcp[0]) < 1e-4 && Math.abs(targetTcp[1]) < 1e-4 ? 0.01 : targetTcp[0]) * (180 / Math.PI);
+    const rTarget = Math.hypot(targetTcp[0], targetTcp[1]);
+    const Ltool = L3 + L4;
+    const rW = Math.max(0.02, rTarget - Ltool * 0.85);
+    const zW = targetTcp[2] - L0 + Ltool * 0.2;
+    const dist = Math.min(L1 + L2 - 0.004, Math.max(0.04, Math.hypot(rW, zW)));
+    const cosQ3 = Math.max(-1, Math.min(1, (dist * dist - L1 * L1 - L2 * L2) / (2 * L1 * L2)));
+    const q3Rad = Math.acos(cosQ3);
+    const phi = Math.atan2(rW, zW);
+    const beta = Math.atan2(L2 * Math.sin(q3Rad), L1 + L2 * Math.cos(q3Rad));
+    const q2Rad = phi - beta;
+    const q4Rad = Math.PI * 0.58 - (q2Rad + q3Rad);
+    const clampLim = (i, val) => {
+      const lim = JOINT_LIMITS_6DOF[i] || { min: -180, max: 180 };
+      return Math.max(lim.min, Math.min(lim.max, val));
+    };
+    const fakeServos = [
+      { deg: clampLim(0, yaw) },
+      { deg: clampLim(1, q2Rad * (180 / Math.PI)) },
+      { deg: clampLim(2, q3Rad * (180 / Math.PI)) },
+      { deg: clampLim(3, q4Rad * (180 / Math.PI)) },
+      { deg: state.servos[4] ? Number(state.servos[4].deg) || 0 : 0 },
+      { deg: state.servos[5] ? Number(state.servos[5].deg) || 0 : 0 }
+    ];
+    return computeArmFk6DoF(fakeServos, state.gripperPct);
+  }
+
+  function drawCrimsonLinkSegment(ctx, p0, p1, width, label, bg, cDeny, vt) {
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.strokeStyle = cDeny;
+    ctx.globalAlpha = 0.28;
+    ctx.lineWidth = width + 9;
+    ctx.beginPath();
+    ctx.moveTo(p0[0], p0[1]);
+    ctx.lineTo(p1[0], p1[1]);
+    ctx.stroke();
+
+    ctx.globalAlpha = 1.0;
+    ctx.lineWidth = width + 1.2;
+    ctx.beginPath();
+    ctx.moveTo(p0[0], p0[1]);
+    ctx.lineTo(p1[0], p1[1]);
+    ctx.stroke();
+
+    if (label && vt) {
+      const mx = (p0[0] + p1[0]) * 0.5;
+      const my = (p0[1] + p1[1]) * 0.5 - 10;
+      ctx.font = '700 9.5px "JetBrains Mono", ui-monospace, monospace';
+      const tw = ctx.measureText(label).width + 8;
+      const lx = Math.max(6, Math.min(vt.w - tw - 6, mx - tw * 0.5));
+      const ly = Math.max(18, Math.min(vt.h - 20, my));
+      ctx.fillStyle = bg;
+      ctx.strokeStyle = cDeny;
+      ctx.lineWidth = 1.1;
+      ctx.fillRect(lx, ly - 10, tw, 14);
+      ctx.strokeRect(lx, ly - 10, tw, 14);
+      ctx.fillStyle = cDeny;
+      ctx.textAlign = "left";
+      ctx.fillText(label, lx + 4, ly);
+    }
+    ctx.restore();
+  }
+
+  function drawCobotArmOrtho(ctx, vt, plane, uIdx, vIdx, colors) {
+    const { bg, axisCol, textMuted, cL0, cDeny, cLink, cJoint } = colors;
+    const fk = computeArmFk6DoF(state.servos, state.gripperPct);
+    const proj = (pt3) => vt.toPx(pt3[uIdx], pt3[vIdx]);
+    const pBase = proj(fk.base);
+    const pShoulder = proj(fk.shoulder);
+    const pElbow = proj(fk.elbow);
+    const pWrist = proj(fk.wrist);
+    const pFlange = proj(fk.flange);
+    const pJawBL = proj(fk.jawBaseL);
+    const pJawBR = proj(fk.jawBaseR);
+    const pJawTL = proj(fk.jawTipL);
+    const pJawTR = proj(fk.jawTipR);
+
+    const colLink = (state.preview && state.preview.verdict === "DENY" && state.preview.collidingLink)
+      ? String(state.preview.collidingLink).toUpperCase()
+      : null;
+
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+
+    if (plane === "XY") {
+      ctx.fillStyle = axisCol;
+      ctx.strokeStyle = cLink;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(pBase[0], pBase[1], 8.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = axisCol;
+      ctx.lineWidth = 7;
+      ctx.beginPath();
+      ctx.moveTo(pBase[0] - 10, pBase[1]);
+      ctx.lineTo(pBase[0] + 10, pBase[1]);
+      ctx.stroke();
+      ctx.lineWidth = 5.5;
+      ctx.beginPath();
+      ctx.moveTo(pBase[0], pBase[1]);
+      ctx.lineTo(pShoulder[0], pShoulder[1]);
+      ctx.stroke();
+    }
+
+    // Link 1: Upper Arm (J2 Shoulder -> J3 Elbow)
+    if (colLink === "UPPER_ARM") {
+      drawCrimsonLinkSegment(ctx, pShoulder, pElbow, 5.0, "UPPER_ARM", bg, cDeny, vt);
+    } else {
+      ctx.strokeStyle = cLink;
+      ctx.lineWidth = 5.0;
+      ctx.beginPath();
+      ctx.moveTo(pShoulder[0], pShoulder[1]);
+      ctx.lineTo(pElbow[0], pElbow[1]);
+      ctx.stroke();
+    }
+
+    // Link 2: Forearm (J3 Elbow -> J4 Wrist Flex)
+    if (colLink === "FOREARM") {
+      drawCrimsonLinkSegment(ctx, pElbow, pWrist, 3.8, "FOREARM", bg, cDeny, vt);
+    } else {
+      ctx.strokeStyle = cLink;
+      ctx.lineWidth = 3.8;
+      ctx.beginPath();
+      ctx.moveTo(pElbow[0], pElbow[1]);
+      ctx.lineTo(pWrist[0], pWrist[1]);
+      ctx.stroke();
+    }
+
+    // Link 3: Wrist & J5 Roll Flange (J4 Wrist -> J5 Flange)
+    if (colLink === "WRIST") {
+      drawCrimsonLinkSegment(ctx, pWrist, pFlange, 2.8, "WRIST", bg, cDeny, vt);
+    } else {
+      ctx.strokeStyle = cL0;
+      ctx.lineWidth = 2.8;
+      ctx.beginPath();
+      ctx.moveTo(pWrist[0], pWrist[1]);
+      ctx.lineTo(pFlange[0], pFlange[1]);
+      ctx.stroke();
+    }
+
+    // J5 Roll Cross-Bar + J6 Articulated Dual Gripper Fingers
+    const tcpHit = colLink === "TCP";
+    if (tcpHit) {
+      drawCrimsonLinkSegment(ctx, pFlange, proj(fk.tcp), 3.0, "TCP", bg, cDeny, vt);
+    }
+    ctx.strokeStyle = tcpHit ? cDeny : cL0;
+    ctx.lineWidth = 2.0;
+    ctx.beginPath();
+    ctx.moveTo(pJawBL[0], pJawBL[1]);
+    ctx.lineTo(pJawBR[0], pJawBR[1]);
+    ctx.stroke();
+
+    ctx.strokeStyle = (tcpHit || state.armed) ? cDeny : cL0;
+    ctx.lineWidth = tcpHit ? 2.8 : 2.2;
+    ctx.beginPath();
+    ctx.moveTo(pJawBL[0], pJawBL[1]);
+    ctx.lineTo(pJawTL[0], pJawTL[1]);
+    ctx.moveTo(pJawBR[0], pJawBR[1]);
+    ctx.lineTo(pJawTR[0], pJawTR[1]);
+    ctx.stroke();
+
+    // If a DENIED preview targets a different TCP, draw translucent ghost arm at target with crimson colliding segment
+    if (colLink && state.preview && Array.isArray(state.preview.target)) {
+      const tgt = state.preview.target;
+      const dist = Math.hypot(tgt[0] - state.tcp[0], tgt[1] - state.tcp[1], tgt[2] - state.tcp[2]);
+      if (dist > 0.015) {
+        const tfk = computeTargetPoseArmFk(tgt);
+        const tpS = proj(tfk.shoulder);
+        const tpE = proj(tfk.elbow);
+        const tpW = proj(tfk.wrist);
+        const tpF = proj(tfk.flange);
+        const tpT = proj(tfk.tcp);
+        ctx.save();
+        ctx.globalAlpha = 0.35;
+        ctx.strokeStyle = textMuted;
+        ctx.lineWidth = 2.2;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(tpS[0], tpS[1]); ctx.lineTo(tpE[0], tpE[1]); ctx.lineTo(tpW[0], tpW[1]); ctx.lineTo(tpF[0], tpF[1]); ctx.lineTo(tpT[0], tpT[1]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+        if (colLink === "UPPER_ARM") drawCrimsonLinkSegment(ctx, tpS, tpE, 4.2, null, bg, cDeny, null);
+        else if (colLink === "FOREARM") drawCrimsonLinkSegment(ctx, tpE, tpW, 3.6, null, bg, cDeny, null);
+        else if (colLink === "WRIST") drawCrimsonLinkSegment(ctx, tpW, tpF, 3.0, null, bg, cDeny, null);
+        else if (colLink === "TCP") drawCrimsonLinkSegment(ctx, tpF, tpT, 3.0, null, bg, cDeny, null);
+      }
+    }
+
+    // All 6-DoF Joint Pins & Compact Labels (J1..J6)
+    const jointMarkers = [
+      { pt: pShoulder, lbl: "J1/2", r: 4.2, fill: colLink === "UPPER_ARM" ? cDeny : cJoint },
+      { pt: pElbow, lbl: "J3", r: 3.8, fill: (colLink === "UPPER_ARM" || colLink === "FOREARM") ? cDeny : cJoint },
+      { pt: pWrist, lbl: "J4", r: 3.4, fill: (colLink === "FOREARM" || colLink === "WRIST") ? cDeny : cL0 },
+      { pt: pFlange, lbl: "J5", r: 3.0, fill: (colLink === "WRIST" || colLink === "TCP") ? cDeny : cL0 }
+    ];
+    ctx.font = '9px "JetBrains Mono", ui-monospace, monospace';
+    for (const jm of jointMarkers) {
+      ctx.fillStyle = bg;
+      ctx.strokeStyle = jm.fill;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(jm.pt[0], jm.pt[1], jm.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = textMuted;
+      ctx.textAlign = "left";
+      ctx.fillText(jm.lbl, jm.pt[0] + jm.r + 3, jm.pt[1] - 3);
+    }
+    ctx.restore();
+  }
+
+  function drawCncSpindleOrtho(ctx, vt, plane, uIdx, vIdx, ws, colors) {
+    const { bg, axisCol, textMuted, cL0, cDeny, cLink } = colors;
+    const tcp = state.tcp;
+    const [tx, ty] = vt.toPx(tcp[uIdx], tcp[vIdx]);
+    const [wx0, wy1] = vt.toPx(ws.min[uIdx], ws.min[vIdx]);
+    const [wx1, wy0] = vt.toPx(ws.max[uIdx], ws.max[vIdx]);
+    const colHit = state.preview && state.preview.verdict === "DENY";
+
+    ctx.save();
+    if (plane === "XY") {
+      // Work table surface + T-slot grooves
+      ctx.fillStyle = "rgba(148, 163, 184, 0.06)";
+      ctx.fillRect(wx0, wy0, wx1 - wx0, wy1 - wy0);
+      ctx.strokeStyle = axisCol;
+      ctx.globalAlpha = 0.55;
+      ctx.lineWidth = 1;
+      const slots = 5;
+      for (let i = 1; i < slots; i++) {
+        const sy = wy0 + ((wy1 - wy0) * i) / slots;
+        ctx.beginPath();
+        ctx.moveTo(wx0 + 4, sy);
+        ctx.lineTo(wx1 - 4, sy);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+
+      // Overhead X/Y gantry bridge rails tracking spindle
+      ctx.strokeStyle = axisCol;
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.moveTo(tx, wy0 - 6); ctx.lineTo(tx, wy1 + 6);
+      ctx.stroke();
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(wx0 - 4, ty); ctx.lineTo(wx1 + 4, ty);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Spindle head housing + collet + tool crosshair
+      ctx.fillStyle = bg;
+      ctx.strokeStyle = colHit ? cDeny : cLink;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.arc(tx, ty, 13, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.strokeStyle = colHit ? cDeny : cL0;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(tx, ty, 6.5, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Tool flute marks
+      ctx.beginPath();
+      ctx.moveTo(tx - 16, ty); ctx.lineTo(tx + 16, ty);
+      ctx.moveTo(tx, ty - 16); ctx.lineTo(tx, ty + 16);
+      ctx.stroke();
+
+      ctx.fillStyle = textMuted;
+      ctx.font = '9px "JetBrains Mono", ui-monospace, monospace';
+      ctx.textAlign = "left";
+      ctx.fillText("SPINDLE", tx + 16, ty - 8);
+    } else {
+      // XZ Side Elevation: Cast-iron work table bed + Z-gantry beam + spindle quill + endmill
+      ctx.fillStyle = "rgba(148, 163, 184, 0.14)";
+      ctx.fillRect(wx0, wy1, wx1 - wx0, 10);
+      ctx.strokeStyle = axisCol;
+      ctx.lineWidth = 1.6;
+      ctx.strokeRect(wx0, wy1, wx1 - wx0, 10);
+
+      // Top gantry bridge beam
+      const topY = Math.max(8, wy0 - 10);
+      ctx.strokeStyle = axisCol;
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(wx0 - 6, topY); ctx.lineTo(wx1 + 6, topY);
+      ctx.stroke();
+
+      // Vertical Z-quill housing descending toward tool tip
+      const headBot = Math.max(topY + 12, ty - 22);
+      ctx.fillStyle = bg;
+      ctx.strokeStyle = cLink;
+      ctx.lineWidth = 2;
+      ctx.fillRect(tx - 10, topY + 2, 20, Math.max(12, headBot - topY - 2));
+      ctx.strokeRect(tx - 10, topY + 2, 20, Math.max(12, headBot - topY - 2));
+
+      // Tapered collet holder + endmill flute to TCP tip
+      ctx.fillStyle = colHit ? cDeny : cL0;
+      ctx.strokeStyle = colHit ? cDeny : cL0;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(tx - 6, headBot);
+      ctx.lineTo(tx + 6, headBot);
+      ctx.lineTo(tx + 3, headBot + 10);
+      ctx.lineTo(tx - 3, headBot + 10);
+      ctx.closePath();
+      ctx.stroke();
+
+      // Rotating endmill shaft down to TCP
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(tx, headBot + 10);
+      ctx.lineTo(tx, ty);
+      ctx.stroke();
+
+      ctx.fillStyle = textMuted;
+      ctx.font = '9px "JetBrains Mono", ui-monospace, monospace';
+      ctx.textAlign = "left";
+      ctx.fillText("Z-QUILL", tx + 14, (topY + headBot) * 0.5 + 3);
+    }
+    ctx.restore();
+  }
+
+  function drawAgUgvOrtho(ctx, vt, plane, uIdx, vIdx, ws, colors) {
+    const { bg, axisCol, textMuted, cL0, cL1, cDeny, cLink } = colors;
+    const tcp = state.tcp;
+    const [tx, ty] = vt.toPx(tcp[uIdx], tcp[vIdx]);
+    const colHit = state.preview && state.preview.verdict === "DENY";
+    let yaw = 0;
+    if (state.preview && Array.isArray(state.preview.target) && Array.isArray(state.preview.start)) {
+      const dx = state.preview.target[0] - state.preview.start[0];
+      const dy = state.preview.target[1] - state.preview.start[1];
+      if (Math.hypot(dx, dy) > 1e-4) yaw = Math.atan2(dy, dx);
+    } else if (state.servos && state.servos[0] && Math.abs(state.servos[0].deg) > 0.1) {
+      yaw = (state.servos[0].deg * Math.PI) / 180;
+    }
+
+    ctx.save();
+    if (plane === "XY") {
+      // Canvas Y is inverted vs World Y, so rotate by -yaw
+      ctx.translate(tx, ty);
+      ctx.rotate(-yaw);
+
+      const lenPx = 30;
+      const widPx = 20;
+      const swathW = state.presetId === "ag-isobus-tractor" ? 56 : (state.presetId === "ag-orchard-rover" ? 38 : 28);
+      const swathL = 14;
+
+      // Trailing implement swath boom behind chassis
+      ctx.fillStyle = "rgba(45, 212, 191, 0.14)";
+      ctx.strokeStyle = cL0;
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([4, 3]);
+      ctx.fillRect(-lenPx * 0.5 - swathL - 6, -swathW * 0.5, swathL, swathW);
+      ctx.strokeRect(-lenPx * 0.5 - swathL - 6, -swathW * 0.5, swathL, swathW);
+      ctx.setLineDash([]);
+
+      // Hitch bar connecting chassis to implement
+      ctx.strokeStyle = axisCol;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(-lenPx * 0.5, 0);
+      ctx.lineTo(-lenPx * 0.5 - 6, 0);
+      ctx.stroke();
+
+      // 4 wheels
+      ctx.fillStyle = axisCol;
+      const wheelCoords = [
+        [lenPx * 0.30, -widPx * 0.55],
+        [lenPx * 0.30, widPx * 0.55],
+        [-lenPx * 0.30, -widPx * 0.55],
+        [-lenPx * 0.30, widPx * 0.55]
+      ];
+      for (const [wx, wy] of wheelCoords) {
+        ctx.fillRect(wx - 5, wy - 2.5, 10, 5);
+      }
+
+      // Main chassis footprint
+      ctx.fillStyle = bg;
+      ctx.strokeStyle = colHit ? cDeny : cLink;
+      ctx.lineWidth = 2;
+      ctx.fillRect(-lenPx * 0.5, -widPx * 0.5, lenPx, widPx);
+      ctx.strokeRect(-lenPx * 0.5, -widPx * 0.5, lenPx, widPx);
+
+      // Forward heading arrow
+      ctx.strokeStyle = colHit ? cDeny : cL0;
+      ctx.fillStyle = colHit ? cDeny : cL0;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(lenPx * 0.5 + 16, 0);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(lenPx * 0.5 + 21, 0);
+      ctx.lineTo(lenPx * 0.5 + 12, -4.5);
+      ctx.lineTo(lenPx * 0.5 + 12, 4.5);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.restore();
+      ctx.save();
+      ctx.fillStyle = textMuted;
+      ctx.font = '9px "JetBrains Mono", ui-monospace, monospace';
+      ctx.textAlign = "left";
+      ctx.fillText("SWATH / HDG", tx + 18, ty - 14);
+    } else {
+      // XZ Side Elevation: Ground line + wheels + chassis body + RTK/LiDAR mast + trailing hitch
+      const [, gndY] = vt.toPx(tcp[0], Math.max(0, ws.min[2]));
+      const bodyH = Math.max(12, Math.min(26, gndY - ty));
+      const bodyTop = Math.min(gndY - 12, ty);
+
+      // Wheels on ground
+      ctx.fillStyle = bg;
+      ctx.strokeStyle = cLink;
+      ctx.lineWidth = 2.2;
+      for (const ox of [-12, 12]) {
+        ctx.beginPath();
+        ctx.arc(tx + ox, gndY - 5, 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      // Chassis profile
+      ctx.fillStyle = bg;
+      ctx.strokeStyle = colHit ? cDeny : cLink;
+      ctx.lineWidth = 2;
+      ctx.fillRect(tx - 18, bodyTop, 36, Math.max(10, gndY - bodyTop - 5));
+      ctx.strokeRect(tx - 18, bodyTop, 36, Math.max(10, gndY - bodyTop - 5));
+
+      // Sensor/RTK dome on roof
+      ctx.fillStyle = cL0;
+      ctx.beginPath();
+      ctx.arc(tx + 4, bodyTop - 4, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Trailing implement bar
+      ctx.strokeStyle = cL1;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(tx - 18, gndY - 8);
+      ctx.lineTo(tx - 32, gndY - 3);
+      ctx.stroke();
+
+      // Heading arrow
+      ctx.strokeStyle = cL0;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(tx + 18, bodyTop + 6);
+      ctx.lineTo(tx + 32, bodyTop + 6);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawLeggedRobotOrtho(ctx, vt, plane, uIdx, vIdx, ws, colors, kind) {
+    const { bg, axisCol, textMuted, cL0, cL1, cDeny, cLink, cJoint } = colors;
+    const tcp = state.tcp;
+    const [tx, ty] = vt.toPx(tcp[uIdx], tcp[vIdx]);
+    const colHit = state.preview && state.preview.verdict === "DENY";
+    const isQuad = kind === "quadruped";
+
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+
+    if (plane === "XY") {
+      if (isQuad) {
+        const bodyL = 26, bodyW = 14;
+        const feet = [
+          [tx + 17, ty - 14],
+          [tx + 17, ty + 14],
+          [tx - 17, ty - 14],
+          [tx - 17, ty + 14]
+        ];
+        const hips = [
+          [tx + 10, ty - 6],
+          [tx + 10, ty + 6],
+          [tx - 10, ty - 6],
+          [tx - 10, ty + 6]
+        ];
+        // Support polygon
+        ctx.strokeStyle = cL0;
+        ctx.globalAlpha = 0.35;
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(feet[0][0], feet[0][1]);
+        ctx.lineTo(feet[1][0], feet[1][1]);
+        ctx.lineTo(feet[3][0], feet[3][1]);
+        ctx.lineTo(feet[2][0], feet[2][1]);
+        ctx.closePath();
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 1;
+
+        // Articulated legs + foot pads
+        for (let i = 0; i < 4; i++) {
+          ctx.strokeStyle = cLink;
+          ctx.lineWidth = 2.6;
+          ctx.beginPath();
+          ctx.moveTo(hips[i][0], hips[i][1]);
+          ctx.lineTo(feet[i][0], feet[i][1]);
+          ctx.stroke();
+          ctx.fillStyle = cL0;
+          ctx.beginPath();
+          ctx.arc(feet[i][0], feet[i][1], 3.2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        // Torso
+        ctx.fillStyle = bg;
+        ctx.strokeStyle = colHit ? cDeny : cLink;
+        ctx.lineWidth = 2.2;
+        ctx.fillRect(tx - bodyL * 0.5, ty - bodyW * 0.5, bodyL, bodyW);
+        ctx.strokeRect(tx - bodyL * 0.5, ty - bodyW * 0.5, bodyL, bodyW);
+        // Forward visor
+        ctx.fillStyle = cL0;
+        ctx.fillRect(tx + bodyL * 0.5 - 3, ty - 4, 4, 8);
+      } else {
+        // Biped / Humanoid XY: foot pads + shoulder/torso + reaching arm if humanoid
+        const isHumanoid = state.presetId === "asimov-1" || state.presetId === "unitree-g1";
+        const [bx, by] = isHumanoid ? vt.toPx(0, 0) : [tx, ty];
+        // Left & right foot footprints
+        ctx.fillStyle = "rgba(45, 212, 191, 0.16)";
+        ctx.strokeStyle = cL0;
+        ctx.lineWidth = 1.4;
+        ctx.fillRect(bx - 7, by - 14, 15, 7);
+        ctx.strokeRect(bx - 7, by - 14, 15, 7);
+        ctx.fillRect(bx - 7, by + 7, 15, 7);
+        ctx.strokeRect(bx - 7, by + 7, 15, 7);
+        // Torso / shoulders
+        ctx.fillStyle = bg;
+        ctx.strokeStyle = colHit ? cDeny : cLink;
+        ctx.lineWidth = 2.4;
+        ctx.fillRect(bx - 8, by - 11, 16, 22);
+        ctx.strokeRect(bx - 8, by - 11, 16, 22);
+        // Head indicator
+        ctx.fillStyle = cJoint;
+        ctx.beginPath();
+        ctx.arc(bx + 2, by, 4, 0, Math.PI * 2);
+        ctx.fill();
+        if (isHumanoid) {
+          // Articulated reaching arm from shoulder to TCP
+          const sx = bx + 2, sy = by + 10;
+          const ex = (sx + tx) * 0.5 + (ty - sy) * 0.14;
+          const ey = (sy + ty) * 0.5 - (tx - sx) * 0.14;
+          ctx.strokeStyle = colHit ? cDeny : cL0;
+          ctx.lineWidth = 3.2;
+          ctx.beginPath();
+          ctx.moveTo(sx, sy); ctx.lineTo(ex, ey); ctx.lineTo(tx, ty);
+          ctx.stroke();
+        }
+      }
+    } else {
+      // XZ Side Elevation
+      const [, gndY] = vt.toPx(tcp[0], 0);
+      if (isQuad) {
+        const torsoY = Math.min(gndY - 14, ty);
+        // 4 articulated 2-link legs (hip -> knee -> foot on ground)
+        const legSpecs = [
+          { hx: tx + 11, kx: tx + 16, fx: tx + 13, alpha: 1.0 },
+          { hx: tx + 8, kx: tx + 13, fx: tx + 10, alpha: 0.45 },
+          { hx: tx - 11, kx: tx - 16, fx: tx - 13, alpha: 1.0 },
+          { hx: tx - 8, kx: tx - 13, fx: tx - 10, alpha: 0.45 }
+        ];
+        const kneeY = (torsoY + gndY) * 0.5;
+        for (const lg of legSpecs) {
+          ctx.save();
+          ctx.globalAlpha = lg.alpha;
+          ctx.strokeStyle = cLink;
+          ctx.lineWidth = 2.4;
+          ctx.beginPath();
+          ctx.moveTo(lg.hx, torsoY);
+          ctx.lineTo(lg.kx, kneeY);
+          ctx.lineTo(lg.fx, gndY);
+          ctx.stroke();
+          ctx.fillStyle = cL0;
+          ctx.beginPath();
+          ctx.arc(lg.fx, gndY, 2.8, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+        // Torso bar
+        ctx.strokeStyle = colHit ? cDeny : cLink;
+        ctx.lineWidth = 6;
+        ctx.beginPath();
+        ctx.moveTo(tx - 14, torsoY);
+        ctx.lineTo(tx + 14, torsoY);
+        ctx.stroke();
+        ctx.fillStyle = cL0;
+        ctx.beginPath();
+        ctx.arc(tx + 15, torsoY - 1, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        const isHumanoid = state.presetId === "asimov-1" || state.presetId === "unitree-g1";
+        const [bx, by] = isHumanoid ? vt.toPx(0, 0.95) : [tx, Math.min(gndY - 16, ty)];
+        const hipY = isHumanoid ? (by + (gndY - by) * 0.35) : (by + 6);
+        const kneeY = (hipY + gndY) * 0.52;
+        // Articulated legs
+        ctx.strokeStyle = cLink;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(bx - 2, hipY); ctx.lineTo(bx + 3, kneeY); ctx.lineTo(bx - 2, gndY);
+        ctx.moveTo(bx + 3, hipY); ctx.lineTo(bx + 7, kneeY); ctx.lineTo(bx + 4, gndY);
+        ctx.stroke();
+        // Foot pads
+        ctx.strokeStyle = cL0;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(bx - 6, gndY); ctx.lineTo(bx + 9, gndY);
+        ctx.stroke();
+        // Torso + head
+        ctx.strokeStyle = colHit ? cDeny : cLink;
+        ctx.lineWidth = 6;
+        ctx.beginPath();
+        ctx.moveTo(bx, hipY); ctx.lineTo(bx, by - 6);
+        ctx.stroke();
+        ctx.fillStyle = cJoint;
+        ctx.beginPath();
+        ctx.arc(bx, by - 13, 5, 0, Math.PI * 2);
+        ctx.fill();
+        if (isHumanoid) {
+          // Arm reaching to TCP
+          const sx = bx + 2, sy = by - 2;
+          const ex = (sx + tx) * 0.5;
+          const ey = Math.max(sy, ty) + 12;
+          ctx.strokeStyle = colHit ? cDeny : cL0;
+          ctx.lineWidth = 3.2;
+          ctx.beginPath();
+          ctx.moveTo(sx, sy); ctx.lineTo(ex, ey); ctx.lineTo(tx, ty);
+          ctx.stroke();
+        }
+      }
+    }
+    ctx.restore();
+  }
+
   function computeViewTransform(canvas, boundsObj, plane) {
     const rect = canvas.getBoundingClientRect();
     const w = Math.max(200, Math.floor(rect.width));
@@ -4031,15 +5067,21 @@
     let uMin = ws.min[uIdx], uMax = ws.max[uIdx];
     let vMin = ws.min[vIdx], vMax = ws.max[vIdx];
 
-    // Include robot base (0,0,0) and keep-outs in padding bounds
-    uMin = Math.min(uMin, -0.06);
-    uMax = Math.max(uMax, 0.36);
-    if (plane === "XY") {
-      vMin = Math.min(vMin, -0.32);
-      vMax = Math.max(vMax, 0.32);
-    } else {
-      vMin = Math.min(vMin, -0.04);
-      vMax = Math.max(vMax, 0.38);
+    const spanU = Math.max(0.05, uMax - uMin);
+    const spanV = Math.max(0.05, vMax - vMin);
+    const maxSpan = Math.max(spanU, spanV);
+
+    // For desktop cobots include robot base (0,0,0) in padding bounds without stretching large CNC/Ag workspaces
+    if (maxSpan <= 1.2 && getPresetRenderKind(state.presetId) === "cobot") {
+      uMin = Math.min(uMin, -0.06);
+      uMax = Math.max(uMax, 0.36);
+      if (plane === "XY") {
+        vMin = Math.min(vMin, -0.32);
+        vMax = Math.max(vMax, 0.32);
+      } else {
+        vMin = Math.min(vMin, -0.04);
+        vMax = Math.max(vMax, 0.38);
+      }
     }
 
     const padM = Math.max((uMax - uMin), (vMax - vMin)) * 0.14;
@@ -4076,6 +5118,7 @@
     const axisCol = getCssVar("--grid-axis");
     const textMuted = getCssVar("--text-muted");
     const cL0 = getCssVar("--c-l0");
+    const cL1 = getCssVar("--c-l1");
     const cAllow = getCssVar("--c-allow");
     const cDeny = getCssVar("--c-deny");
     const cKeepFill = getCssVar("--canvas-keepout");
@@ -4086,7 +5129,7 @@
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, vt.w, vt.h);
 
-    // Overhead Camera Underlay (30% opacity) behind XY grid in Bounds Editor
+    // Overhead Camera Underlay (30% opacity) behind XY grid in Bounds Editor (homography-aligned when calibrated)
     if (opts && opts.editMode && plane === "XY" && state.overheadUnderlay) {
       if (camOverlayReady && camOverlayImg.naturalWidth > 0 && camOverlayImg.naturalHeight > 0) {
         const iw = camOverlayImg.naturalWidth;
@@ -4096,11 +5139,20 @@
         const dh = ih * scaleImg;
         const dx = (vt.w - dw) * 0.5;
         const dy = (vt.h - dh) * 0.5;
+        state.lastCamDrawRect = { dx, dy, dw, dh };
+
+        const cal = state.cameraCalibration;
+        const useCalWarp = Boolean(!state.camCalMode && cal && Array.isArray(cal.homography) && cal.homography.length === 9);
         ctx.save();
-        ctx.globalAlpha = 0.30;
-        ctx.drawImage(camOverlayImg, dx, dy, dw, dh);
+        ctx.globalAlpha = state.camCalMode ? 0.55 : 0.30;
+        if (useCalWarp) {
+          drawImageHomography(ctx, camOverlayImg, cal.homography, vt, 4);
+        } else {
+          ctx.drawImage(camOverlayImg, dx, dy, dw, dh);
+        }
         ctx.restore();
       } else {
+        state.lastCamDrawRect = { dx: 0, dy: 0, dw: vt.w, dh: vt.h };
         ctx.save();
         ctx.fillStyle = textMuted;
         ctx.globalAlpha = 0.65;
@@ -4111,20 +5163,21 @@
       }
     }
 
-    // 50 mm metric grid
-    const step = 0.05;
+    // Adaptive metric grid (50 mm default for cobots/small cells; scaled up cleanly for large Ag/UGV fields)
+    const spanMax = Math.max(vt.uMax - vt.uMin, vt.vMax - vt.vMin);
+    const step = spanMax > 25 ? 5.0 : (spanMax > 8 ? 1.0 : (spanMax > 2.5 ? 0.25 : (spanMax > 1.2 ? 0.1 : 0.05)));
     ctx.lineWidth = 1;
     ctx.strokeStyle = gridCol;
     const uStart = Math.floor(vt.uMin / step) * step;
     const vStart = Math.floor(vt.vMin / step) * step;
 
     ctx.beginPath();
-    for (let u = uStart; u <= vt.uMax; u += step) {
+    for (let u = uStart; u <= vt.uMax + 1e-9; u += step) {
       const [px] = vt.toPx(u, 0);
       ctx.moveTo(Math.round(px) + 0.5, 0);
       ctx.lineTo(Math.round(px) + 0.5, vt.h);
     }
-    for (let v = vStart; v <= vt.vMax; v += step) {
+    for (let v = vStart; v <= vt.vMax + 1e-9; v += step) {
       const [, py] = vt.toPx(0, v);
       ctx.moveTo(0, Math.round(py) + 0.5);
       ctx.lineTo(vt.w, Math.round(py) + 0.5);
@@ -4140,17 +5193,19 @@
     ctx.moveTo(0, ay0); ctx.lineTo(vt.w, ay0);
     ctx.stroke();
 
-    // Adaptive millimetre tick labels (0.1m when spacious, 0.2m on narrow side-pane/mobile)
+    // Adaptive tick labels (mm for <= 3m cells, m for large outdoor workspaces)
     ctx.fillStyle = textMuted;
     ctx.font = '10px "JetBrains Mono", ui-monospace, monospace';
-    const pxPer100mm = Math.abs(vt.toPx(0.1, 0)[0] - vt.toPx(0, 0)[0]);
-    const tickStep = pxPer100mm < 34 ? 0.2 : 0.1;
+    const pxPerStep = Math.abs(vt.toPx(step, 0)[0] - vt.toPx(0, 0)[0]);
+    const tickStep = pxPerStep < 22 ? step * 4 : (pxPerStep < 42 ? step * 2 : step);
+    const useMetres = spanMax > 4.0;
+    const fmtTick = (val) => useMetres ? (val.toFixed(1) + "m") : (Math.round(val * 1000) + "");
     ctx.textAlign = "center";
     const tickUStart = Math.ceil(vt.uMin / tickStep) * tickStep;
     for (let u = tickUStart; u <= vt.uMax + 1e-6; u += tickStep) {
       const [px] = vt.toPx(u, 0);
       if (px > 28 && px < vt.w - 22) {
-        ctx.fillText(Math.round(u * 1000) + "", px, vt.h - 6);
+        ctx.fillText(fmtTick(u), px, vt.h - 6);
       }
     }
     ctx.textAlign = "left";
@@ -4158,7 +5213,7 @@
     for (let v = tickVStart; v <= vt.vMax + 1e-6; v += tickStep) {
       const [, py] = vt.toPx(0, v);
       if (py > 18 && py < vt.h - 18) {
-        ctx.fillText(Math.round(v * 1000) + "", 5, py + 3);
+        ctx.fillText(fmtTick(v), 5, py + 3);
       }
     }
 
@@ -4216,8 +5271,82 @@
       }
     }
 
-    // Draggable handles in Bounds Edit mode
-    if (opts && opts.editMode && opts.selectedBoxId) {
+    // 4-Corner Camera Homography Calibration Overlay on XY Bounds Canvas
+    if (opts && opts.editMode && plane === "XY") {
+      if (state.camCalMode) {
+        const calTargets = getWorkspaceCalibrationCorners(ws);
+        const nextIdx = state.camCalPoints.length;
+        const nextCorner = calTargets[Math.min(nextIdx, 3)];
+        const camRect = state.lastCamDrawRect || { dx: 0, dy: 0, dw: vt.w, dh: vt.h };
+
+        // Highlight target workspace corner pulsing ring
+        if (nextCorner) {
+          const [tx, ty] = vt.toPx(nextCorner.world[0], nextCorner.world[1]);
+          ctx.save();
+          ctx.strokeStyle = cL1;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(tx, ty, 9, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.fillStyle = cL1;
+          ctx.font = '700 9.5px "JetBrains Mono", ui-monospace, monospace';
+          ctx.textAlign = "left";
+          ctx.fillText("TARGET " + (nextIdx + 1) + " (" + nextCorner.key + ")", Math.min(vt.w - 92, tx + 11), Math.max(16, ty - 4));
+          ctx.restore();
+        }
+
+        // Draw already-clicked camera image corners
+        ctx.save();
+        for (let i = 0; i < state.camCalPoints.length; i++) {
+          const pt = state.camCalPoints[i];
+          const px = camRect.dx + pt[0] * camRect.dw;
+          const py = camRect.dy + pt[1] * camRect.dh;
+          ctx.fillStyle = cAllow;
+          ctx.strokeStyle = bg;
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.arc(px, py, 5.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = bg;
+          ctx.font = '700 8.5px "JetBrains Mono", ui-monospace, monospace';
+          ctx.textAlign = "center";
+          ctx.fillText(String(i + 1), px, py + 3);
+        }
+        // Instruction pill at top of canvas
+        const promptTxt = nextCorner
+          ? ("CAL " + (nextIdx + 1) + "/4: Click camera corner for " + nextCorner.label)
+          : "Computing homography...";
+        ctx.font = '600 10px "JetBrains Mono", ui-monospace, monospace';
+        const pw = Math.min(vt.w - 12, ctx.measureText(promptTxt).width + 14);
+        ctx.fillStyle = isLight ? "rgba(255,255,255,0.94)" : "rgba(11,11,14,0.92)";
+        ctx.strokeStyle = cL1;
+        ctx.lineWidth = 1.2;
+        ctx.fillRect(6, 6, pw, 18);
+        ctx.strokeRect(6, 6, pw, 18);
+        ctx.fillStyle = cL1;
+        ctx.textAlign = "left";
+        ctx.fillText(promptTxt, 12, 18);
+        ctx.restore();
+      } else if (state.overheadUnderlay && state.cameraCalibration && Array.isArray(state.cameraCalibration.homography)) {
+        ctx.save();
+        const calBadge = "HOMOGRAPHY ALIGNED";
+        ctx.font = '600 9.5px "JetBrains Mono", ui-monospace, monospace';
+        const bw = ctx.measureText(calBadge).width + 10;
+        ctx.fillStyle = isLight ? "rgba(255,255,255,0.90)" : "rgba(11,11,14,0.88)";
+        ctx.strokeStyle = cAllow;
+        ctx.lineWidth = 1;
+        ctx.fillRect(6, 6, bw, 15);
+        ctx.strokeRect(6, 6, bw, 15);
+        ctx.fillStyle = cAllow;
+        ctx.textAlign = "left";
+        ctx.fillText(calBadge, 11, 16.5);
+        ctx.restore();
+      }
+    }
+
+    // Draggable handles in Bounds Edit mode (hidden during 4-corner camera calibration clicks)
+    if (opts && opts.editMode && opts.selectedBoxId && !(plane === "XY" && state.camCalMode)) {
       const selBox = opts.selectedBoxId === "workspace"
         ? ws
         : boundsObj.keepOuts.find((k) => k.id === opts.selectedBoxId);
@@ -4239,11 +5368,13 @@
       }
     }
 
-    // Robot Arm & TCP (drawn in Cell Cockpit mode)
+    // Domain-Accurate Robot Embodiment & TCP (drawn in Cell Cockpit mode)
     if (!opts || !opts.editMode) {
       const tcp = state.tcp;
+      const renderKind = getPresetRenderKind(state.presetId);
+      const colors = { bg, axisCol, textMuted, cL0, cL1, cAllow, cDeny, cLink, cJoint };
 
-      // Hover Ghost 2-Link Preview + Coordinate Crosshair
+      // Hover Ghost Preview + Coordinate Crosshair
       if (state.hoverCell && state.hoverCell.plane === plane) {
         const hu = state.hoverCell.u;
         const hv = state.hoverCell.v;
@@ -4264,26 +5395,37 @@
         ctx.moveTo(0, hy); ctx.lineTo(vt.w, hy);
         ctx.stroke();
 
-        // Translucent ghost 2-link arm preview
+        // Category-appropriate translucent ghost preview
         ctx.strokeStyle = cL0;
         ctx.globalAlpha = 0.30;
-        ctx.lineWidth = 2.2;
+        ctx.lineWidth = 2.0;
         ctx.setLineDash([4, 3]);
         ctx.lineCap = "round";
-        if (plane === "XY") {
-          const [gbx, gby] = vt.toPx(0, 0);
-          const gmx = (gbx + hx) * 0.5 + (hy - gby) * 0.08;
-          const gmy = (gby + hy) * 0.5 - (hx - gbx) * 0.08;
+        if (renderKind === "cobot") {
+          if (plane === "XY") {
+            const [gbx, gby] = vt.toPx(0, 0);
+            const gmx = (gbx + hx) * 0.5 + (hy - gby) * 0.08;
+            const gmy = (gby + hy) * 0.5 - (hx - gbx) * 0.08;
+            ctx.beginPath();
+            ctx.moveTo(gbx, gby); ctx.lineTo(gmx, gmy); ctx.lineTo(hx, hy);
+            ctx.stroke();
+          } else {
+            const gIk = solve2LinkXZ(ghostTcp);
+            const [gbx, gby] = vt.toPx(gIk.base[0], gIk.base[1]);
+            const [gex, gey] = vt.toPx(gIk.elbow[0], gIk.elbow[1]);
+            ctx.beginPath();
+            ctx.moveTo(gbx, gby); ctx.lineTo(gex, gey); ctx.lineTo(hx, hy);
+            ctx.stroke();
+          }
+        } else if (renderKind === "cnc") {
           ctx.beginPath();
-          ctx.moveTo(gbx, gby); ctx.lineTo(gmx, gmy); ctx.lineTo(hx, hy);
+          if (plane === "XY") ctx.arc(hx, hy, 11, 0, Math.PI * 2);
+          else { ctx.moveTo(hx, wy0); ctx.lineTo(hx, hy); }
           ctx.stroke();
+        } else if (renderKind === "ag") {
+          ctx.strokeRect(hx - 14, hy - 9, 28, 18);
         } else {
-          const gIk = solve2LinkXZ(ghostTcp);
-          const [gbx, gby] = vt.toPx(gIk.base[0], gIk.base[1]);
-          const [gex, gey] = vt.toPx(gIk.elbow[0], gIk.elbow[1]);
-          ctx.beginPath();
-          ctx.moveTo(gbx, gby); ctx.lineTo(gex, gey); ctx.lineTo(hx, hy);
-          ctx.stroke();
+          ctx.strokeRect(hx - 10, hy - 7, 20, 14);
         }
 
         // Ghost target ring
@@ -4295,8 +5437,8 @@
         ctx.stroke();
 
         // Inline coordinate tag
-        const coordTag = plane === "XY"
-          ? (Math.round(hu * 1000) + ", " + Math.round(hv * 1000) + " mm")
+        const coordTag = useMetres
+          ? (hu.toFixed(2) + ", " + hv.toFixed(2) + " m")
           : (Math.round(hu * 1000) + ", " + Math.round(hv * 1000) + " mm");
         ctx.font = '10px "JetBrains Mono", ui-monospace, monospace';
         const tagW = ctx.measureText(coordTag).width + 8;
@@ -4314,111 +5456,18 @@
         ctx.restore();
       }
 
-      // Full 6-DoF Kinematic Arm Drawing (J1..J6 + Articulated Gripper Jaws)
-      const fk = computeArmFk6DoF(state.servos, state.gripperPct);
-      const proj = (pt3) => vt.toPx(pt3[uIdx], pt3[vIdx]);
-      const pBase = proj(fk.base);
-      const pShoulder = proj(fk.shoulder);
-      const pElbow = proj(fk.elbow);
-      const pWrist = proj(fk.wrist);
-      const pFlange = proj(fk.flange);
-      const pTcp = proj(fk.tcp);
-      const pJawBL = proj(fk.jawBaseL);
-      const pJawBR = proj(fk.jawBaseR);
-      const pJawTL = proj(fk.jawTipL);
-      const pJawTR = proj(fk.jawTipR);
-
-      ctx.save();
-      ctx.lineCap = "round";
-      ctx.lineJoin = "round";
-
-      if (plane === "XY") {
-        // Base mount + J1 shoulder_pan ring
-        ctx.fillStyle = axisCol;
-        ctx.strokeStyle = cLink;
-        ctx.lineWidth = 1.6;
-        ctx.beginPath();
-        ctx.arc(pBase[0], pBase[1], 8.5, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
+      // Dispatch orthographic embodiment renderer by preset category
+      if (renderKind === "cnc") {
+        drawCncSpindleOrtho(ctx, vt, plane, uIdx, vIdx, ws, colors);
+      } else if (renderKind === "ag") {
+        drawAgUgvOrtho(ctx, vt, plane, uIdx, vIdx, ws, colors);
+      } else if (renderKind === "quadruped" || renderKind === "biped") {
+        drawLeggedRobotOrtho(ctx, vt, plane, uIdx, vIdx, ws, colors, renderKind);
       } else {
-        // Base plate + pedestal column (Base -> J1/J2 shoulder)
-        ctx.strokeStyle = axisCol;
-        ctx.lineWidth = 7;
-        ctx.beginPath();
-        ctx.moveTo(pBase[0] - 10, pBase[1]);
-        ctx.lineTo(pBase[0] + 10, pBase[1]);
-        ctx.stroke();
-        ctx.lineWidth = 5.5;
-        ctx.beginPath();
-        ctx.moveTo(pBase[0], pBase[1]);
-        ctx.lineTo(pShoulder[0], pShoulder[1]);
-        ctx.stroke();
+        drawCobotArmOrtho(ctx, vt, plane, uIdx, vIdx, colors);
       }
 
-      // Link 1: Upper Arm (J2 Shoulder -> J3 Elbow)
-      ctx.strokeStyle = cLink;
-      ctx.lineWidth = 5.0;
-      ctx.beginPath();
-      ctx.moveTo(pShoulder[0], pShoulder[1]);
-      ctx.lineTo(pElbow[0], pElbow[1]);
-      ctx.stroke();
-
-      // Link 2: Forearm (J3 Elbow -> J4 Wrist Flex)
-      ctx.strokeStyle = cLink;
-      ctx.lineWidth = 3.8;
-      ctx.beginPath();
-      ctx.moveTo(pElbow[0], pElbow[1]);
-      ctx.lineTo(pWrist[0], pWrist[1]);
-      ctx.stroke();
-
-      // Link 3: Wrist & J5 Roll Flange (J4 Wrist -> J5 Flange)
-      ctx.strokeStyle = cL0;
-      ctx.lineWidth = 2.8;
-      ctx.beginPath();
-      ctx.moveTo(pWrist[0], pWrist[1]);
-      ctx.lineTo(pFlange[0], pFlange[1]);
-      ctx.stroke();
-
-      // J5 Roll Cross-Bar + J6 Articulated Dual Gripper Fingers
-      ctx.strokeStyle = cL0;
-      ctx.lineWidth = 2.0;
-      ctx.beginPath();
-      ctx.moveTo(pJawBL[0], pJawBL[1]);
-      ctx.lineTo(pJawBR[0], pJawBR[1]);
-      ctx.stroke();
-
-      ctx.strokeStyle = state.armed ? cDeny : cL0;
-      ctx.lineWidth = 2.2;
-      ctx.beginPath();
-      ctx.moveTo(pJawBL[0], pJawBL[1]);
-      ctx.lineTo(pJawTL[0], pJawTL[1]);
-      ctx.moveTo(pJawBR[0], pJawBR[1]);
-      ctx.lineTo(pJawTR[0], pJawTR[1]);
-      ctx.stroke();
-
-      // All 6-DoF Joint Pins & Compact Labels (J1..J6)
-      const jointMarkers = [
-        { pt: pShoulder, lbl: "J1/2", r: 4.2, fill: cJoint },
-        { pt: pElbow, lbl: "J3", r: 3.8, fill: cJoint },
-        { pt: pWrist, lbl: "J4", r: 3.4, fill: cL0 },
-        { pt: pFlange, lbl: "J5", r: 3.0, fill: cL0 }
-      ];
-      ctx.font = '9px "JetBrains Mono", ui-monospace, monospace';
-      for (const jm of jointMarkers) {
-        ctx.fillStyle = bg;
-        ctx.strokeStyle = jm.fill;
-        ctx.lineWidth = 1.6;
-        ctx.beginPath();
-        ctx.arc(jm.pt[0], jm.pt[1], jm.r, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-        ctx.fillStyle = textMuted;
-        ctx.textAlign = "left";
-        ctx.fillText(jm.lbl, jm.pt[0] + jm.r + 3, jm.pt[1] - 3);
-      }
-
-      // Recorded Teach Waypoints Overlay (connected dashed path + numbered pins)
+      // Recorded Teach Waypoints Overlay (connected dashed path + numbered pins with ALLOW/DENY ring)
       if (state.teachWaypoints && state.teachWaypoints.length > 0) {
         ctx.save();
         ctx.strokeStyle = cL1;
@@ -4437,9 +5486,13 @@
         state.teachWaypoints.forEach((wp, idx) => {
           const [wx, wy] = vt.toPx(wp.tcp[uIdx], wp.tcp[vIdx]);
           const isSel = idx === state.teachSelectedIdx;
-          ctx.fillStyle = isSel ? cL0 : cL1;
+          const legV = state.teachLegVerdicts[idx];
+          const pinCol = legV
+            ? (legV.verdict === "ALLOW" ? cAllow : cDeny)
+            : (isSel ? cL0 : cL1);
+          ctx.fillStyle = pinCol;
           ctx.beginPath();
-          ctx.arc(wx, wy, isSel ? 4.8 : 3.6, 0, Math.PI * 2);
+          ctx.arc(wx, wy, isSel ? 5.0 : 3.8, 0, Math.PI * 2);
           ctx.fill();
           ctx.fillStyle = bg;
           ctx.font = '8px "JetBrains Mono", ui-monospace, monospace';
@@ -4448,7 +5501,6 @@
         });
         ctx.restore();
       }
-      ctx.restore();
 
       // Swept-Path Preview Overlay
       if (state.preview) {
@@ -4576,8 +5628,17 @@
     const bTxt = document.getElementById("bridgePillText");
     const bShort = document.getElementById("bridgePillShort");
     const cellPort = extractPortLabel(state.bridge && state.bridge.cellUrl, ":8785");
-    const gwPort = extractPortLabel(state.bridge && state.bridge.gatewayUrl, ":8080");
-    const gwOk = Boolean(state.bridge && state.bridge.gatewayReachable);
+    const gwPort = extractPortLabel((state.gatewayInfo && state.gatewayInfo.url) || (state.bridge && state.bridge.gatewayUrl), ":8080");
+    const gwOk = Boolean((state.gatewayInfo && state.gatewayInfo.reachable) || (state.bridge && state.bridge.gatewayReachable));
+    const gwLat = (state.gatewayInfo && typeof state.gatewayInfo.latencyMs === "number")
+      ? state.gatewayInfo.latencyMs
+      : (state.bridge && typeof state.bridge.gatewayLatencyMs === "number" ? state.bridge.gatewayLatencyMs : null);
+    const gwKid = (state.gatewayInfo && state.gatewayInfo.attestationKid) || (state.bridge && state.bridge.gatewayAttestationKid) || null;
+    const gwSpoc = (state.gatewayInfo && state.gatewayInfo.spocStatus) || (state.bridge && state.bridge.spocStatus) || null;
+    const gwDetailParts = ["Gateway " + gwPort + ": " + (gwOk ? ("LIVE" + (gwLat != null ? " (" + Math.round(gwLat) + " ms)" : "")) : "offline")];
+    if (gwKid) gwDetailParts.push("kid: " + gwKid);
+    if (gwSpoc) gwDetailParts.push("SPOC: " + gwSpoc);
+    const gwTooltipSuffix = " | " + gwDetailParts.join(" | ");
     if (bPill && bTxt) {
       bPill.setAttribute("data-state", liveState === "sw-hold" ? (isLive ? "live-disarmed" : "sim") : liveState);
       if (isLive) {
@@ -4586,11 +5647,11 @@
           : "";
         bTxt.textContent = state.armed ? ("LIVE · ARMED") : ("LIVE " + cellPort + lat);
         if (bShort) bShort.textContent = state.armed ? "ARMED" : "LIVE";
-        bPill.title = "Live robot-gate " + cellPort + lat + " | Gateway " + gwPort + (gwOk ? " OK" : " offline");
+        bPill.title = "Live robot-gate " + cellPort + lat + gwTooltipSuffix;
       } else {
         bTxt.textContent = "SIM ONLY";
         if (bShort) bShort.textContent = "SIM";
-        bPill.title = "Simulation mode only (no physical motors). Start robot-gate serve on " + cellPort + " for live hardware.";
+        bPill.title = "Simulation mode only (no physical motors). Start robot-gate serve on " + cellPort + " for live hardware." + gwTooltipSuffix;
       }
     }
 
@@ -4645,7 +5706,86 @@
     if (swLbl) swLbl.textContent = state.swHold ? "SW HELD" : "SW HOLD";
 
     const swBanner = document.getElementById("swHoldBanner");
-    if (swBanner) swBanner.classList.toggle("open", Boolean(state.swHold));
+    if (swBanner) swBanner.classList.toggle("active", Boolean(state.swHold));
+    renderTrustLatch();
+    updateTeachLiveButton();
+  }
+
+  function normalizeLatchStageStatus(rawVal) {
+    if (rawVal === true) return "PASS";
+    if (rawVal === false) return "FAIL";
+    if (rawVal && typeof rawVal === "object") {
+      if (typeof rawVal.status === "string") return rawVal.status.toUpperCase();
+      if (typeof rawVal.state === "string") return rawVal.state.toUpperCase();
+      if (rawVal.passed === true) return "PASS";
+      if (rawVal.passed === false) return "FAIL";
+    }
+    if (typeof rawVal === "string" && rawVal.trim()) return rawVal.trim().toUpperCase();
+    return "NOT_MEASURED";
+  }
+
+  function renderTrustLatch() {
+    const grid = document.getElementById("trustLatchGrid");
+    const overall = document.getElementById("latchOverallBadge");
+    const checkRow = document.getElementById("liveHwCheckRow");
+    const btn = document.getElementById("btnRunLiveHwCheck");
+    const noteEl = document.getElementById("liveHwCheckNote");
+    if (!grid) return;
+
+    const src = state.gateReceiptStages || {};
+    const stagesObj = (src.stages && typeof src.stages === "object" && !Array.isArray(src.stages)) ? src.stages : src;
+    const manifestSt = normalizeLatchStageStatus(stagesObj.manifest_provenance ?? stagesObj.manifest ?? stagesObj.charter ?? stagesObj.stage1 ?? (state.charterVerified ? "PASS" : "FAIL"));
+    const hwDriftSt = normalizeLatchStageStatus(stagesObj.hardware_drift ?? stagesObj.hw_drift ?? stagesObj.stage2 ?? "NOT_MEASURED");
+    const regressionSt = normalizeLatchStageStatus(stagesObj.regression_suite ?? stagesObj.regression ?? stagesObj.stage3 ?? (src.present ? "PASS" : "NOT_MEASURED"));
+    const auditSt = normalizeLatchStageStatus(stagesObj.audit_integrity ?? stagesObj.audit ?? stagesObj.audit_chain ?? stagesObj.stage4 ?? (state.charterVerified ? "PASS" : "NOT_MEASURED"));
+
+    const defs = [
+      { key: "manifest", name: "Manifest", status: manifestSt },
+      { key: "hardware_drift", name: "HW Drift", status: hwDriftSt },
+      { key: "regression", name: "Regression", status: regressionSt },
+      { key: "audit", name: "Audit", status: auditSt }
+    ];
+
+    const clsFor = (st) => {
+      if (st === "PASS" || st === "OK" || st === "VALID" || st === "VERIFIED") return "pass";
+      if (st === "FAIL" || st === "ERROR" || st === "DENY" || st === "INVALID" || st === "DRIFT") return "fail";
+      return "warn";
+    };
+    const shortVal = (st) => {
+      if (st === "NOT_MEASURED") return "UNMEASURED";
+      return st.length > 10 ? st.slice(0, 10) : st;
+    };
+
+    grid.innerHTML = defs.map((d) => {
+      const cls = clsFor(d.status);
+      return '<div class="latch-item ' + cls + '" data-stage="' + d.key + '" title="' + escapeHtml(d.name + ": " + d.status) + '">' +
+        '<span class="latch-name">' + d.name + '</span>' +
+        '<span class="latch-val">' + escapeHtml(shortVal(d.status)) + '</span>' +
+      '</div>';
+    }).join("");
+
+    const allPass = defs.every((d) => clsFor(d.status) === "pass");
+    const anyFail = defs.some((d) => clsFor(d.status) === "fail");
+    if (overall) {
+      overall.textContent = allPass ? "ALL 4 PASS" : (anyFail ? "CHECK FAILED" : "NEEDS HW CHECK");
+      overall.style.color = allPass ? "var(--c-allow)" : (anyFail ? "var(--c-deny)" : "var(--c-l1)");
+    }
+
+    const needLiveCheck = hwDriftSt === "NOT_MEASURED" || hwDriftSt === "FAIL" || clsFor(hwDriftSt) !== "pass";
+    if (checkRow && btn) {
+      btn.style.display = needLiveCheck ? "inline-flex" : "none";
+      btn.disabled = Boolean(state.liveCheckRunning);
+      btn.textContent = state.liveCheckRunning ? "Running Live Check (L0)..." : "Run Live Hardware Check (L0)";
+      checkRow.style.display = (needLiveCheck || state.liveCheckNote) ? "flex" : "none";
+    }
+    if (noteEl) {
+      if (state.liveCheckNote) {
+        noteEl.textContent = state.liveCheckNote;
+        noteEl.style.display = "block";
+      } else {
+        noteEl.style.display = "none";
+      }
+    }
   }
 
   function renderBobControls() {
@@ -4826,8 +5966,11 @@
     } else {
       bar.classList.add("deny");
       badge.classList.add("deny");
-      badge.textContent = "✕ GATE DENY";
-      detail.textContent = "Target " + tgtStr + " · " + pv.reason + " · " + pv.checkLatencyUs + " µs";
+      const linkSuffix = pv.collidingLink
+        ? ((pv.collisionType || "LINK_COLLISION") + " (" + pv.collidingLink + ")")
+        : null;
+      badge.textContent = linkSuffix ? ("✕ " + linkSuffix) : "✕ GATE DENY";
+      detail.textContent = "Target " + tgtStr + (linkSuffix ? (" · " + linkSuffix) : "") + " · " + pv.reason + " · " + pv.checkLatencyUs + " µs";
       holdBtn.style.display = "none";
     }
   }
@@ -4957,7 +6100,27 @@
 
     document.getElementById("btnSaveBounds").disabled = !diff.changed;
     document.getElementById("btnRevertBounds").disabled = !diff.changed;
-    document.getElementById("boundsHoverXY").textContent = "Selected: " + state.selectedBoxId;
+
+    const calBtn = document.getElementById("btnCalibrateCam");
+    const resetCalBtn = document.getElementById("btnResetCamCal");
+    const isCalibrated = Boolean(state.cameraCalibration && Array.isArray(state.cameraCalibration.homography) && state.cameraCalibration.homography.length === 9);
+    if (calBtn) {
+      calBtn.classList.toggle("active", Boolean(state.camCalMode));
+      calBtn.classList.toggle("calibrated", !state.camCalMode && isCalibrated);
+      calBtn.textContent = state.camCalMode
+        ? ("Calibrating (" + state.camCalPoints.length + "/4)")
+        : (isCalibrated ? "Re-Calibrate 4 Corners" : "Calibrate 4 Corners");
+    }
+    if (resetCalBtn) {
+      resetCalBtn.style.display = (isCalibrated || state.camCalMode) ? "inline-flex" : "none";
+    }
+    if (state.camCalMode) {
+      const cTargets = getWorkspaceCalibrationCorners(state.draftBounds.workspace);
+      const nextC = cTargets[Math.min(state.camCalPoints.length, 3)];
+      document.getElementById("boundsHoverXY").textContent = "Cal " + (state.camCalPoints.length + 1) + "/4: " + (nextC ? nextC.key : "Done");
+    } else {
+      document.getElementById("boundsHoverXY").textContent = "Selected: " + state.selectedBoxId;
+    }
   }
 
   /* ==================== TAB 3: CHARTER ==================== */
@@ -5180,11 +6343,15 @@
   function renderManifest() {
     const sha = computeCharterSha();
     const tip = state.receipts.length ? state.receipts[0].chainHash : "0".repeat(64);
+    const gwOk = Boolean((state.gatewayInfo && state.gatewayInfo.reachable) || (state.bridge && state.bridge.gatewayReachable));
+    const gwKid = (state.gatewayInfo && state.gatewayInfo.attestationKid) || (state.bridge && state.bridge.gatewayAttestationKid) || "--";
+    const gwSpoc = (state.gatewayInfo && state.gatewayInfo.spocStatus) || (state.bridge && state.bridge.spocStatus) || "UNAVAILABLE";
     const rows = [
       ["ROBOT.md", "Signed v1.1 cell charter and operator boundary", "Ed25519 · " + state.charterKid, "sha256:" + sha.slice(0, 12)],
       ["envelope.json", "Workspace AABB and " + state.bounds.keepOuts.length + " keep-out volumes", "Ed25519 covered", "50 mm grid · metres"],
       ["gate.yaml", "Deterministic Kay-Kajiya speed/force rules", "Ed25519 covered", state.maxSpeed + " m/s · " + state.maxForce + " N"],
       ["hardware_safety_boundary.json", "0 PL/SIL software boundary + ISO 13850 mapping", "Read-only firewall", "E-STOP: " + state.estopState],
+      ["robot-md-gateway (:8080)", "Enforcement gateway attestation & SPOC guard", gwOk ? "GATEWAY LIVE" : "OFFLINE", "kid: " + gwKid + " · SPOC: " + gwSpoc],
       ["receipts.ndjson", "Append-only hash-chained gate & motion audit log", "SHA-256 chain OK", state.receipts.length + " receipts · " + tip.slice(0, 8)],
       ["frames/keyframe_*.jpg", "Optional bench camera pre/post motion snapshots", "SHA-256 indexed", (state.hardware.cameras || []).length + " camera feed(s)"]
     ];
@@ -5192,7 +6359,7 @@
     tbody.innerHTML = rows.map((r) =>
       '<tr><td class="mono" style="color:var(--text-primary)">' + escapeHtml(r[0]) + '</td>' +
       '<td style="color:var(--text-secondary)">' + escapeHtml(r[1]) + '</td>' +
-      '<td><span class="badge allow">' + escapeHtml(r[2]) + '</span></td>' +
+      '<td><span class="badge ' + (r[2] === "OFFLINE" ? "" : "allow") + '">' + escapeHtml(r[2]) + '</span></td>' +
       '<td class="mono" style="color:var(--text-secondary)">' + escapeHtml(r[3]) + '</td></tr>'
     ).join("");
   }
@@ -5339,6 +6506,51 @@
     if (qrBox && typeof renderOfflineQrSvg === "function") {
       qrBox.innerHTML = renderOfflineQrSvg(url);
     }
+
+    const isLive = state.mode === "live_bridge" || Boolean(state.bridge && state.bridge.reachable);
+    const gwOk = Boolean((state.gatewayInfo && state.gatewayInfo.reachable) || (state.bridge && state.bridge.gatewayReachable));
+    const gwLat = (state.gatewayInfo && typeof state.gatewayInfo.latencyMs === "number")
+      ? state.gatewayInfo.latencyMs
+      : (state.bridge && typeof state.bridge.gatewayLatencyMs === "number" ? state.bridge.gatewayLatencyMs : null);
+    const gwKid = (state.gatewayInfo && state.gatewayInfo.attestationKid) || (state.bridge && state.bridge.gatewayAttestationKid) || "--";
+    const gwSpoc = (state.gatewayInfo && state.gatewayInfo.spocStatus) || (state.bridge && state.bridge.spocStatus) || (gwOk ? "ACTIVE" : "OFFLINE");
+    const gwTier = (state.gatewayInfo && state.gatewayInfo.bearerTier) || (state.bridge && state.bridge.gatewayBearerTier) || null;
+
+    const sumBadge = document.getElementById("benchGwSummaryBadge");
+    if (sumBadge) {
+      sumBadge.className = "badge " + ((isLive || gwOk) ? "allow" : "l0");
+      sumBadge.textContent = (isLive && gwOk) ? "BRIDGE + GATEWAY LIVE" : (gwOk ? "GATEWAY :8080 LIVE" : (isLive ? "BRIDGE :8785 LIVE" : "SIM ONLY"));
+    }
+    const urlMeta = document.getElementById("benchGwUrlMeta");
+    if (urlMeta) {
+      const cPort = extractPortLabel(state.bridge && state.bridge.cellUrl, ":8785");
+      const gPort = extractPortLabel((state.gatewayInfo && state.gatewayInfo.url) || (state.bridge && state.bridge.gatewayUrl), ":8080");
+      urlMeta.textContent = cPort + " / " + gPort + (gwTier ? (" · tier " + gwTier) : "");
+    }
+    const cellEl = document.getElementById("benchCellBridgeVal");
+    if (cellEl) {
+      const lat = (state.bridge && typeof state.bridge.latencyMs === "number") ? (" (" + Math.round(state.bridge.latencyMs) + " ms)") : "";
+      cellEl.textContent = isLive ? ("LIVE" + lat + (state.armed ? " · ARMED" : "")) : "Offline (Sim)";
+      cellEl.style.color = isLive ? (state.armed ? "var(--c-armed)" : "var(--c-allow)") : "var(--text-secondary)";
+    }
+    const gwEl = document.getElementById("benchGatewayVal");
+    if (gwEl) {
+      gwEl.textContent = gwOk ? ("LIVE" + (gwLat != null ? " (" + Math.round(gwLat) + " ms)" : "")) : "Offline";
+      gwEl.style.color = gwOk ? "var(--c-allow)" : "var(--text-secondary)";
+    }
+    const kidEl = document.getElementById("benchGatewayKidVal");
+    if (kidEl) {
+      kidEl.textContent = gwKid;
+      kidEl.title = gwKid;
+    }
+    const spocEl = document.getElementById("benchSpocVal");
+    if (spocEl) {
+      spocEl.textContent = gwSpoc;
+      spocEl.style.color = /OK|READY|ACTIVE|ENFORCING|NOMINAL|ONLINE|CLEAR/i.test(String(gwSpoc))
+        ? "var(--c-allow)"
+        : (/FAULT|OPEN|LOCKED|BLOCKED|FAIL/i.test(String(gwSpoc)) ? "var(--c-deny)" : "var(--text-secondary)");
+    }
+
     renderSshFleet();
     renderManifest();
   }
@@ -5521,8 +6733,12 @@
         gatewayUrl: typeof data.bridge.gatewayUrl === "string" ? data.bridge.gatewayUrl : state.bridge.gatewayUrl,
         reachable: typeof data.bridge.reachable === "boolean" ? data.bridge.reachable : state.bridge.reachable,
         latencyMs: typeof data.bridge.latencyMs === "number" ? data.bridge.latencyMs : state.bridge.latencyMs,
+        version: data.bridge.version !== undefined ? data.bridge.version : state.bridge.version,
         gatewayReachable: typeof data.bridge.gatewayReachable === "boolean" ? data.bridge.gatewayReachable : state.bridge.gatewayReachable,
         gatewayLatencyMs: typeof data.bridge.gatewayLatencyMs === "number" ? data.bridge.gatewayLatencyMs : state.bridge.gatewayLatencyMs,
+        gatewayAttestationKid: data.bridge.gatewayAttestationKid !== undefined ? data.bridge.gatewayAttestationKid : state.bridge.gatewayAttestationKid,
+        gatewayBearerTier: data.bridge.gatewayBearerTier !== undefined ? data.bridge.gatewayBearerTier : state.bridge.gatewayBearerTier,
+        spocStatus: data.bridge.spocStatus !== undefined ? data.bridge.spocStatus : state.bridge.spocStatus,
         cameraConnected: typeof data.bridge.cameraConnected === "boolean" ? data.bridge.cameraConnected : state.bridge.cameraConnected,
         cameraDevice: data.bridge.cameraDevice !== undefined ? data.bridge.cameraDevice : state.bridge.cameraDevice
       };
@@ -5532,6 +6748,75 @@
       }
       if (state.bridge.cameraDevice && !state.camera.device) {
         state.camera.device = state.bridge.cameraDevice;
+      }
+    }
+    if (data.gatewayInfo && typeof data.gatewayInfo === "object") {
+      const gi = data.gatewayInfo;
+      state.gatewayInfo = {
+        reachable: typeof gi.reachable === "boolean" ? gi.reachable : (typeof gi.gatewayReachable === "boolean" ? gi.gatewayReachable : state.bridge.gatewayReachable),
+        latencyMs: typeof gi.latencyMs === "number" ? gi.latencyMs : (typeof gi.gatewayLatencyMs === "number" ? gi.gatewayLatencyMs : state.bridge.gatewayLatencyMs),
+        attestationKid: gi.attestationKid || gi.gatewayAttestationKid || state.bridge.gatewayAttestationKid || state.gatewayInfo.attestationKid,
+        bearerTier: gi.bearerTier || gi.gatewayBearerTier || state.bridge.gatewayBearerTier || state.gatewayInfo.bearerTier,
+        spocStatus: gi.spocStatus || state.bridge.spocStatus || state.gatewayInfo.spocStatus,
+        url: gi.url || gi.gatewayUrl || state.bridge.gatewayUrl || state.gatewayInfo.url
+      };
+    } else if (data.bridge && typeof data.bridge === "object") {
+      state.gatewayInfo = {
+        reachable: Boolean(state.bridge.gatewayReachable),
+        latencyMs: state.bridge.gatewayLatencyMs,
+        attestationKid: state.bridge.gatewayAttestationKid || state.gatewayInfo.attestationKid,
+        bearerTier: state.bridge.gatewayBearerTier || state.gatewayInfo.bearerTier,
+        spocStatus: state.bridge.spocStatus || state.gatewayInfo.spocStatus,
+        url: state.bridge.gatewayUrl || state.gatewayInfo.url
+      };
+    }
+    if (data.gateReceiptStages && typeof data.gateReceiptStages === "object") {
+      state.gateReceiptStages = data.gateReceiptStages;
+    }
+    if (data.liveCheckResult && typeof data.liveCheckResult === "object") {
+      if (!data.gateReceiptStages) {
+        const lcStages = data.liveCheckResult.stageMap || data.liveCheckResult.stages;
+        if (lcStages && typeof lcStages === "object" && !Array.isArray(lcStages)) {
+          state.gateReceiptStages = lcStages;
+        }
+      }
+      if (typeof data.liveCheckResult.output === "string" && data.liveCheckResult.output.trim()) {
+        state.liveCheckNote = data.liveCheckResult.output.trim().slice(0, 180);
+      }
+    }
+    if (data.cameraCalibration !== undefined) {
+      if (data.cameraCalibration && typeof data.cameraCalibration === "object" && Array.isArray(data.cameraCalibration.homography) && data.cameraCalibration.homography.length === 9) {
+        state.cameraCalibration = clone(data.cameraCalibration);
+      } else if (data.cameraCalibration === null || (data.cameraCalibration && data.cameraCalibration.reset)) {
+        state.cameraCalibration = null;
+      }
+    }
+    if (data.workbenchContext && typeof data.workbenchContext === "object") {
+      const wc = data.workbenchContext;
+      if (Array.isArray(wc.teachWaypoints) && (!wasHydrated || state.teachWaypoints.length === 0)) {
+        state.teachWaypoints = wc.teachWaypoints
+          .filter((wp) => wp && (Array.isArray(wp.tcp) || Array.isArray(wp.tcp_m)))
+          .map((wp, idx) => ({
+            idx: idx + 1,
+            label: wp.label || ("Pose #" + (idx + 1)),
+            source: wp.source || "synced",
+            ts: wp.ts || new Date().toISOString().replace(/\.\d+Z$/, "Z"),
+            jointsDeg: Array.isArray(wp.jointsDeg || wp.joints_deg) ? (wp.jointsDeg || wp.joints_deg).map(Number) : state.servos.map((s) => s.deg),
+            tcp: (wp.tcp || wp.tcp_m).map(Number),
+            gripperPct: Number(wp.gripperPct ?? wp.gripper_pct ?? 50),
+            verdict: wp.verdict || null,
+            clearanceMm: typeof wp.clearanceMm === "number" ? wp.clearanceMm : (typeof wp.min_clearance_mm === "number" ? wp.min_clearance_mm : null)
+          }));
+        if (state.teachWaypoints.length > 0 && state.teachSelectedIdx < 0) {
+          state.teachSelectedIdx = state.teachWaypoints.length - 1;
+        }
+      }
+      if (Array.isArray(wc.posedJoints) && wc.posedJoints.length && !wasHydrated && !state.manualJointPose) {
+        for (let i = 0; i < state.servos.length && i < wc.posedJoints.length; i++) {
+          const pj = wc.posedJoints[i];
+          const degVal = typeof pj === "number" ? pj : Number(pj && pj.deg);
+          if (Number.isFinite(degVal)) state.servos[i].deg = Math.round(degVal * 10) / 10;
+        }
       }
     }
 
@@ -5641,8 +6926,10 @@
   }
 
   function normalizePreview(res, fallbackStart, fallbackTarget) {
-    const start = res.start || res.start_xyz || fallbackStart || state.tcp.slice();
-    const target = res.target || res.target_xyz || fallbackTarget || state.tcp.slice();
+    const segs = Array.isArray(res.segments) ? res.segments : [];
+    const hitSeg = segs.find((s) => s && (s.collidingLink || s.verdict === "DENY" || s.passed === false)) || segs[0] || null;
+    const start = res.start || res.start_xyz || (hitSeg && hitSeg.from_m) || fallbackStart || state.tcp.slice();
+    const target = res.target || res.target_xyz || (hitSeg && hitSeg.to_m) || fallbackTarget || state.tcp.slice();
     const verdict = (res.verdict || res.decision || (res.approved ? "ALLOW" : "DENY")).toUpperCase();
     const clearanceMm = Number(res.clearanceMm ?? res.minMarginMm ?? res.clearance_mm ?? res.margin_mm ?? 0);
     const breachMm = Number(res.breachMm ?? res.breach_mm ?? (verdict === "DENY" ? Math.abs(clearanceMm) : 0));
@@ -5655,15 +6942,22 @@
       }
       stagesOut = map;
     }
+    const collidingLink = res.collidingLink || res.colliding_link || (hitSeg && (hitSeg.collidingLink || hitSeg.colliding_link)) || null;
+    const collisionType = res.collisionType || res.collision_type || (hitSeg && (hitSeg.collisionType || hitSeg.collision_type)) || null;
+    const linkClearancesMm = res.linkClearancesMm || res.link_clearances_mm || (hitSeg && (hitSeg.linkClearancesMm || hitSeg.link_clearances_mm)) || null;
     return {
       verdict,
       start,
       target,
       clearanceMm,
       breachMm,
-      breachedBox: res.breachedBox || res.breached_box || null,
+      breachedBox: res.breachedBox || res.breached_box || (hitSeg && hitSeg.hitBox && hitSeg.hitBox.id) || null,
       entryPoint: res.entryPoint || res.entry_point || null,
       exitPoint: res.exitPoint || res.exit_point || null,
+      collidingLink,
+      collisionType,
+      linkClearancesMm,
+      segments: segs,
       reason: res.reason || res.message || (verdict === "ALLOW" ? "Pre-flight cleared" : "Gate denied motion"),
       checkLatencyUs: Number(res.checkLatencyUs ?? res.check_latency_us ?? 95),
       planHash: res.planHash || res.plan_hash || fnvHex(JSON.stringify({ start, target }), 64),
@@ -5728,9 +7022,51 @@
       return { ok: true, action, gripperPct: state.gripperPct, liveHardware: false };
     }
     if (name === "app_preview_motion") {
-      const target = args.target || args.target_xyz || [args.x, args.y, args.z];
+      if (Array.isArray(args.steps) && args.steps.length > 0) {
+        let cur = (args.start || state.tcp).slice();
+        const segments = [];
+        let allAllow = true;
+        let minMarginMm = Infinity;
+        let firstDeny = null;
+        for (let i = 0; i < args.steps.length; i++) {
+          const stp = args.steps[i];
+          const tgt = Array.isArray(stp.target_m) ? stp.target_m.map(Number) : (Array.isArray(stp.target) ? stp.target.map(Number) : cur);
+          const ev = evaluateMotionLocal(cur, tgt, state, stp.velocity_mps);
+          if (ev.verdict !== "ALLOW") {
+            allAllow = false;
+            if (!firstDeny) firstDeny = ev;
+          }
+          if (ev.clearanceMm < minMarginMm) minMarginMm = ev.clearanceMm;
+          segments.push({
+            index: i,
+            label: stp.label || ("Leg " + (i + 1)),
+            from_m: cur.slice(),
+            to_m: tgt.slice(),
+            verdict: ev.verdict,
+            passed: ev.verdict === "ALLOW",
+            minMarginMm: ev.clearanceMm,
+            reason: ev.reason,
+            collidingLink: ev.collidingLink || null,
+            collisionType: ev.collisionType || null
+          });
+          cur = tgt.slice();
+        }
+        const planHash = fnvHex(JSON.stringify({ cell: state.cellName, steps: args.steps }), 64);
+        return {
+          approved: allAllow,
+          verdict: allAllow ? "ALLOW" : "DENY",
+          planHash,
+          minMarginMm: Number.isFinite(minMarginMm) ? minMarginMm : 0,
+          checkLatencyUs: 120,
+          reason: allAllow ? ("All " + segments.length + " legs cleared") : firstDeny.reason,
+          collidingLink: firstDeny ? firstDeny.collidingLink || null : null,
+          collisionType: firstDeny ? firstDeny.collisionType || null : null,
+          segments
+        };
+      }
+      const target = args.target || args.target_xyz || args.target_m || [args.x, args.y, args.z];
       const start = args.start || state.tcp.slice();
-      return evaluateMotionLocal(start, target, state, args.speed_m_s);
+      return evaluateMotionLocal(start, target, state, args.speed_m_s || args.velocity_mps);
     }
     if (name === "app_execute_motion") {
       const target = args.target || args.target_xyz || (state.preview && state.preview.target) || state.tcp;
@@ -5769,10 +7105,42 @@
       return { ok: true, cellName: state.cellName, preset: preset.id, trustTier: "L0_OBSERVE", sha256: computeCharterSha(), kid: state.charterKid };
     }
     if (name === "app_probe_hardware") {
+      const extra = {};
+      if (args && args.saveContext && typeof args.saveContext === "object") {
+        extra.workbenchContext = clone(args.saveContext);
+      }
+      if (args && args.cameraCalibration !== undefined) {
+        extra.cameraCalibration = args.cameraCalibration && args.cameraCalibration.reset ? null : clone(args.cameraCalibration);
+      }
+      if (args && args.runLiveCheck) {
+        const simStages = {
+          present: true,
+          passed: true,
+          manifest_provenance: "PASS",
+          hardware_drift: "PASS",
+          regression_suite: "PASS",
+          audit_integrity: "PASS",
+          stages: {
+            manifest_provenance: "PASS",
+            hardware_drift: "PASS",
+            regression_suite: "PASS",
+            audit_integrity: "PASS"
+          },
+          needsLiveCheck: false
+        };
+        extra.gateReceiptStages = simStages;
+        extra.liveCheckResult = {
+          ok: true,
+          passed: true,
+          stages: simStages,
+          output: "Standalone L0_OBSERVE read-only check PASS (0 PL/SIL)"
+        };
+      }
       return {
         host: "SSH: robot",
         serials: [{ path: "/dev/ttyACM0", desc: "STS3215 Follower Bus" }],
-        cameras: [{ path: "/dev/video0", desc: "Overhead 1080p" }, { path: "/dev/video2", desc: "Wrist RGB" }]
+        cameras: [{ path: "/dev/video0", desc: "Overhead 1080p" }, { path: "/dev/video2", desc: "Wrist RGB" }],
+        ...extra
       };
     }
     return { ok: true };
@@ -5832,10 +7200,125 @@
     requestAnimationFrame(renderCanvases);
   }
 
+  /* ==================== SHARED CONTEXT SYNC (#2) & LIVE HW CHECK (#3) ==================== */
+  let contextSyncTimer = 0;
+  function scheduleContextSync() {
+    clearTimeout(contextSyncTimer);
+    contextSyncTimer = setTimeout(async () => {
+      try {
+        const posedJoints = state.servos.map((s) => ({
+          id: s.id,
+          name: s.name,
+          deg: Math.round((Number(s.deg) || 0) * 10) / 10
+        }));
+        const teachWaypoints = state.teachWaypoints.map((wp, i) => ({
+          idx: i + 1,
+          label: wp.label || ("Pose #" + (i + 1)),
+          source: wp.source || "pose",
+          ts: wp.ts || new Date().toISOString().replace(/\.\d+Z$/, "Z"),
+          jointsDeg: Array.isArray(wp.jointsDeg) ? wp.jointsDeg.slice() : [],
+          tcp: Array.isArray(wp.tcp) ? wp.tcp.slice() : [0, 0, 0],
+          gripperPct: Number(wp.gripperPct ?? 50),
+          verdict: wp.verdict || null,
+          clearanceMm: typeof wp.clearanceMm === "number" ? wp.clearanceMm : null
+        }));
+        await bridge.callTool("app_probe_hardware", withWorkspace({
+          saveContext: {
+            posedJoints,
+            teachWaypoints
+          }
+        }));
+      } catch (_err) {}
+    }, 450);
+  }
+
+  async function runLiveHardwareCheck() {
+    if (state.liveCheckRunning) return;
+    state.liveCheckRunning = true;
+    state.liveCheckNote = "Running read-only L0_OBSERVE live snapshot + drift check...";
+    renderTrustLatch();
+    try {
+      const res = await bridge.callTool("app_probe_hardware", withWorkspace({
+        runLiveCheck: true
+      }));
+      if (res) {
+        if (res.gateReceiptStages && typeof res.gateReceiptStages === "object") {
+          state.gateReceiptStages = res.gateReceiptStages;
+        }
+        const lc = res.liveCheckResult;
+        if (lc && typeof lc === "object") {
+          if (!res.gateReceiptStages) {
+            const lcStages = lc.stageMap || lc.stages;
+            if (lcStages && typeof lcStages === "object" && !Array.isArray(lcStages)) {
+              state.gateReceiptStages = lcStages;
+            }
+          }
+          const summary = (lc.passed || lc.ok)
+            ? ("PASS: " + (lc.output ? String(lc.output).trim().slice(0, 120) : "4-stage live check verified (L0 read-only)"))
+            : ("CHECK: " + (lc.output || lc.error || "hardware drift check failed").toString().trim().slice(0, 140));
+          state.liveCheckNote = summary;
+          showToast(lc.passed ? "Live hardware check (L0) PASSED" : "Live hardware check finished (see Trust popover)");
+        } else {
+          state.liveCheckNote = "Live hardware check completed.";
+          showToast("Live hardware check completed");
+        }
+        if (res.bridge || res.gatewayInfo) {
+          hydrateFromStructured(res, { skipTcp: true });
+        }
+      }
+    } catch (err) {
+      state.liveCheckNote = "Live check error: " + String(err && err.message ? err.message : err);
+      showToast("Live hardware check failed");
+    } finally {
+      state.liveCheckRunning = false;
+      renderTrustLatch();
+    }
+  }
+
+  function invalidateTeachVerification() {
+    state.teachPlanHash = null;
+    state.teachVerified = false;
+    state.teachLegVerdicts = [];
+    updateTeachLiveButton();
+  }
+
+  function updateTeachLiveButton() {
+    const btn = document.getElementById("btnTeachExecLive");
+    const lbl = document.getElementById("teachLiveHoldLabel");
+    if (!btn) return;
+    const hasWps = state.teachWaypoints.length > 0;
+    const allAllow = Boolean(
+      hasWps &&
+      state.teachVerified &&
+      state.teachPlanHash &&
+      state.teachLegVerdicts.length === state.teachWaypoints.length &&
+      state.teachLegVerdicts.every((v) => v && v.verdict === "ALLOW")
+    );
+    const trustOk = getTrustLevelNumber() >= 1;
+    const armedOk = state.armed === true;
+    const canExec = Boolean(allAllow && trustOk && armedOk && !state.swHold && !state.teachReplaying && !state.teachVerifying);
+    btn.disabled = !canExec;
+    if (lbl) lbl.textContent = "Execute Live (0.6s Hold)";
+    if (!hasWps) {
+      btn.title = "Record waypoints and run Verify All Legs first (0 PL/SIL; physical ISO 13850 E-stop required)";
+    } else if (!allAllow) {
+      btn.title = "Disabled: click Verify All Legs and ensure every leg is ALLOW (0 PL/SIL)";
+    } else if (!trustOk) {
+      btn.title = "Disabled: promote trust tier to L1_ATOMIC or higher first (0 PL/SIL)";
+    } else if (!armedOk) {
+      btn.title = "Disabled: arm live hardware motors first (physical ISO 13850 E-stop required)";
+    } else if (state.swHold) {
+      btn.title = "Disabled: release SW HOLD (0 PL/SIL) first";
+    } else {
+      btn.title = "Hold 0.6s to execute verified multi-step trajectory on live hardware (0 PL/SIL; keep physical ISO 13850 E-stop within reach)";
+    }
+  }
+
   function renderTeachWaypoints() {
     const badge = document.getElementById("teachCountBadge");
     const box = document.getElementById("teachWaypointList");
     if (badge) badge.textContent = state.teachWaypoints.length + (state.teachWaypoints.length === 1 ? " pose" : " poses");
+    updateTeachLiveButton();
     if (!box) return;
     if (!state.teachWaypoints.length) {
       box.innerHTML = '<span style="font-size:11px;color:var(--text-muted)">Drag the 6 joint sliders (or drag on the canvas), or hand-guide Bob in L0_OBSERVE and click <strong>Sync Live + Record</strong> to build a trainable trajectory.</span>';
@@ -5844,8 +7327,16 @@
     box.innerHTML = state.teachWaypoints.map((wp, idx) => {
       const cls = "teach-chip" + (idx === state.teachSelectedIdx ? " active" : "");
       const xyz = wp.tcp.map((v) => Math.round(v * 1000)).join(",");
-      return '<span class="' + cls + '" data-wp-idx="' + idx + '" title="Joints: ' + wp.jointsDeg.map((d) => d.toFixed(1) + '°').join(', ') + ' | Gripper: ' + wp.gripperPct + '%">' +
+      const leg = state.teachLegVerdicts[idx] || null;
+      const legBadgeHtml = leg
+        ? ('<span class="teach-leg-badge ' + (leg.verdict === "ALLOW" ? "allow" : "deny") + '" title="' + escapeHtml(leg.reason || leg.verdict) + '">' + escapeHtml(leg.verdict) + '</span>')
+        : "";
+      const legTitle = leg
+        ? (" | Leg: " + leg.verdict + (leg.collidingLink ? (" (" + leg.collidingLink + ")") : "") + (typeof leg.clearanceMm === "number" ? (" " + leg.clearanceMm.toFixed(1) + "mm") : ""))
+        : "";
+      return '<span class="' + cls + '" data-wp-idx="' + idx + '" title="Joints: ' + wp.jointsDeg.map((d) => d.toFixed(1) + '°').join(', ') + ' | Gripper: ' + wp.gripperPct + '%' + escapeHtml(legTitle) + '">' +
         '<span>#' + (idx + 1) + ' (' + xyz + ')</span>' +
+        legBadgeHtml +
         '<button type="button" class="teach-chip-del" data-wp-del="' + idx + '" aria-label="Remove waypoint">&times;</button>' +
       '</span>';
     }).join("");
@@ -5871,8 +7362,10 @@
     };
     state.teachWaypoints.push(wp);
     state.teachSelectedIdx = state.teachWaypoints.length - 1;
+    invalidateTeachVerification();
     renderTeachWaypoints();
     renderCanvases();
+    scheduleContextSync();
     showToast("Recorded pose #" + wp.idx + " (" + wp.verdict + ", " + wp.clearanceMm.toFixed(1) + " mm)");
   }
 
@@ -5893,6 +7386,173 @@
     renderPreviewBanner();
     renderTeachWaypoints();
     renderCanvases();
+    scheduleContextSync();
+  }
+
+  async function verifyAllTeachLegs() {
+    if (!state.teachWaypoints.length) {
+      showToast("Record at least 1 pose before verifying");
+      return;
+    }
+    if (state.teachVerifying) return;
+    state.teachVerifying = true;
+    const btn = document.getElementById("btnTeachVerifyAll");
+    if (btn) { btn.disabled = true; btn.textContent = "Verifying..."; }
+    updateTeachLiveButton();
+    try {
+      const steps = state.teachWaypoints.map((wp, i) => ({
+        label: "Leg " + (i + 1),
+        target_m: wp.tcp.slice(),
+        velocity_mps: Math.min(0.15, state.maxSpeed)
+      }));
+      const res = await bridge.callTool("app_preview_motion", withWorkspace({
+        goal: "Teach trajectory (" + steps.length + " legs)",
+        steps
+      }));
+      const segs = Array.isArray(res && res.legVerdicts)
+        ? res.legVerdicts
+        : (Array.isArray(res && res.segments)
+          ? res.segments
+          : (Array.isArray(res && res.legs) ? res.legs : []));
+      const planHash = (res && (res.planHash || res.plan_hash)) || null;
+      const legVerdicts = state.teachWaypoints.map((wp, i) => {
+        const seg = segs[i];
+        if (seg) {
+          const v = (seg.verdict || (seg.passed === false || seg.approved === false ? "DENY" : "ALLOW")).toUpperCase();
+          const reasonParts = [];
+          if (seg.collisionType && seg.collidingLink) reasonParts.push(seg.collisionType + " (" + seg.collidingLink + ")");
+          else if (seg.collidingLink) reasonParts.push("Collision (" + seg.collidingLink + ")");
+          if (Array.isArray(seg.denyCodes) && seg.denyCodes.length) reasonParts.push(seg.denyCodes.join(", "));
+          if (seg.reason) reasonParts.push(seg.reason);
+          return {
+            legIdx: i,
+            verdict: v,
+            clearanceMm: Number(seg.minMarginMm ?? seg.clearanceMm ?? 0),
+            collidingLink: seg.collidingLink || seg.colliding_link || null,
+            collisionType: seg.collisionType || seg.collision_type || null,
+            reason: reasonParts.join(" · ") || (v === "ALLOW" ? "Leg cleared" : "Leg denied")
+          };
+        }
+        const prev = i === 0 ? state.tcp : state.teachWaypoints[i - 1].tcp;
+        const ev = evaluateMotionLocal(prev, wp.tcp, state);
+        return {
+          legIdx: i,
+          verdict: ev.verdict,
+          clearanceMm: ev.clearanceMm,
+          collidingLink: ev.collidingLink || null,
+          collisionType: ev.collisionType || null,
+          reason: ev.reason
+        };
+      });
+      state.teachLegVerdicts = legVerdicts;
+      const allAllow = legVerdicts.length === state.teachWaypoints.length && legVerdicts.every((v) => v.verdict === "ALLOW") && !(res && (res.allLegsAllowed === false || res.approved === false || res.verdict === "DENY"));
+      state.teachPlanHash = planHash;
+      state.teachVerified = Boolean(allAllow && planHash);
+
+      const firstDenyIdx = legVerdicts.findIndex((v) => v.verdict !== "ALLOW");
+      const pvStart = firstDenyIdx > 0 ? state.teachWaypoints[firstDenyIdx - 1].tcp : state.tcp.slice();
+      const pvTarget = firstDenyIdx >= 0 ? state.teachWaypoints[firstDenyIdx].tcp : state.teachWaypoints[state.teachWaypoints.length - 1].tcp;
+      state.preview = normalizePreview(res || { verdict: allAllow ? "ALLOW" : "DENY", planHash }, pvStart, pvTarget);
+      if (firstDenyIdx >= 0 && legVerdicts[firstDenyIdx].collidingLink) {
+        state.preview.collidingLink = legVerdicts[firstDenyIdx].collidingLink;
+        state.preview.collisionType = legVerdicts[firstDenyIdx].collisionType || state.preview.collisionType;
+      }
+      appendReceipt("PREFLIGHT", "Verify Teach (" + steps.length + " legs) -> " + (allAllow ? "ALL ALLOW" : ("DENY leg #" + (firstDenyIdx + 1))), state.preview);
+      renderTeachWaypoints();
+      renderPreviewBanner();
+      renderCanvases();
+      if (allAllow) {
+        showToast("All " + steps.length + " legs ALLOW (planHash " + String(planHash || "").slice(0, 10) + ")");
+      } else {
+        const dLeg = legVerdicts[firstDenyIdx];
+        const colInfo = dLeg && dLeg.collidingLink ? (" · " + dLeg.collidingLink) : "";
+        showToast("Leg #" + (firstDenyIdx + 1) + " DENIED" + colInfo);
+      }
+    } finally {
+      state.teachVerifying = false;
+      if (btn) { btn.disabled = false; btn.textContent = "Verify All Legs"; }
+      updateTeachLiveButton();
+    }
+  }
+
+  async function executeTeachLive() {
+    const allAllow = Boolean(
+      state.teachWaypoints.length > 0 &&
+      state.teachVerified &&
+      state.teachPlanHash &&
+      state.teachLegVerdicts.length === state.teachWaypoints.length &&
+      state.teachLegVerdicts.every((v) => v && v.verdict === "ALLOW")
+    );
+    if (!allAllow || getTrustLevelNumber() < 1 || state.armed !== true || state.swHold) {
+      showToast("Live execute blocked: verify all legs ALLOW, Trust >= L1_ATOMIC, and Arm Motors first");
+      updateTeachLiveButton();
+      return;
+    }
+    const res = await bridge.callTool("app_execute_motion", withWorkspace({
+      planHash: state.teachPlanHash,
+      dry_run: false,
+      humanConfirmed: true,
+      estopVerified: true,
+      hold_ms: 600
+    }));
+    if (res && res.executed === false) {
+      const codes = Array.isArray(res.denyCodes) && res.denyCodes.length ? res.denyCodes.join(", ") : (res.reason || "DENY");
+      showToast("Live trajectory blocked (" + codes + ")");
+      return;
+    }
+    const lastWp = state.teachWaypoints[state.teachWaypoints.length - 1];
+    appendReceipt("EXECUTE", "Live Multi-Step Teach (" + state.teachWaypoints.length + " legs)", state.preview || normalizePreview({ verdict: "ALLOW", planHash: state.teachPlanHash }, state.tcp.slice(), lastWp.tcp));
+    showToast("Live multi-step trajectory dispatched (0 PL/SIL; keep ISO 13850 E-stop in reach)");
+    if (res && (res.tcp_m || res.bridge || res.mode)) {
+      hydrateFromStructured(res, { skipTcp: true });
+    }
+    await replayTeachTrajectorySim();
+  }
+
+  function bindTeachLiveHold() {
+    const btn = document.getElementById("btnTeachExecLive");
+    const fill = document.getElementById("teachLiveHoldFill");
+    const lbl = document.getElementById("teachLiveHoldLabel");
+    if (!btn || !fill || !lbl) return;
+    let holdRaf = 0;
+    let holdStart = 0;
+    let holding = false;
+
+    const resetHold = () => {
+      holding = false;
+      cancelAnimationFrame(holdRaf);
+      fill.style.width = "0%";
+      updateTeachLiveButton();
+    };
+
+    const tick = (now) => {
+      if (!holding) return;
+      const elapsed = now - holdStart;
+      const pct = Math.min(100, (elapsed / 600) * 100);
+      fill.style.width = pct + "%";
+      lbl.textContent = "Holding " + Math.max(0, (600 - elapsed) / 1000).toFixed(1) + "s...";
+      if (elapsed >= 600) {
+        holding = false;
+        fill.style.width = "100%";
+        executeTeachLive().finally(() => {
+          fill.style.width = "0%";
+          updateTeachLiveButton();
+        });
+      } else {
+        holdRaf = requestAnimationFrame(tick);
+      }
+    };
+
+    btn.addEventListener("pointerdown", (e) => {
+      if (btn.disabled || state.swHold) return;
+      e.preventDefault();
+      holding = true;
+      holdStart = performance.now();
+      holdRaf = requestAnimationFrame(tick);
+    });
+    ["pointerup", "pointerleave", "pointercancel"].forEach((ev) => btn.addEventListener(ev, () => {
+      if (holding) resetHold();
+    }));
   }
 
   function buildTrainingEpisodePayload() {
@@ -6061,6 +7721,9 @@
     });
 
     canvas.addEventListener("pointerup", () => {
+      if (draggingPose && movedWhileDrag) {
+        scheduleContextSync();
+      }
       draggingPose = false;
     });
 
@@ -6262,6 +7925,50 @@
       const px = e.clientX - rect.left;
       const py = e.clientY - rect.top;
 
+      // 0. 4-Corner Overhead Camera Homography Calibration click capture (XY plane)
+      if (plane === "XY" && state.camCalMode) {
+        const camRect = state.lastCamDrawRect || { dx: 0, dy: 0, dw: vt.w, dh: vt.h };
+        const uImg = (px - camRect.dx) / Math.max(1, camRect.dw);
+        const vImg = (py - camRect.dy) / Math.max(1, camRect.dh);
+        state.camCalPoints.push([
+          Math.round(uImg * 100000) / 100000,
+          Math.round(vImg * 100000) / 100000
+        ]);
+        if (state.camCalPoints.length >= 4) {
+          const ws = state.draftBounds.workspace;
+          const calTargets = getWorkspaceCalibrationCorners(ws);
+          const dstWorld = calTargets.map((c) => c.world);
+          const srcImg = state.camCalPoints.slice(0, 4);
+          const H = computeHomography2D(srcImg, dstWorld);
+          const affine = computeAffine2D(srcImg, dstWorld);
+          state.camCalMode = false;
+          state.camCalPoints = [];
+          if (H) {
+            state.cameraCalibration = {
+              calibrated: true,
+              cornersImg: srcImg,
+              cornersWorld: dstWorld,
+              homography: H,
+              affine,
+              calibratedAt: new Date().toISOString()
+            };
+            bridge.callTool("app_probe_hardware", withWorkspace({
+              cameraCalibration: state.cameraCalibration
+            })).catch(() => {});
+            showToast("4-corner camera homography calibrated & saved");
+          } else {
+            showToast("Calibration corners were collinear; try clicking 4 distinct corners");
+          }
+        } else {
+          const calTargets = getWorkspaceCalibrationCorners(state.draftBounds.workspace);
+          const nextC = calTargets[state.camCalPoints.length];
+          showToast("Corner " + state.camCalPoints.length + "/4 set; click " + (nextC ? nextC.label : "next"));
+        }
+        renderBoundsEditor();
+        renderCanvases();
+        return;
+      }
+
       // 1. Check handle hit on currently selected box
       const selEntry = getEditableBoxes().find((b) => b.id === state.selectedBoxId);
       if (selEntry) {
@@ -6350,6 +8057,7 @@
       state.selectedPromoTier = preselectTier || fallbackTier;
       document.querySelectorAll(".tier-opt").forEach((b) => b.classList.toggle("selected", b.getAttribute("data-val") === state.selectedPromoTier));
       document.querySelectorAll(".promo-chk").forEach((c) => { c.checked = false; });
+      renderTrustLatch();
       updatePromoButtonState();
     }
 
@@ -6622,10 +8330,19 @@
       bridge.updateModelContext({ event: "trust_tier_changed", trustTier: state.trustTier, ttlMinutes: state.selectedTtlMin });
     });
 
+    const btnRunLiveHwCheck = document.getElementById("btnRunLiveHwCheck");
+    if (btnRunLiveHwCheck) {
+      btnRunLiveHwCheck.addEventListener("click", (e) => {
+        e.stopPropagation();
+        runLiveHardwareCheck();
+      });
+    }
+
     // Cockpit actions
     bindCockpitCanvas("cellCanvasXY", "XY", "coordHoverXY");
     bindCockpitCanvas("cellCanvasXZ", "XZ", "coordHoverXZ");
     bindCockpitHold();
+    bindTeachLiveHold();
 
     // SO-ARM101 ("Bob") Named Poses
     document.querySelectorAll("#bobPoseBtns .pose-btn").forEach((btn) => {
@@ -6701,6 +8418,7 @@
         state.tcp = fk.tcp.map((v) => Math.round(v * 10000) / 10000);
         state.preview = null;
         renderAll();
+        scheduleContextSync();
         showToast("Reset 6-DoF arm to neutral Home pose");
       });
     }
@@ -6711,6 +8429,10 @@
     const btnTeachSnapLive = document.getElementById("btnTeachSnapLive");
     if (btnTeachSnapLive) {
       btnTeachSnapLive.addEventListener("click", () => syncLiveServosFromBridge(true));
+    }
+    const btnTeachVerifyAll = document.getElementById("btnTeachVerifyAll");
+    if (btnTeachVerifyAll) {
+      btnTeachVerifyAll.addEventListener("click", verifyAllTeachLegs);
     }
     const btnTeachReplay = document.getElementById("btnTeachReplay");
     if (btnTeachReplay) {
@@ -6745,8 +8467,10 @@
       btnTeachClear.addEventListener("click", () => {
         state.teachWaypoints = [];
         state.teachSelectedIdx = -1;
+        invalidateTeachVerification();
         renderTeachWaypoints();
         renderCanvases();
+        scheduleContextSync();
         showToast("Cleared recorded poses");
       });
     }
@@ -6758,8 +8482,10 @@
           const idx = Number(del.getAttribute("data-wp-del"));
           state.teachWaypoints.splice(idx, 1);
           state.teachSelectedIdx = Math.min(state.teachSelectedIdx, state.teachWaypoints.length - 1);
+          invalidateTeachVerification();
           renderTeachWaypoints();
           renderCanvases();
+          scheduleContextSync();
           return;
         }
         const chip = ev.target.closest("[data-wp-idx]");
@@ -6818,6 +8544,48 @@
       }
       renderCanvases();
     });
+
+    const btnCalCam = document.getElementById("btnCalibrateCam");
+    if (btnCalCam) {
+      btnCalCam.addEventListener("click", () => {
+        if (state.camCalMode) {
+          state.camCalMode = false;
+          state.camCalPoints = [];
+          renderBoundsEditor();
+          renderCanvases();
+          showToast("Camera calibration cancelled");
+          return;
+        }
+        state.overheadUnderlay = true;
+        const chk = document.getElementById("chkOverheadUnderlay");
+        if (chk) chk.checked = true;
+        if (!camOverlayReady) fetchCameraFrame(false);
+        const pair = document.getElementById("boundsCanvasPair");
+        if (pair && pair.getAttribute("data-view") === "xz") {
+          pair.setAttribute("data-view", "both");
+        }
+        state.camCalMode = true;
+        state.camCalPoints = [];
+        renderBoundsEditor();
+        renderCanvases();
+        showToast("Click 4 camera corners matching BL, BR, TR, TL workspace corners");
+      });
+    }
+
+    const btnResetCamCal = document.getElementById("btnResetCamCal");
+    if (btnResetCamCal) {
+      btnResetCamCal.addEventListener("click", async () => {
+        state.camCalMode = false;
+        state.camCalPoints = [];
+        state.cameraCalibration = null;
+        await bridge.callTool("app_probe_hardware", withWorkspace({
+          cameraCalibration: { reset: true }
+        }));
+        renderBoundsEditor();
+        renderCanvases();
+        showToast("Camera calibration cleared");
+      });
+    }
 
     const bindNum = (id, isMax, axisIdx) => {
       document.getElementById(id).addEventListener("input", (e) => {

@@ -1373,6 +1373,192 @@ export function computeAnalyticalJoints(presetId, tcp_m, existingJoints = null) 
   });
 }
 
+/**
+ * Arm & cobot presets supported by whole-arm 6-DoF swept-path collision checking.
+ */
+export const ARM_PRESET_IDS = Object.freeze([
+  "demo-arm",
+  "so-arm101",
+  "ur5e",
+  "fairino-fr5",
+  "xarm6",
+  "ur10e",
+  "franka-fr3",
+  "kinova-gen3",
+  "fanuc-crx10",
+  "kuka-iiwa14",
+  "abb-gofa",
+  "doosan-m1013",
+  "aloha-bimanual",
+]);
+
+const ARM_PRESET_SET = new Set(ARM_PRESET_IDS);
+
+export const LINK_COLLISION_TYPES = Object.freeze({
+  TCP: "TCP_COLLISION",
+  WRIST: "WRIST_COLLISION",
+  FOREARM: "ELBOW_COLLISION",
+  UPPER_ARM: "UPPER_ARM_COLLISION",
+});
+
+export function isArmPreset(presetId) {
+  if (!presetId || typeof presetId !== "string") return false;
+  const norm = normalizePresetId(presetId);
+  return ARM_PRESET_SET.has(norm);
+}
+
+/**
+ * Computes realistic 6-DoF kinematic chain 3D link positions
+ * `[base, shoulder, elbow, wrist, flange, tcp]` scaled to the preset's workspace/arm reach.
+ *
+ * Uses exact 2-link analytical elbow-up IK in the arm's yaw-aligned vertical plane
+ * with smooth wrist straightening near reach limits so `tcp` matches `tcpM` accurately
+ * across all reachable workspace poses without dipping links below the mounting plane.
+ *
+ * 0 PL/SIL software geometry model only — never replaces hardwired ISO 13850 E-stops
+ * or ISO 13849-1 safety-rated hardware interlocks.
+ */
+export function computeArmLinks6DoF(presetId = "demo-arm", tcpM = null, opts = {}) {
+  const normPreset = normalizePresetId(presetId);
+  const preset = getPreset(normPreset);
+  const ws = opts?.workspace || preset.workspace;
+  const wsMin = ws?.min_m || ws?.min || preset.workspace.min_m;
+  const wsMax = ws?.max_m || ws?.max || preset.workspace.max_m;
+
+  const spanX = Math.max(0.25, Number(wsMax[0]) - Number(wsMin[0]));
+  const scale = Math.max(0.85, Math.min(4.5, spanX / 0.54));
+
+  const wsMinZ = Number.isFinite(Number(wsMin[2])) ? Number(wsMin[2]) : 0;
+  const L0 = Number.isFinite(opts?.linkLengths?.L0)
+    ? Number(opts.linkLengths.L0)
+    : Math.max(0.075 * scale, wsMinZ + 0.05 * Math.min(1.5, scale));
+  const L1 = Number.isFinite(opts?.linkLengths?.L1) ? Number(opts.linkLengths.L1) : 0.125 * scale;
+  const L2 = Number.isFinite(opts?.linkLengths?.L2) ? Number(opts.linkLengths.L2) : 0.14 * scale;
+  const L3 = Number.isFinite(opts?.linkLengths?.L3) ? Number(opts.linkLengths.L3) : 0.048 * scale;
+  const L4 = Number.isFinite(opts?.linkLengths?.L4) ? Number(opts.linkLengths.L4) : 0.042 * scale;
+  const Ltool = L3 + L4;
+
+  const base =
+    Array.isArray(opts?.base_m) && opts.base_m.length === 3 && opts.base_m.every((v) => Number.isFinite(Number(v)))
+      ? [Number(opts.base_m[0]), Number(opts.base_m[1]), Number(opts.base_m[2])]
+      : [0, 0, 0];
+  const shoulder = [base[0], base[1], base[2] + L0];
+
+  const validTcp =
+    Array.isArray(tcpM) &&
+    tcpM.length === 3 &&
+    Number.isFinite(Number(tcpM[0])) &&
+    Number.isFinite(Number(tcpM[1])) &&
+    Number.isFinite(Number(tcpM[2]));
+  const tcp = validTcp
+    ? [Number(tcpM[0]), Number(tcpM[1]), Number(tcpM[2])]
+    : preset.home_m.map(Number);
+
+  const dx = tcp[0] - base[0];
+  const dy = tcp[1] - base[1];
+  const rTcp = Math.hypot(dx, dy);
+  const ux = rTcp > 1e-6 ? dx / rTcp : 1.0;
+  const uy = rTcp > 1e-6 ? dy / rTcp : 0.0;
+
+  // Tool approach vector in radial-vertical plane (r, z): forward and gently downward
+  // when reaching out, pitching smoothly steeper downward near base so wrist stays above tcp.
+  const nominalSin = Math.min(0.92, Math.max(0.0, rTcp / (Ltool * 1.35)));
+  const nominalCos = -Math.sqrt(Math.max(0, 1 - nominalSin * nominalSin));
+
+  const rW0 = rTcp - Ltool * nominalSin;
+  const zW0 = tcp[2] - Ltool * nominalCos;
+  const d0 = Math.hypot(rW0, zW0 - shoulder[2]);
+
+  const drAll = rTcp;
+  const dzAll = tcp[2] - shoulder[2];
+  const dAll = Math.hypot(drAll, dzAll);
+
+  const max2Link = L1 + L2 - 1e-4;
+  const min2Link = Math.abs(L1 - L2) + 1e-4;
+
+  let rW = rW0;
+  let zW = zW0;
+
+  // Smoothly straighten tool along shoulder->tcp ray as target approaches 2-link reach boundary
+  if (d0 > max2Link * 0.96 && dAll > 1e-6) {
+    const dirR = drAll / dAll;
+    const dirZ = dzAll / dAll;
+    const rW1 = rTcp - Ltool * dirR;
+    const zW1 = tcp[2] - Ltool * dirZ;
+    const blend = Math.min(1, (d0 - max2Link * 0.96) / Math.max(1e-4, max2Link * 0.12));
+    rW = rW0 + blend * (rW1 - rW0);
+    zW = zW0 + blend * (zW1 - zW0);
+    if (Math.hypot(rW, zW - shoulder[2]) > max2Link) {
+      rW = rW1;
+      zW = zW1;
+    }
+  }
+
+  const dzW = zW - shoulder[2];
+  const distW = Math.hypot(rW, dzW);
+  const reachable = distW <= max2Link + 1e-4 && distW >= min2Link - 1e-4;
+  const elbowUp = opts?.elbowUp !== false;
+
+  let elbow;
+  let wrist;
+  let flange;
+
+  if (distW > max2Link + 1e-4 && dAll > 1e-6) {
+    // Beyond physical reach: extend chain proportionally along shoulder->tcp ray
+    const total = L1 + L2 + L3 + L4;
+    const f1 = L1 / total;
+    const f2 = (L1 + L2) / total;
+    const f3 = (L1 + L2 + L3) / total;
+    elbow = [shoulder[0] + ux * drAll * f1, shoulder[1] + uy * drAll * f1, shoulder[2] + dzAll * f1];
+    wrist = [shoulder[0] + ux * drAll * f2, shoulder[1] + uy * drAll * f2, shoulder[2] + dzAll * f2];
+    flange = [shoulder[0] + ux * drAll * f3, shoulder[1] + uy * drAll * f3, shoulder[2] + dzAll * f3];
+  } else {
+    const clampedD = Math.max(min2Link, Math.min(max2Link, distW));
+    const cosQ3 = Math.max(-1, Math.min(1, (clampedD * clampedD - L1 * L1 - L2 * L2) / (2 * L1 * L2)));
+    const q3 = elbowUp ? Math.acos(cosQ3) : -Math.acos(cosQ3);
+    const phi = Math.atan2(rW, dzW);
+    const beta = Math.atan2(L2 * Math.sin(q3), L1 + L2 * Math.cos(q3));
+    const a1 = phi - beta;
+    const rElbow = L1 * Math.sin(a1);
+    const zElbow = shoulder[2] + L1 * Math.cos(a1);
+
+    elbow = [base[0] + rElbow * ux, base[1] + rElbow * uy, zElbow];
+    wrist = [base[0] + rW * ux, base[1] + rW * uy, zW];
+    const fFrac = L3 / Ltool;
+    flange = [
+      wrist[0] + (tcp[0] - wrist[0]) * fFrac,
+      wrist[1] + (tcp[1] - wrist[1]) * fFrac,
+      wrist[2] + (tcp[2] - wrist[2]) * fFrac,
+    ];
+  }
+
+  return {
+    presetId: normPreset,
+    scale: Number(scale.toFixed(4)),
+    linkLengths: {
+      L0: Number(L0.toFixed(4)),
+      L1: Number(L1.toFixed(4)),
+      L2: Number(L2.toFixed(4)),
+      L3: Number(L3.toFixed(4)),
+      L4: Number(L4.toFixed(4)),
+    },
+    base,
+    shoulder,
+    elbow,
+    wrist,
+    flange,
+    tcp,
+    points: [base, shoulder, elbow, wrist, flange, tcp],
+    links: [
+      { name: "UPPER_ARM", from: shoulder, to: elbow },
+      { name: "FOREARM", from: elbow, to: wrist },
+      { name: "WRIST", from: wrist, to: flange },
+      { name: "TCP", from: flange, to: tcp },
+    ],
+    reachable,
+  };
+}
+
 /* -------------------------------------------------------------------------- */
 /*  RFC 8785 JCS Canonical JSON & Ed25519 / SHA-256 Cryptography              */
 /* -------------------------------------------------------------------------- */
@@ -1845,11 +2031,73 @@ function roundMm(metres) {
   return Math.round(metres * 1000 * 100) / 100;
 }
 
+function resolveArmCheckConfig({ presetId, preset, embodiment, envelope, ws, keepOuts, checkArmLinks }) {
+  if (checkArmLinks === false) {
+    return { enabled: false, presetId: null };
+  }
+
+  const explicit =
+    presetId || preset || embodiment || envelope?.preset || envelope?.presetId || envelope?.embodiment || null;
+  if (typeof explicit === "string" && explicit.trim()) {
+    const norm = normalizePresetId(explicit);
+    return {
+      enabled: checkArmLinks === true ? true : isArmPreset(norm),
+      presetId: norm,
+    };
+  }
+
+  // Infer preset when legacy callers omit presetId
+  const wsMm = extractMinMax(ws);
+  if (wsMm) {
+    const { min: wMin, max: wMax } = wsMm;
+    for (const p of Object.values(PRESETS)) {
+      const pMin = p.workspace.min_m;
+      const pMax = p.workspace.max_m;
+      const match =
+        Math.abs(wMin[0] - pMin[0]) < 1e-4 &&
+        Math.abs(wMin[1] - pMin[1]) < 1e-4 &&
+        Math.abs(wMin[2] - pMin[2]) < 1e-4 &&
+        Math.abs(wMax[0] - pMax[0]) < 1e-4 &&
+        Math.abs(wMax[1] - pMax[1]) < 1e-4 &&
+        Math.abs(wMax[2] - pMax[2]) < 1e-4;
+      if (match) {
+        return {
+          enabled: checkArmLinks === true ? true : isArmPreset(p.id),
+          presetId: p.id,
+        };
+      }
+    }
+
+    // Edited workspace bounds fallback: detect arm/cobot tabletop cell geometry
+    const spanX = wMax[0] - wMin[0];
+    const spanY = wMax[1] - wMin[1];
+    const hasNonArmKeepOut = Array.isArray(keepOuts) && keepOuts.some((k) => {
+      const kid = String(k?.id || "").toLowerCase();
+      return kid === "bench_edge" || kid === "table_dropoff" || kid === "torso_self_collision" || kid === "torso_keepout";
+    });
+    const looksLikeArmCell =
+      !hasNonArmKeepOut &&
+      wMin[0] < -0.02 &&
+      wMax[0] > 0.02 &&
+      wMin[1] < -0.02 &&
+      wMax[1] > 0.02 &&
+      spanX <= 2.6 &&
+      spanY <= 2.6 &&
+      wMin[2] < 0.3;
+
+    if (looksLikeArmCell || checkArmLinks === true) {
+      return { enabled: true, presetId: "so-arm101" };
+    }
+  }
+
+  return { enabled: checkArmLinks === true, presetId: checkArmLinks === true ? "demo-arm" : null };
+}
+
 /**
  * Deterministic 5-stage swept-path evaluation:
  * 1. Charter v1.1 (signature, valid AABBs, finite waypoints, allowlisted tools)
  * 2. Workspace Bounds (exact keep-in AABB check + signed margin)
- * 3. Keep-Out Clearance (Kay-Kajiya continuous segment-AABB + analytical clearance/breach depth)
+ * 3. Keep-Out Clearance (Kay-Kajiya continuous TCP segment-AABB + whole-arm 6-DoF link swept sampling for arm/cobot presets)
  * 4. Velocity & Force (against signed limits + active Trust Tier scaling readout)
  * 5. Trust & Bearer (software HOLD check + L0/L1/L2/L3 policy)
  */
@@ -1864,6 +2112,11 @@ export function evaluateSweptPlan({
   softwareHold = false,
   mode = "preview", // "preview" | "execute"
   initialized = true,
+  presetId = null,
+  preset = null,
+  embodiment = null,
+  checkArmLinks = undefined,
+  armSamples = undefined,
 } = {}) {
   const startNs = process.hrtime.bigint();
   const tsUtc = new Date().toISOString();
@@ -1890,6 +2143,15 @@ export function evaluateSweptPlan({
   const maxVel = Number(limits?.maxVelocityMps ?? limits?.v_max ?? 0.3);
   const maxForce = Number(limits?.maxForceN ?? limits?.f_max ?? 25.0);
   const tier = getTrustTier(trustLevel);
+  const armCheck = resolveArmCheckConfig({
+    presetId,
+    preset,
+    embodiment,
+    envelope,
+    ws,
+    keepOuts,
+    checkArmLinks,
+  });
 
   /* --- Stage 1: Charter v1.1 --- */
   let charterPassed = true;
@@ -1943,12 +2205,27 @@ export function evaluateSweptPlan({
   const violatedBoxes = new Set();
   let koFailDetail = null;
 
+  let overallCollidingLink = null;
+  let overallCollisionType = null;
+  const overallLinkMinM = {
+    UPPER_ARM: Infinity,
+    FOREARM: Infinity,
+    WRIST: Infinity,
+    TCP: Infinity,
+  };
+  let wholeArmChecked = false;
+
   let limitsPassed = true;
   let limitsCode = "OK";
   let limitsFailDetail = null;
 
+  const linkPriority = { TCP: 0, WRIST: 1, FOREARM: 2, UPPER_ARM: 3 };
+
   if (isValidBox(ws) && !hasNonFiniteStart && !hasNonFiniteStep && normalizedSteps.length > 0) {
     wsPassed = true;
+    const wsMm = extractMinMax(ws);
+    const wsMaxZ = wsMm ? wsMm.max[2] : Infinity;
+    const armScale = wsMm ? Math.max(0.85, Math.min(4.5, (wsMm.max[0] - wsMm.min[0]) / 0.54)) : 1.0;
 
     for (let i = 0; i < normalizedSteps.length; i++) {
       const step = normalizedSteps[i];
@@ -1968,35 +2245,47 @@ export function evaluateSweptPlan({
         }
       }
 
-      // Keep-out clearance check (continuous swept-path slab + analytical clearance)
+      // Keep-out clearance check (continuous TCP swept-path slab + whole-arm link sampling)
       let segKoClearanceM = Infinity;
       let nearestKeepOutId = null;
       let hitBox = null;
-      const wsMm = extractMinMax(ws);
-      const wsMaxZ = wsMm ? wsMm.max[2] : Infinity;
+      let tcpSweptBreached = false;
+      const tcpBreachedBoxIds = new Set();
+      const segLinkMinM = {
+        UPPER_ARM: Infinity,
+        FOREARM: Infinity,
+        WRIST: Infinity,
+        TCP: Infinity,
+      };
+
+      const computeSafeZLiftM = (bMax) => {
+        const preferredLiftZ = Number((bMax[2] + 0.05).toFixed(4));
+        const maxSafeZ = Number((wsMaxZ - 0.01).toFixed(4));
+        return Number.isFinite(wsMaxZ) && bMax[2] + 0.015 <= maxSafeZ
+          ? Number(Math.min(preferredLiftZ, maxSafeZ).toFixed(4))
+          : null;
+      };
 
       for (const box of keepOuts) {
         const bMin = box.min_m || box.min;
         const bMax = box.max_m || box.max;
+        const boxId = box.id || box.name || "keepout";
         const slab = segmentBoxSlabInterval(p0, p1, bMin, bMax);
         const clrM = keepOutClearanceM(p0, p1, box);
+        if (clrM < segLinkMinM.TCP) segLinkMinM.TCP = clrM;
         if (clrM < segKoClearanceM) {
           segKoClearanceM = clrM;
-          nearestKeepOutId = box.id || box.name || "keepout";
+          nearestKeepOutId = boxId;
         }
         if (slab.intersects) {
           koPassed = false;
-          const boxId = box.id || box.name || "keepout";
+          tcpSweptBreached = true;
+          tcpBreachedBoxIds.add(boxId);
           violatedBoxes.add(boxId);
           if (!segDenyCodes.includes("KEEPOUT_VIOLATION")) {
             segDenyCodes.push("KEEPOUT_VIOLATION");
           }
-          const preferredLiftZ = Number((bMax[2] + 0.05).toFixed(4));
-          const maxSafeZ = Number((wsMaxZ - 0.01).toFixed(4));
-          const safeZLiftM =
-            Number.isFinite(wsMaxZ) && bMax[2] + 0.015 <= maxSafeZ
-              ? Number(Math.min(preferredLiftZ, maxSafeZ).toFixed(4))
-              : null;
+          const safeZLiftM = computeSafeZLiftM(bMax);
           if (!hitBox) {
             hitBox = {
               id: boxId,
@@ -2013,12 +2302,156 @@ export function evaluateSweptPlan({
             entryPoint: slab.entryPoint.map((v) => Number(v.toFixed(4))),
             exitPoint: slab.exitPoint.map((v) => Number(v.toFixed(4))),
             safeZLiftM,
+            collidingLink: "TCP",
+            collisionType: LINK_COLLISION_TYPES.TCP,
           });
           if (!koFailDetail) {
             koFailDetail = `Step ${i + 1} (${step.label}) intersects keep-out '${boxId}' (breach depth ${Math.abs(roundMm(clrM))} mm)`;
           }
         }
       }
+
+      // Whole-arm 6-DoF swept-path link collision check for arm/cobot presets
+      const linkBreachMap = new Map();
+      if (armCheck.enabled && keepOuts.length > 0) {
+        wholeArmChecked = true;
+        const segLen = Math.hypot(p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]);
+        const sampleCount =
+          segLen < 1e-6
+            ? 1
+            : Number.isFinite(Number(armSamples)) && Number(armSamples) >= 2
+              ? Math.min(65, Math.max(2, Math.floor(Number(armSamples))))
+              : Math.max(11, Math.min(33, Math.ceil(segLen / (0.015 * armScale)) + 1));
+
+        for (let k = 0; k < sampleCount; k++) {
+          const t = sampleCount === 1 ? 0 : k / (sampleCount - 1);
+          const pt = [
+            p0[0] + t * (p1[0] - p0[0]),
+            p0[1] + t * (p1[1] - p0[1]),
+            p0[2] + t * (p1[2] - p0[2]),
+          ];
+          const chain = computeArmLinks6DoF(armCheck.presetId, pt, { workspace: ws });
+
+          for (const link of chain.links) {
+            for (const box of keepOuts) {
+              const bMin = box.min_m || box.min;
+              const bMax = box.max_m || box.max;
+              const boxId = box.id || box.name || "keepout";
+              const slab = segmentBoxSlabInterval(link.from, link.to, bMin, bMax);
+              const clrM = keepOutClearanceM(link.from, link.to, box);
+
+              if (clrM < segLinkMinM[link.name]) {
+                segLinkMinM[link.name] = clrM;
+              }
+              if (clrM < segKoClearanceM) {
+                segKoClearanceM = clrM;
+                nearestKeepOutId = boxId;
+              }
+
+              if (slab.intersects) {
+                const key = `${boxId}::${link.name}`;
+                const existing = linkBreachMap.get(key);
+                if (!existing) {
+                  linkBreachMap.set(key, {
+                    boxId,
+                    bMin,
+                    bMax,
+                    linkName: link.name,
+                    collisionType: LINK_COLLISION_TYPES[link.name],
+                    worstClrM: clrM,
+                    firstSampleT: t,
+                    lastSampleT: t,
+                    worstSampleT: t,
+                    entryPoint: slab.entryPoint,
+                    exitPoint: slab.exitPoint,
+                  });
+                } else {
+                  existing.lastSampleT = t;
+                  if (clrM < existing.worstClrM) {
+                    existing.worstClrM = clrM;
+                    existing.worstSampleT = t;
+                    existing.entryPoint = slab.entryPoint;
+                    existing.exitPoint = slab.exitPoint;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // Record any arm-link collisions detected during swept trajectory sampling
+      let worstArmBreach = null;
+      for (const rec of linkBreachMap.values()) {
+        koPassed = false;
+        violatedBoxes.add(rec.boxId);
+        if (!segDenyCodes.includes("KEEPOUT_VIOLATION")) {
+          segDenyCodes.push("KEEPOUT_VIOLATION");
+        }
+        const safeZLiftM = computeSafeZLiftM(rec.bMax);
+        if (!hitBox) {
+          hitBox = {
+            id: rec.boxId,
+            min_m: rec.bMin.map((v) => Number(Number(v).toFixed(4))),
+            max_m: rec.bMax.map((v) => Number(Number(v).toFixed(4))),
+            safeZLiftM,
+          };
+        }
+        // Avoid duplicating TCP breach when continuous TCP segment already recorded same boxId
+        if (!(rec.linkName === "TCP" && tcpBreachedBoxIds.has(rec.boxId))) {
+          breaches.push({
+            boxId: rec.boxId,
+            breachDepthMm: Math.abs(roundMm(rec.worstClrM)),
+            tEnter: Number(rec.firstSampleT.toFixed(4)),
+            tExit: Number(rec.lastSampleT.toFixed(4)),
+            entryPoint: rec.entryPoint.map((v) => Number(v.toFixed(4))),
+            exitPoint: rec.exitPoint.map((v) => Number(v.toFixed(4))),
+            safeZLiftM,
+            collidingLink: rec.linkName,
+            collisionType: rec.collisionType,
+            sampleT: Number(rec.worstSampleT.toFixed(4)),
+          });
+        }
+        if (
+          !worstArmBreach ||
+          rec.worstClrM < worstArmBreach.worstClrM - 1e-6 ||
+          (Math.abs(rec.worstClrM - worstArmBreach.worstClrM) <= 1e-6 &&
+            (rec.firstSampleT < worstArmBreach.firstSampleT - 1e-6 ||
+              (Math.abs(rec.firstSampleT - worstArmBreach.firstSampleT) <= 1e-6 &&
+                linkPriority[rec.linkName] < linkPriority[worstArmBreach.linkName])))
+        ) {
+          worstArmBreach = rec;
+        }
+      }
+
+      if (!koFailDetail && worstArmBreach) {
+        koFailDetail = `Step ${i + 1} (${step.label}) ${worstArmBreach.linkName} (${worstArmBreach.collisionType}) intersects keep-out '${worstArmBreach.boxId}' at t=${worstArmBreach.worstSampleT.toFixed(2)} (breach depth ${Math.abs(roundMm(worstArmBreach.worstClrM))} mm)`;
+      }
+
+      const segCollidingLink = tcpSweptBreached
+        ? "TCP"
+        : worstArmBreach
+          ? worstArmBreach.linkName
+          : null;
+      const segCollisionType = segCollidingLink ? LINK_COLLISION_TYPES[segCollidingLink] : null;
+
+      if (!overallCollidingLink && segCollidingLink) {
+        overallCollidingLink = segCollidingLink;
+        overallCollisionType = segCollisionType;
+      }
+
+      for (const lk of ["UPPER_ARM", "FOREARM", "WRIST", "TCP"]) {
+        if (segLinkMinM[lk] < overallLinkMinM[lk]) {
+          overallLinkMinM[lk] = segLinkMinM[lk];
+        }
+      }
+
+      const segLinkClearancesMm = {
+        upperArm: Number.isFinite(segLinkMinM.UPPER_ARM) ? roundMm(segLinkMinM.UPPER_ARM) : null,
+        forearm: Number.isFinite(segLinkMinM.FOREARM) ? roundMm(segLinkMinM.FOREARM) : null,
+        wrist: Number.isFinite(segLinkMinM.WRIST) ? roundMm(segLinkMinM.WRIST) : null,
+        tcp: Number.isFinite(segLinkMinM.TCP) ? roundMm(segLinkMinM.TCP) : null,
+      };
 
       if (keepOuts.length === 0) {
         segKoClearanceM = wsMarginM;
@@ -2057,6 +2490,9 @@ export function evaluateSweptPlan({
         nearestKeepOutId,
         hitBox,
         minMarginMm: roundMm(segMinM),
+        collidingLink: segCollidingLink,
+        collisionType: segCollisionType,
+        linkClearancesMm: segLinkClearancesMm,
         approved: segDenyCodes.length === 0,
         denyCodes: segDenyCodes,
         breaches,
@@ -2111,6 +2547,13 @@ export function evaluateSweptPlan({
   );
   const minMarginMm = Number.isFinite(overallMinMarginM) ? roundMm(overallMinMarginM) : -1;
 
+  const linkClearancesMm = {
+    upperArm: Number.isFinite(overallLinkMinM.UPPER_ARM) ? roundMm(overallLinkMinM.UPPER_ARM) : null,
+    forearm: Number.isFinite(overallLinkMinM.FOREARM) ? roundMm(overallLinkMinM.FOREARM) : null,
+    wrist: Number.isFinite(overallLinkMinM.WRIST) ? roundMm(overallLinkMinM.WRIST) : null,
+    tcp: Number.isFinite(overallLinkMinM.TCP) ? roundMm(overallLinkMinM.TCP) : null,
+  };
+
   const stages = [
     {
       id: "charter",
@@ -2139,9 +2582,14 @@ export function evaluateSweptPlan({
       code: koPassed ? "OK" : "KEEPOUT_VIOLATION",
       marginMm: koMarginMm,
       violatedBoxes: Array.from(violatedBoxes),
+      collidingLink: overallCollidingLink,
+      collisionType: overallCollisionType,
+      linkClearancesMm,
       detail: koPassed
         ? keepOuts.length > 0
-          ? `Swept-path check clear of all ${keepOuts.length} keep-out box(es) (min clearance ${koMarginMm} mm)`
+          ? wholeArmChecked
+            ? `Whole-arm swept-path check clear of all ${keepOuts.length} keep-out box(es) (min clearance ${koMarginMm} mm)`
+            : `Swept-path check clear of all ${keepOuts.length} keep-out box(es) (min clearance ${koMarginMm} mm)`
           : "No keep-out zones declared"
         : koFailDetail || "Swept segment intersects declared keep-out zone",
     },
@@ -2184,6 +2632,9 @@ export function evaluateSweptPlan({
     trustLevel: tier.level,
     shadowOnly: !tier.motionAllowed,
     minMarginMm,
+    collidingLink: overallCollidingLink,
+    collisionType: overallCollisionType,
+    linkClearancesMm,
     checkLatencyUs,
     stepCount: normalizedSteps.length,
     tsUtc,
@@ -2196,6 +2647,10 @@ export function evaluateSweptPlan({
     approved,
     denyCodes,
     minMarginMm,
+    collidingLink: overallCollidingLink,
+    collisionType: overallCollisionType,
+    linkClearancesMm,
+    wholeArmChecked,
     checkLatencyUs,
     stages,
     segments,
@@ -2241,10 +2696,27 @@ export function buildDemoMovesForEnvelope({ presetId = "demo-arm", envelope, lim
       Math.max(wsMin[2] + margin, Math.min(wsMax[2] - margin, p[2])),
     ]);
 
+  const checkWholeArm = isArmPreset(normPreset);
   const isCleanSegment = (p0, p1) => {
     if (segmentWorkspaceMarginM(p0, p1, ws) <= 0.001) return false;
     for (const box of keepOuts) {
       if (keepOutClearanceM(p0, p1, box) <= 0.001) return false;
+    }
+    if (checkWholeArm && keepOuts.length > 0) {
+      for (let k = 0; k <= 10; k++) {
+        const t = k / 10;
+        const pt = [
+          p0[0] + t * (p1[0] - p0[0]),
+          p0[1] + t * (p1[1] - p0[1]),
+          p0[2] + t * (p1[2] - p0[2]),
+        ];
+        const chain = computeArmLinks6DoF(normPreset, pt, { workspace: ws });
+        for (const link of chain.links) {
+          for (const box of keepOuts) {
+            if (keepOutClearanceM(link.from, link.to, box) <= 0.001) return false;
+          }
+        }
+      }
     }
     return true;
   };

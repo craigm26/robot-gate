@@ -105,6 +105,261 @@ export function patchRuntimeState(workspaceDir, fallbackDataDir, patch) {
 }
 
 /* -------------------------------------------------------------------------- */
+/*  Workbench Context, Camera Calibration, Gate Receipt & SPOC Persistence    */
+/* -------------------------------------------------------------------------- */
+
+const WORKBENCH_CONTEXT_SCHEMA = "graft.workbench_context/0.1";
+const CAMERA_CAL_SCHEMA = "graft.camera_calibration/0.1";
+const STAGE_NAMES = Object.freeze([
+  "manifest_provenance",
+  "hardware_drift",
+  "regression_suite",
+  "audit_integrity",
+]);
+
+function normalizeStageStatus(rawStatus, passedFlag) {
+  if (typeof rawStatus === "string") {
+    const upper = rawStatus.trim().toUpperCase();
+    if (upper === "PASS" || upper === "PASSED" || upper === "OK") return "PASS";
+    if (upper === "NOT_MEASURED" || upper === "UNMEASURED" || upper === "SKIPPED" || upper === "UNKNOWN") {
+      return "NOT_MEASURED";
+    }
+    if (upper === "FAIL" || upper === "FAILED" || upper === "DENY" || upper === "ERROR") {
+      return "FAIL";
+    }
+  }
+  if (passedFlag === true) return "PASS";
+  if (passedFlag === false) return "FAIL";
+  return "NOT_MEASURED";
+}
+
+/**
+ * Read-only loader for `.robot-gate/workbench_context.json`.
+ * Never creates directories or writes to disk on empty/uninitialized workspaces.
+ */
+export function readWorkbenchContext(workspaceDir) {
+  const absDir = path.resolve(workspaceDir || process.cwd());
+  const ctxPath = path.join(absDir, ".robot-gate", "workbench_context.json");
+  const saved = safeReadJson(ctxPath);
+  return {
+    schema: WORKBENCH_CONTEXT_SCHEMA,
+    posedJoints: null,
+    teachWaypoints: [],
+    lastSshProbes: [],
+    updatedAt: null,
+    ...(saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {}),
+  };
+}
+
+/**
+ * Shallow-merges `patch` into `.robot-gate/workbench_context.json` atomically.
+ * Undefined values in `patch` are ignored so partial updates do not clobber sibling fields.
+ */
+export function writeWorkbenchContext(workspaceDir, patch = {}) {
+  const absDir = path.resolve(workspaceDir || process.cwd());
+  const ctxPath = path.join(absDir, ".robot-gate", "workbench_context.json");
+  const prev = readWorkbenchContext(absDir);
+  const next = { ...prev };
+  if (patch && typeof patch === "object" && !Array.isArray(patch)) {
+    for (const [k, v] of Object.entries(patch)) {
+      if (v !== undefined) next[k] = v;
+    }
+  }
+  next.schema = WORKBENCH_CONTEXT_SCHEMA;
+  next.updatedAt = new Date().toISOString();
+  writeAtomic(ctxPath, JSON.stringify(next, null, 2) + "\n", 0o644);
+  return next;
+}
+
+/**
+ * Read-only loader for `.robot-gate/camera_cal.json`.
+ * Returns `null` when no overhead camera calibration has been saved yet.
+ */
+export function readCameraCalibration(workspaceDir) {
+  const absDir = path.resolve(workspaceDir || process.cwd());
+  const calPath = path.join(absDir, ".robot-gate", "camera_cal.json");
+  const saved = safeReadJson(calPath);
+  if (!saved || typeof saved !== "object" || Array.isArray(saved)) return null;
+  return saved;
+}
+
+/**
+ * Persists overhead camera homography/affine calibration to `.robot-gate/camera_cal.json`.
+ * Pass `null` or `{ reset: true }` / `{ clear: true }` to remove an existing calibration.
+ */
+export function writeCameraCalibration(workspaceDir, cal) {
+  const absDir = path.resolve(workspaceDir || process.cwd());
+  const calPath = path.join(absDir, ".robot-gate", "camera_cal.json");
+  if (cal === null || cal?.reset === true || cal?.clear === true) {
+    try {
+      fs.unlinkSync(calPath);
+    } catch {
+      // ignore if already absent
+    }
+    return null;
+  }
+  const prev = readCameraCalibration(absDir) || {};
+  const next = {
+    schema: CAMERA_CAL_SCHEMA,
+    calibrated: true,
+    ...prev,
+    ...(cal && typeof cal === "object" && !Array.isArray(cal) ? cal : {}),
+    updatedAt: new Date().toISOString(),
+  };
+  if (cal && typeof cal === "object" && cal.calibrated !== undefined) {
+    next.calibrated = Boolean(cal.calibrated);
+  }
+  writeAtomic(calPath, JSON.stringify(next, null, 2) + "\n", 0o644);
+  return next;
+}
+
+/**
+ * Reads `.robot-gate/gate_receipt.json` (or `receipt_path` from `gate.yaml`) and returns
+ * normalized Stage 1-4 statuses (`PASS` | `NOT_MEASURED` | `FAIL`) for both Python
+ * `robot-gate` 4-stage receipts and JS Workbench receipts.
+ */
+export function readGateReceiptSummary(workspaceDir) {
+  const absDir = path.resolve(workspaceDir || process.cwd());
+  const gateYaml = safeReadText(path.join(absDir, "gate.yaml"));
+  const configuredRel = extractYamlScalar(gateYaml, "receipt_path");
+  const receiptPath =
+    configuredRel && configuredRel !== "null" && configuredRel !== "~"
+      ? path.resolve(absDir, configuredRel)
+      : path.join(absDir, ".robot-gate", "gate_receipt.json");
+  const raw = safeReadJson(receiptPath) || safeReadJson(path.join(absDir, ".robot-gate", "gate_receipt.json"));
+
+  if (!raw || typeof raw !== "object") {
+    const emptyStages = {
+      manifest_provenance: "NOT_MEASURED",
+      hardware_drift: "NOT_MEASURED",
+      regression_suite: "NOT_MEASURED",
+      audit_integrity: "NOT_MEASURED",
+    };
+    return {
+      present: false,
+      format: "none",
+      passed: false,
+      simOnlyPassed: false,
+      tsUtc: null,
+      embodiment: null,
+      fingerprint: null,
+      ...emptyStages,
+      stages: emptyStages,
+      stageDetails: [],
+      needsLiveCheck: true,
+    };
+  }
+
+  if (Array.isArray(raw.stages)) {
+    const stageMap = {
+      manifest_provenance: "NOT_MEASURED",
+      hardware_drift: "NOT_MEASURED",
+      regression_suite: "NOT_MEASURED",
+      audit_integrity: "NOT_MEASURED",
+    };
+    const stageDetails = [];
+    for (const st of raw.stages) {
+      if (!st || typeof st !== "object" || !st.name) continue;
+      const status = normalizeStageStatus(st.status, st.passed);
+      if (STAGE_NAMES.includes(st.name)) {
+        stageMap[st.name] = status;
+      }
+      stageDetails.push({
+        name: String(st.name),
+        status,
+        passed: status === "PASS",
+        summary: typeof st.summary === "string" ? st.summary : null,
+        metrics: st.metrics && typeof st.metrics === "object" ? st.metrics : null,
+      });
+    }
+    return {
+      present: true,
+      format: "python_4stage",
+      passed: Boolean(raw.passed),
+      simOnlyPassed: Boolean(raw.sim_only_passed ?? raw.passed),
+      tsUtc: raw.ts_utc || raw.tsUtc || null,
+      embodiment: raw.embodiment || raw.cellName || null,
+      fingerprint: raw.fingerprint || null,
+      ...stageMap,
+      stages: stageMap,
+      stageDetails,
+      needsLiveCheck: stageMap.hardware_drift !== "PASS",
+    };
+  }
+
+  const verdictAllow = String(raw.verdict || "").toUpperCase() === "ALLOW";
+  const jsStages = {
+    manifest_provenance: verdictAllow ? "PASS" : "FAIL",
+    hardware_drift: "NOT_MEASURED",
+    regression_suite: verdictAllow ? "PASS" : "FAIL",
+    audit_integrity: verdictAllow ? "PASS" : "NOT_MEASURED",
+  };
+  return {
+    present: true,
+    format: "js_receipt",
+    passed: verdictAllow,
+    simOnlyPassed: verdictAllow,
+    tsUtc: raw.tsUtc || raw.ts_utc || null,
+    embodiment: raw.cellName || raw.preset || null,
+    fingerprint: raw.envelopeSha256 || raw.planHash || null,
+    ...jsStages,
+    stages: jsStages,
+    stageDetails: STAGE_NAMES.map((name) => ({
+      name,
+      status: jsStages[name],
+      passed: jsStages[name] === "PASS",
+      summary: name === "hardware_drift" ? "Run live hardware check (L0) to measure drift" : (raw.goal || null),
+      metrics: null,
+    })),
+    needsLiveCheck: true,
+  };
+}
+
+/**
+ * Read-only workspace hints for public gateway attestation kid (from `gateway-attestation.env`)
+ * and local SPOC authority lease (`.robot-gate/spoc_lease.json`). Never reads private keys or tokens.
+ */
+export function readGatewayConfigHints(workspaceDir) {
+  const absDir = path.resolve(workspaceDir || process.cwd());
+  let attestationKid = null;
+  const attestEnv = safeReadText(path.join(absDir, "gateway-attestation.env"));
+  if (attestEnv) {
+    const m = /^\s*(?:export\s+)?ROBOT_MD_ATTESTATION_KID\s*=\s*["']?([^"'\r\n#]+)["']?/m.exec(attestEnv);
+    if (m && m[1].trim()) attestationKid = m[1].trim();
+  }
+
+  const spocPath = path.join(absDir, ".robot-gate", "spoc_lease.json");
+  let spocStatus = null;
+  let spocLease = null;
+  if (fs.existsSync(spocPath)) {
+    const raw = safeReadJson(spocPath);
+    if (!raw || typeof raw !== "object") {
+      spocStatus = "TAMPERED";
+    } else {
+      const nowEpoch = Date.now() / 1000;
+      const expiresEpoch = Number(raw.expires_epoch_s);
+      const expired = Number.isFinite(expiresEpoch) && nowEpoch > expiresEpoch;
+      const holder = raw.holder ? String(raw.holder) : null;
+      const active = String(raw.status || "").toLowerCase() === "active" && !expired;
+      spocStatus = active && holder ? `LOCKED (${holder})` : expired ? "EXPIRED" : "CLEAR";
+      spocLease = {
+        present: true,
+        active,
+        expired,
+        holder,
+        actor: raw.actor || null,
+        expiresAtUtc: raw.expires_at_utc || null,
+      };
+    }
+  } else {
+    spocStatus = "CLEAR";
+    spocLease = { present: false, active: false, expired: false, holder: null, actor: null, expiresAtUtc: null };
+  }
+
+  return { attestationKid, spocStatus, spocLease };
+}
+
+/* -------------------------------------------------------------------------- */
 /*  Keypair, Signature, and Hash-Chain Verification                           */
 /* -------------------------------------------------------------------------- */
 
@@ -146,6 +401,67 @@ export function ensureCellKeypair(workspaceDir) {
   };
 }
 
+function normalizePublicKeyList(publicKeyPemOrList) {
+  if (!publicKeyPemOrList) return [];
+  const rawList = Array.isArray(publicKeyPemOrList) ? publicKeyPemOrList : [publicKeyPemOrList];
+  const out = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    const pem = typeof item === "string" ? item : item && typeof item === "object" ? item.pem : null;
+    if (typeof pem === "string" && pem.trim().length > 0 && !seen.has(pem)) {
+      seen.add(pem);
+      out.push(pem);
+    }
+  }
+  return out;
+}
+
+/**
+ * Resolves trusted workspace Ed25519 public keys in priority order:
+ * 1. `public_key_path` declared in `gate.yaml`
+ * 2. `.robot-gate/keys/robot_gate.pub.pem`
+ * 3. `keys/manifest-ed25519-public.pem`
+ * 4. `keys/rrf/<kid>.pem` (when `kid` is a safe identifier)
+ */
+export function resolveCellPublicKeys(workspaceDir, { gateYamlText = null, kid = null } = {}) {
+  const absDir = path.resolve(workspaceDir || process.cwd());
+  const gateText = gateYamlText !== null ? gateYamlText : safeReadText(path.join(absDir, "gate.yaml"));
+  const candidates = [];
+
+  const configuredRel = extractYamlScalar(gateText, "public_key_path");
+  if (configuredRel && configuredRel !== "null" && configuredRel !== "~") {
+    candidates.push({ path: path.resolve(absDir, configuredRel), source: "gate_yaml" });
+  }
+  candidates.push({
+    path: path.join(absDir, ".robot-gate", "keys", "robot_gate.pub.pem"),
+    source: "robot_gate_keys",
+  });
+  candidates.push({
+    path: path.join(absDir, "keys", "manifest-ed25519-public.pem"),
+    source: "manifest_keys",
+  });
+  if (typeof kid === "string" && /^[A-Za-z0-9._-]+$/.test(kid)) {
+    candidates.push({
+      path: path.join(absDir, "keys", "rrf", `${kid}.pem`),
+      source: "rrf_keys",
+    });
+  }
+
+  const seenPaths = new Set();
+  const seenPems = new Set();
+  const keys = [];
+  for (const c of candidates) {
+    const normPath = path.resolve(c.path);
+    if (seenPaths.has(normPath)) continue;
+    seenPaths.add(normPath);
+    const pem = safeReadText(normPath);
+    if (!pem || !pem.includes("BEGIN PUBLIC KEY") || seenPems.has(pem)) continue;
+    seenPems.add(pem);
+    keys.push({ path: normPath, pem, source: c.source });
+  }
+  return keys;
+}
+
 export function signRobotMdContent(bodyWithoutFooter, privateKeyPem, kid) {
   const normalizedBody = bodyWithoutFooter.endsWith("\n")
     ? bodyWithoutFooter
@@ -165,8 +481,25 @@ export function verifyRobotMdSignature(robotMdText, publicKeyPem) {
   }
   const kid = match[1];
   const sig = match[2];
-  const body = robotMdText.slice(0, match.index);
-  const valid = publicKeyPem ? verifyEd25519(Buffer.from(body, "utf8"), sig, publicKeyPem) : false;
+  const bodyWithNl = robotMdText.slice(0, match.index);
+  // Python robot-gate / robot-md-gateway signs the body WITHOUT the trailing newline before the footer;
+  // JS cell-scaffolder signs WITH the trailing newline. Both verify strictly against the full body.
+  const bodyWithoutNl = bodyWithNl.replace(/\r?\n$/, "");
+  const bufWithNl = Buffer.from(bodyWithNl, "utf8");
+  const bufWithoutNl = bodyWithoutNl !== bodyWithNl ? Buffer.from(bodyWithoutNl, "utf8") : null;
+
+  const pems = normalizePublicKeyList(publicKeyPem);
+  let valid = false;
+  for (const pem of pems) {
+    if (verifyEd25519(bufWithNl, sig, pem)) {
+      valid = true;
+      break;
+    }
+    if (bufWithoutNl && verifyEd25519(bufWithoutNl, sig, pem)) {
+      valid = true;
+      break;
+    }
+  }
   return {
     hasFooter: true,
     signed: valid,
@@ -185,7 +518,8 @@ export function verifyEnvelopeSignature(envelopeObj, publicKeyPem) {
   const canonical = canonicalizeJcs(unsigned);
   const computedSha = sha256Hex(canonical);
   const shaOk = !signature.sha256 || signature.sha256 === computedSha;
-  const sigOk = publicKeyPem ? verifyCanonicalObject(unsigned, signature.sig, publicKeyPem) : false;
+  const pems = normalizePublicKeyList(publicKeyPem);
+  const sigOk = pems.some((pem) => verifyCanonicalObject(unsigned, signature.sig, pem));
   const valid = Boolean(shaOk && sigOk);
   return {
     signed: valid,
@@ -195,15 +529,34 @@ export function verifyEnvelopeSignature(envelopeObj, publicKeyPem) {
   };
 }
 
+function escapeNonAsciiJson(str) {
+  let out = "";
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0x80) {
+      out += `\\u${code.toString(16).padStart(4, "0")}`;
+    } else {
+      out += str[i];
+    }
+  }
+  return out;
+}
+
 export function verifyAuditChain(auditLogPath, publicKeyPem = null) {
   const text = safeReadText(auditLogPath);
   if (text === null) {
-    return { valid: true, count: 0, lastHash: ZERO_HASH, errors: [], entries: [] };
+    return { valid: true, count: 0, lastHash: ZERO_HASH, errors: [], entries: [], format: "empty" };
   }
   const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  if (lines.length === 0) {
+    return { valid: true, count: 0, lastHash: ZERO_HASH, errors: [], entries: [], format: "empty" };
+  }
+  const pems = normalizePublicKeyList(publicKeyPem);
   let prevHash = ZERO_HASH;
   const errors = [];
   const entries = [];
+  let seenJs = false;
+  let seenPy = false;
 
   for (let i = 0; i < lines.length; i++) {
     let parsed;
@@ -213,43 +566,119 @@ export function verifyAuditChain(auditLogPath, publicKeyPem = null) {
       errors.push(`Line ${i + 1}: malformed JSON`);
       continue;
     }
-    const expectedSeq = i + 1;
-    if (parsed.seq !== expectedSeq) {
-      errors.push(`Line ${i + 1}: expected seq ${expectedSeq}, got ${parsed.seq}`);
-    }
-    if (parsed.prevHash !== prevHash) {
-      errors.push(`Line ${i + 1}: prevHash chain break`);
-    }
-    const { entryHash, signature, ...unsigned } = parsed;
-    let computedHash;
-    try {
-      computedHash = sha256Hex(canonicalizeJcs(unsigned));
-    } catch {
-      errors.push(`Line ${i + 1}: non-canonical entry`);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      errors.push(`Line ${i + 1}: expected JSON object`);
       continue;
     }
-    if (computedHash !== entryHash) {
-      errors.push(`Line ${i + 1}: entryHash mismatch (tampered record)`);
+
+    const isPythonFormat =
+      ("hash" in parsed || "prev_hash" in parsed) && !("entryHash" in parsed);
+    const isJsFormat = "entryHash" in parsed || "prevHash" in parsed;
+
+    if (isPythonFormat) {
+      seenPy = true;
+      const recordedPrev = parsed.prev_hash;
+      const recordedHash = parsed.hash;
+      if (recordedPrev !== prevHash) {
+        errors.push(`Line ${i + 1}: prev_hash chain break`);
+      }
+      if (typeof recordedHash !== "string" || recordedHash.length === 0) {
+        errors.push(`Line ${i + 1}: missing hash field`);
+        entries.push(parsed);
+        continue;
+      }
+      const { hash: _ignoredHash, ...unsigned } = parsed;
+      let jcsStr;
+      try {
+        jcsStr = canonicalizeJcs(unsigned);
+      } catch {
+        errors.push(`Line ${i + 1}: non-canonical Python audit entry`);
+        continue;
+      }
+      const jcsHex = sha256Hex(jcsStr);
+      const asciiHex = sha256Hex(escapeNonAsciiJson(jcsStr));
+      const hashMatches =
+        recordedHash === `sha256:${jcsHex}` ||
+        recordedHash === jcsHex ||
+        recordedHash === `sha256:${asciiHex}` ||
+        recordedHash === asciiHex;
+      if (!hashMatches) {
+        errors.push(`Line ${i + 1}: hash mismatch (tampered record)`);
+      }
+      prevHash = recordedHash;
+      entries.push(parsed);
+      continue;
     }
-    if (publicKeyPem && signature && !verifyEd25519(entryHash, signature, publicKeyPem)) {
-      errors.push(`Line ${i + 1}: invalid Ed25519 entry signature`);
+
+    if (isJsFormat) {
+      seenJs = true;
+      const expectedSeq = i + 1;
+      if (parsed.seq !== expectedSeq) {
+        errors.push(`Line ${i + 1}: expected seq ${expectedSeq}, got ${parsed.seq}`);
+      }
+      if (parsed.prevHash !== prevHash) {
+        errors.push(`Line ${i + 1}: prevHash chain break`);
+      }
+      const { entryHash, signature, ...unsigned } = parsed;
+      let computedHash;
+      try {
+        computedHash = sha256Hex(canonicalizeJcs(unsigned));
+      } catch {
+        errors.push(`Line ${i + 1}: non-canonical entry`);
+        continue;
+      }
+      if (computedHash !== entryHash) {
+        errors.push(`Line ${i + 1}: entryHash mismatch (tampered record)`);
+      }
+      if (pems.length > 0 && signature && !pems.some((pem) => verifyEd25519(entryHash, signature, pem))) {
+        errors.push(`Line ${i + 1}: invalid Ed25519 entry signature`);
+      }
+      prevHash = entryHash || prevHash;
+      entries.push(parsed);
+      continue;
     }
-    prevHash = entryHash || prevHash;
+
+    errors.push(`Line ${i + 1}: unrecognized audit entry format (missing hash/entryHash)`);
     entries.push(parsed);
   }
 
+  const format = seenJs && seenPy ? "mixed" : seenPy ? "python" : seenJs ? "js" : "empty";
   return {
     valid: errors.length === 0,
     count: entries.length,
     lastHash: prevHash,
     errors,
     entries,
+    format,
   };
 }
 
 export function appendAuditEntry(workspaceDir, event, details = {}, actor = "graft-workbench") {
   const auditPath = path.join(workspaceDir, ".robot-gate", "audit_log.jsonl");
   const chain = verifyAuditChain(auditPath);
+
+  if (chain.count > 0 && chain.format === "python") {
+    const decision =
+      details && typeof details.decision === "string"
+        ? details.decision
+        : details && typeof details.verdict === "string"
+          ? details.verdict
+          : "ALLOW";
+    const ts = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+    const payload = {
+      ts,
+      event,
+      decision,
+      prev_hash: chain.lastHash,
+      details: { actor, ...(details && typeof details === "object" ? details : {}) },
+    };
+    const hash = `sha256:${sha256Hex(canonicalizeJcs(payload))}`;
+    const fullEntry = { ...payload, hash };
+    ensureDir(path.dirname(auditPath));
+    fs.appendFileSync(auditPath, canonicalizeJcs(fullEntry) + "\n", "utf8");
+    return fullEntry;
+  }
+
   const seq = chain.count + 1;
   const prevHash = chain.lastHash;
   const tsUtc = new Date().toISOString();
@@ -1389,20 +1818,38 @@ export function loadCellState(workspaceDir, fallbackDataDir) {
   const gatewayUrl = process.env.GRAFT_GATEWAY_URL || "http://127.0.0.1:8080";
   const runtime = readRuntimeState(absDir, fallbackDataDir);
 
-  const robotMdPath = path.join(absDir, "ROBOT.md");
+  const gateYamlPath = path.join(absDir, "gate.yaml");
+  const gateYamlDisk = safeReadText(gateYamlPath);
+
+  const configuredManifestRel = extractYamlScalar(gateYamlDisk, "manifest_path") || extractYamlScalar(gateYamlDisk, "charter_path");
+  const robotMdPath =
+    configuredManifestRel && configuredManifestRel !== "null" && configuredManifestRel !== "~"
+      ? path.resolve(absDir, configuredManifestRel)
+      : path.join(absDir, "ROBOT.md");
   const dotEnvPath = path.join(absDir, ".robot-gate", "envelope.json");
   const rootEnvPath = path.join(absDir, "envelope.json");
-  const gateYamlPath = path.join(absDir, "gate.yaml");
   const trustPath = path.join(absDir, ".robot-gate", "trust_ladder.json");
-  const receiptPath = path.join(absDir, ".robot-gate", "gate_receipt.json");
-  const auditPath = path.join(absDir, ".robot-gate", "audit_log.jsonl");
-  const pubKeyPath = path.join(absDir, ".robot-gate", "keys", "robot_gate.pub.pem");
+  const configuredReceiptRel = extractYamlScalar(gateYamlDisk, "receipt_path");
+  const receiptPath =
+    configuredReceiptRel && configuredReceiptRel !== "null" && configuredReceiptRel !== "~"
+      ? path.resolve(absDir, configuredReceiptRel)
+      : path.join(absDir, ".robot-gate", "gate_receipt.json");
+  const configuredAuditRel = extractYamlScalar(gateYamlDisk, "audit_path") || extractYamlScalar(gateYamlDisk, "audit_log_path");
+  const auditPath =
+    configuredAuditRel && configuredAuditRel !== "null" && configuredAuditRel !== "~"
+      ? path.resolve(absDir, configuredAuditRel)
+      : path.join(absDir, ".robot-gate", "audit_log.jsonl");
 
-  const robotMdDisk = safeReadText(robotMdPath);
+  const robotMdDisk = safeReadText(robotMdPath) || safeReadText(path.join(absDir, "ROBOT.md"));
   const envDisk = safeReadJson(dotEnvPath) || safeReadJson(rootEnvPath);
   const envDiskText = safeReadText(dotEnvPath) || safeReadText(rootEnvPath);
-  const gateYamlDisk = safeReadText(gateYamlPath);
-  const pubKeyPem = safeReadText(pubKeyPath);
+  const footerMatch = robotMdDisk ? SIG_FOOTER_RE.exec(robotMdDisk) : null;
+  const resolvedPubKeys = resolveCellPublicKeys(absDir, {
+    gateYamlText: gateYamlDisk,
+    kid: footerMatch ? footerMatch[1] : null,
+  });
+  const pubKeyPems = resolvedPubKeys.map((k) => k.pem);
+  const primaryPubKeyPem = pubKeyPems[0] || null;
 
   const initialized = Boolean(robotMdDisk || envDisk);
 
@@ -1518,16 +1965,42 @@ export function loadCellState(workspaceDir, fallbackDataDir) {
 
   /* --- Initialized: Load real files from disk & verify cryptography --- */
   const presetId = normalizePresetId(
-    envDisk?.preset || extractYamlScalar(robotMdDisk, "preset") || "demo-arm",
+    envDisk?.preset ||
+      extractYamlScalar(robotMdDisk, "preset") ||
+      extractYamlScalar(robotMdDisk, "model") ||
+      extractYamlScalar(gateYamlDisk, "preset") ||
+      "demo-arm",
   );
   const presetObj = getPreset(presetId);
   const cellName =
     envDisk?.cell_name ||
+    envDisk?.machine?.id ||
     extractYamlScalar(robotMdDisk, "cell_name") ||
+    extractYamlScalar(robotMdDisk, "robot_name") ||
+    extractYamlScalar(gateYamlDisk, "embodiment") ||
     `${presetId}-cell-01`;
 
-  // Resolve workspace & keepOuts from envelope.json or fallback to ROBOT.md YAML
+  // Resolve workspace & keepOuts from envelope.json (JS or Python envelope_version 0.2) or ROBOT.md YAML
   let workspace = envDisk?.workspace;
+  let zonesKeepOuts = null;
+  if (!isValidBox(workspace) && Array.isArray(envDisk?.workspace?.zones)) {
+    const keepInZone = envDisk.workspace.zones.find(
+      (z) => z && z.kind === "keep_in" && isValidBox(z.box),
+    );
+    if (keepInZone) {
+      workspace = {
+        min_m: keepInZone.box.min_m.map(Number),
+        max_m: keepInZone.box.max_m.map(Number),
+      };
+    }
+    zonesKeepOuts = envDisk.workspace.zones
+      .filter((z) => z && (z.kind === "keep_out" || z.kind === "exclusion") && isValidBox(z.box))
+      .map((z, idx) => ({
+        id: String(z.id || `keepout_${idx + 1}`),
+        min_m: z.box.min_m.map(Number),
+        max_m: z.box.max_m.map(Number),
+      }));
+  }
   if (!isValidBox(workspace)) {
     const xPair = extractYamlPair(robotMdDisk, "x");
     const yPair = extractYamlPair(robotMdDisk, "y");
@@ -1542,40 +2015,56 @@ export function loadCellState(workspaceDir, fallbackDataDir) {
     ? envDisk.keep_outs.map((k) => ({ id: k.id, min_m: k.min_m, max_m: k.max_m }))
     : Array.isArray(envDisk?.keepOuts)
       ? envDisk.keepOuts.map((k) => ({ id: k.id, min_m: k.min_m, max_m: k.max_m }))
-      : presetObj.keepOuts;
+      : zonesKeepOuts !== null
+        ? zonesKeepOuts
+        : presetObj.keepOuts;
 
   const limits = {
     maxVelocityMps: Number(
       envDisk?.limits?.max_velocity_mps ??
+        envDisk?.motion?.max_speed_mps ??
         extractYamlScalar(robotMdDisk, "max_tcp_velocity_mps") ??
         presetObj.limits.maxVelocityMps,
     ),
     maxForceN: Number(
       envDisk?.limits?.max_force_n ??
+        envDisk?.force?.max_contact_force_n ??
         extractYamlScalar(robotMdDisk, "max_contact_force_n") ??
         presetObj.limits.maxForceN,
     ),
   };
 
-  // Verify ROBOT.md & envelope.json Ed25519 signatures
+  // Verify ROBOT.md & envelope.json Ed25519 signatures (honoring gate.yaml public_key_path + fallbacks)
   const robotSig = robotMdDisk
-    ? verifyRobotMdSignature(robotMdDisk, pubKeyPem)
+    ? verifyRobotMdSignature(robotMdDisk, pubKeyPems)
     : { signed: true, valid: true, kid: null, sha256: null };
+  const envHasSignature = Boolean(envDisk && envDisk.signature);
+  const isGraftSignedEnvelopeSchema = Boolean(envDisk && envDisk.schema === "graft.envelope/0.2");
+  const requireEnvSig = Boolean(envHasSignature || isGraftSignedEnvelopeSchema || !robotMdDisk);
   const envSig = envDisk
-    ? verifyEnvelopeSignature(envDisk, pubKeyPem)
+    ? verifyEnvelopeSignature(envDisk, pubKeyPems)
     : { signed: true, valid: true, kid: null, sha256: null };
 
   const charterSigned = Boolean(
-    (robotMdDisk ? robotSig.valid : true) && (envDisk ? envSig.valid : true),
+    (robotMdDisk ? robotSig.valid : true) && (requireEnvSig ? envSig.valid : true),
   );
-  const kid = robotSig.kid || envSig.kid || (pubKeyPem ? deriveKidFromPublicKey(pubKeyPem) : null);
+  const kid = robotSig.kid || envSig.kid || (primaryPubKeyPem ? deriveKidFromPublicKey(primaryPubKeyPem) : null);
 
-  // Verify SHA-256 hash chain of .robot-gate/audit_log.jsonl
-  const auditResult = verifyAuditChain(auditPath, pubKeyPem);
+  // Verify SHA-256 hash chain of .robot-gate/audit_log.jsonl (both JS & Python formats)
+  const auditResult = verifyAuditChain(auditPath, pubKeyPems);
 
-  // Load trust ladder from disk
+  // Load trust ladder from disk (both JS flat format & Python robots-map format)
   const diskTrust = safeReadJson(trustPath);
-  const trustLevel = diskTrust?.level || "L0_OBSERVE";
+  const pyRobotTrust =
+    diskTrust && diskTrust.robots && typeof diskTrust.robots === "object"
+      ? diskTrust.robots[cellName] || Object.values(diskTrust.robots)[0] || null
+      : null;
+  const trustLevel =
+    diskTrust?.level !== undefined
+      ? diskTrust.level
+      : pyRobotTrust?.level !== undefined
+        ? pyRobotTrust.level
+        : "L0_OBSERVE";
   const trustTier = getTrustTier(trustLevel);
   const trust = {
     level: trustTier.level,
@@ -1585,7 +2074,7 @@ export function loadCellState(workspaceDir, fallbackDataDir) {
     speedScale: trustTier.speedScale,
     forceScale: trustTier.forceScale,
     leaseExpiresAt: diskTrust?.leaseExpiresAt ?? null,
-    cleanRuns: diskTrust?.cleanRuns ?? 0,
+    cleanRuns: diskTrust?.cleanRuns ?? pyRobotTrust?.clean_runs_at_level ?? 0,
   };
 
   // Merge on-disk latest receipt with runtime receipts (deduplicated by receiptId)
