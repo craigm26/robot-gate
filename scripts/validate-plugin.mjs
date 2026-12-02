@@ -732,7 +732,21 @@ async function main() {
       const missingEager = eagerToolNames.filter((n) => !liveToolsByName.has(n));
       assert.deepEqual(missingEager, [], `Eager tools in mcp_config.json missing from tools/list: ${missingEager.join(", ")}`);
 
-      return `10 model + 15 app-only = ${listed.tools.length} tools; all ${eagerToolNames.length} eager tools verified`;
+      // Every tool carries a title and all four behaviour hints (Anthropic directory policy 5E).
+      const hintKeys = ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"];
+      for (const tool of listed.tools) {
+        const a = tool.annotations;
+        assert(a && typeof a === "object", `${tool.name} has no annotations`);
+        assert(typeof a.title === "string" && a.title && tool.title === a.title, `${tool.name} needs a title`);
+        for (const k of hintKeys) assert.equal(typeof a[k], "boolean", `${tool.name}.annotations.${k} must be a boolean`);
+        assert(!(a.readOnlyHint && a.destructiveHint), `${tool.name} cannot be both read-only and destructive`);
+      }
+      // Anything that can move the arm must be marked destructive.
+      for (const name of ["execute_verified_motion", "app_execute_motion", "app_bob_move_pose", "app_command_gripper", "app_arm_hardware"]) {
+        assert.equal(liveToolsByName.get(name)?.annotations?.destructiveHint, true, `${name} must be destructiveHint: true`);
+      }
+
+      return `10 model + 15 app-only = ${listed.tools.length} tools, all annotated; all ${eagerToolNames.length} eager tools verified`;
     });
 
     await check("mcp", "resources/list & resources/read serve all 3 ui:// HTML apps with strict CSP", async () => {

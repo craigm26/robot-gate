@@ -93,7 +93,9 @@ from .server import RobotGateRuntime
 from .telemetry import StaticBaselineProvider
 from .vault_client import fetch_vault_status
 
-MCP_PROTOCOL_VERSION = "2024-11-05"
+# MCP protocol versions this server speaks, newest first.
+SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+MCP_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
 PLUGIN_ECOSYSTEM_VERSION = "0.6.1"
 
 UNINITIALIZED_NEXT_STEP = (
@@ -1404,6 +1406,54 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
 ]
 
+
+# MCP tool annotations (spec 2025-03-26+): a title plus behaviour hints for every tool.
+# readOnlyHint: changes nothing. destructiveHint: can move hardware. openWorldHint: reaches
+# past this machine (a robot arm, a network service). Hints guide the client's confirmation
+# UI; they never replace the gate's own checks.
+_RO = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+_WRITE = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False}
+_HOLD = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+_MOTION = {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True}
+
+TOOL_ANNOTATIONS: dict[str, dict[str, Any]] = {
+    "robot_get_status": {"title": "Read robot status", **_RO, "openWorldHint": True},
+    "robot_scaffold_cell": {"title": "Set up a robot cell", **_WRITE, "destructiveHint": True},
+    "robot_run_gate_check": {"title": "Run the pre-flight gate", **_WRITE},
+    "robot_dry_run_plan": {"title": "Dry-run a motion plan", **_WRITE},
+    "robot_execute_plan": {"title": "Run a checked plan on the robot", **_MOTION},
+    "robot_freeze_skill": {"title": "Save a verified plan as a skill", **_WRITE},
+    "robot_estop": {"title": "Engage software hold", **_HOLD, "openWorldHint": True},
+    "robot_verify_audit": {"title": "Verify the audit log", **_RO},
+    "compliance_pack": {"title": "Build an evidence pack", **_WRITE},
+    "ros2_generate_bundle": {"title": "Generate a ROS 2 launch bundle", **_WRITE},
+    "vault_status": {"title": "Read Fleet Vault status", **_RO, "openWorldHint": True},
+    "connect_agent": {"title": "Generate AI client config", **_WRITE},
+    "sensor_fabric_status": {"title": "Read sensor status", **_RO},
+    "interop_lease_status": {"title": "Read zone lease status", **_RO},
+    "graft_passport_verify": {"title": "Verify a cell passport", **_RO},
+    "graft_registry_check": {"title": "Check the hazard registry", **_RO},
+    "change_status": {"title": "Read change-check status", **_RO},
+    "eu_compliance_pack": {"title": "Build an EU 2023/1230 pack", **_WRITE},
+    "cra_hardening_check": {"title": "Check cybersecurity hardening", **_RO},
+    "spoc_status": {"title": "Read single-point-of-control status", **_RO},
+    "annex_m_check": {"title": "Check contact force limits (Annex M)", **_RO},
+    "pld_evidence_export": {"title": "Export incident evidence", **_WRITE},
+    "eu_shadow_report": {"title": "Write a shadow-trial report", **_WRITE},
+}
+
+_tool_names = {tool["name"] for tool in TOOL_DEFINITIONS}
+if _tool_names != set(TOOL_ANNOTATIONS):
+    raise RuntimeError(
+        "mcp_server: TOOL_ANNOTATIONS out of step with TOOL_DEFINITIONS: "
+        f"missing {sorted(_tool_names - set(TOOL_ANNOTATIONS))}, "
+        f"unknown {sorted(set(TOOL_ANNOTATIONS) - _tool_names)}"
+    )
+for _tool in TOOL_DEFINITIONS:
+    _tool["title"] = TOOL_ANNOTATIONS[_tool["name"]]["title"]
+    _tool["annotations"] = dict(TOOL_ANNOTATIONS[_tool["name"]])
+del _tool, _tool_names
+
 RESOURCE_DEFINITIONS: list[dict[str, Any]] = [
     {
         "uri": "graft://sensors/context",
@@ -2140,7 +2190,12 @@ class RobotGateMCPServer:
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    # The client's version when we support it, otherwise our latest (MCP lifecycle).
+                    "protocolVersion": (
+                        params.get("protocolVersion")
+                        if params.get("protocolVersion") in SUPPORTED_PROTOCOL_VERSIONS
+                        else MCP_PROTOCOL_VERSION
+                    ),
                     "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
                     "serverInfo": {
                         "name": "graft-robot-gate",
