@@ -58,6 +58,7 @@ const VALID_AGENT_TOOLS = new Set([
 
 const EXPECTED_SKILLS = [
   "bench-record",
+  "compliance-audit",
   "preflight-move",
   "robot-diagnose",
   "setup-robot-cell",
@@ -624,7 +625,7 @@ async function main() {
       return `AGENTS.md clean, robot-manifest-guard.md trigger=${fm.trigger} globs="${fm.globs}"`;
     });
 
-    await check("static", "All 4 skills/*/SKILL.md frontmatter name matches parent directory", () => {
+    await check("static", "All 5 skills/*/SKILL.md frontmatter name matches parent directory", () => {
       const skillsDir = path.join(PLUGIN_ROOT, "skills");
       const dirs = fs.readdirSync(skillsDir).filter((d) => fs.statSync(path.join(skillsDir, d)).isDirectory()).sort();
       assert.deepEqual(dirs, EXPECTED_SKILLS, `Expected skills [${EXPECTED_SKILLS.join(", ")}], found [${dirs.join(", ")}]`);
@@ -684,7 +685,7 @@ async function main() {
       return `server=${init.serverInfo.name}@${init.serverInfo.version}, entrypoints=[${agUi.entrypoints.join(", ")}]`;
     });
 
-    await check("mcp", "tools/list: 7 model + 14 app-only tools, exact entrypoints & eager tool parity", async () => {
+    await check("mcp", "tools/list: 10 model + 15 app-only tools, exact entrypoints & eager tool parity", async () => {
       const listed = await mcp.request("tools/list", {});
       assert(Array.isArray(listed.tools), "tools/list must return tools array");
 
@@ -700,10 +701,13 @@ async function main() {
         }
       }
 
-      assert.equal(modelTools.length, 7, `Expected 7 model tools, got ${modelTools.length}: ${modelTools.join(", ")}`);
-      assert.equal(appOnlyTools.length, 14, `Expected 14 app-only tools, got ${appOnlyTools.length}: ${appOnlyTools.join(", ")}`);
-      for (const reqApp of ["app_get_camera_frame", "app_bob_move_pose", "app_command_gripper", "app_arm_hardware"]) {
-        assert(appOnlyTools.includes(reqApp), `Missing expected live-bridge app-only tool: ${reqApp}`);
+      assert.equal(modelTools.length, 10, `Expected 10 model tools, got ${modelTools.length}: ${modelTools.join(", ")}`);
+      assert.equal(appOnlyTools.length, 15, `Expected 15 app-only tools, got ${appOnlyTools.length}: ${appOnlyTools.join(", ")}`);
+      for (const reqModel of ["run_compliance_check", "check_annex_m_contact", "export_compliance_bundle"]) {
+        assert(modelTools.includes(reqModel), `Missing expected compliance model tool: ${reqModel}`);
+      }
+      for (const reqApp of ["app_get_camera_frame", "app_bob_move_pose", "app_command_gripper", "app_arm_hardware", "app_run_compliance"]) {
+        assert(appOnlyTools.includes(reqApp), `Missing expected live-bridge/compliance app-only tool: ${reqApp}`);
       }
 
       // Verify exact entrypoints
@@ -728,7 +732,7 @@ async function main() {
       const missingEager = eagerToolNames.filter((n) => !liveToolsByName.has(n));
       assert.deepEqual(missingEager, [], `Eager tools in mcp_config.json missing from tools/list: ${missingEager.join(", ")}`);
 
-      return `7 model + 14 app-only = ${listed.tools.length} tools; all ${eagerToolNames.length} eager tools verified`;
+      return `10 model + 15 app-only = ${listed.tools.length} tools; all ${eagerToolNames.length} eager tools verified`;
     });
 
     await check("mcp", "resources/list & resources/read serve all 3 ui:// HTML apps with strict CSP", async () => {
@@ -1089,6 +1093,40 @@ async function main() {
       } finally {
         fs.writeFileSync(robotMdPath, original, "utf8");
       }
+    });
+
+    await check("e2e", "ISO 10218-2:2025 Annex M 29-region contact limits & app_run_compliance parity", async () => {
+      const allowChest = (await mcp.callTool("check_annex_m_contact", {
+        body_region: "chest",
+        force_n: 100,
+        pressure_n_cm2: 90,
+        transient: false,
+      })).structuredContent;
+      assert.equal(allowChest.allowed, true, "Expected chest 100N/90Ncm2 quasi-static ALLOW");
+      assert.equal(allowChest.software_pl_sil_credit, 0, "Annex M must report 0 PL/SIL credit");
+
+      const denyChest = (await mcp.callTool("check_annex_m_contact", {
+        body_region: "chest",
+        force_n: 180,
+        transient: false,
+      })).structuredContent;
+      assert.equal(denyChest.allowed, false, "Expected chest 180N quasi-static DENY");
+
+      const denySkullTr = (await mcp.callTool("check_annex_m_contact", {
+        body_region: "skull_forehead",
+        force_n: 10,
+        transient: true,
+      })).structuredContent;
+      assert.equal(denySkullTr.allowed, false, "Expected skull_forehead transient DENY");
+
+      const appRes = (await mcp.callTool("app_run_compliance", {
+        action: "annex_m",
+        body_region: "neck_larynx",
+        force_n: 10,
+        transient: true,
+      })).structuredContent;
+      assert.equal(appRes.annexM.allowed, false, "Expected neck_larynx transient DENY via app_run_compliance");
+      return `chest(100N)=ALLOW, chest(180N)=DENY, skull_forehead/neck_larynx(transient)=DENY, 0 PL/SIL`;
     });
 
     /* ==================== 4. HOOKS SUBPROCESS TESTS ==================== */

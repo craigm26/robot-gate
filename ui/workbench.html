@@ -2937,6 +2937,88 @@
           </div>
         </div>
       </div>
+
+      <!-- Compliance & Regulatory Suite (ISO 10218:2025 · EU 2023/1230 · CRA · PLD · AI Act) -->
+      <div class="card" style="margin-top:10px">
+        <div class="card-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="card-title">Compliance &amp; Regulatory Suite</span>
+            <span class="badge l0">0 PL/SIL · Offline Records</span>
+            <span class="badge" id="complianceSummaryBadge">Not audited</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <select class="input mono" id="complianceLangSel" style="width:auto;padding:2px 6px;height:26px;font-size:11px" aria-label="Compliance bundle language">
+              <option value="en">EN</option>
+              <option value="de">DE</option>
+              <option value="fr">FR</option>
+            </select>
+            <button type="button" class="btn btn-sm btn-accent" id="btnRunComplianceAudit">Run Full Audit</button>
+          </div>
+        </div>
+        <div class="card-body">
+          <div id="complianceChecksGrid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:6px;margin-bottom:12px">
+            <div style="font-size:11.5px;color:var(--text-muted)">Click <strong>Run Full Audit</strong> to check Hardware Safety Boundary, Change Check, SPOC, CRA 2024/2847 Hardening, SHA-256 Audit Chain, Hazard Registry, and 10-Year Annex IV Passport.</div>
+          </div>
+
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px;border-top:1px solid var(--border-subtle);padding-top:10px">
+            <div>
+              <div class="mono" style="font-size:10.5px;color:var(--text-muted);text-transform:uppercase;margin-bottom:6px">ISO 10218-2:2025 Annex M Contact Check (29 Regions)</div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:6px">
+                <select class="input mono" id="annexMRegion" style="flex:1;min-width:165px;height:28px;font-size:11px" aria-label="Annex M body region">
+                  <option value="chest">chest (140 N / 120 N/cm2)</option>
+                  <option value="skull_forehead">skull_forehead (130 N · no transient)</option>
+                  <option value="face">face (65 N · no transient)</option>
+                  <option value="neck_larynx">neck_larynx (35 N · no transient)</option>
+                  <option value="neck_muscles">neck_muscles (150 N)</option>
+                  <option value="back_shoulders">back_shoulders (210 N)</option>
+                  <option value="abdomen">abdomen (110 N)</option>
+                  <option value="pelvis">pelvis (180 N)</option>
+                  <option value="upper_arm_elbow">upper_arm_elbow (150 N)</option>
+                  <option value="lower_arm_wrist">lower_arm_wrist (160 N)</option>
+                  <option value="hand_palm_dominant">hand_palm_dominant (140 N)</option>
+                  <option value="hand_palm_non_dominant">hand_palm_non_dominant (140 N)</option>
+                  <option value="hand_back_dominant">hand_back_dominant (140 N)</option>
+                  <option value="hand_back_non_dominant">hand_back_non_dominant (140 N)</option>
+                  <option value="index_finger_pad_dominant">index_finger_pad_dominant (140 N)</option>
+                  <option value="index_finger_pad_non_dominant">index_finger_pad_non_dominant (140 N)</option>
+                  <option value="index_finger_end_dominant">index_finger_end_dominant (140 N)</option>
+                  <option value="index_finger_end_non_dominant">index_finger_end_non_dominant (140 N)</option>
+                  <option value="thenar_eminence">thenar_eminence (140 N)</option>
+                  <option value="hypothenar_eminence">hypothenar_eminence (140 N)</option>
+                  <option value="thumb_pad">thumb_pad (140 N)</option>
+                  <option value="middle_finger_pad">middle_finger_pad (140 N)</option>
+                  <option value="ring_finger_pad">ring_finger_pad (140 N)</option>
+                  <option value="little_finger_pad">little_finger_pad (140 N)</option>
+                  <option value="thigh_knee">thigh_knee (220 N)</option>
+                  <option value="lower_leg">lower_leg (130 N)</option>
+                  <option value="ankle_joint">ankle_joint (130 N)</option>
+                  <option value="foot_dorsum">foot_dorsum (130 N)</option>
+                  <option value="lumbar_spine">lumbar_spine (210 N)</option>
+                </select>
+                <input class="input mono" id="annexMForce" type="number" step="1" min="0" value="25" style="width:70px;height:28px;font-size:11px" title="Force (N)" aria-label="Force in Newtons">
+                <input class="input mono" id="annexMPressure" type="number" step="1" min="0" value="40" style="width:74px;height:28px;font-size:11px" title="Pressure (N/cm2)" aria-label="Pressure in N/cm2">
+                <label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--text-secondary);cursor:pointer">
+                  <input type="checkbox" id="annexMTransient"> Transient
+                </label>
+                <button type="button" class="btn btn-sm" id="btnCheckAnnexM">Check</button>
+              </div>
+              <div id="annexMResult" class="mono" style="font-size:11px;color:var(--text-secondary)">Pre-flight biomechanical reference only (0 PL/SIL).</div>
+            </div>
+
+            <div>
+              <div class="mono" style="font-size:10.5px;color:var(--text-muted);text-transform:uppercase;margin-bottom:6px">Offline Regulatory Evidence Exports</div>
+              <div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:6px">
+                <button type="button" class="btn btn-sm" data-comp-export="eu_compliance_pack">EU 2023/1230 Pack</button>
+                <button type="button" class="btn btn-sm" data-comp-export="pld_evidence">PLD Art. 9(4) Redacted</button>
+                <button type="button" class="btn btn-sm" data-comp-export="eu_shadow_report">AI Act L0 Shadow</button>
+                <button type="button" class="btn btn-sm" data-comp-export="digital_instructions">Art. 10(7) Instructions</button>
+                <button type="button" class="btn btn-sm" data-comp-export="cra_sbom">CRA SBOM / OpenVEX</button>
+              </div>
+              <div id="complianceExportStatus" class="mono" style="font-size:11px;color:var(--text-secondary);word-break:break-word">Records state verifiable facts; manufacturers and integrators make conformity decisions.</div>
+            </div>
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- ==================== TAB 4: RECEIPTS / GRAFTFORK ==================== -->
@@ -8688,6 +8770,96 @@
       });
       renderAll();
       showToast(diff.widened ? "Re-signed with Ed25519 · Trust reset to L0_OBSERVE" : "Bounds tightened & Ed25519 re-signed");
+    });
+
+    // Compliance & Regulatory Suite actions (0 PL/SIL offline records)
+    const btnRunCompliance = document.getElementById("btnRunComplianceAudit");
+    if (btnRunCompliance) {
+      btnRunCompliance.addEventListener("click", async () => {
+        btnRunCompliance.disabled = true;
+        btnRunCompliance.textContent = "Auditing...";
+        try {
+          const res = await bridge.callTool("app_run_compliance", withWorkspace({ action: "summary" }));
+          const sum = res && res.summary ? res.summary : null;
+          const badge = document.getElementById("complianceSummaryBadge");
+          const grid = document.getElementById("complianceChecksGrid");
+          if (sum && Array.isArray(sum.checks)) {
+            if (badge) {
+              badge.textContent = sum.passCount + "/" + sum.totalChecks + " PASS";
+              badge.className = "badge " + (sum.failCount > 0 ? "deny" : (sum.passCount === sum.totalChecks ? "allow" : "warn"));
+            }
+            if (grid) {
+              grid.innerHTML = sum.checks.map((c) => {
+                const cls = c.status === "PASS" ? "allow" : (c.status === "FAIL" ? "deny" : "warn");
+                return '<div style="padding:6px 8px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--bg-elevated);font-size:11px">' +
+                  '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:2px"><strong class="mono">' + escapeHtml(c.check) + '</strong><span class="badge ' + cls + '">' + escapeHtml(c.status) + '</span></div>' +
+                  '<div style="font-size:10.5px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + escapeHtml(c.detail || "") + '">' + escapeHtml(c.detail || "") + '</div>' +
+                '</div>';
+              }).join("");
+            }
+            showToast("Compliance audit: " + sum.passCount + "/" + sum.totalChecks + " PASS");
+          } else {
+            showToast("Compliance check unavailable in standalone mode");
+          }
+        } finally {
+          btnRunCompliance.disabled = false;
+          btnRunCompliance.textContent = "Run Full Audit";
+        }
+      });
+    }
+
+    const btnCheckAnnexM = document.getElementById("btnCheckAnnexM");
+    if (btnCheckAnnexM) {
+      btnCheckAnnexM.addEventListener("click", async () => {
+        const region = (document.getElementById("annexMRegion") || {}).value || "chest";
+        const forceN = Number((document.getElementById("annexMForce") || {}).value || 0);
+        const pressVal = (document.getElementById("annexMPressure") || {}).value;
+        const pressure = pressVal !== "" && pressVal !== undefined ? Number(pressVal) : undefined;
+        const transient = Boolean((document.getElementById("annexMTransient") || {}).checked);
+        const res = await bridge.callTool("app_run_compliance", withWorkspace({
+          action: "annex_m",
+          body_region: region,
+          force_n: forceN,
+          ...(Number.isFinite(pressure) ? { pressure_n_cm2: pressure } : {}),
+          transient
+        }));
+        const v = res && res.annexM ? res.annexM : null;
+        const out = document.getElementById("annexMResult");
+        if (v && out) {
+          const limTxt = v.max_force_n !== null ? (v.max_force_n + " N / " + v.max_pressure_n_cm2 + " N/cm2") : "PROHIBITED";
+          out.innerHTML = '<span class="badge ' + (v.allowed ? "allow" : "deny") + '">' + escapeHtml(v.verdict) + '</span> ' +
+            escapeHtml(v.body_region + " (" + v.contact_mode + ") · limit " + limTxt + (v.reasons && v.reasons.length ? (" · " + v.reasons[0]) : ""));
+        }
+      });
+    }
+
+    document.querySelectorAll("[data-comp-export]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const bundle = btn.getAttribute("data-comp-export");
+        const lang = (document.getElementById("complianceLangSel") || {}).value || "en";
+        const statusEl = document.getElementById("complianceExportStatus");
+        if (statusEl) statusEl.textContent = "Generating " + bundle + " (" + lang.toUpperCase() + ")...";
+        btn.disabled = true;
+        try {
+          const res = await bridge.callTool("app_run_compliance", withWorkspace({
+            action: "export",
+            bundle,
+            lang,
+            redactSecrets: true
+          }));
+          const ex = res && res.exportResult ? res.exportResult : null;
+          if (ex && ex.ok) {
+            const pathHint = (ex.data && (ex.data.zip_path || ex.data.output_dir || ex.data.bundle_path || ex.data.path)) || ex.output.split(/\r?\n/)[0] || "exported";
+            if (statusEl) statusEl.innerHTML = '<span class="badge allow">EXPORTED</span> ' + escapeHtml(bundle + " -> " + pathHint);
+            showToast("Exported " + bundle);
+          } else {
+            const errTxt = (ex && (ex.error || ex.output)) || "export unavailable";
+            if (statusEl) statusEl.innerHTML = '<span class="badge warn">INFO</span> ' + escapeHtml(String(errTxt).slice(0, 180));
+          }
+        } finally {
+          btn.disabled = false;
+        }
+      });
     });
 
     // Charter doc switcher & scaffold

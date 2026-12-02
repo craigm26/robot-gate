@@ -90,6 +90,277 @@ const UI_CSP_META = Object.freeze({
 });
 
 /* -------------------------------------------------------------------------- */
+/*  ISO 10218-2:2025 Annex M (29 Regions) & Compliance Engine (0 PL/SIL)      */
+/* -------------------------------------------------------------------------- */
+
+const ANNEX_M_29_REGIONS = Object.freeze({
+  skull_forehead: { id: "skull_forehead", area: "Skull and forehead", qsP: 130.0, qsF: 130.0, trP: null, trF: null },
+  face: { id: "face", area: "Face", qsP: 110.0, qsF: 65.0, trP: null, trF: null },
+  neck_muscles: { id: "neck_muscles", area: "Neck (sides and back)", qsP: 140.0, qsF: 150.0, trP: 280.0, trF: 300.0 },
+  neck_larynx: { id: "neck_larynx", area: "Neck (front / larynx)", qsP: 140.0, qsF: 35.0, trP: null, trF: null },
+  back_shoulders: { id: "back_shoulders", area: "Back and shoulders", qsP: 210.0, qsF: 210.0, trP: 420.0, trF: 420.0 },
+  chest: { id: "chest", area: "Chest", qsP: 120.0, qsF: 140.0, trP: 240.0, trF: 280.0 },
+  abdomen: { id: "abdomen", area: "Abdomen", qsP: 140.0, qsF: 110.0, trP: 280.0, trF: 220.0 },
+  pelvis: { id: "pelvis", area: "Pelvis", qsP: 210.0, qsF: 180.0, trP: 420.0, trF: 360.0 },
+  upper_arm_elbow: { id: "upper_arm_elbow", area: "Upper arm and elbow joint", qsP: 190.0, qsF: 150.0, trP: 380.0, trF: 300.0 },
+  lower_arm_wrist: { id: "lower_arm_wrist", area: "Lower arm and wrist joint", qsP: 180.0, qsF: 160.0, trP: 360.0, trF: 320.0 },
+  hand_back_dominant: { id: "hand_back_dominant", area: "Back of dominant hand", qsP: 200.0, qsF: 140.0, trP: 400.0, trF: 280.0 },
+  hand_back_non_dominant: { id: "hand_back_non_dominant", area: "Back of non-dominant hand", qsP: 190.0, qsF: 140.0, trP: 380.0, trF: 280.0 },
+  hand_palm_dominant: { id: "hand_palm_dominant", area: "Palm of dominant hand", qsP: 260.0, qsF: 140.0, trP: 520.0, trF: 280.0 },
+  hand_palm_non_dominant: { id: "hand_palm_non_dominant", area: "Palm of non-dominant hand", qsP: 260.0, qsF: 140.0, trP: 520.0, trF: 280.0 },
+  index_finger_pad_dominant: { id: "index_finger_pad_dominant", area: "Index finger pad (dominant)", qsP: 300.0, qsF: 140.0, trP: 600.0, trF: 280.0 },
+  index_finger_pad_non_dominant: { id: "index_finger_pad_non_dominant", area: "Index finger pad (non-dominant)", qsP: 270.0, qsF: 140.0, trP: 540.0, trF: 280.0 },
+  index_finger_end_dominant: { id: "index_finger_end_dominant", area: "Index finger end joint (dominant)", qsP: 280.0, qsF: 140.0, trP: 560.0, trF: 280.0 },
+  index_finger_end_non_dominant: { id: "index_finger_end_non_dominant", area: "Index finger end joint (non-dominant)", qsP: 220.0, qsF: 140.0, trP: 440.0, trF: 280.0 },
+  thenar_eminence: { id: "thenar_eminence", area: "Thenar eminence (thumb base)", qsP: 200.0, qsF: 140.0, trP: 400.0, trF: 280.0 },
+  hypothenar_eminence: { id: "hypothenar_eminence", area: "Hypothenar eminence (palm edge)", qsP: 200.0, qsF: 140.0, trP: 400.0, trF: 280.0 },
+  thumb_pad: { id: "thumb_pad", area: "Thumb pad", qsP: 260.0, qsF: 140.0, trP: 520.0, trF: 280.0 },
+  middle_finger_pad: { id: "middle_finger_pad", area: "Middle finger pad", qsP: 280.0, qsF: 140.0, trP: 560.0, trF: 280.0 },
+  ring_finger_pad: { id: "ring_finger_pad", area: "Ring finger pad", qsP: 260.0, qsF: 140.0, trP: 520.0, trF: 280.0 },
+  little_finger_pad: { id: "little_finger_pad", area: "Little finger pad", qsP: 220.0, qsF: 140.0, trP: 440.0, trF: 280.0 },
+  thigh_knee: { id: "thigh_knee", area: "Thigh and knee", qsP: 250.0, qsF: 220.0, trP: 500.0, trF: 440.0 },
+  lower_leg: { id: "lower_leg", area: "Lower leg (shin/calf)", qsP: 220.0, qsF: 130.0, trP: 440.0, trF: 260.0 },
+  ankle_joint: { id: "ankle_joint", area: "Ankle joint", qsP: 200.0, qsF: 130.0, trP: 400.0, trF: 260.0 },
+  foot_dorsum: { id: "foot_dorsum", area: "Top of foot", qsP: 180.0, qsF: 130.0, trP: 360.0, trF: 260.0 },
+  lumbar_spine: { id: "lumbar_spine", area: "Lumbar spine / lower back", qsP: 210.0, qsF: 210.0, trP: 420.0, trF: 420.0 },
+});
+
+function evaluateAnnexMContact(bodyRegion, forceN, pressureNCm2 = null, transient = false) {
+  const regionKey = String(bodyRegion || "").trim().toLowerCase();
+  const mode = transient ? "transient" : "quasi_static";
+  const f = Number(forceN);
+  const p = pressureNCm2 !== null && pressureNCm2 !== undefined && pressureNCm2 !== "" ? Number(pressureNCm2) : null;
+  const spec = ANNEX_M_29_REGIONS[regionKey];
+  const reasons = [];
+
+  if (!spec) {
+    return {
+      allowed: false,
+      verdict: "DENY",
+      body_region: regionKey || "(empty)",
+      body_area: null,
+      contact_mode: mode,
+      force_n: Number.isFinite(f) ? f : null,
+      max_force_n: null,
+      pressure_n_cm2: p !== null && Number.isFinite(p) ? p : null,
+      max_pressure_n_cm2: null,
+      reasons: [`UNKNOWN_BODY_REGION: '${regionKey}' is not in the 29 ISO 10218-2:2025 Annex M regions (fail-closed)`],
+      software_pl_sil_credit: 0,
+      standard: "ISO 10218-2:2025 Annex M (pre-flight software reference only)",
+    };
+  }
+  if (!Number.isFinite(f) || f < 0) {
+    reasons.push("INVALID_FORCE: force_n must be a finite non-negative number (fail-closed)");
+  }
+  if (p !== null && (!Number.isFinite(p) || p < 0)) {
+    reasons.push("INVALID_PRESSURE: pressure_n_cm2 must be a finite non-negative number (fail-closed)");
+  }
+
+  const maxF = mode === "quasi_static" ? spec.qsF : spec.trF;
+  const maxP = mode === "quasi_static" ? spec.qsP : spec.trP;
+
+  if (mode === "transient" && (maxF === null || maxP === null)) {
+    reasons.push(
+      `TRANSIENT_CONTACT_PROHIBITED: ISO 10218-2:2025 Annex M does not permit elevated transient contact for '${spec.id}' (${spec.area})`,
+    );
+  } else {
+    if (Number.isFinite(f) && maxF !== null && f > maxF) {
+      reasons.push(`FORCE_LIMIT_EXCEEDED: ${f.toFixed(2)} N > ${maxF.toFixed(2)} N (${mode} limit for ${spec.id})`);
+    }
+    if (p !== null && Number.isFinite(p) && maxP !== null && p > maxP) {
+      reasons.push(`PRESSURE_LIMIT_EXCEEDED: ${p.toFixed(2)} N/cm2 > ${maxP.toFixed(2)} N/cm2 (${mode} limit for ${spec.id})`);
+    }
+  }
+
+  const allowed = reasons.length === 0;
+  return {
+    allowed,
+    verdict: allowed ? "ALLOW" : "DENY",
+    body_region: spec.id,
+    body_area: spec.area,
+    contact_mode: mode,
+    force_n: Number.isFinite(f) ? f : null,
+    max_force_n: maxF,
+    pressure_n_cm2: p !== null && Number.isFinite(p) ? p : null,
+    max_pressure_n_cm2: maxP,
+    reasons,
+    software_pl_sil_credit: 0,
+    standard: "ISO 10218-2:2025 Annex M (pre-flight software reference only; physical PFL validation required)",
+  };
+}
+
+async function resolveComplianceCellDir(workspaceDir, explicitWorkspaceArg) {
+  if (explicitWorkspaceArg && fs.existsSync(workspaceDir)) return workspaceDir;
+  if (fs.existsSync(path.join(workspaceDir, "gate.yaml")) || fs.existsSync(path.join(workspaceDir, "ROBOT.md"))) {
+    return workspaceDir;
+  }
+  const st = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: false });
+  if (st.liveCellDir && fs.existsSync(st.liveCellDir)) return st.liveCellDir;
+  return workspaceDir;
+}
+
+async function runRobotGateCli(subArgs, timeoutMs = 15000) {
+  const rgBin = await cmdExistsLocal("robot-gate");
+  const bin = rgBin || "uvx";
+  const finalArgs = rgBin ? subArgs : ["--from", "robot-gate>=0.5.1", "robot-gate", ...subArgs];
+  const parseJsonLoose = (text) => {
+    const t = String(text || "").trim();
+    if (!t) return null;
+    try {
+      return JSON.parse(t);
+    } catch {
+      const a = t.indexOf("{");
+      const b = t.lastIndexOf("}");
+      if (a >= 0 && b > a) {
+        try { return JSON.parse(t.slice(a, b + 1)); } catch { return null; }
+      }
+      return null;
+    }
+  };
+  try {
+    const { stdout, stderr } = await execFileAsync(bin, finalArgs, {
+      timeout: timeoutMs,
+      maxBuffer: 2 * 1024 * 1024,
+    });
+    return { ok: true, exitCode: 0, json: parseJsonLoose(stdout), stdout: String(stdout || "").trim(), stderr: String(stderr || "").trim() };
+  } catch (err) {
+    const stdout = String(err?.stdout || "").trim();
+    const stderr = String(err?.stderr || err?.message || "").trim();
+    return {
+      ok: false,
+      exitCode: typeof err?.code === "number" ? err.code : 1,
+      json: parseJsonLoose(stdout),
+      stdout,
+      stderr,
+    };
+  }
+}
+
+async function runSingleComplianceCheck(checkName, cellDir) {
+  const name = String(checkName || "summary").trim().toLowerCase();
+  const cmdMap = {
+    change_status: ["change", "status", "--dir", cellDir, "--json"],
+    spoc_status: ["spoc", "status", "--dir", cellDir, "--json"],
+    cra_hardening: ["cra", "hardening-check", "--dir", cellDir, "--json"],
+    boundary: ["boundary", "check", "--dir", cellDir, "--json"],
+    verify_audit: ["verify-audit", "--dir", cellDir],
+    registry_check: ["registry", "check", "--dir", cellDir, "--json"],
+    passport_verify: ["passport", "verify-chain", "--dir", cellDir, "--json"],
+    sensor_fabric: ["sensors", "status", "--dir", cellDir, "--json"],
+    interop_lease: ["interop", "status", "--dir", cellDir, "--json"],
+  };
+  const args = cmdMap[name];
+  if (!args) {
+    return { check: name, status: "FAIL", ok: false, detail: `Unknown compliance check '${name}'`, data: null };
+  }
+  const res = await runRobotGateCli(args, 12000);
+  const j = res.json;
+  let status = res.ok ? "PASS" : "WARN";
+  if (j && typeof j === "object") {
+    if (j.ok === false || j.valid === false || j.passed === false || j.can_run === false || j.status === "FAIL") {
+      status = "FAIL";
+    } else if (j.ok === true || j.valid === true || j.passed === true || j.can_run === true || j.status === "PASS" || j.status === "OK") {
+      status = "PASS";
+    }
+  }
+  let detail = "";
+  if (j && typeof j === "object") {
+    if (name === "boundary" && j.present === false) {
+      detail = "hardware_safety_boundary.json missing (run `robot-gate boundary init`)";
+    } else if (name === "cra_hardening" && j.summary && typeof j.summary === "object") {
+      detail = `CRA/ISO 5.1.16: ${j.summary.pass ?? 0} pass, ${j.summary.warn ?? 0} warn, ${j.summary.fail ?? 0} fail`;
+    } else if (name === "registry_check" && typeof j.applicable_count === "number") {
+      detail = `${j.covered_count ?? 0}/${j.applicable_count} advisories covered (${j.coverage_pct ?? 0}% · ${j.exposed_count ?? 0} exposed, ${j.critical_exposed_count ?? 0} critical)`;
+    } else if (Array.isArray(j.errors) && j.errors.length > 0) {
+      detail = String(j.errors[0]);
+    } else if (typeof j.summary === "string" && j.summary.trim()) {
+      detail = j.summary.trim();
+    } else if (typeof j.message === "string" && j.message.trim()) {
+      detail = j.message.trim();
+    } else if (typeof j.reason === "string" && j.reason.trim()) {
+      detail = j.reason.trim();
+    } else if (typeof j.status === "string" && j.status.trim()) {
+      detail = j.status.trim();
+    }
+  }
+  if (!detail) {
+    const firstNonBrace = (res.stdout || res.stderr || "")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l && l !== "{" && l !== "}" && l !== "[" && l !== "]");
+    detail = firstNonBrace || (res.ok ? "OK" : "Not configured in cell");
+  }
+  return {
+    check: name,
+    ok: res.ok && status === "PASS",
+    status,
+    detail: String(detail).slice(0, 220),
+    data: j || null,
+  };
+}
+
+async function runComplianceSummary(cellDir) {
+  const checks = [
+    "boundary",
+    "change_status",
+    "spoc_status",
+    "cra_hardening",
+    "verify_audit",
+    "registry_check",
+    "passport_verify",
+  ];
+  const results = await Promise.all(checks.map((c) => runSingleComplianceCheck(c, cellDir)));
+  const byCheck = {};
+  for (const r of results) byCheck[r.check] = r;
+  const passCount = results.filter((r) => r.status === "PASS").length;
+  const failCount = results.filter((r) => r.status === "FAIL").length;
+  return {
+    cellDir,
+    checkedAt: new Date().toISOString(),
+    passCount,
+    failCount,
+    totalChecks: results.length,
+    checks: results,
+    byCheck,
+    software_pl_sil_credit: 0,
+    safety_note: "Software compliance artifacts provide 0 PL/SIL credit; pair with hardwired ISO 13850 E-stop and integrator risk assessment.",
+  };
+}
+
+async function exportComplianceBundleInternal(bundle, opts, cellDir) {
+  const kind = String(bundle || "eu_compliance_pack").trim().toLowerCase();
+  const lang = ["en", "de", "fr"].includes(String(opts.lang || "").toLowerCase())
+    ? String(opts.lang).toLowerCase()
+    : "en";
+  const redact = Boolean(opts.redactSecrets ?? opts.redact_secrets ?? true);
+  let args = null;
+  if (kind === "eu_compliance_pack" || kind === "compliance_pack") {
+    args = ["compliance-pack", "--dir", cellDir, "--profile", "eu-2023-1230", "--lang", lang, "--json"];
+  } else if (kind === "pld_evidence" || kind === "pld_evidence_export") {
+    args = ["evidence-export", "--dir", cellDir, ...(redact ? ["--redact-secrets"] : []), "--json"];
+  } else if (kind === "eu_shadow_report") {
+    args = ["eu-shadow-report", "--dir", cellDir, "--lang", lang, "--json"];
+  } else if (kind === "digital_instructions") {
+    args = ["digital-instructions", "--dir", cellDir, "--lang", lang, "--json"];
+  } else if (kind === "cra_sbom") {
+    args = ["cra", "sbom", "--dir", cellDir, "--json"];
+  } else {
+    return { ok: false, bundle: kind, error: `Unknown bundle '${kind}'. Expected eu_compliance_pack, pld_evidence, eu_shadow_report, digital_instructions, or cra_sbom.` };
+  }
+  const res = await runRobotGateCli(args, 25000);
+  return {
+    ok: res.ok,
+    bundle: kind,
+    lang,
+    redactSecrets: kind.startsWith("pld") ? redact : undefined,
+    cellDir,
+    data: res.json || null,
+    output: res.stdout || res.stderr || "",
+    software_pl_sil_credit: 0,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
 /*  Hardware-to-Driver Matcher (Local + Fleet SSH, Read-Only)                 */
 /* -------------------------------------------------------------------------- */
 
@@ -1953,7 +2224,96 @@ const TOOL_DEFINITIONS = [
     },
   },
 
-  /* --- 14 App-Only Tools (_meta.ui.visibility: ["app"]) --- */
+  {
+    name: "run_compliance_check",
+    description:
+      "Run Graft Robotics offline compliance checks (summary, boundary, change_status, spoc_status, cra_hardening, verify_audit, registry_check, passport_verify, sensor_fabric, interop_lease) via robot-gate. Strictly 0 PL/SIL software records.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        check: {
+          type: "string",
+          enum: [
+            "summary",
+            "boundary",
+            "change_status",
+            "spoc_status",
+            "cra_hardening",
+            "verify_audit",
+            "registry_check",
+            "passport_verify",
+            "sensor_fabric",
+            "interop_lease",
+          ],
+          default: "summary",
+          description: "Compliance check to run (default: summary runs all 7 core regulatory checks).",
+        },
+        workspaceDir: { type: "string", description: "Optional robot cell workspace directory." },
+      },
+      additionalProperties: true,
+    },
+  },
+  {
+    name: "check_annex_m_contact",
+    description:
+      "Check ISO 10218-2:2025 Annex M collaborative contact limits across all 29 human body regions for quasi-static or transient force (N) and pressure (N/cm2). Fails closed on unknown regions or prohibited transient regions (skull_forehead, face, neck_larynx). 0 PL/SIL software reference.",
+    inputSchema: {
+      type: "object",
+      required: ["body_region", "force_n"],
+      properties: {
+        body_region: {
+          type: "string",
+          enum: Object.keys(ANNEX_M_29_REGIONS),
+          description: "One of the 29 ISO 10218-2:2025 Annex M body region IDs (e.g. chest, skull_forehead, hand_palm_dominant).",
+        },
+        force_n: { type: "number", description: "Estimated or planned contact force in Newtons." },
+        pressure_n_cm2: { type: "number", description: "Optional contact pressure in N/cm2." },
+        transient: {
+          type: "boolean",
+          default: false,
+          description: "False for quasi-static clamping contact; true for transient impact contact (prohibited on skull_forehead, face, neck_larynx).",
+        },
+      },
+      additionalProperties: true,
+    },
+  },
+  {
+    name: "export_compliance_bundle",
+    description:
+      "Export offline-verifiable Graft Robotics regulatory evidence bundles via robot-gate: eu_compliance_pack (ISO 10218:2025 & EU 2023/1230), pld_evidence (Directive EU 2024/2853 Art. 9(4) with optional trade-secret redaction), eu_shadow_report (EU AI Act 2026/1744 L0 shadow trial), digital_instructions (EU 2023/1230 Art. 10(7) EN/DE/FR), or cra_sbom (CRA 2024/2847 SBOM/OpenVEX).",
+    inputSchema: {
+      type: "object",
+      required: ["bundle"],
+      properties: {
+        bundle: {
+          type: "string",
+          enum: [
+            "eu_compliance_pack",
+            "pld_evidence",
+            "eu_shadow_report",
+            "digital_instructions",
+            "cra_sbom",
+          ],
+          description: "Regulatory evidence bundle type to generate.",
+        },
+        lang: {
+          type: "string",
+          enum: ["en", "de", "fr"],
+          default: "en",
+          description: "Output language for EU compliance pack, shadow report, or Art. 10(7) digital instructions.",
+        },
+        redactSecrets: {
+          type: "boolean",
+          default: true,
+          description: "For pld_evidence: replace sensitive fields with Art. 9(4) SHA-256 redaction tombstones.",
+        },
+        workspaceDir: { type: "string", description: "Optional robot cell workspace directory." },
+      },
+      additionalProperties: true,
+    },
+  },
+
+  /* --- 15 App-Only Tools (_meta.ui.visibility: ["app"]) --- */
   {
     name: "app_get_state",
     description: "App-only: retrieve current CellState (optionally switching uninitialized demo preset).",
@@ -2240,6 +2600,31 @@ const TOOL_DEFINITIONS = [
         },
       },
       additionalProperties: false,
+    },
+    _meta: WORKBENCH_APP_ONLY_META,
+  },
+  {
+    name: "app_run_compliance",
+    description: "App-only: run compliance summary, single regulatory check, ISO 10218-2:2025 Annex M 29-region contact check, or export regulatory bundle from the Workbench UI.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["summary", "check", "annex_m", "export"],
+          description: "Compliance action to execute.",
+        },
+        check: { type: "string" },
+        bundle: { type: "string" },
+        lang: { type: "string" },
+        redactSecrets: { type: "boolean" },
+        body_region: { type: "string" },
+        force_n: { type: "number" },
+        pressure_n_cm2: { type: "number" },
+        transient: { type: "boolean" },
+        workspaceDir: { type: "string" },
+      },
+      additionalProperties: true,
     },
     _meta: WORKBENCH_APP_ONLY_META,
   },
@@ -4458,6 +4843,105 @@ async function handleToolCall(name, rawArgs) {
           ...(bridgeResponse ? { bridgeResponse } : {}),
           state: nextState,
         },
+      };
+    }
+
+    case "run_compliance_check": {
+      const checkName = String(args.check || "summary").trim().toLowerCase();
+      const targetDir = await resolveComplianceCellDir(workspaceDir, args.workspaceDir || args.workspace_dir);
+      if (checkName === "summary") {
+        const summary = await runComplianceSummary(targetDir);
+        const lines = [
+          `Compliance Summary (${targetDir}): ${summary.passCount}/${summary.totalChecks} PASS` +
+            (summary.failCount ? `, ${summary.failCount} FAIL` : ""),
+          ...summary.checks.map((c) => `  - [${c.status}] ${c.check}: ${c.detail}`),
+          `Safety note: ${summary.safety_note}`,
+        ];
+        return {
+          content: [{ type: "text", text: lines.join("\n") }],
+          structuredContent: summary,
+        };
+      }
+      const res = await runSingleComplianceCheck(checkName, targetDir);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `[${res.status}] ${res.check} (${targetDir}): ${res.detail}\nSafety note: software compliance records carry 0 PL/SIL credit; pair with hardwired ISO 13850 E-stop.`,
+          },
+        ],
+        structuredContent: { ...res, cellDir: targetDir, software_pl_sil_credit: 0 },
+      };
+    }
+
+    case "check_annex_m_contact": {
+      const verdict = evaluateAnnexMContact(
+        args.body_region ?? args.bodyRegion,
+        args.force_n ?? args.forceN,
+        args.pressure_n_cm2 ?? args.pressureNCm2 ?? null,
+        Boolean(args.transient),
+      );
+      const text = [
+        `ISO 10218-2:2025 Annex M ${verdict.verdict}: ${verdict.body_region} (${verdict.contact_mode})`,
+        `Force: ${verdict.force_n ?? "n/a"} N (limit: ${verdict.max_force_n !== null ? `${verdict.max_force_n} N` : "PROHIBITED"})` +
+          (verdict.pressure_n_cm2 !== null
+            ? ` · Pressure: ${verdict.pressure_n_cm2} N/cm2 (limit: ${verdict.max_pressure_n_cm2 !== null ? `${verdict.max_pressure_n_cm2} N/cm2` : "PROHIBITED"})`
+            : ""),
+        ...(verdict.reasons.length ? [`Reasons: ${verdict.reasons.join("; ")}`] : []),
+        "Safety note: 0 PL/SIL software reference; physical PFL measurement and hardwired ISO 13850 E-stop required.",
+      ].join("\n");
+      return {
+        content: [{ type: "text", text }],
+        structuredContent: verdict,
+      };
+    }
+
+    case "export_compliance_bundle": {
+      const targetDir = await resolveComplianceCellDir(workspaceDir, args.workspaceDir || args.workspace_dir);
+      const res = await exportComplianceBundleInternal(args.bundle, args, targetDir);
+      const text = res.ok
+        ? `Exported ${res.bundle} (${targetDir}, lang=${res.lang}).\n${res.output.slice(0, 600)}\nSafety note: 0 PL/SIL software documentation artifact; conformity decisions rest with manufacturer/integrator.`
+        : `Export ${res.bundle} failed (${targetDir}): ${res.error || res.output.slice(0, 400)}`;
+      return {
+        isError: !res.ok,
+        content: [{ type: "text", text }],
+        structuredContent: res,
+      };
+    }
+
+    case "app_run_compliance": {
+      const action = String(args.action || "summary").trim().toLowerCase();
+      if (action === "annex_m") {
+        const verdict = evaluateAnnexMContact(
+          args.body_region ?? args.bodyRegion,
+          args.force_n ?? args.forceN,
+          args.pressure_n_cm2 ?? args.pressureNCm2 ?? null,
+          Boolean(args.transient),
+        );
+        return {
+          content: [{ type: "text", text: `Annex M ${verdict.verdict}: ${verdict.body_region} (${verdict.contact_mode})` }],
+          structuredContent: { action: "annex_m", annexM: verdict },
+        };
+      }
+      const targetDir = await resolveComplianceCellDir(workspaceDir, args.workspaceDir || args.workspace_dir);
+      if (action === "export") {
+        const res = await exportComplianceBundleInternal(args.bundle, args, targetDir);
+        return {
+          content: [{ type: "text", text: res.ok ? `Exported ${res.bundle}` : `Export failed: ${res.error || res.output}` }],
+          structuredContent: { action: "export", exportResult: res },
+        };
+      }
+      if (action === "check" && args.check) {
+        const res = await runSingleComplianceCheck(args.check, targetDir);
+        return {
+          content: [{ type: "text", text: `[${res.status}] ${res.check}: ${res.detail}` }],
+          structuredContent: { action: "check", checkResult: res },
+        };
+      }
+      const summary = await runComplianceSummary(targetDir);
+      return {
+        content: [{ type: "text", text: `Compliance Summary: ${summary.passCount}/${summary.totalChecks} PASS` }],
+        structuredContent: { action: "summary", summary },
       };
     }
 

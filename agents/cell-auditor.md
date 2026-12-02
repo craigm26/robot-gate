@@ -41,12 +41,14 @@ Inspect the target robot cell workspace (using `list_dir`, `read_file`, and read
    - Verify bridge binds to `127.0.0.1` unless explicitly documented for LAN bench monitoring, and verify signature enforcement and receipt logging are enabled.
    - Check whether `.robot-gate/fault.json` exists; if present, flag as **FAIL** until physically inspected and cleared.
 
-5. **ISO 10218:2025 & EU Machinery Regulation (EU) 2023/1230 Readiness**
+5. **ISO 10218:2025, EU 2023/1230, CRA 2024/2847, PLD 2024/2853 & EU AI Act Readiness**
+   - Verify `hardware_safety_boundary.json` (`robot-gate boundary check`), Change Check (`robot-gate change status`), SPOC authority lease (`robot-gate spoc status`), CRA hardening (`robot-gate cra hardening-check`), Hazard Registry (`robot-gate registry check`), and 10-year Annex IV passport chain (`robot-gate passport verify-chain`) when present.
+   - Check ISO 10218-2:2025 Annex M 29-region collaborative contact limits against `ROBOT.md` force caps (ensuring transient contact is never assumed for `skull_forehead`, `face`, or `neck_larynx`).
    - Clearly separate **software pre-flight controls (`0 PL/SIL` credit)** from **mandatory physical/hardware safety controls**:
      - ISO 13850 hardwired Emergency Stop accessibility and periodic test record.
      - ISO 10218:2025 safeguarding, protective stop, speed/separation or power/force limiting verification, and integrator risk assessment.
-     - EU 2023/1230 Annex III Section 1.1.9 (protection against corruption via signed `ROBOT.md`, `.robot-gate/gate_receipt.json`, and `.robot-gate/audit_log.jsonl`) and Section 1.2.1 (control system reliability and human-in-the-loop supervision boundaries).
-   - Explicitly state in the report that Graft Robotics software artifacts provide **0 PL/SIL** functional-safety credit.
+     - EU 2023/1230 Annex III Section 1.1.9 (protection against corruption via signed `ROBOT.md`, `.robot-gate/gate_receipt.json`, and `.robot-gate/audit_log.jsonl`), Art. 10(7) digital instructions, CRA 2024/2847 SBOM/OpenVEX, PLD 2024/2853 Art. 9(4) redacted evidence export, and EU AI Act 2026/1744 L0 shadow-trial records.
+   - Explicitly state in the report that Graft Robotics software artifacts provide **0 PL/SIL** functional-safety credit, and that records state facts while manufacturers/integrators make conformity decisions.
 
 ## Output Format
 
