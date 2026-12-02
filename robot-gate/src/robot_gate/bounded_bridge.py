@@ -515,6 +515,169 @@ def validate_envelope_doc(doc: dict[str, Any]) -> tuple[bool, str]:
         return False, f"bounded-embodiment envelope validation failed: {exc}"
 
 
+def verify_cell_envelope_doc(
+    doc: dict[str, Any],
+    public_key_path: Path | None = None,
+    *,
+    require_signature: bool = True,
+) -> dict[str, Any]:
+    """Verify either an official bounded-embodiment Envelope 0.2 or a Graft Workbench
+    `graft.envelope/0.2` document using `bounded-embodiment` JCS canonicalization,
+    Ed25519 signature verification, and `bounded_embodiment.envelope.load`.
+    """
+    from cryptography.exceptions import InvalidSignature
+
+    errors: list[str] = []
+    be_ver = bounded_embodiment_version()
+
+    if not isinstance(doc, dict):
+        return {
+            "valid": False,
+            "format": "invalid",
+            "schema_ok": False,
+            "signature_ok": False,
+            "bounded_embodiment_version": be_ver,
+            "detail": "envelope JSON must be an object",
+            "errors": ["envelope JSON must be an object"],
+        }
+
+    # Case 1: Official bounded-embodiment Envelope 0.2
+    if "envelope_version" in doc:
+        schema_ok, schema_note = validate_envelope_doc(doc)
+        if not schema_ok:
+            errors.append(schema_note)
+        has_sig = "signature" in doc and bool(doc.get("signature"))
+        sig_ok = False
+        sig_note = "unsigned"
+        if has_sig or require_signature:
+            if public_key_path is None or not public_key_path.exists():
+                errors.append(f"public key missing for envelope signature verification: {public_key_path}")
+            else:
+                sig_ok, sig_note = verify_envelope_signature(doc, public_key_path)
+                if not sig_ok:
+                    errors.append(f"envelope signature invalid: {sig_note}")
+        else:
+            sig_ok = True
+        return {
+            "valid": len(errors) == 0,
+            "format": "bounded-embodiment/0.2",
+            "schema_ok": schema_ok,
+            "signature_ok": sig_ok,
+            "bounded_embodiment_version": be_ver,
+            "detail": f"{schema_note}; {sig_note}",
+            "errors": errors,
+        }
+
+    # Case 2: Graft Workbench graft.envelope/0.2 (JS cell-scaffolder.mjs)
+    if doc.get("schema") == "graft.envelope/0.2":
+        ws = doc.get("workspace")
+        if not isinstance(ws, dict) or not _is_valid_box(ws.get("min_m", ()), ws.get("max_m", ())):
+            errors.append("graft.envelope/0.2 missing valid workspace.min_m / workspace.max_m")
+            return {
+                "valid": False,
+                "format": "graft.envelope/0.2",
+                "schema_ok": False,
+                "signature_ok": False,
+                "bounded_embodiment_version": be_ver,
+                "detail": errors[0],
+                "errors": errors,
+            }
+
+        raw_kos = doc.get("keep_outs") or doc.get("keepOuts") or []
+        exclusions: list[tuple[str, Sequence[float], Sequence[float]]] = []
+        for idx, ko in enumerate(raw_kos):
+            if not isinstance(ko, dict):
+                errors.append(f"keep_outs[{idx}] must be an object")
+                continue
+            ko_id = str(ko.get("id") or ko.get("name") or f"keepout_{idx + 1}")
+            ko_min = ko.get("min_m") if ko.get("min_m") is not None else ko.get("min")
+            ko_max = ko.get("max_m") if ko.get("max_m") is not None else ko.get("max")
+            if not _is_valid_box(ko_min or (), ko_max or ()):
+                errors.append(f"keep-out '{ko_id}' has invalid min_m/max_m box")
+                continue
+            exclusions.append((ko_id, ko_min, ko_max))
+
+        limits = doc.get("limits") if isinstance(doc.get("limits"), dict) else {}
+        max_vel = float(limits.get("max_velocity_mps", limits.get("max_tcp_velocity_mps", 0.50)))
+        max_force_raw = limits.get("max_force_n", limits.get("max_contact_force_n"))
+        max_force = float(max_force_raw) if max_force_raw is not None else None
+
+        projected = build_envelope_doc(
+            machine_id=str(doc.get("cell_name") or doc.get("embodiment") or "robot_cell"),
+            workspace_min=ws["min_m"],
+            workspace_max=ws["max_m"],
+            exclusions=exclusions,
+            max_tcp_velocity_mps=max_vel,
+            max_contact_force_n=max_force,
+            frame=str(doc.get("frame_id") or "base_link"),
+        )
+        schema_ok, schema_note = validate_envelope_doc(projected)
+        if not schema_ok:
+            errors.append(schema_note)
+
+        sig_obj = doc.get("signature")
+        sig_ok = False
+        sig_note = "unsigned"
+        if isinstance(sig_obj, dict) and sig_obj.get("sig"):
+            if public_key_path is None or not public_key_path.exists():
+                errors.append(f"public key missing for envelope signature verification: {public_key_path}")
+            else:
+                unsigned = {k: v for k, v in doc.items() if k != "signature"}
+                canonical = canonical_json_bytes(unsigned)
+                computed_sha = sha256_canonical(unsigned)
+                computed_hex = computed_sha.removeprefix("sha256:")
+                declared_sha = sig_obj.get("sha256")
+                if declared_sha and str(declared_sha).removeprefix("sha256:") != computed_hex:
+                    errors.append(
+                        f"envelope canonical SHA-256 mismatch (expected {computed_hex[:12]}..., got {str(declared_sha)[:12]}...)"
+                    )
+                try:
+                    pub = serialization.load_pem_public_key(public_key_path.read_bytes())
+                    if not isinstance(pub, Ed25519PublicKey):
+                        errors.append("public key is not Ed25519")
+                    else:
+                        raw_sig = str(sig_obj["sig"]).strip()
+                        pad = "=" * (-len(raw_sig) % 4)
+                        sig_bytes = (
+                            base64.urlsafe_b64decode(raw_sig + pad)
+                            if ("-" in raw_sig or "_" in raw_sig)
+                            else base64.b64decode(raw_sig + pad)
+                        )
+                        pub.verify(sig_bytes, canonical)
+                        sig_ok = len(errors) == 0 or not any("SHA-256" in e for e in errors)
+                        kid_label = str(sig_obj.get("kid") or "unknown")[:16]
+                        sig_note = f"ed25519-jcs-verified (kid={kid_label})"
+                except InvalidSignature:
+                    errors.append("graft.envelope/0.2 Ed25519 signature invalid (tampering detected)")
+                except Exception as exc:
+                    errors.append(f"graft.envelope/0.2 signature verification error: {exc}")
+        elif require_signature:
+            errors.append("graft.envelope/0.2 missing required Ed25519 signature")
+        else:
+            sig_ok = True
+
+        return {
+            "valid": len(errors) == 0,
+            "format": "graft.envelope/0.2",
+            "schema_ok": schema_ok,
+            "signature_ok": sig_ok,
+            "bounded_embodiment_version": be_ver,
+            "detail": f"{schema_note}; {sig_note}",
+            "errors": errors,
+        }
+
+    msg = "unrecognized envelope format (expected envelope_version='0.2' or schema='graft.envelope/0.2')"
+    return {
+        "valid": False,
+        "format": "unknown",
+        "schema_ok": False,
+        "signature_ok": False,
+        "bounded_embodiment_version": be_ver,
+        "detail": msg,
+        "errors": [msg],
+    }
+
+
 # --------------------------------------------------------------------------- 4. Hostile Command Generator
 def build_cartesian_command_space(
     *,
@@ -717,5 +880,6 @@ __all__ = [
     "sign_envelope_doc",
     "validate_envelope_doc",
     "verify_bounded_report_dir",
+    "verify_cell_envelope_doc",
     "verify_envelope_signature",
 ]

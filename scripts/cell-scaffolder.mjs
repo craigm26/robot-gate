@@ -1,9 +1,10 @@
 /**
- * Graft Robotics Cell Scaffolder & On-Disk State Loader — Zero-Dependency Node.js ESM (>=20)
+ * Graft Robotics Cell Scaffolder & On-Disk State Loader - Zero-Dependency Node.js ESM (>=20)
  *
  * Manages Ed25519-signed cell workspaces:
- * - scaffoldCell({ workspaceDir, preset, cellName, organization })
+ * - scaffoldCell / scaffoldRobotCell({ workspaceDir, preset, cellName, organization, optIn })
  * - updateBoundsAndResign({ workspaceDir, workspace, keepOuts, limits })
+ * - readOssStackStatus(workspaceDir)
  * - loadCellState(workspaceDir, fallbackDataDir)
  * - Cryptographic verification of ROBOT.md, envelope.json, trust_ladder.json, audit_log.jsonl
  */
@@ -388,6 +389,258 @@ export function readGatewayConfigHints(workspaceDir) {
 }
 
 /* -------------------------------------------------------------------------- */
+/*  Open-Source Stack Lineage & Strictly Opt-In Integrations Inspector        */
+/* -------------------------------------------------------------------------- */
+
+function findLocalExecutableSync(binName) {
+  const dirs = [];
+  if (process.env.PATH) {
+    for (const d of process.env.PATH.split(path.delimiter)) {
+      if (d) dirs.push(d);
+    }
+  }
+  const localBin = path.join(os.homedir(), ".local", "bin");
+  if (!dirs.includes(localBin)) dirs.push(localBin);
+  const uvToolsBin = path.join(os.homedir(), ".local", "share", "uv", "tools", binName, "bin");
+  if (!dirs.includes(uvToolsBin)) dirs.push(uvToolsBin);
+
+  for (const dir of dirs) {
+    try {
+      const candidate = path.join(dir, binName);
+      if (fs.existsSync(candidate)) {
+        const st = fs.statSync(candidate);
+        if (st.isFile()) return candidate;
+      }
+    } catch {
+      // ignore permission/path errors
+    }
+  }
+  return null;
+}
+
+function hasUvToolInstalledSync(toolName) {
+  try {
+    const toolDir = path.join(os.homedir(), ".local", "share", "uv", "tools", toolName);
+    return fs.existsSync(toolDir) && fs.statSync(toolDir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function parseYamlBool(raw) {
+  if (typeof raw === "boolean") return raw;
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (s === "true" || s === "yes" || s === "1") return true;
+  return false;
+}
+
+function parseYamlNullableString(raw) {
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw).trim().replace(/^["']|["']$/g, "");
+  if (!s || s.toLowerCase() === "null" || s === "~") return null;
+  return s;
+}
+
+export function parseGateIntegrations(gateYamlText) {
+  const result = {
+    robot_md_gateway: { enabled: false },
+    robot_md: { enabled: false },
+    rcan: { enabled: false },
+    rrf: { enabled: false, url: null },
+    castor_hal: { enabled: false },
+  };
+  if (!gateYamlText || typeof gateYamlText !== "string") return result;
+
+  const lines = gateYamlText.split(/\r?\n/);
+  let inIntegrations = false;
+  let integrationsIndent = 0;
+  let activeKey = null;
+  let keyIndent = 0;
+
+  for (const rawLine of lines) {
+    const strippedComment = rawLine.replace(/#.*$/, "");
+    if (!strippedComment.trim()) continue;
+    const indent = strippedComment.search(/\S/);
+    const trimmed = strippedComment.trim();
+
+    if (!inIntegrations) {
+      if (indent === 0 && /^integrations\s*:/.test(trimmed)) {
+        inIntegrations = true;
+        integrationsIndent = indent;
+        activeKey = null;
+      }
+      continue;
+    }
+
+    if (indent <= integrationsIndent) {
+      inIntegrations = false;
+      activeKey = null;
+      continue;
+    }
+
+    const secMatch = trimmed.match(/^(robot_md_gateway|robot_md|rcan|rrf|castor_hal)\s*:\s*(.*)$/);
+    if (secMatch && (activeKey === null || indent <= keyIndent)) {
+      activeKey = secMatch[1];
+      keyIndent = indent;
+      const inlineVal = secMatch[2].trim();
+      if (inlineVal === "true" || inlineVal === "false") {
+        result[activeKey].enabled = parseYamlBool(inlineVal);
+      }
+      continue;
+    }
+
+    if (activeKey && indent > keyIndent) {
+      const kv = trimmed.match(/^([A-Za-z0-9_]+)\s*:\s*(.*)$/);
+      if (kv) {
+        const k = kv[1];
+        const v = kv[2].trim();
+        if (k === "enabled") {
+          result[activeKey].enabled = parseYamlBool(v);
+        } else if (k === "url" && activeKey === "rrf") {
+          result.rrf.url = parseYamlNullableString(v);
+        }
+      }
+    }
+  }
+
+  return result;
+}
+
+export function normalizeOptInConfig(optIn = {}) {
+  const src = optIn && typeof optIn === "object" ? optIn : {};
+  const rrfUrl = parseYamlNullableString(src.rrfUrl ?? src.rrf_url ?? null);
+  const rrfEnabled =
+    src.rrf !== undefined
+      ? Boolean(src.rrf)
+      : Boolean(rrfUrl);
+  const robotMdGateway = Boolean(src.robotMdGateway ?? src.robot_md_gateway ?? false);
+  const robotMd = Boolean(src.robotMd ?? src.robot_md ?? false);
+  const rcan = Boolean(src.rcan ?? false);
+  const castorHal = Boolean(src.castorHal ?? src.castor_hal ?? false);
+  return {
+    robotMdGateway,
+    robotMd,
+    rcan,
+    rrf: rrfEnabled,
+    rrfUrl: rrfEnabled ? rrfUrl : null,
+    castorHal,
+  };
+}
+
+/**
+ * Deterministic, strictly offline inspector of Graft Robotics' open-source spec core
+ * (`bounded-embodiment`, `ROBOT.md/1.1`, `graft-core`) and strictly opt-in layers
+ * (`robot-md-gateway`, `robot-md`, `rcan`, `rrf`, `castor-hal`).
+ *
+ * Makes ZERO network calls. All opt-in layers default to `enabled: false` unless
+ * explicitly enabled under `integrations:` in `gate.yaml`.
+ */
+export function readOssStackStatus(workspaceDir, { gatewayReachable = false } = {}) {
+  const absDir = path.resolve(workspaceDir || process.cwd());
+  const gateYaml = safeReadText(path.join(absDir, "gate.yaml"));
+  const integrations = parseGateIntegrations(gateYaml);
+
+  const gwBin = findLocalExecutableSync("robot-md-gateway") || hasUvToolInstalledSync("robot-md-gateway");
+  const rmdBin = findLocalExecutableSync("robot-md") || hasUvToolInstalledSync("robot-md");
+  const rcanBin = findLocalExecutableSync("rcan") || hasUvToolInstalledSync("rcan");
+  const castorBin =
+    findLocalExecutableSync("castor-hal") ||
+    findLocalExecutableSync("castor") ||
+    hasUvToolInstalledSync("castor-hal");
+
+  const hasRcanKeysFile =
+    fs.existsSync(path.join(absDir, ".well-known", "rcan-keys.json")) ||
+    fs.existsSync(path.join(absDir, "rcan-keys.json"));
+  let hasRrfKeys = false;
+  try {
+    const rrfDir = path.join(absDir, "keys", "rrf");
+    if (fs.existsSync(rrfDir) && fs.readdirSync(rrfDir).some((f) => f.endsWith(".pem") || f.endsWith(".json"))) {
+      hasRrfKeys = true;
+    }
+  } catch {
+    hasRrfKeys = false;
+  }
+
+  return {
+    schema: "graft.oss_stack/0.1",
+    offlineFirst: true,
+    core: {
+      bounded_embodiment: {
+        package: "bounded-embodiment",
+        spec: "graft.envelope/0.2",
+        canonical: "RFC8785-JCS",
+        signing: "Ed25519",
+        active: true,
+        offline: true,
+        description: "Envelope 0.2 spatial and limit bounds, RFC 8785 JCS canonicalization, and Ed25519 signing.",
+      },
+      robot_md: {
+        spec: "ROBOT.md/1.1",
+        version: "1.1",
+        active: true,
+        offline: true,
+        description: "Signed ROBOT.md v1.1 charter manifest with workspace bounds, keep-outs, and 0 PL/SIL safety boundary.",
+      },
+      graft_core: {
+        package: "graft-core",
+        spec: "graft.swept_path/0.2",
+        active: true,
+        offline: true,
+        description: "Deterministic Kay-Kajiya continuous swept-path collision and margin verifier (Rust/JS kernel parity).",
+      },
+    },
+    optIn: {
+      robot_md_gateway: {
+        id: "robot_md_gateway",
+        label: "robot-md-gateway (:8080)",
+        extra: "gateway",
+        enabled: Boolean(integrations.robot_md_gateway.enabled),
+        detected: Boolean(gwBin || gatewayReachable),
+        optInCmd: 'uv tool install "robot-gate[gateway]"',
+        description: "Optional local loopback (:8080) bearer enforcement and SPOC attestation gateway.",
+      },
+      robot_md: {
+        id: "robot_md",
+        label: "robot-md",
+        extra: "robot-md",
+        enabled: Boolean(integrations.robot_md.enabled),
+        detected: Boolean(rmdBin),
+        optInCmd: 'uv tool install "robot-gate[robot-md]"',
+        description: "Optional ROBOT.md CLI and schema authoring toolkit.",
+      },
+      rcan: {
+        id: "rcan",
+        label: "RCAN (rcan-keys.json)",
+        extra: "rcan",
+        enabled: Boolean(integrations.rcan.enabled),
+        detected: Boolean(rcanBin || hasRcanKeysFile),
+        optInCmd: 'uv tool install "robot-gate[rcan]"',
+        description: "Optional RCAN protocol and /.well-known/rcan-keys.json key-set verification.",
+      },
+      rrf: {
+        id: "rrf",
+        label: "RRF Key Resolver",
+        extra: null,
+        enabled: Boolean(integrations.rrf.enabled),
+        detected: Boolean(hasRrfKeys || integrations.rrf.url),
+        url: integrations.rrf.url || null,
+        optInCmd: "robot-gate init --rrf-url https://robotregistryfoundation.org",
+        description: "Optional Robot Registry Foundation (RRF) key-set resolver (offline local keys by default).",
+      },
+      castor_hal: {
+        id: "castor_hal",
+        label: "castor-hal",
+        extra: "hal",
+        enabled: Boolean(integrations.castor_hal.enabled),
+        detected: Boolean(castorBin),
+        optInCmd: 'uv tool install "robot-gate[hal]"',
+        description: "Optional Serial/CAN/ROS 2 hardware abstraction drivers for physical robots.",
+      },
+    },
+  };
+}
+
+/* -------------------------------------------------------------------------- */
 /*  Keypair, Signature, and Hash-Chain Verification                           */
 /* -------------------------------------------------------------------------- */
 
@@ -494,7 +747,9 @@ export function signRobotMdContent(bodyWithoutFooter, privateKeyPem, kid) {
   const normalizedBody = bodyWithoutFooter.endsWith("\n")
     ? bodyWithoutFooter
     : `${bodyWithoutFooter}\n`;
-  const sig = signEd25519(Buffer.from(normalizedBody, "utf8"), privateKeyPem);
+  // Emit standard base64 so both Python robot-gate (ROBOT-MD-SIG regex [A-Za-z0-9+/=]+)
+  // and JS/Node verifiers (decodeSig / verifyEd25519) decode cleanly.
+  const sig = crypto.sign(null, Buffer.from(normalizedBody, "utf8"), privateKeyPem).toString("base64");
   return `${normalizedBody}<!-- ROBOT-MD-SIG kid=${kid} sig=${sig} -->\n`;
 }
 
@@ -543,10 +798,42 @@ export function verifyEnvelopeSignature(envelopeObj, publicKeyPem) {
     return { signed: false, valid: false, kid: null, sha256: null };
   }
   const { signature, ...unsigned } = envelopeObj;
-  const canonical = canonicalizeJcs(unsigned);
+  let canonical;
+  try {
+    canonical = canonicalizeJcs(unsigned);
+  } catch {
+    return { signed: false, valid: false, kid: null, sha256: null };
+  }
   const computedSha = sha256Hex(canonical);
-  const shaOk = !signature.sha256 || signature.sha256 === computedSha;
   const pems = normalizePublicKeyList(publicKeyPem);
+
+  // Support bounded-embodiment Envelope 0.2 signature list format: [{ alg, kid, sig }]
+  if (Array.isArray(signature)) {
+    if (signature.length === 0) {
+      return { signed: false, valid: false, kid: null, sha256: computedSha };
+    }
+    let ed25519Valid = false;
+    let firstKid = null;
+    for (const entry of signature) {
+      if (!entry || typeof entry !== "object" || typeof entry.sig !== "string") {
+        return { signed: false, valid: false, kid: firstKid, sha256: computedSha };
+      }
+      if (!firstKid && entry.kid) firstKid = entry.kid;
+      if (entry.alg === "Ed25519") {
+        const ok = pems.some((pem) => verifyCanonicalObject(unsigned, entry.sig, pem));
+        if (!ok) return { signed: false, valid: false, kid: entry.kid || firstKid, sha256: computedSha };
+        ed25519Valid = true;
+      }
+    }
+    return {
+      signed: ed25519Valid,
+      valid: ed25519Valid,
+      kid: firstKid,
+      sha256: computedSha,
+    };
+  }
+
+  const shaOk = !signature.sha256 || signature.sha256 === computedSha;
   const sigOk = pems.some((pem) => verifyCanonicalObject(unsigned, signature.sig, pem));
   const valid = Boolean(shaOk && sigOk);
   return {
@@ -685,7 +972,10 @@ export function appendAuditEntry(workspaceDir, event, details = {}, actor = "gra
   const auditPath = path.join(workspaceDir, ".robot-gate", "audit_log.jsonl");
   const chain = verifyAuditChain(auditPath);
 
-  if (chain.count > 0 && chain.format === "python") {
+  // Use canonical Python/bounded-embodiment RFC 8785 JCS SHA-256 format (`prev_hash` / `hash`)
+  // for all new and Python-format ledgers so `robot-gate verify` and `robot-gate verify-audit`
+  // verify byte-identically across JS and Python. Preserve legacy JS format only if already present.
+  if (chain.count === 0 || chain.format === "python") {
     const decision =
       details && typeof details.decision === "string"
         ? details.decision
@@ -700,7 +990,7 @@ export function appendAuditEntry(workspaceDir, event, details = {}, actor = "gra
       prev_hash: chain.lastHash,
       details: { actor, ...(details && typeof details === "object" ? details : {}) },
     };
-    const hash = `sha256:${sha256Hex(canonicalizeJcs(payload))}`;
+    const hash = sha256Hex(canonicalizeJcs(payload));
     const fullEntry = { ...payload, hash };
     ensureDir(path.dirname(auditPath));
     fs.appendFileSync(auditPath, canonicalizeJcs(fullEntry) + "\n", "utf8");
@@ -766,13 +1056,13 @@ export function renderRobotMdBody({
       : keepOuts
           .map(
             (k) =>
-              `  - id: ${yamlStr(k.id)}\n    min_m: ${fmtVec(k.min_m)}\n    max_m: ${fmtVec(k.max_m)}`,
+              `  - name: ${yamlStr(k.id)}\n    id: ${yamlStr(k.id)}\n    min: ${fmtVec(k.min_m)}\n    max: ${fmtVec(k.max_m)}\n    min_m: ${fmtVec(k.min_m)}\n    max_m: ${fmtVec(k.max_m)}`,
           )
           .join("\n");
 
   const keepOutTable =
     keepOuts.length === 0
-      ? "| _(none)_ | — | — |"
+      ? "| _(none)_ | - | - |"
       : keepOuts
           .map((k) => `| \`${k.id}\` | \`${fmtVec(k.min_m)}\` | \`${fmtVec(k.max_m)}\` |`)
           .join("\n");
@@ -783,6 +1073,7 @@ export function renderRobotMdBody({
 schema_version: "1.1"
 organization: ${yamlStr(organization)}
 cell_name: ${yamlStr(cellName)}
+robot_name: ${yamlStr(cellName)}
 robot_id: ${yamlStr(cellName.toLowerCase().replace(/[^a-z0-9_-]+/g, "-"))}
 preset: ${yamlStr(presetId)}
 embodiment: ${yamlStr(presetObj.embodiment)}
@@ -802,6 +1093,10 @@ workspace_box_m:
   z: [${wsMin[2]}, ${wsMax[2]}]
 exclusion_boxes_m:
 ${keepOutYaml}
+max_tcp_velocity_mps: ${limits.maxVelocityMps}
+max_contact_force_n: ${limits.maxForceN}
+min_bus_voltage_v: ${presetObj.busVoltageMinV ?? 10.8}
+max_temp_c: ${presetObj.maxTempC ?? 58.0}
 limits:
   max_tcp_velocity_mps: ${limits.maxVelocityMps}
   max_contact_force_n: ${limits.maxForceN}
@@ -811,7 +1106,7 @@ allowed_tools:
 ${toolsYaml}
 ---
 
-# ${cellName} — ROBOT.md Charter v1.1
+# ${cellName} - ROBOT.md Charter v1.1
 
 > **Hardware Safety Boundary (0 PL/SIL Credit):** ${SAFETY_NOTICE}
 
@@ -894,22 +1189,40 @@ export function buildSignedEnvelopeObject({
   };
 }
 
-export function renderGateYaml({ cellName, presetId }) {
+export function renderGateYaml({ cellName, presetId, kid = null, optIn = {} }) {
+  const normOptIn = normalizeOptInConfig(optIn);
+  const rrfUrlYaml = normOptIn.rrfUrl ? yamlStr(normOptIn.rrfUrl) : "null";
   return `# Graft Robotics Gate Configuration (v0.6.1)
 schema: "graft.gate/0.2"
 cell_name: ${yamlStr(cellName)}
 preset: ${yamlStr(presetId)}
+manifest_path: "./ROBOT.md"
 charter_path: "./ROBOT.md"
 envelope_path: "./.robot-gate/envelope.json"
 trust_ladder_path: "./.robot-gate/trust_ladder.json"
+audit_path: "./.robot-gate/audit_log.jsonl"
 audit_log_path: "./.robot-gate/audit_log.jsonl"
 receipt_path: "./.robot-gate/gate_receipt.json"
-hardware_safety_boundary_path: "./hardware_safety_boundary.json"
+public_key_path: "./.robot-gate/keys/robot_gate.pub.pem"
+private_key_path: "./.robot-gate/keys/robot_gate.key.pem"
+${kid ? `signing_kid: ${yamlStr(kid)}\n` : ""}hardware_safety_boundary_path: "./hardware_safety_boundary.json"
 starting_trust_level: "L0_OBSERVE"
 fail_closed: true
 require_envelope_signature: true
 require_charter_signature: true
 require_motion_precheck: true
+integrations:
+  robot_md_gateway:
+    enabled: ${normOptIn.robotMdGateway}
+  robot_md:
+    enabled: ${normOptIn.robotMd}
+  rcan:
+    enabled: ${normOptIn.rcan}
+  rrf:
+    enabled: ${normOptIn.rrf}
+    url: ${rrfUrlYaml}
+  castor_hal:
+    enabled: ${normOptIn.castorHal}
 gateway:
   host: "127.0.0.1"
   port: 8080
@@ -987,7 +1300,7 @@ function buildHardwareSafetyBoundary({ cellName, presetId }) {
 
 function renderBearersYaml({ cellName, tokenHex, tokenSha256 }) {
   return `# Graft Robotics Gateway Bearers (chmod 0600, loopback-only)
-# Starting bearer is strictly L0_OBSERVE (read-only / shadow-check / stop only — NO actuate scope).
+# Starting bearer is strictly L0_OBSERVE (read-only / shadow-check / stop only; NO actuate scope).
 bind_constraint: "127.0.0.1"
 cell_name: ${yamlStr(cellName)}
 bearers:
@@ -1293,6 +1606,7 @@ export function scaffoldCell({
   preset = "demo-arm",
   cellName,
   organization = "Graft Robotics Lab",
+  optIn = {},
 } = {}) {
   if (!workspaceDir) {
     throw new Error("workspaceDir is required for scaffoldCell");
@@ -1357,8 +1671,8 @@ export function scaffoldCell({
   writeAtomic(rootEnvelopePath, envelopeJsonText, 0o644);
   writeAtomic(dotEnvelopePath, envelopeJsonText, 0o644);
 
-  // 3. gate.yaml
-  const gateYamlText = renderGateYaml({ cellName: resolvedCellName, presetId });
+  // 3. gate.yaml (all opt-in integrations default to enabled: false unless explicitly opted in)
+  const gateYamlText = renderGateYaml({ cellName: resolvedCellName, presetId, kid: kp.kid, optIn });
   const gateYamlPath = path.join(absDir, "gate.yaml");
   writeAtomic(gateYamlPath, gateYamlText, 0o644);
 
@@ -1447,6 +1761,8 @@ export function scaffoldCell({
     "cell-scaffolder",
   );
 
+  const ossStack = readOssStackStatus(absDir);
+
   return {
     ok: true,
     workspaceDir: absDir,
@@ -1458,6 +1774,7 @@ export function scaffoldCell({
     envelopeSha256: signedEnvelope.signature.sha256,
     receipt: signedReceipt,
     auditEntry,
+    ossStack,
     files: [
       "ROBOT.md",
       "envelope.json",
@@ -1475,6 +1792,8 @@ export function scaffoldCell({
     ],
   };
 }
+
+export const scaffoldRobotCell = scaffoldCell;
 
 /* -------------------------------------------------------------------------- */
 /*  Public API: updateBoundsAndResign                                         */
@@ -1854,8 +2173,6 @@ export function loadCellState(workspaceDir, fallbackDataDir) {
     configuredManifestRel && configuredManifestRel !== "null" && configuredManifestRel !== "~"
       ? path.resolve(absDir, configuredManifestRel)
       : path.join(absDir, "ROBOT.md");
-  const dotEnvPath = path.join(absDir, ".robot-gate", "envelope.json");
-  const rootEnvPath = path.join(absDir, "envelope.json");
   const trustPath = path.join(absDir, ".robot-gate", "trust_ladder.json");
   const configuredReceiptRel = extractYamlScalar(gateYamlDisk, "receipt_path");
   const receiptPath =
@@ -1869,8 +2186,43 @@ export function loadCellState(workspaceDir, fallbackDataDir) {
       : path.join(absDir, ".robot-gate", "audit_log.jsonl");
 
   const robotMdDisk = safeReadText(robotMdPath) || safeReadText(path.join(absDir, "ROBOT.md"));
-  const envDisk = safeReadJson(dotEnvPath) || safeReadJson(rootEnvPath);
-  const envDiskText = safeReadText(dotEnvPath) || safeReadText(rootEnvPath);
+  const configuredEnvRel = extractYamlScalar(gateYamlDisk, "envelope_path");
+  const configuredEnvPath =
+    configuredEnvRel && configuredEnvRel !== "null" && configuredEnvRel !== "~"
+      ? path.resolve(absDir, configuredEnvRel)
+      : null;
+  const dotEnvPath = path.join(absDir, ".robot-gate", "envelope.json");
+  const rootEnvPath = path.join(absDir, "envelope.json");
+
+  // Collect every distinct existing envelope file to prevent split-brain tamper bypasses
+  const envCandidatePaths = [];
+  for (const p of [configuredEnvPath, dotEnvPath, rootEnvPath]) {
+    if (!p) continue;
+    const norm = path.resolve(p);
+    if (!envCandidatePaths.includes(norm) && fs.existsSync(norm)) {
+      envCandidatePaths.push(norm);
+    }
+  }
+  const existingEnvelopes = envCandidatePaths.map((p) => {
+    const text = safeReadText(p);
+    let json = null;
+    if (text !== null) {
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          json = parsed;
+        }
+      } catch {
+        json = null;
+      }
+    }
+    return { path: p, text, json };
+  });
+
+  const primaryEnvEntry =
+    existingEnvelopes.find((e) => e.json !== null) || existingEnvelopes[0] || null;
+  const envDisk = primaryEnvEntry?.json || null;
+  const envDiskText = primaryEnvEntry?.text || null;
   const footerMatch = robotMdDisk ? SIG_FOOTER_RE.exec(robotMdDisk) : null;
   const resolvedPubKeys = resolveCellPublicKeys(absDir, {
     gateYamlText: gateYamlDisk,
@@ -1879,7 +2231,7 @@ export function loadCellState(workspaceDir, fallbackDataDir) {
   const pubKeyPems = resolvedPubKeys.map((k) => k.pem);
   const primaryPubKeyPem = pubKeyPems[0] || null;
 
-  const initialized = Boolean(robotMdDisk || envDisk);
+  const initialized = Boolean(robotMdDisk || existingEnvelopes.length > 0);
 
   /* --- Uninitialized: Demo-Ready CellState (works in 0 seconds!) --- */
   if (!initialized) {
@@ -1987,6 +2339,7 @@ export function loadCellState(workspaceDir, fallbackDataDir) {
       receipts: Array.isArray(runtime.receipts) ? runtime.receipts : [],
       auditChainValid: true,
       lastProposal: runtime.lastProposal || null,
+      ossStack: readOssStackStatus(absDir, { gatewayReachable: Boolean(hardware.gatewayReachable) }),
       bench: buildBenchInfo(absDir, presetId, cellUrl),
     };
   }
@@ -2062,19 +2415,45 @@ export function loadCellState(workspaceDir, fallbackDataDir) {
     ),
   };
 
-  // Verify ROBOT.md & envelope.json Ed25519 signatures (honoring gate.yaml public_key_path + fallbacks)
+  // Verify ROBOT.md & ALL existing envelope.json files (fail closed on tamper or split-brain divergence)
   const robotSig = robotMdDisk
     ? verifyRobotMdSignature(robotMdDisk, pubKeyPems)
     : { signed: true, valid: true, kid: null, sha256: null };
-  const envHasSignature = Boolean(envDisk && envDisk.signature);
-  const isGraftSignedEnvelopeSchema = Boolean(envDisk && envDisk.schema === "graft.envelope/0.2");
-  const requireEnvSig = Boolean(envHasSignature || isGraftSignedEnvelopeSchema || !robotMdDisk);
-  const envSig = envDisk
-    ? verifyEnvelopeSignature(envDisk, pubKeyPems)
-    : { signed: true, valid: true, kid: null, sha256: null };
+
+  let envSig = { signed: true, valid: true, kid: null, sha256: null };
+  let allEnvelopesValid = true;
+  if (existingEnvelopes.length > 0) {
+    let refUnsignedCanonical = null;
+    for (let i = 0; i < existingEnvelopes.length; i++) {
+      const entry = existingEnvelopes[i];
+      if (!entry.json) {
+        allEnvelopesValid = false;
+        continue;
+      }
+      const hasSig = Boolean(entry.json.signature);
+      const isGraftSigned = Boolean(entry.json.schema === "graft.envelope/0.2");
+      const reqSig = Boolean(hasSig || isGraftSigned || !robotMdDisk);
+      const sigRes = verifyEnvelopeSignature(entry.json, pubKeyPems);
+      if (i === 0) envSig = sigRes;
+      if (reqSig && !sigRes.valid) {
+        allEnvelopesValid = false;
+      }
+      try {
+        const { signature: _ignoredSig, ...unsignedBody } = entry.json;
+        const canon = canonicalizeJcs(unsignedBody);
+        if (refUnsignedCanonical === null) {
+          refUnsignedCanonical = canon;
+        } else if (canon !== refUnsignedCanonical) {
+          allEnvelopesValid = false;
+        }
+      } catch {
+        allEnvelopesValid = false;
+      }
+    }
+  }
 
   const charterSigned = Boolean(
-    (robotMdDisk ? robotSig.valid : true) && (requireEnvSig ? envSig.valid : true),
+    (robotMdDisk ? robotSig.valid : true) && allEnvelopesValid,
   );
   const kid = robotSig.kid || envSig.kid || (primaryPubKeyPem ? deriveKidFromPublicKey(primaryPubKeyPem) : null);
 
@@ -2174,6 +2553,7 @@ export function loadCellState(workspaceDir, fallbackDataDir) {
     receipts,
     auditChainValid: auditResult.valid,
     lastProposal: runtime.lastProposal || null,
+    ossStack: readOssStackStatus(absDir, { gatewayReachable: Boolean(hardware.gatewayReachable) }),
     bench: buildBenchInfo(absDir, presetId, cellUrl),
   };
 }

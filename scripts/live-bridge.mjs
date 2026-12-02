@@ -1,12 +1,13 @@
 /**
- * Graft Robotics Live HTTP Bridge — Zero-Dependency Node.js ESM (>=20)
+ * Graft Robotics Live HTTP Bridge - Zero-Dependency Node.js ESM (>=20)
  *
  * Connects the Workbench MCP server to:
  * - `robot-gate serve` (default http://127.0.0.1:8785) for live Bob / SO-ARM101
  *   health, STS3215 servo telemetry, V4L2 camera JPEG frames, named poses,
  *   gripper control, arm/disarm, software hold/release, trust ladder, and plans.
- * - `robot-md-gateway` (default http://127.0.0.1:8080) via `GET /healthz`
- *   (with `/health` and `/` fallback) and `POST /dispatch`.
+ * - Optional opt-in `robot-md-gateway` (default http://127.0.0.1:8080) via passive
+ *   `GET /healthz` (with `/health` and `/` fallback) and `POST /dispatch` when running.
+ *   Gateway probing is strictly passive and never errors or blocks when not installed.
  *
  * Uses built-in `fetch` + `AbortSignal.timeout` with strict short timeouts
  * (`500ms` health probes, `1800ms` operational calls) and NEVER throws
@@ -394,17 +395,20 @@ export function createLiveBridge({
   }
 
   async function probeGateway() {
+    // Strictly passive, opt-in loopback probe (never errors or blocks when gateway is not installed).
     // Keep /healthz FIRST for validate-plugin.mjs mock & legacy dispatcher compatibility,
     // then probe real robot-md-gateway status/health/OpenAPI routes on 401/403/404/405.
     const paths = ["/healthz", "/v1/status", "/health", "/status", "/openapi.json", "/"];
     let last = {
       ok: false,
       reachable: false,
+      optIn: true,
+      passive: true,
       status: 0,
       latencyMs: null,
       data: null,
       endpoint: null,
-      error: "Gateway unreachable",
+      error: null,
     };
 
     for (const p of paths) {
@@ -412,9 +416,10 @@ export function createLiveBridge({
         method: "GET",
         timeoutMs: healthTimeoutMs,
       });
-      last = { ...res, endpoint: p };
+      last = { ...res, optIn: true, passive: true, endpoint: p };
       if (!res.reachable) {
-        // Host/port unreachable or timed out — do not repeat timeouts across fallback paths
+        // Host/port unreachable or timed out: opt-in gateway is not running, do not repeat timeouts
+        last.error = null;
         break;
       }
       if (res.ok) {
@@ -552,6 +557,9 @@ export function createLiveBridge({
       activeCellDir,
       activeEmbodiment,
       gatewayReachable,
+      gatewayOptIn: true,
+      gatewayPassive: true,
+      gatewayStatus: gatewayReachable ? "active" : "opt_in_offline",
       gatewayLatencyMs: gatewayReachable ? gwRes.latencyMs : null,
       gatewayHealth: gatewayReachable ? gwRes.data : null,
       gatewayEndpoint: gatewayReachable ? (gwRes.endpoint || null) : null,
@@ -884,12 +892,13 @@ export function createLiveBridge({
           ? String(bearerToken).trim()
           : null;
     const headers = token ? { Authorization: `Bearer ${token}` } : {};
-    return requestJson(resolvedGatewayUrl, "/dispatch", {
+    const res = await requestJson(resolvedGatewayUrl, "/dispatch", {
       method: "POST",
       body: payload && typeof payload === "object" ? payload : {},
       headers,
       timeoutMs: callTimeoutMs,
     });
+    return { ...res, optIn: true };
   }
 
   return {

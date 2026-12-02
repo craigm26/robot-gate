@@ -87,6 +87,7 @@ from .manifest import (
     verify_manifest_signature,
 )
 from .onboard import build_end_effector_dict
+from .oss_stack import inspect_oss_stack
 from .ros2_adapter import generate_ros2_launch_bundle
 from .server import RobotGateRuntime
 from .telemetry import StaticBaselineProvider
@@ -1602,16 +1603,22 @@ class RobotGateMCPServer:
 
         if name == "robot_get_status":
             st = self.runtime.status()
+            gate_present = (self.root / "gate.yaml").is_file()
+            oss_stack = inspect_oss_stack(
+                self.root,
+                config=self.config if gate_present else None,
+            )
             if not self._manifest_exists():
                 return {
                     **st,
                     "initialized": False,
                     "manifest_present": False,
                     "envelope_present": (self.root / self.config.envelope_path).is_file(),
-                    "gate_config_present": (self.root / "gate.yaml").is_file(),
+                    "gate_config_present": gate_present,
                     "trust_tier": "L0_OBSERVE",
                     "zero_pl_sil_credit": True,
                     "embodiment": None,
+                    "oss_stack": oss_stack,
                     "next_step": UNINITIALIZED_NEXT_STEP,
                 }
             emb = load_manifest(self.root / self.config.manifest_path).get_embodiment(
@@ -1622,7 +1629,8 @@ class RobotGateMCPServer:
                 "initialized": True,
                 "manifest_present": True,
                 "envelope_present": (self.root / self.config.envelope_path).is_file(),
-                "gate_config_present": (self.root / "gate.yaml").is_file(),
+                "gate_config_present": gate_present,
+                "oss_stack": oss_stack,
                 "embodiment": {
                     "name": emb.name,
                     "dof": emb.dof,

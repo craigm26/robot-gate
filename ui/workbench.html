@@ -1977,6 +1977,157 @@
     font-family: var(--font-mono);
   }
 
+  /* Open-Source Stack Lineage Card (Charter) & Strictly Opt-In Provisioning Bar (Bench) */
+  .oss-core-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 6px;
+    margin-bottom: 10px;
+  }
+
+  .oss-core-chip {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 7px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--c-allow-bg);
+    border: 1px solid var(--c-allow-bd);
+  }
+
+  .oss-core-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .oss-core-name {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .oss-core-sub {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-secondary);
+  }
+
+  .oss-optin-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .oss-optin-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .oss-optin-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .oss-optin-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .oss-optin-name {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .oss-optin-desc {
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .oss-optin-cmd {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .oss-optin-code {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-secondary);
+    background: var(--canvas-bg);
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    padding: 2px 6px;
+    max-width: 310px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .optin-provision-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    padding: 7px 10px;
+    margin-bottom: 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    font-size: 11px;
+  }
+
+  .optin-core-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: var(--c-allow-bg);
+    border: 1px solid var(--c-allow-bd);
+    color: var(--c-allow);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+  }
+
+  .optin-check-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    user-select: none;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+  }
+
+  .optin-check-pill input[type="checkbox"] {
+    accent-color: var(--c-l0);
+    cursor: pointer;
+  }
+
+  .optin-check-pill:hover {
+    color: var(--text-primary);
+  }
+
   /* ==================== TAB 4: RECEIPTS ==================== */
   .receipt-list {
     display: flex;
@@ -3032,7 +3183,7 @@
           </div>
           <div class="card-body">
             <div style="font-size:11.5px;color:var(--text-secondary);margin-bottom:10px">
-              Generates and Ed25519-signs ROBOT.md v1.1, envelope.json, gate.yaml, hardware_safety_boundary.json, and gateway configs.
+              Generates and Ed25519-signs ROBOT.md/1.1, bounded-embodiment Envelope 0.2 (envelope.json), gate.yaml (all opt-in integrations off by default), and hardware_safety_boundary.json.
             </div>
 
             <div class="nav-tabs" id="charterPresetFilter" style="margin-bottom:8px;flex-wrap:wrap">
@@ -3054,6 +3205,24 @@
             </button>
             <div class="mono" id="scaffoldHereStatus" style="margin-top:8px;font-size:11px;color:var(--text-secondary)"></div>
           </div>
+        </div>
+      </div>
+
+      <!-- Open-Source Stack Lineage (Core Specs + Strictly Opt-In Layers) -->
+      <div class="card" id="charterOssStackCard" style="margin-top:10px">
+        <div class="card-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="card-title">Open-Source Stack Lineage</span>
+            <span class="badge allow" id="ossCoreBadge">Core Active · Offline</span>
+            <span class="badge l0" id="ossOptInSummaryBadge">0 / 5 Opt-In Active</span>
+          </div>
+          <span class="mono" style="font-size:10.5px;color:var(--text-muted)">Offline local keys by default · 0 forced extras</span>
+        </div>
+        <div class="card-body">
+          <div class="mono" style="font-size:10.5px;color:var(--text-muted);text-transform:uppercase;margin-bottom:6px">Core Open-Source Specs (Active, Offline)</div>
+          <div class="oss-core-grid" id="ossCoreGrid"></div>
+          <div class="mono" style="font-size:10.5px;color:var(--text-muted);text-transform:uppercase;margin-bottom:6px">Strictly Opt-In Layers (Off by Default)</div>
+          <div class="oss-optin-list" id="ossOptInList"></div>
         </div>
       </div>
 
@@ -3215,13 +3384,32 @@
         </div>
         <div class="card-body">
           <p style="font-size:12px;color:var(--text-secondary);margin-bottom:8px">
-            Any device that can accept LLM/agentic harness commands counts as a robot node (including a laptop with a webcam, workstation, Raspberry Pi, Jetson, or arm controller). Scan LAN, Tailscale, mDNS, and <span class="mono">~/.ssh/config</span>, probe read-only for cameras/hardware and installed packages, then provision <span class="mono">robot-md-gateway</span>, <span class="mono">robot-gate</span>, and Antigravity (<span class="mono">agy</span>) starting in <span class="mono">L0_OBSERVE</span>.
+            Any device that can accept LLM/agentic harness commands counts as a robot node (including a laptop with a webcam, workstation, Raspberry Pi, Jetson, or arm controller). Scan LAN, Tailscale, mDNS, and <span class="mono">~/.ssh/config</span>, probe read-only for cameras/hardware and installed packages, then provision core <span class="mono">robot-gate[server]</span> (<span class="mono">bounded-embodiment</span>) and Antigravity (<span class="mono">agy</span>) starting in <span class="mono">L0_OBSERVE</span>. Optional ecosystem layers stay strictly opt-in below.
           </p>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
             <input class="input mono" id="sshCustomTarget" type="text" placeholder="user@host-or-ip (e.g. operator@laptop.local or 192.168.1.50)" style="flex:1;min-width:240px">
             <button type="button" class="btn btn-sm" id="btnProbeCustomSsh">Probe SSH</button>
             <button type="button" class="btn btn-sm btn-accent" id="btnOpenCustomSsh">Open SSH IDE</button>
-            <button type="button" class="btn btn-sm" id="btnBootstrapCustomSsh">Copy Robot-MD Setup</button>
+            <button type="button" class="btn btn-sm" id="btnBootstrapCustomSsh">Copy Setup Cmd</button>
+          </div>
+          <div class="optin-provision-bar" id="sshOptInBar" aria-label="Strictly Opt-In Provisioning Layers">
+            <span class="optin-core-pill">✓ Core (always on): robot-gate[server] + bounded-embodiment</span>
+            <label class="optin-check-pill" title="Optional :8080 loopback bearer-token and SPOC enforcement gateway">
+              <input type="checkbox" id="optInGateway">
+              <span>robot-md + robot-md-gateway (:8080)</span>
+            </label>
+            <label class="optin-check-pill" title="Optional RCAN signer key-set (/.well-known/rcan-keys.json)">
+              <input type="checkbox" id="optInRcan">
+              <span>RCAN key-set (rcan)</span>
+            </label>
+            <label class="optin-check-pill" title="Optional Robot Registry Foundation key resolver">
+              <input type="checkbox" id="optInRrf">
+              <span>RRF key resolver</span>
+            </label>
+            <label class="optin-check-pill" title="Optional Serial/CAN/ROS 2 hardware abstraction layer">
+              <input type="checkbox" id="optInHal">
+              <span>castor-hal (Serial/CAN/ROS 2)</span>
+            </label>
           </div>
           <div id="sshProbeBanner" style="display:none;margin-bottom:10px;padding:8px 10px;border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--bg-elevated);font-size:11.5px"></div>
           <div class="table-scroll">
@@ -4145,6 +4333,71 @@
     charterDoc: "robot_md",
     charterPresetSel: "so-arm101",
     charterPresetCat: "all",
+    ossStack: {
+      core: {
+        bounded_embodiment: {
+          package: "bounded-embodiment",
+          spec: "graft.envelope/0.2",
+          canonical: "RFC8785-JCS",
+          signing: "Ed25519",
+          version: null,
+          active: true
+        },
+        robot_md: {
+          spec: "ROBOT.md/1.1",
+          active: true
+        },
+        graft_core: {
+          package: "graft-core",
+          version: null,
+          active: true,
+          rust_kernel_active: false
+        }
+      },
+      optIn: {
+        robot_md_gateway: {
+          enabled: false,
+          detected: false,
+          installed: false,
+          version: null,
+          optInCmd: 'uv tool install "robot-gate[gateway]"',
+          description: "Optional :8080 loopback bearer-token and SPOC enforcement gateway"
+        },
+        robot_md: {
+          enabled: false,
+          detected: false,
+          installed: false,
+          version: null,
+          optInCmd: 'uv tool install "robot-gate[robot-md]"',
+          description: "Optional ROBOT.md CLI toolchain and gateway bundle"
+        },
+        rcan: {
+          enabled: false,
+          detected: false,
+          installed: false,
+          version: null,
+          optInCmd: 'uv tool install "robot-gate[rcan]"',
+          description: "Optional RCAN signer key-set (/.well-known/rcan-keys.json)"
+        },
+        rrf: {
+          enabled: false,
+          detected: false,
+          installed: false,
+          version: null,
+          url: null,
+          optInCmd: "robot-gate init --rrf-url https://robotregistryfoundation.org",
+          description: "Optional Robot Registry Foundation key resolver (offline local keys by default)"
+        },
+        castor_hal: {
+          enabled: false,
+          detected: false,
+          installed: false,
+          version: null,
+          optInCmd: 'uv tool install "robot-gate[hal]"',
+          description: "Optional Serial/CAN/ROS 2 hardware abstraction layer"
+        }
+      }
+    },
     receiptFilter: "ALL",
     receipts: [],
     selectedPromoTier: "L0_OBSERVE",
@@ -6580,7 +6833,7 @@
     ].join("\n");
 
     const envJson = JSON.stringify({
-      schema: "graft.envelope/v1",
+      schema: "graft.envelope/0.2",
       cell_id: state.cellName,
       units: "metres",
       workspace: state.bounds.workspace,
@@ -6607,7 +6860,19 @@
       "  allow_software_estop_clear: false",
       "signing:",
       "  algorithm: Ed25519",
-      "  kid: " + state.charterKid
+      "  kid: " + state.charterKid,
+      "integrations:",
+      "  robot_md_gateway:",
+      "    enabled: false",
+      "  robot_md:",
+      "    enabled: false",
+      "  rcan:",
+      "    enabled: false",
+      "  rrf:",
+      "    enabled: false",
+      "    url: null",
+      "  castor_hal:",
+      "    enabled: false"
     ].join("\n");
 
     return {
@@ -6641,6 +6906,112 @@
         renderCharter();
       });
       pGrid.appendChild(btn);
+    }
+    renderOssStackLineage();
+  }
+
+  function renderOssStackLineage() {
+    const coreGrid = document.getElementById("ossCoreGrid");
+    const optList = document.getElementById("ossOptInList");
+    const sumBadge = document.getElementById("ossOptInSummaryBadge");
+    if (!coreGrid || !optList) return;
+
+    const stack = state.ossStack || {};
+    const core = stack.core || {};
+    const be = core.bounded_embodiment || {};
+    const rmd = core.robot_md || {};
+    const gc = core.graft_core || {};
+
+    const beSpec = be.spec || "graft.envelope/0.2";
+    const beDetail = "Envelope 0.2 + " + (be.canonical || "JCS") + " + " + (be.signing || "Ed25519") + (be.version ? (" · v" + be.version) : "");
+    const rmdSpec = rmd.spec || (core.robot_md_spec ? ("ROBOT.md/" + core.robot_md_spec) : "ROBOT.md/1.1");
+    const gcActive = Boolean(gc.rust_kernel_active || gc.rustKernelActive);
+    const gcDetail = gcActive
+      ? ("Rust kernel active" + (gc.version ? (" · v" + gc.version) : ""))
+      : ("Deterministic kernel" + (gc.version ? (" · v" + gc.version) : " · Offline fallback"));
+
+    const coreCards = [
+      { name: "bounded-embodiment", spec: beSpec, sub: beDetail, badge: "ACTIVE" },
+      { name: rmdSpec, spec: "Ed25519 charter", sub: "Signed workspace & operator boundary", badge: "ACTIVE" },
+      { name: "graft-core", spec: "Swept-AABB kernel", sub: gcDetail, badge: "ACTIVE" }
+    ];
+
+    coreGrid.innerHTML = coreCards.map((c) =>
+      '<div class="oss-core-chip">' +
+        '<div class="oss-core-top">' +
+          '<span class="oss-core-name">' + escapeHtml(c.name) + '</span>' +
+          '<span class="badge allow">' + escapeHtml(c.badge) + '</span>' +
+        '</div>' +
+        '<div class="oss-core-sub">' + escapeHtml(c.sub) + '</div>' +
+      '</div>'
+    ).join("");
+
+    const optMap = stack.optIn || stack.opt_in || {};
+    const optDefs = [
+      {
+        key: "robot_md_gateway",
+        label: "robot-md-gateway (:8080)",
+        fallbackCmd: 'uv tool install "robot-gate[gateway]"',
+        fallbackDesc: "Optional :8080 loopback bearer-token and SPOC enforcement gateway"
+      },
+      {
+        key: "robot_md",
+        label: "robot-md",
+        fallbackCmd: 'uv tool install "robot-gate[robot-md]"',
+        fallbackDesc: "Optional ROBOT.md CLI toolchain and gateway bundle"
+      },
+      {
+        key: "rcan",
+        label: "RCAN (rcan-keys.json)",
+        fallbackCmd: 'uv tool install "robot-gate[rcan]"',
+        fallbackDesc: "Optional RCAN signer key-set (/.well-known/rcan-keys.json)"
+      },
+      {
+        key: "rrf",
+        label: "RRF Key Resolver",
+        fallbackCmd: "robot-gate init --rrf-url https://robotregistryfoundation.org",
+        fallbackDesc: "Optional Robot Registry Foundation key resolver (offline local keys by default)"
+      },
+      {
+        key: "castor_hal",
+        label: "castor-hal",
+        fallbackCmd: 'uv tool install "robot-gate[hal]"',
+        fallbackDesc: "Optional Serial/CAN/ROS 2 hardware abstraction layer"
+      }
+    ];
+
+    let activeCount = 0;
+    optList.innerHTML = optDefs.map((def) => {
+      const item = optMap[def.key] || {};
+      const isEnabled = Boolean(item.enabled);
+      const isDetected = Boolean(item.detected || item.installed);
+      if (isEnabled) activeCount += 1;
+      const statusText = isEnabled ? "ACTIVE" : (isDetected ? "INSTALLED" : "OPT-IN · OFF");
+      const statusCls = isEnabled ? "allow" : (isDetected ? "l0" : "");
+      const cmd = item.optInCmd || item.opt_in_install || def.fallbackCmd;
+      const desc = item.description || item.purpose || def.fallbackDesc;
+      const verTag = item.version ? (' <span class="mono" style="font-size:10px;color:var(--text-muted)">v' + escapeHtml(item.version) + '</span>') : "";
+      const urlTag = (def.key === "rrf" && item.url) ? (' <span class="mono" style="font-size:10px;color:var(--c-l0)">(' + escapeHtml(item.url) + ')</span>') : "";
+      return '<div class="oss-optin-row">' +
+        '<div class="oss-optin-info">' +
+          '<div class="oss-optin-head">' +
+            '<span class="oss-optin-name">' + escapeHtml(def.label) + '</span>' +
+            '<span class="badge ' + statusCls + '">' + escapeHtml(statusText) + '</span>' +
+            verTag +
+            urlTag +
+          '</div>' +
+          '<div class="oss-optin-desc">' + escapeHtml(desc) + '</div>' +
+        '</div>' +
+        '<div class="oss-optin-cmd">' +
+          '<code class="oss-optin-code" title="' + escapeHtml(cmd) + '">' + escapeHtml(cmd) + '</code>' +
+          '<button type="button" class="btn btn-sm" data-oss-copy="' + escapeHtml(def.key) + '">Copy</button>' +
+        '</div>' +
+      '</div>';
+    }).join("");
+
+    if (sumBadge) {
+      sumBadge.textContent = activeCount + " / " + optDefs.length + " Opt-In Active";
+      sumBadge.className = "badge " + (activeCount > 0 ? "allow" : "l0");
     }
   }
 
@@ -6771,7 +7142,7 @@
       ["envelope.json", "Workspace AABB and " + state.bounds.keepOuts.length + " keep-out volumes", "Ed25519 covered", "50 mm grid · metres"],
       ["gate.yaml", "Deterministic Kay-Kajiya speed/force rules", "Ed25519 covered", state.maxSpeed + " m/s · " + state.maxForce + " N"],
       ["hardware_safety_boundary.json", "0 PL/SIL software boundary + ISO 13850 mapping", "Read-only firewall", "E-STOP: " + state.estopState],
-      ["robot-md-gateway (:8080)", "Enforcement gateway attestation & SPOC guard", gwOk ? "GATEWAY LIVE" : "OFFLINE", "kid: " + gwKid + " · SPOC: " + gwSpoc],
+      ["robot-md-gateway (:8080)", "Optional enforcement gateway attestation & SPOC guard", gwOk ? "GATEWAY LIVE" : "OPT-IN · OFF", "kid: " + gwKid + " · SPOC: " + gwSpoc],
       ["receipts.ndjson", "Append-only hash-chained gate & motion audit log", "SHA-256 chain OK", state.receipts.length + " receipts · " + tip.slice(0, 8)],
       ["frames/keyframe_*.jpg", "Optional bench camera pre/post motion snapshots", "SHA-256 indexed", (state.hardware.cameras || []).length + " camera feed(s)"]
     ];
@@ -6779,9 +7150,57 @@
     tbody.innerHTML = rows.map((r) =>
       '<tr><td class="mono" style="color:var(--text-primary)">' + escapeHtml(r[0]) + '</td>' +
       '<td style="color:var(--text-secondary)">' + escapeHtml(r[1]) + '</td>' +
-      '<td><span class="badge ' + (r[2] === "OFFLINE" ? "" : "allow") + '">' + escapeHtml(r[2]) + '</span></td>' +
+      '<td><span class="badge ' + ((r[2] === "OFFLINE" || r[2] === "OPT-IN · OFF") ? "" : "allow") + '">' + escapeHtml(r[2]) + '</span></td>' +
       '<td class="mono" style="color:var(--text-secondary)">' + escapeHtml(r[3]) + '</td></tr>'
     ).join("");
+  }
+
+  function getProvisionOptIns() {
+    return {
+      gateway: Boolean(document.getElementById("optInGateway") && document.getElementById("optInGateway").checked),
+      rcan: Boolean(document.getElementById("optInRcan") && document.getElementById("optInRcan").checked),
+      rrf: Boolean(document.getElementById("optInRrf") && document.getElementById("optInRrf").checked),
+      hal: Boolean(document.getElementById("optInHal") && document.getElementById("optInHal").checked)
+    };
+  }
+
+  function buildProvisionCommand(target, displayName, hostEntry) {
+    const clean = String(target || "").trim();
+    const opt = getProvisionOptIns();
+    const anyOptIn = opt.gateway || opt.rcan || opt.rrf || opt.hal;
+    if (!anyOptIn && hostEntry && typeof hostEntry.bootstrapCmd === "string" && hostEntry.bootstrapCmd.trim()) {
+      const candidate = hostEntry.bootstrapCmd.trim();
+      if (!/robot-md-gateway|castor-hal|--with-gateway|--with-rcan|--with-hal|--rrf-url/i.test(candidate)) {
+        return { cmd: candidate, opt, extras: ["server"], labels: [] };
+      }
+    }
+    const name = String(displayName || clean.replace(/^.*@/, "").replace(/:.*$/, "")).replace(/[^a-zA-Z0-9._-]/g, "-") || "robot";
+    const extras = ["server"];
+    const initFlags = [];
+    const labels = [];
+    if (opt.gateway) {
+      extras.push("robot-md");
+      initFlags.push("--with-gateway", "--with-robot-md");
+      labels.push("robot-md + robot-md-gateway (:8080)");
+    }
+    if (opt.rcan) {
+      extras.push("rcan");
+      initFlags.push("--with-rcan");
+      labels.push("RCAN key-set (rcan)");
+    }
+    if (opt.rrf) {
+      initFlags.push("--rrf-url https://robotregistryfoundation.org");
+      labels.push("RRF key resolver");
+    }
+    if (opt.hal) {
+      extras.push("hal");
+      initFlags.push("--with-hal");
+      labels.push("castor-hal");
+    }
+    const pkgSpec = 'robot-gate[' + extras.join(",") + ']';
+    const initStep = initFlags.length ? (' && robot-gate init --preset so-arm101 ' + initFlags.join(" ")) : "";
+    const cmd = 'ssh -t ' + clean + ' \'command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"; uv tool install "' + pkgSpec + '"' + initStep + ' && agy plugin install https://github.com/craigm26/robot-gate && agy remote-control start --name "' + name + '"\'';
+    return { cmd, opt, extras, labels };
   }
 
   function renderSshFleet() {
@@ -6810,13 +7229,13 @@
         statusHtml = '<span class="badge deny" title="' + escapeHtml(probe.error || "SSH failed") + '">SSH FAILED</span>' +
           '<div style="font-size:10.5px;color:var(--text-muted);margin-top:2px">' + escapeHtml(probe.error || "Check SSH key/user") + "</div>";
       } else if (hasAgy === true || hasAgy === false) {
-        const rDrvs = (probe && Array.isArray(probe.recommendedDrivers)) ? probe.recommendedDrivers : [];
+        const rDrvs = (probe && Array.isArray(probe.recommendedDrivers)) ? probe.recommendedDrivers.filter((d) => !d.optIn) : [];
         const drvLine = rDrvs.length
-          ? '<div class="mono" style="font-size:10px;color:var(--c-l0);margin-top:2px">Stack/Drivers: ' + escapeHtml(rDrvs.map((d) => d.packages[0]).join(", ")) + "</div>"
+          ? '<div class="mono" style="font-size:10px;color:var(--c-l0);margin-top:2px">Hardware Drivers: ' + escapeHtml(rDrvs.map((d) => d.packages[0]).join(", ")) + "</div>"
           : "";
         statusHtml = (hasAgy ? '<span class="badge allow">AGY</span>' : '<span class="badge warn">NEEDS AGY</span>') +
-          (hasRmd === true ? ' <span class="badge allow">robot-md</span>' : (hasRmd === false ? ' <span class="badge warn">needs robot-md</span>' : "")) +
           (hasRg === true ? ' <span class="badge l0">robot-gate</span>' : (hasRg === false ? ' <span class="badge warn">needs robot-gate</span>' : "")) +
+          (hasRmd === true ? ' <span class="badge allow">robot-md</span>' : "") +
           (devices.length ? '<div class="mono" style="font-size:10px;color:var(--text-muted);margin-top:2px">' + escapeHtml(devices.join(", ")) + "</div>" : "") +
           drvLine;
       } else {
@@ -6833,7 +7252,7 @@
         '<td style="text-align:right;white-space:nowrap">' +
           '<button type="button" class="btn btn-sm" data-ssh-action="probe" data-ssh-target="' + tgtEsc + '">Probe</button> ' +
           '<button type="button" class="btn btn-sm btn-accent" data-ssh-action="open" data-ssh-target="' + tgtEsc + '">Open SSH</button> ' +
-          '<button type="button" class="btn btn-sm" data-ssh-action="setup" data-ssh-target="' + tgtEsc + '">Install Robot-MD</button> ' +
+          '<button type="button" class="btn btn-sm" data-ssh-action="setup" data-ssh-target="' + tgtEsc + '">Provision</button> ' +
           '<button type="button" class="btn btn-sm" data-ssh-action="tunnel" data-ssh-target="' + tgtEsc + '">Tunnel</button>' +
         '</td>' +
       '</tr>';
@@ -6892,7 +7311,7 @@
       if (banner) {
         banner.style.display = "block";
         banner.innerHTML = p.reachable
-          ? ('<strong>' + escapeHtml(p.hostname || clean) + '</strong> (' + escapeHtml(p.deviceRole || "Agentic Device") + ') · Antigravity: <strong>' + (p.hasAgy ? "INSTALLED" : "NEEDS INSTALL") + '</strong> · robot-md: <strong>' + (p.hasRobotMd ? "INSTALLED" : "NEEDS INSTALL") + '</strong> · robot-gate: <strong>' + (p.hasRobotGate ? "INSTALLED" : "NEEDS INSTALL") + '</strong>' + (p.devices && p.devices.length ? (' · Devices: <span class="mono">' + escapeHtml(p.devices.join(", ")) + "</span>") : ""))
+          ? ('<strong>' + escapeHtml(p.hostname || clean) + '</strong> (' + escapeHtml(p.deviceRole || "Agentic Device") + ') · Antigravity: <strong>' + (p.hasAgy ? "INSTALLED" : "NEEDS INSTALL") + '</strong> · robot-gate: <strong>' + (p.hasRobotGate ? "INSTALLED" : "NEEDS INSTALL") + '</strong> · robot-md (opt-in): <strong>' + (p.hasRobotMd ? "INSTALLED" : "OPT-IN") + '</strong>' + (p.devices && p.devices.length ? (' · Devices: <span class="mono">' + escapeHtml(p.devices.join(", ")) + "</span>") : ""))
           : ('<strong>' + escapeHtml(clean) + '</strong> SSH probe failed: <span class="mono">' + escapeHtml(p.error || "unreachable") + "</span>");
       }
       renderSshFleet();
@@ -7147,6 +7566,38 @@
     }
     if (Array.isArray(data.recommendedDrivers)) {
       state.recommendedDrivers = data.recommendedDrivers;
+    }
+    const incomingOss = data.ossStack || data.oss_stack;
+    if (incomingOss && typeof incomingOss === "object") {
+      const nextCore = Object.assign({}, state.ossStack.core);
+      if (incomingOss.core && typeof incomingOss.core === "object") {
+        if (incomingOss.core.bounded_embodiment && typeof incomingOss.core.bounded_embodiment === "object") {
+          nextCore.bounded_embodiment = Object.assign({}, nextCore.bounded_embodiment, incomingOss.core.bounded_embodiment);
+        }
+        if (incomingOss.core.robot_md && typeof incomingOss.core.robot_md === "object") {
+          nextCore.robot_md = Object.assign({}, nextCore.robot_md, incomingOss.core.robot_md);
+        } else if (typeof incomingOss.core.robot_md_spec === "string") {
+          nextCore.robot_md = Object.assign({}, nextCore.robot_md, { spec: "ROBOT.md/" + incomingOss.core.robot_md_spec });
+        }
+        if (incomingOss.core.graft_core && typeof incomingOss.core.graft_core === "object") {
+          nextCore.graft_core = Object.assign({}, nextCore.graft_core, incomingOss.core.graft_core);
+        }
+      }
+      const nextOpt = Object.assign({}, state.ossStack.optIn);
+      const srcOpt = incomingOss.optIn || incomingOss.opt_in;
+      if (srcOpt && typeof srcOpt === "object") {
+        for (const k of Object.keys(srcOpt)) {
+          if (srcOpt[k] && typeof srcOpt[k] === "object") {
+            nextOpt[k] = Object.assign({}, nextOpt[k] || {}, srcOpt[k]);
+          }
+        }
+      }
+      state.ossStack = {
+        schema: incomingOss.schema || state.ossStack.schema || "graft.oss_stack/0.1",
+        offlineFirst: incomingOss.offlineFirst !== undefined ? Boolean(incomingOss.offlineFirst) : true,
+        core: nextCore,
+        optIn: nextOpt
+      };
     }
     if (data.bridge && typeof data.bridge === "object") {
       state.bridge = {
@@ -9417,14 +9868,30 @@
     if (btnOpenCustom) {
       btnOpenCustom.addEventListener("click", () => openSshHost(sshInput && sshInput.value));
     }
+    const ossOptInList = document.getElementById("ossOptInList");
+    if (ossOptInList) {
+      ossOptInList.addEventListener("click", (ev) => {
+        const btn = ev.target.closest("button[data-oss-copy]");
+        if (!btn) return;
+        const key = btn.getAttribute("data-oss-copy");
+        const optMap = (state.ossStack && (state.ossStack.optIn || state.ossStack.opt_in)) || {};
+        const item = optMap[key];
+        const cmd = item && (item.optInCmd || item.opt_in_install);
+        if (cmd) {
+          copyText(cmd, (item.label || key) + " opt-in install command");
+        }
+      });
+    }
     const btnBootCustom = document.getElementById("btnBootstrapCustomSsh");
     if (btnBootCustom) {
       btnBootCustom.addEventListener("click", async () => {
         const tgt = String((sshInput && sshInput.value) || "").trim();
         if (!tgt) { showToast("Enter a user@host or IP first"); return; }
-        const name = tgt.replace(/^.*@/, "").replace(/:.*$/, "").replace(/[^a-zA-Z0-9._-]/g, "-") || "robot";
-        const cmd = 'ssh -t ' + tgt + ' \'command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"; uv tool install "robot-gate[server]" && uv tool install robot-md-gateway && agy plugin install https://github.com/craigm26/robot-gate && agy remote-control start --name "' + name + '"\'';
-        copyText(cmd, "Robot-MD + Graft + Antigravity setup command");
+        const built = buildProvisionCommand(tgt, null, null);
+        const label = built.labels.length
+          ? ("Setup command (core + " + built.labels.join(", ") + ")")
+          : "Core robot-gate[server] + Antigravity setup command";
+        copyText(built.cmd, label);
       });
     }
     const sshFleetBody = document.getElementById("sshFleetBody");
@@ -9441,25 +9908,36 @@
           await openSshHost(target);
         } else if (action === "setup") {
           const probe = state.sshProbes[target];
-          const rDrvs = (probe && Array.isArray(probe.recommendedDrivers)) ? probe.recommendedDrivers : [];
-          const missing = (probe && Array.isArray(probe.missingPackages) && probe.missingPackages.length)
-            ? probe.missingPackages
-            : ["uv", "robot-md-gateway", "robot-gate[server]", "agy", "graft-robotics"];
+          const built = buildProvisionCommand(target, hostEntry && hostEntry.name, hostEntry);
+          const rDrvs = (probe && Array.isArray(probe.recommendedDrivers))
+            ? probe.recommendedDrivers.filter((d) => !d.optIn)
+            : [];
+          const coreMissing = (probe && Array.isArray(probe.missingCore) && probe.missingCore.length)
+            ? probe.missingCore.slice()
+            : ((probe && Array.isArray(probe.missingPackages) && probe.missingPackages.length)
+              ? probe.missingPackages.filter((pkg) => !/robot-md|rcan|rrf|castor-hal/i.test(pkg))
+              : ["uv", "robot-gate[server]", "agy", "graft-robotics"]);
+          const requestedPkgs = coreMissing.concat(built.labels);
           const role = (probe && probe.deviceRole) || (hostEntry && hostEntry.deviceRole) || "Agentic Robot Device";
           const extraDrvCmds = rDrvs.map((d) => d.installCmd).filter(Boolean).join(" && ");
-          const baseCmd = (hostEntry && hostEntry.bootstrapCmd) || ('ssh -t ' + target + ' \'uv tool install "robot-gate[server]" && uv tool install robot-md-gateway && agy plugin install https://github.com/craigm26/robot-gate\'');
-          const cmd = extraDrvCmds ? (baseCmd + " # Matched drivers: " + extraDrvCmds) : baseCmd;
+          const cmd = extraDrvCmds ? (built.cmd + " # Matched drivers: " + extraDrvCmds) : built.cmd;
           const drvDesc = rDrvs.length ? (" Also install matched device/webcam drivers: " + rDrvs.map((d) => d.label + " (`" + d.installCmd + "`)").join(", ") + ".") : "";
-          const prompt = "Provision " + target + " (" + role + ") as a bounded Robot-MD agent node: SSH in, check and install any missing packages (" + missing.join(", ") + "), install the graft-robotics Antigravity plugin," + drvDesc + " scaffold an Ed25519-signed ROBOT.md cell starting in L0_OBSERVE (0 PL/SIL), and report its live webcam/sensor readiness.";
+          const optInDesc = built.labels.length
+            ? (" Include operator-selected opt-in layer(s): " + built.labels.join(", ") + ".")
+            : " Install core offline stack only (do NOT install optional robot-md-gateway, rcan, rrf, or castor-hal).";
+          const prompt = "Provision " + target + " (" + role + ") as a bounded Graft Robotics node: SSH in, check and install missing packages (" + requestedPkgs.join(", ") + "), install the graft-robotics plugin," + optInDesc + drvDesc + " scaffold an Ed25519-signed ROBOT.md/1.1 cell starting in L0_OBSERVE (0 PL/SIL), and report its live webcam/sensor readiness.";
           const sent = await bridge.sendMessage(prompt);
           if (sent) {
-            showToast("Sent Robot-MD provisioning request to chat for " + target);
+            showToast("Sent provisioning request to chat for " + target + (built.labels.length ? (" (+" + built.labels.length + " opt-in)") : " (core only)"));
           } else {
-            copyText(cmd, "Robot-MD setup command for " + target);
+            copyText(cmd, "Setup command for " + target);
           }
         } else if (action === "tunnel") {
-          const cmd = (hostEntry && hostEntry.tunnelCmd) || ("ssh -N -L 8785:127.0.0.1:8785 -L 8080:127.0.0.1:8080 " + target);
-          copyText(cmd, "SSH bridge tunnel (:8785/:8080)");
+          const opt = getProvisionOptIns();
+          const cmd = opt.gateway
+            ? ("ssh -N -L 8785:127.0.0.1:8785 -L 8080:127.0.0.1:8080 " + target)
+            : ("ssh -N -L 8785:127.0.0.1:8785 " + target);
+          copyText(cmd, opt.gateway ? "SSH bridge + opt-in gateway tunnel (:8785/:8080)" : "SSH bridge tunnel (:8785)");
         }
       });
     }

@@ -47,10 +47,16 @@ The bundled `graft-robotics` MCP server (`scripts/workbench-mcp.mjs`, advertisin
   - `check_annex_m_contact`: ISO 10218-2:2025 Annex M 29-region collaborative contact force (N) and pressure (N/cm2) reference check (fails closed on prohibited transient regions `skull_forehead`, `face`, `neck_larynx`).
   - `export_compliance_bundle`: offline-verifiable bundles for `eu_compliance_pack` (`en`/`de`/`fr`), `pld_evidence` (EU 2024/2853 Art. 9(4) with optional SHA-256 trade-secret redaction), `eu_shadow_report` (EU AI Act 2026/1744 L0 shadow trial), `digital_instructions` (EU 2023/1230 Art. 10(7)), and `cra_sbom` (CycloneDX/SPDX + OpenVEX).
 
-## 7. Optional Python MCP Server & Live Hardware Services
+## 7. Open-Source Spec Core & Strictly Opt-In Ecosystem Layers
+
+- **Offline Spec Core (Always Active):** `bounded-embodiment` (Envelope 0.2 `graft.envelope/0.2` + RFC 8785 JCS + Ed25519), `ROBOT.md/1.1`, `graft-core`, and `graft-verify` run locally with offline Ed25519 keys by default and zero outbound network calls.
+- **Strictly Opt-In Rule:** Higher-level integrations (`robot-md-gateway`, `robot-md`, `RCAN`, `RRF`, `castor-hal`) default to `enabled: false` in `gate.yaml` and are **strictly opt-in**. Never auto-install, force, or assume these optional layers during cell scaffolding, CLI setup, or SSH fleet provisioning unless the operator explicitly opts in (`robot-gate[gateway]`, `robot-gate[robot-md]`, `robot-gate[rcan]`, `robot-gate[hal]`, `robot-gate[stack]`, or `robot-gate init --with-gateway / --with-robot-md / --with-rcan / --rrf-url / --with-hal`).
+- Inspect active stack status offline with `robot-gate stack --dir . --json`. See [docs/OPEN_SOURCE_STACK.md](docs/OPEN_SOURCE_STACK.md).
+
+## 8. Optional Python MCP Server & Live Hardware Services
 
 - Optional Python CLI MCP bridge: `uvx --from "robot-gate>=0.5.1" robot-gate mcp --dir .`
 - Live local cell bridge (`:8785`): `uvx --from "robot-gate>=0.5.1" robot-gate serve --host 127.0.0.1 --port 8785`
-- Loopback bearer gateway (`:8080`): `./gateway/start-gateway.sh`
+- Optional loopback bearer gateway (`:8080`, opt-in): `./gateway/start-gateway.sh`
 - Bench camera & signed recording viewer: `uvx --from "robot-gate>=0.5.1" robot-gate bench --open --lan` (human observation only; **0 PL/SIL**, never replaces line-of-sight presence or a hardwired **ISO 13850 E-stop**).
 - See [docs/CLAUDE_DESKTOP.md](docs/CLAUDE_DESKTOP.md) for Claude Code Plugin, Claude Code CLI, and Claude Desktop setup.

@@ -47,10 +47,12 @@ import {
   getDefaultStateDir,
   incrementCleanRunsOnDisk,
   loadCellState,
+  normalizeOptInConfig,
   patchRuntimeState,
   readCameraCalibration,
   readGateReceiptSummary,
   readGatewayConfigHints,
+  readOssStackStatus,
   readRuntimeState,
   readWorkbenchContext,
   recordSignedReceiptOnDisk,
@@ -785,19 +787,56 @@ function inferDeviceRole({ name = "", osName = "", mac = "", devices = [], isLap
   return "Agentic Device Candidate";
 }
 
-function buildHostCommands(target, displayName, { osName = null } = {}) {
+function buildHostCommands(target, displayName, { osName = null, optIn = {} } = {}) {
   const { hostSpec, port } = splitSshTargetPort(target);
   const pFlag = port ? ` -p ${port}` : "";
   const safeName = String(displayName || hostSpec.replace(/^.*@/, "")).replace(/[^a-zA-Z0-9._-]/g, "-") || "robot";
   const isWin = String(osName || "").toLowerCase() === "windows";
+  const normOptIn = normalizeOptInConfig(optIn);
+
+  // Core offline L0_OBSERVE install uses ONLY robot-gate[server] + Antigravity plugin.
+  // Opt-in extras (gateway, robot-md, rcan, rrf, hal) are NEVER included unless explicitly requested.
+  const extras = ["server"];
+  if (normOptIn.robotMd) {
+    extras.push("robot-md");
+  } else if (normOptIn.robotMdGateway) {
+    extras.push("gateway");
+  }
+  if (normOptIn.rcan) extras.push("rcan");
+  if (normOptIn.castorHal) extras.push("hal");
+  const pkgSpec = `robot-gate[${extras.join(",")}]`;
+
+  const safeRrfUrl = normOptIn.rrfUrl
+    ? normOptIn.rrfUrl.replace(/[^a-zA-Z0-9:/._?=&%-]/g, "")
+    : null;
+  const initFlags = [];
+  if (normOptIn.robotMd) {
+    initFlags.push("--with-gateway", "--with-robot-md");
+  } else if (normOptIn.robotMdGateway) {
+    initFlags.push("--with-gateway");
+  }
+  if (normOptIn.rcan) initFlags.push("--with-rcan");
+  if (normOptIn.rrf) {
+    initFlags.push(safeRrfUrl ? `--rrf-url ${safeRrfUrl}` : "--rrf-url https://robotregistryfoundation.org");
+  }
+  if (normOptIn.castorHal) initFlags.push("--with-hal");
+  const initSuffixPosix = initFlags.length ? `; robot-gate init --preset so-arm101 ${initFlags.join(" ")}` : "";
+  const initSuffixWin = initFlags.length ? `; robot-gate init --preset so-arm101 ${initFlags.join(" ")}` : "";
+
   const bootstrapCmd = isWin
-    ? `ssh${pFlag} -t ${hostSpec} "powershell -NoProfile -Command \\"uv tool install 'robot-gate[server]'; uv tool install robot-md-gateway; agy plugin install https://github.com/craigm26/robot-gate; agy remote-control start --name '${safeName}'\\""`
-    : `ssh${pFlag} -t ${hostSpec} 'command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"; uv tool install "robot-gate[server]" && uv tool install robot-md-gateway; command -v agy >/dev/null 2>&1 && agy plugin install https://github.com/craigm26/robot-gate && agy remote-control start --name "${safeName}" || echo "Install Antigravity CLI (agy) then run: agy plugin install https://github.com/craigm26/robot-gate"'`;
+    ? `ssh${pFlag} -t ${hostSpec} "powershell -NoProfile -Command \\"uv tool install '${pkgSpec}'${initSuffixWin}; agy plugin install https://github.com/craigm26/robot-gate; agy remote-control start --name '${safeName}'\\""`
+    : `ssh${pFlag} -t ${hostSpec} 'command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"; uv tool install "${pkgSpec}"${initSuffixPosix}; command -v agy >/dev/null 2>&1 && agy plugin install https://github.com/craigm26/robot-gate && agy remote-control start --name "${safeName}" || echo "Install Antigravity CLI (agy) then run: agy plugin install https://github.com/craigm26/robot-gate"'`;
+
+  const tunnelPorts = normOptIn.robotMdGateway || normOptIn.robotMd
+    ? "-L 8785:127.0.0.1:8785 -L 8080:127.0.0.1:8080"
+    : "-L 8785:127.0.0.1:8785";
+
   return {
     sshCmd: `ssh${pFlag} -t ${hostSpec} 'agy || bash -l'`,
     ideCmd: `antigravity --new-window --remote ssh-remote+${hostSpec}`,
-    tunnelCmd: `ssh${pFlag} -N -L 8785:127.0.0.1:8785 -L 8080:127.0.0.1:8080 ${hostSpec}`,
+    tunnelCmd: `ssh${pFlag} -N ${tunnelPorts} ${hostSpec}`,
     bootstrapCmd,
+    optIn: normOptIn,
   };
 }
 
@@ -852,7 +891,45 @@ async function cmdExistsLocal(bin) {
   }
 }
 
-async function discoverNetworkHosts() {
+function buildOptInPackageList({ hasRobotMdGateway = false, hasRobotMd = false, hasRcan = false, hasCastorHal = false } = {}) {
+  return [
+    {
+      id: "robot-md-gateway",
+      package: "robot-md-gateway",
+      extra: "gateway",
+      installed: Boolean(hasRobotMdGateway),
+      optIn: true,
+      installCmd: 'uv tool install "robot-gate[gateway]"',
+    },
+    {
+      id: "robot-md",
+      package: "robot-md",
+      extra: "robot-md",
+      installed: Boolean(hasRobotMd),
+      optIn: true,
+      installCmd: 'uv tool install "robot-gate[robot-md]"',
+    },
+    {
+      id: "rcan",
+      package: "rcan",
+      extra: "rcan",
+      installed: Boolean(hasRcan),
+      optIn: true,
+      installCmd: 'uv tool install "robot-gate[rcan]"',
+    },
+    {
+      id: "castor-hal",
+      package: "castor-hal",
+      extra: "hal",
+      installed: Boolean(hasCastorHal),
+      optIn: true,
+      installCmd: 'uv tool install "robot-gate[hal]"',
+    },
+  ];
+}
+
+async function discoverNetworkHosts({ optIn = {} } = {}) {
+  const normOptIn = normalizeOptInConfig(optIn);
   const byKey = new Map();
   const addHost = (entry) => {
     const key = String(entry.ip || entry.target || entry.name || "").toLowerCase();
@@ -872,7 +949,7 @@ async function discoverNetworkHosts() {
       }
       return;
     }
-    const cmds = buildHostCommands(entry.target, entry.name, { osName: entry.os });
+    const cmds = buildHostCommands(entry.target, entry.name, { osName: entry.os, optIn: normOptIn });
     const deviceRole = entry.deviceRole || inferDeviceRole({
       name: entry.name,
       osName: entry.os,
@@ -895,6 +972,8 @@ async function discoverNetworkHosts() {
       hasRobotGate: entry.hasRobotGate ?? null,
       hasRobotMd: entry.hasRobotMd ?? null,
       hasUv: entry.hasUv ?? null,
+      missingCore: entry.missingCore ?? null,
+      optInPackages: entry.optInPackages ?? null,
       devices: entry.devices || [],
       ...cmds,
     });
@@ -918,12 +997,29 @@ async function discoverNetworkHosts() {
   } catch {
     // ignore
   }
-  const [localAgy, localRg, localRmd, localUv] = await Promise.all([
+  const [localAgy, localRg, localUv, localRmdGw, localRmdCli, localRcan, localCastor] = await Promise.all([
     cmdExistsLocal("agy"),
     cmdExistsLocal("robot-gate"),
-    cmdExistsLocal("robot-md-gateway"),
     cmdExistsLocal("uv"),
+    cmdExistsLocal("robot-md-gateway"),
+    cmdExistsLocal("robot-md"),
+    cmdExistsLocal("rcan"),
+    cmdExistsLocal("castor-hal"),
   ]);
+  const localPluginInstalled = fs.existsSync(
+    path.join(os.homedir(), ".gemini", "config", "plugins", "graft-robotics", "plugin.json"),
+  );
+  const localMissingCore = [];
+  if (!localUv) localMissingCore.push("uv");
+  if (!localRg) localMissingCore.push("robot-gate[server]");
+  if (!localAgy) localMissingCore.push("agy");
+  if (!localPluginInstalled) localMissingCore.push("graft-robotics");
+  const localOptInPackages = buildOptInPackageList({
+    hasRobotMdGateway: Boolean(localRmdGw),
+    hasRobotMd: Boolean(localRmdCli),
+    hasRcan: Boolean(localRcan),
+    hasCastorHal: Boolean(localCastor),
+  });
   const localDev = scanLocalDevDevices();
   addHost({
     name: `${localHostname} (this host)`,
@@ -934,8 +1030,10 @@ async function discoverNetworkHosts() {
     os: os.platform(),
     hasAgy: Boolean(localAgy),
     hasRobotGate: Boolean(localRg),
-    hasRobotMd: Boolean(localRmd),
+    hasRobotMd: Boolean(localRmdGw || localRmdCli),
     hasUv: Boolean(localUv),
+    missingCore: localMissingCore,
+    optInPackages: localOptInPackages,
     hasCamera: localDev.cameras.length > 0,
     hasActuatorBus: localDev.serialPorts.length > 0,
     devices: [...localDev.serialPorts.slice(0, 2), ...localDev.cameras.slice(0, 2)],
@@ -1051,7 +1149,8 @@ async function discoverNetworkHosts() {
   return Array.from(byKey.values());
 }
 
-async function probeRemoteSshHost(rawTarget) {
+async function probeRemoteSshHost(rawTarget, { optIn = {} } = {}) {
+  const normOptIn = normalizeOptInConfig(optIn);
   const target = sanitizeSshTarget(rawTarget);
   if (!target) {
     return {
@@ -1079,14 +1178,17 @@ async function probeRemoteSshHost(rawTarget) {
     'CAMS="$(system_profiler SPCameraDataType 2>/dev/null | awk -F: \'/Model ID|Unique ID/{next} /^    [A-Za-z0-9]/{gsub(/^ +|:$/,"",$1); print "webcam:"$1}\' | head -n 2 | tr \'\\n\' \',\')"; fi; ' +
     'SERIALS="$(ls /dev/serial/by-id/* /dev/ttyACM* /dev/ttyUSB* /dev/cu.usb* 2>/dev/null | head -n 6 | tr \'\\n\' \',\')"; ' +
     'RMD_FILE="$(ls "$HOME/ROBOT.md" "$HOME/bob/ROBOT.md" "$HOME/robot/ROBOT.md" 2>/dev/null | head -n 1)"; ' +
-    'printf "HOST=%s\\nOS=%s\\nARCH=%s\\nLAPTOP=%s\\nAGY=%s\\nRG=%s\\nRMD=%s\\nUV=%s\\nPLUGIN=%s\\nRMD_FILE=%s\\nFFMPEG=%s\\nDEV=%s\\nCAMS=%s\\nCAN=%s\\nUSB_START\\n" ' +
+    'printf "HOST=%s\\nOS=%s\\nARCH=%s\\nLAPTOP=%s\\nAGY=%s\\nRG=%s\\nRMD_GW=%s\\nRMD_CLI=%s\\nRCAN=%s\\nCASTOR=%s\\nUV=%s\\nPLUGIN=%s\\nRMD_FILE=%s\\nFFMPEG=%s\\nDEV=%s\\nCAMS=%s\\nCAN=%s\\nUSB_START\\n" ' +
     '"$(hostname 2>/dev/null || echo unknown)" ' +
     '"$OS_NAME" ' +
     '"$(uname -m 2>/dev/null || echo unknown)" ' +
     '"$LAPTOP" ' +
     '"$(command -v agy 2>/dev/null || echo MISSING)" ' +
     '"$(command -v robot-gate 2>/dev/null || echo MISSING)" ' +
-    '"$(command -v robot-md-gateway 2>/dev/null || command -v robot-md 2>/dev/null || echo MISSING)" ' +
+    '"$(command -v robot-md-gateway 2>/dev/null || echo MISSING)" ' +
+    '"$(command -v robot-md 2>/dev/null || echo MISSING)" ' +
+    '"$(command -v rcan 2>/dev/null || echo MISSING)" ' +
+    '"$(command -v castor-hal 2>/dev/null || command -v castor 2>/dev/null || echo MISSING)" ' +
     '"$(command -v uv 2>/dev/null || echo MISSING)" ' +
     '"$(test -f "$HOME/.gemini/config/plugins/graft-robotics/plugin.json" && echo INSTALLED || echo MISSING)" ' +
     '"${RMD_FILE:-NONE}" ' +
@@ -1097,7 +1199,7 @@ async function probeRemoteSshHost(rawTarget) {
     'lsusb 2>/dev/null || true';
   sshArgs.push(hostSpec, remoteCmd);
 
-  const cmds = buildHostCommands(target, hostSpec.replace(/^.*@/, ""));
+  const cmds = buildHostCommands(target, hostSpec.replace(/^.*@/, ""), { optIn: normOptIn });
   try {
     const { stdout } = await execFileAsync("ssh", sshArgs, { timeout: 7500, maxBuffer: 256 * 1024 });
     const kv = {};
@@ -1121,7 +1223,11 @@ async function probeRemoteSshHost(rawTarget) {
     const canIfaces = (kv.CAN || "").split(",").map((s) => s.trim()).filter(Boolean);
     const hasAgy = Boolean(kv.AGY && kv.AGY !== "MISSING");
     const hasRobotGate = Boolean(kv.RG && kv.RG !== "MISSING");
-    const hasRobotMd = Boolean(kv.RMD && kv.RMD !== "MISSING");
+    const hasRobotMdGateway = Boolean(kv.RMD_GW && kv.RMD_GW !== "MISSING");
+    const hasRobotMdCli = Boolean(kv.RMD_CLI && kv.RMD_CLI !== "MISSING");
+    const hasRobotMd = Boolean(hasRobotMdGateway || hasRobotMdCli);
+    const hasRcan = Boolean(kv.RCAN && kv.RCAN !== "MISSING");
+    const hasCastorHal = Boolean(kv.CASTOR && kv.CASTOR !== "MISSING");
     const hasUv = Boolean(kv.UV && kv.UV !== "MISSING");
     const hasPlugin = kv.PLUGIN === "INSTALLED";
     const hasRobotMdFile = Boolean(kv.RMD_FILE && kv.RMD_FILE !== "NONE");
@@ -1138,12 +1244,19 @@ async function probeRemoteSshHost(rawTarget) {
       hasActuatorBus,
     });
 
-    const missingPackages = [];
-    if (!hasUv) missingPackages.push("uv");
-    if (!hasRobotMd) missingPackages.push("robot-md-gateway");
-    if (!hasRobotGate) missingPackages.push("robot-gate[server]");
-    if (!hasAgy) missingPackages.push("agy");
-    if (!hasPlugin) missingPackages.push("graft-robotics");
+    // Core packages ONLY (strictly offline L0_OBSERVE cell). Opt-in packages are tracked separately.
+    const missingCore = [];
+    if (!hasUv) missingCore.push("uv");
+    if (!hasRobotGate) missingCore.push("robot-gate[server]");
+    if (!hasAgy) missingCore.push("agy");
+    if (!hasPlugin) missingCore.push("graft-robotics");
+
+    const optInPackages = buildOptInPackageList({
+      hasRobotMdGateway,
+      hasRobotMd: hasRobotMdCli,
+      hasRcan,
+      hasCastorHal,
+    });
 
     const recommendedDrivers = matchHardwareDrivers({
       usbLines,
@@ -1154,22 +1267,42 @@ async function probeRemoteSshHost(rawTarget) {
       installed: { ffmpeg: hasFfmpeg },
     });
 
-    // Any agentic host (e.g., laptop with webcam) can run as a bounded Robot-MD cell even without servo buses
-    if (!hasRobotMd || !hasRobotGate) {
+    // Core offline L0_OBSERVE agent node: installs ONLY robot-gate[server] (never forces robot-md-gateway).
+    if (!hasRobotGate) {
       recommendedDrivers.unshift({
-        id: "robot-md-agent-node",
-        label: hasCamera ? "Robot-MD + Vision Agent Node" : "Robot-MD + Graft Agent Node",
+        id: "graft-core-agent-node",
+        label: hasCamera ? "Graft Core + Vision Agent Node" : "Graft Core Agent Node",
         category: "agent-node",
         matchedBy: `${deviceRole} (${kv.OS || "host"}${hasCamera ? ", webcam detected" : ""})`,
-        packages: ["robot-md-gateway", "robot-gate[server]"],
-        installed: hasRobotMd && hasRobotGate,
-        installCmd: 'uv tool install "robot-gate[server]" && uv tool install robot-md-gateway',
+        packages: ["robot-gate[server]"],
+        installed: hasRobotGate,
+        optIn: false,
+        installCmd: 'uv tool install "robot-gate[server]"',
         presetHint: "demo-arm",
-        notes: "Turns any laptop, desktop, or SBC with SSH/agentic harness access into a signed L0_OBSERVE ROBOT.md node (0 PL/SIL).",
+        notes: "Turns any laptop, desktop, or SBC with SSH access into an offline signed L0_OBSERVE ROBOT.md cell (0 PL/SIL).",
       });
     }
 
-    const osCmds = buildHostCommands(target, kv.HOST || hostSpec.replace(/^.*@/, ""), { osName: kv.OS });
+    // Strictly opt-in gateway driver: only recommended when the operator explicitly opts in.
+    if (normOptIn.robotMdGateway && !hasRobotMdGateway) {
+      recommendedDrivers.push({
+        id: "robot-md-gateway-opt-in",
+        label: "robot-md-gateway (:8080, Opt-In)",
+        category: "opt-in-gateway",
+        matchedBy: "Operator opted in to robot-md-gateway",
+        packages: ["robot-md-gateway"],
+        installed: hasRobotMdGateway,
+        optIn: true,
+        installCmd: 'uv tool install "robot-gate[gateway]"',
+        presetHint: null,
+        notes: "Optional local loopback (:8080) bearer enforcement and SPOC attestation gateway (0 PL/SIL).",
+      });
+    }
+
+    const osCmds = buildHostCommands(target, kv.HOST || hostSpec.replace(/^.*@/, ""), {
+      osName: kv.OS,
+      optIn: normOptIn,
+    });
     return {
       ok: true,
       target,
@@ -1185,12 +1318,17 @@ async function probeRemoteSshHost(rawTarget) {
       hasRobotGate,
       robotGatePath: hasRobotGate ? kv.RG : null,
       hasRobotMd,
-      robotMdPath: hasRobotMd ? kv.RMD : null,
+      hasRobotMdGateway,
+      robotMdPath: hasRobotMdGateway ? kv.RMD_GW : (hasRobotMdCli ? kv.RMD_CLI : null),
+      hasRcan,
+      hasCastorHal,
       hasUv,
       hasPlugin,
       hasRobotMdFile,
       robotMdFilePath: hasRobotMdFile ? kv.RMD_FILE : null,
-      missingPackages,
+      missingCore,
+      missingPackages: missingCore,
+      optInPackages,
       devices,
       cameras,
       usbCount: usbLines.length,
@@ -1208,6 +1346,9 @@ async function probeRemoteSshHost(rawTarget) {
       hasRobotGate: null,
       hasRobotMd: null,
       hasPlugin: null,
+      missingCore: [],
+      missingPackages: [],
+      optInPackages: buildOptInPackageList(),
       devices: [],
       error: firstLine,
       ...cmds,
@@ -1770,6 +1911,9 @@ function enrichCellState(
   const gatewayInfo = {
     url: baseState.gatewayUrl,
     reachable: gatewayReachable,
+    optIn: true,
+    passive: true,
+    status: gatewayReachable ? "active" : "opt_in_offline",
     latencyMs: bridge.gatewayLatencyMs,
     endpoint: gatewayEndpoint,
     service: gatewayService,
@@ -1783,6 +1927,7 @@ function enrichCellState(
   const workbenchContext = readWorkbenchContext(workspaceDir);
   const cameraCalibration = readCameraCalibration(workspaceDir);
   const gateReceiptStages = readGateReceiptSummary(workspaceDir);
+  const ossStack = readOssStackStatus(workspaceDir, { gatewayReachable });
 
   const liveJoints =
     liveServos?.ok && Array.isArray(liveServos.joints) && liveServos.joints.length > 0
@@ -1816,6 +1961,7 @@ function enrichCellState(
     namedPoses: BOB_NAMED_POSES,
     bridge,
     gatewayInfo,
+    ossStack,
     workbenchContext,
     cameraCalibration,
     gateReceiptStages,
@@ -2342,6 +2488,10 @@ const TOOL_DEFINITIONS = [
           type: "boolean",
           description: "If true, writes and Ed25519-signs all cell files immediately; if false/omitted, previews in the inline scaffolder card.",
         },
+        optIn: {
+          type: "object",
+          description: "Optional opt-in ecosystem integrations (robotMdGateway, robotMd, rcan, rrf, rrfUrl, castorHal). All default to false.",
+        },
       },
       additionalProperties: true,
     },
@@ -2542,6 +2692,10 @@ const TOOL_DEFINITIONS = [
           type: "boolean",
           description: "Run read-only L0_OBSERVE live hardware verification (robot-gate snapshot --live && robot-gate check --live) without energizing motors.",
         },
+        optIn: {
+          type: "object",
+          description: "Optional opt-in provisioning extras (robotMdGateway, robotMd, rcan, rrf, rrfUrl, castorHal). All default to false.",
+        },
       },
       additionalProperties: true,
     },
@@ -2557,6 +2711,10 @@ const TOOL_DEFINITIONS = [
         preset: { type: "string" },
         cellName: { type: "string" },
         organization: { type: "string" },
+        optIn: {
+          type: "object",
+          description: "Optional opt-in ecosystem integrations (robotMdGateway, robotMd, rcan, rrf, rrfUrl, castorHal). All default to false.",
+        },
       },
       additionalProperties: true,
     },
@@ -3262,7 +3420,7 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
   const finalSeg = recheck.segments[recheck.segments.length - 1];
   const nextTcp = finalSeg ? finalSeg.to_m : state.tcp_m;
 
-  // Verified ALLOW — forward to live robot-gate (:8785) and/or robot-md-gateway (:8080) if reachable
+  // Verified ALLOW: forward to live robot-gate (:8785) and/or opt-in robot-md-gateway (:8080) if reachable
   const bridge = createBridgeForState(workspaceDir, state);
   let forwardedToBridge = false;
   let bridgeResponse = null;
@@ -3633,6 +3791,7 @@ async function handleToolCall(name, rawArgs) {
           preset: presetId,
           cellName,
           organization,
+          optIn: args.optIn,
         });
         patchRuntimeState(workspaceDir, STATE_DIR, {
           preset: presetId,
@@ -3876,8 +4035,8 @@ async function handleToolCall(name, rawArgs) {
 
       const [driverScan, networkHosts, sshProbe, sshLaunch, liveCheckResult] = await Promise.all([
         probeLocalDriverMatches(mergedHw),
-        args.includeNetwork ? discoverNetworkHosts() : Promise.resolve(null),
-        args.probeSshHost ? probeRemoteSshHost(args.probeSshHost) : Promise.resolve(null),
+        args.includeNetwork ? discoverNetworkHosts({ optIn: args.optIn }) : Promise.resolve(null),
+        args.probeSshHost ? probeRemoteSshHost(args.probeSshHost, { optIn: args.optIn }) : Promise.resolve(null),
         args.openSshHost ? launchAntigravitySshWindow(args.openSshHost) : Promise.resolve(null),
         runLiveCheckFlag ? runLiveHardwareCheck(liveCheckDir) : Promise.resolve(null),
       ]);
@@ -3967,6 +4126,7 @@ async function handleToolCall(name, rawArgs) {
         preset: presetId,
         cellName,
         organization,
+        optIn: args.optIn,
       });
       patchRuntimeState(workspaceDir, STATE_DIR, {
         preset: presetId,
@@ -4079,7 +4239,7 @@ async function handleToolCall(name, rawArgs) {
       const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
       const lines = results.map(
         (r, i) =>
-          `  ${i + 1}. [${r.verdict}] ${r.label} — margin ${r.minMarginMm} mm (${r.checkLatencyUs} µs)${r.denyCodes.length ? ` [${r.denyCodes.join(", ")}]` : ""}`,
+          `  ${i + 1}. [${r.verdict}] ${r.label} - margin ${r.minMarginMm} mm (${r.checkLatencyUs} µs)${r.denyCodes.length ? ` [${r.denyCodes.join(", ")}]` : ""}`,
       );
       return {
         content: [

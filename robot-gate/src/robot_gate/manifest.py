@@ -33,7 +33,7 @@ from .bounded_bridge import (
 from .mechanics import EndEffectorConfig, parse_end_effectors_block
 
 SIG_RE = re.compile(
-    r"\n<!--\s*ROBOT-MD-SIG\s+kid=(?P<kid>\S+)\s+sig=(?P<sig>[A-Za-z0-9+/=]+)\s*-->\s*\Z"
+    r"\n<!--\s*ROBOT-MD-SIG\s+kid=(?P<kid>\S+)\s+sig=(?P<sig>[A-Za-z0-9+/=_-]+)\s*-->\s*\Z"
 )
 _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", re.S)
 
@@ -211,12 +211,17 @@ def _parse_embodiment(name: str, cfg: dict[str, Any]) -> EmbodimentSpec:
         bmax=(float(ws["x"][1]), float(ws["y"][1]), float(ws["z"][1])),
     )
     exclusions = []
-    for ex in cfg.get("exclusion_boxes_m", []) or []:
+    for idx, ex in enumerate(cfg.get("exclusion_boxes_m", []) or []):
+        ex_name = str(ex.get("name") or ex.get("id") or f"keepout_{idx + 1}")
+        ex_min = ex.get("min") if ex.get("min") is not None else ex.get("min_m")
+        ex_max = ex.get("max") if ex.get("max") is not None else ex.get("max_m")
+        if ex_min is None or ex_max is None:
+            raise ValueError(f"Exclusion zone '{ex_name}' missing min/max coordinates")
         exclusions.append(
             Box3D(
-                name=str(ex["name"]),
-                bmin=(float(ex["min"][0]), float(ex["min"][1]), float(ex["min"][2])),
-                bmax=(float(ex["max"][0]), float(ex["max"][1]), float(ex["max"][2])),
+                name=ex_name,
+                bmin=(float(ex_min[0]), float(ex_min[1]), float(ex_min[2])),
+                bmax=(float(ex_max[0]), float(ex_max[1]), float(ex_max[2])),
             )
         )
     allowed_tools = cfg.get("allowed_tools")
@@ -229,19 +234,28 @@ def _parse_embodiment(name: str, cfg: dict[str, Any]) -> EmbodimentSpec:
         raw_single=cfg.get("end_effector"),
         raw_multi=cfg.get("end_effectors"),
     )
+    limits_block = cfg.get("limits") if isinstance(cfg.get("limits"), dict) else {}
+
+    def _limit_val(key: str, default: float) -> float:
+        if cfg.get(key) is not None:
+            return float(cfg[key])
+        if limits_block.get(key) is not None:
+            return float(limits_block[key])
+        return default
+
     return EmbodimentSpec(
         name=name,
         hal_driver=str(cfg.get("hal_driver", "castor_hal.drivers.generic")),
         dof=int(cfg.get("dof", 6)),
         workspace=workspace,
         exclusions=tuple(exclusions),
-        max_tcp_velocity_mps=float(cfg.get("max_tcp_velocity_mps", 0.50)),
-        max_contact_force_n=float(cfg.get("max_contact_force_n", 60.0)),
+        max_tcp_velocity_mps=_limit_val("max_tcp_velocity_mps", 0.50),
+        max_contact_force_n=_limit_val("max_contact_force_n", 60.0),
         allowed_tools=tools_tuple,
-        min_bus_voltage_v=float(cfg.get("min_bus_voltage_v", 10.5)),
-        max_temp_c=float(cfg.get("max_temp_c", 65.0)),
-        max_joint_drift_rad=float(cfg.get("max_joint_drift_rad", 0.04)),
-        max_tcp_drift_mm=float(cfg.get("max_tcp_drift_mm", 0.50)),
+        min_bus_voltage_v=_limit_val("min_bus_voltage_v", 10.5),
+        max_temp_c=_limit_val("max_temp_c", 65.0),
+        max_joint_drift_rad=_limit_val("max_joint_drift_rad", 0.04),
+        max_tcp_drift_mm=_limit_val("max_tcp_drift_mm", 0.50),
         end_effector=ee_primary,
         end_effectors=ee_all,
     )
@@ -313,7 +327,13 @@ def load_manifest(path: Path) -> RobotManifest:
             if isinstance(cfg, dict):
                 embodiments[str(emb_name)] = _parse_embodiment(str(emb_name), cfg)
     elif "workspace_box_m" in data:
-        emb_name = str(data.get("robot_name", "default"))
+        emb_name = str(
+            data.get("robot_name")
+            or data.get("embodiment")
+            or data.get("cell_name")
+            or data.get("robot_id")
+            or "default"
+        )
         embodiments[emb_name] = _parse_embodiment(emb_name, data)
         top_level_ee_consumed = True
     else:
@@ -396,6 +416,7 @@ def verify_manifest_signature(
     pub_pem = public_key_path.read_bytes()
 
     # Prefer robot-md-gateway's official verifier when installed
+    gw_failure: SignatureCheckResult | None = None
     try:
         from robot_md_gateway.manifest_provenance import verify_manifest as gw_verify
 
@@ -406,8 +427,15 @@ def verify_manifest_signature(
                 return pub_pem
 
         res = gw_verify(manifest_path, resolver=_StaticResolver())
-        return SignatureCheckResult(
-            valid=res.accepted,
+        if res.accepted:
+            return SignatureCheckResult(
+                valid=True,
+                kid=res.kid,
+                reason=res.reason,
+                verified_via="robot_md_gateway.manifest_provenance",
+            )
+        gw_failure = SignatureCheckResult(
+            valid=False,
             kid=res.kid,
             reason=res.reason,
             verified_via="robot_md_gateway.manifest_provenance",
@@ -422,6 +450,8 @@ def verify_manifest_signature(
 
     match = SIG_RE.search(text)
     if match is None:
+        if gw_failure is not None:
+            return gw_failure
         return SignatureCheckResult(
             valid=False, kid=None, reason="no ROBOT-MD-SIG footer (signature absent)"
         )
@@ -432,18 +462,35 @@ def verify_manifest_signature(
             kid=kid,
             reason=f"signing kid '{kid}' does not match expected '{expected_kid}'",
         )
-    body = text[: match.start()].encode("utf-8")
-    sig = base64.b64decode(match.group("sig"))
+    raw_sig = match.group("sig").strip()
+    try:
+        if "-" in raw_sig or "_" in raw_sig:
+            pad = "=" * (-len(raw_sig) % 4)
+            sig = base64.urlsafe_b64decode(raw_sig + pad)
+        else:
+            pad = "=" * (-len(raw_sig) % 4)
+            sig = base64.b64decode(raw_sig + pad)
+    except Exception:
+        return SignatureCheckResult(valid=False, kid=kid, reason="signature base64 malformed")
     pub = serialization.load_pem_public_key(pub_pem)
     if not isinstance(pub, Ed25519PublicKey):
         return SignatureCheckResult(valid=False, kid=kid, reason="public key is not Ed25519")
-    try:
-        pub.verify(sig, body)
-    except InvalidSignature:
-        return SignatureCheckResult(
-            valid=False, kid=kid, reason="signature did not verify against the body"
-        )
-    return SignatureCheckResult(valid=True, kid=kid, reason="ok")
+
+    # Verify against canonical body (without the single newline immediately before the footer)
+    # as well as the body including that single newline (used by the JS cell-scaffolder).
+    body_without_nl = text[: match.start()].encode("utf-8")
+    body_with_nl = text[: match.start() + 1].encode("utf-8")
+    for candidate in (body_without_nl, body_with_nl):
+        try:
+            pub.verify(sig, candidate)
+            return SignatureCheckResult(valid=True, kid=kid, reason="ok")
+        except InvalidSignature:
+            continue
+    if gw_failure is not None:
+        return gw_failure
+    return SignatureCheckResult(
+        valid=False, kid=kid, reason="signature did not verify against the body"
+    )
 
 
 PRESET_EMBODIMENTS: dict[str, dict[str, Any]] = {

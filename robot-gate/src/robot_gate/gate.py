@@ -35,12 +35,19 @@ from .bounded_bridge import (
     build_envelope_doc,
     canonical_json_bytes,
     evaluate_hostile_stream,
+    sha256_canonical,
     sign_envelope_doc,
     validate_envelope_doc,
+    verify_cell_envelope_doc,
     verify_envelope_signature,
 )
 from .fingerprint import WorkspaceFingerprint, compute_fingerprint
 from .manifest import EmbodimentSpec, load_manifest, verify_manifest_signature
+from .oss_stack import (
+    default_integrations_config,
+    inspect_oss_stack,
+    normalize_integrations,
+)
 from .telemetry import (
     HardwareSnapshot,
     StaticBaselineProvider,
@@ -74,14 +81,24 @@ class GateConfig:
     # Where the cell's behaviour comes from (prompts, models, policies); see changes.py.
     behaviour_path: str = "behaviour.yaml"
     foreseen_public_key_path: str | None = None
+    # Strictly opt-in open-source ecosystem integrations (all enabled: false by default).
+    integrations: dict[str, dict[str, Any]] = field(default_factory=default_integrations_config)
 
     @classmethod
     def load(cls, path: Path) -> GateConfig:
         raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         if not isinstance(raw, dict):
             raise ValueError(f"{path} must contain a YAML mapping")
+        normalized_raw = dict(raw)
+        if "manifest_path" not in normalized_raw and "charter_path" in normalized_raw:
+            normalized_raw["manifest_path"] = normalized_raw["charter_path"]
+        if "audit_path" not in normalized_raw and "audit_log_path" in normalized_raw:
+            normalized_raw["audit_path"] = normalized_raw["audit_log_path"]
+        if "require_signed_manifest" not in normalized_raw and "require_charter_signature" in normalized_raw:
+            normalized_raw["require_signed_manifest"] = bool(normalized_raw["require_charter_signature"])
+        normalized_raw["integrations"] = normalize_integrations(normalized_raw.get("integrations"))
         allowed = {f.name for f in cls.__dataclass_fields__.values()}
-        filtered = {k: v for k, v in raw.items() if k in allowed}
+        filtered = {k: v for k, v in normalized_raw.items() if k in allowed}
         return cls(**filtered)
 
     def save(self, path: Path) -> None:
@@ -783,3 +800,215 @@ def run_gate_check(
         )
 
     return signed_receipt
+
+
+def _resolve_verify_public_key(root: Path, config: GateConfig) -> Path | None:
+    candidates: list[Path] = []
+    if config.public_key_path:
+        candidates.append((root / config.public_key_path).resolve())
+    candidates.append((root / ".robot-gate" / "keys" / "robot_gate.pub.pem").resolve())
+    candidates.append((root / ".robot-gate" / "keys" / "cell.pub").resolve())
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return (root / config.public_key_path).resolve() if config.public_key_path else None
+
+
+def verify_cell_workspace(
+    workspace_root: Path,
+    config: GateConfig | None = None,
+) -> dict[str, Any]:
+    """Offline cross-engine cryptographic and schema verification of a robot-gate cell.
+
+    Verifies cells scaffolded by either Python `robot-gate` or the JS plugin
+    (`scripts/cell-scaffolder.mjs`):
+      1. `ROBOT.md` (schema v1.0 / v1.1 parsing + Ed25519 signature when required/present)
+      2. `envelope.json` (RFC 8785 JCS Ed25519 signature + `bounded-embodiment` Envelope 0.2 check)
+      3. `audit_log.jsonl` (offline SHA-256 hash chain verification)
+      4. `oss_stack` offline lineage snapshot (zero network calls)
+    """
+    root = workspace_root.resolve()
+    gate_yaml_path = root / "gate.yaml"
+    raw_gate_yaml: dict[str, Any] = {}
+    if gate_yaml_path.is_file():
+        loaded_raw = yaml.safe_load(gate_yaml_path.read_text(encoding="utf-8")) or {}
+        if isinstance(loaded_raw, dict):
+            raw_gate_yaml = loaded_raw
+    cfg = config if config is not None else (GateConfig.load(gate_yaml_path) if gate_yaml_path.is_file() else GateConfig())
+    explicit_kid = str(raw_gate_yaml["signing_kid"]) if "signing_kid" in raw_gate_yaml and raw_gate_yaml["signing_kid"] else None
+    pub_key_path = _resolve_verify_public_key(root, cfg)
+
+    errors: list[str] = []
+    checks: dict[str, Any] = {}
+
+    # 1. Manifest verification
+    manifest_path = (root / cfg.manifest_path).resolve()
+    embodiment: EmbodimentSpec | None = None
+    manifest_info: dict[str, Any] = {
+        "path": str(manifest_path),
+        "present": manifest_path.is_file(),
+        "valid": False,
+    }
+    if not manifest_path.is_file():
+        errors.append(f"ROBOT.md not found at {manifest_path}")
+    else:
+        try:
+            manifest = load_manifest(manifest_path)
+            target_emb = cfg.embodiment if (cfg.embodiment and cfg.embodiment in manifest.embodiments) else None
+            embodiment = manifest.get_embodiment(target_emb)
+            manifest_info["schema_version"] = manifest.schema_version
+            manifest_info["embodiment"] = embodiment.name
+            manifest_info["dof"] = embodiment.dof
+            manifest_info["exclusion_count"] = len(embodiment.exclusions)
+            manifest_info["signed"] = bool(manifest.signature_b64)
+            manifest_info["signature_kid"] = manifest.signature_kid
+            if cfg.require_signed_manifest or manifest.signature_b64:
+                sig_res = verify_manifest_signature(
+                    manifest_path,
+                    pub_key_path,
+                    expected_kid=explicit_kid,
+                )
+                manifest_info["signature_valid"] = sig_res.valid
+                manifest_info["signature_verified_via"] = sig_res.verified_via
+                manifest_info["signature_reason"] = sig_res.reason
+                if not sig_res.valid:
+                    errors.append(f"ROBOT.md signature invalid: {sig_res.reason}")
+                else:
+                    manifest_info["valid"] = True
+            else:
+                manifest_info["signature_valid"] = None
+                manifest_info["signature_required"] = False
+                manifest_info["valid"] = True
+        except Exception as exc:
+            manifest_info["error"] = str(exc)
+            errors.append(f"ROBOT.md failed to parse: {exc}")
+    checks["manifest"] = manifest_info
+
+    # 2. Envelope verification via bounded-embodiment (verify EVERY distinct existing copy)
+    raw_env_candidates = [
+        (root / cfg.envelope_path).resolve(),
+        (root / "envelope.json").resolve(),
+        (root / ".robot-gate" / "envelope.json").resolve(),
+    ]
+    existing_env_paths: list[Path] = []
+    seen_env_paths: set[Path] = set()
+    for cand in raw_env_candidates:
+        if cand not in seen_env_paths and cand.is_file():
+            seen_env_paths.add(cand)
+            existing_env_paths.append(cand)
+
+    if existing_env_paths:
+        primary_res: dict[str, Any] | None = None
+        all_env_errors: list[str] = []
+        per_file_results: list[dict[str, Any]] = []
+        canonical_digests: list[tuple[Path, str]] = []
+
+        for env_path in existing_env_paths:
+            try:
+                env_doc = json.loads(env_path.read_text(encoding="utf-8"))
+                env_res = verify_cell_envelope_doc(
+                    env_doc,
+                    pub_key_path,
+                    require_signature=bool(cfg.require_signed_manifest),
+                )
+                env_res["path"] = str(env_path)
+                env_res["present"] = True
+                if isinstance(env_doc, dict):
+                    unsigned_doc = {k: v for k, v in env_doc.items() if k != "signature"}
+                    canonical_digests.append((env_path, sha256_canonical(unsigned_doc)))
+                if not env_res["valid"]:
+                    for e_msg in env_res["errors"]:
+                        all_env_errors.append(f"{env_path.name}: {e_msg}")
+                per_file_results.append(env_res)
+                if primary_res is None:
+                    primary_res = dict(env_res)
+            except Exception as exc:
+                err = f"envelope.json failed to parse ({env_path}): {exc}"
+                all_env_errors.append(err)
+                fail_entry = {
+                    "path": str(env_path),
+                    "present": True,
+                    "valid": False,
+                    "schema_ok": False,
+                    "signature_ok": False,
+                    "errors": [err],
+                }
+                per_file_results.append(fail_entry)
+                if primary_res is None:
+                    primary_res = dict(fail_entry)
+
+        if len(canonical_digests) > 1:
+            first_path, first_digest = canonical_digests[0]
+            for other_path, other_digest in canonical_digests[1:]:
+                if other_digest != first_digest:
+                    all_env_errors.append(
+                        f"envelope split-brain mismatch: {first_path} ({first_digest[:19]}...) "
+                        f"diverges from {other_path} ({other_digest[:19]}...)"
+                    )
+
+        assert primary_res is not None
+        primary_res["paths_verified"] = [str(p) for p in existing_env_paths]
+        primary_res["copies_checked"] = len(existing_env_paths)
+        primary_res["schema_ok"] = all(bool(r.get("schema_ok")) for r in per_file_results)
+        primary_res["signature_ok"] = all(bool(r.get("signature_ok")) for r in per_file_results)
+        primary_res["errors"] = all_env_errors
+        primary_res["valid"] = len(all_env_errors) == 0
+        if all_env_errors:
+            errors.extend(all_env_errors)
+        checks["envelope"] = primary_res
+    elif embodiment is not None:
+        derived_doc = build_envelope_doc(
+            machine_id=embodiment.name,
+            workspace_min=embodiment.workspace.bmin,
+            workspace_max=embodiment.workspace.bmax,
+            exclusions=[(ex.name, ex.bmin, ex.bmax) for ex in embodiment.exclusions],
+            max_tcp_velocity_mps=embodiment.max_tcp_velocity_mps,
+            max_contact_force_n=embodiment.max_contact_force_n,
+        )
+        ok_env, note_env = validate_envelope_doc(derived_doc)
+        if not ok_env:
+            errors.append(note_env)
+        checks["envelope"] = {
+            "path": None,
+            "present": False,
+            "derived_from_manifest": True,
+            "valid": ok_env,
+            "format": "bounded-embodiment/0.2",
+            "bounded_embodiment_version": bounded_embodiment_version(),
+            "detail": note_env,
+            "errors": [] if ok_env else [note_env],
+        }
+    else:
+        checks["envelope"] = {
+            "path": None,
+            "present": False,
+            "valid": False,
+            "errors": ["no envelope.json and manifest could not be loaded"],
+        }
+
+    # 3. Audit log hash-chain verification
+    audit_path = (root / cfg.audit_path).resolve()
+    audit_res = verify_audit_chain(audit_path, public_key_path=pub_key_path)
+    if not audit_res.valid:
+        errors.append(f"audit chain invalid: {audit_res.error}")
+    checks["audit"] = {
+        "path": str(audit_path),
+        "present": audit_path.is_file(),
+        "valid": audit_res.valid,
+        "record_count": audit_res.record_count,
+        "head_hash": audit_res.head_hash,
+        "error": audit_res.error,
+    }
+
+    oss_stack = inspect_oss_stack(root, config=cfg)
+
+    return {
+        "ok": len(errors) == 0,
+        "workspace": str(root),
+        "gate_yaml_present": gate_yaml_path.is_file(),
+        "bounded_embodiment_version": bounded_embodiment_version(),
+        "checks": checks,
+        "errors": errors,
+        "oss_stack": oss_stack,
+        "safety_boundary": oss_stack["safety_boundary"],
+    }

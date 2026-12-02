@@ -134,7 +134,19 @@ from .changes import DecisionError, decide, load_foreseen, record_change, verify
 from .changes import capture_state as _capture_change_state
 from .changes import status as _change_status
 from . import foreseen as _foreseen
-from .gate import GateConfig, GateReceipt, _resolve_signing_key_path, run_gate_check
+from .gate import (
+    GateConfig,
+    GateReceipt,
+    _resolve_signing_key_path,
+    run_gate_check,
+    verify_cell_workspace,
+)
+from .oss_stack import (
+    build_integrations_config,
+    format_oss_stack_text,
+    inspect_oss_stack,
+    normalize_integrations,
+)
 from .passport import _normalize_domain as _normalize_signer_domain
 from .passport import (
     PASSPORT_FILENAME,
@@ -267,8 +279,51 @@ def _adopt_existing_manifest(
     The ROBOT.md is read as-is and never rewritten unless --sign is passed.
     """
     if gate_yaml.exists():
-        print(f"{root} is already set up for robot-gate (gate.yaml exists).")
-        print(f"Next: robot-gate check --dir {root} --sim-only")
+        req_gateway = bool(getattr(args, "with_gateway", False))
+        req_robot_md = bool(getattr(args, "with_robot_md", False))
+        req_rcan = bool(getattr(args, "with_rcan", False))
+        req_rrf_url = (getattr(args, "rrf_url", None) or "").strip() or None
+        req_hal = bool(getattr(args, "with_hal", False))
+        has_opt_in_request = any((req_gateway, req_robot_md, req_rcan, bool(req_rrf_url), req_hal))
+
+        if not has_opt_in_request:
+            print(f"{root} is already set up for robot-gate (gate.yaml exists).")
+            print(f"Next: robot-gate check --dir {root} --sim-only")
+            return 0
+
+        # Preserve all existing gate.yaml keys/settings while enabling requested opt-in integrations
+        try:
+            GateConfig.load(gate_yaml)
+            raw_existing = yaml.safe_load(gate_yaml.read_text(encoding="utf-8")) or {}
+            if not isinstance(raw_existing, dict):
+                raise ValueError(f"{gate_yaml} must contain a YAML mapping")
+        except Exception as exc:  # noqa: BLE001
+            print(f"error: could not read {gate_yaml}: {exc}", file=sys.stderr)
+            return 2
+
+        merged = normalize_integrations(raw_existing.get("integrations"))
+        enabled_now: list[str] = []
+        if req_gateway:
+            merged["robot_md_gateway"]["enabled"] = True
+            enabled_now.append("robot_md_gateway")
+        if req_robot_md:
+            merged["robot_md"]["enabled"] = True
+            enabled_now.append("robot_md")
+        if req_rcan:
+            merged["rcan"]["enabled"] = True
+            enabled_now.append("rcan")
+        if req_rrf_url:
+            merged["rrf"]["enabled"] = True
+            merged["rrf"]["url"] = req_rrf_url
+            enabled_now.append(f"rrf ({req_rrf_url})")
+        if req_hal:
+            merged["castor_hal"]["enabled"] = True
+            enabled_now.append("castor_hal")
+
+        raw_existing["integrations"] = merged
+        gate_yaml.write_text(yaml.safe_dump(raw_existing, sort_keys=False), encoding="utf-8")
+        print(f"Updated opt-in integrations in existing {gate_yaml}: {', '.join(enabled_now)}")
+        print(f"Next: robot-gate stack --dir {root}")
         return 0
     try:
         manifest = load_manifest(manifest_path)
@@ -285,10 +340,18 @@ def _adopt_existing_manifest(
         )
         print("Pass --force to replace it with a robot-gate preset.", file=sys.stderr)
         return 2
+    integrations = build_integrations_config(
+        with_gateway=bool(getattr(args, "with_gateway", False)),
+        with_robot_md=bool(getattr(args, "with_robot_md", False)),
+        with_rcan=bool(getattr(args, "with_rcan", False)),
+        rrf_url=getattr(args, "rrf_url", None),
+        with_hal=bool(getattr(args, "with_hal", False)),
+    )
     cfg = GateConfig(
         embodiment=names[0],
         require_signed_manifest=bool(args.sign),
         signing_kid=args.kid,
+        integrations=integrations,
     )
     if args.sign:
         priv = root / cfg.private_key_path  # type: ignore[operator]
@@ -320,10 +383,18 @@ def _cmd_init(args: argparse.Namespace) -> int:
     manifest_path.write_text(
         render_preset_manifest(args.preset, organization=args.org), encoding="utf-8"
     )
+    integrations = build_integrations_config(
+        with_gateway=bool(getattr(args, "with_gateway", False)),
+        with_robot_md=bool(getattr(args, "with_robot_md", False)),
+        with_rcan=bool(getattr(args, "with_rcan", False)),
+        rrf_url=getattr(args, "rrf_url", None),
+        with_hal=bool(getattr(args, "with_hal", False)),
+    )
     cfg = GateConfig(
         embodiment=args.preset.replace("-", "_"),
         require_signed_manifest=bool(args.sign),
         signing_kid=args.kid,
+        integrations=integrations,
     )
     if args.sign:
         priv = root / cfg.private_key_path  # type: ignore[operator]
@@ -788,6 +859,39 @@ def _cmd_why(args: argparse.Namespace) -> int:
                 print(f"  [{ts}] {rc}{suffix} | Docs: {_docs_url_for_reason_code(rc)}")
 
     return 0 if receipt.passed else 1
+
+
+def _cmd_stack(args: argparse.Namespace) -> int:
+    root = Path(args.dir).resolve()
+    stack = inspect_oss_stack(root)
+    if args.json:
+        print(json.dumps(stack, indent=2))
+    else:
+        print(format_oss_stack_text(stack))
+    return 0
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    root = Path(args.dir).resolve()
+    res = verify_cell_workspace(root)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif res["ok"]:
+        m = res["checks"]["manifest"]
+        e = res["checks"]["envelope"]
+        a = res["checks"]["audit"]
+        print(
+            f"VERIFIED: {root} "
+            f"(ROBOT.md v{m.get('schema_version', '?')} [{m.get('embodiment', '?')}], "
+            f"envelope={e.get('format', '?')}, "
+            f"bounded-embodiment {res['bounded_embodiment_version']}, "
+            f"audit={a.get('record_count', 0)} record(s))"
+        )
+    else:
+        print(f"FAILED: {root} ({len(res['errors'])} error(s))", file=sys.stderr)
+        for err in res["errors"]:
+            print(f"  - {err}", file=sys.stderr)
+    return 0 if res["ok"] else 1
 
 
 def _cmd_verify_audit(args: argparse.Namespace) -> int:
@@ -4293,7 +4397,52 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--kid", default="local-dev-1")
     p_init.add_argument("--sign", action="store_true", help="Generate Ed25519 keypair and sign ROBOT.md")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing ROBOT.md")
+    p_init.add_argument(
+        "--with-gateway",
+        action="store_true",
+        default=False,
+        help="Opt in to robot-md-gateway (:8080) integration in gate.yaml (default: OFF)",
+    )
+    p_init.add_argument(
+        "--with-robot-md",
+        action="store_true",
+        default=False,
+        help="Opt in to robot-md CLI integration in gate.yaml (default: OFF)",
+    )
+    p_init.add_argument(
+        "--with-rcan",
+        action="store_true",
+        default=False,
+        help="Opt in to RCAN key-set (rcan-keys.json) integration in gate.yaml (default: OFF)",
+    )
+    p_init.add_argument(
+        "--rrf-url",
+        default=None,
+        help="Opt in to Robot Registry Foundation (RRF) key resolver URL (default: OFF, 0 outbound calls)",
+    )
+    p_init.add_argument(
+        "--with-hal",
+        action="store_true",
+        default=False,
+        help="Opt in to castor-hal hardware driver integration in gate.yaml (default: OFF)",
+    )
     p_init.set_defaults(func=_cmd_init)
+
+    p_stack = sub.add_parser(
+        "stack",
+        help="Show active offline open-source core specs and strictly opt-in ecosystem layer statuses",
+    )
+    p_stack.add_argument("--dir", default=".", help="Workspace directory containing optional gate.yaml")
+    p_stack.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_stack.set_defaults(func=_cmd_stack)
+
+    p_verify = sub.add_parser(
+        "verify",
+        help="Offline-verify ROBOT.md, envelope.json (bounded-embodiment), and audit_log.jsonl",
+    )
+    p_verify.add_argument("--dir", default=".", help="Workspace directory to verify")
+    p_verify.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_verify.set_defaults(func=_cmd_verify)
 
     p_conn = sub.add_parser(
         "connect",

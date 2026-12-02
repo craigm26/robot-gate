@@ -8,7 +8,24 @@ Open-source tools from [Graft Robotics](https://graftrobotics.ai) for robots dri
 | [`graft-core/`](graft-core/) | Optional Rust version of the path check and a record verifier, used by robot-gate when installed. | `uvx --with graft-core robot-gate ...` |
 | [`graft-verify/`](graft-verify/) | Rust checks for cell passports, the public log and RCAN signer key files. | Rust crate |
 
-Setting up an SO-ARM101 from scratch, including registering it with the Robot Registry Foundation: <https://graftrobotics.ai/start/>.
+Setting up an SO-ARM101 from scratch, including optional registration with the Robot Registry Foundation: <https://graftrobotics.ai/start/>.
+
+## Open-Source Stack (Core Specs + Strictly Opt-In Layers)
+
+Graft Robotics builds on an offline-first open-source core (**`bounded-embodiment`** Envelope 0.2 + RFC 8785 JCS + Ed25519, **`ROBOT.md/1.1`**, **`graft-core`**, and **`graft-verify`**) with local keys by default and zero forced network calls. Higher-level ecosystem layers (**`robot-md-gateway`**, **`robot-md`**, **`RCAN`**, **`RRF`**, and **`castor-hal`**) are **strictly opt-in** (`enabled: false` by default in `gate.yaml`).
+
+```bash
+# Inspect active core specs and opt-in layer status offline
+robot-gate stack --dir .
+
+# Optional extras (only install what you explicitly choose)
+uv tool install "robot-gate[gateway]"   # robot-md-gateway (:8080)
+uv tool install "robot-gate[rcan]"      # RCAN signer key-set support
+uv tool install "robot-gate[hal]"       # castor-hal (Serial / CAN / ROS 2)
+uv tool install "robot-gate[stack]"     # server + robot-md + rcan bundle
+```
+
+See [docs/OPEN_SOURCE_STACK.md](docs/OPEN_SOURCE_STACK.md) for the full two-layer architecture, `gate.yaml` `integrations:` schema, and `robot-gate init` / `robot-gate stack` CLI reference.
 
 ## Try it: Graft Bench
 
@@ -72,7 +89,7 @@ See [docs/CLAUDE_DESKTOP.md](docs/CLAUDE_DESKTOP.md) for OS-specific config path
 
 ## What it is not
 
-Software only, with no PL or SIL rating. It does not make a robot compliant, certified or safe. Keep a hardwired emergency stop within reach whenever a robot has power, and do your own risk assessment.
+Software only, with no PL or SIL rating (0 PL/SIL). It does not make a robot compliant, approved, or safe. Keep a hardwired ISO 13850 emergency stop within reach whenever a robot has power, and do your own risk assessment.
 
 Our goal is full compliance for AI-driven robots. Today these tools cover pre-flight checks and the evidence records; the rest of a technical file is still your work.
 
