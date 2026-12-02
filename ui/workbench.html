@@ -2348,7 +2348,7 @@
             <!-- Named Poses & Gripper Control Strip -->
             <div class="bob-strip" id="bobControlStrip">
               <div class="bob-group">
-                <span class="bob-label mono" id="poseStripLabel">DEMO ARM POSES <span class="pose-mode-tag sim">(SIM)</span></span>
+                <span class="bob-label mono" id="poseStripLabel"><span id="bobPosesTitle">DEMO ARM POSES</span> <span class="pose-mode-tag sim" id="bobModeTag">(SIM)</span></span>
                 <div class="bob-poses" id="bobPoseBtns">
                   <button type="button" class="btn btn-sm pose-btn active" data-pose="home">Home</button>
                   <button type="button" class="btn btn-sm pose-btn" data-pose="ready">Ready</button>
@@ -4120,8 +4120,10 @@
     });
     const poseTitle = document.getElementById("bobPosesTitle");
     if (poseTitle) {
+      const pid = state.presetId || state.preset || "demo-arm";
       const presetMap = { "demo-arm": "DEMO ARM", "so-arm101": "SO-ARM101", ur5e: "UR5E", "fairino-fr5": "FR5", xarm6: "XARM 6", "asimov-1": "ASIMOV 1" };
-      poseTitle.textContent = (presetMap[state.preset] || String(state.preset || "ARM").toUpperCase()) + " POSES";
+      const label = (state.mode === "live_bridge" && pid === "demo-arm") ? "BOB" : (presetMap[pid] || String(pid || "ARM").toUpperCase());
+      poseTitle.textContent = label + " POSES";
     }
     const modeTag = document.getElementById("bobModeTag");
     if (modeTag) {
@@ -5445,6 +5447,10 @@
 
   function updatePromoButtonState() {
     const needChecks = state.selectedPromoTier !== "L0_OBSERVE";
+    const checklistEl = document.getElementById("promoChecklist");
+    const ttlEl = document.getElementById("ttlRow");
+    if (checklistEl) checklistEl.style.display = needChecks ? "" : "none";
+    if (ttlEl) ttlEl.style.display = needChecks ? "" : "none";
     const allChecked = Array.from(document.querySelectorAll(".promo-chk")).every((c) => c.checked);
     document.getElementById("btnApplyTier").disabled = needChecks && !allChecked;
   }
@@ -5713,6 +5719,7 @@
       const res = await bridge.callTool("app_set_trust_tier", withWorkspace({
         level: serverLevel,
         humanConfirmed: true,
+        workspaceClear: true,
         estopVerified: true,
         leaseMinutes: state.selectedTtlMin,
         reason: "Operator verified 3-point checklist in Workbench"
@@ -5725,6 +5732,7 @@
       state.trustExpiryTs = state.trustTier === "L0_OBSERVE" ? null : (Date.now() + state.selectedTtlMin * 60000);
       closeTrustPopover();
       renderTopBar();
+      renderBobControls();
       renderPreviewBanner();
       showToast("Trust tier set to " + state.trustTier + (state.trustExpiryTs ? " (" + state.selectedTtlMin + "m lease)" : ""));
       bridge.updateModelContext({ event: "trust_tier_changed", trustTier: state.trustTier, ttlMinutes: state.selectedTtlMin });
@@ -5783,7 +5791,11 @@
         ? ("Replan a clear path around " + (state.preview.hitBox ? state.preview.hitBox.id : "obstacles") + " for " + state.cellName + " toward (" + tgt.map((n) => Math.round(n * 1000)).join(", ") + ") mm.")
         : ("Propose guarded motion for " + state.cellName + " to TCP (" + tgt.map((n) => Math.round(n * 1000)).join(", ") + ") mm under " + state.trustTier + ".");
       const sent = await bridge.sendMessage(msg);
-      showToast(sent ? "Motion request sent to chat" : "Chat request prepared: " + msg);
+      if (sent) {
+        showToast("Motion request sent to chat");
+      } else {
+        copyText(msg, "motion prompt (paste in chat)");
+      }
     });
     document.getElementById("btnProbeHw").addEventListener("click", async () => {
       const res = await bridge.callTool("app_probe_hardware", withWorkspace({}));
