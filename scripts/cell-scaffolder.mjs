@@ -222,11 +222,25 @@ export function readGateReceiptSummary(workspaceDir) {
   const absDir = path.resolve(workspaceDir || process.cwd());
   const gateYaml = safeReadText(path.join(absDir, "gate.yaml"));
   const configuredRel = extractYamlScalar(gateYaml, "receipt_path");
+  const rawTtl = Number(extractYamlScalar(gateYaml, "receipt_ttl_s"));
+  const ttlSeconds = Number.isFinite(rawTtl) && rawTtl > 0 ? Math.round(rawTtl) : 3600;
   const receiptPath =
     configuredRel && configuredRel !== "null" && configuredRel !== "~"
       ? path.resolve(absDir, configuredRel)
       : path.join(absDir, ".robot-gate", "gate_receipt.json");
   const raw = safeReadJson(receiptPath) || safeReadJson(path.join(absDir, ".robot-gate", "gate_receipt.json"));
+
+  const computeAgeInfo = (tsUtc) => {
+    let ageSeconds = null;
+    if (tsUtc) {
+      const parsedMs = Date.parse(tsUtc);
+      if (Number.isFinite(parsedMs)) {
+        ageSeconds = Math.max(0, Math.round((Date.now() - parsedMs) / 1000));
+      }
+    }
+    const expired = ageSeconds !== null && ttlSeconds > 0 && ageSeconds > ttlSeconds;
+    return { ageSeconds, ttlSeconds, expired };
+  };
 
   if (!raw || typeof raw !== "object") {
     const emptyStages = {
@@ -241,6 +255,9 @@ export function readGateReceiptSummary(workspaceDir) {
       passed: false,
       simOnlyPassed: false,
       tsUtc: null,
+      ageSeconds: null,
+      ttlSeconds,
+      expired: false,
       embodiment: null,
       fingerprint: null,
       ...emptyStages,
@@ -272,18 +289,24 @@ export function readGateReceiptSummary(workspaceDir) {
         metrics: st.metrics && typeof st.metrics === "object" ? st.metrics : null,
       });
     }
+    const tsUtc = raw.ts_utc || raw.tsUtc || null;
+    const { ageSeconds, expired } = computeAgeInfo(tsUtc);
+    const allStagesPassed = Boolean(raw.passed) && stageMap.hardware_drift === "PASS";
     return {
       present: true,
       format: "python_4stage",
-      passed: Boolean(raw.passed),
+      passed: Boolean(raw.passed) && !expired,
       simOnlyPassed: Boolean(raw.sim_only_passed ?? raw.passed),
-      tsUtc: raw.ts_utc || raw.tsUtc || null,
+      tsUtc,
+      ageSeconds,
+      ttlSeconds,
+      expired,
       embodiment: raw.embodiment || raw.cellName || null,
       fingerprint: raw.fingerprint || null,
       ...stageMap,
       stages: stageMap,
       stageDetails,
-      needsLiveCheck: stageMap.hardware_drift !== "PASS",
+      needsLiveCheck: !allStagesPassed || expired,
     };
   }
 
@@ -294,12 +317,17 @@ export function readGateReceiptSummary(workspaceDir) {
     regression_suite: verdictAllow ? "PASS" : "FAIL",
     audit_integrity: verdictAllow ? "PASS" : "NOT_MEASURED",
   };
+  const tsUtc = raw.tsUtc || raw.ts_utc || null;
+  const { ageSeconds, expired } = computeAgeInfo(tsUtc);
   return {
     present: true,
     format: "js_receipt",
-    passed: verdictAllow,
+    passed: verdictAllow && !expired,
     simOnlyPassed: verdictAllow,
-    tsUtc: raw.tsUtc || raw.ts_utc || null,
+    tsUtc,
+    ageSeconds,
+    ttlSeconds,
+    expired,
     embodiment: raw.cellName || raw.preset || null,
     fingerprint: raw.envelopeSha256 || raw.planHash || null,
     ...jsStages,

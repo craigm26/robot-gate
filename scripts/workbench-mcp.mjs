@@ -1343,6 +1343,30 @@ function hasCellCharterOnDisk(dirPath) {
   }
 }
 
+function isTempTestDir(dirPath) {
+  try {
+    const abs = path.resolve(dirPath);
+    const tmp = path.resolve(os.tmpdir());
+    return abs === tmp || abs.startsWith(tmp + path.sep);
+  } catch {
+    return false;
+  }
+}
+
+function canAutoBindToLiveCell(effectiveDir, baseState, liveCellDir, allowAutoBind, { forceOnLiveCheck = false } = {}) {
+  if (!liveCellDir) return false;
+  if (path.resolve(liveCellDir) === path.resolve(effectiveDir)) return false;
+  if (baseState?.initialized) return false;
+  if (hasCellCharterOnDisk(effectiveDir) || fs.existsSync(path.join(effectiveDir, "gate.yaml"))) {
+    return false;
+  }
+  // Never hijack isolated temp directories used by QA / automated tests unless explicitly running a live check
+  if (isTempTestDir(effectiveDir) && !forceOnLiveCheck) {
+    return false;
+  }
+  return Boolean(allowAutoBind || forceOnLiveCheck);
+}
+
 function resolveLiveCellDir(probeResult) {
   if (!probeResult?.bridgeReachable) return null;
 
@@ -1416,19 +1440,26 @@ async function runLiveHardwareCheck(cellDir) {
     };
   }
 
-  // Strictly read-only L0_OBSERVE commands via execFile (no shell, never energizes motors)
+  // Strictly read-only L0_OBSERVE commands via execFile (no shell, never energizes motors).
+  // Only capture a baseline hardware_profile.json if one does not exist yet, so real hardware drift is never masked.
+  const hwProfilePath = path.join(absDir, "hardware_profile.json");
+  const hadBaseline = fs.existsSync(hwProfilePath);
   let snapshotOut = "";
-  let snapshotOk = false;
-  try {
-    const res = await execFileAsync(rgBin, ["snapshot", "--dir", absDir, "--live"], {
-      timeout: 20000,
-      maxBuffer: 1024 * 1024,
-    });
-    snapshotOk = true;
-    snapshotOut = [res.stdout, res.stderr].filter(Boolean).join("\n").trim();
-  } catch (err) {
-    snapshotOk = false;
-    snapshotOut = [err?.stdout, err?.stderr, err?.message].filter(Boolean).join("\n").trim();
+  let snapshotOk = hadBaseline;
+  let snapshotRan = false;
+  if (!hadBaseline) {
+    snapshotRan = true;
+    try {
+      const res = await execFileAsync(rgBin, ["snapshot", "--dir", absDir, "--live"], {
+        timeout: 20000,
+        maxBuffer: 1024 * 1024,
+      });
+      snapshotOk = true;
+      snapshotOut = [res.stdout, res.stderr].filter(Boolean).join("\n").trim();
+    } catch (err) {
+      snapshotOk = false;
+      snapshotOut = [err?.stdout, err?.stderr, err?.message].filter(Boolean).join("\n").trim();
+    }
   }
 
   let checkOut = "";
@@ -1448,24 +1479,33 @@ async function runLiveHardwareCheck(cellDir) {
   }
 
   const receiptSummary = readGateReceiptSummary(absDir);
-  const output = [
-    `$ robot-gate snapshot --dir ${absDir} --live (${snapshotOk ? "OK" : "ERROR"})`,
-    snapshotOut || "(no output)",
-    "",
-    `$ robot-gate check --dir ${absDir} --live (${checkOk ? "PASS" : `EXIT ${checkExitCode}`})`,
-    checkOut || "(no output)",
-  ].join("\n");
+  const outputLines = [];
+  if (snapshotRan) {
+    outputLines.push(`$ robot-gate snapshot --dir ${absDir} --live (${snapshotOk ? "OK" : "ERROR"})`);
+    outputLines.push(snapshotOut || "(no output)");
+    outputLines.push("");
+  }
+  outputLines.push(`$ robot-gate check --dir ${absDir} --live (${checkOk ? "PASS" : `EXIT ${checkExitCode}`})`);
+  outputLines.push(checkOut || "(no output)");
+  const output = outputLines.join("\n");
+  const passed = Boolean(checkOk && receiptSummary.passed && !receiptSummary.expired);
+  const errorMsg = passed
+    ? null
+    : (checkOut || snapshotOut || `Live hardware check exited with code ${checkExitCode}`).trim();
 
   return {
-    ok: true,
-    passed: Boolean(checkOk && receiptSummary.passed),
+    ok: passed,
+    passed,
     snapshotOk,
+    snapshotRan,
     checkExitCode,
     readOnlyL0: true,
     cellDir: absDir,
     stages: receiptSummary.stageDetails,
     stageMap: receiptSummary.stages,
+    receiptSummary,
     hardware_drift: receiptSummary.hardware_drift,
+    error: errorMsg,
     output,
     tsUtc,
   };
@@ -1662,10 +1702,7 @@ async function loadEnrichedCellState(
 
   let autoBoundLiveCell = false;
   if (
-    allowAutoBind &&
-    !baseState.initialized &&
-    liveCellDir &&
-    path.resolve(liveCellDir) !== path.resolve(effectiveDir)
+    canAutoBindToLiveCell(effectiveDir, baseState, liveCellDir, allowAutoBind)
   ) {
     effectiveDir = setActiveWorkspaceDir(liveCellDir);
     baseState = loadCellState(effectiveDir, STATE_DIR);
@@ -3341,7 +3378,7 @@ async function handleToolCall(name, rawArgs) {
       const state = await loadEnrichedCellState(workspaceDir, {
         probeLive: true,
         readServos: true,
-        allowAutoBind: !hasExplicitWorkspace,
+        allowAutoBind: true,
       });
       return {
         content: [
@@ -3371,7 +3408,7 @@ async function handleToolCall(name, rawArgs) {
       const state = await loadEnrichedCellState(workspaceDir, {
         probeLive: true,
         readServos: true,
-        allowAutoBind: !hasExplicitWorkspace,
+        allowAutoBind: true,
       });
       return {
         content: [
@@ -3527,7 +3564,7 @@ async function handleToolCall(name, rawArgs) {
         loadEnrichedCellState(workspaceDir, {
           probeLive: true,
           readServos: true,
-          allowAutoBind: !hasExplicitWorkspace && !args.preset,
+          allowAutoBind: !args.preset,
         }),
         probeLocalDriverMatches(),
       ]);
@@ -3600,10 +3637,9 @@ async function handleToolCall(name, rawArgs) {
       const liveCellDir = resolveLiveCellDir(bridgeProbe);
       let autoBoundLiveCell = false;
       if (
-        !hasExplicitWorkspace &&
-        !stateBefore.initialized &&
-        liveCellDir &&
-        path.resolve(liveCellDir) !== path.resolve(effectiveDir)
+        canAutoBindToLiveCell(effectiveDir, stateBefore, liveCellDir, true, {
+          forceOnLiveCheck: runLiveCheckFlag,
+        })
       ) {
         effectiveDir = setActiveWorkspaceDir(liveCellDir);
         stateBefore = loadCellState(effectiveDir, STATE_DIR);
@@ -3710,6 +3746,9 @@ async function handleToolCall(name, rawArgs) {
         liveCellDir,
         autoBoundLiveCell,
       });
+      if (liveCheckResult?.receiptSummary) {
+        state.gateReceiptStages = liveCheckResult.receiptSummary;
+      }
 
       return {
         content: [
@@ -4024,7 +4063,12 @@ async function handleToolCall(name, rawArgs) {
     }
 
     case "app_set_trust_tier": {
-      const stateBefore = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: false });
+      const stateBefore = await loadEnrichedCellState(workspaceDir, {
+        probeLive: true,
+        readServos: false,
+        allowAutoBind: true,
+      });
+      const effectiveDir = stateBefore.workspaceDir || workspaceDir;
       const rawTarget = args.level ?? args.tier ?? args.targetLevel;
       const targetLevel = normalizeTrustLevel(rawTarget);
       if (!targetLevel || !TRUST_ORDER.includes(targetLevel)) {
@@ -4097,7 +4141,7 @@ async function handleToolCall(name, rawArgs) {
       let bridgeForwarded = false;
       let bridgeResponse = null;
       if (stateBefore.bridge?.reachable) {
-        const bridge = createBridgeForState(workspaceDir, stateBefore);
+        const bridge = createBridgeForState(effectiveDir, stateBefore);
         if (isPromotion) {
           bridgeResponse = await bridge.promoteTrust({
             target_level: targetLevel,
@@ -4108,12 +4152,19 @@ async function handleToolCall(name, rawArgs) {
             sim_only: Boolean(args.simOnly ?? args.sim_only ?? false),
           });
           if (!bridgeResponse.ok || bridgeResponse.data?.ok === false) {
+            const rawErr =
+              bridgeResponse.error ||
+              (typeof bridgeResponse.data?.detail === "string"
+                ? bridgeResponse.data.detail
+                : bridgeResponse.data?.detail?.message || bridgeResponse.data?.error || bridgeResponse.data?.reason) ||
+              "Live bridge rejected trust promotion";
+            const errStr = typeof rawErr === "string" ? rawErr : JSON.stringify(rawErr);
             return {
               isError: true,
               content: [
                 {
                   type: "text",
-                  text: `DENY BY LIVE BRIDGE: Trust promotion to ${targetLevel} rejected (${bridgeResponse.error || "bridge error"}).`,
+                  text: `DENY BY LIVE BRIDGE: Trust promotion to ${targetLevel} rejected (${errStr}).`,
                 },
               ],
               structuredContent: {
@@ -4122,7 +4173,7 @@ async function handleToolCall(name, rawArgs) {
                   ok: false,
                   from: stateBefore.trust.level,
                   to: targetLevel,
-                  error: bridgeResponse.error || "Live bridge rejected trust promotion",
+                  error: errStr,
                   bridgeForwarded: false,
                   bridgeResponse,
                 },
@@ -4146,8 +4197,8 @@ async function handleToolCall(name, rawArgs) {
           ? null
           : new Date(Date.now() + Math.max(1, Math.min(240, leaseMinutes)) * 60_000).toISOString();
 
-      const rt = readRuntimeState(workspaceDir, STATE_DIR);
-      patchRuntimeState(workspaceDir, STATE_DIR, {
+      const rt = readRuntimeState(effectiveDir, STATE_DIR);
+      patchRuntimeState(effectiveDir, STATE_DIR, {
         ...(targetLevel === "L0_OBSERVE" ? { armed: false } : {}),
         trust: {
           ...(rt.trust || {}),
@@ -4165,14 +4216,14 @@ async function handleToolCall(name, rawArgs) {
 
       if (stateBefore.initialized) {
         setTrustTierOnDisk({
-          workspaceDir,
+          workspaceDir: effectiveDir,
           level: targetLevel,
           reason,
           leaseExpiresAt,
         });
       }
 
-      const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+      const state = enrichCellState(effectiveDir, loadCellState(effectiveDir, STATE_DIR));
       const tier = getTrustTier(targetLevel);
       return {
         content: [

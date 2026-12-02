@@ -524,6 +524,72 @@
     gap: 4px;
   }
 
+  .trust-error-box {
+    margin-bottom: 10px;
+    padding: 8px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--c-deny-bg);
+    border: 1px solid var(--c-deny-bd);
+    display: none;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .trust-error-box.show {
+    display: flex;
+  }
+
+  .trust-error-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--c-deny);
+  }
+
+  .trust-error-dismiss {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    font-size: 13px;
+    line-height: 1;
+    padding: 0 3px;
+  }
+
+  .trust-error-dismiss:hover {
+    color: var(--text-primary);
+  }
+
+  .trust-error-hint {
+    font-size: 11px;
+    color: var(--text-primary);
+    line-height: 1.35;
+  }
+
+  .trust-error-raw {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--c-deny);
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    padding: 5px 6px;
+    max-height: 76px;
+    overflow-y: auto;
+    word-break: break-word;
+    white-space: pre-wrap;
+    user-select: text;
+  }
+
+  .trust-error-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
   .latch-note {
     font-family: var(--font-mono);
     font-size: 10px;
@@ -2094,7 +2160,7 @@
     right: 12px;
     bottom: calc(40px + env(safe-area-inset-bottom, 0px));
     z-index: 200;
-    max-width: calc(100vw - 24px);
+    max-width: min(460px, calc(100vw - 24px));
     padding: 8px 12px;
     border-radius: var(--radius-md);
     background: var(--bg-elevated);
@@ -2105,11 +2171,50 @@
     pointer-events: none;
     transform: translateY(6px);
     transition: opacity 0.15s ease, transform 0.15s ease;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
   }
 
   .toast.show {
     opacity: 1;
     transform: translateY(0);
+  }
+
+  .toast.error {
+    pointer-events: auto;
+    border-color: var(--c-deny-bd);
+    background: var(--bg-elevated);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 10px 12px;
+  }
+
+  .toast-err-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .toast-err-msg {
+    font-size: 11.5px;
+    line-height: 1.38;
+    color: var(--text-primary);
+    word-break: break-word;
+    user-select: text;
+  }
+
+  .toast-err-tag {
+    color: var(--c-deny);
+    font-weight: 600;
+    margin-right: 4px;
+  }
+
+  .toast-err-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
   }
 
   /* ==================== RESPONSIVE BREAKPOINTS ==================== */
@@ -2467,6 +2572,20 @@
                 <button type="button" class="ttl-btn selected" data-min="15">15m</button>
                 <button type="button" class="ttl-btn" data-min="30">30m</button>
                 <button type="button" class="ttl-btn" data-min="60">60m</button>
+              </div>
+            </div>
+
+            <div class="trust-error-box" id="trustErrorBox" role="alert">
+              <div class="trust-error-head">
+                <span id="trustErrorTitle">Promotion blocked</span>
+                <button type="button" class="trust-error-dismiss" id="btnDismissTrustError" aria-label="Dismiss error">×</button>
+              </div>
+              <div class="trust-error-hint" id="trustErrorHint"></div>
+              <div class="trust-error-raw" id="trustErrorRaw"></div>
+              <div class="trust-error-actions">
+                <button type="button" class="btn btn-sm btn-accent" id="btnDiagnoseTrustError">Diagnose in Chat</button>
+                <button type="button" class="btn btn-sm" id="btnCopyTrustError">Copy Error</button>
+                <button type="button" class="btn btn-sm" id="btnFixTrustLiveCheck" style="display:none">Run Live Check (L0)</button>
               </div>
             </div>
 
@@ -3815,10 +3934,30 @@
 
     async callTool(name, args) {
       if (this.isEmbedded && this.initialized) {
+        const slowTools = new Set([
+          "app_probe_hardware",
+          "app_set_trust_tier",
+          "app_run_compliance",
+          "app_scaffold_cell"
+        ]);
+        const timeoutMs = slowTools.has(name) ? 45000 : 12000;
         try {
-          const res = await this._request("tools/call", { name, arguments: args || {} }, 10000);
+          const res = await this._request("tools/call", { name, arguments: args || {} }, timeoutMs);
           return this._extractStructured(res) || res;
-        } catch (_err) {
+        } catch (err) {
+          const errMsg = String((err && err.message) || err || "MCP tool call failed");
+          if (name === "app_set_trust_tier") {
+            return {
+              ok: false,
+              trustChange: { ok: false, error: errMsg }
+            };
+          }
+          if (name === "app_probe_hardware" && args && args.runLiveCheck) {
+            return {
+              ok: false,
+              liveCheckResult: { ok: false, passed: false, error: errMsg, output: errMsg }
+            };
+          }
           // Graceful fallback to local deterministic engine if tool unavailable
         }
       }
@@ -4291,14 +4430,137 @@
     return { base: [baseR, baseZ], elbow: [ex, ez], tcp: [r, tcp[2]] };
   }
 
-  /* ==================== TOAST & CLIPBOARD ==================== */
+  /* ==================== TOAST, DIAGNOSTIC ERRORS & CLIPBOARD ==================== */
   let toastTimer = 0;
+  let lastTrustError = null;
+
+  function buildDiagnosticPrompt(contextLabel, errorMsg, extra) {
+    const gr = state.gateReceiptStages || {};
+    const stObj = (gr.stages && typeof gr.stages === "object" && !Array.isArray(gr.stages)) ? gr.stages : gr;
+    const mSt = normalizeLatchStageStatus(stObj.manifest_provenance ?? stObj.manifest ?? "NOT_MEASURED");
+    const hSt = normalizeLatchStageStatus(stObj.hardware_drift ?? stObj.hw_drift ?? "NOT_MEASURED");
+    const rSt = normalizeLatchStageStatus(stObj.regression_suite ?? stObj.regression ?? "NOT_MEASURED");
+    const aSt = normalizeLatchStageStatus(stObj.audit_integrity ?? stObj.audit ?? "NOT_MEASURED");
+    const ageStr = typeof gr.ageSeconds === "number" ? (gr.ageSeconds + "s / TTL " + (gr.ttlSeconds || 3600) + "s" + (gr.expired ? " [EXPIRED]" : "")) : "unknown";
+    const lines = [
+      "Diagnose this Graft Robotics Workbench error:",
+      "- Action: " + (contextLabel || "Workbench operation"),
+      "- Error: " + String(errorMsg || "Unknown error"),
+      "- Cell: " + state.cellName + " (" + state.presetId + ") | Workspace: " + (state.workspaceDir || "(uninitialized)"),
+      "- Mode: " + state.mode + " | Bridge :8785: " + (state.bridge && state.bridge.reachable ? "ONLINE" : "offline") + " | Gateway :8080: " + (state.bridge && state.bridge.gatewayReachable ? "ONLINE" : "offline"),
+      "- Trust Tier: " + state.trustTier + " | Armed: " + Boolean(state.armed) + " | SW HOLD: " + Boolean(state.swHold),
+      "- 4-Stage Gate Latch: manifest=" + mSt + ", hardware_drift=" + hSt + ", regression=" + rSt + ", audit=" + aSt + " | receiptAge=" + ageStr
+    ];
+    if (extra && typeof extra === "string" && extra.trim()) {
+      lines.push("- Details: " + extra.trim().slice(0, 600));
+    }
+    lines.push("Please explain the root cause and fix or guide the next safe step in L0_OBSERVE (0 PL/SIL; physical ISO 13850 E-stop required for any actuation).");
+    return lines.join("\n");
+  }
+
+  async function sendDiagnosticToChat(contextLabel, errorMsg, extra) {
+    const prompt = buildDiagnosticPrompt(contextLabel, errorMsg, extra);
+    const sent = await bridge.sendMessage(prompt);
+    if (sent) {
+      showToast("Sent error diagnosis to chat");
+    } else {
+      copyText(prompt, "diagnostic prompt (paste into chat)");
+    }
+    return sent;
+  }
+
+  function explainTrustError(errorMsg) {
+    const s = String(errorMsg || "");
+    if (/expired/i.test(s)) {
+      return "Your 4-stage gate receipt exceeded its TTL. Click 'Run Live Check (L0)' below to refresh it (read-only, motors stay locked), then click Apply Tier again.";
+    }
+    if (/NOT_MEASURED|hardware_drift/i.test(s)) {
+      return "Hardware drift has not been measured yet on the live arm. Click 'Run Live Check (L0)' below to measure servos in L0_OBSERVE, then retry Apply Tier.";
+    }
+    if (/SOFTWARE_ESTOP|HOLD/i.test(s)) {
+      return "Software HOLD (0 PL/SIL) is latched. Verify workspace clearance and physical ISO 13850 E-stop, release SW HOLD, then retry.";
+    }
+    if (/SIGNATURE|ROBOT\.md/i.test(s)) {
+      return "Charter signature verification failed. Re-sign ROBOT.md in the Charter/Bounds tab before promoting above L0.";
+    }
+    if (/CELL_NOT_INITIALIZED|no ROBOT\.md/i.test(s)) {
+      return "No signed robot cell is bound to this workspace yet. Connect robot-gate :8785 or scaffold a cell in the Charter tab.";
+    }
+    return "Live safety gate rejected the request. Send this error to chat for full diagnosis and recovery steps.";
+  }
+
+  function clearTrustError() {
+    lastTrustError = null;
+    const box = document.getElementById("trustErrorBox");
+    if (box) box.classList.remove("show");
+  }
+
+  function showTrustError(title, errorMsg, extra) {
+    const msgStr = String(errorMsg || "Unknown promotion error");
+    lastTrustError = { title: title || "Promotion blocked", error: msgStr, extra: extra || "" };
+    const box = document.getElementById("trustErrorBox");
+    const titleEl = document.getElementById("trustErrorTitle");
+    const hintEl = document.getElementById("trustErrorHint");
+    const rawEl = document.getElementById("trustErrorRaw");
+    const fixBtn = document.getElementById("btnFixTrustLiveCheck");
+    if (titleEl) titleEl.textContent = lastTrustError.title;
+    if (hintEl) hintEl.textContent = explainTrustError(msgStr);
+    if (rawEl) rawEl.textContent = msgStr;
+    if (fixBtn) {
+      const needsCheck = /HARD_RECEIPT_LATCH_INVALID|expired|NOT_MEASURED|hardware_drift|receipt|robot-gate check/i.test(msgStr);
+      fixBtn.style.display = needsCheck ? "inline-flex" : "none";
+    }
+    if (box) box.classList.add("show");
+  }
+
   function showToast(msg) {
     const el = document.getElementById("toastEl");
+    el.classList.remove("error");
     el.textContent = msg;
     el.classList.add("show");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+    toastTimer = setTimeout(() => el.classList.remove("show"), 2800);
+  }
+
+  function showErrorToast(contextLabel, errorMsg, extra) {
+    const el = document.getElementById("toastEl");
+    const msgStr = String(errorMsg || "Action failed");
+    const labelStr = String(contextLabel || "Error");
+    clearTimeout(toastTimer);
+    el.classList.add("error");
+    el.innerHTML =
+      '<div class="toast-err-top">' +
+        '<div class="toast-err-msg"><span class="toast-err-tag">' + escapeHtml(labelStr) + ':</span>' + escapeHtml(msgStr) + '</div>' +
+        '<button type="button" class="trust-error-dismiss" id="btnToastDismiss" aria-label="Dismiss">×</button>' +
+      '</div>' +
+      '<div class="toast-err-actions">' +
+        '<button type="button" class="btn btn-sm btn-accent" id="btnToastDiagnose">Diagnose in Chat</button>' +
+        '<button type="button" class="btn btn-sm" id="btnToastCopy">Copy Error</button>' +
+      '</div>';
+    el.classList.add("show");
+    const diagBtn = document.getElementById("btnToastDiagnose");
+    const copyBtn = document.getElementById("btnToastCopy");
+    const closeBtn = document.getElementById("btnToastDismiss");
+    if (diagBtn) {
+      diagBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        sendDiagnosticToChat(labelStr, msgStr, extra);
+      });
+    }
+    if (copyBtn) {
+      copyBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        copyText(buildDiagnosticPrompt(labelStr, msgStr, extra), "error details");
+      });
+    }
+    if (closeBtn) {
+      closeBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        clearTimeout(toastTimer);
+        el.classList.remove("show", "error");
+      });
+    }
+    toastTimer = setTimeout(() => el.classList.remove("show", "error"), 14000);
   }
 
   function copyText(text, label) {
@@ -5848,21 +6110,50 @@
 
     const allPass = defs.every((d) => clsFor(d.status) === "pass");
     const anyFail = defs.some((d) => clsFor(d.status) === "fail");
+    const isExpired = Boolean(src.expired);
+    const ageSec = typeof src.ageSeconds === "number" && Number.isFinite(src.ageSeconds) ? src.ageSeconds : null;
+    const ttlSec = typeof src.ttlSeconds === "number" && Number.isFinite(src.ttlSeconds) ? src.ttlSeconds : 3600;
+    const ageMin = ageSec !== null ? Math.round(ageSec / 60) : null;
+    const ttlMin = Math.round(ttlSec / 60);
+
     if (overall) {
-      overall.textContent = allPass ? "ALL 4 PASS" : (anyFail ? "CHECK FAILED" : "NEEDS HW CHECK");
-      overall.style.color = allPass ? "var(--c-allow)" : (anyFail ? "var(--c-deny)" : "var(--c-l1)");
+      if (isExpired) {
+        overall.textContent = "EXPIRED (" + (ageMin !== null ? ageMin + "m > " + ttlMin + "m" : "STALE") + ")";
+        overall.style.color = "var(--c-deny)";
+      } else if (allPass) {
+        overall.textContent = "ALL 4 PASS" + (ageMin !== null ? (" · " + ageMin + "m ago") : "");
+        overall.style.color = "var(--c-allow)";
+      } else if (anyFail) {
+        overall.textContent = "CHECK FAILED";
+        overall.style.color = "var(--c-deny)";
+      } else {
+        overall.textContent = "NEEDS HW CHECK";
+        overall.style.color = "var(--c-l1)";
+      }
     }
 
-    const needLiveCheck = hwDriftSt === "NOT_MEASURED" || hwDriftSt === "FAIL" || clsFor(hwDriftSt) !== "pass";
+    const needLiveCheck = isExpired || hwDriftSt === "NOT_MEASURED" || hwDriftSt === "FAIL" || clsFor(hwDriftSt) !== "pass" || !allPass;
     if (checkRow && btn) {
-      btn.style.display = needLiveCheck ? "inline-flex" : "none";
+      btn.style.display = "inline-flex";
       btn.disabled = Boolean(state.liveCheckRunning);
-      btn.textContent = state.liveCheckRunning ? "Running Live Check (L0)..." : "Run Live Hardware Check (L0)";
-      checkRow.style.display = (needLiveCheck || state.liveCheckNote) ? "flex" : "none";
+      btn.classList.toggle("btn-accent", needLiveCheck);
+      if (state.liveCheckRunning) {
+        btn.textContent = "Running Live Check (L0)...";
+      } else if (isExpired) {
+        btn.textContent = "Refresh Expired Receipt (L0)";
+      } else if (needLiveCheck) {
+        btn.textContent = "Run Live Hardware Check (L0)";
+      } else {
+        btn.textContent = "Re-run Live Hardware Check (L0)";
+      }
+      checkRow.style.display = "flex";
     }
     if (noteEl) {
-      if (state.liveCheckNote) {
-        noteEl.textContent = state.liveCheckNote;
+      const displayNote = state.liveCheckNote || (isExpired
+        ? ("Gate receipt expired (" + (ageSec !== null ? ageSec + "s" : "stale") + " > " + ttlSec + "s TTL). Refresh in read-only L0 before promoting.")
+        : "");
+      if (displayNote) {
+        noteEl.textContent = displayNote;
         noteEl.style.display = "block";
       } else {
         noteEl.style.display = "none";
@@ -7317,42 +7608,58 @@
   async function runLiveHardwareCheck() {
     if (state.liveCheckRunning) return;
     state.liveCheckRunning = true;
-    state.liveCheckNote = "Running read-only L0_OBSERVE live snapshot + drift check...";
+    state.liveCheckNote = "Running read-only L0_OBSERVE live hardware check...";
     renderTrustLatch();
     try {
       const res = await bridge.callTool("app_probe_hardware", withWorkspace({
         runLiveCheck: true
       }));
       if (res) {
-        if (res.gateReceiptStages && typeof res.gateReceiptStages === "object") {
-          state.gateReceiptStages = res.gateReceiptStages;
+        if (res.bridge || res.gatewayInfo || res.workspaceDir || res.cellName) {
+          hydrateFromStructured(res, { skipTcp: true });
         }
         const lc = res.liveCheckResult;
         if (lc && typeof lc === "object") {
-          if (!res.gateReceiptStages) {
+          if (lc.receiptSummary && typeof lc.receiptSummary === "object") {
+            state.gateReceiptStages = lc.receiptSummary;
+          } else if (res.gateReceiptStages && typeof res.gateReceiptStages === "object") {
+            state.gateReceiptStages = res.gateReceiptStages;
+          } else {
             const lcStages = lc.stageMap || lc.stages;
             if (lcStages && typeof lcStages === "object" && !Array.isArray(lcStages)) {
               state.gateReceiptStages = lcStages;
             }
           }
-          const summary = (lc.passed || lc.ok)
-            ? ("PASS: " + (lc.output ? String(lc.output).trim().slice(0, 120) : "4-stage live check verified (L0 read-only)"))
-            : ("CHECK: " + (lc.output || lc.error || "hardware drift check failed").toString().trim().slice(0, 140));
-          state.liveCheckNote = summary;
-          showToast(lc.passed ? "Live hardware check (L0) PASSED" : "Live hardware check finished (see Trust popover)");
+          if (lc.passed) {
+            clearTrustError();
+            state.liveCheckNote = "PASS (L0 read-only): 4/4 stages verified on " + (lc.cellDir || state.cellName) + ". Ready to apply tier.";
+            showToast("Live hardware check (L0) PASSED (4/4)");
+          } else {
+            const failMsg = String(lc.error || lc.output || "Hardware drift check did not pass").trim();
+            state.liveCheckNote = "FAIL: " + failMsg.slice(0, 140);
+            showTrustError("Live hardware check failed", failMsg, lc.output || "");
+            showErrorToast("Live hardware check failed", failMsg.slice(0, 220), lc.output || "");
+          }
         } else {
-          state.liveCheckNote = "Live hardware check completed.";
-          showToast("Live hardware check completed");
+          const fallbackErr = "Live check returned no result from MCP server. Reload the Workbench or click Diagnose in Chat.";
+          state.liveCheckNote = fallbackErr;
+          showTrustError("Live hardware check incomplete", fallbackErr, "");
+          showErrorToast("Live hardware check incomplete", fallbackErr, "");
         }
-        if (res.bridge || res.gatewayInfo) {
-          hydrateFromStructured(res, { skipTcp: true });
-        }
+      } else {
+        const noResErr = "No response from app_probe_hardware(runLiveCheck=true). Verify the graft-robotics MCP server is running.";
+        state.liveCheckNote = noResErr;
+        showTrustError("Live hardware check failed", noResErr, "");
+        showErrorToast("Live hardware check failed", noResErr, "");
       }
     } catch (err) {
-      state.liveCheckNote = "Live check error: " + String(err && err.message ? err.message : err);
-      showToast("Live hardware check failed");
+      const errMsg = String(err && err.message ? err.message : err);
+      state.liveCheckNote = "Live check error: " + errMsg;
+      showTrustError("Live hardware check error", errMsg, "");
+      showErrorToast("Live hardware check error", errMsg, "");
     } finally {
       state.liveCheckRunning = false;
+      renderTopBar();
       renderTrustLatch();
     }
   }
@@ -8181,7 +8488,7 @@
           || (Array.isArray(res.denyCodes) && res.denyCodes)
           || [];
         const errMsg = res.reason || res.error || (denyCodes.length ? denyCodes.join(", ") : "Pose blocked");
-        showToast("Pose '" + pose + "' blocked: " + errMsg);
+        showErrorToast("Pose '" + pose + "' blocked", errMsg, denyCodes.length ? ("denyCodes: " + denyCodes.join(", ")) : "");
         if (nestedState && nestedState !== res) {
           hydrateFromStructured(nestedState, { skipTcp: true });
         }
@@ -8298,7 +8605,7 @@
       }
       if (res && (res.ok === false || (nextArmed && res.armed === false))) {
         const msg = (res && (res.error || res.reason)) || "Arming blocked: verify L1+ trust and live bridge";
-        showToast(msg);
+        showErrorToast("Arming blocked", msg, "");
         if (getTrustLevelNumber() < 1) openTrustPopover("L1_ATOMIC");
         renderTopBar();
         return;
@@ -8381,6 +8688,7 @@
         level: "L0_OBSERVE",
         reason: "Operator revoked to L0_OBSERVE"
       }));
+      clearTrustError();
       setTrustLevelState("L0_OBSERVE", 0);
       state.trustExpiryTs = null;
       closeTrustPopover();
@@ -8390,27 +8698,88 @@
     });
     document.getElementById("btnApplyTier").addEventListener("click", async () => {
       const serverLevel = state.selectedPromoTier === "L2_SKILL" ? "L2_SUPERVISED" : state.selectedPromoTier;
-      const res = await bridge.callTool("app_set_trust_tier", withWorkspace({
-        level: serverLevel,
-        humanConfirmed: true,
-        workspaceClear: true,
-        estopVerified: true,
-        leaseMinutes: state.selectedTtlMin,
-        reason: "Operator verified 3-point checklist in Workbench"
-      }));
-      if (res && res.trustChange && res.trustChange.ok === false) {
-        showToast("Promotion blocked: " + (res.trustChange.error || "check prerequisites"));
-        return;
+      const applyBtn = document.getElementById("btnApplyTier");
+      const prevBtnText = applyBtn ? applyBtn.textContent : "Apply Tier";
+      if (applyBtn) {
+        applyBtn.disabled = true;
+        applyBtn.textContent = "Applying...";
       }
-      setTrustLevelState(state.selectedPromoTier);
-      state.trustExpiryTs = state.trustTier === "L0_OBSERVE" ? null : (Date.now() + state.selectedTtlMin * 60000);
-      closeTrustPopover();
-      renderTopBar();
-      renderBobControls();
-      renderPreviewBanner();
-      showToast("Trust tier set to " + state.trustTier + (state.trustExpiryTs ? " (" + state.selectedTtlMin + "m lease)" : ""));
-      bridge.updateModelContext({ event: "trust_tier_changed", trustTier: state.trustTier, ttlMinutes: state.selectedTtlMin });
+      try {
+        const res = await bridge.callTool("app_set_trust_tier", withWorkspace({
+          level: serverLevel,
+          humanConfirmed: true,
+          workspaceClear: true,
+          estopVerified: true,
+          leaseMinutes: state.selectedTtlMin,
+          reason: "Operator verified 3-point checklist in Workbench"
+        }));
+        if (res && (res.workspaceDir || res.gateReceiptStages || res.bridge)) {
+          hydrateFromStructured(res, { skipTcp: true });
+        }
+        const failed = !res || res.ok === false || res.isError === true || (res.trustChange && res.trustChange.ok === false);
+        if (failed) {
+          const errMsg = (res && res.trustChange && res.trustChange.error)
+            || (res && (res.error || res.reason))
+            || "Check 4-stage gate latch and live bridge prerequisites";
+          const extraInfo = res && res.trustChange && res.trustChange.bridgeResponse
+            ? JSON.stringify(res.trustChange.bridgeResponse).slice(0, 450)
+            : "";
+          showTrustError("Promotion to " + state.selectedPromoTier + " blocked", errMsg, extraInfo);
+          showErrorToast("Promotion blocked", errMsg, extraInfo);
+          renderTrustLatch();
+          return;
+        }
+        clearTrustError();
+        setTrustLevelState(state.selectedPromoTier);
+        state.trustExpiryTs = state.trustTier === "L0_OBSERVE" ? null : (Date.now() + state.selectedTtlMin * 60000);
+        closeTrustPopover();
+        renderTopBar();
+        renderBobControls();
+        renderPreviewBanner();
+        showToast("Trust tier set to " + state.trustTier + (state.trustExpiryTs ? " (" + state.selectedTtlMin + "m lease)" : ""));
+        bridge.updateModelContext({ event: "trust_tier_changed", trustTier: state.trustTier, ttlMinutes: state.selectedTtlMin });
+      } catch (err) {
+        const errMsg = String(err && err.message ? err.message : err);
+        showTrustError("Promotion error", errMsg, "");
+        showErrorToast("Promotion error", errMsg, "");
+      } finally {
+        if (applyBtn) {
+          applyBtn.textContent = prevBtnText;
+          updatePromoButtonState();
+        }
+      }
     });
+
+    const btnDismissTrustError = document.getElementById("btnDismissTrustError");
+    if (btnDismissTrustError) {
+      btnDismissTrustError.addEventListener("click", (e) => {
+        e.stopPropagation();
+        clearTrustError();
+      });
+    }
+    const btnDiagnoseTrustError = document.getElementById("btnDiagnoseTrustError");
+    if (btnDiagnoseTrustError) {
+      btnDiagnoseTrustError.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (!lastTrustError) return;
+        sendDiagnosticToChat(lastTrustError.title, lastTrustError.error, lastTrustError.extra);
+      });
+    }
+    const btnCopyTrustError = document.getElementById("btnCopyTrustError");
+    if (btnCopyTrustError) {
+      btnCopyTrustError.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (!lastTrustError) return;
+        copyText(buildDiagnosticPrompt(lastTrustError.title, lastTrustError.error, lastTrustError.extra), "error diagnosis details");
+      });
+    }
+    const btnFixTrustLiveCheck = document.getElementById("btnFixTrustLiveCheck");
+    if (btnFixTrustLiveCheck) {
+      btnFixTrustLiveCheck.addEventListener("click", (e) => {
+        e.stopPropagation();
+        runLiveHardwareCheck();
+      });
+    }
 
     const btnRunLiveHwCheck = document.getElementById("btnRunLiveHwCheck");
     if (btnRunLiveHwCheck) {
