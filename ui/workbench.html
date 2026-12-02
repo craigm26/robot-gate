@@ -1320,10 +1320,89 @@
 
   .servo-row {
     display: grid;
-    grid-template-columns: 104px 1fr 54px 40px 42px;
+    grid-template-columns: 94px 1fr 50px 36px 40px;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     font-size: 11.5px;
+  }
+
+  .servo-slider {
+    width: 100%;
+    height: 14px;
+    margin: 0;
+    accent-color: var(--c-l0);
+    cursor: pointer;
+    background: transparent;
+  }
+
+  .teach-strip {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    border-top: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+  }
+
+  .teach-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .teach-actions {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  .teach-chips {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    min-height: 24px;
+  }
+
+  .teach-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-card);
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    cursor: pointer;
+  }
+
+  .teach-chip:hover {
+    border-color: var(--c-l0);
+  }
+
+  .teach-chip.active {
+    border-color: var(--c-l0);
+    background: var(--c-l0-bg);
+    color: var(--c-l0);
+  }
+
+  .teach-chip-del {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    padding: 0 2px;
+    font-size: 11px;
+    line-height: 1;
+  }
+
+  .teach-chip-del:hover {
+    color: var(--c-deny);
   }
 
   .servo-name {
@@ -2366,6 +2445,24 @@
               </div>
             </div>
 
+            <!-- Teach & Train 6-DoF Trajectory Strip -->
+            <div class="teach-strip" id="teachStrip">
+              <div class="teach-head">
+                <span class="bob-label mono">TEACH &amp; TRAIN <strong id="teachCountBadge">0 poses</strong></span>
+                <div class="teach-actions">
+                  <button type="button" class="btn btn-sm btn-accent" id="btnTeachRecord" title="Record current 6-DoF pose as next training keyframe">+ Record Pose</button>
+                  <button type="button" class="btn btn-sm" id="btnTeachSnapLive" title="Read Bob's physical encoders (read-only) and record keyframe">Sync Live + Record</button>
+                  <button type="button" class="btn btn-sm" id="btnTeachReplay" title="Replay recorded 6-DoF trajectory in orthographic sim with collision checks">Replay (Sim)</button>
+                  <button type="button" class="btn btn-sm" id="btnTeachExport" title="Copy LeRobot / Graft Skill training JSON episode">Export Episode</button>
+                  <button type="button" class="btn btn-sm" id="btnTeachChat" title="Send recorded 6-DoF trajectory to chat to save/train a skill">Train in Chat</button>
+                  <button type="button" class="btn btn-sm" id="btnTeachClear" title="Clear recorded waypoints">Clear</button>
+                </div>
+              </div>
+              <div class="teach-chips" id="teachWaypointList">
+                <span style="font-size:11px;color:var(--text-muted)">Drag the 6 joint sliders (or canvas TCP), or hand-guide Bob in L0_OBSERVE and click <strong>Sync Live + Record</strong> to build a trainable trajectory.</span>
+              </div>
+            </div>
+
             <!-- Quick Actions -->
             <div class="action-strip">
               <div class="action-group">
@@ -2456,8 +2553,11 @@
 
           <div class="card">
             <div class="card-head">
-              <span class="card-title">6-Servo Telemetry</span>
-              <span class="mono" style="font-size:10.5px;color:var(--text-muted)">Angle · Temp · Bus</span>
+              <span class="card-title">6-DoF Posable Servos</span>
+              <div style="display:flex;align-items:center;gap:5px">
+                <button type="button" class="btn btn-sm" id="btnSyncLiveServos" title="Pull current physical joint angles from :8785 (read-only)">Sync Live</button>
+                <button type="button" class="btn btn-sm" id="btnResetJoints" title="Reset 6 joints to neutral Home pose">Home</button>
+              </div>
             </div>
             <div class="card-body">
               <div class="servo-list" id="servoList"></div>
@@ -3327,13 +3427,17 @@
     overheadUnderlay: false,
     hoverCell: null,
     servos: [
-      { id: 1, name: "shoulder_pan", deg: 0.0, tempC: 34, volts: 11.9 },
-      { id: 2, name: "shoulder_lift", deg: -24.5, tempC: 41, volts: 11.8 },
-      { id: 3, name: "elbow_flex", deg: 58.2, tempC: 39, volts: 11.8 },
-      { id: 4, name: "wrist_flex", deg: -33.7, tempC: 35, volts: 11.9 },
-      { id: 5, name: "wrist_roll", deg: 0.0, tempC: 31, volts: 11.9 },
-      { id: 6, name: "gripper", deg: 24.8, tempC: 33, volts: 11.9 }
+      { id: 1, name: "shoulder_pan", deg: 0.0, minDeg: -90, maxDeg: 90, tempC: 34, volts: 11.9 },
+      { id: 2, name: "shoulder_lift", deg: -24.5, minDeg: -75, maxDeg: 55, tempC: 41, volts: 11.8 },
+      { id: 3, name: "elbow_flex", deg: 58.2, minDeg: -65, maxDeg: 85, tempC: 39, volts: 11.8 },
+      { id: 4, name: "wrist_flex", deg: -33.7, minDeg: -75, maxDeg: 75, tempC: 35, volts: 11.9 },
+      { id: 5, name: "wrist_roll", deg: 0.0, minDeg: -170, maxDeg: 90, tempC: 31, volts: 11.9 },
+      { id: 6, name: "gripper", deg: 0.0, minDeg: -30, maxDeg: 15, tempC: 33, volts: 11.9 }
     ],
+    teachWaypoints: [],
+    teachSelectedIdx: -1,
+    teachReplaying: false,
+    manualJointPose: false,
     hardware: {
       host: "Local Sim",
       serials: [],
@@ -3504,26 +3608,166 @@
     appendReceipt("PREFLIGHT", "Home Pose Pre-Flight -> (180, 0, 190) mm", ev1);
   }
 
-  /* ==================== KINEMATICS HELPERS ==================== */
-  function updateServosFromTcp(tcp) {
-    const yaw = Math.atan2(tcp[1], Math.max(0.02, tcp[0])) * (180 / Math.PI);
-    const r = Math.hypot(tcp[0], tcp[1]);
-    const zRel = tcp[2] - 0.08;
-    const L1 = 0.18;
-    const L2 = 0.17;
-    const dist = Math.min(L1 + L2 - 0.005, Math.max(0.05, Math.hypot(r, zRel)));
-    const cosElb = Math.max(-1, Math.min(1, (L1 * L1 + L2 * L2 - dist * dist) / (2 * L1 * L2)));
-    const elb = 180 - Math.acos(cosElb) * (180 / Math.PI);
-    const baseAng = Math.atan2(zRel, r) * (180 / Math.PI);
-    const cosSh = Math.max(-1, Math.min(1, (L1 * L1 + dist * dist - L2 * L2) / (2 * L1 * dist)));
-    const sh = -(baseAng + Math.acos(cosSh) * (180 / Math.PI) - 62);
-    const wr = -(sh + elb) * 0.65;
-    const gripDeg = (state.gripperPct / 100) * 90 - 15;
+  /* ==================== KINEMATICS HELPERS (6-DoF FK & IK) ==================== */
+  const JOINT_LIMITS_6DOF = [
+    { min: -90, max: 90 },
+    { min: -75, max: 55 },
+    { min: -65, max: 85 },
+    { min: -75, max: 75 },
+    { min: -170, max: 90 },
+    { min: -30, max: 15 }
+  ];
 
-    const angles = [yaw, sh, elb, wr, yaw * 0.25, gripDeg];
+  function getArmLinkLengths() {
+    const ws = state.bounds && state.bounds.workspace;
+    const spanX = ws ? Math.max(0.25, ws.max[0] - ws.min[0]) : 0.5;
+    const scale = Math.max(0.85, Math.min(2.6, spanX / 0.54));
+    return {
+      L0: 0.062 * scale, // Base pedestal to J1/J2 shoulder pivot
+      L1: 0.116 * scale, // Upper arm (J2 -> J3 elbow)
+      L2: 0.135 * scale, // Forearm (J3 -> J4 wrist flex)
+      L3: 0.052 * scale, // Wrist link (J4 -> J5 wrist roll flange)
+      L4: 0.044 * scale, // Flange to J6 gripper TCP
+      jawLen: 0.036 * scale
+    };
+  }
+
+  function computeArmFk6DoF(servosArr, gripperPct) {
+    const s = servosArr || state.servos;
+    const deg = (i) => Number((s[i] && s[i].deg) || 0);
+    const rad = Math.PI / 180;
+    const q1 = deg(0) * rad; // J1 shoulder_pan (yaw around Z)
+    const q2 = deg(1) * rad; // J2 shoulder_lift (from vertical +Z toward radial +R)
+    const q3 = deg(2) * rad; // J3 elbow_flex
+    const q4 = deg(3) * rad; // J4 wrist_flex
+    const q5 = deg(4) * rad; // J5 wrist_roll
+    const gPct = Math.max(0, Math.min(100, Number(gripperPct != null ? gripperPct : state.gripperPct) || 0));
+
+    const { L0, L1, L2, L3, L4, jawLen } = getArmLinkLengths();
+    const cy = Math.cos(q1);
+    const sy = Math.sin(q1);
+
+    // Kinematic chain in radial-vertical plane (r, z), rotated by J1 yaw (q1)
+    const a1 = q2;
+    const a2 = q2 + q3;
+    const a3 = q2 + q3 + q4;
+
+    const r0 = 0, z0 = 0;
+    const r1 = 0, z1 = L0;
+    const r2 = r1 + L1 * Math.sin(a1);
+    const z2 = z1 + L1 * Math.cos(a1);
+    const r3 = r2 + L2 * Math.sin(a2);
+    const z3 = z2 + L2 * Math.cos(a2);
+    const r4 = r3 + L3 * Math.sin(a3);
+    const z4 = z3 + L3 * Math.cos(a3);
+    const rTcp = r4 + L4 * Math.sin(a3);
+    const zTcp = z4 + L4 * Math.cos(a3);
+
+    const to3D = (r, z) => [r * cy, r * sy, z];
+    const base = to3D(r0, z0);
+    const shoulder = to3D(r1, z1);
+    const elbow = to3D(r2, z2);
+    const wrist = to3D(r3, z3);
+    const flange = to3D(r4, z4);
+    const tcp = to3D(rTcp, zTcp);
+
+    // End-effector orthonormal frame for J5 wrist roll & J6 dual gripper fingers
+    const fx = Math.sin(a3) * cy, fy = Math.sin(a3) * sy, fz = Math.cos(a3);
+    const ux = Math.cos(a3) * cy, uy = Math.cos(a3) * sy, uz = -Math.sin(a3);
+    const lx = -sy, ly = cy, lz = 0;
+    // Rotate lateral & up vectors around tool forward axis by J5 wrist_roll (q5)
+    const cr = Math.cos(q5), sr = Math.sin(q5);
+    const sx = lx * cr + ux * sr;
+    const syv = ly * cr + uy * sr;
+    const sz = lz * cr + uz * sr;
+
+    const halfSpread = (0.004 + (gPct / 100) * 0.024);
+    const jawBaseL = [flange[0] + sx * halfSpread, flange[1] + syv * halfSpread, flange[2] + sz * halfSpread];
+    const jawBaseR = [flange[0] - sx * halfSpread, flange[1] - syv * halfSpread, flange[2] - sz * halfSpread];
+    const jawTipL = [jawBaseL[0] + fx * jawLen, jawBaseL[1] + fy * jawLen, jawBaseL[2] + fz * jawLen];
+    const jawTipR = [jawBaseR[0] + fx * jawLen, jawBaseR[1] + fy * jawLen, jawBaseR[2] + fz * jawLen];
+
+    return {
+      base,
+      shoulder,
+      elbow,
+      wrist,
+      flange,
+      tcp,
+      jawBaseL,
+      jawBaseR,
+      jawTipL,
+      jawTipR,
+      rollRad: q5,
+      gripperPct: gPct
+    };
+  }
+
+  function updateServosFromTcp(tcp) {
+    const { L0, L1, L2, L3, L4 } = getArmLinkLengths();
+    const yaw = Math.atan2(tcp[1], Math.abs(tcp[0]) < 1e-4 && Math.abs(tcp[1]) < 1e-4 ? 0.01 : tcp[0]) * (180 / Math.PI);
+    const rTarget = Math.hypot(tcp[0], tcp[1]);
+    // Subtract horizontal wrist+gripper offset to place wrist pivot naturally
+    const Ltool = L3 + L4;
+    const rW = Math.max(0.02, rTarget - Ltool * 0.85);
+    const zW = tcp[2] - L0 + Ltool * 0.2;
+    const dist = Math.min(L1 + L2 - 0.004, Math.max(0.04, Math.hypot(rW, zW)));
+    const cosQ3 = Math.max(-1, Math.min(1, (dist * dist - L1 * L1 - L2 * L2) / (2 * L1 * L2)));
+    const q3Rad = Math.acos(cosQ3); // elbow-up bend
+    const phi = Math.atan2(rW, zW);
+    const beta = Math.atan2(L2 * Math.sin(q3Rad), L1 + L2 * Math.cos(q3Rad));
+    const q2Rad = phi - beta;
+    const desiredToolPitch = Math.PI * 0.58; // slight downward bench pitch
+    const q4Rad = desiredToolPitch - (q2Rad + q3Rad);
+
+    const clampLim = (i, val) => {
+      const lim = JOINT_LIMITS_6DOF[i] || { min: -180, max: 180 };
+      return Math.max(lim.min, Math.min(lim.max, val));
+    };
+    const q1Deg = clampLim(0, yaw);
+    const q2Deg = clampLim(1, q2Rad * (180 / Math.PI));
+    const q3Deg = clampLim(2, q3Rad * (180 / Math.PI));
+    const q4Deg = clampLim(3, q4Rad * (180 / Math.PI));
+    const q5Deg = state.servos[4] ? clampLim(4, Number(state.servos[4].deg) || 0) : 0;
+    const q6Deg = clampLim(5, (state.gripperPct / 100) * 45 - 30);
+
+    const angles = [q1Deg, q2Deg, q3Deg, q4Deg, q5Deg, q6Deg];
     for (let i = 0; i < state.servos.length; i++) {
       state.servos[i].deg = Math.round(angles[i] * 10) / 10;
     }
+  }
+
+  function applyJointPoseFromSliders(jointIdx, degVal, sliderEl) {
+    if (!state.servos[jointIdx]) return;
+    const lim = JOINT_LIMITS_6DOF[jointIdx] || { min: -180, max: 180 };
+    const clamped = Math.max(lim.min, Math.min(lim.max, Number(degVal) || 0));
+    state.servos[jointIdx].deg = Math.round(clamped * 10) / 10;
+    state.manualJointPose = true;
+    if (jointIdx === 5) {
+      const pct = Math.round(((clamped - lim.min) / Math.max(1, lim.max - lim.min)) * 100);
+      state.gripperPct = Math.max(0, Math.min(100, pct));
+      state.gripperMm = Math.round((state.gripperPct / 100) * 55 * 10) / 10;
+    }
+    const prevTcp = state.tcp.slice();
+    const fk = computeArmFk6DoF(state.servos, state.gripperPct);
+    state.tcp = fk.tcp.map((v) => Math.round(v * 10000) / 10000);
+    const pv = evaluateMotionLocal(prevTcp, state.tcp, state);
+    state.preview = normalizePreview(pv, prevTcp, state.tcp);
+    // Update TCP + row angle label in-place so dragging the range slider never loses focus
+    document.getElementById("tcpX").innerHTML = (state.tcp[0] * 1000).toFixed(1) + '<span class="pose-unit">mm</span>';
+    document.getElementById("tcpY").innerHTML = (state.tcp[1] * 1000).toFixed(1) + '<span class="pose-unit">mm</span>';
+    document.getElementById("tcpZ").innerHTML = (state.tcp[2] * 1000).toFixed(1) + '<span class="pose-unit">mm</span>';
+    document.getElementById("tcpGripper").textContent = state.gripperMm.toFixed(1) + " mm (" + state.gripperPct + "%)";
+    const reach = Math.hypot(state.tcp[0], state.tcp[1], state.tcp[2]) * 1000;
+    document.getElementById("tcpReach").textContent = reach.toFixed(1) + " mm";
+    if (sliderEl && sliderEl.nextElementSibling) {
+      sliderEl.nextElementSibling.textContent = (state.servos[jointIdx].deg >= 0 ? "+" : "") + state.servos[jointIdx].deg.toFixed(1) + "°";
+    } else {
+      renderTelemetry();
+    }
+    renderBobControls();
+    renderPreviewBanner();
+    renderCanvases();
   }
 
   function solve2LinkXZ(tcp) {
@@ -3893,69 +4137,141 @@
         ctx.restore();
       }
 
-      if (plane === "XY") {
-        const [bx, by] = vt.toPx(0, 0);
-        const [tx, ty] = vt.toPx(tcp[0], tcp[1]);
-        const midX = (bx + tx) * 0.5 + (ty - by) * 0.08;
-        const midY = (by + ty) * 0.5 - (tx - bx) * 0.08;
+      // Full 6-DoF Kinematic Arm Drawing (J1..J6 + Articulated Gripper Jaws)
+      const fk = computeArmFk6DoF(state.servos, state.gripperPct);
+      const proj = (pt3) => vt.toPx(pt3[uIdx], pt3[vIdx]);
+      const pBase = proj(fk.base);
+      const pShoulder = proj(fk.shoulder);
+      const pElbow = proj(fk.elbow);
+      const pWrist = proj(fk.wrist);
+      const pFlange = proj(fk.flange);
+      const pTcp = proj(fk.tcp);
+      const pJawBL = proj(fk.jawBaseL);
+      const pJawBR = proj(fk.jawBaseR);
+      const pJawTL = proj(fk.jawTipL);
+      const pJawTR = proj(fk.jawTipR);
 
-        // Base mount circle
+      ctx.save();
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+
+      if (plane === "XY") {
+        // Base mount + J1 shoulder_pan ring
         ctx.fillStyle = axisCol;
         ctx.strokeStyle = cLink;
-        ctx.lineWidth = 1.5;
+        ctx.lineWidth = 1.6;
         ctx.beginPath();
-        ctx.arc(bx, by, 7, 0, Math.PI * 2);
+        ctx.arc(pBase[0], pBase[1], 8.5, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
-
-        // 2-Link arm projection
-        ctx.strokeStyle = cLink;
-        ctx.lineWidth = 3.2;
-        ctx.lineCap = "round";
-        ctx.beginPath();
-        ctx.moveTo(bx, by);
-        ctx.lineTo(midX, midY);
-        ctx.lineTo(tx, ty);
-        ctx.stroke();
-
-        // Elbow pin
-        ctx.fillStyle = cJoint;
-        ctx.beginPath();
-        ctx.arc(midX, midY, 3.2, 0, Math.PI * 2);
-        ctx.fill();
       } else {
-        const ik = solve2LinkXZ(tcp);
-        const [bx, by] = vt.toPx(ik.base[0], ik.base[1]);
-        const [ex, ey] = vt.toPx(ik.elbow[0], ik.elbow[1]);
-        const [tx, ty] = vt.toPx(tcp[0], tcp[2]);
-
-        // Pedestal
-        const [px0, py0] = vt.toPx(0, 0);
+        // Base plate + pedestal column (Base -> J1/J2 shoulder)
         ctx.strokeStyle = axisCol;
-        ctx.lineWidth = 6;
+        ctx.lineWidth = 7;
         ctx.beginPath();
-        ctx.moveTo(px0, py0);
-        ctx.lineTo(bx, by);
+        ctx.moveTo(pBase[0] - 10, pBase[1]);
+        ctx.lineTo(pBase[0] + 10, pBase[1]);
         ctx.stroke();
-
-        // 2-Link arm
-        ctx.strokeStyle = cLink;
-        ctx.lineWidth = 3.2;
-        ctx.lineCap = "round";
+        ctx.lineWidth = 5.5;
         ctx.beginPath();
-        ctx.moveTo(bx, by);
-        ctx.lineTo(ex, ey);
-        ctx.lineTo(tx, ty);
+        ctx.moveTo(pBase[0], pBase[1]);
+        ctx.lineTo(pShoulder[0], pShoulder[1]);
         ctx.stroke();
-
-        // Joints
-        ctx.fillStyle = cJoint;
-        for (const [jx, jy] of [[bx, by], [ex, ey]]) {
-          ctx.beginPath();
-          ctx.arc(jx, jy, 3.2, 0, Math.PI * 2);
-          ctx.fill();
-        }
       }
+
+      // Link 1: Upper Arm (J2 Shoulder -> J3 Elbow)
+      ctx.strokeStyle = cLink;
+      ctx.lineWidth = 5.0;
+      ctx.beginPath();
+      ctx.moveTo(pShoulder[0], pShoulder[1]);
+      ctx.lineTo(pElbow[0], pElbow[1]);
+      ctx.stroke();
+
+      // Link 2: Forearm (J3 Elbow -> J4 Wrist Flex)
+      ctx.strokeStyle = cLink;
+      ctx.lineWidth = 3.8;
+      ctx.beginPath();
+      ctx.moveTo(pElbow[0], pElbow[1]);
+      ctx.lineTo(pWrist[0], pWrist[1]);
+      ctx.stroke();
+
+      // Link 3: Wrist & J5 Roll Flange (J4 Wrist -> J5 Flange)
+      ctx.strokeStyle = cL0;
+      ctx.lineWidth = 2.8;
+      ctx.beginPath();
+      ctx.moveTo(pWrist[0], pWrist[1]);
+      ctx.lineTo(pFlange[0], pFlange[1]);
+      ctx.stroke();
+
+      // J5 Roll Cross-Bar + J6 Articulated Dual Gripper Fingers
+      ctx.strokeStyle = cL0;
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.moveTo(pJawBL[0], pJawBL[1]);
+      ctx.lineTo(pJawBR[0], pJawBR[1]);
+      ctx.stroke();
+
+      ctx.strokeStyle = state.armed ? cDeny : cL0;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(pJawBL[0], pJawBL[1]);
+      ctx.lineTo(pJawTL[0], pJawTL[1]);
+      ctx.moveTo(pJawBR[0], pJawBR[1]);
+      ctx.lineTo(pJawTR[0], pJawTR[1]);
+      ctx.stroke();
+
+      // All 6-DoF Joint Pins & Compact Labels (J1..J6)
+      const jointMarkers = [
+        { pt: pShoulder, lbl: "J1/2", r: 4.2, fill: cJoint },
+        { pt: pElbow, lbl: "J3", r: 3.8, fill: cJoint },
+        { pt: pWrist, lbl: "J4", r: 3.4, fill: cL0 },
+        { pt: pFlange, lbl: "J5", r: 3.0, fill: cL0 }
+      ];
+      ctx.font = '9px "JetBrains Mono", ui-monospace, monospace';
+      for (const jm of jointMarkers) {
+        ctx.fillStyle = bg;
+        ctx.strokeStyle = jm.fill;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(jm.pt[0], jm.pt[1], jm.r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = textMuted;
+        ctx.textAlign = "left";
+        ctx.fillText(jm.lbl, jm.pt[0] + jm.r + 3, jm.pt[1] - 3);
+      }
+
+      // Recorded Teach Waypoints Overlay (connected dashed path + numbered pins)
+      if (state.teachWaypoints && state.teachWaypoints.length > 0) {
+        ctx.save();
+        ctx.strokeStyle = cL1;
+        ctx.globalAlpha = 0.55;
+        ctx.lineWidth = 1.4;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        state.teachWaypoints.forEach((wp, idx) => {
+          const [wx, wy] = vt.toPx(wp.tcp[uIdx], wp.tcp[vIdx]);
+          if (idx === 0) ctx.moveTo(wx, wy);
+          else ctx.lineTo(wx, wy);
+        });
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 0.92;
+        state.teachWaypoints.forEach((wp, idx) => {
+          const [wx, wy] = vt.toPx(wp.tcp[uIdx], wp.tcp[vIdx]);
+          const isSel = idx === state.teachSelectedIdx;
+          ctx.fillStyle = isSel ? cL0 : cL1;
+          ctx.beginPath();
+          ctx.arc(wx, wy, isSel ? 4.8 : 3.6, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = bg;
+          ctx.font = '8px "JetBrains Mono", ui-monospace, monospace';
+          ctx.textAlign = "center";
+          ctx.fillText(String(idx + 1), wx, wy + 2.8);
+        });
+        ctx.restore();
+      }
+      ctx.restore();
 
       // Swept-Path Preview Overlay
       if (state.preview) {
@@ -4236,22 +4552,22 @@
 
     const list = document.getElementById("servoList");
     list.innerHTML = "";
-    for (const s of state.servos) {
+    state.servos.forEach((s, idx) => {
+      const lim = JOINT_LIMITS_6DOF[idx] || { min: -180, max: 180 };
+      const minDeg = typeof s.minDeg === "number" ? s.minDeg : lim.min;
+      const maxDeg = typeof s.maxDeg === "number" ? s.maxDeg : lim.max;
       const row = document.createElement("div");
       row.className = "servo-row";
-      const pct = Math.max(-50, Math.min(50, (s.deg / 180) * 50));
-      const left = pct >= 0 ? 50 : (50 + pct);
-      const width = Math.abs(pct);
       const tCls = s.tempC >= 63 ? "temp-hot" : (s.tempC >= 50 ? "temp-warn" : "temp-ok");
       const vCls = s.volts < 10.6 ? "temp-warn" : "temp-ok";
       row.innerHTML =
-        '<span class="servo-name" title="#' + s.id + ' ' + s.name + '">' + s.name + '</span>' +
-        '<div class="servo-bar-track"><div class="servo-bar-mid"></div><div class="servo-bar-fill" style="left:' + left + '%;width:' + width + '%"></div></div>' +
+        '<span class="servo-name" title="J' + (idx + 1) + ' ' + s.name + ' [' + minDeg + '°..' + maxDeg + '°]">J' + (idx + 1) + ' ' + s.name.replace("shoulder_", "sh_").replace("wrist_", "wr_").replace("elbow_", "elb_") + '</span>' +
+        '<input type="range" class="servo-slider" data-joint-idx="' + idx + '" min="' + minDeg + '" max="' + maxDeg + '" step="0.5" value="' + s.deg.toFixed(1) + '" aria-label="' + s.name + ' angle">' +
         '<span class="servo-num">' + (s.deg >= 0 ? "+" : "") + s.deg.toFixed(1) + '°</span>' +
-        '<span class="servo-num ' + tCls + '">' + s.tempC + '°C</span>' +
+        '<span class="servo-num ' + tCls + '">' + Math.round(s.tempC) + '°C</span>' +
         '<span class="servo-num ' + vCls + '">' + s.volts.toFixed(1) + 'V</span>';
       list.appendChild(row);
-    }
+    });
 
     document.getElementById("sshHostBadge").textContent = state.hardware.host || "SSH: robot";
     const hwEl = document.getElementById("hwList");
@@ -5297,11 +5613,151 @@
     requestAnimationFrame(renderCanvases);
   }
 
+  function renderTeachWaypoints() {
+    const badge = document.getElementById("teachCountBadge");
+    const box = document.getElementById("teachWaypointList");
+    if (badge) badge.textContent = state.teachWaypoints.length + (state.teachWaypoints.length === 1 ? " pose" : " poses");
+    if (!box) return;
+    if (!state.teachWaypoints.length) {
+      box.innerHTML = '<span style="font-size:11px;color:var(--text-muted)">Drag the 6 joint sliders (or drag on the canvas), or hand-guide Bob in L0_OBSERVE and click <strong>Sync Live + Record</strong> to build a trainable trajectory.</span>';
+      return;
+    }
+    box.innerHTML = state.teachWaypoints.map((wp, idx) => {
+      const cls = "teach-chip" + (idx === state.teachSelectedIdx ? " active" : "");
+      const xyz = wp.tcp.map((v) => Math.round(v * 1000)).join(",");
+      return '<span class="' + cls + '" data-wp-idx="' + idx + '" title="Joints: ' + wp.jointsDeg.map((d) => d.toFixed(1) + '°').join(', ') + ' | Gripper: ' + wp.gripperPct + '%">' +
+        '<span>#' + (idx + 1) + ' (' + xyz + ')</span>' +
+        '<button type="button" class="teach-chip-del" data-wp-del="' + idx + '" aria-label="Remove waypoint">&times;</button>' +
+      '</span>';
+    }).join("");
+  }
+
+  function recordCurrentTeachWaypoint(sourceLabel) {
+    const fk = computeArmFk6DoF(state.servos, state.gripperPct);
+    const tcpSnap = fk.tcp.map((v) => Math.round(v * 10000) / 10000);
+    const jointsDeg = state.servos.map((s) => Math.round((Number(s.deg) || 0) * 10) / 10);
+    const prevTcp = state.teachWaypoints.length
+      ? state.teachWaypoints[state.teachWaypoints.length - 1].tcp
+      : state.tcp;
+    const ev = evaluateMotionLocal(prevTcp, tcpSnap, state);
+    const wp = {
+      idx: state.teachWaypoints.length + 1,
+      source: sourceLabel || "pose",
+      ts: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
+      jointsDeg,
+      tcp: tcpSnap,
+      gripperPct: state.gripperPct,
+      verdict: ev.verdict,
+      clearanceMm: ev.clearanceMm
+    };
+    state.teachWaypoints.push(wp);
+    state.teachSelectedIdx = state.teachWaypoints.length - 1;
+    renderTeachWaypoints();
+    renderCanvases();
+    showToast("Recorded pose #" + wp.idx + " (" + wp.verdict + ", " + wp.clearanceMm.toFixed(1) + " mm)");
+  }
+
+  function recallTeachWaypoint(idx) {
+    const wp = state.teachWaypoints[idx];
+    if (!wp) return;
+    state.teachSelectedIdx = idx;
+    const prevTcp = state.tcp.slice();
+    for (let i = 0; i < state.servos.length && i < wp.jointsDeg.length; i++) {
+      state.servos[i].deg = wp.jointsDeg[i];
+    }
+    setGripperPercent(wp.gripperPct);
+    state.tcp = wp.tcp.slice();
+    const ev = evaluateMotionLocal(prevTcp, state.tcp, state);
+    state.preview = normalizePreview(ev, prevTcp, state.tcp);
+    renderBobControls();
+    renderTelemetry();
+    renderPreviewBanner();
+    renderTeachWaypoints();
+    renderCanvases();
+  }
+
+  function buildTrainingEpisodePayload() {
+    return {
+      schema: "graft.training_episode.v1",
+      safety_boundary: "0 PL/SIL software pre-flight record; physical ISO 13850 E-stop required for hardware execution",
+      cell_name: state.cellName,
+      preset: state.presetId,
+      trust_tier: state.trustTier,
+      captured_at: new Date().toISOString(),
+      joint_names: state.servos.map((s) => s.name),
+      keyframes: state.teachWaypoints.map((wp, i) => ({
+        step: i + 1,
+        source: wp.source,
+        ts: wp.ts,
+        joints_deg: wp.jointsDeg,
+        tcp_m: wp.tcp,
+        gripper_pct: wp.gripperPct,
+        preflight_verdict: wp.verdict,
+        min_clearance_mm: wp.clearanceMm
+      }))
+    };
+  }
+
+  async function replayTeachTrajectorySim() {
+    if (state.teachWaypoints.length < 2) {
+      showToast("Record at least 2 poses to replay a trajectory");
+      return;
+    }
+    if (state.teachReplaying) return;
+    state.teachReplaying = true;
+    const btn = document.getElementById("btnTeachReplay");
+    if (btn) { btn.disabled = true; btn.textContent = "Replaying..."; }
+    try {
+      for (let i = 0; i < state.teachWaypoints.length; i++) {
+        if (state.swHold) {
+          showToast("Replay paused: SW HOLD active");
+          break;
+        }
+        const wp = state.teachWaypoints[i];
+        state.teachSelectedIdx = i;
+        const startJoints = state.servos.map((s) => Number(s.deg) || 0);
+        const startGrip = state.gripperPct;
+        const startTcp = state.tcp.slice();
+        const ev = evaluateMotionLocal(startTcp, wp.tcp, state);
+        state.preview = normalizePreview(ev, startTcp, wp.tcp);
+        appendReceipt("PREFLIGHT", "Train Replay #" + (i + 1) + " -> (" + wp.tcp.map((v) => Math.round(v * 1000)).join(", ") + ") mm", state.preview);
+        renderPreviewBanner();
+        renderTeachWaypoints();
+        await new Promise((resolve) => {
+          const t0 = performance.now();
+          const dur = 520;
+          function stepAnim(now) {
+            if (state.swHold) { resolve(); return; }
+            const u = Math.min(1, (now - t0) / dur);
+            const e = u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2;
+            for (let j = 0; j < state.servos.length && j < wp.jointsDeg.length; j++) {
+              state.servos[j].deg = Math.round((startJoints[j] + (wp.jointsDeg[j] - startJoints[j]) * e) * 10) / 10;
+            }
+            setGripperPercent(startGrip + (wp.gripperPct - startGrip) * e);
+            const fk = computeArmFk6DoF(state.servos, state.gripperPct);
+            state.tcp = fk.tcp.map((v) => Math.round(v * 10000) / 10000);
+            renderTelemetry();
+            renderBobControls();
+            renderCanvases();
+            if (u < 1) requestAnimationFrame(stepAnim);
+            else resolve();
+          }
+          requestAnimationFrame(stepAnim);
+        });
+      }
+      showToast("Replayed " + state.teachWaypoints.length + " recorded 6-DoF poses (sim)");
+    } finally {
+      state.teachReplaying = false;
+      if (btn) { btn.disabled = false; btn.textContent = "Replay (Sim)"; }
+    }
+  }
+
   function renderAll() {
     renderTopBar();
     renderBobControls();
     renderCameraFeed();
     renderTelemetry();
+    renderTeachWaypoints();
     renderPreviewBanner();
     renderBoundsEditor();
     renderCharter();
@@ -5337,7 +5793,18 @@
     const hoverEl = document.getElementById(hoverId);
     let hoverRaf = 0;
 
-    canvas.addEventListener("mousemove", (e) => {
+    let draggingPose = false;
+    let movedWhileDrag = false;
+
+    canvas.addEventListener("pointerdown", (e) => {
+      const vt = plane === "XY" ? vtCellXY : vtCellXZ;
+      if (!vt) return;
+      draggingPose = true;
+      movedWhileDrag = false;
+      try { canvas.setPointerCapture(e.pointerId); } catch (_e) {}
+    });
+
+    canvas.addEventListener("pointermove", (e) => {
       const vt = plane === "XY" ? vtCellXY : vtCellXZ;
       if (!vt) return;
       const rect = canvas.getBoundingClientRect();
@@ -5349,6 +5816,23 @@
         ? ("X: " + Math.round(su * 1000) + "  Y: " + Math.round(sv * 1000) + " mm")
         : ("X: " + Math.round(su * 1000) + "  Z: " + Math.round(sv * 1000) + " mm");
       state.hoverCell = { plane, u: su, v: sv };
+
+      if (draggingPose && (e.buttons & 1)) {
+        movedWhileDrag = true;
+        const prevTcp = state.tcp.slice();
+        const target = state.tcp.slice();
+        target[0] = su;
+        if (plane === "XY") target[1] = sv;
+        else target[2] = Math.max(0.01, sv);
+        updateServosFromTcp(target);
+        const fk = computeArmFk6DoF(state.servos, state.gripperPct);
+        state.tcp = fk.tcp.map((x) => Math.round(x * 10000) / 10000);
+        const ev = evaluateMotionLocal(prevTcp, state.tcp, state);
+        state.preview = normalizePreview(ev, prevTcp, state.tcp);
+        renderTelemetry();
+        renderPreviewBanner();
+      }
+
       if (!hoverRaf) {
         hoverRaf = requestAnimationFrame(() => {
           hoverRaf = 0;
@@ -5357,7 +5841,12 @@
       }
     });
 
+    canvas.addEventListener("pointerup", () => {
+      draggingPose = false;
+    });
+
     canvas.addEventListener("mouseleave", () => {
+      draggingPose = false;
       if (state.hoverCell && state.hoverCell.plane === plane) {
         state.hoverCell = null;
         hoverEl.textContent = plane === "XY" ? "X: --  Y: --" : "X: --  Z: --";
@@ -5366,6 +5855,10 @@
     });
 
     canvas.addEventListener("click", (e) => {
+      if (movedWhileDrag) {
+        movedWhileDrag = false;
+        return;
+      }
       const vt = plane === "XY" ? vtCellXY : vtCellXZ;
       if (!vt) return;
       const rect = canvas.getBoundingClientRect();
@@ -5949,6 +6442,113 @@
         stopCameraFeed();
       }
     });
+
+    // 6-DoF Joint Posing Sliders + Sync Live + Teach & Train Trajectory Controls
+    const servoListEl = document.getElementById("servoList");
+    if (servoListEl) {
+      servoListEl.addEventListener("input", (ev) => {
+        const inp = ev.target.closest("input.servo-slider");
+        if (!inp) return;
+        const jIdx = Number(inp.getAttribute("data-joint-idx"));
+        applyJointPoseFromSliders(jIdx, Number(inp.value), inp);
+      });
+    }
+    const syncLiveServosFromBridge = async (alsoRecord) => {
+      const res = await bridge.callTool("app_probe_hardware", withWorkspace({}));
+      if (res) {
+        state.manualJointPose = false;
+        hydrateFromStructured(res, { skipTcp: true });
+        const fk = computeArmFk6DoF(state.servos, state.gripperPct);
+        state.tcp = fk.tcp.map((v) => Math.round(v * 10000) / 10000);
+        renderAll();
+        if (alsoRecord) {
+          recordCurrentTeachWaypoint("live_encoders");
+        } else {
+          showToast("Synced 6 live servo angles from :8785");
+        }
+      }
+    };
+    const btnSyncLiveServos = document.getElementById("btnSyncLiveServos");
+    if (btnSyncLiveServos) {
+      btnSyncLiveServos.addEventListener("click", () => syncLiveServosFromBridge(false));
+    }
+    const btnResetJoints = document.getElementById("btnResetJoints");
+    if (btnResetJoints) {
+      btnResetJoints.addEventListener("click", () => {
+        const homeDeg = [0.0, -25.0, 30.0, 0.0, 0.0, 0.0];
+        for (let i = 0; i < state.servos.length; i++) state.servos[i].deg = homeDeg[i];
+        setGripperPercent(50);
+        const fk = computeArmFk6DoF(state.servos, state.gripperPct);
+        state.tcp = fk.tcp.map((v) => Math.round(v * 10000) / 10000);
+        state.preview = null;
+        renderAll();
+        showToast("Reset 6-DoF arm to neutral Home pose");
+      });
+    }
+    const btnTeachRecord = document.getElementById("btnTeachRecord");
+    if (btnTeachRecord) {
+      btnTeachRecord.addEventListener("click", () => recordCurrentTeachWaypoint("posed"));
+    }
+    const btnTeachSnapLive = document.getElementById("btnTeachSnapLive");
+    if (btnTeachSnapLive) {
+      btnTeachSnapLive.addEventListener("click", () => syncLiveServosFromBridge(true));
+    }
+    const btnTeachReplay = document.getElementById("btnTeachReplay");
+    if (btnTeachReplay) {
+      btnTeachReplay.addEventListener("click", replayTeachTrajectorySim);
+    }
+    const btnTeachExport = document.getElementById("btnTeachExport");
+    if (btnTeachExport) {
+      btnTeachExport.addEventListener("click", () => {
+        if (!state.teachWaypoints.length) {
+          showToast("Record at least 1 pose first");
+          return;
+        }
+        copyText(JSON.stringify(buildTrainingEpisodePayload(), null, 2), "training episode JSON (" + state.teachWaypoints.length + " poses)");
+      });
+    }
+    const btnTeachChat = document.getElementById("btnTeachChat");
+    if (btnTeachChat) {
+      btnTeachChat.addEventListener("click", async () => {
+        if (!state.teachWaypoints.length) {
+          showToast("Record at least 1 pose first");
+          return;
+        }
+        const payload = buildTrainingEpisodePayload();
+        const prompt = "Save and validate this " + payload.keyframes.length + "-pose 6-DoF training trajectory for " + state.cellName + " (0 PL/SIL; keep in L0_OBSERVE until approved) as a skill / nominal_case and run propose_motion pre-flight checks:\n```json\n" + JSON.stringify(payload, null, 2) + "\n```";
+        const sent = await bridge.sendMessage(prompt);
+        if (sent) showToast("Sent " + payload.keyframes.length + "-pose training trajectory to chat");
+        else copyText(prompt, "training prompt (paste in chat)");
+      });
+    }
+    const btnTeachClear = document.getElementById("btnTeachClear");
+    if (btnTeachClear) {
+      btnTeachClear.addEventListener("click", () => {
+        state.teachWaypoints = [];
+        state.teachSelectedIdx = -1;
+        renderTeachWaypoints();
+        renderCanvases();
+        showToast("Cleared recorded poses");
+      });
+    }
+    const teachWpList = document.getElementById("teachWaypointList");
+    if (teachWpList) {
+      teachWpList.addEventListener("click", (ev) => {
+        const del = ev.target.closest("button[data-wp-del]");
+        if (del) {
+          const idx = Number(del.getAttribute("data-wp-del"));
+          state.teachWaypoints.splice(idx, 1);
+          state.teachSelectedIdx = Math.min(state.teachSelectedIdx, state.teachWaypoints.length - 1);
+          renderTeachWaypoints();
+          renderCanvases();
+          return;
+        }
+        const chip = ev.target.closest("[data-wp-idx]");
+        if (chip) {
+          recallTeachWaypoint(Number(chip.getAttribute("data-wp-idx")));
+        }
+      });
+    }
 
     document.getElementById("btnClearPreview").addEventListener("click", () => {
       state.preview = null;
