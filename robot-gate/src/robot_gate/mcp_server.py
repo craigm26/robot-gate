@@ -1,8 +1,10 @@
 """Zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 stdio server (`robot-gate mcp`).
 
-Plug Claude Code, Antigravity, Gemini CLI, or Codex directly into any robot governed by
-`ROBOT.md` in 1 config line. Exposes structured, intent-verified robotics, ROS 2 pre-flight & compliance tools:
+Plug Claude Code, Antigravity, Gemini CLI, Cursor, or Codex directly into any robot governed by
+`ROBOT.md` with zero prior workspace setup (`uvx robot-gate mcp --dir .`). Exposes 23 structured
+tools, 3 guided authoring prompts, and 1 resource:
   - robot_get_status
+  - robot_scaffold_cell
   - robot_run_gate_check
   - robot_dry_run_plan
   - robot_execute_plan
@@ -17,6 +19,18 @@ Plug Claude Code, Antigravity, Gemini CLI, or Codex directly into any robot gove
   - interop_lease_status
   - graft_passport_verify
   - graft_registry_check
+  - change_status
+  - eu_compliance_pack
+  - cra_hardening_check
+  - spoc_status
+  - annex_m_check
+  - pld_evidence_export
+  - eu_shadow_report
+
+Prompts:
+  - setup-robot-cell
+  - author-robot-md
+  - preflight-move-check
 
 Resources:
   - graft://sensors/context
@@ -25,17 +39,36 @@ Resources:
 from __future__ import annotations
 
 import json
+import math
+import re
+import secrets
 import sys
 from pathlib import Path
 from typing import Any, TextIO
 
+import yaml
+
 from . import SAFETY_BOUNDARY_STATEMENT, __version__
+from . import foreseen as _foreseen
 from .audit import verify_audit_chain
+from .bounded_bridge import (
+    build_envelope_doc,
+    sign_envelope_doc,
+    validate_envelope_doc,
+    verify_envelope_signature,
+)
+from .changes import capture_state as _capture_change_state
 from .compliance_pack import (
     ISO_13850_HARDWARE_BOUNDARY_ATTESTATION,
     generate_compliance_pack,
     verify_compliance_pack,
 )
+from .eu_compliance import (
+    HARDWARE_BOUNDARY_FILENAME,
+    build_hardware_safety_boundary_template,
+    validate_hardware_safety_boundary,
+)
+from .fingerprint import sha256_file
 from .gate import GateConfig, run_gate_check
 from .intent import (
     DryRunResult,
@@ -45,13 +78,35 @@ from .intent import (
     execute_verified_plan,
     freeze_verified_skill,
 )
-from .manifest import load_manifest
+from .manifest import (
+    PRESET_EMBODIMENTS,
+    EmbodimentSpec,
+    generate_ed25519_keypair,
+    load_manifest,
+    sign_manifest,
+    verify_manifest_signature,
+)
+from .onboard import build_end_effector_dict
 from .ros2_adapter import generate_ros2_launch_bundle
 from .server import RobotGateRuntime
+from .telemetry import StaticBaselineProvider
 from .vault_client import fetch_vault_status
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
-PLUGIN_ECOSYSTEM_VERSION = "0.5.0"
+PLUGIN_ECOSYSTEM_VERSION = "0.6.1"
+
+UNINITIALIZED_NEXT_STEP = (
+    "Call robot_scaffold_cell to create ROBOT.md, envelope.json, gate.yaml, "
+    "foreseen_changes.yaml, hardware_safety_boundary.json, and gateway/bearers.yaml."
+)
+
+SCAFFOLD_BOUNDARY_STATEMENT = (
+    "Graft Robotics (Craig Merry, sole proprietor, Carmichael, California) supplies "
+    "deterministic software pre-flight boundary checks and signed record tooling. "
+    "This software claims 0 PL and 0 SIL credit and is not an ISO 13850 hardware "
+    "emergency stop. Always pair with hardwired emergency stops, ISO 13849-1 safety "
+    "relays or a safety PLC, physical guarding, and a formal risk assessment."
+)
 
 ITAR_EAR_BOUNDARY_STATEMENT = (
     "ITAR / EAR EXPORT-CONTROL BOUNDARY (22 CFR Parts 120-130 & 15 CFR Parts 730-774): "
@@ -221,11 +276,6 @@ def build_connect_agent_bundle(
         config_obj: dict[str, Any] = {
             "mcpServers": {
                 "graft-robotics": {
-                    "command": "python3",
-                    "args": ["${CLAUDE_PLUGIN_ROOT}/server/server.py"],
-                    "env": server_env,
-                },
-                "robot-gate": {
                     "command": "uvx",
                     "args": ["robot-gate", "mcp", "--dir", "."],
                     "env": server_env,
@@ -233,11 +283,11 @@ def build_connect_agent_bundle(
             }
         }
         config_text = json.dumps(config_obj, indent=2)
-        client_label = "Claude Code (Anthropic MCP v0.5.0)"
+        client_label = f"Claude Code (Anthropic MCP plugin v{plugin_version})"
         install_commands = [
+            "uvx robot-gate mcp --dir .",
             "claude plugin marketplace add RobotRegistryFoundation/claude-code-plugins",
             "claude plugin install graft-robotics@robotregistryfoundation",
-            'uv tool install --upgrade "robot-gate[server]"',
             "uv tool install robot-md-gateway --with-executables-from robot-md --with bounded-embodiment --with castor-hal",
         ]
     elif norm_client == "antigravity":
@@ -246,12 +296,7 @@ def build_connect_agent_bundle(
         server_env = {"GRAFT_CELL_URL": "http://127.0.0.1:8785", **vault_env_block}
         config_obj = {
             "mcpServers": {
-                "workbench": {
-                    "command": "python3",
-                    "args": ["${PLUGIN_ROOT}/server/server.py"],
-                    "env": server_env,
-                },
-                "robot-gate": {
+                "graft-robotics": {
                     "command": "uvx",
                     "args": ["robot-gate", "mcp", "--dir", "."],
                     "env": server_env,
@@ -259,10 +304,10 @@ def build_connect_agent_bundle(
             }
         }
         config_text = json.dumps(config_obj, indent=2)
-        client_label = "Google Antigravity (Side-Pane MCP App v0.5.0)"
+        client_label = f"Google Antigravity (Side-Pane MCP App plugin v{plugin_version})"
         install_commands = [
+            "uvx robot-gate mcp --dir .",
             "curl -fsSL https://raw.githubusercontent.com/craigm26/antigravity-plugins/main/install.sh | bash -s -- --plugin graft-robotics",
-            'uv tool install --upgrade "robot-gate[server]"',
             "uv tool install robot-md-gateway --with-executables-from robot-md --with bounded-embodiment --with castor-hal",
         ]
     elif norm_client == "codex":
@@ -272,23 +317,19 @@ def build_connect_agent_bundle(
         env_lines = ['GRAFT_CELL_URL = "http://127.0.0.1:8785"']
         if vault_enabled:
             env_lines.append('GRAFT_VAULT_URL = "https://graftrobotics.ai/api/vault/receipts"')
-            env_lines.append('# Export GRAFT_VAULT_API_KEY in your shell for opt-in Fleet Vault sync')
+            env_lines.append("# Export GRAFT_VAULT_API_KEY in your shell for opt-in Fleet Vault sync")
         env_toml = "\n".join(env_lines)
         config_text = (
             "[mcp_servers.graft_robotics]\n"
-            'command = "python3"\n'
-            'args = ["~/.gemini/config/plugins/graft-robotics/server/server.py"]\n'
+            'command = "uvx"\n'
+            'args = ["robot-gate", "mcp", "--dir", "."]\n'
             "\n"
             "[mcp_servers.graft_robotics.env]\n"
             f"{env_toml}\n"
-            "\n"
-            "[mcp_servers.robot_gate]\n"
-            'command = "uvx"\n'
-            'args = ["robot-gate", "mcp", "--dir", "."]\n'
         )
-        client_label = "OpenAI Codex CLI (~/.codex/config.toml)"
+        client_label = f"OpenAI Codex CLI (~/.codex/config.toml, plugin v{plugin_version})"
         install_commands = [
-            "curl -fsSL https://raw.githubusercontent.com/craigm26/antigravity-plugins/main/install.sh | bash -s -- --plugin graft-robotics",
+            "uvx robot-gate mcp --dir .",
             'uv tool install --upgrade "robot-gate[server]"',
             "uv tool install robot-md-gateway --with-executables-from robot-md --with bounded-embodiment --with castor-hal",
         ]
@@ -298,15 +339,14 @@ def build_connect_agent_bundle(
         server_env = {"GRAFT_CELL_URL": "http://127.0.0.1:8785", **vault_env_block}
         config_obj = {
             "name": "graft-robotics",
-            "version": plugin_version,
-            "description": "Graft Robotics v0.5.0 deterministic ROS 2 pre-flight boundary & ISO 10218:2025 / EU 2023/1230 compliance MCP extension.",
+            "version": __version__,
+            "description": (
+                "Deterministic software pre-flight boundary gate, ROBOT.md and gateway scaffolding, "
+                "Change Check, and EU 2023/1230 compliance packs (0 PL/SIL credit; pair with hardwired ISO 13850 E-stop)."
+            ),
+            "contextFileName": "GEMINI.md",
             "mcpServers": {
                 "graft-robotics": {
-                    "command": "python3",
-                    "args": ["~/.gemini/config/plugins/graft-robotics/server/server.py"],
-                    "env": server_env,
-                },
-                "robot-gate": {
                     "command": "uvx",
                     "args": ["robot-gate", "mcp", "--dir", "."],
                     "env": server_env,
@@ -314,10 +354,10 @@ def build_connect_agent_bundle(
             },
         }
         config_text = json.dumps(config_obj, indent=2)
-        client_label = "Google Gemini CLI (gemini-extension.json v0.5.0)"
+        client_label = f"Google Gemini CLI (gemini-extension.json, plugin v{plugin_version})"
         install_commands = [
-            "curl -fsSL https://raw.githubusercontent.com/craigm26/antigravity-plugins/main/install.sh | bash -s -- --plugin graft-robotics",
-            'uv tool install --upgrade "robot-gate[server]"',
+            "gemini extensions install https://github.com/craigm26/robot-gate",
+            "uvx robot-gate mcp --dir .",
             "uv tool install robot-md-gateway --with-executables-from robot-md --with bounded-embodiment --with castor-hal",
         ]
     elif norm_client == "apple_mlx":
@@ -337,23 +377,18 @@ def build_connect_agent_bundle(
             "zero_phone_home": True,
             "mcpServers": {
                 "graft-robotics": {
-                    "command": "python3",
-                    "args": ["~/.gemini/config/plugins/graft-robotics/server/server.py"],
-                    "env": {"GRAFT_CELL_URL": "http://127.0.0.1:8785"},
-                },
-                "robot-gate": {
-                    "command": "robot-gate",
-                    "args": ["mcp", "--dir", "."],
+                    "command": "uvx",
+                    "args": ["robot-gate", "mcp", "--dir", "."],
                     "env": {"GRAFT_CELL_URL": "http://127.0.0.1:8785"},
                 },
             },
         }
         config_text = json.dumps(config_obj, indent=2)
-        client_label = "Apple Silicon MLX (100% Air-Gapped LAN — Mac mini M4/M5)"
+        client_label = "Apple Silicon MLX (100% Air-Gapped LAN, Mac mini M4/M5)"
         install_commands = [
             "uv tool install mlx-lm",
             f"mlx_lm.server --model {mlx_model} --host 127.0.0.1 --port 11434",
-            'uv tool install --upgrade "robot-gate[server]"',
+            "uvx robot-gate mcp --dir .",
             "uv tool install robot-md-gateway --with-executables-from robot-md --with bounded-embodiment --with castor-hal",
         ]
     else:  # google_gemma4 / ollama
@@ -373,13 +408,8 @@ def build_connect_agent_bundle(
             "zero_phone_home": True,
             "mcpServers": {
                 "graft-robotics": {
-                    "command": "python3",
-                    "args": ["~/.gemini/config/plugins/graft-robotics/server/server.py"],
-                    "env": {"GRAFT_CELL_URL": "http://127.0.0.1:8785"},
-                },
-                "robot-gate": {
-                    "command": "robot-gate",
-                    "args": ["mcp", "--dir", "."],
+                    "command": "uvx",
+                    "args": ["robot-gate", "mcp", "--dir", "."],
                     "env": {"GRAFT_CELL_URL": "http://127.0.0.1:8785"},
                 },
             },
@@ -388,17 +418,17 @@ def build_connect_agent_bundle(
         client_label = "Google Gemma 4 / Ollama (100% Local Air-Gapped Edge)"
         install_commands = [
             f"ollama pull {gemma_model}",
-            'uv tool install --upgrade "robot-gate[server]"',
+            "uvx robot-gate mcp --dir .",
             "uv tool install robot-md-gateway --with-executables-from robot-md --with bounded-embodiment --with castor-hal",
         ]
 
     effective_vault = vault_enabled and not airgapped_client
     if effective_vault:
         vault_note = (
-            "Opt-in Hosted Fleet Vault ENABLED (5-year active Cloudflare D1 retention + 10-year "
-            "offline-verifiable compliance archive export for EU 2023/1230 Annex IV): set "
+            "Opt-in Hosted Fleet Vault ENABLED (active Cloudflare D1 retention plus 10-year "
+            "offline-verifiable archive export for EU 2023/1230 Annex IV): set "
             "GRAFT_VAULT_API_KEY in your shell environment, run `robot-gate vault push`, and "
-            "inspect drift alerts via `graft_vault_status`. Never upload ITAR/EAR controlled data."
+            "inspect drift alerts via `vault_status`. Never upload ITAR/EAR controlled data."
         )
     elif vault_enabled and airgapped_client:
         vault_note = (
@@ -412,14 +442,14 @@ def build_connect_agent_bundle(
         )
 
     l0_starter_prompt = (
-        f"You are connected to Graft Robotics v{plugin_version} for `{norm_robot}` "
-        f"({robot_profile['label']}) in a `{norm_env}` ({env_spec['label']}) environment.\n"
+        f"You are connected to Graft Robotics (plugin v{plugin_version}, robot-gate v{__version__}) "
+        f"for `{norm_robot}` ({robot_profile['label']}) in a `{norm_env}` ({env_spec['label']}) environment.\n"
         "Start strictly in zero-motion L0 OBSERVE mode (do NOT command physical motor motion):\n"
-        "1. Read `graft://safety/boundary-policy` and confirm hardwired ISO 13850 E-stop + ISO 13849-1 interlocks.\n"
-        "2. Run `robot_get_status` / `graft_world_model_status` and `graft_discover_devices` (read-only) to verify bounds & sensor freshness.\n"
-        f"3. Run `robot_run_gate_check(sim_only=True)` and generate a ROS 2 drop-in bundle (`stack='{robot_profile['ros2_stack']}'`, `frame_id='{robot_profile['frame_id']}'`).\n"
-        "4. Generate & offline-verify `graft-compliance-pack.zip` (0 private keys) and verify the SHA-256 audit chain.\n"
-        "5. Wait for explicit operator MCP Form Elicitation before ever promoting past L0_OBSERVE."
+        "1. Run `robot_get_status`. If `initialized` is false, call `robot_scaffold_cell` first to create signed ROBOT.md, envelope.json, gate.yaml, foreseen_changes.yaml, hardware_safety_boundary.json, and gateway/bearers.yaml.\n"
+        "2. Confirm hardwired ISO 13850 E-stops, ISO 13849-1 safety relays or a safety PLC, and formal risk assessment (0 PL/SIL software credit).\n"
+        f"3. Run `robot_run_gate_check(sim_only=True)` and optionally generate a ROS 2 bundle (`stack='{robot_profile['ros2_stack']}'`, `frame_id='{robot_profile['frame_id']}'`).\n"
+        "4. Dry-run any candidate move with `robot_dry_run_plan` and verify the SHA-256 audit chain with `robot_verify_audit`.\n"
+        "5. Wait for explicit operator review before ever leaving L0_OBSERVE."
     )
 
     return {
@@ -451,14 +481,486 @@ def build_connect_agent_bundle(
     }
 
 
+_ROBOT_TYPE_ALIASES: dict[str, str] = {
+    "so-arm101": "so-arm101",
+    "so_arm101": "so-arm101",
+    "soarm101": "so-arm101",
+    "ur5e": "ur5e",
+    "ur5": "ur5e",
+    "ros2": "ur5e",
+    "fairino-fr5": "fairino-fr5",
+    "fairino_fr5": "fairino-fr5",
+    "fr5": "fairino-fr5",
+    "xarm6": "xarm6",
+    "xarm-6": "xarm6",
+    "asimov-1": "asimov-1",
+    "asimov_1": "asimov-1",
+    "asimov1": "asimov-1",
+}
+
+
+def _require_finite_float(val: Any, field_name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{field_name} must be a finite number (got {val!r})")
+    num = float(val)
+    if not math.isfinite(num):
+        raise ValueError(f"{field_name} must be finite (got {val!r})")
+    return num
+
+
+def _parse_workspace_bounds(
+    raw: Any,
+    default_box: dict[str, list[float]],
+    default_exclusions: list[dict[str, Any]],
+) -> tuple[dict[str, list[float]], list[dict[str, Any]]]:
+    if raw is None:
+        return (
+            {axis: [float(v) for v in default_box[axis]] for axis in ("x", "y", "z")},
+            [dict(ex) for ex in default_exclusions],
+        )
+    if not isinstance(raw, dict):
+        raise ValueError("workspace_bounds_m must be an object with x/y/z ranges or min/max vectors")
+
+    if all(k in raw for k in ("x", "y", "z")):
+        parsed: dict[str, list[float]] = {}
+        for axis in ("x", "y", "z"):
+            pair = raw[axis]
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                raise ValueError(f"workspace_bounds_m.{axis} must be a 2-element [min, max] list")
+            lo = _require_finite_float(pair[0], f"workspace_bounds_m.{axis}[0]")
+            hi = _require_finite_float(pair[1], f"workspace_bounds_m.{axis}[1]")
+            if lo >= hi:
+                raise ValueError(f"workspace_bounds_m.{axis} must satisfy min < max (got [{lo}, {hi}])")
+            parsed[axis] = [round(lo, 4), round(hi, 4)]
+    elif "min" in raw and "max" in raw:
+        bmin = raw["min"]
+        bmax = raw["max"]
+        if (
+            not isinstance(bmin, (list, tuple))
+            or not isinstance(bmax, (list, tuple))
+            or len(bmin) != 3
+            or len(bmax) != 3
+        ):
+            raise ValueError("workspace_bounds_m.min and .max must each be 3-element [x, y, z] lists")
+        parsed = {}
+        for idx, axis in enumerate(("x", "y", "z")):
+            lo = _require_finite_float(bmin[idx], f"workspace_bounds_m.min[{idx}]")
+            hi = _require_finite_float(bmax[idx], f"workspace_bounds_m.max[{idx}]")
+            if lo >= hi:
+                raise ValueError(f"workspace_bounds_m.{axis} must satisfy min < max (got [{lo}, {hi}])")
+            parsed[axis] = [round(lo, 4), round(hi, 4)]
+    else:
+        raise ValueError("workspace_bounds_m must provide either x/y/z ranges or min/max 3D vectors")
+
+    table_keepout = {
+        "name": "table_surface_keepout",
+        "min": [
+            round(parsed["x"][0] - 0.20, 4),
+            round(parsed["y"][0] - 0.20, 4),
+            round(parsed["z"][0] - 0.20, 4),
+        ],
+        "max": [
+            round(parsed["x"][1] + 0.20, 4),
+            round(parsed["y"][1] + 0.20, 4),
+            round(parsed["z"][0], 4),
+        ],
+    }
+    return parsed, [table_keepout]
+
+
+def _scaffold_robot_cell(
+    root: Path,
+    *,
+    robot_name: str,
+    robot_type: str = "so-arm101",
+    workspace_bounds_m: dict[str, Any] | None = None,
+    max_speed_mps: float = 0.25,
+    max_payload_kg: float = 0.5,
+    declared_by: str = "integrator",
+    include_gateway: bool = True,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Create a complete Ed25519-signed robot cell starting at L0_OBSERVE (0 PL/SIL credit)."""
+    raw_robot_name = str(robot_name or "").strip()
+    if not raw_robot_name:
+        raise ValueError("robot_name must be a non-empty string")
+    if any(ch in raw_robot_name for ch in ("\n", "\r", "\x00")):
+        raise ValueError("robot_name must not contain control characters")
+
+    clean_robot_type = str(robot_type or "so-arm101").strip() or "so-arm101"
+    preset_key = _ROBOT_TYPE_ALIASES.get(clean_robot_type.lower(), "so-arm101")
+    preset_data = dict(PRESET_EMBODIMENTS[preset_key])
+
+    speed_mps = _require_finite_float(max_speed_mps, "max_speed_mps")
+    if speed_mps <= 0.0:
+        raise ValueError(f"max_speed_mps must be > 0 (got {speed_mps})")
+
+    payload_kg = _require_finite_float(max_payload_kg, "max_payload_kg")
+    if payload_kg < 0.0:
+        raise ValueError(f"max_payload_kg must be >= 0 (got {payload_kg})")
+
+    clean_declared_by = str(declared_by or "integrator").strip()
+    if not clean_declared_by:
+        raise ValueError("declared_by must be a non-empty string")
+    if "REPLACE:" in clean_declared_by:
+        raise ValueError("declared_by must not contain 'REPLACE:' placeholder text")
+
+    ws_box, exclusions = _parse_workspace_bounds(
+        workspace_bounds_m,
+        preset_data["workspace_box_m"],
+        preset_data.get("exclusion_boxes_m", []),
+    )
+
+    embodiment_key = (
+        re.sub(r"[^a-zA-Z0-9_]+", "_", raw_robot_name.replace("-", "_")).strip("_").lower()
+        or "robot_cell"
+    )
+    safe_robot_id = re.sub(r"[^a-zA-Z0-9_-]+", "-", raw_robot_name).strip("-").lower() or "robot-cell"
+
+    manifest_path = root / "ROBOT.md"
+    envelope_path = root / "envelope.json"
+    gate_yaml_path = root / "gate.yaml"
+    foreseen_path = root / "foreseen_changes.yaml"
+    boundary_path = root / HARDWARE_BOUNDARY_FILENAME
+    hardware_profile_path = root / "hardware_profile.json"
+    priv_path = root / ".robot-gate" / "keys" / "cell.key"
+    pub_path = root / ".robot-gate" / "keys" / "cell.pub"
+    gateway_dir = root / "gateway"
+    bearers_path = gateway_dir / "bearers.yaml"
+    start_gateway_path = gateway_dir / "start-gateway.sh"
+
+    target_paths: list[Path] = [
+        manifest_path,
+        envelope_path,
+        gate_yaml_path,
+        foreseen_path,
+        boundary_path,
+    ]
+    if include_gateway:
+        target_paths.extend([bearers_path, start_gateway_path])
+
+    if not overwrite:
+        existing = [p.relative_to(root).as_posix() for p in target_paths if p.exists()]
+        if existing:
+            return {
+                "ok": False,
+                "initialized": False,
+                "error": (
+                    "Refusing to overwrite existing workspace file(s) with overwrite=False: "
+                    + ", ".join(existing)
+                ),
+                "existing_files": existing,
+                "hint": "Pass overwrite=True to replace existing scaffold files.",
+            }
+
+    root.mkdir(parents=True, exist_ok=True)
+
+    # 1. Generate cell Ed25519 keypair (cell.key mode 0600, never returned in output)
+    generate_ed25519_keypair(priv_path, pub_path)
+    priv_path.chmod(0o600)
+    signing_kid = f"cell-{safe_robot_id}-1"
+
+    # 2. Write and Ed25519-sign ROBOT.md v1.1
+    ee_persona = "benchtop" if preset_key == "so-arm101" else "ros2"
+    ee_dict = build_end_effector_dict("parallel_2f", persona=ee_persona)
+    ee_dict["max_payload_kg"] = round(payload_kg, 4)
+
+    frontmatter_doc: dict[str, Any] = {
+        "schema_version": "1.1",
+        "robot_name": raw_robot_name,
+        "robot_type": clean_robot_type,
+        "organization": clean_declared_by,
+        "trust_tier": "L0_OBSERVE",
+        "software_pl_sil_credit": 0,
+        "hardware_safety_boundary": {
+            "software_pl_sil_credit": 0,
+            "iso_13850_hardwired_estop_required": True,
+            "iso_13849_safety_relay_required": True,
+            "software_hold_is_not_estop": True,
+            "statement": SCAFFOLD_BOUNDARY_STATEMENT,
+        },
+        "embodiments": {
+            embodiment_key: {
+                "hal_driver": str(preset_data["hal_driver"]),
+                "dof": int(preset_data["dof"]),
+                "starting_trust_level": "L0_OBSERVE",
+                "workspace_box_m": ws_box,
+                "exclusion_boxes_m": exclusions,
+                "max_tcp_velocity_mps": round(speed_mps, 4),
+                "max_contact_force_n": float(preset_data["max_contact_force_n"]),
+                "max_payload_kg": round(payload_kg, 4),
+                "min_bus_voltage_v": float(preset_data["min_bus_voltage_v"]),
+                "max_temp_c": float(preset_data["max_temp_c"]),
+                "max_joint_drift_rad": float(preset_data["max_joint_drift_rad"]),
+                "max_tcp_drift_mm": float(preset_data["max_tcp_drift_mm"]),
+                "allowed_tools": list(EmbodimentSpec.allowed_tools),
+                "end_effector": ee_dict,
+            }
+        },
+    }
+    fm_yaml = yaml.safe_dump(frontmatter_doc, sort_keys=False).rstrip("\n")
+    md_body = (
+        f"---\n{fm_yaml}\n---\n\n"
+        f"# {raw_robot_name} Cell Manifest (ROBOT.md v1.1)\n\n"
+        f"- **Robot type:** `{clean_robot_type}` (embodiment `{embodiment_key}`)\n"
+        f"- **Declared by:** {clean_declared_by}\n"
+        "- **Default trust tier:** `L0_OBSERVE` (zero physical actuator motion until verified and explicitly promoted by an operator)\n"
+        f"- **Declared limits:** max TCP speed `{round(speed_mps, 4)} m/s`, max payload `{round(payload_kg, 4)} kg`\n"
+        "- **Hardware boundary (0 PL/SIL credit):** Graft Robotics software is not an ISO 13850 hardware emergency stop. "
+        "Keep hardwired emergency stops, ISO 13849-1 safety relays or a safety PLC, physical guarding, and a formal risk assessment in place.\n"
+    )
+    manifest_path.write_text(md_body, encoding="utf-8")
+    sign_manifest(manifest_path, priv_path, signing_kid)
+    md_sig = verify_manifest_signature(manifest_path, pub_path, expected_kid=signing_kid)
+    if not md_sig.valid:
+        raise RuntimeError(f"Scaffolded ROBOT.md signature check failed: {md_sig.reason}")
+
+    manifest = load_manifest(manifest_path)
+    emb = manifest.get_embodiment(embodiment_key)
+
+    # 3. Write and Ed25519-sign Envelope 0.2 envelope.json matching ROBOT.md
+    env_doc = build_envelope_doc(
+        machine_id=emb.name,
+        workspace_min=emb.workspace.bmin,
+        workspace_max=emb.workspace.bmax,
+        exclusions=[(ex.name, ex.bmin, ex.bmax) for ex in emb.exclusions],
+        max_tcp_velocity_mps=emb.max_tcp_velocity_mps,
+        max_contact_force_n=emb.max_contact_force_n,
+        frame="base_link",
+    )
+    env_ok, env_note = validate_envelope_doc(env_doc)
+    if not env_ok:
+        raise ValueError(f"Generated Envelope 0.2 failed validation: {env_note}")
+    signed_env, env_kid = sign_envelope_doc(env_doc, priv_path)
+    envelope_path.write_text(json.dumps(signed_env, indent=2) + "\n", encoding="utf-8")
+    env_sig_ok, env_sig_note = verify_envelope_signature(signed_env, pub_path)
+    if not env_sig_ok:
+        raise RuntimeError(f"Scaffolded envelope.json signature check failed: {env_sig_note}")
+
+    # 4. Write gate.yaml pointing to ROBOT.md, envelope.json, and cell Ed25519 keys
+    cfg = GateConfig(
+        manifest_path="ROBOT.md",
+        envelope_path="envelope.json",
+        embodiment=emb.name,
+        hardware_profile_path="hardware_profile.json",
+        public_key_path=".robot-gate/keys/cell.pub",
+        private_key_path=".robot-gate/keys/cell.key",
+        signing_kid=signing_kid,
+        require_signed_manifest=True,
+        watched_paths=[
+            "ROBOT.md",
+            "envelope.json",
+            "gate.yaml",
+            "hardware_profile.json",
+            "skills",
+            "policies",
+        ],
+    )
+    cfg.save(gate_yaml_path)
+
+    # Save initial offline hardware baseline so robot_run_gate_check(sim_only=True) works right away
+    StaticBaselineProvider().read_snapshot(emb).save(hardware_profile_path)
+
+    # 5. Write and Ed25519-sign foreseen_changes.yaml using foreseen.template + foreseen.sign
+    cell_state = _capture_change_state(root, cfg)
+    raw_foreseen = _foreseen.template(cell_state)
+    head_lines = [ln for ln in raw_foreseen.splitlines() if ln.startswith("#")]
+    foreseen_doc = yaml.safe_load(raw_foreseen)
+    foreseen_doc["declared_by"] = clean_declared_by
+    foreseen_doc["risk_assessment_ref"] = f"DRAFT-RA-{safe_robot_id}-001"
+    foreseen_body = ("\n".join(head_lines) + "\n" if head_lines else "") + yaml.safe_dump(
+        foreseen_doc, sort_keys=False
+    )
+    foreseen_path.write_text(foreseen_body, encoding="utf-8")
+    _foreseen.sign(foreseen_path, priv_path, signing_kid)
+    foreseen_check = _foreseen.load(foreseen_path, pub_path)
+    if not foreseen_check.usable:
+        raise RuntimeError(
+            f"Scaffolded foreseen_changes.yaml failed verification: {foreseen_check.status} ({foreseen_check.error})"
+        )
+
+    # 6. Write hardware_safety_boundary.json via eu_compliance template
+    boundary_doc = build_hardware_safety_boundary_template(
+        embodiment=emb.name,
+        organization=clean_declared_by,
+        cell_id=f"{safe_robot_id}-cell-1",
+    )
+    bnd_ok, bnd_errs = validate_hardware_safety_boundary(boundary_doc)
+    if not bnd_ok:
+        raise RuntimeError(f"Scaffolded hardware_safety_boundary.json invalid: {bnd_errs}")
+    boundary_path.write_text(json.dumps(boundary_doc, indent=2) + "\n", encoding="utf-8")
+
+    created_paths: list[Path] = [
+        manifest_path,
+        envelope_path,
+        gate_yaml_path,
+        foreseen_path,
+        boundary_path,
+    ]
+
+    # 7. Optional loopback gateway config (bearers.yaml + start-gateway.sh)
+    if include_gateway:
+        gateway_dir.mkdir(parents=True, exist_ok=True)
+        readonly_token = f"rmg_read_{secrets.token_hex(16)}"
+        bearers_text = (
+            "# Scoped loopback bearer configuration for robot-md-gateway.\n"
+            "# Default trust tier: L0_OBSERVE (read-only; zero motion allowed).\n"
+            "# Graft Robotics software claims 0 PL and 0 SIL credit and is not an ISO 13850 hardware E-stop.\n"
+            "# Keep this file private (mode 0600) and bind robot-md-gateway to 127.0.0.1 only.\n"
+            "bind_host: 127.0.0.1\n"
+            "trust_tier: L0_OBSERVE\n"
+            "bearers:\n"
+            f"  - token: {readonly_token}\n"
+            "    tier: read\n"
+            "    caller: l0-observe-agent\n"
+            "    trust_tier: L0_OBSERVE\n"
+            "    scopes:\n"
+            "      - status.report\n"
+            "      - arm.state\n"
+            "# After completing a formal risk assessment, verifying hardwired ISO 13850 E-stops and\n"
+            "# ISO 13849-1 safety relays, and recording a passing gate check, an integrator may add\n"
+            "# a separate actuate bearer here.\n"
+        )
+        bearers_path.write_text(bearers_text, encoding="utf-8")
+        bearers_path.chmod(0o600)
+
+        start_script = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n\n"
+            "# Local loopback launcher for robot-md-gateway paired with robot-gate Change Check.\n"
+            "# Graft Robotics software claims 0 PL and 0 SIL credit and is not an ISO 13850 hardware E-stop.\n"
+            "# Always keep a hardwired emergency stop within reach whenever robot actuators have power.\n\n"
+            'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
+            'CELL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"\n\n'
+            'export ROBOT_MD_MOTION_PRECHECK="robot-gate change status --dir .."\n'
+            'export ROBOT_MD_TRUST_TIER="L0_OBSERVE"\n\n'
+            'cd "$SCRIPT_DIR"\n'
+            "exec robot-md-gateway serve \\\n"
+            "  --host 127.0.0.1 \\\n"
+            '  --port "${ROBOT_MD_GATEWAY_PORT:-8787}" \\\n'
+            '  --manifest "$CELL_DIR/ROBOT.md" \\\n'
+            '  --bearers "$SCRIPT_DIR/bearers.yaml"\n'
+        )
+        start_gateway_path.write_text(start_script, encoding="utf-8")
+        start_gateway_path.chmod(0o755)
+        created_paths.extend([bearers_path, start_gateway_path])
+
+    extra_paths = [hardware_profile_path, pub_path]
+    files_created = [p.relative_to(root).as_posix() for p in created_paths]
+    file_hashes = {
+        p.relative_to(root).as_posix(): sha256_file(p)
+        for p in (*created_paths, *extra_paths)
+    }
+
+    return {
+        "ok": True,
+        "initialized": True,
+        "robot_name": raw_robot_name,
+        "embodiment": emb.name,
+        "robot_type": clean_robot_type,
+        "preset_applied": preset_key,
+        "declared_by": clean_declared_by,
+        "trust_tier": "L0_OBSERVE",
+        "zero_pl_sil_credit": True,
+        "software_pl_sil_credit": 0,
+        "replaces_iso_13850_estop": False,
+        "private_key_exposed": False,
+        "signing_kid": signing_kid,
+        "envelope_kid": env_kid,
+        "public_key_path": ".robot-gate/keys/cell.pub",
+        "private_key_path": ".robot-gate/keys/cell.key",
+        "private_key_mode": "0600",
+        "files_created": files_created,
+        "supporting_files": [p.relative_to(root).as_posix() for p in extra_paths],
+        "file_hashes_sha256": file_hashes,
+        "signatures": {
+            "ROBOT.md": {"valid": bool(md_sig.valid), "kid": md_sig.kid},
+            "envelope.json": {"valid": bool(env_sig_ok), "kid": env_kid},
+            "foreseen_changes.yaml": {
+                "valid": bool(foreseen_check.usable),
+                "status": foreseen_check.status,
+                "kid": foreseen_check.kid,
+            },
+        },
+        "gateway_included": bool(include_gateway),
+        "next_steps": [
+            "Review ROBOT.md and envelope.json to confirm measured physical workspace bounds and keep-out boxes.",
+            "Complete hardware_safety_boundary.json with your hardwired ISO 13850 E-stop circuit ID, ISO 13849-1 safety relay or safety PLC details, and formal ISO 12100 risk assessment reference.",
+            "Run robot_run_gate_check(sim_only=True) to sign the initial pre-flight gate receipt.",
+            "Check candidate trajectories with robot_dry_run_plan while staying in L0_OBSERVE.",
+            "Record the Change Check baseline (`robot-gate change --dir .`) before launching gateway/start-gateway.sh on 127.0.0.1.",
+        ],
+        "safety_boundary": SCAFFOLD_BOUNDARY_STATEMENT,
+    }
+
+
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "robot_get_status",
         "description": (
             "Read the robot's current harness mode (sim/armed), ROBOT.md workspace bounds, "
-            "exclusion zones, allowed tools, hard receipt latch status, and audit health."
+            "exclusion zones, allowed tools, hard receipt latch status, and audit health. "
+            "Returns initialized=false with scaffolding instructions on an empty directory."
         ),
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "robot_scaffold_cell",
+        "description": (
+            "Scaffold a new robot cell starting strictly at L0_OBSERVE (0 PL/SIL credit): "
+            "generates an Ed25519 cell keypair (.robot-gate/keys/cell.key mode 0600 + cell.pub, "
+            "never returning private key material), writes and signs ROBOT.md v1.1, Envelope 0.2 "
+            "envelope.json, gate.yaml, foreseen_changes.yaml, hardware_safety_boundary.json, and "
+            "optional loopback gateway/bearers.yaml + gateway/start-gateway.sh."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["robot_name"],
+            "properties": {
+                "robot_name": {
+                    "type": "string",
+                    "description": "Name of the robot cell (e.g. desk_arm_01 or bob).",
+                },
+                "robot_type": {
+                    "type": "string",
+                    "default": "so-arm101",
+                    "description": "Robot preset or type (so-arm101, ur5e, fairino-fr5, xarm6, asimov-1).",
+                },
+                "workspace_bounds_m": {
+                    "type": "object",
+                    "description": (
+                        "Optional 3D workspace bounds in meters as {x: [min, max], y: [min, max], z: [min, max]} "
+                        "or {min: [x, y, z], max: [x, y, z]}."
+                    ),
+                },
+                "max_speed_mps": {
+                    "type": "number",
+                    "default": 0.25,
+                    "description": "Maximum declared TCP linear speed in meters per second (> 0).",
+                },
+                "max_payload_kg": {
+                    "type": "number",
+                    "default": 0.5,
+                    "description": "Maximum declared end-effector payload in kilograms (>= 0).",
+                },
+                "declared_by": {
+                    "type": "string",
+                    "default": "integrator",
+                    "description": "Person or organization declaring the cell limits and foreseen changes.",
+                },
+                "include_gateway": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Write loopback gateway/bearers.yaml (L0_OBSERVE read-only) and gateway/start-gateway.sh.",
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Allow replacing existing scaffolded files (default false, fail-closed).",
+                },
+            },
+            "additionalProperties": False,
+        },
     },
     {
         "name": "robot_run_gate_check",
@@ -913,6 +1415,136 @@ RESOURCE_DEFINITIONS: list[dict[str, Any]] = [
     },
 ]
 
+PROMPT_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "setup-robot-cell",
+        "description": (
+            "Scaffold a new robot cell with Ed25519-signed ROBOT.md v1.1, Envelope 0.2 "
+            "envelope.json, gate.yaml, foreseen_changes.yaml, hardware_safety_boundary.json, "
+            "and loopback gateway config starting at L0_OBSERVE (0 PL/SIL credit)."
+        ),
+        "arguments": [
+            {
+                "name": "robot_name",
+                "description": "Name of the robot cell (e.g. desk_arm_01).",
+                "required": False,
+            },
+            {
+                "name": "robot_type",
+                "description": "Robot preset (so-arm101, ur5e, fairino-fr5, xarm6, asimov-1).",
+                "required": False,
+            },
+        ],
+    },
+    {
+        "name": "author-robot-md",
+        "description": (
+            "Author or update ROBOT.md v1.1 workspace bounds, keep-out boxes, velocity/payload "
+            "limits, L0_OBSERVE posture, and Ed25519 re-signing workflow."
+        ),
+        "arguments": [
+            {
+                "name": "robot_name",
+                "description": "Robot name or embodiment key in ROBOT.md.",
+                "required": False,
+            },
+            {
+                "name": "environment",
+                "description": "Cell setting (lab, industrial, warehouse).",
+                "required": False,
+            },
+        ],
+    },
+    {
+        "name": "preflight-move-check",
+        "description": (
+            "Run deterministic pre-flight verification (robot_get_status, robot_run_gate_check, "
+            "robot_dry_run_plan, change_status) before any physical actuator command."
+        ),
+        "arguments": [
+            {
+                "name": "goal",
+                "description": "Plain-language task goal to verify in L0_OBSERVE.",
+                "required": False,
+            },
+        ],
+    },
+]
+
+
+def _render_prompt(name: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+    """Render one of the 3 guided MCP authoring/pre-flight prompts (0 em-dashes, CHARTER-aligned)."""
+    p_def = next((p for p in PROMPT_DEFINITIONS if p["name"] == name), None)
+    if p_def is None:
+        return None
+    args = arguments if isinstance(arguments, dict) else {}
+
+    if name == "setup-robot-cell":
+        robot_name = str(args.get("robot_name") or "my_robot_cell").strip() or "my_robot_cell"
+        robot_type = str(args.get("robot_type") or "so-arm101").strip() or "so-arm101"
+        text = (
+            f"Set up a new Graft Robotics cell named `{robot_name}` (`{robot_type}`) in the current directory.\n\n"
+            "Follow these steps strictly in L0_OBSERVE (zero physical actuator motion):\n"
+            "1. Call `robot_get_status` first. If `initialized` is false, call `robot_scaffold_cell` with "
+            f"`robot_name='{robot_name}'`, `robot_type='{robot_type}'`, conservative `workspace_bounds_m`, "
+            "`max_speed_mps=0.25`, `max_payload_kg=0.5`, and `include_gateway=True`.\n"
+            "2. Confirm that `ROBOT.md`, `envelope.json`, `gate.yaml`, `foreseen_changes.yaml`, "
+            "`hardware_safety_boundary.json`, `gateway/bearers.yaml`, and `gateway/start-gateway.sh` were created "
+            "and that Ed25519 signatures verified cleanly with zero private key material printed.\n"
+            "3. Remind the integrator to fill in `hardware_safety_boundary.json` with their hardwired "
+            "ISO 13850 emergency stop circuit ID, ISO 13849-1 safety relays or safety PLC, and formal "
+            "ISO 12100 risk assessment reference. Graft Robotics software claims 0 PL and 0 SIL credit "
+            "and is not an ISO 13850 hardware E-stop.\n"
+            "4. Run `robot_run_gate_check(sim_only=True)` and report the signed receipt summary.\n"
+            "5. Keep `gateway/bearers.yaml` at mode 0600 on loopback `127.0.0.1` in `L0_OBSERVE` until "
+            "the integrator completes physical checks and Change Check baseline (`robot-gate change --dir .`)."
+        )
+    elif name == "author-robot-md":
+        robot_name = str(args.get("robot_name") or "robot_cell").strip() or "robot_cell"
+        environment = str(args.get("environment") or "lab").strip() or "lab"
+        text = (
+            f"Author or update `ROBOT.md` v1.1 for `{robot_name}` in a `{environment}` setting.\n\n"
+            "Rules to follow:\n"
+            "1. Inspect the workspace with `robot_get_status`. If `ROBOT.md` does not exist yet, call "
+            "`robot_scaffold_cell` first instead of hand-writing unsigned YAML.\n"
+            "2. Declare explicit `workspace_box_m` (x, y, z min/max in meters), conservative `exclusion_boxes_m` "
+            "(table surface, operator aisle, fixture/spindle keep-outs), `max_tcp_velocity_mps`, "
+            "`max_contact_force_n`, `max_payload_kg`, and `starting_trust_level: L0_OBSERVE`.\n"
+            "3. Keep `software_pl_sil_credit: 0` (0 PL / 0 SIL credit) and the hardwired ISO 13850 emergency stop notice intact. "
+            "Never describe software bounds as a hardware E-stop or a PL/SIL rating.\n"
+            "4. Keep `envelope.json` (Envelope 0.2) aligned with `ROBOT.md`, then re-sign `ROBOT.md` "
+            "(`robot-gate sign --dir .`), run `robot_run_gate_check(sim_only=True)`, and record the change "
+            "with `robot-gate change --dir .` so Change Check records the factual diff."
+        )
+    else:  # preflight-move-check
+        goal = str(args.get("goal") or "proposed trajectory").strip() or "proposed trajectory"
+        text = (
+            f"Run a deterministic pre-flight boundary check for: {goal}.\n\n"
+            "Required sequence before any physical actuator command:\n"
+            "1. Call `robot_get_status`. If `initialized` is false, stop and call `robot_scaffold_cell` first.\n"
+            "2. Confirm hardwired ISO 13850 E-stops and ISO 13849-1 safety relays are in place "
+            "(Graft Robotics software has 0 PL and 0 SIL credit).\n"
+            "3. Call `robot_run_gate_check(sim_only=True)` and confirm Stage 1 (manifest provenance), "
+            "Stage 3 (regression suite), and Stage 4 (audit integrity) pass.\n"
+            "4. Call `change_status` and `spoc_status` to verify no unrecorded changes or active "
+            "teach-pendant/safety-PLC SPOC lock block motion.\n"
+            "5. Call `robot_dry_run_plan` on the exact waypoints, forces, and speeds. Report every "
+            "ALLOW or DENY margin and wait for explicit human confirmation before leaving L0_OBSERVE."
+        )
+
+    return {
+        "description": p_def["description"],
+        "messages": [
+            {
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": text,
+                },
+            }
+        ],
+    }
+
 
 class RobotGateMCPServer:
     """Stateful MCP JSON-RPC 2.0 handler backed by RobotGateRuntime."""
@@ -924,14 +1556,73 @@ class RobotGateMCPServer:
         self._approved_dry_runs: dict[str, DryRunResult] = {}
         self._last_verified: tuple[IntentPlan, PlanExecutionResult] | None = None
 
+    def _manifest_exists(self) -> bool:
+        return (self.root / self.config.manifest_path).is_file()
+
+    def _reload_workspace_config(self) -> None:
+        gate_yaml = self.root / "gate.yaml"
+        if gate_yaml.is_file():
+            self.config = GateConfig.load(gate_yaml)
+            self.runtime = RobotGateRuntime(self.root, self.config)
+            self._approved_dry_runs.clear()
+            self._last_verified = None
+
+    def _uninitialized_response(self, tool_name: str) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "initialized": False,
+            "tool": tool_name,
+            "workspace": str(self.root),
+            "manifest_present": self._manifest_exists(),
+            "envelope_present": (self.root / self.config.envelope_path).is_file(),
+            "gate_config_present": (self.root / "gate.yaml").is_file(),
+            "trust_tier": "L0_OBSERVE",
+            "zero_pl_sil_credit": True,
+            "software_pl_sil_credit": 0,
+            "next_step": UNINITIALIZED_NEXT_STEP,
+            "safety_boundary": SCAFFOLD_BOUNDARY_STATEMENT,
+        }
+
     def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "robot_scaffold_cell":
+            res = _scaffold_robot_cell(
+                self.root,
+                robot_name=str(args.get("robot_name") or ""),
+                robot_type=str(args.get("robot_type") or "so-arm101"),
+                workspace_bounds_m=args.get("workspace_bounds_m"),
+                max_speed_mps=args.get("max_speed_mps", 0.25),
+                max_payload_kg=args.get("max_payload_kg", 0.5),
+                declared_by=str(args.get("declared_by") or "integrator"),
+                include_gateway=bool(args.get("include_gateway", True)),
+                overwrite=bool(args.get("overwrite", False)),
+            )
+            if res.get("ok"):
+                self._reload_workspace_config()
+            return res
+
         if name == "robot_get_status":
             st = self.runtime.status()
+            if not self._manifest_exists():
+                return {
+                    **st,
+                    "initialized": False,
+                    "manifest_present": False,
+                    "envelope_present": (self.root / self.config.envelope_path).is_file(),
+                    "gate_config_present": (self.root / "gate.yaml").is_file(),
+                    "trust_tier": "L0_OBSERVE",
+                    "zero_pl_sil_credit": True,
+                    "embodiment": None,
+                    "next_step": UNINITIALIZED_NEXT_STEP,
+                }
             emb = load_manifest(self.root / self.config.manifest_path).get_embodiment(
                 self.config.embodiment
             )
             return {
                 **st,
+                "initialized": True,
+                "manifest_present": True,
+                "envelope_present": (self.root / self.config.envelope_path).is_file(),
+                "gate_config_present": (self.root / "gate.yaml").is_file(),
                 "embodiment": {
                     "name": emb.name,
                     "dof": emb.dof,
@@ -948,11 +1639,15 @@ class RobotGateMCPServer:
             }
 
         if name == "robot_run_gate_check":
+            if not self._manifest_exists():
+                return self._uninitialized_response("robot_run_gate_check")
             sim_only = bool(args.get("sim_only", True))
             rec = run_gate_check(self.root, self.config, sim_only=sim_only)
             return rec.to_dict()
 
         if name == "robot_dry_run_plan":
+            if not self._manifest_exists():
+                return self._uninitialized_response("robot_dry_run_plan")
             plan = IntentPlan.from_dict(args)
             res = dry_run_plan(self.root, self.config, plan)
             if res.approved:
@@ -960,6 +1655,8 @@ class RobotGateMCPServer:
             return res.to_dict()
 
         if name == "robot_execute_plan":
+            if not self._manifest_exists():
+                return self._uninitialized_response("robot_execute_plan")
             plan = IntentPlan.from_dict(args)
             p_hash = plan.plan_hash()
             dry = self._approved_dry_runs.get(p_hash)
@@ -1004,6 +1701,8 @@ class RobotGateMCPServer:
             }
 
         if name == "compliance_pack":
+            if not self._manifest_exists():
+                return self._uninitialized_response("compliance_pack")
             raw_out = str(args.get("output_dir") or "").strip()
             out_dir = (
                 Path(raw_out).expanduser().resolve()
@@ -1045,6 +1744,8 @@ class RobotGateMCPServer:
             }
 
         if name == "ros2_generate_bundle":
+            if not self._manifest_exists():
+                return self._uninitialized_response("ros2_generate_bundle")
             raw_out = str(args.get("output_dir") or "ros2_bundle").strip() or "ros2_bundle"
             out_path = Path(raw_out).expanduser()
             if not out_path.is_absolute():
@@ -1137,6 +1838,7 @@ class RobotGateMCPServer:
                         if getattr(self.config, "public_key_path", None)
                         else []
                     ),
+                    self.root / ".robot-gate" / "keys" / "cell.pub",
                     self.root / ".robot-gate" / "keys" / "robot_gate.pub.pem",
                     self.root / ".robot-gate" / "keys" / "ed25519_public.pem",
                 ]
@@ -1243,6 +1945,8 @@ class RobotGateMCPServer:
             }
 
         if name == "graft_registry_check":
+            if not self._manifest_exists():
+                return self._uninitialized_response("graft_registry_check")
             from .hazard_registry import audit_cell_against_registry
 
             emb = str(args.get("embodiment") or "").strip() or self.config.embodiment
@@ -1290,6 +1994,8 @@ class RobotGateMCPServer:
             }
 
         if name == "change_status":
+            if not self._manifest_exists():
+                return self._uninitialized_response("change_status")
             from .changes import status as _ch_status
             from .changes import summarize_change_history
 
@@ -1305,6 +2011,8 @@ class RobotGateMCPServer:
             }
 
         if name == "eu_compliance_pack":
+            if not self._manifest_exists():
+                return self._uninitialized_response("eu_compliance_pack")
             from .eu_compliance import EU_PROFILE_NAME
 
             out_dir = Path(str(args["output_dir"])).expanduser().resolve() if args.get("output_dir") else None
@@ -1394,6 +2102,8 @@ class RobotGateMCPServer:
             }
 
         if name == "eu_shadow_report":
+            if not self._manifest_exists():
+                return self._uninitialized_response("eu_shadow_report")
             from .eu_shadow import generate_eu_shadow_report
 
             out_dir = Path(str(args["output_dir"])).expanduser().resolve() if args.get("output_dir") else None
@@ -1423,13 +2133,36 @@ class RobotGateMCPServer:
                 "id": req_id,
                 "result": {
                     "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": {"tools": {}, "resources": {}},
+                    "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
                     "serverInfo": {
                         "name": "graft-robot-gate",
                         "version": __version__,
                     },
                     "instructions": SAFETY_BOUNDARY_STATEMENT,
                 },
+            }
+
+        if method == "prompts/list":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"prompts": PROMPT_DEFINITIONS},
+            }
+
+        if method == "prompts/get":
+            p_name = str(params.get("name") or "").strip()
+            p_args = params.get("arguments") or {}
+            rendered = _render_prompt(p_name, p_args if isinstance(p_args, dict) else {})
+            if rendered is None:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": f"Unknown prompt: {p_name}"},
+                }
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": rendered,
             }
 
         if method == "resources/list":

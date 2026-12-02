@@ -52,6 +52,7 @@ from .telemetry import (
 @dataclass(frozen=True)
 class GateConfig:
     manifest_path: str = "ROBOT.md"
+    envelope_path: str = "envelope.json"
     embodiment: str | None = None
     hardware_profile_path: str = "hardware_profile.json"
     receipt_path: str = ".robot-gate/gate_receipt.json"

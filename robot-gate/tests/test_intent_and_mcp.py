@@ -184,9 +184,10 @@ def test_mcp_stdio_full_closed_loop_session(tmp_path: Path) -> None:
     by_id = {r["id"]: r for r in responses}
     assert by_id[1]["result"]["serverInfo"]["name"] == "graft-robot-gate"
     tool_names = {t["name"] for t in by_id[2]["result"]["tools"]}
-    assert len(by_id[2]["result"]["tools"]) == 22
+    assert len(by_id[2]["result"]["tools"]) == 23
     assert {
         "robot_get_status",
+        "robot_scaffold_cell",
         "compliance_pack",
         "ros2_generate_bundle",
         "vault_status",

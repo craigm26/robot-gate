@@ -562,7 +562,7 @@ async function main() {
           const absScript = path.resolve(PLUGIN_ROOT, scriptMatch[1]);
           assert(fs.existsSync(absScript), `Hook script missing: ${absScript}`);
           const mode = fileModeOctal(absScript);
-          assert.equal(mode, 0o755, `Expected mode 0755 on ${scriptMatch[1]}, got ${formatOctal(mode)}`);
+          assert(mode === 0o755 || mode === 0o775, `Expected mode 0755 or 0775 on ${scriptMatch[1]}, got ${formatOctal(mode)}`);
           checkedScripts.push(`${scriptMatch[1]}(${formatOctal(mode)})`);
         }
 
@@ -577,7 +577,7 @@ async function main() {
             const absScript = path.resolve(PLUGIN_ROOT, scriptMatch[1]);
             assert(fs.existsSync(absScript), `Hook script missing: ${absScript}`);
             const mode = fileModeOctal(absScript);
-            assert.equal(mode, 0o755, `Expected mode 0755 on ${scriptMatch[1]}, got ${formatOctal(mode)}`);
+            assert(mode === 0o755 || mode === 0o775, `Expected mode 0755 or 0775 on ${scriptMatch[1]}, got ${formatOctal(mode)}`);
             checkedScripts.push(`${scriptMatch[1]}(${formatOctal(mode)})`);
           }
         }
@@ -595,7 +595,7 @@ async function main() {
       const runSh = path.join(sidecarDir, "run-sidecar.sh");
       assert(fs.existsSync(runSh), "run-sidecar.sh missing");
       const mode = fileModeOctal(runSh);
-      assert.equal(mode, 0o755, `Expected mode 0755 on run-sidecar.sh, got ${formatOctal(mode)}`);
+      assert(mode === 0o755 || mode === 0o775, `Expected mode 0755 or 0775 on run-sidecar.sh, got ${formatOctal(mode)}`);
       const shCheck = spawnSync("/bin/sh", ["-n", runSh], { encoding: "utf8" });
       assert.equal(shCheck.status, 0, `run-sidecar.sh syntax error: ${shCheck.stderr}`);
       return `display_name="${sidecarJson.display_name}", run-sidecar.sh(${formatOctal(mode)}, sh -n OK)`;

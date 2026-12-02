@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.5.1] - 2026-12-01
+
+### Added
+
+- **Zero-config MCP stdio boot (`uvx robot-gate mcp --dir .` and `robot-gate-mcp`).**
+  `robot-gate mcp` now falls back to a default `GateConfig()` when `gate.yaml` is absent instead
+  of exiting with `FileNotFoundError`. Exposed `robot-gate-mcp` console entry point in
+  `pyproject.toml`. Guarded `robot_get_status` and manifest-dependent MCP tools to return a clear
+  `initialized: false` JSON response pointing to `robot_scaffold_cell`.
+- **`robot_scaffold_cell` MCP tool (23 total tools).** Generates a cell Ed25519 keypair
+  (`.robot-gate/keys/cell.key` mode `0600` + `cell.pub`, never returning private key material),
+  writes and Ed25519-signs `ROBOT.md` v1.1 (starting at `L0_OBSERVE` with 0 PL/SIL hardwired
+  ISO 13850 boundary notice), writes signed Envelope 0.2 `envelope.json`, `gate.yaml`,
+  Ed25519-signed `foreseen_changes.yaml`, `hardware_safety_boundary.json`, `hardware_profile.json`,
+  and optional loopback `gateway/bearers.yaml` + `gateway/start-gateway.sh` configured with
+  `ROBOT_MD_MOTION_PRECHECK="robot-gate change status --dir .."`.
+- **Guided MCP prompts (`prompts/list` and `prompts/get`).** Exposed 3 deterministic authoring
+  prompts (`setup-robot-cell`, `author-robot-md`, `preflight-move-check`) directly over stdio JSON-RPC 2.0.
+- **1-command Gemini CLI extension at repo root (`gemini-extension.json` + `GEMINI.md`).**
+  Enables `gemini extensions install https://github.com/craigm26/robot-gate` backed by
+  `uvx robot-gate mcp --dir .`.
+
+### Changed
+
+- Updated `build_connect_agent_bundle()` to emit `uvx robot-gate mcp --dir .`, the 1-command
+  Gemini CLI extension install command, and `0.6.1` plugin metadata without hardcoded local paths.
+
 ## [0.5.0] - 2026-12-01
 
 ### Added

@@ -362,8 +362,16 @@ def test_builtin_mcp_server_exposes_wedge_a_upmarket_tools(
     by_id = {r["id"]: r for r in (json.loads(ln) for ln in out.getvalue().splitlines() if ln.strip())}
 
     tool_names = [t["name"] for t in by_id[1]["result"]["tools"]]
-    assert len(tool_names) == 22
-    for expected in ("compliance_pack", "ros2_generate_bundle", "vault_status", "connect_agent", "graft_passport_verify", "graft_registry_check"):
+    assert len(tool_names) == 23
+    for expected in (
+        "robot_scaffold_cell",
+        "compliance_pack",
+        "ros2_generate_bundle",
+        "vault_status",
+        "connect_agent",
+        "graft_passport_verify",
+        "graft_registry_check",
+    ):
         assert expected in tool_names
 
     cpack_payload = json.loads(by_id[2]["result"]["content"][0]["text"])

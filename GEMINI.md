@@ -55,7 +55,7 @@ Follow this exact order on every motion request:
 
 1. **Read status**: Call `get_cell_status` to confirm active trust tier, `ROBOT.md` signature validity, workspace bounds, and whether `software_hold` or `.robot-gate/fault.json` is active.
 2. **Pre-flight preview**: Call `propose_motion` (using `pose`, `target_m`, `steps`, or `demoMove`) to run the deterministic 5-stage swept-path check and render the inline Motion Approval card.
-3. **Report clearance concisely**: Summarize the verdict, minimum clearance (mm), and any suggested safe Z-lift (`safeZLiftM`) in 2-4 plain-English lines. If any check fails or clearance is non-positive, stop and propose a safe revised path; never bypass the gate.
+3. **Report clearance concisely**: Summarize the verdict, minimum clearance (mm), and any suggested Z-lift (`safeZLiftM`) in 2-4 plain-English lines. If any check fails or clearance is non-positive, stop and propose a clear revised path; never bypass the gate.
 4. **Human + physical E-stop gate before `L1+`**: Motors remain locked in `L0_OBSERVE` (and live hardware requires motors armed via the Workbench). Before calling `execute_verified_motion` with the exact `planHash`, require:
    - explicit operator confirmation of the verified target and clearances,
    - clear physical workspace with direct line-of-sight supervision, and

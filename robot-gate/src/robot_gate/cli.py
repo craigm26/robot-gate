@@ -1406,7 +1406,8 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
     from .mcp_server import RobotGateMCPServer
 
     root = Path(args.dir).resolve()
-    cfg = GateConfig.load(root / "gate.yaml")
+    gate_yaml = root / "gate.yaml"
+    cfg = GateConfig.load(gate_yaml) if gate_yaml.is_file() else GateConfig()
     RobotGateMCPServer(root, cfg).serve_stdio()
     return 0
 
@@ -5154,6 +5155,12 @@ def main(argv: list[str] | None = None) -> int:
             print("If the folder already has a ROBOT.md (for example from robot-md), init keeps it.", file=sys.stderr)
             return 2
         raise
+
+
+def main_mcp(argv: list[str] | None = None) -> int:
+    """Direct console entry point for `robot-gate-mcp` (zero-config MCP stdio server)."""
+    extra = list(sys.argv[1:] if argv is None else argv)
+    return main(["mcp", *extra])
 
 
 if __name__ == "__main__":
