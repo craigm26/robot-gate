@@ -3176,7 +3176,10 @@
             <span class="card-title">Live Bridge (:8785) &amp; Enforcement Gateway (:8080)</span>
             <span class="badge" id="benchGwSummaryBadge">SIM ONLY</span>
           </div>
-          <span class="mono" style="font-size:10.5px;color:var(--text-muted)" id="benchGwUrlMeta">:8785 / :8080</span>
+          <div style="display:flex;align-items:center;gap:6px">
+            <span class="mono" style="font-size:10.5px;color:var(--text-muted)" id="benchGwUrlMeta">:8785 / :8080</span>
+            <button type="button" class="btn btn-sm" id="btnRefreshBenchBridge">Refresh</button>
+          </div>
         </div>
         <div class="card-body">
           <div class="gw-status-grid">
@@ -3203,7 +3206,7 @@
       <div class="card" style="margin-bottom:10px">
         <div class="card-head">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <span class="card-title">Network Robots &amp; SSH Fleet</span>
+            <span class="card-title">Network Robots &amp; Agentic Devices (SSH Fleet)</span>
             <span class="badge" id="sshFleetCountBadge">Not scanned</span>
           </div>
           <div style="display:flex;align-items:center;gap:6px">
@@ -3212,13 +3215,13 @@
         </div>
         <div class="card-body">
           <p style="font-size:12px;color:var(--text-secondary);margin-bottom:8px">
-            Connect to any known robot or machine on your LAN, Tailscale tailnet, or <span class="mono">~/.ssh/config</span>. Probe read-only to check if Antigravity (<span class="mono">agy</span>) and <span class="mono">robot-gate</span> are installed, launch an SSH window, or copy the 1-line bootstrap command.
+            Any device that can accept LLM/agentic harness commands counts as a robot node (including a laptop with a webcam, workstation, Raspberry Pi, Jetson, or arm controller). Scan LAN, Tailscale, mDNS, and <span class="mono">~/.ssh/config</span>, probe read-only for cameras/hardware and installed packages, then provision <span class="mono">robot-md-gateway</span>, <span class="mono">robot-gate</span>, and Antigravity (<span class="mono">agy</span>) starting in <span class="mono">L0_OBSERVE</span>.
           </p>
           <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
-            <input class="input mono" id="sshCustomTarget" type="text" placeholder="user@host-or-ip (e.g. craigm26@rover.local or 192.168.68.88)" style="flex:1;min-width:240px">
+            <input class="input mono" id="sshCustomTarget" type="text" placeholder="user@host-or-ip (e.g. craigm26@laptop.local or 192.168.68.88)" style="flex:1;min-width:240px">
             <button type="button" class="btn btn-sm" id="btnProbeCustomSsh">Probe SSH</button>
             <button type="button" class="btn btn-sm btn-accent" id="btnOpenCustomSsh">Open SSH IDE</button>
-            <button type="button" class="btn btn-sm" id="btnBootstrapCustomSsh">Copy Setup Cmd</button>
+            <button type="button" class="btn btn-sm" id="btnBootstrapCustomSsh">Copy Robot-MD Setup</button>
           </div>
           <div id="sshProbeBanner" style="display:none;margin-bottom:10px;padding:8px 10px;border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--bg-elevated);font-size:11.5px"></div>
           <div class="table-scroll">
@@ -6755,27 +6758,22 @@
       const probe = state.sshProbes[h.target] || null;
       const hasAgy = probe ? probe.hasAgy : h.hasAgy;
       const hasRg = probe ? probe.hasRobotGate : h.hasRobotGate;
+      const hasRmd = probe ? probe.hasRobotMd : h.hasRobotMd;
+      const role = (probe && probe.deviceRole) || h.deviceRole || "Agentic Device";
       const devices = (probe && Array.isArray(probe.devices)) ? probe.devices : (h.devices || []);
       let statusHtml = "";
       if (probe && !probe.reachable) {
         statusHtml = '<span class="badge deny" title="' + escapeHtml(probe.error || "SSH failed") + '">SSH FAILED</span>' +
           '<div style="font-size:10.5px;color:var(--text-muted);margin-top:2px">' + escapeHtml(probe.error || "Check SSH key/user") + "</div>";
-      } else if (hasAgy === true) {
+      } else if (hasAgy === true || hasAgy === false) {
         const rDrvs = (probe && Array.isArray(probe.recommendedDrivers)) ? probe.recommendedDrivers : [];
         const drvLine = rDrvs.length
-          ? '<div class="mono" style="font-size:10px;color:var(--c-l0);margin-top:2px">Drivers: ' + escapeHtml(rDrvs.map((d) => d.packages[0]).join(", ")) + "</div>"
+          ? '<div class="mono" style="font-size:10px;color:var(--c-l0);margin-top:2px">Stack/Drivers: ' + escapeHtml(rDrvs.map((d) => d.packages[0]).join(", ")) + "</div>"
           : "";
-        statusHtml = '<span class="badge allow">AGY READY</span>' +
-          (hasRg ? ' <span class="badge l0">robot-gate</span>' : ' <span class="badge warn">needs robot-gate</span>') +
+        statusHtml = (hasAgy ? '<span class="badge allow">AGY</span>' : '<span class="badge warn">NEEDS AGY</span>') +
+          (hasRmd === true ? ' <span class="badge allow">robot-md</span>' : (hasRmd === false ? ' <span class="badge warn">needs robot-md</span>' : "")) +
+          (hasRg === true ? ' <span class="badge l0">robot-gate</span>' : (hasRg === false ? ' <span class="badge warn">needs robot-gate</span>' : "")) +
           (devices.length ? '<div class="mono" style="font-size:10px;color:var(--text-muted);margin-top:2px">' + escapeHtml(devices.join(", ")) + "</div>" : "") +
-          drvLine;
-      } else if (hasAgy === false) {
-        const rDrvs = (probe && Array.isArray(probe.recommendedDrivers)) ? probe.recommendedDrivers : [];
-        const drvLine = rDrvs.length
-          ? '<div class="mono" style="font-size:10px;color:var(--c-l0);margin-top:2px">Drivers: ' + escapeHtml(rDrvs.map((d) => d.packages[0]).join(", ")) + "</div>"
-          : "";
-        statusHtml = '<span class="badge warn">NEEDS AGY</span>' +
-          (hasRg ? ' <span class="badge l0">robot-gate</span>' : "") +
           drvLine;
       } else {
         statusHtml = '<span class="badge ' + (h.online ? "l0" : "") + '">' + (h.online ? "ONLINE" : "OFFLINE") + "</span>" +
@@ -6785,14 +6783,14 @@
       const nameEsc = escapeHtml(h.name || h.target);
       const ipLine = h.ip ? (' · ' + escapeHtml(h.ip)) : "";
       return '<tr>' +
-        '<td><div style="font-weight:600">' + nameEsc + '</div><div class="mono" style="font-size:10.5px;color:var(--text-muted)">' + tgtEsc + ipLine + '</div></td>' +
+        '<td><div style="font-weight:600">' + nameEsc + ' <span style="font-weight:400;font-size:10.5px;color:var(--text-secondary)">(' + escapeHtml(role) + ')</span></div><div class="mono" style="font-size:10.5px;color:var(--text-muted)">' + tgtEsc + ipLine + '</div></td>' +
         '<td><span class="badge">' + escapeHtml(h.source || "NET") + '</span></td>' +
         '<td>' + statusHtml + '</td>' +
         '<td style="text-align:right;white-space:nowrap">' +
           '<button type="button" class="btn btn-sm" data-ssh-action="probe" data-ssh-target="' + tgtEsc + '">Probe</button> ' +
           '<button type="button" class="btn btn-sm btn-accent" data-ssh-action="open" data-ssh-target="' + tgtEsc + '">Open SSH</button> ' +
-          '<button type="button" class="btn btn-sm" data-ssh-action="setup" data-ssh-target="' + tgtEsc + '">Setup AGY</button> ' +
-          '<button type="button" class="btn btn-sm" data-ssh-action="tunnel" data-ssh-target="' + tgtEsc + '">Tunnel :8785</button>' +
+          '<button type="button" class="btn btn-sm" data-ssh-action="setup" data-ssh-target="' + tgtEsc + '">Install Robot-MD</button> ' +
+          '<button type="button" class="btn btn-sm" data-ssh-action="tunnel" data-ssh-target="' + tgtEsc + '">Tunnel</button>' +
         '</td>' +
       '</tr>';
     }).join("");
@@ -6835,8 +6833,10 @@
           source: "CUSTOM",
           online: Boolean(p.reachable),
           os: p.os || null,
+          deviceRole: p.deviceRole || "Agentic Device",
           hasAgy: p.hasAgy,
           hasRobotGate: p.hasRobotGate,
+          hasRobotMd: p.hasRobotMd,
           devices: p.devices || [],
           sshCmd: p.sshCmd,
           ideCmd: p.ideCmd,
@@ -6848,11 +6848,15 @@
       if (banner) {
         banner.style.display = "block";
         banner.innerHTML = p.reachable
-          ? ('<strong>' + escapeHtml(p.hostname || clean) + '</strong> reachable · Antigravity: <strong>' + (p.hasAgy ? "INSTALLED" : "NEEDS INSTALL") + '</strong> · robot-gate: <strong>' + (p.hasRobotGate ? "INSTALLED" : "NEEDS INSTALL") + '</strong>' + (p.devices && p.devices.length ? (' · Hardware: <span class="mono">' + escapeHtml(p.devices.join(", ")) + "</span>") : ""))
+          ? ('<strong>' + escapeHtml(p.hostname || clean) + '</strong> (' + escapeHtml(p.deviceRole || "Agentic Device") + ') · Antigravity: <strong>' + (p.hasAgy ? "INSTALLED" : "NEEDS INSTALL") + '</strong> · robot-md: <strong>' + (p.hasRobotMd ? "INSTALLED" : "NEEDS INSTALL") + '</strong> · robot-gate: <strong>' + (p.hasRobotGate ? "INSTALLED" : "NEEDS INSTALL") + '</strong>' + (p.devices && p.devices.length ? (' · Devices: <span class="mono">' + escapeHtml(p.devices.join(", ")) + "</span>") : ""))
           : ('<strong>' + escapeHtml(clean) + '</strong> SSH probe failed: <span class="mono">' + escapeHtml(p.error || "unreachable") + "</span>");
       }
       renderSshFleet();
-      showToast(p.reachable ? ("SSH OK: " + (p.hostname || clean)) : ("SSH failed: " + clean));
+      if (p.reachable) {
+        showToast("SSH OK: " + (p.hostname || clean) + " (" + (p.deviceRole || "Agentic Device") + ")");
+      } else {
+        showErrorToast("SSH probe failed (" + clean + ")", p.error || "Host unreachable or SSH key not authorized", "");
+      }
     }
   }
 
@@ -9335,6 +9339,27 @@
     if (btnOpenSshFleet) {
       btnOpenSshFleet.addEventListener("click", () => switchTab("bench"));
     }
+    const btnRefreshBenchBridge = document.getElementById("btnRefreshBenchBridge");
+    if (btnRefreshBenchBridge) {
+      btnRefreshBenchBridge.addEventListener("click", async () => {
+        btnRefreshBenchBridge.disabled = true;
+        btnRefreshBenchBridge.textContent = "Probing...";
+        try {
+          const res = await bridge.callTool("app_probe_hardware", withWorkspace({}));
+          if (res) {
+            hydrateFromStructured(res, { skipTcp: true });
+            renderTopBar();
+            renderBench();
+            const bOk = Boolean(state.bridge && state.bridge.reachable);
+            const gOk = Boolean((state.gatewayInfo && state.gatewayInfo.reachable) || (state.bridge && state.bridge.gatewayReachable));
+            showToast("Bridge :8785 " + (bOk ? "LIVE" : "offline") + " · Gateway :8080 " + (gOk ? "LIVE" : "offline"));
+          }
+        } finally {
+          btnRefreshBenchBridge.disabled = false;
+          btnRefreshBenchBridge.textContent = "Refresh";
+        }
+      });
+    }
     const btnScanNetwork = document.getElementById("btnScanNetworkHosts");
     if (btnScanNetwork) {
       btnScanNetwork.addEventListener("click", () => scanNetworkHosts(false));
@@ -9354,8 +9379,8 @@
         const tgt = String((sshInput && sshInput.value) || "").trim();
         if (!tgt) { showToast("Enter a user@host or IP first"); return; }
         const name = tgt.replace(/^.*@/, "").replace(/:.*$/, "").replace(/[^a-zA-Z0-9._-]/g, "-") || "robot";
-        const cmd = 'ssh -t ' + tgt + ' \'agy plugin install https://github.com/craigm26/robot-gate && uv tool install "robot-gate[server]" && agy remote-control start --name "' + name + '"\'';
-        copyText(cmd, "Antigravity + robot-gate setup command");
+        const cmd = 'ssh -t ' + tgt + ' \'command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"; uv tool install "robot-gate[server]" && uv tool install robot-md-gateway && agy plugin install https://github.com/craigm26/robot-gate && agy remote-control start --name "' + name + '"\'';
+        copyText(cmd, "Robot-MD + Graft + Antigravity setup command");
       });
     }
     const sshFleetBody = document.getElementById("sshFleetBody");
@@ -9373,16 +9398,20 @@
         } else if (action === "setup") {
           const probe = state.sshProbes[target];
           const rDrvs = (probe && Array.isArray(probe.recommendedDrivers)) ? probe.recommendedDrivers : [];
+          const missing = (probe && Array.isArray(probe.missingPackages) && probe.missingPackages.length)
+            ? probe.missingPackages
+            : ["uv", "robot-md-gateway", "robot-gate[server]", "agy", "graft-robotics"];
+          const role = (probe && probe.deviceRole) || (hostEntry && hostEntry.deviceRole) || "Agentic Robot Device";
           const extraDrvCmds = rDrvs.map((d) => d.installCmd).filter(Boolean).join(" && ");
-          const baseCmd = (hostEntry && hostEntry.bootstrapCmd) || ('ssh -t ' + target + ' \'agy plugin install https://github.com/craigm26/robot-gate && uv tool install "robot-gate[server]"\'');
+          const baseCmd = (hostEntry && hostEntry.bootstrapCmd) || ('ssh -t ' + target + ' \'uv tool install "robot-gate[server]" && uv tool install robot-md-gateway && agy plugin install https://github.com/craigm26/robot-gate\'');
           const cmd = extraDrvCmds ? (baseCmd + " # Matched drivers: " + extraDrvCmds) : baseCmd;
-          const drvDesc = rDrvs.length ? (" Also install matched hardware drivers: " + rDrvs.map((d) => d.label + " (`" + d.installCmd + "`)").join(", ") + ".") : "";
-          const prompt = "SSH into " + target + ", verify if Antigravity (agy), graft-robotics plugin, and robot-gate[server] are installed, install any missing pieces," + drvDesc + " and leave the cell in L0_OBSERVE (0 PL/SIL).";
+          const drvDesc = rDrvs.length ? (" Also install matched device/webcam drivers: " + rDrvs.map((d) => d.label + " (`" + d.installCmd + "`)").join(", ") + ".") : "";
+          const prompt = "Provision " + target + " (" + role + ") as a bounded Robot-MD agent node: SSH in, check and install any missing packages (" + missing.join(", ") + "), install the graft-robotics Antigravity plugin," + drvDesc + " scaffold an Ed25519-signed ROBOT.md cell starting in L0_OBSERVE (0 PL/SIL), and report its live webcam/sensor readiness.";
           const sent = await bridge.sendMessage(prompt);
           if (sent) {
-            showToast("Sent SSH setup request to chat for " + target);
+            showToast("Sent Robot-MD provisioning request to chat for " + target);
           } else {
-            copyText(cmd, "setup command for " + target);
+            copyText(cmd, "Robot-MD setup command for " + target);
           }
         } else if (action === "tunnel") {
           const cmd = (hostEntry && hostEntry.tunnelCmd) || ("ssh -N -L 8785:127.0.0.1:8785 -L 8080:127.0.0.1:8080 " + target);

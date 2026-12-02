@@ -751,15 +751,53 @@ function splitSshTargetPort(target) {
   return { hostSpec: target, port: null };
 }
 
-function buildHostCommands(target, displayName) {
+const KNOWN_MAC_OUI_ROLES = [
+  { prefix: "2c:cf:67", role: "Raspberry Pi / Edge Robot" },
+  { prefix: "d8:3a:dd", role: "Raspberry Pi / Edge Robot" },
+  { prefix: "dc:a6:32", role: "Raspberry Pi / Edge Robot" },
+  { prefix: "e4:5f:01", role: "Raspberry Pi / Edge Robot" },
+  { prefix: "b8:27:eb", role: "Raspberry Pi / Edge Robot" },
+  { prefix: "48:b0:2d", role: "NVIDIA Jetson / Edge Robot" },
+  { prefix: "00:04:4b", role: "NVIDIA Jetson / Edge Robot" },
+];
+
+function inferDeviceRole({ name = "", osName = "", mac = "", devices = [], isLaptop = false, hasCamera = false, hasActuatorBus = false } = {}) {
+  const n = String(name || "").toLowerCase();
+  const o = String(osName || "").toLowerCase();
+  const m = String(mac || "").toLowerCase();
+  if (hasActuatorBus) return isLaptop ? "Laptop + Robot Bus" : "Actuated Robot Cell";
+  if (hasCamera && isLaptop) return "Laptop + Webcam (Agentic Robot)";
+  if (hasCamera) return "Vision / Webcam Robot Node";
+  for (const entry of KNOWN_MAC_OUI_ROLES) {
+    if (m.startsWith(entry.prefix)) return entry.role;
+  }
+  if (/\b(pi|raspi|jetson|orin|rover|bob|arm|bot|duck|bittle|spot|cobot)\b/.test(n)) {
+    return "Robot / Edge Node";
+  }
+  if (isLaptop || o === "darwin" || o === "macos" || o === "windows") {
+    return o === "darwin" || o === "macos"
+      ? "Mac / Laptop (Agentic Host)"
+      : o === "windows"
+        ? "Windows PC / Laptop (Agentic Host)"
+        : "Laptop (Agentic Robot Node)";
+  }
+  if (o === "linux") return "Linux Host / Agentic Robot";
+  return "Agentic Device Candidate";
+}
+
+function buildHostCommands(target, displayName, { osName = null } = {}) {
   const { hostSpec, port } = splitSshTargetPort(target);
   const pFlag = port ? ` -p ${port}` : "";
   const safeName = String(displayName || hostSpec.replace(/^.*@/, "")).replace(/[^a-zA-Z0-9._-]/g, "-") || "robot";
+  const isWin = String(osName || "").toLowerCase() === "windows";
+  const bootstrapCmd = isWin
+    ? `ssh${pFlag} -t ${hostSpec} "powershell -NoProfile -Command \\"uv tool install 'robot-gate[server]'; uv tool install robot-md-gateway; agy plugin install https://github.com/craigm26/robot-gate; agy remote-control start --name '${safeName}'\\""`
+    : `ssh${pFlag} -t ${hostSpec} 'command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"; uv tool install "robot-gate[server]" && uv tool install robot-md-gateway; command -v agy >/dev/null 2>&1 && agy plugin install https://github.com/craigm26/robot-gate && agy remote-control start --name "${safeName}" || echo "Install Antigravity CLI (agy) then run: agy plugin install https://github.com/craigm26/robot-gate"'`;
   return {
     sshCmd: `ssh${pFlag} -t ${hostSpec} 'agy || bash -l'`,
     ideCmd: `antigravity --new-window --remote ssh-remote+${hostSpec}`,
     tunnelCmd: `ssh${pFlag} -N -L 8785:127.0.0.1:8785 -L 8080:127.0.0.1:8080 ${hostSpec}`,
-    bootstrapCmd: `ssh${pFlag} -t ${hostSpec} 'agy plugin install https://github.com/craigm26/robot-gate && uv tool install "robot-gate[server]" && agy remote-control start --name "${safeName}"'`,
+    bootstrapCmd,
   };
 }
 
@@ -823,6 +861,10 @@ async function discoverNetworkHosts() {
     if (existing) {
       if (!existing.ip && entry.ip) existing.ip = entry.ip;
       if (entry.online && !existing.online) existing.online = true;
+      if (entry.os && !existing.os) existing.os = entry.os;
+      if (entry.deviceRole && existing.deviceRole === "Agentic Device Candidate") {
+        existing.deviceRole = entry.deviceRole;
+      }
       if (existing.source === "LAN" && entry.source !== "LAN") {
         existing.source = entry.source;
         existing.name = entry.name || existing.name;
@@ -830,7 +872,16 @@ async function discoverNetworkHosts() {
       }
       return;
     }
-    const cmds = buildHostCommands(entry.target, entry.name);
+    const cmds = buildHostCommands(entry.target, entry.name, { osName: entry.os });
+    const deviceRole = entry.deviceRole || inferDeviceRole({
+      name: entry.name,
+      osName: entry.os,
+      mac: entry.mac,
+      devices: entry.devices || [],
+      isLaptop: Boolean(entry.isLaptop),
+      hasCamera: Boolean(entry.hasCamera),
+      hasActuatorBus: Boolean(entry.hasActuatorBus),
+    });
     byKey.set(key, {
       id: key,
       name: entry.name,
@@ -839,8 +890,11 @@ async function discoverNetworkHosts() {
       source: entry.source,
       online: Boolean(entry.online),
       os: entry.os || null,
+      deviceRole,
       hasAgy: entry.hasAgy ?? null,
       hasRobotGate: entry.hasRobotGate ?? null,
+      hasRobotMd: entry.hasRobotMd ?? null,
+      hasUv: entry.hasUv ?? null,
       devices: entry.devices || [],
       ...cmds,
     });
@@ -864,10 +918,13 @@ async function discoverNetworkHosts() {
   } catch {
     // ignore
   }
-  const [localAgy, localRg] = await Promise.all([
+  const [localAgy, localRg, localRmd, localUv] = await Promise.all([
     cmdExistsLocal("agy"),
     cmdExistsLocal("robot-gate"),
+    cmdExistsLocal("robot-md-gateway"),
+    cmdExistsLocal("uv"),
   ]);
+  const localDev = scanLocalDevDevices();
   addHost({
     name: `${localHostname} (this host)`,
     target: `${localUser}@${localHostname}.local`,
@@ -877,6 +934,11 @@ async function discoverNetworkHosts() {
     os: os.platform(),
     hasAgy: Boolean(localAgy),
     hasRobotGate: Boolean(localRg),
+    hasRobotMd: Boolean(localRmd),
+    hasUv: Boolean(localUv),
+    hasCamera: localDev.cameras.length > 0,
+    hasActuatorBus: localDev.serialPorts.length > 0,
+    devices: [...localDev.serialPorts.slice(0, 2), ...localDev.cameras.slice(0, 2)],
   });
 
   // 2. ~/.ssh/config (+ includes)
@@ -894,10 +956,13 @@ async function discoverNetworkHosts() {
     }
   }
 
-  // 3. Parallel fast probes: Tailscale peers, Avahi mDNS SSH, LAN ARP neighbors
-  const [tsRes, avahiRes, neighRes] = await Promise.allSettled([
+  // 3. Parallel fast probes: Tailscale peers (any OS capable of agentic commands),
+  //    Avahi mDNS (SSH + workstations + VNC/Macs + robot-md), and LAN ARP neighbors
+  const [tsRes, avahiSshRes, avahiWsRes, avahiRmdRes, neighRes] = await Promise.allSettled([
     execFileAsync("tailscale", ["status", "--json"], { timeout: 1400, maxBuffer: 1024 * 1024 }),
     execFileAsync("avahi-browse", ["-rt", "_ssh._tcp", "--parsable"], { timeout: 1200, maxBuffer: 512 * 1024 }),
+    execFileAsync("avahi-browse", ["-rt", "_workstation._tcp", "--parsable"], { timeout: 1200, maxBuffer: 512 * 1024 }),
+    execFileAsync("avahi-browse", ["-rt", "_robot-md._tcp", "--parsable"], { timeout: 1000, maxBuffer: 256 * 1024 }),
     execFileAsync("ip", ["-4", "neigh", "show"], { timeout: 800, maxBuffer: 512 * 1024 }),
   ]);
 
@@ -909,8 +974,9 @@ async function discoverNetworkHosts() {
         const dns = typeof peer.DNSName === "string" ? peer.DNSName.replace(/\.$/, "") : null;
         const shortName = peer.HostName || (dns ? dns.split(".")[0] : ip);
         if (!shortName) continue;
-        // Skip mobile phones from SSH target list unless online Linux/macOS/Windows
         const osName = String(peer.OS || "").toLowerCase();
+        // Skip mobile phones from SSH target list (they pair via Phone Remote Control QR),
+        // but include ALL laptops, desktops, MacBooks, Windows PCs, Linux SBCs, and robots!
         if (osName === "ios" || osName === "android") continue;
         addHost({
           name: shortName,
@@ -919,6 +985,7 @@ async function discoverNetworkHosts() {
           source: "TAILSCALE",
           online: Boolean(peer.Online),
           os: peer.OS || null,
+          isLaptop: osName === "windows" || osName === "macos" || osName === "darwin",
         });
       }
     } catch {
@@ -926,44 +993,54 @@ async function discoverNetworkHosts() {
     }
   }
 
-  if (avahiRes.status === "fulfilled" && avahiRes.value.stdout) {
-    for (const line of avahiRes.value.stdout.split(/\r?\n/)) {
+  const parseAvahi = (res, sourceLabel, defaultRole = null) => {
+    if (res.status !== "fulfilled" || !res.value.stdout) return;
+    for (const line of res.value.stdout.split(/\r?\n/)) {
       if (!line.startsWith("=")) continue;
       const parts = line.split(";");
       if (parts.length < 9) continue;
-      const svcName = parts[3] || "";
+      const svcName = (parts[3] || "").replace(/\s*\[[0-9a-f:]+\]\s*$/i, "").trim();
       const hostFqdn = parts[6] || "";
       const ip = parts[7] || "";
       const port = Number(parts[8] || 22);
       if (!ip || ip.includes(":")) continue;
       const hostTarget = hostFqdn || ip;
-      const target = port && port !== 22 ? `${localUser}@${hostTarget}:${port}` : `${localUser}@${hostTarget}`;
+      const target =
+        sourceLabel === "mDNS SSH" && port && port !== 22
+          ? `${localUser}@${hostTarget}:${port}`
+          : `${localUser}@${hostTarget}`;
       addHost({
         name: svcName || hostFqdn.replace(/\.local$/, "") || ip,
         target,
         ip,
-        source: "mDNS",
+        source: sourceLabel,
         online: true,
         os: "linux",
+        deviceRole: defaultRole,
       });
     }
-  }
+  };
+  parseAvahi(avahiRmdRes, "mDNS ROBOT-MD", "Robot-MD Node");
+  parseAvahi(avahiSshRes, "mDNS SSH", null);
+  parseAvahi(avahiWsRes, "mDNS HOST", "Laptop / Workstation (Agentic Host)");
 
   if (neighRes.status === "fulfilled" && neighRes.value.stdout) {
     let lanCount = 0;
     for (const line of neighRes.value.stdout.split(/\r?\n/)) {
-      const m = line.match(/^(\d+\.\d+\.\d+\.\d+)\s+dev\s+\S+\s+lladdr\s+\S+\s+(\S+)/);
+      const m = line.match(/^(\d+\.\d+\.\d+\.\d+)\s+dev\s+\S+\s+lladdr\s+([0-9a-f:]+)\s+(\S+)/i);
       if (!m) continue;
       const ip = m[1];
-      const st = m[2].toUpperCase();
+      const mac = m[2].toLowerCase();
+      const st = m[3].toUpperCase();
       if (st === "FAILED" || st === "INCOMPLETE" || ip.endsWith(".1")) continue;
       if (byKey.has(ip)) continue;
-      if (lanCount >= 12) break;
+      if (lanCount >= 24) break;
       lanCount += 1;
       addHost({
         name: ip,
         target: `${localUser}@${ip}`,
         ip,
+        mac,
         source: "LAN",
         online: st === "REACHABLE" || st === "DELAY",
         os: null,
@@ -992,21 +1069,37 @@ async function probeRemoteSshHost(rawTarget) {
   ];
   if (port) sshArgs.push("-p", String(port));
   const remoteCmd =
-    'printf "HOST=%s\\nOS=%s\\nAGY=%s\\nRG=%s\\nPLUGIN=%s\\nFFMPEG=%s\\nDEV=%s\\nCAN=%s\\nUSB_START\\n" ' +
+    'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ' +
+    'OS_NAME="$(uname -s 2>/dev/null || echo unknown)"; ' +
+    'LAPTOP="no"; ' +
+    'if [ "$OS_NAME" = "Darwin" ]; then system_profiler SPHardwareDataType 2>/dev/null | grep -qi "Book" && LAPTOP="yes"; ' +
+    'elif [ -d /sys/class/power_supply/BAT0 ] || [ -d /sys/class/power_supply/BAT1 ]; then LAPTOP="yes"; fi; ' +
+    'CAMS="$(ls /dev/video* 2>/dev/null | head -n 4 | tr \'\\n\' \',\')"; ' +
+    'if [ -z "$CAMS" ] && [ "$OS_NAME" = "Darwin" ]; then ' +
+    'CAMS="$(system_profiler SPCameraDataType 2>/dev/null | awk -F: \'/Model ID|Unique ID/{next} /^    [A-Za-z0-9]/{gsub(/^ +|:$/,"",$1); print "webcam:"$1}\' | head -n 2 | tr \'\\n\' \',\')"; fi; ' +
+    'SERIALS="$(ls /dev/serial/by-id/* /dev/ttyACM* /dev/ttyUSB* /dev/cu.usb* 2>/dev/null | head -n 6 | tr \'\\n\' \',\')"; ' +
+    'RMD_FILE="$(ls "$HOME/ROBOT.md" "$HOME/bob/ROBOT.md" "$HOME/robot/ROBOT.md" 2>/dev/null | head -n 1)"; ' +
+    'printf "HOST=%s\\nOS=%s\\nARCH=%s\\nLAPTOP=%s\\nAGY=%s\\nRG=%s\\nRMD=%s\\nUV=%s\\nPLUGIN=%s\\nRMD_FILE=%s\\nFFMPEG=%s\\nDEV=%s\\nCAMS=%s\\nCAN=%s\\nUSB_START\\n" ' +
     '"$(hostname 2>/dev/null || echo unknown)" ' +
-    '"$(uname -s 2>/dev/null || echo unknown)" ' +
+    '"$OS_NAME" ' +
+    '"$(uname -m 2>/dev/null || echo unknown)" ' +
+    '"$LAPTOP" ' +
     '"$(command -v agy 2>/dev/null || echo MISSING)" ' +
     '"$(command -v robot-gate 2>/dev/null || echo MISSING)" ' +
+    '"$(command -v robot-md-gateway 2>/dev/null || command -v robot-md 2>/dev/null || echo MISSING)" ' +
+    '"$(command -v uv 2>/dev/null || echo MISSING)" ' +
     '"$(test -f "$HOME/.gemini/config/plugins/graft-robotics/plugin.json" && echo INSTALLED || echo MISSING)" ' +
+    '"${RMD_FILE:-NONE}" ' +
     '"$(command -v ffmpeg 2>/dev/null || echo MISSING)" ' +
-    '"$(ls /dev/serial/by-id/* /dev/ttyACM* /dev/ttyUSB* /dev/video0 2>/dev/null | tr \'\\n\' \',\')" ' +
+    '"${SERIALS}${CAMS}" ' +
+    '"$CAMS" ' +
     '"$(ip -o link show type can 2>/dev/null | awk -F: \'{print $2}\' | tr \'\\n\' \',\')"; ' +
     'lsusb 2>/dev/null || true';
   sshArgs.push(hostSpec, remoteCmd);
 
   const cmds = buildHostCommands(target, hostSpec.replace(/^.*@/, ""));
   try {
-    const { stdout } = await execFileAsync("ssh", sshArgs, { timeout: 6500, maxBuffer: 256 * 1024 });
+    const { stdout } = await execFileAsync("ssh", sshArgs, { timeout: 7500, maxBuffer: 256 * 1024 });
     const kv = {};
     const usbLines = [];
     let inUsb = false;
@@ -1023,34 +1116,86 @@ async function probeRemoteSshHost(rawTarget) {
       if (idx > 0) kv[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
     }
     const devices = (kv.DEV || "").split(",").map((s) => s.trim()).filter(Boolean);
+    const cameras = (kv.CAMS || "").split(",").map((s) => s.trim()).filter(Boolean);
+    const serialPorts = devices.filter((d) => d.includes("tty") || d.includes("serial") || d.includes("cu.usb"));
     const canIfaces = (kv.CAN || "").split(",").map((s) => s.trim()).filter(Boolean);
     const hasAgy = Boolean(kv.AGY && kv.AGY !== "MISSING");
     const hasRobotGate = Boolean(kv.RG && kv.RG !== "MISSING");
+    const hasRobotMd = Boolean(kv.RMD && kv.RMD !== "MISSING");
+    const hasUv = Boolean(kv.UV && kv.UV !== "MISSING");
     const hasPlugin = kv.PLUGIN === "INSTALLED";
+    const hasRobotMdFile = Boolean(kv.RMD_FILE && kv.RMD_FILE !== "NONE");
     const hasFfmpeg = Boolean(kv.FFMPEG && kv.FFMPEG !== "MISSING");
+    const isLaptop = kv.LAPTOP === "yes";
+    const hasCamera = cameras.length > 0 || devices.some((d) => d.includes("video") || d.startsWith("webcam:"));
+    const hasActuatorBus = serialPorts.length > 0 || canIfaces.length > 0;
+    const deviceRole = inferDeviceRole({
+      name: kv.HOST || hostSpec,
+      osName: kv.OS || "",
+      devices,
+      isLaptop,
+      hasCamera,
+      hasActuatorBus,
+    });
+
+    const missingPackages = [];
+    if (!hasUv) missingPackages.push("uv");
+    if (!hasRobotMd) missingPackages.push("robot-md-gateway");
+    if (!hasRobotGate) missingPackages.push("robot-gate[server]");
+    if (!hasAgy) missingPackages.push("agy");
+    if (!hasPlugin) missingPackages.push("graft-robotics");
+
     const recommendedDrivers = matchHardwareDrivers({
       usbLines,
-      serialPorts: devices.filter((d) => d.includes("tty") || d.includes("serial")),
-      cameras: devices.filter((d) => d.includes("video")),
+      serialPorts,
+      cameras: cameras.length ? cameras : devices.filter((d) => d.includes("video") || d.startsWith("webcam:")),
       canIfaces,
       services: [kv.HOST || hostSpec],
       installed: { ffmpeg: hasFfmpeg },
     });
+
+    // Any agentic host (e.g., laptop with webcam) can run as a bounded Robot-MD cell even without servo buses
+    if (!hasRobotMd || !hasRobotGate) {
+      recommendedDrivers.unshift({
+        id: "robot-md-agent-node",
+        label: hasCamera ? "Robot-MD + Vision Agent Node" : "Robot-MD + Graft Agent Node",
+        category: "agent-node",
+        matchedBy: `${deviceRole} (${kv.OS || "host"}${hasCamera ? ", webcam detected" : ""})`,
+        packages: ["robot-md-gateway", "robot-gate[server]"],
+        installed: hasRobotMd && hasRobotGate,
+        installCmd: 'uv tool install "robot-gate[server]" && uv tool install robot-md-gateway',
+        presetHint: "demo-arm",
+        notes: "Turns any laptop, desktop, or SBC with SSH/agentic harness access into a signed L0_OBSERVE ROBOT.md node (0 PL/SIL).",
+      });
+    }
+
+    const osCmds = buildHostCommands(target, kv.HOST || hostSpec.replace(/^.*@/, ""), { osName: kv.OS });
     return {
       ok: true,
       target,
       reachable: true,
       hostname: kv.HOST || hostSpec,
       os: kv.OS || null,
+      arch: kv.ARCH || null,
+      isLaptop,
+      hasCamera,
+      deviceRole,
       hasAgy,
       agyPath: hasAgy ? kv.AGY : null,
       hasRobotGate,
       robotGatePath: hasRobotGate ? kv.RG : null,
+      hasRobotMd,
+      robotMdPath: hasRobotMd ? kv.RMD : null,
+      hasUv,
       hasPlugin,
+      hasRobotMdFile,
+      robotMdFilePath: hasRobotMdFile ? kv.RMD_FILE : null,
+      missingPackages,
       devices,
+      cameras,
       usbCount: usbLines.length,
       recommendedDrivers,
-      ...cmds,
+      ...osCmds,
     };
   } catch (err) {
     const stderr = String(err?.stderr || err?.message || "SSH probe failed").trim();
@@ -1061,6 +1206,7 @@ async function probeRemoteSshHost(rawTarget) {
       reachable: false,
       hasAgy: null,
       hasRobotGate: null,
+      hasRobotMd: null,
       hasPlugin: null,
       devices: [],
       error: firstLine,
