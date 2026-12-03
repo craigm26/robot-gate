@@ -988,13 +988,24 @@ export function createDepthClient({ depthUrl, healthTtlMs = 4000 } = {}) {
     return result;
   }
 
-  /** Colour + depth visualisation with one timestamp and a snapshot id. */
-  async function pair({ vis = true, pin = false } = {}) {
-    const res = await getJson(`/pair?vis=${vis ? 1 : 0}${pin ? "&pin=1" : ""}`, DEPTH_CALL_TIMEOUT_MS);
+  /** Colour + depth visualisation (and optional 3D object detections) with one timestamp and a snapshot id. */
+  async function pair({ vis = true, pin = false, detect = false } = {}) {
+    const q = `/pair?vis=${vis ? 1 : 0}${pin ? "&pin=1" : ""}${detect ? "&detect=1" : ""}`;
+    const res = await getJson(q, DEPTH_CALL_TIMEOUT_MS);
     if (!res.ok) {
       depthHealthCache.delete(base);
       return { ok: false, error: res.error };
     }
+    return { ok: true, ...res.data };
+  }
+
+  async function detect({ snapshot = null, maxObjects = 8 } = {}) {
+    const params = [];
+    if (snapshot) params.push(`snapshot=${encodeURIComponent(snapshot)}`);
+    if (Number.isFinite(Number(maxObjects))) params.push(`max_objects=${Math.max(1, Math.min(16, Math.round(Number(maxObjects))))}`);
+    const q = params.length ? `?${params.join("&")}` : "";
+    const res = await getJson(`/detect${q}`, DEPTH_CALL_TIMEOUT_MS);
+    if (!res.ok) return { ok: false, status: res.status ?? null, error: res.error };
     return { ok: true, ...res.data };
   }
 
@@ -1022,5 +1033,5 @@ export function createDepthClient({ depthUrl, healthTtlMs = 4000 } = {}) {
     }
   }
 
-  return { url: base, health, pair, pin, measure, depthVisJpeg };
+  return { url: base, health, pair, detect, pin, measure, depthVisJpeg };
 }

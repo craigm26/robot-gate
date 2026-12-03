@@ -13,9 +13,11 @@ Endpoints (default 127.0.0.1:8787):
   GET  /depth.png       latest depth, 16-bit mm    (?snapshot=<id>)
   GET  /depth_vis.jpg   latest depth as a colormap (?snapshot=<id>&max_mm=3000)
   GET  /pair            colour + depth vis with one timestamp, as JSON with a snapshot id
-                        (?vis=0 to skip the depth image, ?pin=1 to keep it for 2 h)
+                        (?vis=0 to skip the depth image, ?pin=1 to keep it for 2 h, ?detect=1 for objects)
+  GET  /detect          3D depth + colour object detection + scene metrics (?snapshot=<id>)
   POST /pin             {"snapshot": id}  keep a pair for 2 h (frozen-frame marking)
   POST /measure         {"kind": "box"|"point", "x", "y", "w"?, "h"?, "snapshot"?}
+  POST /detect          {"snapshot"?, "max_objects"?}  3D depth + colour object detection
 
 Needs depthai 2.x, numpy and opencv (all in ~/venvs/be-rec on the robot Pi).
 """
@@ -154,13 +156,382 @@ def measure_region(depth: np.ndarray, intr: dict, req: dict) -> dict:
     return out
 
 
+def _hue_name(h_deg: float, s: float, v: float) -> str:
+    if v < 65:
+        return "dark"
+    if s < 48:
+        return "light" if v > 175 else "neutral"
+    if h_deg < 12 or h_deg >= 165:
+        return "red"
+    if h_deg < 24:
+        return "orange"
+    if h_deg < 36:
+        return "yellow"
+    if h_deg < 82:
+        return "green"
+    if h_deg < 104:
+        return "cyan"
+    if h_deg < 134:
+        return "blue"
+    return "purple"
+
+
+def _box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ax0, ay0, aw, ah = a
+    bx0, by0, bw, bh = b
+    ix0 = max(ax0, bx0)
+    iy0 = max(ay0, by0)
+    ix1 = min(ax0 + aw, bx0 + bw)
+    iy1 = min(ay0 + ah, by0 + bh)
+    iw = max(0.0, ix1 - ix0)
+    ih = max(0.0, iy1 - iy0)
+    inter = iw * ih
+    if inter <= 0.0:
+        return 0.0
+    union = aw * ah + bw * bh - inter
+    return inter / union if union > 0.0 else 0.0
+
+
+def _depth_zone(median_m: float | None) -> str:
+    if median_m is None:
+        return "unknown"
+    if median_m < 0.38:
+        return "near"
+    if median_m <= 0.85:
+        return "bench"
+    return "far"
+
+
+def detect_scene(
+    color: np.ndarray,
+    depth: np.ndarray,
+    intr: dict,
+    *,
+    max_objects: int = 8,
+) -> dict:
+    """Fast multi-cue 3D bench object detector (information only; 0 PL/SIL).
+
+    Combines HSV chromatic saliency, dark-on-bench contrast masses, and aligned
+    stereo-depth foreground clusters (< 1.15 m), enriched with metric size and
+    distance via camera intrinsics.
+    """
+    t0 = time.perf_counter()
+    h, w = color.shape[:2]
+    frame_area = float(h * w)
+    max_objects = max(1, min(16, int(max_objects)))
+
+    gray = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(color, (5, 5), 0)
+    hsv = cv2.cvtColor(blur, cv2.COLOR_BGR2HSV)
+    edges = cv2.Canny(gray, 55, 145)
+
+    # Scene quality & proximity diagnostics
+    sharp_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    sharp_label = "sharp" if sharp_var >= 75.0 else ("soft" if sharp_var >= 22.0 else "blurry")
+    top_luma = float(np.mean(gray[: max(1, int(h * 0.35)), :]))
+    bot_luma = float(np.mean(gray[int(h * 0.35) :, :]))
+    mean_luma = float(np.mean(gray))
+    if top_luma - bot_luma > 42.0 and top_luma > 160.0:
+        lighting = "backlit"
+    elif mean_luma < 58.0:
+        lighting = "dim"
+    elif mean_luma > 205.0:
+        lighting = "bright"
+    else:
+        lighting = "balanced"
+
+    fg_valid = depth[(depth >= 180) & (depth <= 2500)]
+    nearest_m = round(float(np.percentile(fg_valid, 5)) / 1000.0, 3) if fg_valid.size >= 80 else None
+    bench_valid = depth[(depth >= 200) & (depth <= 950)]
+    bench_coverage_pct = round(100.0 * bench_valid.size / frame_area, 1)
+    center_meas = measure_region(depth, intr, {"kind": "point", "x": 0.5, "y": 0.5})
+
+    candidates: list[dict] = []
+    k3 = np.ones((3, 3), np.uint8)
+    k5 = np.ones((5, 5), np.uint8)
+    k7 = np.ones((7, 7), np.uint8)
+
+    def add_candidate(x0: int, y0: int, bw: int, bh: int, cue: str, solidity: float) -> None:
+        area = bw * bh
+        if area < 200 or area > frame_area * 0.58:
+            return
+        if bw < 14 or bh < 14:
+            return
+        nx = round(x0 / w, 4)
+        ny = round(y0 / h, 4)
+        nw = round(min(1.0 - nx, bw / w), 4)
+        nh = round(min(1.0 - ny, bh / h), 4)
+        if nw <= 0.01 or nh <= 0.01:
+            return
+
+        meas = measure_region(depth, intr, {"kind": "box", "x": nx, "y": ny, "w": nw, "h": nh})
+        median_m = meas["median_m"]
+        valid_pct = float(meas["valid_pct"] or 0.0)
+        size_m = meas["size_m"]
+
+        # Skip distant background clutter (> 1.15 m) or bright blown-out window glare for non-color cues
+        if cue == "depth" and median_m is not None and median_m > 1.15:
+            return
+        if cue == "depth" and bh < 26:
+            return
+
+        roi_hsv = hsv[y0 : y0 + bh, x0 : x0 + bw]
+        roi_edges = edges[y0 : y0 + bh, x0 : x0 + bw]
+        edge_density = float(np.count_nonzero(roi_edges)) / float(max(1, roi_edges.size))
+        mean_v = float(np.mean(roi_hsv[:, :, 2]))
+        bright_ratio = float(np.count_nonzero(roi_hsv[:, :, 2] >= 215)) / float(max(1, roi_hsv.shape[0] * roi_hsv.shape[1]))
+        if cue != "color" and (mean_v > 195.0 or bright_ratio > 0.42):
+            return
+        # Skip flat textureless tabletop/wall patches on depth-only cues
+        if cue == "depth" and edge_density < 0.018 and mean_v > 120.0:
+            return
+
+        # For low-validity matte contrast boxes where background window leaks into the upper tail,
+        # use the foreground 25th percentile when spread is extreme (> 1500 mm)
+        if cue == "contrast" and meas["spread_mm"] and (meas["spread_mm"][1] - meas["spread_mm"][0]) > 1500:
+            sub = depth[y0 : y0 + bh, x0 : x0 + bw]
+            fg_sub = sub[(sub >= 180) & (sub <= 1150)]
+            if fg_sub.size >= 30:
+                z_mm = float(np.median(fg_sub))
+                median_m = round(z_mm / 1000.0, 3)
+                fx, fy, cx, cy = intr["fx"], intr["fy"], intr["cx"], intr["cy"]
+                cu, cv = x0 + bw / 2.0, y0 + bh / 2.0
+                meas["center_cam_m"] = [round((cu - cx) * median_m / fx, 3), round((cv - cy) * median_m / fy, 3), median_m]
+                meas["size_m"] = [round(bw * median_m / fx, 3), round(bh * median_m / fy, 3)]
+            else:
+                median_m = None
+                meas["center_cam_m"] = None
+                meas["size_m"] = None
+
+        sat_mask = roi_hsv[:, :, 1] >= 80
+        if np.count_nonzero(sat_mask) >= max(25, int(roi_hsv.shape[0] * roi_hsv.shape[1] * 0.18)):
+            h_vals = roi_hsv[:, :, 0][sat_mask]
+            s_val = float(np.median(roi_hsv[:, :, 1][sat_mask]))
+            v_val = float(np.median(roi_hsv[:, :, 2][sat_mask]))
+            # Circular median for hue (handles red wrapping around 0/180)
+            angles = h_vals.astype(np.float32) * (2.0 * np.pi / 180.0)
+            mean_ang = float(np.arctan2(np.mean(np.sin(angles)), np.mean(np.cos(angles))))
+            h_deg = (mean_ang * 180.0 / (2.0 * np.pi)) % 180.0
+        else:
+            h_deg = float(np.median(roi_hsv[:, :, 0]))
+            s_val = float(np.median(roi_hsv[:, :, 1]))
+            v_val = float(np.median(roi_hsv[:, :, 2]))
+
+        color_name = _hue_name(h_deg, s_val, v_val)
+        aspect = bw / float(max(1, bh))
+        zone = _depth_zone(median_m)
+
+        if median_m is not None and median_m < 0.36 and valid_pct >= 18.0:
+            category = "obstacle"
+            label = f"near {color_name} obstacle" if color_name not in ("neutral", "light", "dark") else "near obstacle"
+        elif cue == "color" and color_name not in ("neutral", "light", "dark"):
+            category = "object"
+            if solidity >= 0.68 and 0.6 <= aspect <= 2.3 and area < frame_area * 0.12:
+                noun = "block"
+            elif aspect > 2.3:
+                noun = "bar"
+            elif aspect < 0.55:
+                noun = "tall object"
+            else:
+                noun = "object"
+            label = f"{color_name} {noun}"
+        elif edge_density >= 0.065 and ((size_m and max(size_m) >= 0.14) or area >= frame_area * 0.08):
+            category = "assembly"
+            label = "robot / assembly"
+        elif v_val < 78.0 and solidity >= 0.62:
+            category = "box"
+            label = "dark box" if aspect >= 1.15 else "dark object"
+        else:
+            category = "object"
+            label = f"{color_name} object" if color_name != "neutral" else "bench object"
+
+        conf = 0.45
+        if cue == "color":
+            conf += 0.25
+        if valid_pct >= 12.0 and median_m is not None:
+            conf += 0.18
+        if valid_pct >= 40.0:
+            conf += 0.07
+        if solidity >= 0.65:
+            conf += 0.04
+        conf = round(min(0.98, conf), 2)
+
+        actual_cue = "color+depth" if (cue == "color" and median_m is not None) else cue
+        candidates.append(
+            {
+                "label": label,
+                "category": category,
+                "color_name": color_name,
+                "cue": actual_cue,
+                "confidence": conf,
+                "zone": zone,
+                "x": nx,
+                "y": ny,
+                "w": nw,
+                "h": nh,
+                "median_m": median_m,
+                "center_cam_m": meas["center_cam_m"],
+                "size_m": size_m,
+                "valid_pct": valid_pct,
+                "spread_mm": meas["spread_mm"],
+                "_priority": (2 if cue == "color" else 1) + conf,
+            }
+        )
+
+    # Cue 1: Vivid chromatic tabletop objects (e.g. red brick, colored tools/cups)
+    chroma_mask = ((hsv[:, :, 1] >= 95) & (hsv[:, :, 2] >= 50)).astype(np.uint8) * 255
+    chroma_mask = cv2.morphologyEx(chroma_mask, cv2.MORPH_OPEN, k3)
+    chroma_mask = cv2.morphologyEx(chroma_mask, cv2.MORPH_CLOSE, k7)
+    cnts, _ = cv2.findContours(chroma_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for c in cnts:
+        area = cv2.contourArea(c)
+        if area < 220:
+            continue
+        x0, y0, bw, bh = cv2.boundingRect(c)
+        hull_area = max(1.0, cv2.contourArea(cv2.convexHull(c)))
+        add_candidate(x0, y0, bw, bh, "color", area / hull_area)
+
+    # Cue 2: 3D depth-clustered foreground structures (< 1.15 m) split on depth jumps
+    fg_mask = ((depth >= 180) & (depth <= 1150)).astype(np.uint8) * 255
+    depth_f = depth.astype(np.float32)
+    gx = cv2.Sobel(depth_f, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(depth_f, cv2.CV_32F, 0, 1, ksize=3)
+    depth_jump = (np.abs(gx) + np.abs(gy)) > 160.0
+    fg_mask[depth_jump] = 0
+    fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_OPEN, k5)
+    fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, k7)
+    cnts_d, _ = cv2.findContours(fg_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for c in cnts_d:
+        area = cv2.contourArea(c)
+        if area < 900:
+            continue
+        x0, y0, bw, bh = cv2.boundingRect(c)
+        hull_area = max(1.0, cv2.contourArea(cv2.convexHull(c)))
+        add_candidate(x0, y0, bw, bh, "depth", area / hull_area)
+
+    # Cue 3: High-contrast dark bench boxes (handles low-texture matte black surfaces)
+    dark_mask = ((hsv[:, :, 2] < 68) & (hsv[:, :, 1] < 95)).astype(np.uint8) * 255
+    # Ignore bright window/ceiling top strip unless depth confirms close foreground
+    dark_mask[: int(h * 0.22), :] = 0
+    dark_mask = cv2.morphologyEx(dark_mask, cv2.MORPH_OPEN, k5)
+    dark_mask = cv2.morphologyEx(dark_mask, cv2.MORPH_CLOSE, k7)
+    cnts_k, _ = cv2.findContours(dark_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for c in cnts_k:
+        area = cv2.contourArea(c)
+        if area < 1200:
+            continue
+        x0, y0, bw, bh = cv2.boundingRect(c)
+        hull_area = max(1.0, cv2.contourArea(cv2.convexHull(c)))
+        add_candidate(x0, y0, bw, bh, "contrast", area / hull_area)
+
+    # Merge overlapping or nearly touching non-chromatic assembly parts at similar depth (e.g. rover wheels + chassis)
+    merged: list[dict] = []
+    for cand in sorted(candidates, key=lambda d: (d["_priority"], -(d["median_m"] or 9.9)), reverse=True):
+        if cand["cue"].startswith("color") or cand["label"] == "dark box":
+            merged.append(cand)
+            continue
+        did_merge = False
+        for m in merged:
+            if m["cue"].startswith("color") or m["label"] == "dark box":
+                continue
+            pad = 0.015
+            ax0, ay0, ax1, ay1 = cand["x"] - pad, cand["y"] - pad, cand["x"] + cand["w"] + pad, cand["y"] + cand["h"] + pad
+            bx0, by0, bx1, by1 = m["x"] - pad, m["y"] - pad, m["x"] + m["w"] + pad, m["y"] + m["h"] + pad
+            overlaps = ax0 < bx1 and ax1 > bx0 and ay0 < by1 and ay1 > by0
+            dm = (
+                abs(cand["median_m"] - m["median_m"])
+                if (cand["median_m"] is not None and m["median_m"] is not None)
+                else 0.0
+            )
+            if overlaps and dm <= 0.14 and (m["category"] == "assembly" or cand["category"] == "assembly"):
+                nx0 = min(cand["x"], m["x"])
+                ny0 = min(cand["y"], m["y"])
+                nx1 = max(cand["x"] + cand["w"], m["x"] + m["w"])
+                ny1 = max(cand["y"] + cand["h"], m["y"] + m["h"])
+                if (nx1 - nx0) <= 0.62 and (nx1 - nx0) * (ny1 - ny0) <= 0.45:
+                    m["x"] = round(nx0, 4)
+                    m["y"] = round(ny0, 4)
+                    m["w"] = round(nx1 - nx0, 4)
+                    m["h"] = round(ny1 - ny0, 4)
+                    m["category"] = "assembly"
+                    m["label"] = "robot / assembly"
+                    re = measure_region(depth, intr, {"kind": "box", "x": m["x"], "y": m["y"], "w": m["w"], "h": m["h"]})
+                    if re["median_m"] is not None:
+                        m["median_m"] = re["median_m"]
+                        m["center_cam_m"] = re["center_cam_m"]
+                        m["size_m"] = re["size_m"]
+                        m["valid_pct"] = re["valid_pct"]
+                        m["spread_mm"] = re["spread_mm"]
+                        m["zone"] = _depth_zone(re["median_m"])
+                    m["confidence"] = round(max(m["confidence"], cand["confidence"]), 2)
+                    did_merge = True
+                    break
+        if not did_merge:
+            merged.append(cand)
+
+    # Non-maximum suppression keeping vivid chromatic items distinct from larger boxes behind them
+    merged.sort(key=lambda d: (d["_priority"], -(d["median_m"] or 9.9)), reverse=True)
+    kept: list[dict] = []
+    for cand in merged:
+        cbox = (cand["x"], cand["y"], cand["w"], cand["h"])
+        dup = False
+        for k in kept:
+            kbox = (k["x"], k["y"], k["w"], k["h"])
+            iou = _box_iou(cbox, kbox)
+            if iou > 0.42:
+                dup = True
+                break
+            # Suppress non-chromatic sub-box mostly inside an already-kept box
+            if not cand["cue"].startswith("color"):
+                ix0 = max(cbox[0], kbox[0])
+                iy0 = max(cbox[1], kbox[1])
+                ix1 = min(cbox[0] + cbox[2], kbox[0] + kbox[2])
+                iy1 = min(cbox[1] + cbox[3], kbox[1] + kbox[3])
+                inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+                c_area = cbox[2] * cbox[3]
+                if c_area > 0 and (inter / c_area) > 0.72:
+                    dup = True
+                    break
+        if not dup:
+            kept.append(cand)
+        if len(kept) >= max_objects:
+            break
+
+    # Final ordering: closest known objects first, then confidence
+    kept.sort(key=lambda d: (d["median_m"] is None, d["median_m"] if d["median_m"] is not None else 99.0, -d["confidence"]))
+    objects = []
+    for idx, item in enumerate(kept, start=1):
+        item.pop("_priority", None)
+        item["id"] = f"det-{idx}"
+        objects.append(item)
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    return {
+        "objects": objects,
+        "count": len(objects),
+        "elapsed_ms": elapsed_ms,
+        "scene": {
+            "nearest_m": nearest_m,
+            "center_m": center_meas["median_m"],
+            "center_valid_pct": center_meas["valid_pct"],
+            "bench_coverage_pct": bench_coverage_pct,
+            "lighting": lighting,
+            "sharpness": sharp_label,
+            "sharpness_var": round(sharp_var, 1),
+        },
+        "source": "oakd-lite",
+        "notice": "Passive stereo and vision estimates, information only. Never a gate bound; 0 PL/SIL.",
+    }
+
+
 class Snapshot:
-    __slots__ = ("id", "ts", "color", "depth", "valid_pct", "_jpg", "_vis")
+    __slots__ = ("id", "ts", "color", "depth", "valid_pct", "_jpg", "_vis", "_detect")
 
     def __init__(self, sid: str, ts: float, color: np.ndarray, depth: np.ndarray, valid_pct: float):
         self.id, self.ts, self.color, self.depth, self.valid_pct = sid, ts, color, depth, valid_pct
         self._jpg = None
         self._vis = {}
+        self._detect = {}
 
     def jpg(self) -> bytes:
         if self._jpg is None:
@@ -464,7 +835,27 @@ def make_handler(cam: Camera):
                     out["depth_vis_jpeg_b64"] = base64.b64encode(
                         snap.vis_jpg(int(float(qs.get("max_mm", DEFAULT_VIS_MAX_MM))))
                     ).decode()
+                if qs.get("detect") in ("1", "true"):
+                    max_obj = max(1, min(16, int(qs.get("max_objects", 8))))
+                    if max_obj not in snap._detect:
+                        with cam.lock:
+                            intr = dict(cam.intr)
+                        snap._detect[max_obj] = detect_scene(snap.color, snap.depth, intr, max_objects=max_obj)
+                    out["detection"] = snap._detect[max_obj]
                 return self._json(200, out)
+            if u.path == "/detect":
+                sid = qs.get("snapshot")
+                snap, err = cam.snapshot(sid) if sid else cam.hold(pin=False)
+                if snap is None:
+                    return self._json(404 if sid else 503, {"ok": False, "error": err})
+                max_obj = max(1, min(16, int(qs.get("max_objects", 8))))
+                if max_obj not in snap._detect:
+                    with cam.lock:
+                        intr = dict(cam.intr)
+                    snap._detect[max_obj] = detect_scene(snap.color, snap.depth, intr, max_objects=max_obj)
+                res = dict(snap._detect[max_obj])
+                res.update({"ok": True, "snapshot": snap.id, "captured_at": iso(snap.ts), "rotation_deg": cam.rotation})
+                return self._json(200, res)
             return self._json(404, {"ok": False, "error": "not found"})
 
         def do_POST(self):
@@ -483,6 +874,19 @@ def make_handler(cam: Camera):
                 if snap is None:
                     return self._json(404, {"ok": False, "error": err})
                 return self._json(200, {"ok": True, "snapshot": snap.id, "captured_at": iso(snap.ts), "ttl_s": PIN_TTL_S})
+            if u.path == "/detect":
+                sid = body.get("snapshot")
+                snap, err = cam.snapshot(str(sid) if sid else None) if sid else cam.hold(pin=False)
+                if snap is None:
+                    return self._json(404 if sid else 503, {"ok": False, "error": err})
+                max_obj = max(1, min(16, int(body.get("max_objects", 8))))
+                if max_obj not in snap._detect:
+                    with cam.lock:
+                        intr = dict(cam.intr)
+                    snap._detect[max_obj] = detect_scene(snap.color, snap.depth, intr, max_objects=max_obj)
+                res = dict(snap._detect[max_obj])
+                res.update({"ok": True, "snapshot": snap.id, "captured_at": iso(snap.ts), "rotation_deg": cam.rotation})
+                return self._json(200, res)
             if u.path == "/measure":
                 sid = body.get("snapshot")
                 snap, err = cam.snapshot(str(sid) if sid else None)

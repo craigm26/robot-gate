@@ -3246,6 +3246,10 @@ const TOOL_DEFINITIONS = [
           enum: ["auto", "oakd", "usb"],
           description: "auto (default): OAK-D Lite if its sidecar is healthy, else the USB webcam. oakd or usb force one.",
         },
+        detect: {
+          type: "boolean",
+          description: "When true (default for OAK-D), include 3D depth and colour object detections plus scene telemetry (information only; 0 PL/SIL).",
+        },
       },
       additionalProperties: false,
     },
@@ -5163,13 +5167,15 @@ async function handleToolCall(name, rawArgs) {
 
     case "app_get_camera_frame": {
       const want = ["oakd", "usb"].includes(String(args.source || "").toLowerCase()) ? String(args.source).toLowerCase() : "auto";
+      const wantDetect = args.detect !== false;
       let depthNote = null;
       if (want !== "usb") {
         const depth = depthClientFromEnv();
         const h = await depth.health({ fresh: want === "oakd" });
         if (h.ok) {
-          const pair = await depth.pair({ vis: true });
+          const pair = await depth.pair({ vis: true, detect: wantDetect });
           if (pair.ok && pair.color_jpeg_b64) {
+            const det = pair.detection && typeof pair.detection === "object" ? pair.detection : null;
             const payload = {
               connected: true,
               device: `OAK-D Lite${h.mxid ? ` ${h.mxid}` : ""}`,
@@ -5184,13 +5190,16 @@ async function handleToolCall(name, rawArgs) {
               rotationDeg: pair.rotation_deg,
               width: pair.width,
               height: pair.height,
+              detections: Array.isArray(det?.objects) ? det.objects : [],
+              sceneMetrics: det?.scene || null,
+              detectMs: Number.isFinite(Number(det?.elapsed_ms)) ? Number(det.elapsed_ms) : null,
               fetchedAt: new Date().toISOString(),
             };
             return {
               content: [
                 {
                   type: "text",
-                  text: `OAK-D Lite colour frame ${pair.snapshot} (${payload.bytes} bytes, depth valid ${pair.depth_valid_pct}%, rotation ${pair.rotation_deg} deg). Depth is a passive-stereo estimate, information only.`,
+                  text: `OAK-D Lite colour frame ${pair.snapshot} (${payload.bytes} bytes, depth valid ${pair.depth_valid_pct}%, ${payload.detections.length} detected object(s), rotation ${pair.rotation_deg} deg). Depth and vision detections are estimates, information only.`,
                 },
               ],
               structuredContent: payload,

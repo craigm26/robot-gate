@@ -35,7 +35,8 @@ import {
 } from "./geometry-kernel.mjs";
 
 const ZERO_HASH = "0".repeat(64);
-const SIG_FOOTER_RE = /<!--\s*ROBOT-MD-SIG\s+kid=([^\s]+)\s+sig=([^\s]+)\s*-->\s*$/;
+const MANIFEST_SIG_V2_CONTEXT = "robot-md/manifest-signature/v2\n";
+const SIG_FOOTER_RE = /<!--\s*ROBOT-MD-SIG\s+(?:v=(\d+)\s+)?kid=([^\s]+)\s+sig=([^\s]+)\s*-->\s*$/;
 
 /* -------------------------------------------------------------------------- */
 /*  Safe Filesystem & Runtime Persistence Helpers                             */
@@ -762,31 +763,44 @@ export function verifyRobotMdSignature(robotMdText, publicKeyPem) {
   if (!match) {
     return { hasFooter: false, signed: false, valid: false, kid: null, sig: null, sha256 };
   }
-  const kid = match[1];
-  const sig = match[2];
+  const sigVersion = match[1] ? String(match[1]) : "1";
+  const kid = match[2];
+  const sig = match[3];
   const bodyWithNl = robotMdText.slice(0, match.index);
   // Python robot-gate / robot-md-gateway signs the body WITHOUT the trailing newline before the footer;
-  // JS cell-scaffolder signs WITH the trailing newline. Both verify strictly against the full body.
+  // JS cell-scaffolder signs WITH the trailing newline.
+  // v=2 footers (robot-md/manifest-signature/v2) require strict domain separation over bodyWithoutNl.
   const bodyWithoutNl = bodyWithNl.replace(/\r?\n$/, "");
-  const bufWithNl = Buffer.from(bodyWithNl, "utf8");
-  const bufWithoutNl = bodyWithoutNl !== bodyWithNl ? Buffer.from(bodyWithoutNl, "utf8") : null;
-
   const pems = normalizePublicKeyList(publicKeyPem);
   let valid = false;
-  for (const pem of pems) {
-    if (verifyEd25519(bufWithNl, sig, pem)) {
-      valid = true;
-      break;
+
+  if (sigVersion === "2") {
+    const v2Payload = Buffer.from(`${MANIFEST_SIG_V2_CONTEXT}${bodyWithoutNl}`, "utf8");
+    for (const pem of pems) {
+      if (verifyEd25519(v2Payload, sig, pem)) {
+        valid = true;
+        break;
+      }
     }
-    if (bufWithoutNl && verifyEd25519(bufWithoutNl, sig, pem)) {
-      valid = true;
-      break;
+  } else if (sigVersion === "1") {
+    const bufWithNl = Buffer.from(bodyWithNl, "utf8");
+    const bufWithoutNl = bodyWithoutNl !== bodyWithNl ? Buffer.from(bodyWithoutNl, "utf8") : null;
+    for (const pem of pems) {
+      if (verifyEd25519(bufWithNl, sig, pem)) {
+        valid = true;
+        break;
+      }
+      if (bufWithoutNl && verifyEd25519(bufWithoutNl, sig, pem)) {
+        valid = true;
+        break;
+      }
     }
   }
   return {
     hasFooter: true,
     signed: valid,
     valid,
+    version: Number(sigVersion),
     kid,
     sig,
     sha256,

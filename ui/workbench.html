@@ -1562,6 +1562,54 @@
     color: var(--text-muted);
   }
 
+  .cam-detect-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+    margin-top: 6px;
+  }
+
+  .cam-detect-label {
+    font-size: 10px;
+    color: var(--text-muted);
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+  }
+
+  .cam-detect-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-family: var(--font-mono);
+    background: rgba(56, 189, 248, 0.10);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    color: #38BDF8;
+    cursor: pointer;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+
+  .cam-detect-chip:hover {
+    background: rgba(56, 189, 248, 0.22);
+    border-color: rgba(56, 189, 248, 0.65);
+  }
+
+  .cam-detect-chip.is-near,
+  .cam-detect-chip.is-motion {
+    background: rgba(245, 158, 11, 0.12);
+    border-color: rgba(245, 158, 11, 0.42);
+    color: #F59E0B;
+  }
+
+  .cam-detect-chip.is-usb {
+    background: rgba(167, 139, 250, 0.12);
+    border-color: rgba(167, 139, 250, 0.38);
+    color: #A78BFA;
+  }
+
   .cam-mark-form {
     display: none;
     margin-top: 7px;
@@ -3303,6 +3351,11 @@
                 <span class="cam-status-inline" id="camDeviceBadge">· Offline</span>
               </div>
               <div style="display:flex;align-items:center;gap:5px;flex-wrap:nowrap">
+                <div class="view-switch" id="camSourceSwitch" role="group" aria-label="Camera source" title="Switch between Auto (prefers OAK-D Lite), OAK-D Lite (:8787), or USB webcam (:8785)">
+                  <button type="button" class="view-seg active" data-cam-src="auto">Auto</button>
+                  <button type="button" class="view-seg" data-cam-src="oakd">OAK-D</button>
+                  <button type="button" class="view-seg" data-cam-src="usb">USB</button>
+                </div>
                 <button type="button" class="btn btn-sm" id="btnCamToggle">
                   <svg id="camIconPlay" width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                     <path d="M4.5 3.1L12.6 8L4.5 12.9V3.1Z" fill="currentColor"/>
@@ -3338,6 +3391,8 @@
                   <button type="button" class="view-seg" data-mark-kind="point">Point</button>
                 </div>
                 <button type="button" class="btn btn-sm" id="btnMarkFreeze" aria-pressed="false" title="Pause live updates while you mark">Freeze</button>
+                <button type="button" class="btn btn-sm btn-accent" id="btnDetectOverlay" aria-pressed="true" title="Show automatic object detections (3D stereo on OAK-D Lite, color/contrast/motion on USB webcam; information only, 0 PL/SIL)">Detect</button>
+                <button type="button" class="btn btn-sm btn-accent" id="btnHudOverlay" aria-pressed="true" title="Show optical reticle, range telemetry, lighting, and TCP HUD overlay">HUD</button>
                 <button type="button" class="btn btn-sm" id="btnDepthOverlay" aria-pressed="false" disabled title="Blend the OAK-D Lite depth picture over the camera image (blue near, red far, black = no depth)">Depth</button>
                 <button type="button" class="btn btn-sm" id="btnMarkClear" title="Remove all marks and saved frames">Clear</button>
                 <span class="spacer"></span>
@@ -3345,6 +3400,7 @@
               </div>
               <div class="cam-mark-hint" id="camMarkHint">Marks tell the model what things are. They are information only: they never move the arm or change the trust tier.</div>
               <div class="cam-mark-hint" id="camDepthHint" style="display:none">Distances come from the OAK-D Lite's passive stereo: estimates for information only. They never become gate bounds.</div>
+              <div class="cam-detect-bar" id="camDetectBar" style="display:none"></div>
               <div class="cam-mark-form" id="camMarkForm" role="group" aria-label="Describe this mark">
                 <div class="row">
                   <input type="text" class="wb-input" id="markLabelInput" maxlength="80" placeholder="Label (required), e.g. red cup" aria-label="Mark label">
@@ -4672,6 +4728,7 @@
       bytes: 0,
       source: "offline",
       cameraSource: null,
+      preferredSource: "auto",
       depthVisUri: null,
       snapshot: null,
       capturedAt: null,
@@ -4679,7 +4736,14 @@
       fetchedAt: null,
       live: false,
       busy: false,
-      showDepth: false
+      showDepth: false,
+      showDetect: true,
+      showHud: true,
+      detections: [],
+      sceneMetrics: null,
+      detectMs: null,
+      usbDetections: [],
+      usbMetrics: null
     },
     overheadUnderlay: false,
     cameraCalibration: null,
@@ -6934,6 +6998,19 @@
     }
     const depthHint = document.getElementById("camDepthHint");
     if (depthHint) depthHint.style.display = isOak ? "block" : "none";
+    const detectBtn = document.getElementById("btnDetectOverlay");
+    if (detectBtn) {
+      detectBtn.classList.toggle("btn-accent", Boolean(state.camera.showDetect));
+      detectBtn.setAttribute("aria-pressed", state.camera.showDetect ? "true" : "false");
+    }
+    const hudBtn = document.getElementById("btnHudOverlay");
+    if (hudBtn) {
+      hudBtn.classList.toggle("btn-accent", Boolean(state.camera.showHud));
+      hudBtn.setAttribute("aria-pressed", state.camera.showHud ? "true" : "false");
+    }
+    document.querySelectorAll("#camSourceSwitch .view-seg").forEach((b) => {
+      b.classList.toggle("active", b.getAttribute("data-cam-src") === state.camera.preferredSource);
+    });
 
     if (hasValidFrame) {
       if (img) {
@@ -6951,6 +7028,8 @@
       if (img) img.style.display = "none";
       if (meta) meta.style.display = "none";
     }
+    if (typeof renderDetectBar === "function") renderDetectBar();
+    if (typeof renderSceneOverlay === "function") renderSceneOverlay();
   }
 
   function renderTelemetry() {
@@ -7891,7 +7970,10 @@
     if (state.camera.busy) return null;
     state.camera.busy = true;
     try {
-      const res = await bridge.callTool("app_get_camera_frame", {});
+      const res = await bridge.callTool("app_get_camera_frame", {
+        source: state.camera.preferredSource || "auto",
+        detect: Boolean(state.camera.showDetect)
+      });
       const ok = Boolean(
         res &&
         res.connected &&
@@ -7909,12 +7991,18 @@
         state.camera.snapshot = res.snapshot || null;
         state.camera.capturedAt = res.capturedAt || null;
         state.camera.depthValidPct = Number.isFinite(Number(res.depthValidPct)) ? Number(res.depthValidPct) : null;
+        state.camera.detections = Array.isArray(res.detections) ? res.detections : [];
+        state.camera.sceneMetrics = res.sceneMetrics && typeof res.sceneMetrics === "object" ? res.sceneMetrics : null;
+        state.camera.detectMs = Number.isFinite(Number(res.detectMs)) ? Number(res.detectMs) : null;
         state.camera.fetchedAt = res.fetchedAt || new Date().toISOString();
         if (camOverlayImg.src !== res.dataUri) {
           camOverlayReady = false;
           camOverlayImg.src = res.dataUri;
         }
         renderCameraFeed();
+        if (state.camera.cameraSource !== "oakd-lite" && (state.camera.showDetect || state.camera.showHud)) {
+          runUsbVisionOnFrame(res.dataUri);
+        }
         if (isManual) showToast("Camera snapshot updated (" + state.camera.device + ")");
         return res;
       }
@@ -7924,6 +8012,10 @@
       state.camera.cameraSource = null;
       state.camera.depthVisUri = null;
       state.camera.snapshot = null;
+      state.camera.detections = [];
+      state.camera.sceneMetrics = null;
+      state.camera.usbDetections = [];
+      state.camera.usbMetrics = null;
       state.camera.fetchedAt = (res && res.fetchedAt) || new Date().toISOString();
       if (state.camera.live) {
         stopCameraFeed("Camera offline: live feed paused");
@@ -7967,6 +8059,8 @@
     frozenSource: null,
     frozenSnapshot: null,
     frozenDepthUri: null,
+    frozenDetections: [],
+    frozenSceneMetrics: null,
     annotatedUri: null,
     savedFrameKey: null,
     marks: [],
@@ -8045,9 +8139,545 @@
     return { x: (vw - w) / 2, y: (vh - h) / 2, w, h, vw, vh };
   }
 
+  /* ---------- Intelligent Camera Detection & Tactical HUD Overlays (0 PL/SIL) ---------- */
+  const usbCv = { canvas: null, ctx: null, prevLuma: null, lastUri: null };
+
+  function activeDetections() {
+    if (scene.frozen && scene.frozenUri) {
+      return Array.isArray(scene.frozenDetections) ? scene.frozenDetections : [];
+    }
+    if (!state.camera.connected) return [];
+    if (state.camera.cameraSource === "oakd-lite") {
+      return Array.isArray(state.camera.detections) ? state.camera.detections : [];
+    }
+    return Array.isArray(state.camera.usbDetections) ? state.camera.usbDetections : [];
+  }
+
+  function activeSceneMetrics() {
+    if (scene.frozen && scene.frozenUri) {
+      return scene.frozenSceneMetrics || null;
+    }
+    if (!state.camera.connected) return null;
+    return state.camera.cameraSource === "oakd-lite" ? state.camera.sceneMetrics : state.camera.usbMetrics;
+  }
+
+  function rgbToHsvFast(r, g, b) {
+    const rn = r / 255;
+    const gn = g / 255;
+    const bn = b / 255;
+    const max = Math.max(rn, gn, bn);
+    const min = Math.min(rn, gn, bn);
+    const d = max - min;
+    let h = 0;
+    if (d > 1e-5) {
+      if (max === rn) h = 60 * (((gn - bn) / d) % 6);
+      else if (max === gn) h = 60 * ((bn - rn) / d + 2);
+      else h = 60 * ((rn - gn) / d + 4);
+      if (h < 0) h += 360;
+    }
+    const s = max > 1e-5 ? d / max : 0;
+    return [h, s, max];
+  }
+
+  function hueLabel360(h, s, v) {
+    if (v < 0.25) return "dark";
+    if (s < 0.22) return v > 0.72 ? "light" : "neutral";
+    if (h < 18 || h >= 335) return "red";
+    if (h < 42) return "orange";
+    if (h < 68) return "yellow";
+    if (h < 158) return "green";
+    if (h < 200) return "cyan";
+    if (h < 258) return "blue";
+    return "purple";
+  }
+
+  function boxIouNorm(a, b) {
+    const ix0 = Math.max(a.x, b.x);
+    const iy0 = Math.max(a.y, b.y);
+    const ix1 = Math.min(a.x + a.w, b.x + b.w);
+    const iy1 = Math.min(a.y + a.h, b.y + b.h);
+    const iw = Math.max(0, ix1 - ix0);
+    const ih = Math.max(0, iy1 - iy0);
+    const inter = iw * ih;
+    if (inter <= 0) return 0;
+    const union = a.w * a.h + b.w * b.h - inter;
+    return union > 0 ? inter / union : 0;
+  }
+
+  function extractGridBlobs(mask, gw, gh, minCells, maxCells) {
+    const visited = new Uint8Array(gw * gh);
+    const blobs = [];
+    const q = new Int32Array(gw * gh);
+    for (let y = 1; y < gh - 1; y++) {
+      for (let x = 1; x < gw - 1; x++) {
+        const idx = y * gw + x;
+        if (!mask[idx] || visited[idx]) continue;
+        let head = 0;
+        let tail = 0;
+        q[tail++] = idx;
+        visited[idx] = 1;
+        let minX = x;
+        let maxX = x;
+        let minY = y;
+        let maxY = y;
+        let count = 0;
+        while (head < tail) {
+          const cur = q[head++];
+          const cx = cur % gw;
+          const cy = (cur - cx) / gw;
+          count += 1;
+          if (cx < minX) minX = cx;
+          if (cx > maxX) maxX = cx;
+          if (cy < minY) minY = cy;
+          if (cy > maxY) maxY = cy;
+          const nbs = [cur - 1, cur + 1, cur - gw, cur + gw];
+          for (let k = 0; k < 4; k++) {
+            const ni = nbs[k];
+            if (ni >= 0 && ni < gw * gh && mask[ni] && !visited[ni]) {
+              const nx = ni % gw;
+              if (Math.abs(nx - cx) <= 1) {
+                visited[ni] = 1;
+                q[tail++] = ni;
+              }
+            }
+          }
+        }
+        if (count >= minCells && count <= maxCells) {
+          blobs.push({ minX, minY, maxX: maxX + 1, maxY: maxY + 1, count });
+        }
+      }
+    }
+    return blobs;
+  }
+
+  /** Zero-dependency client-side USB webcam detector (color + contrast + motion + sharpness). */
+  function runUsbVisionOnFrame(uri) {
+    if (!uri || uri === usbCv.lastUri) return;
+    usbCv.lastUri = uri;
+    const t0 = performance.now();
+    loadImage(uri).then((im) => {
+      if (state.camera.cameraSource === "oakd-lite") return;
+      const gw = 160;
+      const gh = 90;
+      if (!usbCv.canvas) {
+        usbCv.canvas = document.createElement("canvas");
+        usbCv.canvas.width = gw;
+        usbCv.canvas.height = gh;
+        usbCv.ctx = usbCv.canvas.getContext("2d", { willReadFrequently: true });
+      }
+      const ctx = usbCv.ctx;
+      ctx.drawImage(im, 0, 0, gw, gh);
+      const imgData = ctx.getImageData(0, 0, gw, gh).data;
+      const total = gw * gh;
+      const luma = new Float32Array(total);
+      const chromaMask = new Uint8Array(total);
+      const darkMask = new Uint8Array(total);
+      const motionMask = new Uint8Array(total);
+
+      let sumLuma = 0;
+      let topLuma = 0;
+      let botLuma = 0;
+      const splitY = Math.floor(gh * 0.35);
+      let motionCells = 0;
+      const prev = usbCv.prevLuma;
+
+      for (let y = 0; y < gh; y++) {
+        for (let x = 0; x < gw; x++) {
+          const i = y * gw + x;
+          const p = i * 4;
+          const r = imgData[p];
+          const g = imgData[p + 1];
+          const b = imgData[p + 2];
+          const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+          luma[i] = lum;
+          sumLuma += lum;
+          if (y < splitY) topLuma += lum;
+          else botLuma += lum;
+
+          const hsv = rgbToHsvFast(r, g, b);
+          if (hsv[1] >= 0.42 && hsv[2] >= 0.22) chromaMask[i] = 1;
+          if (y >= Math.floor(gh * 0.18) && hsv[2] < 0.24 && hsv[1] < 0.38) darkMask[i] = 1;
+          if (prev && Math.abs(lum - prev[i]) > 24) {
+            motionMask[i] = 1;
+            motionCells += 1;
+          }
+        }
+      }
+      usbCv.prevLuma = luma;
+
+      // Laplacian sharpness approximation on luma grid
+      let lapSum = 0;
+      let lapSq = 0;
+      let lapN = 0;
+      for (let y = 1; y < gh - 1; y++) {
+        for (let x = 1; x < gw - 1; x++) {
+          const i = y * gw + x;
+          const v = 4 * luma[i] - luma[i - 1] - luma[i + 1] - luma[i - gw] - luma[i + gw];
+          lapSum += v;
+          lapSq += v * v;
+          lapN += 1;
+        }
+      }
+      const lapMean = lapN ? lapSum / lapN : 0;
+      const sharpVar = lapN ? Math.max(0, lapSq / lapN - lapMean * lapMean) : 0;
+      const sharpLabel = sharpVar >= 180 ? "sharp" : (sharpVar >= 55 ? "soft" : "blurry");
+      const meanL = sumLuma / total;
+      const topMean = topLuma / Math.max(1, splitY * gw);
+      const botMean = botLuma / Math.max(1, (gh - splitY) * gw);
+      const lighting = (topMean - botMean > 42 && topMean > 160)
+        ? "backlit"
+        : (meanL < 55 ? "dim" : (meanL > 205 ? "bright" : "balanced"));
+      const motionPct = Math.round((1000 * motionCells) / total) / 10;
+
+      const cands = [];
+      const addBlobs = (blobs, cue) => {
+        for (const bl of blobs) {
+          const bw = bl.maxX - bl.minX;
+          const bh = bl.maxY - bl.minY;
+          if (bw < 5 || bh < 5) continue;
+          const nx = Math.round((bl.minX / gw) * 10000) / 10000;
+          const ny = Math.round((bl.minY / gh) * 10000) / 10000;
+          const nw = Math.round((bw / gw) * 10000) / 10000;
+          const nh = Math.round((bh / gh) * 10000) / 10000;
+          const aspect = bw / Math.max(1, bh);
+          let sumSin = 0;
+          let sumCos = 0;
+          let sumS = 0;
+          let sumV = 0;
+          let samples = 0;
+          for (let yy = bl.minY; yy < bl.maxY; yy++) {
+            for (let xx = bl.minX; xx < bl.maxX; xx++) {
+              const p = (yy * gw + xx) * 4;
+              const hsv = rgbToHsvFast(imgData[p], imgData[p + 1], imgData[p + 2]);
+              const rad = (hsv[0] * Math.PI) / 180;
+              sumSin += Math.sin(rad);
+              sumCos += Math.cos(rad);
+              sumS += hsv[1];
+              sumV += hsv[2];
+              samples += 1;
+            }
+          }
+          const avgH = ((Math.atan2(sumSin, sumCos) * 180) / Math.PI + 360) % 360;
+          const avgS = samples ? sumS / samples : 0;
+          const avgV = samples ? sumV / samples : 0;
+          const cname = hueLabel360(avgH, avgS, avgV);
+          const fill = bl.count / Math.max(1, bw * bh);
+
+          let label = "object";
+          let category = "object";
+          let zone = "usb";
+          let conf = 0.56;
+          if (cue === "motion") {
+            label = "motion";
+            category = "motion";
+            zone = "motion";
+            conf = Math.min(0.95, 0.58 + fill * 0.3);
+          } else if (cue === "color" && cname !== "neutral" && cname !== "light" && cname !== "dark") {
+            const noun = (fill > 0.52 && aspect >= 0.6 && aspect <= 2.3) ? "block" : (aspect > 2.3 ? "bar" : "object");
+            label = cname + " " + noun;
+            conf = Math.min(0.92, 0.66 + fill * 0.22);
+          } else {
+            label = aspect >= 1.15 ? "dark box" : "dark object";
+            category = "box";
+            conf = Math.min(0.82, 0.50 + fill * 0.22);
+          }
+          cands.push({
+            label,
+            category,
+            color_name: cname,
+            cue,
+            confidence: Math.round(conf * 100) / 100,
+            zone,
+            x: nx,
+            y: ny,
+            w: nw,
+            h: nh,
+            median_m: null,
+            center_cam_m: null,
+            size_m: null,
+            valid_pct: null
+          });
+        }
+      };
+
+      if (motionPct >= 0.4 && motionPct <= 45) {
+        addBlobs(extractGridBlobs(motionMask, gw, gh, 26, Math.floor(total * 0.48)), "motion");
+      }
+      addBlobs(extractGridBlobs(chromaMask, gw, gh, 18, Math.floor(total * 0.35)), "color");
+      addBlobs(extractGridBlobs(darkMask, gw, gh, 55, Math.floor(total * 0.48)), "contrast");
+
+      cands.sort((a, b) => (b.cue === "motion" ? 3 : (b.cue === "color" ? 2 : 1)) + b.confidence - ((a.cue === "motion" ? 3 : (a.cue === "color" ? 2 : 1)) + a.confidence));
+      const kept = [];
+      for (const c of cands) {
+        if (kept.some((k) => boxIouNorm(c, k) > 0.42)) continue;
+        kept.push(Object.assign({ id: "usb-" + (kept.length + 1) }, c));
+        if (kept.length >= 6) break;
+      }
+
+      state.camera.usbDetections = kept;
+      state.camera.usbMetrics = {
+        nearest_m: null,
+        center_m: null,
+        motion_pct: motionPct,
+        lighting,
+        sharpness: sharpLabel,
+        elapsed_ms: Math.round((performance.now() - t0) * 10) / 10
+      };
+      renderDetectBar();
+      renderSceneOverlay();
+    }).catch(() => {});
+  }
+
+  function renderDetectBar() {
+    const bar = document.getElementById("camDetectBar");
+    if (!bar) return;
+    const dets = state.camera.showDetect ? activeDetections() : [];
+    const shownUri = sceneShownUri();
+    if (!shownUri || !dets.length) {
+      bar.style.display = "none";
+      bar.textContent = "";
+      return;
+    }
+    bar.style.display = "flex";
+    bar.textContent = "";
+    const lbl = document.createElement("span");
+    lbl.className = "cam-detect-label mono";
+    lbl.textContent = "Detected (+ mark):";
+    bar.appendChild(lbl);
+    for (const d of dets) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cam-detect-chip" + (d.zone === "near" ? " is-near" : (d.zone === "motion" ? " is-motion" : (d.zone === "usb" ? " is-usb" : "")));
+      btn.setAttribute("data-promote-det", d.id);
+      let txt = "+ " + d.label;
+      if (d.median_m !== null && d.median_m !== undefined) {
+        txt += " · " + Number(d.median_m).toFixed(2) + "m";
+      } else if (d.confidence) {
+        txt += " · " + Math.round(d.confidence * 100) + "%";
+      }
+      btn.textContent = txt;
+      btn.title = "Save '" + d.label + "' as a persistent scene mark (information only, 0 PL/SIL)";
+      bar.appendChild(btn);
+    }
+  }
+
+  async function promoteDetectionToMark(detId) {
+    const dets = activeDetections();
+    const d = dets.find((x) => x.id === detId);
+    if (!d) return;
+    if (!scene.frozen) setFrozen(true);
+    const role = d.category === "obstacle" ? "keep-out" : (d.category === "assembly" ? "landmark" : "object");
+    const szTxt = Array.isArray(d.size_m) && d.size_m.length === 2
+      ? (" ~" + Math.round(d.size_m[0] * 100) + "x" + Math.round(d.size_m[1] * 100) + "cm")
+      : "";
+    const note = "Auto-detected (" + (d.cue || "vision") + szTxt + ", info only)";
+    const mark = {
+      label: d.label,
+      role,
+      note,
+      kind: "box",
+      x: round4(d.x),
+      y: round4(d.y),
+      w: round4(d.w),
+      h: round4(d.h)
+    };
+    const payload = { action: "save", mark };
+    const frameUri = scene.frozenUri || sceneShownUri();
+    const frameKey = scene.frozen ? ("frozen:" + scene.frozenAt) : ("live:" + state.camera.fetchedAt);
+    if (frameUri && frameKey !== scene.savedFrameKey) {
+      try {
+        payload.frameDataUri = await renderSceneJpeg(frameUri, null);
+        payload.frameCapturedAt = scene.frozen ? scene.frozenAt : (state.camera.capturedAt || state.camera.fetchedAt || new Date().toISOString());
+        payload.device = (scene.frozen ? scene.frozenDevice : state.camera.device) || "";
+        payload.frameSource = sceneShownSource() || "usb-webcam";
+        if (payload.frameSource === "oakd-lite") {
+          const snap = scene.frozen ? scene.frozenSnapshot : state.camera.snapshot;
+          if (snap) payload.snapshot = snap;
+          const dUri = sceneShownDepthUri();
+          if (dUri) payload.depthVisDataUri = dUri;
+        }
+      } catch (_e) {}
+    }
+    const res = await bridge.callTool("app_scene_marks", withWorkspace(payload));
+    if (!res || res.ok === false || !Array.isArray(res.marks)) {
+      showToast((res && res.error) ? String(res.error) : "Could not promote detection to mark");
+      return;
+    }
+    if (payload.frameDataUri) {
+      scene.savedFrameKey = frameKey;
+      scene.annotatedUri = frameUri;
+    } else if (!scene.annotatedUri && frameUri) {
+      scene.annotatedUri = frameUri;
+    }
+    applyMarksDoc(res);
+    renderScene();
+    await saveSceneComposite();
+    bridge.updateModelContext({ event: "scene_marks_changed", marks: scene.marks, frame: scene.frame });
+    showToast("Marked detection: " + d.label);
+  }
+
+  /** Place a label pill without overlapping previously placed pills. */
+  function placeLabelRect(placed, rect, tx, ty, tw, th, step) {
+    let x = tx;
+    let y = ty;
+    if (x + tw > rect.x + rect.w - 2) x = Math.max(rect.x + 2, rect.x + rect.w - tw - 2);
+    if (x < rect.x + 2) x = rect.x + 2;
+    if (y < rect.y + 2) y = rect.y + 2;
+    if (y + th > rect.y + rect.h - 2) y = Math.max(rect.y + 2, rect.y + rect.h - th - 2);
+    const hits = (rx, ry) => placed.some((p) => rx < p.x + p.w + 2 && rx + tw + 2 > p.x && ry < p.y + p.h + 2 && ry + th + 2 > p.y);
+    for (let attempt = 0; attempt < 6 && hits(x, y); attempt++) {
+      const nextY = y + (th + step) * (attempt % 2 === 0 ? 1 : -1) * Math.ceil((attempt + 1) / 2);
+      if (nextY >= rect.y + 2 && nextY + th <= rect.y + rect.h - 2) {
+        y = nextY;
+      }
+    }
+    placed.push({ x, y, w: tw, h: th });
+    return { x, y };
+  }
+
+  function drawCameraHud(ctx, rect, metrics, detCount) {
+    const pad = 8;
+    const arm = 12;
+    ctx.save();
+    // Subtle corner viewfinder brackets
+    ctx.strokeStyle = "rgba(45, 212, 191, 0.55)";
+    ctx.lineWidth = 1.5;
+    const x0 = rect.x + pad;
+    const y0 = rect.y + pad;
+    const x1 = rect.x + rect.w - pad;
+    const y1 = rect.y + rect.h - pad;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0 + arm); ctx.lineTo(x0, y0); ctx.lineTo(x0 + arm, y0);
+    ctx.moveTo(x1 - arm, y0); ctx.lineTo(x1, y0); ctx.lineTo(x1, y0 + arm);
+    ctx.moveTo(x0, y1 - arm); ctx.lineTo(x0, y1); ctx.lineTo(x0 + arm, y1);
+    ctx.moveTo(x1 - arm, y1); ctx.lineTo(x1, y1); ctx.lineTo(x1, y1 - arm);
+    ctx.stroke();
+
+    // Center optical crosshair reticle + range readout
+    const cx = rect.x + rect.w / 2;
+    const cy = rect.y + rect.h / 2;
+    ctx.strokeStyle = "rgba(226, 232, 240, 0.45)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(cx - 14, cy); ctx.lineTo(cx - 5, cy);
+    ctx.moveTo(cx + 5, cy); ctx.lineTo(cx + 14, cy);
+    ctx.moveTo(cx, cy - 14); ctx.lineTo(cx, cy - 5);
+    ctx.moveTo(cx, cy + 5); ctx.lineTo(cx, cy + 14);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(cx, cy, 2, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(45, 212, 191, 0.8)";
+    ctx.fill();
+
+    ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.textBaseline = "top";
+    if (metrics && metrics.center_m !== null && metrics.center_m !== undefined) {
+      const rTxt = Number(metrics.center_m).toFixed(2) + "m";
+      const rw = ctx.measureText(rTxt).width + 8;
+      ctx.fillStyle = "rgba(11,11,14,0.72)";
+      ctx.fillRect(cx + 8, cy - 7, rw, 14);
+      ctx.fillStyle = "#2DD4BF";
+      ctx.fillText(rTxt, cx + 12, cy - 5);
+    }
+
+    // Top-right micro TCP + Trust + 0 PL/SIL pill
+    const tcpStr = "TCP " + Math.round(state.tcp[0] * 1000) + "," + Math.round(state.tcp[1] * 1000) + "," + Math.round(state.tcp[2] * 1000) + "mm · " + String(state.trustTier || "L0_OBSERVE").slice(0, 2) + " · 0 PL/SIL";
+    const tw = ctx.measureText(tcpStr).width + 10;
+    const tx = rect.x + rect.w - pad - tw;
+    const ty = rect.y + pad + 2;
+    ctx.fillStyle = "rgba(11,11,14,0.74)";
+    ctx.fillRect(tx, ty, tw, 15);
+    ctx.fillStyle = "rgba(226,232,240,0.88)";
+    ctx.fillText(tcpStr, tx + 5, ty + 2.5);
+
+    // Bottom-left perception telemetry strip
+    const parts = [];
+    if (state.camera.showDetect) parts.push(detCount + " obj");
+    if (metrics) {
+      if (metrics.nearest_m !== null && metrics.nearest_m !== undefined) parts.push("near " + Number(metrics.nearest_m).toFixed(2) + "m");
+      if (Number.isFinite(Number(metrics.motion_pct)) && Number(metrics.motion_pct) > 0.2) parts.push("motion " + metrics.motion_pct + "%");
+      if (metrics.lighting && metrics.lighting !== "balanced") parts.push(metrics.lighting);
+      if (metrics.sharpness) parts.push(metrics.sharpness);
+    }
+    if (parts.length) {
+      const pTxt = parts.join(" · ");
+      const pw = ctx.measureText(pTxt).width + 10;
+      const py = rect.y + rect.h - pad - 17;
+      ctx.fillStyle = "rgba(11,11,14,0.74)";
+      ctx.fillRect(rect.x + pad + 2, py, pw, 15);
+      ctx.fillStyle = "#38BDF8";
+      ctx.fillText(pTxt, rect.x + pad + 7, py + 2.5);
+    }
+    ctx.restore();
+  }
+
+  function drawDetectionsOn(ctx, rect, detections, placed) {
+    if (!Array.isArray(detections) || !detections.length) return;
+    ctx.save();
+    ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.textBaseline = "top";
+    for (const d of detections) {
+      const x = rect.x + d.x * rect.w;
+      const y = rect.y + d.y * rect.h;
+      const w = (d.w || 0) * rect.w;
+      const h = (d.h || 0) * rect.h;
+      if (w < 6 || h < 6) continue;
+      const col = (d.zone === "near" || d.zone === "motion") ? "#F59E0B" : (d.zone === "usb" ? "#A78BFA" : "#38BDF8");
+      const fill = (d.zone === "near" || d.zone === "motion") ? "rgba(245,158,11,0.09)" : (d.zone === "usb" ? "rgba(167,139,250,0.08)" : "rgba(56,189,248,0.08)");
+
+      // Subtle translucent fill + faint dashed perimeter
+      ctx.fillStyle = fill;
+      ctx.fillRect(x, y, w, h);
+      ctx.strokeStyle = col;
+      ctx.globalAlpha = 0.42;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 3]);
+      ctx.strokeRect(x, y, w, h);
+
+      // Crisp corner brackets
+      ctx.globalAlpha = 0.95;
+      ctx.setLineDash([]);
+      ctx.lineWidth = 2;
+      const leg = Math.max(6, Math.min(14, Math.min(w, h) * 0.25));
+      ctx.beginPath();
+      ctx.moveTo(x, y + leg); ctx.lineTo(x, y); ctx.lineTo(x + leg, y);
+      ctx.moveTo(x + w - leg, y); ctx.lineTo(x + w, y); ctx.lineTo(x + w, y + leg);
+      ctx.moveTo(x, y + h - leg); ctx.lineTo(x, y + h); ctx.lineTo(x + leg, y + h);
+      ctx.moveTo(x + w - leg, y + h); ctx.lineTo(x + w, y + h); ctx.lineTo(x + w, y + h - leg);
+      ctx.stroke();
+
+      // Center target dot
+      ctx.beginPath();
+      ctx.arc(x + w / 2, y + h / 2, 2.2, 0, Math.PI * 2);
+      ctx.fillStyle = col;
+      ctx.fill();
+
+      // Compact non-overlapping metric pill
+      let tag = String(d.label || "object");
+      if (d.median_m !== null && d.median_m !== undefined) {
+        tag += " · " + Number(d.median_m).toFixed(2) + "m";
+        if (Array.isArray(d.size_m) && d.size_m.length === 2) {
+          tag += " · " + Math.round(d.size_m[0] * 100) + "x" + Math.round(d.size_m[1] * 100) + "cm";
+        }
+      } else if (d.confidence) {
+        tag += " · " + Math.round(d.confidence * 100) + "%";
+      }
+      const pad = 3;
+      const tw = ctx.measureText(tag).width + pad * 2;
+      const th = 14;
+      const pos = placeLabelRect(placed, rect, x, y - th - 2, tw, th, 2);
+      ctx.fillStyle = "rgba(11,11,14,0.82)";
+      ctx.fillRect(pos.x, pos.y, tw, th);
+      ctx.fillStyle = col;
+      ctx.fillText(tag, pos.x + pad, pos.y + 2);
+    }
+    ctx.restore();
+  }
+
   function drawMarksOn(ctx, rect, marks, opts) {
     const o = opts || {};
     const scale = o.scale || 1;
+    const placed = Array.isArray(o.placed) ? o.placed : [];
     ctx.save();
     ctx.lineJoin = "round";
     ctx.font = "600 " + Math.round(11 * scale) + "px " + (o.font || "system-ui, sans-serif");
@@ -8081,14 +8711,13 @@
       const pad = 3 * scale;
       const tw = ctx.measureText(tag).width + pad * 2;
       const th = 15 * scale;
-      let tx = m.kind === "box" ? x : x + 8 * scale;
-      let ty = m.kind === "box" ? y - th - 2 * scale : y - th / 2;
-      if (ty < rect.y) ty = m.kind === "box" ? y + 2 * scale : rect.y;
-      if (tx + tw > rect.x + rect.w) tx = Math.max(rect.x, rect.x + rect.w - tw);
-      ctx.fillStyle = "rgba(11,11,14,0.86)";
-      ctx.fillRect(tx, ty, tw, th);
+      const rawTx = m.kind === "box" ? x : x + 8 * scale;
+      const rawTy = m.kind === "box" ? y - th - 2 * scale : y - th / 2;
+      const pos = placeLabelRect(placed, rect, rawTx, rawTy, tw, th, 2 * scale);
+      ctx.fillStyle = "rgba(11,11,14,0.88)";
+      ctx.fillRect(pos.x, pos.y, tw, th);
       ctx.fillStyle = col;
-      ctx.fillText(tag, tx + pad, ty + 2 * scale);
+      ctx.fillText(tag, pos.x + pad, pos.y + 2 * scale);
     }
     ctx.restore();
   }
@@ -8111,13 +8740,22 @@
     ctx.clearRect(0, 0, vw, vh);
     const rect = sceneImageRect();
     if (!rect) return;
+    const placed = [];
+    const dets = state.camera.showDetect ? activeDetections() : [];
+    const metrics = activeSceneMetrics();
+    if (state.camera.showHud) {
+      drawCameraHud(ctx, rect, metrics, dets.length);
+    }
+    if (dets.length) {
+      drawDetectionsOn(ctx, rect, dets, placed);
+    }
     const marks = scene.marks.slice();
     if (scene.pending) marks.push(Object.assign({ label: scene.pending.label || "new mark", role: "", source: "operator" }, scene.pending));
     if (scene.drag && scene.drag.cur) {
       const d = normDragBox(scene.drag);
       marks.push({ kind: "box", x: d.x, y: d.y, w: d.w, h: d.h, label: "", role: "", source: "operator" });
     }
-    drawMarksOn(ctx, rect, marks, { font: cssVar("--font-sans", "system-ui, sans-serif") });
+    drawMarksOn(ctx, rect, marks, { font: cssVar("--font-sans", "system-ui, sans-serif"), placed });
   }
 
   function normDragBox(drag) {
@@ -8255,6 +8893,8 @@
       scene.frozenSource = state.camera.cameraSource || "usb-webcam";
       scene.frozenSnapshot = scene.frozenSource === "oakd-lite" ? state.camera.snapshot : null;
       scene.frozenDepthUri = scene.frozenSource === "oakd-lite" ? state.camera.depthVisUri : null;
+      scene.frozenDetections = (scene.frozenSource === "oakd-lite" ? state.camera.detections : state.camera.usbDetections).slice();
+      scene.frozenSceneMetrics = scene.frozenSource === "oakd-lite" ? state.camera.sceneMetrics : state.camera.usbMetrics;
       // Keep the depth that matches this frozen picture so marks measure against it.
       if (scene.frozenSnapshot) {
         bridge.callTool("app_scene_marks", withWorkspace({ action: "pin", snapshot: scene.frozenSnapshot })).catch(() => {});
@@ -8266,6 +8906,8 @@
       scene.frozenSource = null;
       scene.frozenSnapshot = null;
       scene.frozenDepthUri = null;
+      scene.frozenDetections = [];
+      scene.frozenSceneMetrics = null;
     }
     renderCameraFeed();
     renderScene();
@@ -8669,6 +9311,37 @@
       state.camera.showDepth = !state.camera.showDepth;
       renderCameraFeed();
     });
+    document.getElementById("btnDetectOverlay").addEventListener("click", () => {
+      state.camera.showDetect = !state.camera.showDetect;
+      renderCameraFeed();
+      if (state.camera.showDetect && state.camera.connected) {
+        if (state.camera.cameraSource === "oakd-lite" && !scene.frozen) fetchCameraFrame(false);
+        else if (state.camera.dataUri) { usbCv.lastUri = null; runUsbVisionOnFrame(state.camera.dataUri); }
+      }
+    });
+    document.getElementById("btnHudOverlay").addEventListener("click", () => {
+      state.camera.showHud = !state.camera.showHud;
+      renderCameraFeed();
+    });
+    document.querySelectorAll("#camSourceSwitch .view-seg").forEach((b) => {
+      b.addEventListener("click", () => {
+        const nextSrc = b.getAttribute("data-cam-src") || "auto";
+        if (state.camera.preferredSource === nextSrc) return;
+        state.camera.preferredSource = nextSrc;
+        usbCv.prevLuma = null;
+        usbCv.lastUri = null;
+        if (scene.frozen) setFrozen(false);
+        renderCameraFeed();
+        fetchCameraFrame(true);
+      });
+    });
+    const detBar = document.getElementById("camDetectBar");
+    if (detBar) {
+      detBar.addEventListener("click", (ev) => {
+        const chip = ev.target.closest("[data-promote-det]");
+        if (chip) promoteDetectionToMark(chip.getAttribute("data-promote-det"));
+      });
+    }
     document.getElementById("btnMarkCancel").addEventListener("click", () => closeMarkForm());
     document.getElementById("btnMarkSave").addEventListener("click", () => saveMarkFromForm());
     ["markLabelInput", "markNoteInput"].forEach((id) => {

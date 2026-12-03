@@ -32,8 +32,9 @@ from .bounded_bridge import (
 )
 from .mechanics import EndEffectorConfig, parse_end_effectors_block
 
+MANIFEST_SIG_V2_CONTEXT = b"robot-md/manifest-signature/v2\n"
 SIG_RE = re.compile(
-    r"\n<!--\s*ROBOT-MD-SIG\s+kid=(?P<kid>\S+)\s+sig=(?P<sig>[A-Za-z0-9+/=_-]+)\s*-->\s*\Z"
+    r"\n<!--\s*ROBOT-MD-SIG\s+(?:v=(?P<v>\d+)\s+)?kid=(?P<kid>\S+)\s+sig=(?P<sig>[A-Za-z0-9+/=_-]+)\s*-->\s*\Z"
 )
 _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", re.S)
 
@@ -476,11 +477,22 @@ def verify_manifest_signature(
     if not isinstance(pub, Ed25519PublicKey):
         return SignatureCheckResult(valid=False, kid=kid, reason="public key is not Ed25519")
 
-    # Verify against canonical body (without the single newline immediately before the footer)
-    # as well as the body including that single newline (used by the JS cell-scaffolder).
+    sig_version = match.group("v") or "1"
     body_without_nl = text[: match.start()].encode("utf-8")
-    body_with_nl = text[: match.start() + 1].encode("utf-8")
-    for candidate in (body_without_nl, body_with_nl):
+    if sig_version == "2":
+        # Domain-separated v=2 manifest signature (matches robot-md-gateway manifest_provenance.py)
+        candidates: tuple[bytes, ...] = (MANIFEST_SIG_V2_CONTEXT + body_without_nl,)
+    elif sig_version == "1":
+        # Legacy v=1: verify against canonical body (without the single newline immediately before
+        # the footer) as well as the body including that single newline (used by JS cell-scaffolder).
+        body_with_nl = text[: match.start() + 1].encode("utf-8")
+        candidates = (body_without_nl, body_with_nl)
+    else:
+        return SignatureCheckResult(
+            valid=False, kid=kid, reason=f"unsupported ROBOT-MD-SIG version v={sig_version}"
+        )
+
+    for candidate in candidates:
         try:
             pub.verify(sig, candidate)
             return SignatureCheckResult(valid=True, kid=kid, reason="ok")
