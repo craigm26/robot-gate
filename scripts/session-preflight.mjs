@@ -90,7 +90,7 @@ function inspectRobotMd(filePath) {
   try {
     const content = fs.readFileSync(filePath, 'utf8');
     const idMatch = content.slice(0, 8192).match(/^\s*(?:robot_id|cell_id|name)\s*:\s*["']?([^"'\r\n]+)["']?/m);
-    const signed = /<!--\s*ROBOT-MD-SIG\s+kid=[^\s]+\s+(?:pq_kid=[0-9a-f]{8}\s+)?sig=[^\s]+\s*-->/.test(content);
+    const signed = /<!--\s*ROBOT-MD-SIG\s+(?:v=\d+\s+)?kid=[^\s]+\s+(?:pq_kid=[0-9a-f]{8}\s+)?sig=[^\s]+\s*-->/.test(content);
     return {
       present: true,
       id: idMatch ? idMatch[1].trim() : null,

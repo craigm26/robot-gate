@@ -22,7 +22,7 @@ Inspect the target robot cell workspace (using `list_dir`, `read_file`, and read
 
 1. **`ROBOT.md` & `envelope.json` Signature Verification (ML-DSA-65 + Ed25519)**
    - Read `ROBOT.md` and `.robot-gate/keys/robot_gate.pub.json`.
-   - Confirm `ROBOT.md` contains canonical cell metadata (robot ID, kinematics/DOF, joint limits, velocity/force limits, trust tier policy) and a valid `<!-- ROBOT-MD-SIG kid=... sig=... -->` footer.
+   - Confirm `ROBOT.md` contains canonical cell metadata (robot ID, kinematics/DOF, joint limits, velocity/force limits, trust tier policy) and a valid `<!-- ROBOT-MD-SIG v=3 kid=... pq_kid=... sig=pqc-hybrid-v1... -->` footer.
    - Verify the pqc-hybrid-v1 signatures (ML-DSA-65 and Ed25519; both must verify) read-only on `ROBOT.md` and `envelope.json` against `.robot-gate/keys/robot_gate.pub.json` using `robot-gate verify` (or fallback `uvx --from "robot-gate>=0.5.1" robot-gate verify`), or a read-only Node.js `crypto.verify` check.
    - Mark missing, malformed, or mismatched signatures as **FAIL**.
 

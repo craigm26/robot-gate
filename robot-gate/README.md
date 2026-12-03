@@ -43,7 +43,7 @@ In under 10 seconds, `robot-gate demo --ros2`:
 
 ## Signatures: pqc-hybrid-v1 (ML-DSA-65 + Ed25519)
 
-Every record robot-gate writes (ROBOT.md, envelope, gate receipt, change records, foreseen changes, passports, bench records, PLD evidence, hazard advisories, interop records) is signed with ML-DSA-65 (FIPS 204) and Ed25519 over the same bytes; both must verify. The value is `pqc-hybrid-v1.<ed25519>.<ml_dsa>` (base64url), with `pq_kid` next to `kid`.
+Every record robot-gate writes (ROBOT.md, envelope, gate receipt, change records, foreseen changes, passports, bench records, PLD evidence, hazard advisories, interop records) is signed with ML-DSA-65 (FIPS 204) and Ed25519 over the same bytes; both must verify. The value is `pqc-hybrid-v1.<ed25519>.<ml_dsa>` (base64url), with `pq_kid` next to `kid`. The `ROBOT.md` footer is robot-md's v=3 (`<!-- ROBOT-MD-SIG v=3 kid=... pq_kid=... sig=pqc-hybrid-v1... -->`, signed over `robot-md/manifest-signature/v2\n` + the body), the same bytes `robot-md sign-manifest` writes and robot-md-gateway verifies.
 
 ```bash
 robot-gate keys new --out .robot-gate/keys/robot_gate.key.json   # mint a hybrid key (0600)

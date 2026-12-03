@@ -124,3 +124,39 @@ test("Envelope 0.2 two-entry hybrid (Ed25519 + ML-DSA-65, Python-signed): both e
   const tampered = { ...fx.doc, robot: "other-cell" };
   assert.equal(verifyEnvelopeSignature(tampered, pub).valid, false);
 });
+
+test("ROBOT.md footers: robot-md v=3 / v=2, robot-gate v=3, legacy unversioned; no downgrade", async () => {
+  const { signRobotMdContent, verifyRobotMdSignature } = await import("../cell-scaffolder.mjs");
+  const dir = path.join(DATA, "manifest");
+  const read = (n) => fs.readFileSync(path.join(dir, n), "utf8");
+  const cases = [
+    ["robot_md_v3.ROBOT.md", "robot_md_hybrid.pub.json", PROFILE_HYBRID, "3"],
+    ["robot_gate_v3.ROBOT.md", "robot_gate_hybrid.pub.json", PROFILE_HYBRID, "3"],
+    ["robot_md_v2.ROBOT.md", "robot_md_ed25519.pub.json", PROFILE_ED25519, "2"],
+    ["legacy_unversioned.ROBOT.md", "legacy_ed25519.pub.json", PROFILE_ED25519, "legacy"],
+  ];
+  for (const [m, k, profile, version] of cases) {
+    const r = verifyRobotMdSignature(read(m), read(k));
+    assert.equal(r.valid, true, `${m}: ${r.reason}`);
+    assert.equal(r.profile, profile, m);
+    assert.equal(r.footerVersion, version, m);
+    assert.equal(verifyRobotMdSignature(read(m), read(k), { requirePq: true }).valid, profile === PROFILE_HYBRID, m);
+  }
+  // JS signs v=3 byte-compatible with robot-md: same footer shape, same pre-image.
+  const kp = generateHybridKeypair();
+  const body = read("robot_md_v3.ROBOT.md").split("\n<!-- ROBOT-MD-SIG")[0];
+  const signed = signRobotMdContent(`${body}\n\n`, kp.privateKeyJson, "js-1");
+  assert.match(signed, /\n<!-- ROBOT-MD-SIG v=3 kid=js-1 pq_kid=[0-9a-f]{8} sig=pqc-hybrid-v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+ -->\n$/);
+  assert.equal(signed.split("\n<!-- ROBOT-MD-SIG")[0], body);
+  assert.equal(verifyRobotMdSignature(signed, kp.publicKeyJson, { requirePq: true }).valid, true);
+  // Relabel v=3 as v=2, drop pq_kid, tamper the body: all rejected.
+  assert.equal(verifyRobotMdSignature(signed.replace("v=3 ", "v=2 "), kp.publicKeyJson).valid, false);
+  assert.equal(verifyRobotMdSignature(signed.replace(/ pq_kid=[0-9a-f]{8}/, ""), kp.publicKeyJson).valid, false);
+  assert.equal(verifyRobotMdSignature(signed.replace("# Test cell", "# Test celL"), kp.publicKeyJson).valid, false);
+  // Ed25519-only v=2 footer from a hybrid key: downgrade, rejected.
+  const key = loadSigningKey(kp.privateKeyJson);
+  const pre = Buffer.concat([Buffer.from("robot-md/manifest-signature/v2\n"), Buffer.from(body)]);
+  const { default: crypto } = await import("node:crypto");
+  const edOnly = crypto.sign(null, pre, key.edPriv).toString("base64");
+  assert.equal(verifyRobotMdSignature(`${body}\n<!-- ROBOT-MD-SIG v=2 kid=js-1 sig=${edOnly} -->\n`, kp.publicKeyJson).valid, false);
+});

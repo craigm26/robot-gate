@@ -19,7 +19,7 @@ You are operating with two local MCP servers configured by this extension:
 
 1. Call `get_cell_status` first to inspect existing cell files (`ROBOT.md`, `envelope.json`, `gate.yaml`, `.robot-gate/trust_ladder.json`, `.robot-gate/fault.json`) and scan local USB serial buses and cameras. Do not silently overwrite an existing signed cell.
 2. In an empty folder, call `scaffold_robot_cell` (`writeNow: false` for the visual preview card, or `writeNow: true` once confirmed) to write a signed `L0_OBSERVE` cell (ML-DSA-65 + Ed25519):
-   - `ROBOT.md` (v1.1 charter with `<!-- ROBOT-MD-SIG kid=... sig=... -->` footer)
+   - `ROBOT.md` (v1.1 charter with `<!-- ROBOT-MD-SIG v=3 kid=... pq_kid=... sig=pqc-hybrid-v1... -->` footer)
    - `envelope.json` and `.robot-gate/envelope.json` (workspace bounds and keep-out obstacles)
    - `gate.yaml` (deterministic pre-flight gate configuration)
    - `foreseen_changes.yaml` (change-management declarations)

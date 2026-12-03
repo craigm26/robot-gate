@@ -36,8 +36,20 @@ import {
 import { PROFILE_ED25519, PROFILE_HYBRID, describeProfile, generateHybridKeypair, tryLoadPublicKey } from "./pqsig.mjs";
 
 const ZERO_HASH = "0".repeat(64);
-// <!-- ROBOT-MD-SIG kid=<kid> [pq_kid=<8 hex>] sig=<pqc-hybrid-v1.<ed>.<ml> | legacy Ed25519 base64> -->
-const SIG_FOOTER_RE = /<!--\s*ROBOT-MD-SIG\s+kid=([^\s]+)\s+(?:pq_kid=([0-9a-f]{8})\s+)?sig=([^\s]+)\s*-->\s*$/;
+// ROBOT.md signature footer, byte-identical to robot-md (robot_md.manifest_sig) and
+// robot-md-gateway (manifest_provenance):
+//   <!-- ROBOT-MD-SIG v=3 kid=<kid> pq_kid=<8 hex> sig=pqc-hybrid-v1.<ed25519>.<ml-dsa> -->
+//   <!-- ROBOT-MD-SIG v=2 kid=<kid> sig=<base64> -->          (Ed25519 only, classical)
+// Both sign MANIFEST_SIG_CONTEXT + the body (content up to, not including, the newline before the
+// footer). The optional v= also matches the older unversioned footer (Ed25519 over the bare body),
+// still verified here as legacy, classical signature only.
+export const MANIFEST_SIG_CONTEXT = "robot-md/manifest-signature/v2\n";
+const SIG_FOOTER_RE =
+  /\n<!--\s*ROBOT-MD-SIG\s+(?:v=(?<v>\d+)\s+)?kid=(?<kid>\S+)(?:\s+pq_kid=(?<pqKid>[0-9a-f]{8}))?\s+sig=(?<sig>[A-Za-z0-9+/=._-]+)\s*-->\s*$/;
+
+function manifestPreimage(body) {
+  return Buffer.concat([Buffer.from(MANIFEST_SIG_CONTEXT, "utf8"), Buffer.from(body, "utf8")]);
+}
 
 // Hybrid key files written by robot-gate and this scaffolder (pqc-hybrid-v1 JSON); the legacy
 // Ed25519 PEM names are still read so older cells verify (classical signature only).
@@ -803,15 +815,16 @@ export function resolveCellPublicKeys(workspaceDir, { gateYamlText = null, kid =
   return keys;
 }
 
-/** Sign ROBOT.md (body before the footer) with the cell's hybrid key. */
+/** Sign ROBOT.md (body before the footer) with the cell's hybrid key: a v=3 footer, exactly as
+ * `robot-md sign-manifest` writes it. */
 export function signRobotMdContent(bodyWithoutFooter, privateKeyText, kid) {
-  const normalizedBody = bodyWithoutFooter.endsWith("\n")
-    ? bodyWithoutFooter
-    : `${bodyWithoutFooter}\n`;
-  const sig = signRecord(Buffer.from(normalizedBody, "utf8"), privateKeyText);
+  const body = bodyWithoutFooter.replace(/\n+$/, "");
   const pub = tryLoadPublicKey(privateKeyText);
-  const pqKid = pub && pub.pqKid ? ` pq_kid=${pub.pqKid}` : "";
-  return `${normalizedBody}<!-- ROBOT-MD-SIG kid=${kid}${pqKid} sig=${sig} -->\n`;
+  if (!pub || !pub.isHybrid || !pub.pqKid) {
+    throw new Error("ROBOT.md v=3 footers need a pqc-hybrid-v1 key (ML-DSA-65 + Ed25519)");
+  }
+  const sig = signRecord(manifestPreimage(body), privateKeyText);
+  return `${body}\n<!-- ROBOT-MD-SIG v=3 kid=${kid} pq_kid=${pub.pqKid} sig=${sig} -->\n`;
 }
 
 /** First verified result across keys, else the first failure (fail closed). */
@@ -834,26 +847,41 @@ export function verifyRobotMdSignature(robotMdText, publicKeyOrList, { requirePq
   if (!match) {
     return { hasFooter: false, signed: false, valid: false, kid: null, sig: null, sha256, profile: null };
   }
-  const kid = match[1];
-  const pqKid = match[2] || null;
-  const sig = match[3];
-  const bodyWithNl = robotMdText.slice(0, match.index);
-  // Python robot-gate / robot-md-gateway signs the body WITHOUT the trailing newline before the footer;
-  // JS cell-scaffolder signs WITH the trailing newline. Both verify strictly against the full body.
-  const bodyWithoutNl = bodyWithNl.replace(/\r?\n$/, "");
-  const payloads = [Buffer.from(bodyWithNl, "utf8")];
-  if (bodyWithoutNl !== bodyWithNl) payloads.push(Buffer.from(bodyWithoutNl, "utf8"));
-
+  const { v: version = null, kid, sig } = match.groups;
+  const pqKid = match.groups.pqKid || null;
+  const body = robotMdText.slice(0, match.index);
+  const footerVersion = version === null || version === undefined ? "legacy" : version;
   const keys = normalizePublicKeyList(publicKeyOrList);
-  const res = verifyAcrossKeys(keys, (key) => {
-    let first = null;
-    for (const p of payloads) {
-      const r = verifyRecord(p, sig, key, { requirePq, pqKid });
-      if (r.ok) return r;
-      first = first || r;
+  const isHybridSig = sig.startsWith(`${PROFILE_HYBRID}.`);
+  let res;
+  if (footerVersion === "3") {
+    res = pqKid
+      ? verifyAcrossKeys(keys, (key) => verifyRecord(manifestPreimage(body), sig, key, { alg: PROFILE_HYBRID, requirePq, pqKid }))
+      : { ok: false, profile: null, reason: "v=3 footer carries no pq_kid" };
+  } else if (footerVersion === "2") {
+    res = pqKid || isHybridSig
+      ? { ok: false, profile: null, reason: "v=2 footer carries a hybrid signature" }
+      : verifyAcrossKeys(keys, (key) => verifyRecord(manifestPreimage(body), sig, key, { alg: "ed25519", requirePq }));
+  } else if (footerVersion === "legacy") {
+    // Older unversioned footer: Ed25519 over the bare body, with or without the newline before
+    // the footer. Classical signature only; refused for hybrid keys and under requirePq.
+    if (pqKid || isHybridSig) {
+      res = { ok: false, profile: null, reason: "unversioned footer carries a hybrid signature; re-sign to v=3" };
+    } else {
+      const payloads = [Buffer.from(body, "utf8"), Buffer.from(`${body}\n`, "utf8")];
+      res = verifyAcrossKeys(keys, (key) => {
+        let first = null;
+        for (const p of payloads) {
+          const r = verifyRecord(p, sig, key, { alg: "ed25519", requirePq });
+          if (r.ok) return r;
+          first = first || r;
+        }
+        return first;
+      });
     }
-    return first;
-  });
+  } else {
+    res = { ok: false, profile: null, reason: `unknown ROBOT-MD-SIG footer version v=${version}` };
+  }
   return {
     hasFooter: true,
     signed: res.ok,
@@ -862,6 +890,7 @@ export function verifyRobotMdSignature(robotMdText, publicKeyOrList, { requirePq
     pqKid,
     sig,
     sha256,
+    footerVersion,
     profile: res.ok ? res.profile : null,
     profileLabel: res.ok ? describeProfile(res.profile) : "invalid",
     reason: res.reason,
@@ -2336,7 +2365,7 @@ export function loadCellState(workspaceDir, fallbackDataDir) {
   const footerMatch = robotMdDisk ? SIG_FOOTER_RE.exec(robotMdDisk) : null;
   const resolvedPubKeys = resolveCellPublicKeys(absDir, {
     gateYamlText: gateYamlDisk,
-    kid: footerMatch ? footerMatch[1] : null,
+    kid: footerMatch ? footerMatch.groups.kid : null,
   });
   const pubKeyPems = resolvedPubKeys.map((k) => k.pem);
   const primaryPubKeyPem = pubKeyPems[0] || null;
