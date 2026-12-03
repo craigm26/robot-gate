@@ -79,7 +79,7 @@ def test_first_record_is_baseline_and_no_change_writes_nothing(tmp_path: Path) -
     assert first.record["seq"] == 1
     assert first.record["verdict"] == "baseline"
     assert first.record["gate"]["result"] == "sim_ok"
-    assert first.record["signature"][0]["alg"] == "ed25519"
+    assert first.record["signature"][0]["alg"] == "pqc-hybrid-v1"
     assert first.record["prev_record_sha256"] == ch.GENESIS
 
     again = _record(tmp_path, cfg)

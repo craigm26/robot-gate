@@ -15,14 +15,14 @@ SO-ARM101 bring-up guide: <https://graftrobotics.ai/start/>. Interactive agent s
 
 `scripts/workbench-mcp.mjs` exposes **33 MCP tools** (**14 model + 19 app-only**, including `watch_space`) and 3 strict-CSP interactive HTML views (`io.modelcontextprotocol/ui`):
 
-- **3 Progressive Modes + 2D/3D Viewports:** Switch between **Guided** (plain-English beginner goals), **Operator** (focused swept-path cockpit + compact drawers), and **Engineer** (bounds editor, Ed25519 charter, SHA-256 receipts, compliance, full servo telemetry) across **2D Ortho** and **3D World Mesh**.
+- **3 Progressive Modes + 2D/3D Viewports:** Switch between **Guided** (plain-English beginner goals), **Operator** (focused swept-path cockpit + compact drawers), and **Engineer** (bounds editor, ML-DSA-65 + Ed25519 charter, SHA-256 receipts, compliance, full servo telemetry) across **2D Ortho** and **3D World Mesh**.
 - **Active iPhone Pro LiDAR & Side Cam (`:8788`/`:8789`, `graft.lidar_sensor/0.1`):** Streams RGB + ToF depth + 6-DoF ARKit stand pose via `GraftEyeKit` / Safari for side-profile marks, 2-point metric gap measurement, and `[iPHONE]`/`[LiDAR]` Watch Space participation (`0 PL/SIL` visual/depth reference only).
 - **Live STS3215 Servo Load & Contact-Resistance Sensing:** Surfaces per-servo load %, following error, and contact/grasp resistance heuristics in Workbench and MCP telemetry (**0 PL/SIL** software sensing; never replaces hardware torque limits or a physical E-stop).
 - **Single-Bus-Owner Composition (Strictly Opt-In):** `robot-gate` (`:8785`) always owns physical servo actuation. When Google's `robotics` plugin or MuJoCo Studio is present, Graft reuses it strictly for perception, calibration, planning, and simulation rehearsal via `.robot-gate/sim_handoff.json`.
 
 ## Open-Source Stack (Offline Core + Strictly Opt-In Layers)
 
-Every cell starts offline in read-only **`L0_OBSERVE`** mode on the open-source core (**`bounded-embodiment`** Envelope 0.2 + RFC 8785 JCS + Ed25519, **`ROBOT.md/1.1`**, **`graft-core`**, **`graft-verify`**) with local keys and zero forced network calls. Higher-level layers (**`robot-md-gateway`**, **`robot-md`**, **`RCAN`**, **`RRF`**, **`castor-hal`**) default to `enabled: false` in `gate.yaml` and are strictly opt-in.
+Every cell starts offline in read-only **`L0_OBSERVE`** mode on the open-source core (**`bounded-embodiment`** Envelope 0.2 + RFC 8785 JCS + `pqc-hybrid-v1` (ML-DSA-65 + Ed25519), **`ROBOT.md/1.1`**, **`graft-core`**, **`graft-verify`**) with local keys and zero forced network calls. Higher-level layers (**`robot-md-gateway`**, **`robot-md`**, **`RCAN`**, **`RRF`**, **`castor-hal`**) default to `enabled: false` in `gate.yaml` and are strictly opt-in.
 
 ```bash
 robot-gate stack --dir .                 # Inspect active core + opt-in status offline
@@ -40,7 +40,7 @@ Full two-layer architecture and `gate.yaml` schema: [docs/OPEN_SOURCE_STACK.md](
 uvx robot-gate bench --open
 ```
 
-Runs a zero-hardware 6-move desk-arm demo (4 allowed, 2 denied for workspace/keep-out breaches), records connected cameras, and signs one Ed25519 `bench-record.json` verifiable offline via `robot-gate bench --verify <folder>`.
+Runs a zero-hardware 6-move desk-arm demo (4 allowed, 2 denied for workspace/keep-out breaches), records connected cameras, and signs one `bench-record.json` with ML-DSA-65 (FIPS 204) and Ed25519 (both must verify), verifiable offline via `robot-gate bench --verify <folder>`.
 
 ![Graft Bench running the demo: four moves allowed, two denied, an iPhone recording](docs/graft-bench.png)
 

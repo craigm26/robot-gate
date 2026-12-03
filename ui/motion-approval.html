@@ -403,7 +403,7 @@
         </div>
         <div>
           <div class="eng-sec-title">
-            <span>RFC 8785 Audit Context &amp; Ed25519 Receipt</span>
+            <span>RFC 8785 Audit Context &amp; Signed Receipt (ML-DSA-65 + Ed25519)</span>
             <span class="mono" id="auditSpecTag">graft.gate_receipt/0.2</span>
           </div>
           <div class="audit-meta-row" id="auditMetaRow"></div>
@@ -706,9 +706,9 @@
       wholeArmChecked: true, safeZLiftM: hitBoxObj ? computeSafeZLift(start, target, ws, hitBoxObj) : null,
       entryPoint: hitSlab?.entry || null, exitPoint: hitSlab?.exit || null, reason,
       checkLatencyUs: isDeny ? 94 : 112, planHash, kid: "ed25519-bench-01",
-      ed25519Signature: "ed25519:" + fnvHex("sig:" + planHash, 96), tsUtc: new Date().toISOString(),
+      signatureProfile: null, signature: "preview:" + fnvHex("sig:" + planHash, 96), tsUtc: new Date().toISOString(),
       stages: [
-        { id: "charter", label: "Charter", ok: true, detail: "ROBOT.md v1.1 Ed25519 valid" },
+        { id: "charter", label: "Charter", ok: true, detail: "ROBOT.md v1.1 preview (unsigned demo)" },
         { id: "bounds", label: "Bounds", ok: boundsOk, detail: (boundsOk ? "+" : "-") + Math.round(Math.abs(wsMarginM) * 1000) + " mm workspace" },
         { id: "keep_out", label: "Keep-Out", ok: keepOutOk, detail: !keepOutOk ? (hitBoxObj.id + " -" + breachMm.toFixed(1) + " mm") : ("+" + Math.round(minKoClearM * 1000) + " mm clear") },
         { id: "vel_force", label: "Vel/Force", ok: true, detail: "0.15 m/s · 5.0 N" },
@@ -1015,7 +1015,15 @@
       checkLatencyUs: Number(raw.checkLatencyUs ?? ev.checkLatencyUs ?? ev.check_latency_us ?? receipt.checkLatencyUs ?? 108),
       planHash: raw.planHash || ev.planHash || ev.plan_hash || receipt.planHash || fnvHex(JSON.stringify({ start, target }), 64),
       kid: raw.charter?.kid || receipt.kid || ev.kid || raw.kid || "ed25519-bench-01",
-      ed25519Signature: (typeof receipt.signature === "string" ? receipt.signature : receipt.signature?.sig) || receipt.ed25519Signature || ev.ed25519Signature || ("ed25519:" + fnvHex("sig:" + (raw.planHash || ev.planHash || ""), 96)),
+      signatureProfile: (() => {
+        const sig = receipt && receipt.signature;
+        const alg = sig && typeof sig === "object" ? (sig.alg || sig.algorithm) : null;
+        const val = sig && typeof sig === "object" ? sig.sig : sig;
+        if (alg === "pqc-hybrid-v1" || (typeof val === "string" && val.indexOf("pqc-hybrid-v1.") === 0)) return "pqc-hybrid-v1";
+        if (alg === "Ed25519" || alg === "ed25519") return "ed25519";
+        return raw?.charter?.signatureProfile || null;
+      })(),
+      signature: (typeof receipt.signature === "string" ? receipt.signature : receipt.signature?.sig) || receipt.ed25519Signature || ev.ed25519Signature || ("preview:" + fnvHex("sig:" + (raw.planHash || ev.planHash || ""), 96)),
       tsUtc: raw.tsUtc || ev.tsUtc || receipt.tsUtc || new Date().toISOString(), stages: stagesOut
     };
     executionState = "idle"; executionMessage = ""; liveEstopConfirmed = false;
@@ -1350,7 +1358,9 @@
       stepCount: model.segments.length, planHash: model.planHash, clearanceMm: model.clearanceMm, breachedBox: model.breachedBox,
       collidingLink: model.collidingLink, safeZLiftM: model.safeZLiftM, allWithinSafeLimits: model.allWithinSafeLimits,
       targetJointsDeg: model.targetJointsDeg, checkLatencyUs: model.checkLatencyUs, kid: model.kid,
-      ed25519Signature: model.ed25519Signature, software_pl_sil_credit: 0
+      signatureProfile: model.signatureProfile === "pqc-hybrid-v1" ? "pqc-hybrid-v1 (ML-DSA-65 + Ed25519)" : model.signatureProfile === "ed25519" ? "ed25519 (classical signature only)" : "unsigned preview",
+      signature: (() => { const v = String(model.signature || ""); return v.length > 72 ? v.slice(0, 40) + "..." + v.slice(-16) + " (" + v.length + " chars)" : v; })(),
+      software_pl_sil_credit: 0
     }, null, 2);
   }
 

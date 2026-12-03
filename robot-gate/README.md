@@ -18,7 +18,7 @@ A web page that runs a robot, films it from every camera you connect (laptop web
 
 ![Graft Bench running the demo](https://raw.githubusercontent.com/craigm26/robot-gate/main/docs/graft-bench.png)
 
-The run folder holds `bench-record.json`: every move and verdict, every camera recording and every file the run wrote, each with its SHA-256, signed with Ed25519 over RFC 8785 canonical JSON. `robot-gate bench --verify <folder>` re-checks it offline; `--trusted-key` pins the signer. For real hardware, `--check` and `--run` wrap your scripts (`{out}` is the run folder), `--pause-service` stops a `systemd --user` unit for the run, and a typed confirmation your script asks for (`Type 'YES'`) is shown on the page and forwarded exactly as typed. Stop on the page sends Ctrl+C to your script; it is not an emergency stop.
+The run folder holds `bench-record.json`: every move and verdict, every camera recording and every file the run wrote, each with its SHA-256, signed with ML-DSA-65 (FIPS 204) and Ed25519 over RFC 8785 canonical JSON; both must verify. `robot-gate bench --verify <folder>` re-checks it offline; `--trusted-key` pins the signer. For real hardware, `--check` and `--run` wrap your scripts (`{out}` is the run folder), `--pause-service` stops a `systemd --user` unit for the run, and a typed confirmation your script asks for (`Type 'YES'`) is shown on the page and forwarded exactly as typed. Stop on the page sends Ctrl+C to your script; it is not an emergency stop.
 
 ---
 
@@ -33,7 +33,7 @@ robot-gate demo --ros2 --json
 ```
 
 In under 10 seconds, `robot-gate demo --ros2`:
-1. Scaffolds a clean UR5e workspace and signs `ROBOT.md` v1.1 + `envelope.json` with Ed25519.
+1. Scaffolds a clean UR5e workspace and signs `ROBOT.md` v1.1 + `envelope.json` with ML-DSA-65 and Ed25519 (pqc-hybrid-v1).
 2. Passes the 4-stage deterministic `robot-gate check --sim-only` gate and latches `gate_receipt.json`.
 3. Feeds a 5-command ROS 2 mock stream (`L0_OBSERVE` shadow block, nominal `PoseStamped`, spindle keep-out violation, `NaN` coordinate injection, and overspeed `Twist`) through `ROS2BoundaryGate`.
 4. Verifies the RFC 8785 / SHA-256 hash-chained `audit_log.jsonl`.
@@ -41,12 +41,25 @@ In under 10 seconds, `robot-gate demo --ros2`:
 
 ---
 
+## Signatures: pqc-hybrid-v1 (ML-DSA-65 + Ed25519)
+
+Every record robot-gate writes (ROBOT.md, envelope, gate receipt, change records, foreseen changes, passports, bench records, PLD evidence, hazard advisories, interop records) is signed with ML-DSA-65 (FIPS 204) and Ed25519 over the same bytes; both must verify. The value is `pqc-hybrid-v1.<ed25519>.<ml_dsa>` (base64url), with `pq_kid` next to `kid`.
+
+```bash
+robot-gate keys new --out .robot-gate/keys/robot_gate.key.json   # mint a hybrid key (0600)
+robot-gate keys upgrade --key .robot-gate/keys/robot_gate.key.pem   # add ML-DSA-65 to an Ed25519 key; kid is unchanged
+robot-gate keys show .robot-gate/keys/robot_gate.pub.json
+robot-gate verify --dir . --require-pq   # reject Ed25519-only (classical signature only) records
+```
+
+Older Ed25519-only records still verify and are reported as "classical signature only". If the signer's key has an ML-DSA-65 half, an Ed25519-only signature from it is rejected, so stripping the ML-DSA-65 half never turns a hybrid record into a valid older one. These signatures show a record is intact and who signed it; they carry 0 PL/SIL credit, like every other software check here.
+
 ## Architecture Highlights
 
 - **ROS 2 Pre-Flight Boundary Interceptor (`robot-gate ros2-bridge`):** Drops cleanly between AI/VLA planners (MoveIt 2, OpenVLA, Isaac ROS, custom policies) and `ros2_control` / UR RTDE / Fairino FR5 / xArm6 without replacing ROS 2. Enforces signed `ROBOT.md` + Hard Receipt Latch + Trust Ladder speed clamping (`L0_OBSERVE` = 0% shadow deny, `L1` = 30%, `L2` = 60%, `L3` = 100%) and generates drop-in `graft_ros2_gate.launch.py` & `graft_ros2_params.yaml` bundles.
 - **1-Click ISO 10218:2025 & EU 2023/1230 Compliance Pack (`robot-gate compliance-pack`):** Produces a tamper-evident `graft-compliance-pack.zip` (`compliance_manifest.json` + Warm Workshop printable `compliance_dossier.html` + SHA-256 SBOM, strictly excluding all private keys) with fail-closed offline `--verify`.
 - **Opt-In Hosted Fleet Receipt Vault (`robot-gate vault push` / `status`):** Zero phone-home when `GRAFT_VAULT_API_KEY` is unset (100% air-gap / ITAR-EAR safe). When opted in, pushes signed receipt hashes, verdicts, and drift telemetry to the Cloudflare D1 Fleet Vault (`POST /api/vault/receipts`) with 5-year active retention (+ 10-year offline-verifiable compliance archive export for EU 2023/1230 Annex IV).
-- **Rust `graft-core 0.1.0` + `graft-watchdog`:** Microsecond-scale PyO3 Rust spatial kernel (`box_signed_distance`, `check_swept_path_fast` at `1.96 µs/check`, and `316 Hz` / `3.16 ms p50` LAN 3D LiDAR point-cloud voxel-to-OBJ meshing with pure-Python fallback) paired with `bounded-embodiment` RFC 8785 JCS SHA-256 canonical hashing / Ed25519 Envelope 0.2 signing and an independent OS-level `graft-watchdog` heartbeat supervisor (`0.22 ms p50` `/stop`).
+- **Rust `graft-core 0.1.0` + `graft-watchdog`:** Microsecond-scale PyO3 Rust spatial kernel (`box_signed_distance`, `check_swept_path_fast` at `1.96 µs/check`, and `316 Hz` / `3.16 ms p50` LAN 3D LiDAR point-cloud voxel-to-OBJ meshing with pure-Python fallback) paired with `bounded-embodiment` RFC 8785 JCS SHA-256 canonical hashing / Envelope 0.2 signing (ML-DSA-65 + Ed25519) and an independent OS-level `graft-watchdog` heartbeat supervisor (`0.22 ms p50` `/stop`).
 - **6-Family Hand HAL (`mechanics.py`):** Deterministic grasp physics and interlock enforcement across `parallel_2f`, `concentric_3f`, `dexterous_5f`, `vacuum_suction`, `magnetic_atc`, and `bimanual_coordinated`.
 - **Semantic-to-Deterministic Ratchet (`semantic_guard.py`):** Monotonic 4-tier trust ladder (`L0_OBSERVE` → `L1_ATOMIC_ASSIST` → `L2_SUPERVISED_CHAIN` → `L3_AUTONOMOUS_FROZEN`) freezing 100%-verified skills into zero-LLM-jitter `skills/<name>.yaml`.
 - **Graft Cell Console (`robot-gate serve --dir ... --port 8785`):** Local-first, zero-cloud FastAPI harness + operator UI with hard receipt latch, live actuator telemetry, trust-ladder controls, software hold/release, and EV-03 offline JSON audit export.
@@ -114,7 +127,7 @@ A record lists facts. It does not decide whether a change is a substantial modif
 
 ```bash
 robot-gate foreseen init --dir ./my-cell     # a starting file built from the cell as it is now; edit it
-robot-gate foreseen sign --dir ./my-cell     # or --key integrator.key.pem --kid integrator-1
+robot-gate foreseen sign --dir ./my-cell     # or --key integrator.key.json --kid integrator-1
 robot-gate change --dir ./my-cell            # inside / review / blocked
 robot-gate change confirm 4 --by "Name" --note "why"   # or: change reject 4 --by "Name"
 robot-gate change status --dir ./my-cell     # exit 0 only if the cell may run as it is now
@@ -143,20 +156,20 @@ writes one into each evidence pack. Anyone you send it to can check it, offline,
 
 ```bash
 # Check a passport someone sent you (get the signer's public key from them separately)
-uvx robot-gate passport verify GRAFT_CELL_PASSPORT.json --key signer.pub.pem
+uvx robot-gate passport verify GRAFT_CELL_PASSPORT.json --key signer.pub.json
 
 # Or in a browser, nothing uploaded: https://graftrobotics.ai/verify/
 
 # Add a passport you made to the public log (keeps only its hash, key id, revision links and time)
-uvx robot-gate passport log GRAFT_CELL_PASSPORT.json --key signer.pub.pem
+uvx robot-gate passport log GRAFT_CELL_PASSPORT.json --key signer.pub.json
 
 # Publish your signing key on your website as an RRF RCAN key set (/.well-known/rcan-keys.json),
 # with a proof only your key can make, and add your domain to the signer directory
-uvx robot-gate passport signer-file --private-key .robot-gate/keys/robot_gate.key.pem --domain your-domain.com --org "Your Company" --out rcan-keys.json
+uvx robot-gate passport signer-file --private-key .robot-gate/keys/robot_gate.key.json --domain your-domain.com --org "Your Company" --out rcan-keys.json
 uvx robot-gate passport register-domain your-domain.com
 
 # Check a passport and see when it was first logged
-uvx robot-gate passport verify GRAFT_CELL_PASSPORT.json --key signer.pub.pem --check-log
+uvx robot-gate passport verify GRAFT_CELL_PASSPORT.json --key signer.pub.json --check-log
 # Or without --key: --check-log takes the key from the signer directory and names the website
 
 # Compare your cell with the list of failure modes we have reproduced (offline)
@@ -233,4 +246,4 @@ PYTHONDONTWRITEBYTECODE=1 uv run --no-sync pytest -q
 cargo test --manifest-path ../graft-core/Cargo.toml
 ```
 
-Covers Ed25519 manifest provenance, Rust `graft-core 0.1.0` swept-path & voxel meshing + `bounded-embodiment` RFC 8785 JCS hashing, ROS 2 `ROS2BoundaryGate` / `ROS2GateNode` interception & launch bundles, ISO 10218:2025 & EU 2023/1230 compliance pack generation & fail-closed offline verification, opt-in Hosted Fleet Receipt Vault sync, 6-family Hand HAL physics & ATC spindle interlocks, Semantic-to-Deterministic Ratchet monotonicity, hard receipt latch enforcement, Cell Console APIs, `robot-gate demo --ros2`, `robot-gate onboard`, `robot-gate install-systemd`, `robot-gate set`, `robot-gate plan`, and end-to-end CLI workflows.
+Covers signed manifest provenance (ML-DSA-65 + Ed25519), Rust `graft-core 0.1.0` swept-path & voxel meshing + `bounded-embodiment` RFC 8785 JCS hashing, ROS 2 `ROS2BoundaryGate` / `ROS2GateNode` interception & launch bundles, ISO 10218:2025 & EU 2023/1230 compliance pack generation & fail-closed offline verification, opt-in Hosted Fleet Receipt Vault sync, 6-family Hand HAL physics & ATC spindle interlocks, Semantic-to-Deterministic Ratchet monotonicity, hard receipt latch enforcement, Cell Console APIs, `robot-gate demo --ros2`, `robot-gate onboard`, `robot-gate install-systemd`, `robot-gate set`, `robot-gate plan`, and end-to-end CLI workflows.

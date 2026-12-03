@@ -2,7 +2,7 @@
 
 Delegates all 4 core RRF Bounded Embodiment primitives directly to the public package:
   1. Canonical JSON (RFC 8785 JCS): `bounded_embodiment.canonical.{canonicalize, sha256_jcs}`
-  2. Ed25519 Envelope Signing & Keyring Verification: `bounded_embodiment.signing.{sign, verify, key_entry, keyring_from_entries, thumbprint}`
+  2. Envelope Signing (pqc-hybrid-v1: ML-DSA-65 + Ed25519) & Keyring Verification: `bounded_embodiment.signing.{sign, verify, key_entry, keyring_from_entries, thumbprint}`
   3. Hostile Command Generator: `bounded_embodiment.commandspace.load_command_space` + `bounded_embodiment.generator.{hostile_stream, stream_sha256}`
   4. Report Verifier: `bounded_embodiment.report.verify` + `bounded_embodiment.envelope.{load, geometry.box_signed_distance}`
 """
@@ -34,17 +34,11 @@ from bounded_embodiment.generator import (
 )
 from bounded_embodiment.report import verify as _be_verify_report
 from bounded_embodiment.signing import (
-    key_entry as _be_key_entry,
     keyring_from_entries as _be_keyring_from_entries,
-    sign as _be_sign,
     thumbprint as _be_thumbprint,
-    verify as _be_verify_sig,
 )
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-    Ed25519PrivateKey,
-    Ed25519PublicKey,
-)
+
+from . import pqsig
 
 try:
     import graft_core as _graft_core  # Optional PyO3 Rust hot-path accelerator
@@ -387,34 +381,20 @@ def check_swept_path_fast(
     return allowed, min_h, violator, checked, "python:bounded_embodiment"
 
 
-# --------------------------------------------------------------------------- 3. Envelope 0.2 + Ed25519 Signing
+# --------------------------------------------------------------------------- 3. Envelope 0.2 + pqc-hybrid-v1 signing
 def private_pem_to_jwk(private_key_path: Path) -> dict[str, str]:
-    """Convert an Ed25519 PKCS8 PEM private key into an RFC 8037 OKP JWK for `bounded_embodiment.signing`."""
-    priv = serialization.load_pem_private_key(private_key_path.read_bytes(), password=None)
-    if not isinstance(priv, Ed25519PrivateKey):
-        raise ValueError("Key must be Ed25519")
-    d_raw = priv.private_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PrivateFormat.Raw,
-        encryption_algorithm=serialization.NoEncryption(),
-    )
-    x_raw = priv.public_key().public_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PublicFormat.Raw,
-    )
-    return {"kty": "OKP", "crv": "Ed25519", "x": _b64url(x_raw), "d": _b64url(d_raw)}
+    """The Ed25519 half of a signing key (hybrid JSON key file or legacy PEM) as an RFC 8037 OKP JWK
+    with ``d``. Hybrid keys also carry ``pq_kid`` and ``pqc_public_key``. Name kept for callers."""
+    key = pqsig.load_signing_key(private_key_path)
+    jwk = key.public.okp_jwk()
+    jwk["d"] = _b64url(key.ed25519_raw_secret())
+    return jwk
 
 
 def public_pem_to_jwk(public_key_path: Path) -> dict[str, str]:
-    """Convert an Ed25519 SPKI PEM public key into an RFC 8037 OKP JWK."""
-    pub = serialization.load_pem_public_key(public_key_path.read_bytes())
-    if not isinstance(pub, Ed25519PublicKey):
-        raise ValueError("Public key must be Ed25519")
-    x_raw = pub.public_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PublicFormat.Raw,
-    )
-    return {"kty": "OKP", "crv": "Ed25519", "x": _b64url(x_raw)}
+    """A public key (hybrid JSON key file or Ed25519 PEM) as an OKP JWK. Hybrid keys carry
+    ``pq_kid`` and ``pqc_public_key`` (RCAN field, base64url ML-DSA-65 key). Name kept for callers."""
+    return pqsig.load_public_keys(public_key_path).okp_jwk()
 
 
 def keyring_from_public_pem(
@@ -423,10 +403,13 @@ def keyring_from_public_pem(
     lab: str = "graft-local",
     contact: str = "ops@graftrobotics.ai",
 ) -> dict[str, dict[str, Any]]:
-    pub_jwk = public_pem_to_jwk(public_key_path)
-    today = time.strftime("%Y-%m-%d", time.gmtime())
-    entry = _be_key_entry(pub_jwk, lab=lab, contact=contact, added=today)
-    return _be_keyring_from_entries([entry])
+    """``{kid: OKP JWK}`` for one public key file (Ed25519 kid = RFC 7638 thumbprint).
+
+    The JWK carries the ML-DSA-65 half for hybrid keys, so `pqsig.verify_doc` enforces the
+    no-downgrade rule. bounded-embodiment's own verifier only reads the Ed25519 members.
+    """
+    jwk = public_pem_to_jwk(public_key_path)
+    return {pqsig.jwk_thumbprint(jwk["x"]): jwk}
 
 
 def build_envelope_doc(
@@ -513,22 +496,26 @@ def build_envelope_doc(
 
 
 def sign_envelope_doc(doc: dict[str, Any], private_key_path: Path) -> tuple[dict[str, Any], str]:
-    """Sign an Envelope 0.2 document with `bounded_embodiment.signing.sign` (Ed25519 over RFC 8785 JCS)."""
-    priv_jwk = private_pem_to_jwk(private_key_path)
-    pub_jwk = {"kty": "OKP", "crv": "Ed25519", "x": priv_jwk["x"]}
-    signed = _be_sign(doc, priv_jwk)
-    return signed, _be_thumbprint(pub_jwk)
+    """Sign an Envelope 0.2 document with pqc-hybrid-v1 (Ed25519 + ML-DSA-65) over RFC 8785 JCS of the
+    document without ``signature``.
+
+    The Envelope 0.2 schema allows only ``{alg, kid, sig}`` entries with base64url values, so the two
+    halves go in as bounded-embodiment's own two entries (``Ed25519`` and ``ML-DSA-65``, same bytes).
+    `verify_envelope_signature` requires both for a hybrid key."""
+    key = pqsig.load_signing_key(private_key_path)
+    return pqsig.sign_doc(doc, key, split=True)
 
 
-def verify_envelope_signature(doc: dict[str, Any], public_key_path: Path) -> tuple[bool, str]:
-    """Verify an Envelope 0.2 signature strictly against `public_key_path` via `bounded_embodiment.signing.verify`."""
+def verify_envelope_signature(
+    doc: dict[str, Any], public_key_path: Path, *, require_pq: bool = False
+) -> tuple[bool, str]:
+    """Verify an Envelope 0.2 signature list strictly against `public_key_path` (no downgrade)."""
     keyring = keyring_from_public_pem(public_key_path)
-    findings = _be_verify_sig(doc, keyring)
-    errs = _be_errors(findings)
-    if errs:
-        return False, "; ".join(f"{f.code}: {f.detail}" for f in errs)
-    kid = next(iter(keyring.keys()))
-    return True, f"ed25519-jcs-verified (kid={kid[:12]}...)"
+    res = pqsig.verify_doc(doc, keyring, require_pq=require_pq)
+    if not res.ok:
+        return False, "; ".join(res.errors)
+    kid = res.signer_kids[0]
+    return True, f"{pqsig.describe(res.profile)} jcs-verified (kid={kid[:12]}...)"
 
 
 def validate_envelope_doc(doc: dict[str, Any]) -> tuple[bool, str]:
@@ -545,12 +532,13 @@ def verify_cell_envelope_doc(
     public_key_path: Path | None = None,
     *,
     require_signature: bool = True,
+    require_pq: bool = False,
 ) -> dict[str, Any]:
     """Verify either an official bounded-embodiment Envelope 0.2 or a Graft Workbench
     `graft.envelope/0.2` document using `bounded-embodiment` JCS canonicalization,
-    Ed25519 signature verification, and `bounded_embodiment.envelope.load`.
+    pqc-hybrid-v1 signature verification (legacy Ed25519 is classical only), and
+    `bounded_embodiment.envelope.load`.
     """
-    from cryptography.exceptions import InvalidSignature
 
     errors: list[str] = []
     be_ver = bounded_embodiment_version()
@@ -578,7 +566,7 @@ def verify_cell_envelope_doc(
             if public_key_path is None or not public_key_path.exists():
                 errors.append(f"public key missing for envelope signature verification: {public_key_path}")
             else:
-                sig_ok, sig_note = verify_envelope_signature(doc, public_key_path)
+                sig_ok, sig_note = verify_envelope_signature(doc, public_key_path, require_pq=require_pq)
                 if not sig_ok:
                     errors.append(f"envelope signature invalid: {sig_note}")
         else:
@@ -656,28 +644,27 @@ def verify_cell_envelope_doc(
                     errors.append(
                         f"envelope canonical SHA-256 mismatch (expected {computed_hex[:12]}..., got {str(declared_sha)[:12]}...)"
                     )
-                try:
-                    pub = serialization.load_pem_public_key(public_key_path.read_bytes())
-                    if not isinstance(pub, Ed25519PublicKey):
-                        errors.append("public key is not Ed25519")
-                    else:
-                        raw_sig = str(sig_obj["sig"]).strip()
-                        pad = "=" * (-len(raw_sig) % 4)
-                        sig_bytes = (
-                            base64.urlsafe_b64decode(raw_sig + pad)
-                            if ("-" in raw_sig or "_" in raw_sig)
-                            else base64.b64decode(raw_sig + pad)
-                        )
-                        pub.verify(sig_bytes, canonical)
+                pub, problem = pqsig.try_load_public_keys(public_key_path)
+                if pub is None:
+                    errors.append(problem or "public key unreadable")
+                else:
+                    sig_alg = sig_obj.get("alg")
+                    res = pqsig.verify(
+                        pub,
+                        canonical,
+                        str(sig_obj["sig"]).strip(),
+                        alg=str(sig_alg) if sig_alg else None,
+                        require_pq=require_pq,
+                        pq_kid=sig_obj.get("pq_kid") if isinstance(sig_obj.get("pq_kid"), str) else None,
+                    )
+                    if res.ok:
                         sig_ok = len(errors) == 0 or not any("SHA-256" in e for e in errors)
                         kid_label = str(sig_obj.get("kid") or "unknown")[:16]
-                        sig_note = f"ed25519-jcs-verified (kid={kid_label})"
-                except InvalidSignature:
-                    errors.append("graft.envelope/0.2 Ed25519 signature invalid (tampering detected)")
-                except Exception as exc:
-                    errors.append(f"graft.envelope/0.2 signature verification error: {exc}")
+                        sig_note = f"{pqsig.describe(res.profile)} jcs-verified (kid={kid_label})"
+                    else:
+                        errors.append(f"graft.envelope/0.2 signature rejected: {res.reason}")
         elif require_signature:
-            errors.append("graft.envelope/0.2 missing required Ed25519 signature")
+            errors.append("graft.envelope/0.2 missing required signature")
         else:
             sig_ok = True
 
@@ -867,8 +854,11 @@ def verify_bounded_report_dir(
     elif public_key_path is not None:
         if public_key_path.suffix.lower() == ".json":
             raw = json.loads(public_key_path.read_text(encoding="utf-8"))
-            entries = raw.get("keys", [raw]) if isinstance(raw, dict) else list(raw)
-            keyring = _be_keyring_from_entries(entries)
+            if isinstance(raw, dict) and isinstance(raw.get("ed25519"), dict):
+                keyring = keyring_from_public_pem(public_key_path)
+            else:
+                entries = raw.get("keys", [raw]) if isinstance(raw, dict) else list(raw)
+                keyring = _be_keyring_from_entries(entries)
         else:
             keyring = keyring_from_public_pem(public_key_path)
     else:

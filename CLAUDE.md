@@ -4,7 +4,7 @@ Mandatory operating invariants for the Graft Robotics Workbench MCP Apps server 
 
 ## 1. Hard Safety Boundary & `L0_OBSERVE` Default
 
-- **0 PL/SIL Credit:** Every software check (swept-path/whole-arm collision, joint safe stops, Ed25519 `ROBOT.md`/`envelope.json` signatures, hooks, scene marks, OAK-D/iPhone LiDAR depth, STS3215 servo load sensing, simulation rollouts, and `software_hold`) provides **0 PL/SIL** functional-safety credit and never replaces a hardware safety controller, physical guarding, risk assessment, or a hardwired **ISO 13850** E-stop within reach.
+- **0 PL/SIL Credit:** Every software check (swept-path/whole-arm collision, joint safe stops, ML-DSA-65 + Ed25519 `ROBOT.md`/`envelope.json` signatures, hooks, scene marks, OAK-D/iPhone LiDAR depth, STS3215 servo load sensing, simulation rollouts, and `software_hold`) provides **0 PL/SIL** functional-safety credit and never replaces a hardware safety controller, physical guarding, risk assessment, or a hardwired **ISO 13850** E-stop within reach.
 - **Factual Records Only:** Compliance checks and exported bundles state verifiable facts; manufacturers and integrators make all conformity and modification determinations.
 - **Read-Only `L0_OBSERVE` Default:** Every session and newly scaffolded cell starts in `L0_OBSERVE` (motors locked). Explain `L0_OBSERVE` plainly to newcomers. Never arm hardware, escalate trust tiers (`L1_ATOMIC+`), or execute motion without explicit human confirmation, clear workspace line-of-sight, and a verified hardwired **ISO 13850** E-stop.
 
@@ -12,7 +12,7 @@ Mandatory operating invariants for the Graft Robotics Workbench MCP Apps server 
 
 Beginners never write IK or raw joint/XYZ coordinates. Follow this loop for every motion request:
 
-1. Call `get_cell_status` to inspect trust tier, Ed25519 `ROBOT.md` signature validity, Stage 1-4 receipt latch, SPOC state, `kinematics` (`armLinks3D`, `jointLimitsDeg`, `jointHeadroom`, `gripperPct`), `cameras` (`wrist`, `overhead`, `side`), `iphoneParticipant`, `servoTelemetry`, passive `roboticsEcosystem`, `.robot-gate/fault.json`, and `software_hold`.
+1. Call `get_cell_status` to inspect trust tier, `ROBOT.md` signature validity (`pqc-hybrid-v1`: ML-DSA-65 + Ed25519), Stage 1-4 receipt latch, SPOC state, `kinematics` (`armLinks3D`, `jointLimitsDeg`, `jointHeadroom`, `gripperPct`), `cameras` (`wrist`, `overhead`, `side`), `iphoneParticipant`, `servoTelemetry`, passive `roboticsEcosystem`, `.robot-gate/fault.json`, and `software_hold`.
 2. For physical tabletop goals, call `get_scene_marks` (`captureCamera: "both" | "all"`, `includeDepth`, `includeSideDepth`, `measureSideGap`, `includeServos`) and label targets via `annotate_scene`.
 3. Call `propose_motion` (zero actuation) with the cleanest input: `target_mark` + `action` (`hover` | `pick` | `place` | `inspect`, optional `approach_m`/`gripper_pct`), `relative_m: [dx, dy, dz]`, `pose` (`home` | `ready` | `inspect_mat` | `retract`), `joints_deg` / `joint_deltas_deg` / `gripper_pct` (3D FK + 5-stage Envelope 0.2 + physical stops, e.g. SO-ARM101 `wrist_flex <= +23.5 deg`), `target_m`, `steps`, or `demoMove`.
 4. Summarize the Motion Approval card in 2-4 plain-English lines (verdict, clearance mm, joint headroom, colliding link or `safeZLiftM`). On `DENY`, stop and revise; never bypass the gate.
@@ -27,7 +27,7 @@ Beginners never write IK or raw joint/XYZ coordinates. Follow this loop for ever
 
 ## 4. Cryptographic `ROBOT.md` Integrity & Audit Chain
 
-- Never hand-edit `ROBOT.md` or `envelope.json` without immediately re-signing with Ed25519. Prefer `open_workbench(tab="bounds")` (Tighten vs Widen diffs, auto-demotes to `L0_OBSERVE` on widen, auto-re-signs); after approved CLI edits run `robot-gate sign` (`uvx --from "robot-gate>=0.5.3" robot-gate sign`).
+- Never hand-edit `ROBOT.md` or `envelope.json` without immediately re-signing (`pqc-hybrid-v1`: ML-DSA-65 + Ed25519). Prefer `open_workbench(tab="bounds")` (Tighten vs Widen diffs, auto-demotes to `L0_OBSERVE` on widen, auto-re-signs); after approved CLI edits run `robot-gate sign` (`uvx --from "robot-gate>=0.5.3" robot-gate sign`).
 - Missing or invalid signatures hard-block actuation. Signed receipts live at `.robot-gate/gate_receipt.json` and the SHA-256 hash-chained ledger at `.robot-gate/audit_log.jsonl`.
 
 ## 5. MCP Surface Map (33 Tools, 3 Modes, Active Sensors)
@@ -42,5 +42,5 @@ Beginners never write IK or raw joint/XYZ coordinates. Follow this loop for ever
 
 ## 6. Offline Spec Core, Strictly Opt-In Stack & Local Services
 
-- **Offline Core Active:** `bounded-embodiment` (`graft.envelope/0.2`, RFC 8785 JCS, Ed25519), `ROBOT.md/1.1`, `graft-core`, `graft-verify`. Optional layers (`robot-md-gateway`, `robot-md`, `RCAN`, `RRF`, `castor-hal`) default OFF (`robot-gate stack --dir . --json`). See [docs/OPEN_SOURCE_STACK.md](docs/OPEN_SOURCE_STACK.md).
+- **Offline Core Active:** `bounded-embodiment` (`graft.envelope/0.2`, RFC 8785 JCS, `pqc-hybrid-v1`: ML-DSA-65 + Ed25519), `ROBOT.md/1.1`, `graft-core`, `graft-verify`. Optional layers (`robot-md-gateway`, `robot-md`, `RCAN`, `RRF`, `castor-hal`) default OFF (`robot-gate stack --dir . --json`). See [docs/OPEN_SOURCE_STACK.md](docs/OPEN_SOURCE_STACK.md).
 - **Local Loopback Services:** cell bridge `:8785` (`uvx --from "robot-gate>=0.5.3" robot-gate serve --host 127.0.0.1 --port 8785`), optional OAK-D depth `:8787` (`sidecars/oakd-depth/oakd_depth.py`), optional iPhone LiDAR bridge `:8788`/`:8789` (`node scripts/lidar-sensor-bridge.mjs`), opt-in gateway `:8080` (`./gateway/start-gateway.sh`), optional Python MCP (`uvx --from "robot-gate>=0.5.3" robot-gate mcp --dir .`), bench viewer (`robot-gate bench --open --lan`). Client setup: [docs/CLAUDE_DESKTOP.md](docs/CLAUDE_DESKTOP.md).

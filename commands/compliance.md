@@ -8,7 +8,7 @@ argument-hint: "[summary | annex-m <region> <force_n> | export <bundle> | check 
 Arguments: `$ARGUMENTS`
 
 - **Boundary (`0 PL/SIL`):** Every check and exported bundle provides **0 PL/SIL** credit and never replaces a hardwired **ISO 13850** E-stop, hardware safety controller, or ISO 12100 risk assessment. Records state verifiable facts; manufacturers and integrators make all conformity determinations.
-- **1. Inspect cell:** Call `get_cell_status` to confirm cell path, Ed25519 `ROBOT.md` signature, SHA-256 audit chain, Stage 1-4 latch, and SPOC state.
+- **1. Inspect cell:** Call `get_cell_status` to confirm cell path, `ROBOT.md` signature (`pqc-hybrid-v1`: ML-DSA-65 + Ed25519), SHA-256 audit chain, Stage 1-4 latch, and SPOC state.
 - **2. Dispatch check or export:**
   - `summary` (default) or named check (`boundary`, `change_status`, `spoc_status`, `cra_hardening`, `verify_audit`, `registry_check`, `passport_verify`, `sensor_fabric`, `interop_lease`): call `run_compliance_check(check=...)`.
   - Contact limit: call `check_annex_m_contact(body_region, force_n, pressure_n_cm2, transient)` across the 29 ISO 10218-2:2025 Annex M regions (transient contact on `skull_forehead`, `face`, `neck_larynx` fails closed).

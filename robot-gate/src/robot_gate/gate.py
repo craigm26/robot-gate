@@ -1,7 +1,7 @@
 """4-Stage Deterministic "0 Wrong Moves" Pre-Flight & Change Regression Gate.
 
 Stages:
-  1. manifest_provenance : Loads ROBOT.md, validates geometry/policy, verifies Ed25519 signature (if required/present).
+  1. manifest_provenance : Loads ROBOT.md, validates geometry/policy, verifies the pqc-hybrid-v1 signature (Ed25519 + ML-DSA-65) if required/present.
   2. hardware_drift      : Compares live/current telemetry snapshot against baseline hardware_profile.json.
   3. regression_suite    : Evaluates nominal skill waypoints (must 100% ALLOW) & adversarial probes (must 100% DENY);
                            if `mujoco` is installed and an MJCF path is configured, also executes a real forward-physics step!
@@ -21,14 +21,8 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-    Ed25519PrivateKey,
-    Ed25519PublicKey,
-)
 
-from . import SAFETY_BOUNDARY_STATEMENT, __version__
+from . import SAFETY_BOUNDARY_STATEMENT, __version__, pqsig
 from .audit import append_audit_record, verify_audit_chain
 from .bounded_bridge import (
     bounded_embodiment_version,
@@ -64,8 +58,8 @@ class GateConfig:
     hardware_profile_path: str = "hardware_profile.json"
     receipt_path: str = ".robot-gate/gate_receipt.json"
     audit_path: str = ".robot-gate/audit_log.jsonl"
-    public_key_path: str | None = ".robot-gate/keys/robot_gate.pub.pem"
-    private_key_path: str | None = ".robot-gate/keys/robot_gate.key.pem"
+    public_key_path: str | None = ".robot-gate/keys/robot_gate.pub.json"
+    private_key_path: str | None = ".robot-gate/keys/robot_gate.key.json"
     signing_kid: str = "local-dev-1"
     require_signed_manifest: bool = True
     receipt_ttl_s: int = 3600
@@ -154,6 +148,9 @@ class GateReceipt:
     safety_boundary: str = SAFETY_BOUNDARY_STATEMENT
     signature_alg: str = "sha256"
     signature_b64: str | None = None
+    # pq_kid of the ML-DSA-65 half (pqc-hybrid-v1 receipts); outside the signed body, checked
+    # against the verifying key.
+    signature_pq_kid: str | None = None
 
     def stage_status(self, name: str) -> str:
         for s in self.stages:
@@ -190,6 +187,8 @@ class GateReceipt:
     def to_dict(self) -> dict[str, Any]:
         d = self.body_dict()
         d["signature_b64"] = self.signature_b64
+        if self.signature_pq_kid:
+            d["signature_pq_kid"] = self.signature_pq_kid
         return d
 
     def save(self, path: Path) -> None:
@@ -224,7 +223,27 @@ class GateReceipt:
             safety_boundary=str(raw.get("safety_boundary", SAFETY_BOUNDARY_STATEMENT)),
             signature_alg=str(raw.get("signature_alg", "sha256")),
             signature_b64=raw.get("signature_b64"),
+            signature_pq_kid=raw.get("signature_pq_kid"),
         )
+
+
+def resolve_key_file(path: Path | None) -> Path | None:
+    """Return ``path``, or its legacy/new sibling when only that exists.
+
+    Cells made before pqc-hybrid-v1 keep `robot_gate.key.pem` / `robot_gate.pub.pem`; new cells
+    get `.json` key files. A missing default must never silently drop signing, so the other
+    name is tried (a legacy PEM private key then fails loudly at signing time).
+    """
+    if path is None or path.exists():
+        return path
+    name = path.name
+    swaps = {".key.json": ".key.pem", ".pub.json": ".pub.pem", ".key.pem": ".key.json", ".pub.pem": ".pub.json"}
+    for old, new in swaps.items():
+        if name.endswith(old):
+            alt = path.with_name(name[: -len(old)] + new)
+            if alt.exists():
+                return alt
+    return path
 
 
 def _resolve_signing_key_path(root: Path, configured_path: str | None) -> tuple[Path | None, str]:
@@ -233,7 +252,7 @@ def _resolve_signing_key_path(root: Path, configured_path: str | None) -> tuple[
     if env_key:
         return Path(env_key).expanduser().resolve(), "env:GRAFT_SIGNING_KEY_PATH"
     if configured_path:
-        return root / configured_path, "workspace_config"
+        return resolve_key_file(root / configured_path), "workspace_config"
     return None, "none"
 
 
@@ -242,49 +261,67 @@ def _canonical_receipt_bytes(body: dict[str, Any]) -> bytes:
 
 
 def sign_receipt(receipt: GateReceipt, private_key_path: Path | None) -> GateReceipt:
+    """Sign a receipt with pqc-hybrid-v1 (Ed25519 + ML-DSA-65) when a key exists.
+
+    The slot and signing input are unchanged: `signature_alg` is part of the canonical body and
+    `signature_b64` carries the combined `pqc-hybrid-v1.<ed25519>.<ml_dsa>` string. With no key the
+    receipt carries a bare SHA-256 digest (integrity only, not a signature).
+    """
     if private_key_path is None:
         env_key = (os.environ.get("GRAFT_SIGNING_KEY_PATH") or "").strip()
         if env_key:
             private_key_path = Path(env_key).expanduser().resolve()
     if private_key_path is not None and private_key_path.exists():
-        priv = serialization.load_pem_private_key(private_key_path.read_bytes(), password=None)
-        if not isinstance(priv, Ed25519PrivateKey):
-            raise ValueError("Receipt signing key must be Ed25519")
-        body = {**receipt.body_dict(), "signature_alg": "ed25519"}
-        sig_b64 = base64.b64encode(priv.sign(_canonical_receipt_bytes(body))).decode("ascii")
-        return replace(receipt, signature_alg="ed25519", signature_b64=sig_b64)
+        key = pqsig.load_signing_key(private_key_path)
+        body = {**receipt.body_dict(), "signature_alg": pqsig.PROFILE_HYBRID}
+        sig_value = key.sign(_canonical_receipt_bytes(body))
+        return replace(
+            receipt,
+            signature_alg=pqsig.PROFILE_HYBRID,
+            signature_b64=sig_value,
+            signature_pq_kid=key.pq_kid,
+        )
 
     body = {**receipt.body_dict(), "signature_alg": "sha256"}
     digest_b64 = base64.b64encode(hashlib.sha256(_canonical_receipt_bytes(body)).digest()).decode("ascii")
-    return replace(receipt, signature_alg="sha256", signature_b64=digest_b64)
+    return replace(receipt, signature_alg="sha256", signature_b64=digest_b64, signature_pq_kid=None)
 
 
-def verify_receipt_signature(receipt: GateReceipt, public_key_path: Path | None) -> tuple[bool, str]:
+def verify_receipt_signature(
+    receipt: GateReceipt, public_key_path: Path | None, *, require_pq: bool = False
+) -> tuple[bool, str]:
+    """Verify a receipt. With a public key, only signed receipts are accepted (pqc-hybrid-v1, or
+    legacy Ed25519 from an Ed25519-only key, reported as classical signature only)."""
     if not receipt.signature_b64:
         return False, "receipt missing signature"
-    if public_key_path is not None and receipt.signature_alg != "ed25519":
+    signed_algs = {pqsig.PROFILE_HYBRID, *pqsig.LEGACY_ALGS}
+    if public_key_path is not None and receipt.signature_alg not in signed_algs:
         return (
             False,
-            f"signature algorithm downgrade rejected: public_key_path requires 'ed25519' (got '{receipt.signature_alg}')",
+            f"signature algorithm downgrade rejected: a public key is configured, so the receipt must be signed "
+            f"(got '{receipt.signature_alg}')",
         )
     raw_bytes = _canonical_receipt_bytes(receipt.body_dict())
-    if receipt.signature_alg == "ed25519":
+    if receipt.signature_alg in signed_algs:
+        public_key_path = resolve_key_file(public_key_path)
         if public_key_path is None or not public_key_path.exists():
-            return False, f"public key missing for ed25519 receipt verification: {public_key_path}"
-        try:
-            pub = serialization.load_pem_public_key(public_key_path.read_bytes())
-        except Exception as exc:
-            return False, f"public key unreadable for ed25519 verification: {exc}"
-        if not isinstance(pub, Ed25519PublicKey):
-            return False, "public key is not Ed25519"
-        try:
-            sig_bytes = base64.b64decode(receipt.signature_b64, validate=True)
-            pub.verify(sig_bytes, raw_bytes)
-        except (binascii.Error, ValueError):
-            return False, "ed25519 receipt signature malformed base64 (tampering detected)"
-        except InvalidSignature:
-            return False, "ed25519 receipt signature invalid (tampering detected)"
-        return True, "ok (ed25519)"
+            return False, f"public key missing for {receipt.signature_alg} receipt verification: {public_key_path}"
+        pub, problem = pqsig.try_load_public_keys(public_key_path)
+        if pub is None:
+            return False, problem or "public key unreadable"
+        res = pqsig.verify(
+            pub,
+            raw_bytes,
+            receipt.signature_b64,
+            alg=receipt.signature_alg,
+            require_pq=require_pq,
+            pq_kid=receipt.signature_pq_kid,
+        )
+        if not res.ok:
+            return False, f"receipt signature rejected: {res.reason}"
+        return True, res.reason
+    if require_pq:
+        return False, "receipt is not signed (sha256 digest only); --require-pq needs pqc-hybrid-v1"
     if receipt.signature_alg == "sha256":
         try:
             base64.b64decode(receipt.signature_b64, validate=True)
@@ -434,7 +471,7 @@ def run_gate_check(
     profile_path = root / config.hardware_profile_path
     receipt_path = root / config.receipt_path
     audit_path = root / config.audit_path
-    pub_key_path = (root / config.public_key_path) if config.public_key_path else None
+    pub_key_path = resolve_key_file(root / config.public_key_path) if config.public_key_path else None
     priv_key_path, signing_key_source = _resolve_signing_key_path(root, config.private_key_path)
 
     # Compute live change fingerprint & diff against previous receipt
@@ -476,7 +513,7 @@ def run_gate_check(
         if not env_ok:
             s1_failures.append(env_note)
         else:
-            # Export & sign Envelope 0.2 via public bounded_embodiment.signing (Ed25519 over RFC 8785 JCS)
+            # Export & sign Envelope 0.2 (pqc-hybrid-v1 entry over RFC 8785 JCS, bounded-embodiment slot)
             env_out = root / ".robot-gate" / "envelope.json"
             env_out.parent.mkdir(parents=True, exist_ok=True)
             if priv_key_path is not None and priv_key_path.exists():
@@ -496,6 +533,7 @@ def run_gate_check(
             )
             s1_metrics["signature_verified_via"] = sig_res.verified_via
             s1_metrics["signature_kid"] = sig_res.kid
+            s1_metrics["signature_profile"] = sig_res.profile
             if not sig_res.valid:
                 s1_failures.append(f"manifest signature invalid: {sig_res.reason}")
         else:
@@ -811,16 +849,19 @@ def run_gate_check(
 def _resolve_verify_public_key(
     root: Path, config: GateConfig, *, kid: str | None = None
 ) -> tuple[Path | None, bool]:
-    """Resolve workspace Ed25519 public key. Returns (path, matched_configured_path)."""
-    configured_path = (root / config.public_key_path).resolve() if config.public_key_path else None
+    """Resolve workspace public key (hybrid .json or legacy Ed25519 .pem). Returns (path, matched_configured_path)."""
+    configured_raw = (root / config.public_key_path).resolve() if config.public_key_path else None
+    configured_path = resolve_key_file(configured_raw) if configured_raw is not None else None
     if configured_path is not None and configured_path.is_file():
         return configured_path, True
     candidates: list[Path] = [
+        (root / ".robot-gate" / "keys" / "robot_gate.pub.json").resolve(),
         (root / ".robot-gate" / "keys" / "robot_gate.pub.pem").resolve(),
         (root / ".robot-gate" / "keys" / "cell.pub").resolve(),
         (root / "keys" / "manifest-ed25519-public.pem").resolve(),
     ]
     if kid and all(ch.isalnum() or ch in "._-" for ch in kid):
+        candidates.append((root / "keys" / "rrf" / f"{kid}.json").resolve())
         candidates.append((root / "keys" / "rrf" / f"{kid}.pem").resolve())
     for cand in candidates:
         if cand.is_file():
@@ -831,13 +872,15 @@ def _resolve_verify_public_key(
 def verify_cell_workspace(
     workspace_root: Path,
     config: GateConfig | None = None,
+    *,
+    require_pq: bool = False,
 ) -> dict[str, Any]:
     """Offline cross-engine cryptographic and schema verification of a robot-gate cell.
 
     Verifies cells scaffolded by either Python `robot-gate` or the JS plugin
     (`scripts/cell-scaffolder.mjs`):
-      1. `ROBOT.md` (schema v1.0 / v1.1 parsing + Ed25519 signature when required/present)
-      2. `envelope.json` (RFC 8785 JCS Ed25519 signature + `bounded-embodiment` Envelope 0.2 check)
+      1. `ROBOT.md` (schema v1.0 / v1.1 parsing + pqc-hybrid-v1 signature when required/present)
+      2. `envelope.json` (RFC 8785 JCS pqc-hybrid-v1 signature + `bounded-embodiment` Envelope 0.2 check)
       3. `audit_log.jsonl` (offline SHA-256 hash chain verification)
       4. `oss_stack` offline lineage snapshot (zero network calls)
     """
@@ -887,10 +930,12 @@ def verify_cell_workspace(
                     manifest_path,
                     pub_key_path,
                     expected_kid=enforce_kid,
+                    require_pq=require_pq,
                 )
                 manifest_info["signature_valid"] = sig_res.valid
                 manifest_info["signature_verified_via"] = sig_res.verified_via
                 manifest_info["signature_reason"] = sig_res.reason
+                manifest_info["signature_profile"] = sig_res.profile
                 if not sig_res.valid:
                     errors.append(f"ROBOT.md signature invalid: {sig_res.reason}")
                 else:
@@ -930,6 +975,7 @@ def verify_cell_workspace(
                     env_doc,
                     pub_key_path,
                     require_signature=bool(cfg.require_signed_manifest),
+                    require_pq=require_pq,
                 )
                 env_res["path"] = str(env_path)
                 env_res["present"] = True

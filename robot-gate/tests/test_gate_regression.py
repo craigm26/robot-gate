@@ -45,7 +45,7 @@ def test_full_4_stage_gate_pass_and_ed25519_receipt(tmp_path: Path) -> None:
     receipt = run_gate_check(tmp_path, cfg, sim_only=True)
     assert receipt.sim_only_passed is True
     assert receipt.passed is False
-    assert receipt.signature_alg == "ed25519"
+    assert receipt.signature_alg == "pqc-hybrid-v1"
     assert len(receipt.stages) == 4
     assert receipt.stage_status("manifest_provenance") == "PASS"
     assert receipt.stage_status("hardware_drift") == "NOT_MEASURED"
@@ -144,7 +144,7 @@ def test_stage3_case_source_and_external_signing_key_env(tmp_path: Path, monkeyp
 
     monkeypatch.setenv("GRAFT_SIGNING_KEY_PATH", str(ext_priv))
     r_ext = run_gate_check(tmp_path, cfg, sim_only=True)
-    assert r_ext.signature_alg == "ed25519"
+    assert r_ext.signature_alg == "pqc-hybrid-v1"
     s1_ext = next(s for s in r_ext.stages if s.name == "manifest_provenance")
     assert s1_ext.metrics["signing_key_source"] == "env:GRAFT_SIGNING_KEY_PATH"
     ok_sig, sig_msg = verify_receipt_signature(r_ext, tmp_path / str(cfg.public_key_path))
@@ -188,7 +188,7 @@ def test_receipt_signature_downgrade_and_malformed_b64_rejected(tmp_path: Path) 
     cfg = _bootstrap_signed_workspace(tmp_path, "so-arm101")
     receipt = run_gate_check(tmp_path, cfg, sim_only=True)
     pub_key = tmp_path / cfg.public_key_path  # type: ignore[operator]
-    assert receipt.signature_alg == "ed25519"
+    assert receipt.signature_alg == "pqc-hybrid-v1"
     ok, _ = verify_receipt_signature(receipt, pub_key)
     assert ok
 
@@ -208,7 +208,7 @@ def test_receipt_signature_downgrade_and_malformed_b64_rejected(tmp_path: Path) 
     malformed = replace(receipt, signature_b64="!!!not-valid-base64!!!")
     ok_bad, msg_bad = verify_receipt_signature(malformed, pub_key)
     assert not ok_bad
-    assert "malformed base64" in msg_bad
+    assert "malformed base64" in msg_bad or "not a pqc-hybrid-v1 string" in msg_bad
 
     # Explicit unsigned mode (public_key_path=None) still verifies valid sha256 and rejects malformed b64
     ok_unsigned, _ = verify_receipt_signature(forged, None)

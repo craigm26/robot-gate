@@ -1754,7 +1754,7 @@ const HELP_COPY = {
   preflight_stages: {
     cat: 'PRE-FLIGHT GATE',
     title: '4-Stage Deterministic Pre-Flight Check',
-    body: 'Verifies 4 independent layers in under 60 seconds: (1) Ed25519 signature on ROBOT.md, (2) servo voltage/temperature/drift health against baseline, (3) Envelope 0.2 boundary & sim sanity, and (4) intact RFC 8785 audit chain.',
+    body: 'Verifies 4 independent layers in under 60 seconds: (1) signature on ROBOT.md (ML-DSA-65 + Ed25519), (2) servo voltage/temperature/drift health against baseline, (3) Envelope 0.2 boundary & sim sanity, and (4) intact RFC 8785 audit chain.',
     tip: '<strong>Change Tracking:</strong> If any file in your cell workspace changed since the last receipt, the diff line highlights exactly what was added, changed, or removed.'
   },
   servo_bus: {
@@ -1767,7 +1767,7 @@ const HELP_COPY = {
     cat: 'COMPLIANCE & PROOF',
     title: 'RFC 8785 SHA-256 Audit Chain & EV-03 Export',
     body: 'Every ALLOW, DENY, HOLD, Trust promotion, and Ratchet decision is canonicalized (RFC 8785 JCS) and SHA-256 hash-chained before dispatch. Changing even 1 byte breaks the chain immediately.',
-    tip: '<strong>Export EV-03 Bundle:</strong> Downloads a self-contained offline JSON proof packet (receipts, Envelope 0.2 geometry, public Ed25519 key, and bundle SHA-256) ready for EHS or customer sign-off.'
+    tip: '<strong>Export EV-03 Bundle:</strong> Downloads a self-contained offline JSON proof packet (receipts, Envelope 0.2 geometry, public key, and bundle SHA-256) ready for EHS or customer sign-off.'
   },
   gripper_camera: {
     cat: 'LOCAL VISION',
@@ -1824,7 +1824,7 @@ const HELP_COPY = {
     cat: 'ENVELOPE 0.3 INTEROP',
     safety: true,
     title: 'Multi-Robot Interop & Spatial Zone Leases (0 PL/SIL)',
-    body: 'Enforces Zero Implicit Trust ("Leaders Propose; Followers Gate"). Every leader IntentProposal is Ed25519-verified by the follower and produces a dual-signed CausalReceipt. Shared spatial zones use monotonic-clock TTL leases (500–5000 ms) that fail closed back to KEEP-OUT (FAIL-CLOSED) on expiry, partition, or revocation.',
+    body: 'Enforces Zero Implicit Trust ("Leaders Propose; Followers Gate"). Every leader IntentProposal signature is verified by the follower and produces a dual-signed CausalReceipt. Shared spatial zones use monotonic-clock TTL leases (500–5000 ms) that fail closed back to KEEP-OUT (FAIL-CLOSED) on expiry, partition, or revocation.',
     tip: '<strong>ISO 10218-2 / ISO 13850:</strong> Software zone leases claim 0 PL/SIL credit and must always pair with a safety-rated PLC zone interlock and hardwired E-stops.'
   },
   sensor_fabric: {
@@ -2944,7 +2944,7 @@ function renderEndEffectorsAndSensors(st) {
           hold-behavior: <b>${escHtml(ee.fail_safe_on_software_hold || 'maintain_grasp')}</b>
           ${limits.length ? ' · ' + escHtml(limits.join(' · ')) : ''}
         </div>
-        <div class="muted" style="font-size:11px">${ee.configured_in_manifest ? 'Declared in Ed25519-signed ROBOT.md v1.1' : 'Default profile derived from EmbodimentSpec'}</div>
+        <div class="muted" style="font-size:11px">${ee.configured_in_manifest ? 'Declared in signed ROBOT.md v1.1' : 'Default profile derived from EmbodimentSpec'}</div>
       </div>`;
   }).join('');
 

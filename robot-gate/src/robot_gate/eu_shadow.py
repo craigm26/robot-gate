@@ -33,6 +33,7 @@ from .eu_compliance import (
     load_hardware_safety_boundary,
 )
 from .gate import GateConfig
+from .gate import resolve_key_file as _rkf
 from .manifest import load_manifest, verify_manifest_signature
 from .spoc import check_spoc_authority
 
@@ -154,7 +155,7 @@ def _build_pre_audit_table(
         {
             "area": "Signed Cell Definition (ROBOT.md, ISO 10218-1 Cl. 5.1.16)",
             "status": "PRESENT_AND_VERIFIED" if manifest_signed else "NOT_VERIFIED",
-            "factual_observation": "Ed25519 manifest signature verified" if manifest_signed else "ROBOT.md unsigned or signature invalid",
+            "factual_observation": "manifest signature verified" if manifest_signed else "ROBOT.md unsigned or signature invalid",
         },
         {
             "area": "Tamper-Evident Audit Chain (audit_log.jsonl)",
@@ -367,7 +368,7 @@ def generate_eu_shadow_report(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     manifest_path = root / cfg.manifest_path
-    pub_path = (root / cfg.public_key_path) if cfg.public_key_path else None
+    pub_path = _rkf(root / cfg.public_key_path) if cfg.public_key_path else None
     org_name = organization or "Unspecified Organization"
     emb_name = embodiment or cfg.embodiment or "unknown"
     manifest_signed = False

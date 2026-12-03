@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 import yaml
 
+from robot_gate import pqsig
 from robot_gate.audit import sha256_canonical
 from robot_gate.bounded_bridge import build_envelope_doc, public_pem_to_jwk
 from robot_gate.compliance_pack import generate_compliance_pack, verify_compliance_pack
@@ -175,7 +176,7 @@ def test_single_passport_build_sign_verify_and_1byte_tamper_fails_closed(tmp_pat
     assert "BEGIN PRIVATE KEY" not in raw_json
     assert '"d"' not in raw_json
     assert isinstance(signed["signature"], list) and len(signed["signature"]) == 1
-    assert signed["signature"][0]["alg"] == "Ed25519"
+    assert signed["signature"][0]["alg"] == "pqc-hybrid-v1"
     kid = signed["signature"][0]["kid"]
 
     # Verify with Path, {kid: jwk}, {friendly: pem}, and single JWK
@@ -190,7 +191,7 @@ def test_single_passport_build_sign_verify_and_1byte_tamper_fails_closed(tmp_pat
     # Wrong public key -> fail closed
     wrong_res = verify_cell_passport(signed, wrong_pub)
     assert wrong_res["valid"] is False
-    assert any("Ed25519 signature verification failed" in e for e in wrong_res["errors"])
+    assert any("signature verification failed" in e for e in wrong_res["errors"])
 
     # 1-byte tamper in organization -> BOTH passport_sha256 and Ed25519 signature fail closed
     tampered_org = copy.deepcopy(signed)
@@ -198,7 +199,7 @@ def test_single_passport_build_sign_verify_and_1byte_tamper_fails_closed(tmp_pat
     res_org = verify_cell_passport(tampered_org, pub)
     assert res_org["valid"] is False
     assert any("passport_sha256 mismatch" in e for e in res_org["errors"])
-    assert any("Ed25519 signature verification failed" in e for e in res_org["errors"])
+    assert any("signature verification failed" in e for e in res_org["errors"])
 
     # Tamper + attacker recomputes passport_sha256 without private key -> Ed25519 fails closed
     tampered_rehash = copy.deepcopy(signed)
@@ -206,7 +207,7 @@ def test_single_passport_build_sign_verify_and_1byte_tamper_fails_closed(tmp_pat
     tampered_rehash["passport_sha256"] = compute_passport_sha256(tampered_rehash)
     res_rehash = verify_cell_passport(tampered_rehash, pub)
     assert res_rehash["valid"] is False
-    assert any("Ed25519 signature verification failed" in e for e in res_rehash["errors"])
+    assert any("signature verification failed" in e for e in res_rehash["errors"])
 
     # 1-byte tamper inside signature string -> fails closed
     tampered_sig = copy.deepcopy(signed)
@@ -215,7 +216,7 @@ def test_single_passport_build_sign_verify_and_1byte_tamper_fails_closed(tmp_pat
     tampered_sig["signature"][0]["sig"] = flipped_char + orig_sig[1:]
     res_sig = verify_cell_passport(tampered_sig, pub)
     assert res_sig["valid"] is False
-    assert any("Ed25519 signature verification failed" in e for e in res_sig["errors"])
+    assert any("signature verification failed" in e for e in res_sig["errors"])
 
     # Forged safety_boundary (claiming PL/SIL credit or E-stop replacement) -> fails closed
     forged_sb = copy.deepcopy(unsigned)
@@ -531,7 +532,7 @@ def test_compliance_pack_embeds_passport_auto_chains_and_fails_closed_on_tamper(
     ver_bad_b = verify_compliance_pack(tampered_zip_b)
     assert ver_bad_b.valid is False
     assert ver_bad_b.passport_verified is False
-    assert any("Ed25519 signature verification failed" in e for e in ver_bad_b.errors)
+    assert any("signature verification failed" in e for e in ver_bad_b.errors)
 
     # Tamper Test C: Stripping signature from signed passport -> fails closed
     tampered_zip_c = tmp_path / "tampered_passport_c.zip"
@@ -630,7 +631,7 @@ def test_cli_passport_log_and_check_log_against_stub_server(tmp_path: Path, caps
 
         assert main(["passport", "log", str(f), "--key", str(pub), "--api", api]) == 0
         assert "entry 7" in capsys.readouterr().out
-        assert seen["post"]["public_jwk"].keys() == {"kty", "crv", "x"}
+        assert seen["post"]["public_jwk"].keys() == {"kty", "crv", "x", "pq_kid", "pqc_public_key"}
         assert "BEGIN" not in json.dumps(seen["post"])
         saved = json.loads((tmp_path / "GRAFT_CELL_PASSPORT.log-entry.json").read_text())
         assert saved["log_index"] == 7
@@ -694,14 +695,14 @@ def test_cli_compliance_pack_integrator_flags_and_handover(tmp_path: Path, capsy
     finally:
         srv.shutdown()
     names = {p.name for p in out.iterdir()}
-    assert names == {"graft-compliance-pack.zip", "signer.pub.pem", PASSPORT_FILENAME, "GRAFT_CELL_PASSPORT.log-entry.json", VERIFY_OFFLINE_FILENAME}
+    assert names == {"graft-compliance-pack.zip", "signer.pub.json", PASSPORT_FILENAME, "GRAFT_CELL_PASSPORT.log-entry.json", VERIFY_OFFLINE_FILENAME}
     note = (out / VERIFY_OFFLINE_FILENAME).read_text()
     assert "Valley Cobot Integration, engineer Sam Ortiz, on 2026-12-01" in note and "entry 3" in note
     assert "PRIVATE KEY" not in "".join((out / n).read_text(errors="ignore") for n in names if not n.endswith(".zip"))
     assert posted["passport"]["passport_sha256"] == passport["passport_sha256"]
     assert (tmp_path / "handover.zip").is_file()
     # The handed-over files check out with the commands the note tells the customer to run.
-    assert main(["passport", "verify", str(out / PASSPORT_FILENAME), "--key", str(out / "signer.pub.pem")]) == 0
+    assert main(["passport", "verify", str(out / PASSPORT_FILENAME), "--key", str(out / "signer.pub.json")]) == 0
     assert main(["compliance-pack", "--verify", str(out / "graft-compliance-pack.zip")]) == 0
 
 
@@ -724,9 +725,15 @@ def test_signer_file_register_domain_and_verify_with_directory_key(tmp_path: Pat
     k = doc["keys"][0]
     assert k["kty"] == "OKP" and k["use"] == "sig" and k["key_ops"] == ["verify"] and k["revoked_at"] is None
     assert 0 < k["exp"] - k["iat"] <= 365 * 86400
-    raw = base64.urlsafe_b64decode(k["x"] + "=")
-    sig = base64.urlsafe_b64decode(k["domain_proof"] + "==")
-    Ed25519PublicKey.from_public_bytes(raw).verify(sig, signer_proof_message("valley-cobot.example", k["kid"]).encode())
+    assert k["domain_proof"].startswith("pqc-hybrid-v1.") and len(k["pq_kid"]) == 8
+    proof = pqsig.verify(
+        pqsig.load_public_keys(k), signer_proof_message("valley-cobot.example", k["kid"]).encode(), k["domain_proof"]
+    )
+    assert proof.ok and proof.profile == "pqc-hybrid-v1", proof.reason
+    # An Ed25519-only proof from the same (hybrid) key is a downgrade and is refused.
+    msg = signer_proof_message("valley-cobot.example", k["kid"]).encode()
+    ed_only = base64.b64encode(pqsig.load_signing_key(priv).sign_ed25519_only(msg)).decode()
+    assert not pqsig.verify(pqsig.load_public_keys(k), msg, ed_only).ok
 
     passport = sign_cell_passport(build_cell_passport(organization="Shop", embodiment="ur5e", robot_md_sha256="a" * 64), priv)
     f = tmp_path / "GRAFT_CELL_PASSPORT.json"
@@ -752,7 +759,7 @@ def test_signer_file_register_domain_and_verify_with_directory_key(tmp_path: Pat
         def do_GET(self) -> None:
             calls.append("GET " + self.path)
             if self.path.startswith("/signers/"):
-                self._send(200, {"ok": True, "published_by": [{"domain": "valley-cobot.example", "kid": k["kid"], "public_jwk": {"kty": "OKP", "crv": "Ed25519", "x": k["x"]},
+                self._send(200, {"ok": True, "published_by": [{"domain": "valley-cobot.example", "kid": k["kid"], "public_jwk": {"kty": "OKP", "crv": "Ed25519", "x": k["x"], "pq_kid": k["pq_kid"], "pqc_public_key": k["pqc_public_key"]},
                                                                "still_published": True, "organization_claimed": "Valley Cobot Integration"}]})
             else:
                 self._send(200, {"ok": True, "found": False, "head": {"size": 0}})
@@ -835,12 +842,15 @@ def test_cli_publish_handover_link_and_unpublish(tmp_path: Path, capsys) -> None
         out = capsys.readouterr().out
         assert f"https://graftrobotics.ai/p/{hexd}" in out and "public" in out
         assert seen["/passports"]["passport"]["passport_sha256"] == passport["passport_sha256"]
-        assert set(seen["/passports"]["public_jwk"]) == {"kty", "crv", "x"}
+        assert set(seen["/passports"]["public_jwk"]) == {"kty", "crv", "x", "pq_kid", "pqc_public_key"}
 
         assert main(["passport", "unpublish", str(f), "--private-key", str(priv), "--passports-api", api]) == 0
-        sig = base64.urlsafe_b64decode(seen[f"/passports/{hexd}/unpublish"]["signature"] + "==")
-        x = base64.urlsafe_b64decode(seen["/passports"]["public_jwk"]["x"] + "=")
-        Ed25519PublicKey.from_public_bytes(x).verify(sig, f"graft passport unpublish/1 {passport['passport_sha256']}".encode())
+        unpub = pqsig.verify(
+            pqsig.load_public_keys(seen["/passports"]["public_jwk"]),
+            f"graft passport unpublish/1 {passport['passport_sha256']}".encode(),
+            seen[f"/passports/{hexd}/unpublish"]["signature"],
+        )
+        assert unpub.ok and unpub.profile == "pqc-hybrid-v1", unpub.reason
     finally:
         srv.shutdown()
 

@@ -23,7 +23,7 @@ Follow these mandatory invariants on every robotics task (`scripts/workbench-mcp
    - After physical checkpoints settle, verify visually and read `servoTelemetry` via `get_scene_marks(captureCamera: "both" | "all", includeServos: true)` (`<= 3` retries). On any anomaly, call `software_hold` immediately.
 
 6. **Cryptographic `ROBOT.md` Integrity, Audit Chain & Delegation:**
-   - Never hand-edit `ROBOT.md` or `envelope.json` without immediately re-signing with Ed25519 via `open_workbench(tab="bounds")` (Tighten/Widen diff, auto-demotes to `L0_OBSERVE` on widen) or `robot-gate sign`. Treat invalid signatures as a hard blocker. Signed receipts live at `.robot-gate/gate_receipt.json` and SHA-256 chain at `.robot-gate/audit_log.jsonl`.
+   - Never hand-edit `ROBOT.md` or `envelope.json` without immediately re-signing (`pqc-hybrid-v1`: ML-DSA-65 + Ed25519) via `open_workbench(tab="bounds")` (Tighten/Widen diff, auto-demotes to `L0_OBSERVE` on widen) or `robot-gate sign`. Treat invalid signatures as a hard blocker. Signed receipts live at `.robot-gate/gate_receipt.json` and SHA-256 chain at `.robot-gate/audit_log.jsonl`.
    - Delegate read-only manifest, signature, and compliance audits to `cell-auditor`. Maintain one signed `ROBOT.md` cell and SPOC lease (`spoc_status`) per physical robot.
 
 7. **Visual-First, Progressive Replies:**

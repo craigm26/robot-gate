@@ -35,7 +35,7 @@ Report what the command printed. A failure is a result to explain, not something
 
 Give these to the user to run at the cell. Don't run them yourself, even if asked: they create or use signing keys, write signed records, or reach hardware.
 
-- `robot-gate init --dir <cell> --preset <so-arm101|ur5e|fairino-fr5|xarm6|asimov-1> --sign`: creates ROBOT.md, gate.yaml and an Ed25519 key.
+- `robot-gate init --dir <cell> --preset <so-arm101|ur5e|fairino-fr5|xarm6|asimov-1> --sign`: creates ROBOT.md, gate.yaml and a signing key (ML-DSA-65 + Ed25519).
 - `robot-gate check --dir <cell> --sim-only`: the four-stage check without the live bus. `--live --port <port>` probes the arm.
 - `robot-gate change --dir <cell>`: records what changed since the last record, re-runs the checks and signs the change record. For records requiring human review, run `robot-gate change confirm <N> --dir <cell> --by "<name or role>" --note "<why>"` (or `reject <N>`).
 - `robot-gate sign --dir <cell>`: re-signs ROBOT.md after an intended edit.

@@ -1161,8 +1161,11 @@ def serve(
     return 0
 
 
-def verify_cli(run_dir: Path, trusted_key: Path | None) -> int:
-    ok, findings, record = verify_dir(run_dir, trusted_key)
+def verify_cli(run_dir: Path, trusted_key: Path | None, *, require_pq: bool = False) -> int:
+    from robot_gate.bench.record import record_profile
+    from robot_gate.pqsig import describe
+
+    ok, findings, record = verify_dir(run_dir, trusted_key, require_pq=require_pq)
     if record:
         sig = record.get("signature", {})
         print(f"Record: {run_dir / RECORD_NAME}")
@@ -1173,6 +1176,7 @@ def verify_cli(run_dir: Path, trusted_key: Path | None) -> int:
         print(
             f"  {len(record.get('files', {}))} files, {len(record.get('cameras', []))} camera recordings"
         )
+        print(f"  signature: {describe(record_profile(record))}")
     if ok:
         print(
             "VERIFIED: the signature holds and every file matches its recorded SHA-256."
@@ -1200,7 +1204,9 @@ def main_from_args(args: Any) -> int:
         return 0
     if getattr(args, "verify", None):
         return verify_cli(
-            Path(args.verify), Path(args.trusted_key) if args.trusted_key else None
+            Path(args.verify),
+            Path(args.trusted_key) if args.trusted_key else None,
+            require_pq=bool(getattr(args, "require_pq", False)),
         )
     if (args.check is not None) and (args.run is None):
         print("--check needs --run.", file=sys.stderr)

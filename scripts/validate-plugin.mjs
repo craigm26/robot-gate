@@ -4,7 +4,7 @@
  *
  * Verifies every manifest, static contract, UI <-> MCP tool/schema contract,
  * live stdio JSON-RPC 2.0 MCP server workflow (against fresh temp directories),
- * Ed25519 cryptography, SHA-256 audit hash-chain continuity, and hooks.json
+ * pqc-hybrid-v1 signatures (ML-DSA-65 + Ed25519), SHA-256 audit hash-chain continuity, and hooks.json
  * subprocess behaviors.
  *
  * Zero external dependencies - Node.js >= 20 ESM only.
@@ -27,6 +27,7 @@ import {
   sha256Hex,
   solveArmIK3D,
 } from "./geometry-kernel.mjs";
+import { ml_dsa65 } from "./vendor/noble-ml-dsa65.mjs";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(SCRIPT_DIR, "..");
@@ -96,7 +97,7 @@ async function check(section, name, fn) {
 }
 
 /* -------------------------------------------------------------------------- */
-/*  Helpers: Frontmatter, Permissions, Ed25519, UI callTool Extractor         */
+/*  Helpers: Frontmatter, Permissions, Signatures, UI callTool Extractor      */
 /* -------------------------------------------------------------------------- */
 
 function parseFrontmatter(mdText) {
@@ -157,32 +158,68 @@ function decodeSig(sig) {
   return Buffer.from(trimmed, "base64url");
 }
 
+/**
+ * Independent pqc-hybrid-v1 check (not via scripts/pqsig.mjs): Ed25519 half through node:crypto,
+ * ML-DSA-65 half through the vendored @noble/post-quantum build. Both must verify.
+ */
+function readHybridPublicKey(pubKeyPath) {
+  const doc = JSON.parse(fs.readFileSync(pubKeyPath, "utf8"));
+  assert.equal(doc.kind, "robot-gate-public-key", `${pubKeyPath} must be a robot-gate-public-key JSON file`);
+  assert.equal(doc.profile, "pqc-hybrid-v1", `${pubKeyPath} must be a pqc-hybrid-v1 key`);
+  assert(!doc.ed25519.sec && !doc.ml_dsa.seed, `${pubKeyPath} must not carry private key material`);
+  const edRaw = Buffer.from(doc.ed25519.pub, "base64");
+  const mlPub = Buffer.from(doc.ml_dsa.pub, "base64");
+  assert.equal(edRaw.length, 32, "Ed25519 public key must be 32 bytes");
+  assert.equal(mlPub.length, 1952, "ML-DSA-65 public key must be 1952 bytes");
+  assert.equal(crypto.createHash("sha256").update(mlPub).digest("hex").slice(0, 8), doc.pq_kid, "pq_kid must match ML-DSA-65 public key");
+  const edPub = crypto.createPublicKey({
+    key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), edRaw]),
+    format: "der",
+    type: "spki",
+  });
+  return { edPub, mlPub, pqKid: doc.pq_kid };
+}
+
+function verifyHybridIndependent(payload, value, pub, label) {
+  const parts = String(value || "").split(".");
+  assert.equal(parts.length, 3, `${label} signature must be pqc-hybrid-v1.<ed25519>.<ml_dsa>`);
+  assert.equal(parts[0], "pqc-hybrid-v1", `${label} signature profile must be pqc-hybrid-v1`);
+  const ed = Buffer.from(parts[1], "base64url");
+  const ml = Buffer.from(parts[2], "base64url");
+  assert.equal(ed.length, 64, `${label} Ed25519 half must be 64 bytes`);
+  assert.equal(ml.length, 3309, `${label} ML-DSA-65 half must be 3309 bytes`);
+  const msg = Buffer.from(payload, "utf8");
+  assert.equal(crypto.verify(null, msg, pub.edPub, ed), true, `Independent Ed25519 half verification of ${label} failed`);
+  assert.equal(
+    ml_dsa65.verify(new Uint8Array(ml), new Uint8Array(msg), new Uint8Array(pub.mlPub)),
+    true,
+    `Independent ML-DSA-65 half verification of ${label} failed`,
+  );
+}
+
 function verifyRobotMdIndependent(robotMdPath, pubKeyPath) {
   const text = fs.readFileSync(robotMdPath, "utf8");
-  const pubPem = fs.readFileSync(pubKeyPath, "utf8");
-  const m = /<!--\s*ROBOT-MD-SIG\s+kid=([^\s]+)\s+sig=([^\s]+)\s*-->\s*$/.exec(text);
-  assert(m, "ROBOT.md missing <!-- ROBOT-MD-SIG kid=... sig=... --> footer");
+  const pub = readHybridPublicKey(pubKeyPath);
+  const m = /<!--\s*ROBOT-MD-SIG\s+kid=([^\s]+)\s+pq_kid=([0-9a-f]{8})\s+sig=([^\s]+)\s*-->\s*$/.exec(text);
+  assert(m, "ROBOT.md missing <!-- ROBOT-MD-SIG kid=... pq_kid=... sig=pqc-hybrid-v1... --> footer");
+  assert.equal(m[2], pub.pqKid, "ROBOT.md footer pq_kid must match the cell key");
   const body = text.slice(0, m.index);
-  const sigBuf = decodeSig(m[2]);
-  assert.equal(sigBuf.length, 64, "Ed25519 signature must be 64 bytes");
-  const ok = crypto.verify(null, Buffer.from(body, "utf8"), pubPem, sigBuf);
-  assert.equal(ok, true, "Independent Ed25519 verification of ROBOT.md failed");
+  verifyHybridIndependent(body, m[3], pub, "ROBOT.md");
   return { kid: m[1] };
 }
 
 function verifySignedJsonIndependent(jsonPath, pubKeyPath, label) {
   const obj = JSON.parse(fs.readFileSync(jsonPath, "utf8"));
-  const pubPem = fs.readFileSync(pubKeyPath, "utf8");
+  const pub = readHybridPublicKey(pubKeyPath);
   assert(obj.signature && obj.signature.sig, `${label} missing signature block`);
   const { signature, ...unsigned } = obj;
+  assert.equal(signature.alg, "pqc-hybrid-v1", `${label} signature.alg must be pqc-hybrid-v1`);
+  assert.equal(signature.pq_kid, pub.pqKid, `${label} signature.pq_kid must match the cell key`);
   const canonical = canonicalizeJcs(unsigned);
   if (signature.sha256) {
     assert.equal(sha256Hex(canonical), signature.sha256, `${label} canonical SHA-256 mismatch`);
   }
-  const sigBuf = decodeSig(signature.sig);
-  assert.equal(sigBuf.length, 64, `${label} signature must be 64 bytes`);
-  const ok = crypto.verify(null, Buffer.from(canonical, "utf8"), pubPem, sigBuf);
-  assert.equal(ok, true, `Independent Ed25519 verification of ${label} failed`);
+  verifyHybridIndependent(canonical, signature.sig, pub, label);
   return obj;
 }
 
@@ -862,7 +899,7 @@ async function main() {
       return `initialized=false, trust=${st2.trust.level} (levelNumber=${st2.trust.levelNumber})`;
     });
 
-    await check("e2e", "app_scaffold_cell (so-arm101): writes all files, exact perms, valid Ed25519 sigs & audit chain", async () => {
+    await check("e2e", "app_scaffold_cell (so-arm101): writes all files, exact perms, valid pqc-hybrid-v1 sigs (ML-DSA-65 + Ed25519) & audit chain", async () => {
       const scafRes = await mcp.callTool("app_scaffold_cell", {
         workspaceDir: tmpWorkspace,
         preset: "so-arm101",
@@ -886,8 +923,8 @@ async function main() {
         "hardware_safety_boundary.json",
         "gateway/bearers.yaml",
         "gateway/start-gateway.sh",
-        ".robot-gate/keys/robot_gate.key.pem",
-        ".robot-gate/keys/robot_gate.pub.pem",
+        ".robot-gate/keys/robot_gate.key.json",
+        ".robot-gate/keys/robot_gate.pub.json",
         ".robot-gate/trust_ladder.json",
         ".robot-gate/gate_receipt.json",
         ".robot-gate/audit_log.jsonl",
@@ -899,17 +936,18 @@ async function main() {
       // Check strict file modes & script syntax
       assert.equal(fileModeOctal(path.join(tmpWorkspace, "gateway/bearers.yaml")), 0o600, "gateway/bearers.yaml must be 0600");
       assert.equal(fileModeOctal(path.join(tmpWorkspace, "gateway/start-gateway.sh")), 0o755, "gateway/start-gateway.sh must be 0755");
-      assert.equal(fileModeOctal(path.join(tmpWorkspace, ".robot-gate/keys/robot_gate.key.pem")), 0o600, "robot_gate.key.pem must be 0600");
+      assert.equal(fileModeOctal(path.join(tmpWorkspace, ".robot-gate/keys/robot_gate.key.json")), 0o600, "robot_gate.key.json must be 0600");
+      assert.equal(sc.charter.signatureProfile, "pqc-hybrid-v1", "charter.signatureProfile must be pqc-hybrid-v1");
       const gwSyntax = spawnSync("bash", ["-n", path.join(tmpWorkspace, "gateway/start-gateway.sh")], { encoding: "utf8" });
       assert.equal(gwSyntax.status, 0, `gateway/start-gateway.sh bash -n failed: ${gwSyntax.stderr}`);
 
-      // Independent Ed25519 signature verification via node:crypto
-      const pubPath = path.join(tmpWorkspace, ".robot-gate/keys/robot_gate.pub.pem");
+      // Independent pqc-hybrid-v1 verification (node:crypto Ed25519 + vendored ML-DSA-65)
+      const pubPath = path.join(tmpWorkspace, ".robot-gate/keys/robot_gate.pub.json");
       const { kid } = verifyRobotMdIndependent(path.join(tmpWorkspace, "ROBOT.md"), pubPath);
       verifySignedJsonIndependent(path.join(tmpWorkspace, "envelope.json"), pubPath, "envelope.json");
       verifySignedJsonIndependent(path.join(tmpWorkspace, ".robot-gate/gate_receipt.json"), pubPath, "gate_receipt.json");
 
-      return `13 files written, perms 0600/0755/0600 & bash -n OK, Ed25519 verified (kid=${kid}), auditChainValid=true`;
+      return `13 files written, perms 0600/0755/0600 & bash -n OK, pqc-hybrid-v1 verified, both halves (kid=${kid}), auditChainValid=true`;
     });
 
     await check("e2e", "app_run_demo_sequence: 6 moves with 4 ALLOW + 2 DENY (so-arm101 & uninitialized demo-arm)", async () => {
@@ -1023,7 +1061,7 @@ async function main() {
       assert.deepEqual(sc.tcp_m, validTarget, `Expected tcp_m ${JSON.stringify(validTarget)}, got ${JSON.stringify(sc.tcp_m)}`);
       assert.equal(sc.auditChainValid, true, "auditChainValid must remain true");
 
-      const pubPath = path.join(tmpWorkspace, ".robot-gate/keys/robot_gate.pub.pem");
+      const pubPath = path.join(tmpWorkspace, ".robot-gate/keys/robot_gate.pub.json");
       const receipt = verifySignedJsonIndependent(
         path.join(tmpWorkspace, ".robot-gate/gate_receipt.json"),
         pubPath,
@@ -1031,7 +1069,7 @@ async function main() {
       );
       assert.equal(receipt.planHash, validPlanHash, "Signed receipt planHash must match executed plan");
       assert.equal(receipt.executed, true, "Signed receipt executed flag must be true");
-      return `tcp_m=[${sc.tcp_m.join(", ")}], receipt=${receipt.receiptId} Ed25519 verified, auditChainValid=true`;
+      return `tcp_m=[${sc.tcp_m.join(", ")}], receipt=${receipt.receiptId} pqc-hybrid-v1 verified, auditChainValid=true`;
     });
 
     await check("e2e", "app_update_bounds tightening re-signs and preserves L1_ATOMIC trust tier", async () => {
@@ -1076,11 +1114,11 @@ async function main() {
       assert.equal(sc.charter.signed, true, "Charter must remain signed after update");
       assert.equal(sc.auditChainValid, true, "auditChainValid must remain true");
 
-      const pubPath = path.join(tmpWorkspace, ".robot-gate/keys/robot_gate.pub.pem");
+      const pubPath = path.join(tmpWorkspace, ".robot-gate/keys/robot_gate.pub.json");
       verifyRobotMdIndependent(path.join(tmpWorkspace, "ROBOT.md"), pubPath);
       const env = verifySignedJsonIndependent(path.join(tmpWorkspace, "envelope.json"), pubPath, "re-signed envelope.json");
       assert.equal(env.workspace.max_m[0], widenedWs.max_m[0], "envelope.json must contain widened X max");
-      return `widened=true, auto-demoted L1_ATOMIC -> L0_OBSERVE, ROBOT.md & envelope.json Ed25519 re-verified`;
+      return `widened=true, auto-demoted L1_ATOMIC -> L0_OBSERVE, ROBOT.md & envelope.json pqc-hybrid-v1 re-verified`;
     });
 
     await check("e2e", "software_hold latches softwareHold=true, stays L0_OBSERVE, blocks promotion", async () => {

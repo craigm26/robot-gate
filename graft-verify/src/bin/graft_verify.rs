@@ -2,15 +2,15 @@
 //!
 //!   graft-verify passport <passport.json> --key <key file>
 //!                [--signer <domain> --keys <rcan-keys.json>] [--log <entries.json>]
-//!                [--previous <earlier passport.json>]
+//!                [--previous <earlier passport.json>] [--require-pq]
 //!   graft-verify log <entries.json> [--witness <heads.jsonl>]
 //!   graft-verify change-chain <dir-or-file> [--pubkey <file>] [--approver-pubkey <file|id=file>]
 //!                [--foreseen <foreseen_changes.yaml>] [--foreseen-sha256 <hex>]
-//!                [--foreseen-pubkey <file>] [--require-approver-keys] [--json]
+//!                [--foreseen-pubkey <file>] [--require-approver-keys] [--require-pq] [--json]
 //!   graft-verify compliance-pack <dir> [--pubkey <file>] [--approver-pubkey <file|id=file>]
-//!                [--foreseen-pubkey <file>] [--require-approver-keys] [--json]
+//!                [--foreseen-pubkey <file>] [--require-approver-keys] [--require-pq] [--json]
 //!   graft-verify pld-bundle <file-or-dir> [--pubkey <file>] [--witness <heads.jsonl>]
-//!                [--require-witness-match] [--json]
+//!                [--require-witness-match] [--require-pq] [--json]
 //!   graft-verify signer <domain> <rcan-keys.json>
 //!   graft-verify canon <file.json>
 //!
@@ -25,9 +25,9 @@ const USAGE: &str = "graft-verify: check Graft Robotics records offline.
 
   graft-verify passport <passport.json> --key <key file>
                [--signer <domain> --keys <rcan-keys.json>]
-               [--log <entries.json>] [--previous <earlier passport.json>]
-      Checks the passport's hash and signature. --key takes a public JWK, a JWK set
-      or a key-0.1 file. --signer/--keys also check that the key was published by
+               [--log <entries.json>] [--previous <earlier passport.json>] [--require-pq]
+      Checks the passport's hash and signature. --key takes a public JWK, a JWK set,
+      a key-0.1 file or a robot-gate key file (public halves only are read). --signer/--keys also check that the key was published by
       that website, with a valid domain proof, and was valid when the passport was
       signed (--key can then be left out). --log checks the passport is in a
       downloaded copy of the public log (https://graftrobotics.ai/api/log/entries).
@@ -40,24 +40,24 @@ const USAGE: &str = "graft-verify: check Graft Robotics records offline.
   graft-verify change-chain <dir-or-file> [--pubkey <file>]
                [--approver-pubkey <file|id=file>]
                [--foreseen <foreseen_changes.yaml>] [--foreseen-sha256 <hex>]
-               [--foreseen-pubkey <file>] [--require-approver-keys] [--json]
+               [--foreseen-pubkey <file>] [--require-approver-keys] [--require-pq] [--json]
       Verifies a cell's change-record chain (a directory of <seq>.json files or a
-      JSON array/bundle): RFC 8785 digests, Ed25519 signatures (cell key and optional
+      JSON array/bundle): RFC 8785 digests, signatures (cell key and optional
       per-approver key), unbroken prev_record_sha256 linkage, open reviews, and
       foreseen_changes.yaml hash/signature binding.
 
   graft-verify compliance-pack <dir> [--pubkey <file>]
                [--approver-pubkey <file|id=file>] [--foreseen-pubkey <file>]
-               [--require-approver-keys] [--json]
+               [--require-approver-keys] [--require-pq] [--json]
       Verifies an extracted compliance-pack directory offline: compliance_manifest.json
       RFC 8785 digest, every file SHA-256, private-key exclusion, cell passport,
       bundled change chain, hardware_safety_boundary.json, and CycloneDX/SPDX SBOM.
 
   graft-verify pld-bundle <file-or-dir> [--pubkey <file>] [--witness <heads.jsonl>]
-               [--require-witness-match] [--json]
+               [--require-witness-match] [--require-pq] [--json]
       Verifies a Directive (EU) 2024/2853 redacted evidence bundle: RFC 8785 content
       hashes, unbroken prev_sha256 linkage, structured trade-secret redaction tombstones,
-      optional Ed25519 signatures, and optional witness heads.
+      optional signatures (pqc-hybrid-v1 or Ed25519), and optional witness heads.
 
   graft-verify signer <domain> <rcan-keys.json>
       Checks a website's RCAN key file (RCAN §5.8): each key's domain proof and dates.
@@ -66,6 +66,11 @@ const USAGE: &str = "graft-verify: check Graft Robotics records offline.
       Prints the RFC 8785 canonical form, for comparing implementations.
 
 Exit status: 0 all checks passed, 1 a check failed, 2 bad command or unreadable file.
+Signatures: pqc-hybrid-v1 records are signed with ML-DSA-65 (FIPS 204) and Ed25519;
+both must verify. Ed25519-only records still verify and are reported as \"classical
+signature only\"; --require-pq (every record command) rejects them. If the signer's
+key has an ML-DSA-65 half, an Ed25519-only signature from it is rejected.
+
 A passing check means the record is intact and was signed by the key. It does not
 decide whether a change is a substantial modification or whether a robot cell is safe.";
 
@@ -154,8 +159,18 @@ fn ok(msg: impl AsRef<str>) {
     println!("PASS  {}", msg.as_ref());
 }
 
+/// Plain-language line for a verified signature profile.
+fn profile_line(profile: &str) -> String {
+    match profile {
+        gv::PROFILE_HYBRID => "signature profile pqc-hybrid-v1: signed with ML-DSA-65 (FIPS 204) and Ed25519; both verified".into(),
+        gv::PROFILE_ED25519 => "signature profile ed25519: classical signature only (no ML-DSA-65 half)".into(),
+        other => format!("signature profile {other}"),
+    }
+}
+
 fn cmd_passport(raw: &[String]) -> Result<(), Fail> {
-    let a = parse_args(raw, &["key", "signer", "keys", "log", "previous"])?;
+    let a = parse_args_with_flags(raw, &["key", "signer", "keys", "log", "previous"], &["require-pq"])?;
+    let require_pq = a.has_flag("require-pq");
     let [path] = a.pos.as_slice() else { return Err(Fail(2, USAGE.into())) };
     let passport = read_json(path)?;
 
@@ -169,7 +184,14 @@ fn cmd_passport(raw: &[String]) -> Result<(), Fail> {
         None => vec![],
     };
     if let Some((_, keys)) = &signer {
-        candidates.extend(keys.iter().map(|k| serde_json::json!({"kty": "OKP", "crv": "Ed25519", "x": k.x})));
+        candidates.extend(keys.iter().map(|k| {
+            let mut j = serde_json::json!({"kty": "OKP", "crv": "Ed25519", "x": k.x});
+            if let Some(ml) = &k.ml_dsa_pub {
+                use base64::Engine;
+                j["pqc_public_key"] = Value::String(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ml));
+            }
+            j
+        }));
     }
     if candidates.is_empty() {
         return Err(Fail(2, "give the signer's public key with --key, or its website with --signer and --keys".into()));
@@ -178,9 +200,10 @@ fn cmd_passport(raw: &[String]) -> Result<(), Fail> {
     let sig_kids: Vec<&str> = passport.get("signature").and_then(Value::as_array).map(|s| s.iter().filter_map(|e| e.get("kid").and_then(Value::as_str)).collect()).unwrap_or_default();
     let jwk = candidates.iter().find(|j| sig_kids.contains(&gv::thumbprint(j["x"].as_str().unwrap_or("")).as_str())).unwrap_or(&candidates[0]);
 
-    let checked = gv::check_passport(&passport, jwk).map_err(|errs| Fail(1, errs.iter().map(|e| format!("FAIL  {e}")).collect::<Vec<_>>().join("\n")))?;
+    let checked = gv::check_passport_opts(&passport, jwk, require_pq).map_err(|errs| Fail(1, errs.iter().map(|e| format!("FAIL  {e}")).collect::<Vec<_>>().join("\n")))?;
     ok(format!("hash matches: {}", checked.passport_sha256));
     ok(format!("signed by key {}", checked.kid));
+    println!("      {}", profile_line(&checked.profile));
     println!("      revision {} of this cell's passport", checked.sequence_number);
 
     if let Some((domain, keys)) = &signer {
@@ -205,10 +228,10 @@ fn cmd_passport(raw: &[String]) -> Result<(), Fail> {
 
     if let Some(prev_path) = a.get("previous") {
         let prev_doc = read_json(prev_path)?;
-        let prev = gv::check_passport(&prev_doc, jwk)
+        let prev = gv::check_passport_opts(&prev_doc, jwk, require_pq)
             .or_else(|_| {
                 // The earlier passport may be signed by an older key; try every candidate.
-                candidates.iter().find_map(|j| gv::check_passport(&prev_doc, j).ok()).ok_or(())
+                candidates.iter().find_map(|j| gv::check_passport_opts(&prev_doc, j, require_pq).ok()).ok_or(())
             })
             .map_err(|_| Fail(1, format!("FAIL  the earlier passport ({prev_path}) does not verify with the keys given")))?;
         gv::check_revision(&prev, &checked).map_err(|e| Fail(1, format!("FAIL  {e}")))?;
@@ -283,6 +306,7 @@ fn cmd_signer(raw: &[String]) -> Result<(), Fail> {
             k.exp.map(day).unwrap_or_else(|| "no end date".into())
         );
         ok(format!("key {} proves {domain}; {state}; valid {span}", k.thumb));
+        println!("      {}", profile_line(&k.profile));
     }
     Ok(())
 }
@@ -355,13 +379,13 @@ fn cmd_change_chain(raw: &[String]) -> Result<(), Fail> {
             "foreseen-sha256",
             "foreseen-pubkey",
         ],
-        &["require-approver-keys", "json"],
+        &["require-approver-keys", "require-pq", "json"],
     )?;
     let [path] = a.pos.as_slice() else { return Err(Fail(2, USAGE.into())) };
     let json_out = a.has_flag("json");
 
     let (records, dir_opt, bundle_opt) = load_change_chain_input(path)?;
-    let mut opts = gv::ChangeVerifyOptions::default();
+    let mut opts = gv::ChangeVerifyOptions { require_pq: a.has_flag("require-pq"), ..Default::default() };
 
     // Load optional embedded fields from a JSON bundle if present.
     if let Some(bundle) = &bundle_opt {
@@ -517,6 +541,9 @@ fn cmd_change_chain(raw: &[String]) -> Result<(), Fail> {
         checked.head_seq,
         checked.head_sha256
     ));
+    if let Some(p) = &checked.signature_profile {
+        println!("      {}", profile_line(p));
+    }
     let vc = &checked.verdict_counts;
     println!(
         "      verdicts: baseline={} inside={} review={} blocked={} confirmed={} rejected={} (latest: {})",
@@ -557,9 +584,9 @@ fn cmd_change_chain(raw: &[String]) -> Result<(), Fail> {
     }
     for dec in &checked.approver_decisions {
         let sig_note = match (dec.approver_signature_present, dec.approver_signature_verified) {
-            (true, Some(true)) => "approver Ed25519 verified",
-            (true, None) => "approver Ed25519 present (pass --approver-pubkey to verify)",
-            (true, Some(false)) => "approver Ed25519 failed",
+            (true, Some(true)) => "approver signature verified",
+            (true, None) => "approver signature present (pass --approver-pubkey to verify)",
+            (true, Some(false)) => "approver signature failed",
             (false, _) => "cell key only",
         };
         println!(
@@ -619,7 +646,7 @@ fn cmd_compliance_pack(raw: &[String]) -> Result<(), Fail> {
     let a = parse_args_with_flags(
         raw,
         &["pubkey", "key", "approver-pubkey", "foreseen-pubkey"],
-        &["require-approver-keys", "json"],
+        &["require-approver-keys", "require-pq", "json"],
     )?;
     let [path_str] = a.pos.as_slice() else { return Err(Fail(2, USAGE.into())) };
     let json_out = a.has_flag("json");
@@ -727,6 +754,7 @@ fn cmd_compliance_pack(raw: &[String]) -> Result<(), Fail> {
 
     let mut opts = gv::CompliancePackOptions {
         require_approver_keys: a.has_flag("require-approver-keys"),
+        require_pq: a.has_flag("require-pq"),
         ..Default::default()
     };
     for kpath in a.get_all("pubkey").into_iter().chain(a.get_all("key")) {
@@ -780,10 +808,10 @@ fn cmd_compliance_pack(raw: &[String]) -> Result<(), Fail> {
         ok(format!(
             "cell passport verified ({}{})",
             checked.passport_sha256.as_deref().unwrap_or("?"),
-            if checked.passport_signed == Some(true) {
-                ", Ed25519 signed"
-            } else {
-                ", unsigned"
+            match (checked.passport_signed, checked.passport_profile.as_deref()) {
+                (Some(true), Some(gv::PROFILE_HYBRID)) => ", signed pqc-hybrid-v1 (ML-DSA-65 + Ed25519)",
+                (Some(true), _) => ", Ed25519 signed, classical signature only",
+                _ => ", unsigned",
             }
         ));
     }
@@ -871,7 +899,7 @@ fn cmd_pld_bundle(raw: &[String]) -> Result<(), Fail> {
     let a = parse_args_with_flags(
         raw,
         &["pubkey", "key", "witness", "disclose"],
-        &["require-witness-match", "json"],
+        &["require-witness-match", "require-pq", "json"],
     )?;
     let [path_str] = a.pos.as_slice() else { return Err(Fail(2, USAGE.into())) };
     let json_out = a.has_flag("json");
@@ -880,6 +908,7 @@ fn cmd_pld_bundle(raw: &[String]) -> Result<(), Fail> {
     let mut opts = gv::PldBundleOptions {
         witness_heads: auto_witnesses,
         require_witness_match: a.has_flag("require-witness-match"),
+        require_pq: a.has_flag("require-pq"),
         ..Default::default()
     };
 

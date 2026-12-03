@@ -7,8 +7,8 @@
  * - 3 ui:// MCP App HTML resources (strict CSP, text/html;profile=mcp-app) + graft://cell/state
  * - Live HTTP bridging to robot-gate (:8785), opt-in robot-md-gateway (:8080),
  *   OAK-D Lite depth (:8787), and iPhone LiDAR Side Cam (:8788/:8789, graft.lidar_sensor/0.1)
- * - Deterministic 5-stage Kay-Kajiya swept-path gate, Ed25519 signing, Tighten/Widen auto-demotion,
- *   STS3215 load/contact-resistance telemetry, and Watch Space bounded intuition.
+ * - Deterministic 5-stage Kay-Kajiya swept-path gate, pqc-hybrid-v1 (ML-DSA-65 + Ed25519) signing,
+ *   Tighten/Widen auto-demotion, STS3215 load/contact-resistance telemetry, and Watch Space bounded intuition.
  *
  * Hardware Safety Boundary: 0 PL/SIL software pre-flight check only.
  * Never replaces hardwired ISO 13850 emergency stops or ISO 13849-1 safety relays.
@@ -2356,7 +2356,7 @@ function formatStateSummary(state, { compact = false } = {}) {
     `Cell: ${state.cellName} (${state.preset}, ${state.initialized ? "signed" : "zero-hw demo"}) · ${modeLabel} · ${state.workspaceDir}`,
     `Trust: ${formatTrustBrief(state.trust)} · ${holdSummary} · Gripper: ${state.gripperPct ?? 50}% · Servos: ${srvBrief}`,
     `Bridge (:8785): ${bridgeSummary} · Gateway (:8080): ${gwParts.join(", ")} · iPhone (:8788): ${ipBrief}`,
-    `Charter: ${state.charter.signed ? `Ed25519 verified (kid=${state.charter.kid})` : state.initialized ? "UNSIGNED/TAMPERED" : "preview"} · Audit: ${state.auditChainValid ? "VALID" : "BROKEN"} · Receipts: ${state.receipts.length} · Local /dev: ${serialCount} serial, ${camCount} cam`,
+    `Charter: ${state.charter.signed ? `${state.charter.signatureProfileLabel || "pqc-hybrid-v1 (ML-DSA-65 + Ed25519)"} verified (kid=${state.charter.kid})` : state.initialized ? "UNSIGNED/TAMPERED" : "preview"} · Audit: ${state.auditChainValid ? "VALID" : "BROKEN"} · Receipts: ${state.receipts.length} · Local /dev: ${serialCount} serial, ${camCount} cam`,
     `Context: teach=${wpCount}wp · camCal=${camCalSummary} · hardware_drift=${hwDrift}${state.autoBoundLiveCell ? ` · autoBound=${state.workspaceDir}` : ""}`,
     `TCP: [${tcp}] · Bounds: [${ws.min_m.join(",")}]..[${ws.max_m.join(",")}] m · Keep-outs: ${koNames} · Limits: <=${state.limits.maxVelocityMps}m/s, <=${state.limits.maxForceN}N`,
     SHORT_SAFETY_NOTE,
@@ -2418,7 +2418,7 @@ const UI_RESOURCES = Object.freeze({
   "ui://graft-robotics/workbench.html": {
     filename: "workbench.html",
     name: "Graft Robotics Workbench",
-    description: "Interactive swept-path cockpit, bounds editor, signed charter viewer, receipt ledger, Watch Space, and bench toolkit.",
+    description: "Interactive swept-path cockpit, bounds editor, signed charter viewer (pqc-hybrid-v1), receipt ledger, Watch Space, and bench toolkit.",
     mimeType: MCP_APP_MIME,
   },
   "ui://graft-robotics/motion-approval.html": {
@@ -2430,7 +2430,7 @@ const UI_RESOURCES = Object.freeze({
   "ui://graft-robotics/cell-scaffolder.html": {
     filename: "cell-scaffolder.html",
     name: "Graft Cell Scaffolder Card",
-    description: "Inline card for choosing a robot preset and scaffolding an Ed25519-signed L0_OBSERVE cell.",
+    description: "Inline card for choosing a robot preset and scaffolding an L0_OBSERVE cell signed with ML-DSA-65 and Ed25519.",
     mimeType: MCP_APP_MIME,
   },
 });
@@ -2560,7 +2560,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "scaffold_robot_cell",
-    description: "Open the inline Cell Scaffolder card or immediately write and Ed25519-sign an L0_OBSERVE robot cell (ROBOT.md v1.1, Envelope 0.2, gate.yaml, safety boundary, audit log).",
+    description: "Open the inline Cell Scaffolder card or immediately write and sign (pqc-hybrid-v1: ML-DSA-65 + Ed25519) an L0_OBSERVE robot cell (ROBOT.md v1.1, Envelope 0.2, gate.yaml, safety boundary, audit log).",
     inputSchema: {
       type: "object",
       properties: {
@@ -2568,7 +2568,7 @@ const TOOL_DEFINITIONS = [
         cellName: { type: "string" },
         organization: { type: "string" },
         workspaceDir: WS_PROP,
-        writeNow: { type: "boolean", description: "Write & Ed25519-sign files immediately if true; preview card if omitted/false." },
+        writeNow: { type: "boolean", description: "Write & sign files (pqc-hybrid-v1: ML-DSA-65 + Ed25519) immediately if true; preview card if omitted/false." },
         mountHeightMm: { type: "number", description: "Base height above tabletop in mm (0=tabletop, >0=pedestal/chassis)." },
         addChassisKeepOut: { type: "boolean", description: "Add protective chassis_deck keep-out under base when mountHeightMm > 0." },
         optIn: { type: "object", description: "Optional opt-in extras (robotMdGateway, robotMd, rcan, rrf, rrfUrl, castorHal)." },
@@ -2588,7 +2588,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "get_cell_status",
-    description: "Read full CellState: bounds, keep-outs, trust tier, Ed25519 charter verification, audit chain, TCP/joints, STS3215 servo load/contact-resistance telemetry, live iPhone LiDAR participant (:8788), local devices, bridge status, and receipts.",
+    description: "Read full CellState: bounds, keep-outs, trust tier, charter verification and profile (pqc-hybrid-v1 or ed25519 classical only), audit chain, TCP/joints, STS3215 servo load/contact-resistance telemetry, live iPhone LiDAR participant (:8788), local devices, bridge status, and receipts.",
     inputSchema: {
       type: "object",
       properties: { workspaceDir: WS_PROP },
@@ -2782,7 +2782,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_scaffold_cell",
-    description: "App-only: scaffold and Ed25519-sign an L0_OBSERVE robot cell workspace on disk.",
+    description: "App-only: scaffold and sign (pqc-hybrid-v1) an L0_OBSERVE robot cell workspace on disk.",
     inputSchema: {
       type: "object",
       properties: {
@@ -2855,7 +2855,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_update_bounds",
-    description: "App-only: update workspace/keep-out boxes, compute Tighten vs Widen diff, Ed25519 re-sign, and auto-demote to L0_OBSERVE on widen.",
+    description: "App-only: update workspace/keep-out boxes, compute Tighten vs Widen diff, re-sign (pqc-hybrid-v1), and auto-demote to L0_OBSERVE on widen.",
     inputSchema: {
       type: "object",
       properties: {
@@ -3509,6 +3509,7 @@ function runPreviewInternal(workspaceDir, args, isWorkbenchPointPreview = false)
     limits: state.limits,
     trustLevel: state.trust.level,
     signatureValid: state.initialized ? state.charter.signed : true,
+    signatureProfile: state.initialized ? state.charter.signatureProfile : null,
     softwareHold: state.estop.softwareHold,
     mode: "preview",
     initialized: state.initialized,
@@ -3722,6 +3723,7 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
     limits: state.limits,
     trustLevel: state.trust.level,
     signatureValid: state.initialized ? state.charter.signed : true,
+    signatureProfile: state.initialized ? state.charter.signatureProfile : null,
     softwareHold: state.estop.softwareHold,
     mode: dryRunRequested ? "preview" : "execute",
     initialized: state.initialized,
@@ -3909,7 +3911,7 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
       text: [
         dryRunRequested ? "DRY-RUN PREVIEW COMPLETE (L0_OBSERVE, 0% actuation)" : `VERIFIED MOTION EXECUTED (${dispatchLabel})`,
         `Goal: ${proposal.goal} · Plan Hash: ${proposal.planHash}`,
-        `TCP: [${nextTcp.map((v) => `${(v * 1000).toFixed(1)}mm`).join(", ")}] · Margin: ${recheck.minMarginMm} mm · Receipt: ${receipt.receiptId}${receipt.signature ? ` (kid=${receipt.signature.kid})` : ""} · Clean Runs: ${nextState.trust.cleanRuns}`,
+        `TCP: [${nextTcp.map((v) => `${(v * 1000).toFixed(1)}mm`).join(", ")}] · Margin: ${recheck.minMarginMm} mm · Receipt: ${receipt.receiptId}${receipt.signature ? ` (signed ${receipt.signature.alg || receipt.signature.algorithm || "pqc-hybrid-v1"}, kid=${receipt.signature.kid})` : ""} · Clean Runs: ${nextState.trust.cleanRuns}`,
         SHORT_SAFETY_NOTE,
       ].join("\n"),
     }],
@@ -4138,7 +4140,7 @@ async function handleToolCall(name, rawArgs) {
         return {
           content: [{
             type: "text",
-            text: `Scaffolded & Ed25519-signed '${result.cellName}' (${presetId}) in ${result.workspaceDir} at L0_OBSERVE (kid=${result.kid}, ${result.files.length} files).\n${SHORT_SAFETY_NOTE}`,
+            text: `Scaffolded & signed (pqc-hybrid-v1) '${result.cellName}' (${presetId}) in ${result.workspaceDir} at L0_OBSERVE (kid=${result.kid}, ${result.files.length} files).\n${SHORT_SAFETY_NOTE}`,
           }],
           structuredContent: { ...state, scaffoldResult: { written: true, ...result }, presets: PRESET_LIST },
         };
@@ -4154,7 +4156,7 @@ async function handleToolCall(name, rawArgs) {
           text: [
             `Cell Scaffolder ready: '${cellName}' (${presetId}, ${presetObj.label}) -> ${workspaceDir}`,
             `Bounds: [${presetObj.workspace.min_m.join(",")}]..[${presetObj.workspace.max_m.join(",")}] m · Keep-outs: ${presetObj.keepOuts.map((k) => k.id).join(", ")} · Limits: <=${presetObj.v_max}m/s, <=${presetObj.f_max}N`,
-            "Confirm in the card or call scaffold_robot_cell(writeNow=true) to write & Ed25519-sign in L0_OBSERVE.",
+            "Confirm in the card or call scaffold_robot_cell(writeNow=true) to write & sign (ML-DSA-65 + Ed25519) in L0_OBSERVE.",
           ].join("\n"),
         }],
         structuredContent: {
@@ -4357,7 +4359,7 @@ async function handleToolCall(name, rawArgs) {
     case "app_scaffold_cell": {
       const { presetId, result, state } = writeScaffoldedCellAndReset(workspaceDir, args);
       return {
-        content: [{ type: "text", text: `Scaffolded & Ed25519-signed '${result.cellName}' (${presetId}) in ${result.workspaceDir} at L0_OBSERVE (kid=${result.kid}).` }],
+        content: [{ type: "text", text: `Scaffolded & signed (pqc-hybrid-v1) '${result.cellName}' (${presetId}) in ${result.workspaceDir} at L0_OBSERVE (kid=${result.kid}).` }],
         structuredContent: { ...state, ok: true, trustTier: "L0_OBSERVE", sha256: result.robotMdSha256, kid: result.kid, scaffoldResult: { written: true, ...result } },
       };
     }
@@ -4389,6 +4391,7 @@ async function handleToolCall(name, rawArgs) {
           limits: evalLimits,
           trustLevel: state0.trust.level,
           signatureValid: state0.initialized ? state0.charter.signed : true,
+          signatureProfile: state0.initialized ? state0.charter.signatureProfile : null,
           softwareHold: state0.estop.softwareHold,
           mode: "preview",
           initialized: state0.initialized,
@@ -4450,7 +4453,7 @@ async function handleToolCall(name, rawArgs) {
         return {
           content: [{
             type: "text",
-            text: `Bounds ${res.classification} & Ed25519 Re-Signed (kid=${res.kid}). ${res.demotedToL0 ? "AUTO-DEMOTED to L0_OBSERVE on widen." : `Trust preserved (${state.trust.level}).`} Changes: ${res.changes.map((c) => `${c.target}(${c.direction})`).join(", ") || "none"}.`,
+            text: `Bounds ${res.classification} & Re-Signed, pqc-hybrid-v1 (kid=${res.kid}). ${res.demotedToL0 ? "AUTO-DEMOTED to L0_OBSERVE on widen." : `Trust preserved (${state.trust.level}).`} Changes: ${res.changes.map((c) => `${c.target}(${c.direction})`).join(", ") || "none"}.`,
           }],
           structuredContent: { ...state, ok: true, widened: res.widened, classification: res.classification, demotedToL0: res.demotedToL0, trustTier: state.trust.level, sha256: res.robotMdSha256, boundsDiff: res },
         };
@@ -4465,7 +4468,7 @@ async function handleToolCall(name, rawArgs) {
       });
       const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
       return {
-        content: [{ type: "text", text: `Demo Bounds ${diff.classification}.${diff.widened ? " Auto-demoted to L0_OBSERVE." : ""} Scaffold to Ed25519-sign on disk.` }],
+        content: [{ type: "text", text: `Demo Bounds ${diff.classification}.${diff.widened ? " Auto-demoted to L0_OBSERVE." : ""} Scaffold to sign on disk (ML-DSA-65 + Ed25519).` }],
         structuredContent: { ...state, ok: true, widened: diff.widened, classification: diff.classification, demotedToL0: diff.widened, trustTier: state.trust.level, sha256: state.charter.sha256, boundsDiff: { ...diff, demotedToL0: diff.widened } },
       };
     }
@@ -4827,6 +4830,7 @@ async function handleToolCall(name, rawArgs) {
         limits: stateBefore.limits,
         trustLevel: stateBefore.trust.level,
         signatureValid: stateBefore.initialized ? stateBefore.charter.signed : true,
+        signatureProfile: stateBefore.initialized ? stateBefore.charter.signatureProfile : null,
         softwareHold: stateBefore.estop.softwareHold,
         mode: liveHardware ? "execute" : "preview",
         initialized: stateBefore.initialized,
@@ -4948,7 +4952,7 @@ async function handleToolCall(name, rawArgs) {
       return {
         content: [{
           type: "text",
-          text: `Bob pose '${pose}' (${poseSpec.label}) ${liveDispatched ? "DISPATCHED TO :8785" : "updated in sim"} · TCP [${nextTcp.map((v) => `${(v * 1000).toFixed(1)}mm`).join(", ")}] · Gripper ${targetGripperPct}% · Margin ${proposal.minMarginMm} mm · Receipt ${receipt.receiptId}`,
+          text: `Bob pose '${pose}' (${poseSpec.label}) ${liveDispatched ? "DISPATCHED TO :8785" : "updated in sim"} · TCP [${nextTcp.map((v) => `${(v * 1000).toFixed(1)}mm`).join(", ")}] · Gripper ${targetGripperPct}% · Margin ${proposal.minMarginMm} mm · Receipt ${receipt.receiptId}${receipt.signature ? ` (signed ${receipt.signature.alg || receipt.signature.algorithm || "pqc-hybrid-v1"}, kid=${receipt.signature.kid})` : ""}`,
         }],
         structuredContent: { moved: true, pose, liveDispatched, proposal, ...(bridgeResponse ? { bridgeResponse } : {}), state: nextState },
       };
@@ -5821,6 +5825,7 @@ async function handleToolCall(name, rawArgs) {
           limits: state.limits,
           trustLevel: state.trust.level,
           signatureValid: state.initialized ? state.charter.signed : true,
+          signatureProfile: state.initialized ? state.charter.signatureProfile : null,
           softwareHold: state.estop.softwareHold,
           mode: "preview",
           initialized: state.initialized,
@@ -5989,7 +5994,7 @@ function buildPromptMessages(name, args = {}) {
       return wrap(1, `Call propose_motion({ pose: "${pose}" }) to preview swept-path clearance without energizing motors. Summarize verdict, margin, and L0_OBSERVE lock state in 2-4 lines.`);
     }
     case "check-cell-health":
-      return wrap(2, 'Run read-only L0 diagnostics: call get_cell_status and open_workbench(tab="bench") to inspect serial buses, cameras, iPhone LiDAR (:8788), bridge (:8785), servo load, ROBOT.md signature, and fault logs.');
+      return wrap(2, 'Run read-only L0 diagnostics: call get_cell_status and open_workbench(tab="bench") to inspect serial buses, cameras, iPhone LiDAR (:8788), bridge (:8785), servo load, ROBOT.md signature and profile (pqc-hybrid-v1 or ed25519 classical only), and fault logs.');
     case "record-phone-bench": {
       const wantLan = String(a.lan || "").toLowerCase() === "true";
       return wrap(3, `Call get_cell_status and open_workbench(tab="bench") in read-only L0 mode, then share ${wantLan ? "LAN bench (--open --lan) and agy remote-control" : "local bench (--open)"} commands and confirm signed receipts.`);
@@ -6059,7 +6064,7 @@ async function handleRequest(req) {
           writeResult(id, {
             resources: [
               ...Object.entries(UI_RESOURCES).map(([uri, meta]) => ({ uri, name: meta.name, description: meta.description, mimeType: meta.mimeType, _meta: UI_CSP_META })),
-              { uri: "graft://cell/state", name: "Graft Cell State", description: "Current cell envelope, trust tier, charter verification, servo telemetry, iPhone LiDAR participant, and receipts (JSON).", mimeType: "application/json" },
+              { uri: "graft://cell/state", name: "Graft Cell State", description: "Current cell envelope, trust tier, charter verification and signature profile, servo telemetry, iPhone LiDAR participant, and receipts (JSON).", mimeType: "application/json" },
             ],
           });
         }

@@ -15,17 +15,27 @@
 //!   `domain_proof`, its validity dates, and whether it was valid when a passport was signed.
 //!
 //! Error messages match the website's word for word, so all three tell a user the same thing.
+//! Every signature slot accepts the hybrid profile `pqc-hybrid-v1` (see [`pq`]): signed with
+//! ML-DSA-65 (FIPS 204) and Ed25519; both must verify. Ed25519-only signatures still verify but
+//! are reported as profile `ed25519` (classical signature only), a `require_pq` option rejects
+//! them, and an Ed25519-only signature from a key that has an ML-DSA-65 half is rejected.
+//!
 //! A passing check says the record is intact and was signed by the key. It says nothing about
 //! whether a robot cell is safe.
 
 pub mod compliance_pack;
 pub mod pld_bundle;
+pub mod pq;
 pub mod wasm;
 
 pub use compliance_pack::{
     validate_hardware_safety_boundary, validate_sbom_json, verify_compliance_pack,
     CheckedCompliancePack, CompliancePackFileInfo, CompliancePackInput, CompliancePackOptions,
     HardwareBoundarySummary, SbomSummary,
+};
+pub use pq::{
+    key_has_pq, key_pq_kid, key_string, key_x, pq_kid_from_pub, verify_sig, verify_sig_any, PROFILE_ED25519,
+    PROFILE_HYBRID,
 };
 pub use pld_bundle::{
     verify_pld_bundle, CheckedPldBundle, CheckedPldEntry, PldBundleOptions, RedactedFieldRef,
@@ -153,7 +163,10 @@ fn b64url_decode(s: &str) -> Option<Vec<u8>> {
 }
 
 /// Ed25519 verification. `x` is the base64url public key, `sig` base64url (or standard base64).
+/// This is the raw classical primitive; record checks go through [`pq::verify_sig`], which
+/// applies the hybrid and no-downgrade rules.
 pub fn ed25519_verify(x: &str, sig: &str, msg: &[u8]) -> bool {
+    let x = pq::key_x(x);
     let Some(pk) = b64url_decode(x).and_then(|b| <[u8; 32]>::try_from(b).ok()) else { return false };
     let Ok(key) = VerifyingKey::from_bytes(&pk) else { return false };
     let raw = b64url_decode(sig).or_else(|| STANDARD.decode(sig).ok());
@@ -173,6 +186,10 @@ pub struct CheckedPassport {
     pub supersedes_passport_sha256: Option<String>,
     pub chain_root_sha256: Option<String>,
     pub issued_at: Option<i64>,
+    /// `pqc-hybrid-v1` or `ed25519` (classical signature only).
+    pub profile: String,
+    /// RCAN pq_kid of the signing key, when the key is hybrid.
+    pub pq_kid: Option<String>,
 }
 
 fn is_sha(v: &Value) -> bool {
@@ -203,7 +220,14 @@ pub(crate) fn has_private_key(v: &Value) -> bool {
         }
         Value::Array(a) => a.iter().any(has_private_key),
         Value::Object(o) => {
-            if o.get("kty").is_some_and(Value::is_string) && o.get("d").is_some_and(Value::is_string) {
+            if o.get("kty").is_some_and(Value::is_string)
+                && (o.get("d").is_some_and(Value::is_string) || o.get("priv").is_some_and(Value::is_string))
+            {
+                return true;
+            }
+            // pqc-hybrid-v1 key files: {"ed25519": {"sec"}, "ml_dsa": {"seed" | "sec"}}
+            let has = |k: &str, f: &str| o.get(k).and_then(|v| v.get(f)).is_some_and(Value::is_string);
+            if has("ed25519", "sec") || has("ml_dsa", "seed") || has("ml_dsa", "sec") {
                 return true;
             }
             o.values().any(has_private_key)
@@ -225,6 +249,12 @@ pub fn passport_hash(p: &Map<String, Value>) -> Result<String, String> {
 /// Check a signed passport against a public Ed25519 JWK. Same rules and messages as the
 /// website's `checkPassport`.
 pub fn check_passport(passport: &Value, jwk: &Value) -> Result<CheckedPassport, Vec<String>> {
+    check_passport_opts(passport, jwk, false)
+}
+
+/// [`check_passport`] with the `require_pq` option: when true, a passport signed with Ed25519
+/// only (classical signature only) is rejected.
+pub fn check_passport_opts(passport: &Value, jwk: &Value, require_pq: bool) -> Result<CheckedPassport, Vec<String>> {
     let Some(p) = passport.as_object() else { return Err(vec!["passport must be a JSON object".into()]) };
     let mut errors: Vec<String> = Vec::new();
     if p.get("schema").and_then(Value::as_str) != Some(PASSPORT_SCHEMA) {
@@ -282,10 +312,18 @@ pub fn check_passport(passport: &Value, jwk: &Value) -> Result<CheckedPassport, 
     if x.is_none() {
         errors.push("public_jwk must be an Ed25519 JWK {kty, crv, x}".into());
     }
+    let ml_pub = match pq::ml_pub_from_json(jwk) {
+        Ok(m) => m,
+        Err(e) => {
+            errors.push(format!("public_jwk: {e}"));
+            None
+        }
+    };
     if !errors.is_empty() {
         return Err(errors);
     }
     let x = x.unwrap();
+    let key = pq::key_string(x, ml_pub.as_deref());
 
     let computed = passport_hash(p).map_err(|e| vec![format!("passport cannot be canonicalized: {e}")])?;
     let claimed = p["passport_sha256"].as_str().unwrap();
@@ -294,17 +332,39 @@ pub fn check_passport(passport: &Value, jwk: &Value) -> Result<CheckedPassport, 
     }
 
     let kid = thumbprint(x);
-    let entry = p.get("signature").and_then(Value::as_array).and_then(|sigs| {
-        sigs.iter().find(|s| {
-            s.get("alg").and_then(Value::as_str) == Some("Ed25519")
-                && s.get("kid").and_then(Value::as_str) == Some(kid.as_str())
-                && s.get("sig").is_some_and(Value::is_string)
+    let by_kid: Vec<&Value> = p
+        .get("signature")
+        .and_then(Value::as_array)
+        .map(|sigs| {
+            sigs.iter()
+                .filter(|s| {
+                    matches!(s.get("alg").and_then(Value::as_str), Some("Ed25519" | "ed25519" | pq::PROFILE_HYBRID))
+                        && s.get("kid").and_then(Value::as_str) == Some(kid.as_str())
+                        && s.get("sig").is_some_and(Value::is_string)
+                })
+                .collect()
         })
-    });
-    let Some(entry) = entry else { return Err(vec![format!("no Ed25519 signature by key {kid} on this passport")]) };
+        .unwrap_or_default();
+    if by_kid.is_empty() {
+        return Err(vec![format!("no Ed25519 signature by key {kid} on this passport")]);
+    }
     let signed = canonicalize(&without(p, &["signature"])).map_err(|e| vec![e])?;
-    if !ed25519_verify(x, entry["sig"].as_str().unwrap(), signed.as_bytes()) {
-        return Err(vec!["the Ed25519 signature does not match this passport and key".into()]);
+    // Every entry by this key must verify (a stripped or tampered extra entry is not ignored).
+    let mut profile = pq::PROFILE_HYBRID;
+    for entry in &by_kid {
+        let alg = entry.get("alg").and_then(Value::as_str);
+        let pq_kid = entry.get("pq_kid").and_then(Value::as_str);
+        match pq::verify_sig(&key, entry["sig"].as_str().unwrap(), alg, pq_kid, signed.as_bytes(), require_pq) {
+            Ok(pr) => profile = pq::weaker(profile, pr),
+            Err(e) => {
+                let legacy_plain = alg != Some(pq::PROFILE_HYBRID) && ml_pub.is_none() && !require_pq;
+                return Err(vec![if legacy_plain {
+                    "the Ed25519 signature does not match this passport and key".into()
+                } else {
+                    format!("the passport signature does not verify: {e}")
+                }]);
+            }
+        }
     }
     Ok(CheckedPassport {
         passport_sha256: claimed.to_string(),
@@ -313,6 +373,8 @@ pub fn check_passport(passport: &Value, jwk: &Value) -> Result<CheckedPassport, 
         supersedes_passport_sha256: sup.and_then(Value::as_str).map(str::to_string),
         chain_root_sha256: root.and_then(Value::as_str).map(str::to_string),
         issued_at: p.get("issued_at_utc").and_then(Value::as_str).and_then(parse_time),
+        profile: profile.to_string(),
+        pq_kid: ml_pub.as_deref().map(pq::pq_kid_from_pub),
     })
 }
 
@@ -457,9 +519,23 @@ pub struct SignerKey {
     pub iat: Option<i64>,
     pub exp: Option<i64>,
     pub revoked_at: Option<i64>,
+    /// Raw ML-DSA-65 public key (`pqc_public_key`), when the signer key is hybrid.
+    pub ml_dsa_pub: Option<Vec<u8>>,
+    /// `pqc-hybrid-v1` or `ed25519`: the profile of the verified `domain_proof`.
+    pub profile: String,
 }
 
 impl SignerKey {
+    /// Key string (see [`pq`]) for this signer.
+    pub fn key(&self) -> String {
+        pq::key_string(&self.x, self.ml_dsa_pub.as_deref())
+    }
+
+    /// RCAN pq_kid, when hybrid.
+    pub fn pq_kid(&self) -> Option<String> {
+        self.ml_dsa_pub.as_deref().map(pq::pq_kid_from_pub)
+    }
+
     /// Was the key valid at `when`? Signed while valid counts, forever; revocation does not.
     pub fn valid_at(&self, when: i64) -> bool {
         !(self.iat.is_some_and(|t| when < t) || self.exp.is_some_and(|t| when > t) || self.revoked_at.is_some_and(|t| when >= t))
@@ -547,12 +623,28 @@ pub fn parse_signer_file(doc: &Value, domain: &str) -> Result<Vec<SignerKey>, St
                 return Err(format!("keys[{i}].exp is more than 365 days after iat (RCAN §5.8)"));
             }
         }
+        let ml_dsa_pub = pq::ml_pub_from_json(jwk).map_err(|e| format!("keys[{i}]: {e}"))?;
+        let key = pq::key_string(x, ml_dsa_pub.as_deref());
         let msg = proof_message(domain, &thumb);
-        let proof_ok = ko.get("domain_proof").and_then(Value::as_str).is_some_and(|s| ed25519_verify(x, s, msg.as_bytes()));
-        if !proof_ok {
-            return Err(format!("keys[{i}].domain_proof is missing or is not a signature by this key over \"{msg}\""));
-        }
-        out.push(SignerKey { thumb, x: x.to_string(), iat: opt(&iat), exp: opt(&exp), revoked_at: opt(&rev) });
+        let proof = ko.get("domain_proof").and_then(Value::as_str).map(|s| pq::verify_sig(&key, s, None, None, msg.as_bytes(), false));
+        let profile = match proof {
+            Some(Ok(pr)) => pr,
+            Some(Err(e)) if ml_dsa_pub.is_some() => {
+                return Err(format!("keys[{i}].domain_proof is not a pqc-hybrid-v1 signature by this key over \"{msg}\": {e}"));
+            }
+            _ => {
+                return Err(format!("keys[{i}].domain_proof is missing or is not a signature by this key over \"{msg}\""));
+            }
+        };
+        out.push(SignerKey {
+            thumb,
+            x: x.to_string(),
+            iat: opt(&iat),
+            exp: opt(&exp),
+            revoked_at: opt(&rev),
+            ml_dsa_pub,
+            profile: profile.to_string(),
+        });
     }
     if out.is_empty() {
         return Err(format!(
@@ -567,6 +659,18 @@ pub fn parse_signer_file(doc: &Value, domain: &str) -> Result<Vec<SignerKey>, St
 /// or a Bounded Embodiment key-0.1 file (`{"keys": [{"key_version": "0.1", "public_jwk": ...}]}`).
 /// Private keys are refused.
 pub fn public_jwks(doc: &Value) -> Result<Vec<Value>, String> {
+    // A robot-gate key file (`{"ed25519": {"pub"}, "ml_dsa": {"pub"}, "pq_kid"}`). The private
+    // variant is accepted: only the public halves are read, `sec` and `seed` are never used.
+    if let Some(ed_pub) = doc.get("ed25519").and_then(|e| e.get("pub")).and_then(Value::as_str) {
+        let raw = decode_base64_any(ed_pub).ok_or("ed25519.pub is not valid base64")?;
+        let x = validate_raw_ed25519_x(&raw)?;
+        let mut jwk = serde_json::json!({"kty": "OKP", "crv": "Ed25519", "x": x});
+        if let Some(ml) = pq::ml_pub_from_json(doc)? {
+            jwk["pq_kid"] = Value::String(pq::pq_kid_from_pub(&ml));
+            jwk["pqc_public_key"] = Value::String(URL_SAFE_NO_PAD.encode(&ml));
+        }
+        return Ok(vec![jwk]);
+    }
     if has_private_key(doc) {
         return Err("this key file contains a private key; use the public key only".into());
     }
@@ -575,16 +679,23 @@ pub fn public_jwks(doc: &Value) -> Result<Vec<Value>, String> {
             && j.get("crv").and_then(Value::as_str) == Some("Ed25519")
             && j.get("x").is_some_and(Value::is_string)
     };
-    let pick = |j: &Value| serde_json::json!({"kty": "OKP", "crv": "Ed25519", "x": j["x"]});
+    let pick = |j: &Value| -> Result<Value, String> {
+        let mut out = serde_json::json!({"kty": "OKP", "crv": "Ed25519", "x": j["x"]});
+        if let Some(ml) = pq::ml_pub_from_json(j)? {
+            out["pq_kid"] = Value::String(pq::pq_kid_from_pub(&ml));
+            out["pqc_public_key"] = Value::String(URL_SAFE_NO_PAD.encode(&ml));
+        }
+        Ok(out)
+    };
     if is_ed(doc) {
-        return Ok(vec![pick(doc)]);
+        return Ok(vec![pick(doc)?]);
     }
     let mut out = Vec::new();
     if let Some(keys) = doc.get("keys").and_then(Value::as_array) {
         for k in keys {
             let j = if k.get("key_version").and_then(Value::as_str) == Some("0.1") { &k["public_jwk"] } else { k };
             if is_ed(j) {
-                out.push(pick(j));
+                out.push(pick(j)?);
             }
         }
     }
@@ -707,10 +818,13 @@ pub fn parse_public_keys_text(text: &str) -> Result<Vec<String>, String> {
     Ok(vec![validate_raw_ed25519_x(&raw)?])
 }
 
-/// Parse Ed25519 public key(s) from a JSON value (PEM string, raw key string, JWK, JWKS, key-0.1, or array).
-/// Always refuses private keys.
+/// Parse public key(s) from a JSON value (PEM string, raw key string, JWK, JWKS, key-0.1,
+/// robot-gate key file, or array). Returns key strings (see [`pq`]): hybrid keys keep their
+/// ML-DSA-65 half. Refuses private keys, except that a robot-gate key file is read for its
+/// public halves only.
 pub fn parse_public_keys_value(v: &Value) -> Result<Vec<String>, String> {
-    if has_private_key(v) {
+    let is_key_file = v.get("ed25519").and_then(|e| e.get("pub")).is_some_and(Value::is_string);
+    if !is_key_file && has_private_key(v) {
         return Err("this key file contains a private key; use the public key only".into());
     }
     match v {
@@ -731,7 +845,9 @@ pub fn parse_public_keys_value(v: &Value) -> Result<Vec<String>, String> {
                     .ok_or_else(|| "JWK missing x field".to_string())?;
                 let raw = decode_base64_any(x)
                     .ok_or_else(|| "JWK x field is not valid base64url".to_string())?;
-                out.push(validate_raw_ed25519_x(&raw)?);
+                let x = validate_raw_ed25519_x(&raw)?;
+                let ml = pq::ml_pub_from_json(&j)?;
+                out.push(pq::key_string(&x, ml.as_deref()));
             }
             Ok(out)
         }
@@ -774,11 +890,19 @@ pub struct ForeseenFileCheck {
     pub kid: Option<String>,
     pub signature_valid: Option<bool>,
     pub status: String,
+    /// `pqc-hybrid-v1` or `ed25519` when the footer signature verified.
+    pub profile: Option<String>,
 }
 
 /// Verify a `foreseen_changes.yaml` file's SHA-256 and `# FORESEEN-SIG kid=... sig=...` footer,
 /// matching `robot_gate.foreseen.load`.
 pub fn verify_foreseen_file(raw: &[u8], pubkeys: &[String]) -> ForeseenFileCheck {
+    verify_foreseen_file_opts(raw, pubkeys, false)
+}
+
+/// [`verify_foreseen_file`] with `require_pq` (rejects an Ed25519-only footer signature).
+/// The footer is `# FORESEEN-SIG kid=<kid> [pq_kid=<8 hex>] sig=<value>`.
+pub fn verify_foreseen_file_opts(raw: &[u8], pubkeys: &[String], require_pq: bool) -> ForeseenFileCheck {
     let sha256 = sha256_hex(raw);
     let Ok(text) = std::str::from_utf8(raw) else {
         return ForeseenFileCheck {
@@ -787,6 +911,7 @@ pub fn verify_foreseen_file(raw: &[u8], pubkeys: &[String]) -> ForeseenFileCheck
             kid: None,
             signature_valid: Some(false),
             status: "invalid_utf8".into(),
+            profile: None,
         };
     };
     let trimmed_end = text.trim_end_matches(|c: char| c.is_ascii_whitespace());
@@ -797,6 +922,7 @@ pub fn verify_foreseen_file(raw: &[u8], pubkeys: &[String]) -> ForeseenFileCheck
             kid: None,
             signature_valid: Some(false),
             status: "unsigned".into(),
+            profile: None,
         };
     };
     let footer_line = &trimmed_end[last_nl + 1..];
@@ -807,13 +933,17 @@ pub fn verify_foreseen_file(raw: &[u8], pubkeys: &[String]) -> ForeseenFileCheck
             kid: None,
             signature_valid: Some(false),
             status: "unsigned".into(),
+            profile: None,
         };
     };
     let mut kid: Option<&str> = None;
     let mut sig: Option<&str> = None;
+    let mut fpq_kid: Option<&str> = None;
     for tok in rest.split_ascii_whitespace() {
         if let Some(v) = tok.strip_prefix("kid=") {
             kid = Some(v);
+        } else if let Some(v) = tok.strip_prefix("pq_kid=") {
+            fpq_kid = Some(v);
         } else if let Some(v) = tok.strip_prefix("sig=") {
             sig = Some(v);
         } else {
@@ -823,6 +953,7 @@ pub fn verify_foreseen_file(raw: &[u8], pubkeys: &[String]) -> ForeseenFileCheck
                 kid: None,
                 signature_valid: Some(false),
                 status: "invalid_footer".into(),
+                profile: None,
             };
         }
     }
@@ -833,13 +964,14 @@ pub fn verify_foreseen_file(raw: &[u8], pubkeys: &[String]) -> ForeseenFileCheck
             kid: kid.map(str::to_string),
             signature_valid: Some(false),
             status: "invalid_footer".into(),
+            profile: None,
         };
     };
     if kid_str.is_empty()
         || sig_str.is_empty()
         || !sig_str
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_' | b'.'))
     {
         return ForeseenFileCheck {
             sha256,
@@ -847,6 +979,7 @@ pub fn verify_foreseen_file(raw: &[u8], pubkeys: &[String]) -> ForeseenFileCheck
             kid: Some(kid_str.to_string()),
             signature_valid: Some(false),
             status: "invalid_footer".into(),
+            profile: None,
         };
     }
     if pubkeys.is_empty() {
@@ -856,13 +989,13 @@ pub fn verify_foreseen_file(raw: &[u8], pubkeys: &[String]) -> ForeseenFileCheck
             kid: Some(kid_str.to_string()),
             signature_valid: None,
             status: "signature_not_checked_no_key".into(),
+            profile: None,
         };
     }
     // Python foreseen.py: body = text[:m.start()].rstrip("\n")
     let body = text[..last_nl].trim_end_matches('\n');
-    let ok = pubkeys
-        .iter()
-        .any(|x| ed25519_verify(x, sig_str, body.as_bytes()));
+    let res = pq::verify_sig_any(pubkeys, sig_str, None, fpq_kid, body.as_bytes(), require_pq);
+    let ok = res.is_ok();
     ForeseenFileCheck {
         sha256,
         footer_present: true,
@@ -873,6 +1006,7 @@ pub fn verify_foreseen_file(raw: &[u8], pubkeys: &[String]) -> ForeseenFileCheck
         } else {
             "invalid_signature".into()
         },
+        profile: res.ok().map(str::to_string),
     }
 }
 
@@ -893,6 +1027,8 @@ pub struct ChangeVerifyOptions {
     /// If true, fail when an approver signature is present on a decision record and no approver
     /// public key is supplied to verify it.
     pub require_approver_keys: bool,
+    /// If true, reject Ed25519-only (classical) signatures: every signature must be pqc-hybrid-v1.
+    pub require_pq: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -925,6 +1061,9 @@ pub struct CheckedChangeRecord {
     pub approver_signature_present: bool,
     pub approver_signature_verified: Option<bool>,
     pub decision: Option<ApproverDecisionSummary>,
+    /// Weakest verified signature profile on the record: `pqc-hybrid-v1` or `ed25519`
+    /// (`None` for an unsigned sha256-digest record in an unsigned cell).
+    pub signature_profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -955,6 +1094,9 @@ pub struct CheckedChangeChain {
     pub foreseen_file_signature_valid: Option<bool>,
     pub approver_decisions: Vec<ApproverDecisionSummary>,
     pub records: Vec<CheckedChangeRecord>,
+    /// Weakest signature profile across the chain: `pqc-hybrid-v1`, `ed25519`, or `None` if no
+    /// record carries a key signature.
+    pub signature_profile: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1012,6 +1154,18 @@ fn extract_foreseen_sha_checked(
         (Some(a), _) => Ok(Some(a)),
         (None, Some(b)) => Ok(Some(b)),
         (None, None) => Ok(None),
+    }
+}
+
+/// Error text for a signature that did not verify: the legacy message for a plain Ed25519
+/// mismatch against classical keys (so existing tooling keeps matching), otherwise the
+/// hybrid / policy reason.
+fn sig_mismatch(label: &str, legacy: &str, is_hybrid: bool, keys: &[&String], require_pq: bool, reason: &str) -> String {
+    let plain = !is_hybrid && !require_pq && keys.iter().all(|k| !pq::key_has_pq(k));
+    if plain {
+        format!("{label}: {legacy}")
+    } else {
+        format!("{label}: {legacy}: {reason}")
     }
 }
 
@@ -1112,6 +1266,13 @@ fn verify_change_record_inner(
     let mut approver_sig_verified: Option<bool> = None;
     let mut primary_alg = String::new();
     let mut primary_kid: Option<String> = None;
+    let mut rec_profile: Option<&'static str> = None;
+    let mut note_profile = |p: &'static str| {
+        rec_profile = Some(match rec_profile {
+            Some(prev) => pq::weaker(prev, p),
+            None => p,
+        });
+    };
 
     for (idx, s) in sigs.iter().enumerate() {
         let Some(so) = s.as_object() else {
@@ -1137,13 +1298,25 @@ fn verify_change_record_inner(
         }
 
         let alg_lower = alg.to_ascii_lowercase();
-        let Some(raw) = decode_base64_any(sig_str) else {
-            errors.push(format!("{label}: signature[{idx}] is not valid base64"));
-            continue;
+        let is_hybrid = alg_lower == pq::PROFILE_HYBRID;
+        let raw = if is_hybrid {
+            Vec::new()
+        } else {
+            let Some(raw) = decode_base64_any(sig_str) else {
+                errors.push(format!("{label}: signature[{idx}] is not valid base64"));
+                continue;
+            };
+            raw
+        };
+        let entry_pq_kid = so.get("pq_kid").and_then(Value::as_str);
+        let alg_arg = if is_hybrid { Some(pq::PROFILE_HYBRID) } else { Some("ed25519") };
+        let verify_with = |keys: &[&String]| -> Result<&'static str, String> {
+            let owned: Vec<String> = keys.iter().map(|k| (*k).clone()).collect();
+            pq::verify_sig_any(&owned, sig_str, alg_arg, entry_pq_kid, body_bytes, opts.require_pq)
         };
 
-        if alg_lower == "ed25519" {
-            if raw.len() != 64 {
+        if alg_lower == "ed25519" || is_hybrid {
+            if !is_hybrid && raw.len() != 64 {
                 errors.push(format!(
                     "{label}: signature[{idx}] Ed25519 signature must be 64 bytes"
                 ));
@@ -1164,40 +1337,40 @@ fn verify_change_record_inner(
                                         .and_then(|d| d.get("approver_id"))
                                         .and_then(Value::as_str)
                                         == Some(lbl.as_str())
-                                    || kid.as_deref() == Some(thumbprint(x).as_str());
+                                    || kid.as_deref() == Some(thumbprint(pq::key_x(x)).as_str());
                                 if matches_id {
                                     matching_keys.push(x);
                                 }
                             }
                         }
                     }
-                    let ok = matching_keys
-                        .iter()
-                        .any(|x| ed25519_verify(x, sig_str, body_bytes));
-                    if ok {
-                        approver_sig_verified = Some(true);
-                    } else {
-                        approver_sig_verified = Some(false);
-                        errors.push(format!(
-                            "{label}: approver Ed25519 signature does not match"
-                        ));
+                    match verify_with(&matching_keys) {
+                        Ok(p) => {
+                            approver_sig_verified = Some(true);
+                            note_profile(p);
+                        }
+                        Err(e) => {
+                            approver_sig_verified = Some(false);
+                            errors.push(sig_mismatch(&label, "approver Ed25519 signature does not match", is_hybrid, &matching_keys, opts.require_pq, &e));
+                        }
                     }
                 } else if !has_non_approver_sig {
                     // Approver-key-only record: allow verifying with cell_pubkeys if caller passed the key via --pubkey.
-                    let ok = opts
-                        .cell_pubkeys
-                        .iter()
-                        .any(|x| ed25519_verify(x, sig_str, body_bytes));
-                    if ok {
-                        approver_sig_verified = Some(true);
-                    } else if opts.cell_pubkeys.is_empty() {
+                    let cell_refs: Vec<&String> = opts.cell_pubkeys.iter().collect();
+                    if opts.cell_pubkeys.is_empty() {
                         approver_sig_verified = Some(false);
                         errors.push(format!("{label}: approver Ed25519 public key missing"));
                     } else {
-                        approver_sig_verified = Some(false);
-                        errors.push(format!(
-                            "{label}: approver Ed25519 signature does not match"
-                        ));
+                        match verify_with(&cell_refs) {
+                            Ok(p) => {
+                                approver_sig_verified = Some(true);
+                                note_profile(p);
+                            }
+                            Err(e) => {
+                                approver_sig_verified = Some(false);
+                                errors.push(sig_mismatch(&label, "approver Ed25519 signature does not match", is_hybrid, &cell_refs, opts.require_pq, &e));
+                            }
+                        }
                     }
                 } else if opts.require_approver_keys {
                     approver_sig_verified = Some(false);
@@ -1207,16 +1380,22 @@ fn verify_change_record_inner(
                 }
             } else if opts.cell_pubkeys.is_empty() {
                 errors.push(format!("{label}: Ed25519 public key missing"));
-            } else if opts
-                .cell_pubkeys
-                .iter()
-                .any(|x| ed25519_verify(x, sig_str, body_bytes))
-            {
-                cell_sig_verified = true;
             } else {
-                errors.push(format!(
-                    "{label}: signature does not match (record changed)"
-                ));
+                let cell_refs: Vec<&String> = opts.cell_pubkeys.iter().collect();
+                match verify_with(&cell_refs) {
+                    Ok(p) => {
+                        cell_sig_verified = true;
+                        note_profile(p);
+                    }
+                    Err(e) => errors.push(sig_mismatch(
+                        &label,
+                        "signature does not match (record changed)",
+                        is_hybrid,
+                        &cell_refs,
+                        opts.require_pq,
+                        &e,
+                    )),
+                }
             }
         } else if alg_lower == "sha256" {
             if !opts.cell_pubkeys.is_empty() {
@@ -1365,6 +1544,7 @@ fn verify_change_record_inner(
         approver_signature_present: approver_sig_present,
         approver_signature_verified: approver_sig_verified,
         decision: decision_summary,
+        signature_profile: rec_profile.map(str::to_string),
     })
 }
 
@@ -1401,7 +1581,7 @@ pub fn verify_change_chain(
                 } else {
                     &opts.foreseen_pubkeys
                 };
-                let fc = verify_foreseen_file(raw, fkeys);
+                let fc = verify_foreseen_file_opts(raw, fkeys, opts.require_pq);
                 if let Some(exp_str) = maybe_exp {
                     let Some(norm) = normalize_sha256_hex(exp_str) else {
                         return Err(ChangeChainError {
@@ -1571,6 +1751,13 @@ pub fn verify_change_chain(
     }
 
     let head = checked_records.last().unwrap();
+    let mut chain_profile: Option<&'static str> = None;
+    for r in &checked_records {
+        if let Some(p) = r.signature_profile.as_deref() {
+            let p: &'static str = if p == pq::PROFILE_HYBRID { pq::PROFILE_HYBRID } else { pq::PROFILE_ED25519 };
+            chain_profile = Some(chain_profile.map_or(p, |c| pq::weaker(c, p)));
+        }
+    }
     let open_review_seqs: Vec<u64> = open_reviews.into_iter().collect();
     Ok(CheckedChangeChain {
         record_count: checked_records.len() as u64,
@@ -1589,5 +1776,6 @@ pub fn verify_change_chain(
         foreseen_file_signature_valid: foreseen_file_check.and_then(|fc| fc.signature_valid),
         approver_decisions,
         records: checked_records,
+        signature_profile: chain_profile.map(str::to_string),
     })
 }

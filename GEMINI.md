@@ -9,14 +9,14 @@ This extension configures two local MCP servers:
 
 ## 1. Hard Safety Boundary (`0 PL/SIL`) & `L0_OBSERVE` Default
 
-- Every software check (swept-path/whole-arm collision, physical joint stop checks, Ed25519 `ROBOT.md` & `envelope.json` signatures, `gate.yaml` rules, scene marks, OAK-D/iPhone LiDAR depth, STS3215 load/contact-resistance sensing, simulation rollouts, and `software_hold`) provides **0 PL/SIL** functional-safety credit.
+- Every software check (swept-path/whole-arm collision, physical joint stop checks, ML-DSA-65 + Ed25519 `ROBOT.md` & `envelope.json` signatures, `gate.yaml` rules, scene marks, OAK-D/iPhone LiDAR depth, STS3215 load/contact-resistance sensing, simulation rollouts, and `software_hold`) provides **0 PL/SIL** functional-safety credit.
 - Software gating never replaces a dedicated hardware safety controller, physical guarding, risk assessment, or a hardwired, immediately reachable **ISO 13850** Emergency Stop (E-stop).
 - Every workspace starts strictly in read-only **`L0_OBSERVE`** mode (motors locked). Explain `L0_OBSERVE` plainly to newcomers, keep replies to 2-4 concise lines alongside visual cards, and never energize actuators or escalate trust tiers without explicit human confirmation, clear physical workspace line-of-sight, and verified **ISO 13850** E-stop reach.
 
 ## 2. Bootstrapping & Editing a Signed Cell
 
 1. Call `get_cell_status` first to inspect existing manifests, USB serial ports, cameras (`wrist`, `overhead`, `side`), `iphoneParticipant`, `servoTelemetry`, `kinematics`, and passive `roboticsEcosystem`. Do not overwrite an existing signed cell.
-2. In an empty folder, call `scaffold_robot_cell` (`writeNow: false` for preview across 28 presets such as `demo-arm`, `so-arm101`, `ur5e`, `fairino-fr5`, `xarm6`, `asimov-1`, with optional `mountHeightMm` and `addChassisKeepOut`; `writeNow: true` once confirmed) to write an Ed25519-signed `L0_OBSERVE` cell (`ROBOT.md` v1.1, `envelope.json`, `gate.yaml` with opt-in integrations OFF, `foreseen_changes.yaml`, `hardware_safety_boundary.json`, loopback gateway files, `.robot-gate/trust_ladder.json`, signed `.robot-gate/gate_receipt.json`, and SHA-256 hash-chained `.robot-gate/audit_log.jsonl`).
+2. In an empty folder, call `scaffold_robot_cell` (`writeNow: false` for preview across 28 presets such as `demo-arm`, `so-arm101`, `ur5e`, `fairino-fr5`, `xarm6`, `asimov-1`, with optional `mountHeightMm` and `addChassisKeepOut`; `writeNow: true` once confirmed) to write a signed `L0_OBSERVE` cell (`pqc-hybrid-v1`: ML-DSA-65 + Ed25519; `ROBOT.md` v1.1, `envelope.json`, `gate.yaml` with opt-in integrations OFF, `foreseen_changes.yaml`, `hardware_safety_boundary.json`, loopback gateway files, `.robot-gate/keys/robot_gate.key.json`, `.robot-gate/trust_ladder.json`, signed `.robot-gate/gate_receipt.json`, and SHA-256 hash-chained `.robot-gate/audit_log.jsonl`).
 3. Edit bounds via `open_workbench(tab="bounds")` (Tighten vs Widen diff, auto-demotes to `L0_OBSERVE` on widen, auto-re-signs). After any approved CLI edit to `ROBOT.md`, immediately run `uvx --from "robot-gate>=0.5.3" robot-gate sign`.
 
 ## 3. Verified Motion, Watch Space & Active Sensors

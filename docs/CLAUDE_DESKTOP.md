@@ -1,6 +1,6 @@
 # Graft Robotics for Claude Code & Claude Desktop (Anthropic)
 
-Connect Anthropic Claude Code or Claude Desktop to the Graft Robotics Workbench MCP Apps server (`scripts/workbench-mcp.mjs`, **14 model + 19 app-only = 33 MCP tools**) for 2D/3D swept-path pre-flight collision checks, Watch Space standing orders, active iPhone Pro LiDAR sensing, Ed25519-signed `ROBOT.md` cells, and offline compliance tooling.
+Connect Anthropic Claude Code or Claude Desktop to the Graft Robotics Workbench MCP Apps server (`scripts/workbench-mcp.mjs`, **14 model + 19 app-only = 33 MCP tools**) for 2D/3D swept-path pre-flight collision checks, Watch Space standing orders, active iPhone Pro LiDAR sensing, `ROBOT.md` cells signed with ML-DSA-65 and Ed25519, and offline compliance tooling.
 
 > **Safety Boundary (`0 PL/SIL`):** Every session and newly scaffolded cell starts in read-only **`L0_OBSERVE`** mode (motors locked). All software checks, hooks, signatures, LiDAR depth, servo load sensing, and `software_hold` carry **0 PL/SIL** functional-safety credit and never replace a dedicated hardware safety controller, physical guarding, or a hardwired **ISO 13850** Emergency Stop (E-stop) within reach.
 
@@ -24,7 +24,7 @@ Local clone alternative: `claude --plugin-dir /path/to/robot-gate`.
 
 | Command | Purpose |
 | --- | --- |
-| `/graft-robotics:setup-cell` | Scan local arms/cameras/iPhone LiDAR and scaffold an Ed25519-signed `L0_OBSERVE` cell |
+| `/graft-robotics:setup-cell` | Scan local arms/cameras/iPhone LiDAR and scaffold a signed `L0_OBSERVE` cell (ML-DSA-65 + Ed25519) |
 | `/graft-robotics:operate` | Run a plain-English goal (look, nudge, pick, place, Watch Space, or MuJoCo sim rehearsal) |
 | `/graft-robotics:preflight` | Run a zero-IK 5-stage swept-path and joint-stop preview (`propose_motion`) |
 | `/graft-robotics:diagnose` | Strictly read-only `L0_OBSERVE` hardware, camera/LiDAR, servo load, signature, and fault check |
@@ -93,7 +93,7 @@ Serves 3 strict-CSP interactive HTML apps (`text/html;profile=mcp-app`, zero ext
 | --- | --- | --- |
 | `ui://graft-robotics/workbench.html` | `open_workbench`, `open_charter_viewer` | 3 modes (**Guided** / **Operator** / **Engineer**), **2D Ortho** & **3D World Mesh**, Watch Space (`watch_space`), iPhone Pro LiDAR Side Cam PiP + 2-point gap measure, STS3215 servo load / contact-resistance strip (`0 PL/SIL`), Bounds Tighten/Widen auto-re-sign editor, signed Charter, Receipts, Bench cameras/chat/marks |
 | `ui://graft-robotics/motion-approval.html` | `propose_motion` | Inline 5-stage swept-path Motion Approval card with multi-link posture transition, clearance (mm), colliding link, `planHash`, and `L0_OBSERVE` / armed badges |
-| `ui://graft-robotics/cell-scaffolder.html` | `scaffold_robot_cell` | Interactive preset selector across 28 robot embodiments with optional `mountHeightMm` and one-click Ed25519 signing |
+| `ui://graft-robotics/cell-scaffolder.html` | `scaffold_robot_cell` | Interactive preset selector across 28 robot embodiments with optional `mountHeightMm` and one-click signing (ML-DSA-65 + Ed25519) |
 
 Starter prompts (zero hardware required, read-only `L0_OBSERVE`):
 1. `Open the Graft Robotics Workbench and scan for connected arms, cameras, or iPhone LiDAR.`

@@ -1,7 +1,7 @@
 """Verifiable Cell Passport, 10-Year EU 2023/1230 Annex IV Lineage Chain & Offline Verification Card.
 
 Implements schema `graft.cell_passport/0.1`:
-  - Compact, privacy-safe, Ed25519-signed **Verifiable Cell Passport** (`GRAFT_CELL_PASSPORT.json`)
+  - Compact, privacy-safe, signed **Verifiable Cell Passport** (`GRAFT_CELL_PASSPORT.json`)
     for Factory EHS Officers, Commercial Insurers, Enterprise Buyers, and EU Notified Bodies
     — zero proprietary trajectories, source code, or private keys ever enter a passport.
   - Cryptographic 10-year **Annex IV Lineage Chain** (`supersedes_passport_sha256` & `chain_root_sha256`)
@@ -10,8 +10,11 @@ Implements schema `graft.cell_passport/0.1`:
     verification, zero-upload browser verification, explicit 0 PL/SIL ISO 13850 hardware safety
     boundary, Systems Integrator attribution, and a copy-paste Standard Procurement / RFP Clause.
 
-Signing uses `bounded_embodiment.signing` (via `robot_gate.bounded_bridge`) over RFC 8785 JCS
-canonical JSON so passports stay 100% consistent with `robot-gate`'s Ed25519 keyring.
+Signatures use profile pqc-hybrid-v1 (Ed25519 + ML-DSA-65, both must verify) in the
+bounded-embodiment `signature` list slot, over the same RFC 8785 JCS signing input:
+`{"alg": "pqc-hybrid-v1", "kid": <RFC 7638 thumbprint of the Ed25519 key>, "pq_kid": <8 hex>,
+"sig": "pqc-hybrid-v1.<ed25519>.<ml_dsa>"}`. Legacy `Ed25519` entries still verify as classical
+signature only, unless the signer's key has an ML-DSA-65 half or `require_pq` is set.
 """
 
 from __future__ import annotations
@@ -25,25 +28,18 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from bounded_embodiment.findings import errors as _be_errors
 from bounded_embodiment.signing import (
     ED25519 as _BE_ED25519,
     keyring_from_entries as _be_keyring_from_entries,
-    sign as _be_sign,
-    thumbprint as _be_thumbprint,
-    verify as _be_verify,
 )
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from . import SAFETY_BOUNDARY_STATEMENT
+from . import SAFETY_BOUNDARY_STATEMENT, pqsig
 
 try:  # optional Rust kernel; also carries graft-verify, an independent second verifier
     from graft_core import verify_json as _gv_verify_json  # type: ignore[attr-defined]
 except Exception:  # pragma: no cover - absent or older graft-core
     _gv_verify_json = None
 from .bounded_bridge import (
-    private_pem_to_jwk,
     public_pem_to_jwk,
     sha256_canonical,
 )
@@ -96,6 +92,8 @@ def _contains_private_key_in_obj(obj: Any) -> bool:
             return True
         if obj.get("kty") == "AKP" and obj.get("priv"):
             return True
+        if pqsig.looks_like_private_key_json({k: obj[k] for k in ("ed25519", "ml_dsa", "kind") if k in obj}):
+            return True
         for k, v in obj.items():
             if str(k) in {"private_key", "private_key_pem", "private_jwk"} and v:
                 return True
@@ -137,29 +135,31 @@ def _normalize_integrator(integrator: Mapping[str, Any] | None) -> dict[str, str
     return norm
 
 
-def _public_jwk_from_pem_bytes(raw: bytes) -> dict[str, str]:
-    pub = serialization.load_pem_public_key(raw)
-    if not isinstance(pub, Ed25519PublicKey):
-        raise ValueError("Public key must be Ed25519")
-    import base64
+def _be_thumbprint(jwk: Mapping[str, Any]) -> str:
+    return pqsig.jwk_thumbprint(str(jwk["x"]))
 
-    x_raw = pub.public_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PublicFormat.Raw,
-    )
-    x_b64 = base64.urlsafe_b64encode(x_raw).rstrip(b"=").decode("ascii")
-    return {"kty": "OKP", "crv": _BE_ED25519, "x": x_b64}
+
+def _public_jwk_from_pem_bytes(raw: bytes) -> dict[str, str]:
+    return pqsig.load_public_keys(raw).okp_jwk()
+
+
+def _clean_public_jwk(key_obj: Mapping[str, Any]) -> dict[str, str]:
+    """OKP JWK members we keep: kty, crv, x, and for hybrid keys pq_kid + pqc_public_key."""
+    return pqsig.load_public_keys(
+        {k: key_obj[k] for k in ("kty", "crv", "x", "pq_kid", "pqc_public_key") if k in key_obj}
+    ).okp_jwk()
 
 
 def _coerce_public_jwk(key_obj: Any) -> dict[str, str]:
-    """Convert an Ed25519 public key (Path, PEM bytes/str, JWK dict, or key-0.1 entry) to public OKP JWK."""
+    """Convert a public key (Path, PEM bytes/str, hybrid key-file JSON, JWK dict, or key-0.1 entry)
+    to a public OKP JWK. Hybrid keys keep `pq_kid` and `pqc_public_key` (ML-DSA-65)."""
     if isinstance(key_obj, Path):
         if not key_obj.is_file():
             raise ValueError(f"Public key file does not exist: {key_obj}")
         raw = key_obj.read_bytes()
         if b"PRIVATE KEY" in raw.upper():
             raise ValueError("Refusing private key where public key is required")
-        if key_obj.suffix.lower() == ".json":
+        if raw.lstrip().startswith(b"{"):
             parsed = json.loads(raw.decode("utf-8"))
             return _coerce_public_jwk(parsed)
         return public_pem_to_jwk(key_obj)
@@ -175,28 +175,56 @@ def _coerce_public_jwk(key_obj: Any) -> dict[str, str]:
             raise ValueError("Refusing private key PEM where public key is required")
         if "BEGIN PUBLIC KEY" in text:
             return _public_jwk_from_pem_bytes(text.encode("utf-8"))
+        if text.startswith("{"):
+            return _coerce_public_jwk(json.loads(text))
         candidate = Path(text)
         if candidate.is_file():
             return _coerce_public_jwk(candidate)
-        raise ValueError("Public key string must be an Ed25519 public PEM or existing file path")
+        raise ValueError("Public key string must be a public PEM, public key JSON, or an existing key file path")
 
     if isinstance(key_obj, Mapping):
-        if "d" in key_obj or "private_jwk" in key_obj:
-            raise ValueError("Refusing JWK containing private key scalar 'd'")
+        if "d" in key_obj or "private_jwk" in key_obj or pqsig.looks_like_private_key_json(key_obj):
+            raise ValueError("Refusing private key material where a public key is required")
         if "public_jwk" in key_obj and isinstance(key_obj["public_jwk"], Mapping):
             return _coerce_public_jwk(key_obj["public_jwk"])
         if key_obj.get("kty") == "OKP" and key_obj.get("crv") == _BE_ED25519 and isinstance(key_obj.get("x"), str):
-            jwk = {"kty": "OKP", "crv": _BE_ED25519, "x": str(key_obj["x"])}
-            # Validate thumbprint computation
-            _be_thumbprint(jwk)
-            return jwk
+            return _clean_public_jwk(key_obj)
+        if isinstance(key_obj.get("ed25519"), Mapping):
+            return pqsig.load_public_keys(key_obj).okp_jwk()
         raise ValueError("Unsupported public key mapping format")
 
     raise ValueError(f"Unsupported public key type: {type(key_obj).__name__}")
 
 
+def _keyring_from_list(entries: Sequence[Any]) -> dict[str, dict[str, str]]:
+    """Keyring from a list of key-0.1 entries or bare JWKs (RCAN rcan-keys.json `keys`).
+
+    key-0.1 entries go through bounded-embodiment (validity, revocation); a hybrid
+    `pqc_public_key` on the entry's public_jwk is carried over so downgrade is refused."""
+    ring: dict[str, dict[str, str]] = {}
+    be_entries = []
+    for e in entries:
+        if isinstance(e, Mapping) and e.get("key_version") == "0.1":
+            be_entries.append(e)
+        elif isinstance(e, Mapping) and e.get("kty") == "OKP" and e.get("crv") == _BE_ED25519:
+            if e.get("revoked") or e.get("revoked_at"):
+                continue
+            jwk = _clean_public_jwk(e)
+            ring[_be_thumbprint(jwk)] = jwk
+    if be_entries:
+        for kid, jwk in _be_keyring_from_entries(be_entries).items():
+            full = dict(jwk)
+            for e in be_entries:
+                pj = e.get("public_jwk") if isinstance(e.get("public_jwk"), Mapping) else {}
+                if pj.get("x") == jwk.get("x") and pj.get("pqc_public_key"):
+                    full = _clean_public_jwk(pj)
+            ring[kid] = full
+    return ring
+
+
 def _normalize_keyring(public_keys_by_kid: Mapping[str, Any] | Path | str | None) -> dict[str, dict[str, str]]:
-    """Normalize a public key Path, single JWK/PEM, keyring JSON, or `{kid: key}` mapping into a keyring."""
+    """Normalize a public key Path, single JWK/PEM, key-file JSON, keyring JSON, or `{kid: key}`
+    mapping into `{kid: OKP JWK}` (hybrid JWKs carry `pqc_public_key`)."""
     if public_keys_by_kid is None:
         return {}
 
@@ -207,29 +235,32 @@ def _normalize_keyring(public_keys_by_kid: Mapping[str, Any] | Path | str | None
             return {_be_thumbprint(jwk): jwk}
         if not p.is_file():
             raise ValueError(f"Public key / keyring path not found: {p}")
-        if p.suffix.lower() == ".json":
-            parsed = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(parsed, Mapping) and "keys" in parsed and isinstance(parsed["keys"], list):
-                return _be_keyring_from_entries(parsed["keys"])
+        raw = p.read_bytes()
+        if raw.lstrip().startswith((b"{", b"[")):
+            parsed = json.loads(raw.decode("utf-8"))
             if isinstance(parsed, list):
-                return _be_keyring_from_entries(parsed)
+                return _keyring_from_list(parsed)
             if isinstance(parsed, Mapping):
                 return _normalize_keyring(parsed)
             raise ValueError("Keyring JSON must be an object or list of key entries")
-        jwk = public_pem_to_jwk(p)
+        jwk = _coerce_public_jwk(p)
         return {_be_thumbprint(jwk): jwk}
 
     if isinstance(public_keys_by_kid, Mapping):
-        # Single JWK dict directly
-        if public_keys_by_kid.get("kty") == "OKP" and "x" in public_keys_by_kid:
+        if pqsig.looks_like_private_key_json(public_keys_by_kid):
+            raise ValueError("Refusing private key material where a public keyring is required")
+        # Single JWK dict directly, or a robot-gate key file
+        if (public_keys_by_kid.get("kty") == "OKP" and "x" in public_keys_by_kid) or isinstance(
+            public_keys_by_kid.get("ed25519"), Mapping
+        ):
             jwk = _coerce_public_jwk(public_keys_by_kid)
             return {_be_thumbprint(jwk): jwk}
         # Keyring JSON object {"keys": [...]}
         if "keys" in public_keys_by_kid and isinstance(public_keys_by_kid["keys"], list):
-            return _be_keyring_from_entries(public_keys_by_kid["keys"])
+            return _keyring_from_list(public_keys_by_kid["keys"])
         # Single key-0.1 entry dict
         if public_keys_by_kid.get("key_version") == "0.1" and "public_jwk" in public_keys_by_kid:
-            return _be_keyring_from_entries([public_keys_by_kid])
+            return _keyring_from_list([public_keys_by_kid])
 
         ring: dict[str, dict[str, str]] = {}
         for raw_kid, key_val in public_keys_by_kid.items():
@@ -247,48 +278,25 @@ def _normalize_keyring(public_keys_by_kid: Mapping[str, Any] | Path | str | None
     raise ValueError(f"Unsupported public_keys_by_kid type: {type(public_keys_by_kid).__name__}")
 
 
-def _coerce_private_jwk(private_key: Path | str | Mapping[str, Any]) -> dict[str, str]:
-    """Convert an Ed25519 private key (Path to PKCS8 PEM, PEM str, or private OKP JWK) to JWK."""
+def _coerce_signing_key(private_key: Path | str | Mapping[str, Any]) -> pqsig.SigningKey:
+    """Load a signing key from a key file path, PEM text, hybrid key-file JSON, or a private OKP JWK.
+
+    Passports are always signed pqc-hybrid-v1, so an Ed25519-only key raises
+    `pqsig.LegacySigningKeyError` at signing time."""
     if isinstance(private_key, Path):
-        return private_pem_to_jwk(private_key)
+        return pqsig.load_signing_key(private_key)
     if isinstance(private_key, str):
         if "BEGIN" in private_key and "PRIVATE KEY" in private_key:
-            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-            import base64
-
-            priv = serialization.load_pem_private_key(private_key.encode("utf-8"), password=None)
-            if not isinstance(priv, Ed25519PrivateKey):
-                raise ValueError("Private key must be Ed25519")
-            d_raw = priv.private_bytes(
-                encoding=serialization.Encoding.Raw,
-                format=serialization.PrivateFormat.Raw,
-                encryption_algorithm=serialization.NoEncryption(),
-            )
-            x_raw = priv.public_key().public_bytes(
-                encoding=serialization.Encoding.Raw,
-                format=serialization.PublicFormat.Raw,
-            )
-            return {
-                "kty": "OKP",
-                "crv": _BE_ED25519,
-                "x": base64.urlsafe_b64encode(x_raw).rstrip(b"=").decode("ascii"),
-                "d": base64.urlsafe_b64encode(d_raw).rstrip(b"=").decode("ascii"),
-            }
-        return private_pem_to_jwk(Path(private_key))
+            return pqsig.load_signing_key(private_key.encode("utf-8"))
+        return pqsig.load_signing_key(Path(private_key))
     if isinstance(private_key, Mapping):
-        if (
-            private_key.get("kty") == "OKP"
-            and private_key.get("crv") == _BE_ED25519
-            and isinstance(private_key.get("x"), str)
-            and isinstance(private_key.get("d"), str)
-        ):
-            return {
-                "kty": "OKP",
-                "crv": _BE_ED25519,
-                "x": str(private_key["x"]),
-                "d": str(private_key["d"]),
-            }
-        raise ValueError("Private JWK must be an Ed25519 OKP JWK with 'x' and 'd'")
+        if private_key.get("kty") == "OKP" and private_key.get("crv") == _BE_ED25519 and private_key.get("d"):
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+            return pqsig.SigningKey(Ed25519PrivateKey.from_private_bytes(pqsig.decode_b64_any(str(private_key["d"]))))
+        if isinstance(private_key.get("ed25519"), Mapping):
+            return pqsig.load_signing_key(private_key)
+        raise ValueError("Private key must be a pqc-hybrid-v1 key file or an Ed25519 OKP JWK with 'x' and 'd'")
     raise ValueError(f"Unsupported private key type: {type(private_key).__name__}")
 
 
@@ -433,11 +441,12 @@ def sign_cell_passport(
     passport: Mapping[str, Any],
     private_key: Path | str | Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Sign a Verifiable Cell Passport with Ed25519 via `bounded_embodiment.signing.sign`.
+    """Sign a Verifiable Cell Passport with pqc-hybrid-v1 (Ed25519 + ML-DSA-65).
 
-    Computes/verifies canonical RFC 8785 JCS `passport_sha256` before signing, appends an
-    Ed25519 signature entry `{"alg": "Ed25519", "kid": <rfc7638-thumbprint>, "sig": <b64url>}`,
-    and asserts zero private key material ever enters the returned passport object.
+    Computes/verifies canonical RFC 8785 JCS `passport_sha256` before signing, appends a
+    signature entry `{"alg": "pqc-hybrid-v1", "kid": <rfc7638-thumbprint>, "pq_kid": <8 hex>,
+    "sig": "pqc-hybrid-v1.<ed25519>.<ml_dsa>"}`, and asserts zero private key material ever
+    enters the returned passport object.
     """
     if not isinstance(passport, Mapping):
         raise ValueError("passport must be a mapping")
@@ -456,8 +465,8 @@ def sign_cell_passport(
             f"passport_sha256 mismatch before signing: recorded {existing_digest}, computed {expected_digest}"
         )
 
-    priv_jwk = _coerce_private_jwk(private_key)
-    signed = _be_sign(doc, priv_jwk)
+    key = _coerce_signing_key(private_key)
+    signed, _kid = pqsig.sign_doc(doc, key)
     if _contains_private_key_in_obj(signed):
         raise RuntimeError("SECURITY ASSERTION FAILED: private key material leaked into signed passport")
     return signed
@@ -468,6 +477,7 @@ def verify_cell_passport(
     public_keys_by_kid: Mapping[str, Any] | Path | str | None = None,
     *,
     require_signature: bool = True,
+    require_pq: bool = False,
 ) -> dict[str, Any]:
     """Offline fail-closed verification of a single Verifiable Cell Passport.
 
@@ -478,8 +488,10 @@ def verify_cell_passport(
       3. EU 2023/1230 Annex IV lineage invariants (`retention_years >= 10`, `sequence_number >= 1`,
          digest links consistent with birth vs revision semantics).
       4. Canonical RFC 8785 JCS `passport_sha256` exact match.
-      5. Ed25519 signature verification via `bounded_embodiment.signing.verify` against
-         `public_keys_by_kid` (fails closed on any missing/invalid/unknown signature).
+      5. Signature verification against `public_keys_by_kid` (fails closed on any missing/invalid
+         signature): pqc-hybrid-v1 entries need both halves; legacy Ed25519 entries verify as
+         classical signature only, are rejected when the signer key has an ML-DSA-65 half, and
+         are rejected when `require_pq` is set.
     """
     errors: list[str] = []
     warnings: list[str] = []
@@ -494,6 +506,7 @@ def verify_cell_passport(
             "signed": False,
             "signature_verified": False,
             "signer_kids": [],
+            "signature_profile": None,
             "errors": ["passport must be a JSON object"],
             "warnings": [],
         }
@@ -593,16 +606,17 @@ def verify_cell_passport(
         except Exception as exc:
             errors.append(f"failed to canonicalize passport for SHA-256 verification: {exc}")
 
-    # Ed25519 signature check
+    # Signature check (pqc-hybrid-v1; legacy Ed25519 is classical only)
     raw_sigs = passport.get("signature")
     has_sig = raw_sigs is not None
     sig_verified = False
     keyring: dict[str, dict[str, str]] = {}
     signer_kids: list[str] = []
+    sig_profile: str | None = None
 
     if has_sig or require_signature:
         if not has_sig:
-            errors.append("passport is unsigned (missing Ed25519 'signature')")
+            errors.append("passport is unsigned (missing 'signature')")
         else:
             try:
                 keyring = _normalize_keyring(public_keys_by_kid)
@@ -611,23 +625,20 @@ def verify_cell_passport(
                 errors.append(f"invalid public verification keyring: {exc}")
 
             if not keyring:
-                errors.append("no Ed25519 public verification key provided for signed passport")
+                errors.append("no public verification key provided for signed passport")
             else:
-                findings = _be_verify(dict(passport), keyring)
-                sig_errs = _be_errors(findings)
-                if sig_errs:
-                    for f in sig_errs:
-                        errors.append(f"Ed25519 signature verification failed ({f.code}): {f.detail}")
+                res = pqsig.verify_doc(dict(passport), keyring, require_pq=require_pq)
+                if not res.ok:
+                    for e in res.errors:
+                        errors.append(f"signature verification failed: {e}")
                 else:
                     sig_verified = True
-                    if isinstance(raw_sigs, list):
-                        signer_kids = [
-                            str(entry["kid"])
-                            for entry in raw_sigs
-                            if isinstance(entry, Mapping) and isinstance(entry.get("kid"), str)
-                        ]
+                    signer_kids = list(res.signer_kids)
+                    sig_profile = res.profile
+                    if res.classical_only:
+                        warnings.append(f"passport signature is {pqsig.CLASSICAL_NOTE}")
     else:
-        warnings.append("passport is unsigned (no Ed25519 signature attached)")
+        warnings.append("passport is unsigned (no signature attached)")
 
     cross_check = _rust_cross_check(passport, keyring if sig_verified else {}, signer_kids, errors)
 
@@ -640,6 +651,7 @@ def verify_cell_passport(
         "sequence_number": seq_val if (isinstance(seq_val, int) and not isinstance(seq_val, bool)) else None,
         "signed": has_sig,
         "signature_verified": sig_verified,
+        "signature_profile": sig_profile,
         "signer_kids": signer_kids,
         "errors": errors,
         "warnings": warnings,
@@ -672,14 +684,27 @@ def _rust_cross_check(
         errors.append(
             f"verifiers disagree: Python accepted passport_sha256 {recorded}, graft-verify (Rust) computed {hash_reply.get('hash')}"
         )
+    sig_checked = True
     for kid in signer_kids:
         jwk = keyring.get(kid)
         if not jwk or not isinstance(jwk.get("x"), str):
             continue
-        sig_reply = json.loads(_gv_verify_json(4, '{"doc":' + text + ',"x":' + json.dumps(jwk["x"]) + "}"))
+        req: dict[str, Any] = {"kid": kid, "x": jwk["x"]}
+        if jwk.get("pqc_public_key"):
+            req["pqc_public_key"] = jwk["pqc_public_key"]
+        # op 13 applies the pqc-hybrid-v1 policy; graft-core builds before it answer "unknown op".
+        sig_reply = json.loads(_gv_verify_json(13, '{"doc":' + text + "," + json.dumps(req)[1:]))
+        if sig_reply.get("ok") is not True and "unknown op" in str(sig_reply.get("error", "")):
+            entries = [e for e in passport.get("signature") or [] if isinstance(e, Mapping) and e.get("kid") == kid]
+            if any(e.get("alg") == pqsig.PROFILE_HYBRID for e in entries) or jwk.get("pqc_public_key"):
+                sig_checked = False  # this graft-core predates pqc-hybrid-v1; hash still cross-checked
+                continue
+            sig_reply = json.loads(_gv_verify_json(4, '{"doc":' + text + ',"x":' + json.dumps(jwk["x"]) + "}"))
         if sig_reply.get("ok") is not True:
             errors.append(f"verifiers disagree: Python accepted the signature by {kid}, graft-verify (Rust) did not")
-    return "agreed" if len(errors) == before else "disagreed"
+    if len(errors) != before:
+        return "disagreed"
+    return "agreed" if sig_checked else "agreed (hash only; installed graft-core predates pqc-hybrid-v1)"
 
 
 def verify_passport_lineage(
@@ -687,12 +712,13 @@ def verify_passport_lineage(
     public_keys_by_kid: Mapping[str, Any] | Path | str,
     *,
     require_signatures: bool = True,
+    require_pq: bool = False,
 ) -> dict[str, Any]:
     """Offline fail-closed verification of a multi-revision 10-year Annex IV passport chain.
 
     Verifies:
       - Non-empty list of valid `graft.cell_passport/0.1` passports.
-      - Every passport passes canonical `passport_sha256` and Ed25519 signature checks.
+      - Every passport passes canonical `passport_sha256` and signature checks (pqc-hybrid-v1).
       - `sequence_number` is strictly monotonic contiguous starting at 1 (1, 2, 3, ...).
       - Revision #1 has `supersedes_passport_sha256 == None` and establishes `chain_root_sha256`.
       - Every subsequent revision #k has `supersedes_passport_sha256 == revision[k-1].passport_sha256`
@@ -737,7 +763,7 @@ def verify_passport_lineage(
     verified_count = 0
 
     for idx, passport in enumerate(passports):
-        res = verify_cell_passport(passport, keyring, require_signature=require_signatures)
+        res = verify_cell_passport(passport, keyring, require_signature=require_signatures, require_pq=require_pq)
         if res["warnings"]:
             warnings.extend(f"revision[{idx}]: {w}" for w in res["warnings"])
         if not res["valid"]:
@@ -825,6 +851,15 @@ def save_passport_lineage(lineage_path: Path, passports: Sequence[Mapping[str, A
     lineage_path.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def _card_profile(passport: Mapping[str, Any]) -> str:
+    algs = {str(s.get("alg")) for s in passport.get("signature") or [] if isinstance(s, Mapping)}
+    if not algs:
+        return "not signed"
+    if algs == {pqsig.PROFILE_HYBRID}:
+        return "pqc-hybrid-v1: signed with ML-DSA-65 (FIPS 204) and Ed25519; both must verify"
+    return "Ed25519 (classical signature only)"
+
+
 def render_verify_offline_card(
     passport: Mapping[str, Any],
     zip_filename: str = "graft-compliance-pack.zip",
@@ -901,6 +936,7 @@ def render_verify_offline_card(
         ("Passport id", f"`{passport.get('passport_id', 'unknown')}`"),
         ("Passport hash", f"`{passport_sha}`"),
         ("Signed by key", ", ".join(f"`{k}`" for k in kids) if kids else "not signed"),
+        ("Signature profile", _card_profile(passport)),
     ]
     if seq_num == 1 or not supersedes:
         history = "This is the first passport for this cell."
@@ -1027,8 +1063,7 @@ def public_jwk_for_passport(passport: Mapping[str, Any], public_keys_by_kid: Map
     kids = [s.get("kid") for s in passport.get("signature") or [] if isinstance(s, Mapping)]
     for kid in kids:
         if kid in ring:
-            jwk = ring[kid]
-            return {"kty": jwk["kty"], "crv": jwk["crv"], "x": jwk["x"]}
+            return dict(ring[kid])  # hybrid keys include pq_kid and pqc_public_key
     raise ValueError("none of the given public keys signed this passport")
 
 
@@ -1182,8 +1217,10 @@ def submit_lineage_to_log(
 # --------------------------------------------------------------------------- signer directory
 
 # Signers publish their keys as an RCAN §8.6 key set at https://<domain>/.well-known/rcan-keys.json.
-# Each Ed25519 key carries `domain_proof`: a signature by that key over signer_proof_message(), so no
-# other site can list it as its own. kid is the RFC 7638 thumbprint, matching passport signatures.
+# Each key carries `domain_proof`: a pqc-hybrid-v1 signature (Ed25519 + ML-DSA-65) by that key over
+# signer_proof_message(), so no other site can list it as its own. kid is the RFC 7638 thumbprint of
+# the Ed25519 half, matching passport signatures; hybrid keys also publish `pq_kid` and
+# `pqc_public_key` (base64url ML-DSA-65 public key, the RCAN field name).
 SIGNERS_WELL_KNOWN_PATH = "/.well-known/rcan-keys.json"
 SIGNER_PROOF_PREFIX = "rcan-keys domain-proof/1"
 SIGNERS_API = "https://graftrobotics.ai/api/signers"
@@ -1214,10 +1251,6 @@ def build_signer_file(
     Only public keys, validity times and proofs go in the file. Merge the keys into an existing
     rcan-keys.json if the site already publishes one for its robots.
     """
-    import base64
-
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
     if not 1 <= int(valid_days) <= MAX_KEY_VALID_DAYS:
         raise ValueError(f"valid_days must be 1 to {MAX_KEY_VALID_DAYS} (RCAN §8.6)")
     d = _normalize_domain(domain)
@@ -1225,18 +1258,17 @@ def build_signer_file(
     exp = iat + int(valid_days) * 86400
     keys: list[dict[str, Any]] = []
     for kp in private_keys:
-        priv = serialization.load_pem_private_key(Path(kp).read_bytes(), password=None)
-        if not isinstance(priv, Ed25519PrivateKey):
-            raise ValueError(f"{kp} is not an Ed25519 private key")
-        raw = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-        x = base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
-        kid = _be_thumbprint({"kty": "OKP", "crv": "Ed25519", "x": x})
-        sig = priv.sign(signer_proof_message(d, kid).encode("utf-8"))
-        keys.append({
-            "kty": "OKP", "crv": "Ed25519", "kid": kid, "use": "sig", "key_ops": ["verify"], "x": x,
-            "iat": iat, "exp": exp, "revoked_at": None,
-            "domain_proof": base64.urlsafe_b64encode(sig).rstrip(b"=").decode(),
-        })
+        key = pqsig.load_signing_key(Path(kp))
+        jwk = key.public.okp_jwk()
+        kid = _be_thumbprint(jwk)
+        proof = key.sign(signer_proof_message(d, kid).encode("utf-8"))
+        entry: dict[str, Any] = {
+            "kty": "OKP", "crv": "Ed25519", "kid": kid, "use": "sig", "key_ops": ["verify"], "x": jwk["x"],
+        }
+        entry["pq_kid"] = jwk["pq_kid"]
+        entry["pqc_public_key"] = jwk["pqc_public_key"]
+        entry.update({"iat": iat, "exp": exp, "revoked_at": None, "domain_proof": proof})
+        keys.append(entry)
     doc: dict[str, Any] = {"keys": keys}
     if (organization or "").strip():
         doc["organization"] = organization.strip()  # type: ignore[union-attr]
@@ -1310,15 +1342,8 @@ def unpublish_passport(
     timeout: float = 15.0,
 ) -> tuple[int, dict[str, Any]]:
     """Take a published passport down, signed by the passport's own key. Its log entry stays."""
-    import base64
-
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
     norm = _normalize_sha256(passport_sha256)
     if not norm:
         raise ValueError("passport_sha256 must be 'sha256:<64 hex>'")
-    priv = serialization.load_pem_private_key(Path(private_key).read_bytes(), password=None)
-    if not isinstance(priv, Ed25519PrivateKey):
-        raise ValueError("not an Ed25519 private key")
-    sig = base64.urlsafe_b64encode(priv.sign(f"{UNPUBLISH_PREFIX} {norm}".encode("utf-8"))).rstrip(b"=").decode()
+    sig = pqsig.load_signing_key(Path(private_key)).sign(f"{UNPUBLISH_PREFIX} {norm}".encode("utf-8"))
     return _log_request(api.rstrip("/") + "/" + norm.split(":", 1)[1] + "/unpublish", {"signature": sig}, timeout)

@@ -7,14 +7,14 @@
     "url": "https://graftrobotics.ai"
   },
   "metadata": {
-    "description": "Graft Robotics plugin marketplace for zero-IK pre-flight motion checks, Watch Space, Ed25519-signed ROBOT.md cells, 2D/3D MCP Apps Workbench, and offline compliance (0 PL/SIL; hardwired ISO 13850 E-stop required).",
+    "description": "Graft Robotics plugin marketplace for zero-IK pre-flight motion checks, Watch Space, ROBOT.md cells signed with ML-DSA-65 and Ed25519, 2D/3D MCP Apps Workbench, and offline compliance (0 PL/SIL; hardwired ISO 13850 E-stop required).",
     "version": "0.6.1"
   },
   "plugins": [
     {
       "name": "graft-robotics",
       "source": "./",
-      "description": "2D/3D robot workbench (33 MCP tools), zero-IK pre-flight checks, Watch Space, iPhone LiDAR sensing, Ed25519-signed ROBOT.md cells, and offline compliance starting in L0_OBSERVE (0 PL/SIL; hardwired ISO 13850 E-stop required).",
+      "description": "2D/3D robot workbench (33 MCP tools), zero-IK pre-flight checks, Watch Space, iPhone LiDAR sensing, ROBOT.md cells signed with ML-DSA-65 and Ed25519, and offline compliance starting in L0_OBSERVE (0 PL/SIL; hardwired ISO 13850 E-stop required).",
       "version": "0.6.1",
       "author": {
         "name": "Graft Robotics",

@@ -1472,7 +1472,7 @@
           <div class="exp-switch" id="expModeSwitch" role="group" aria-label="Experience mode">
             <button type="button" class="exp-seg" data-exp="guided" title="Guided: plain-English goals, live camera preview, L0/L1 badge, big safe next step">Guided</button>
             <button type="button" class="exp-seg active" data-exp="operator" title="Operator: swept-path viewport + compact Watch Space, Joint Jog, Camera PiP, and Servo Load drawers">Operator</button>
-            <button type="button" class="exp-seg" data-exp="engineer" title="Engineer: full bounds, Ed25519 charter, SHA-256 receipts, compliance, and live servo telemetry">Engineer</button>
+            <button type="button" class="exp-seg" data-exp="engineer" title="Engineer: full bounds, ML-DSA-65 + Ed25519 charter, SHA-256 receipts, compliance, and live servo telemetry">Engineer</button>
           </div>
           <button type="button" class="iphone-pill" id="iphoneParticipantPill" title="iPhone LiDAR / Side Cam (:8788/:8789) active perception participant (0 PL/SIL). Click to open Side LiDAR PiP.">
             <span class="iphone-dot" aria-hidden="true"></span>
@@ -2030,7 +2030,7 @@
                 <button type="button" class="btn btn-sm btn-danger" id="btnDeleteKeepout">Delete</button>
                 <button type="button" class="btn btn-sm" id="btnRevertBounds">Revert</button>
               </div>
-              <button type="button" class="btn btn-allow" id="btnSaveBounds">Save & Ed25519 Re-Sign</button>
+              <button type="button" class="btn btn-allow" id="btnSaveBounds">Save & Re-Sign</button>
             </div>
           </div>
         </div>
@@ -2042,7 +2042,7 @@
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           <span class="badge allow">
             <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.2 8.4L6.4 11.6L12.8 4.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            <span>Ed25519 VERIFIED</span>
+            <span id="charterProfileBadge">VERIFIED · pqc-hybrid-v1 (ML-DSA-65 + Ed25519)</span>
           </span>
           <span class="mono" style="font-size:11.5px" id="charterKid">kid: ed25519-bench-01</span>
           <span class="mono" style="font-size:11.5px;color:var(--text-secondary)" id="charterSha">sha256: --</span>
@@ -2064,7 +2064,7 @@
           <div class="card-head"><span class="card-title">Scaffold Signed Cell Here</span><span class="badge l0">Starts L0_OBSERVE</span></div>
           <div class="card-body">
             <div style="font-size:11.5px;color:var(--text-secondary);margin-bottom:10px">
-              Generates and Ed25519-signs ROBOT.md/1.1, bounded-embodiment Envelope 0.2 (envelope.json), gate.yaml (all opt-in integrations off by default), and hardware_safety_boundary.json.
+              Generates and signs (pqc-hybrid-v1: ML-DSA-65 and Ed25519, both must verify) ROBOT.md/1.1, bounded-embodiment Envelope 0.2 (envelope.json), gate.yaml (all opt-in integrations off by default), and hardware_safety_boundary.json.
             </div>
             <div class="nav-tabs" id="charterPresetFilter" style="margin-bottom:8px;flex-wrap:wrap">
               <button type="button" class="nav-tab active" data-cat="all">All (28)</button>
@@ -2464,7 +2464,7 @@
       planHash,
       speedMs: reqSpeed,
       stages: {
-        charter: { ok: charterOk, detail: "Ed25519 " + stateObj.charterKid },
+        charter: { ok: charterOk, detail: profileShort(stateObj.charterProfile) + " " + stateObj.charterKid },
         bounds: { ok: boundsOk, detail: boundsOk ? ("+" + (minWsClearM * 1000).toFixed(1) + " mm") : (wsBreachFace + " -" + (wsBreachM * 1000).toFixed(1) + " mm") },
         keep_out: { ok: keepOutOk, detail: keepOutOk ? ("+" + (minKoClearM * 1000).toFixed(1) + " mm") : (hitBox.id + " -" + (hitDetail.breachM * 1000).toFixed(1) + " mm") },
         vel_force: { ok: velForceOk, detail: reqSpeed.toFixed(2) + "/" + stateObj.maxSpeed.toFixed(2) + " m/s" },
@@ -2829,6 +2829,7 @@
     preview: null,
     charterVerified: true,
     charterKid: "ed25519-bench-01",
+    charterProfile: "pqc-hybrid-v1",
     charterSignedAt: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
     charterDoc: "robot_md",
     charterPresetSel: "so-arm101",
@@ -2839,7 +2840,7 @@
           package: "bounded-embodiment",
           spec: "graft.envelope/0.2",
           canonical: "RFC8785-JCS",
-          signing: "Ed25519",
+          signing: "pqc-hybrid-v1 (ML-DSA-65 + Ed25519)",
           version: null,
           active: true
         },
@@ -2978,11 +2979,11 @@
       chainHash: "",
       ed25519Signature: ""
     }; rec.chainHash = fnvHex(prev + "|" + JSON.stringify(rec), 64);
-    rec.ed25519Signature = "ed25519:" + fnvHex("sig:" + state.charterKid + ":" + rec.chainHash, 96); state.receipts.unshift(rec);
+    rec.ed25519Signature = "preview:" + fnvHex("sig:" + state.charterKid + ":" + rec.chainHash, 96); state.receipts.unshift(rec);
     renderReceipts(); renderManifest(); return rec;
   }
   function seedInitialReceipts() {
-    appendReceipt("CHARTER", "Ed25519 Signed Charter (" + state.cellName + ")", {
+    appendReceipt("CHARTER", "Signed Charter (" + state.cellName + ")", {
       verdict: "SIGNED",
       clearanceMm: 0,
       checkLatencyUs: 54,
@@ -5170,7 +5171,7 @@
       "initial_trust_tier: L0_OBSERVE",
       "safety_integrity_level: 0 PL/SIL (software pre-flight only)",
       "hardware_estop_standard: ISO 13850",
-      "signature_alg: Ed25519",
+      "signature_alg: " + (state.charterProfile || "pqc-hybrid-v1"),
       "kid: " + state.charterKid,
       "sha256: " + sha,
       "signed_at: " + state.charterSignedAt,
@@ -5218,7 +5219,7 @@
       "  estop_standard: \"ISO 13850\"",
       "  allow_software_estop_clear: false",
       "signing:",
-      "  algorithm: Ed25519",
+      "  algorithm: " + (state.charterProfile || "pqc-hybrid-v1"),
       "  kid: " + state.charterKid,
       "integrations:",
       "  robot_md_gateway:",
@@ -5240,8 +5241,25 @@
       sha: (serverCharterDocs && serverCharterDocs.sha) || sha
     };
   }
+  function profileLabel(profile) {
+    if (profile === "pqc-hybrid-v1") return "pqc-hybrid-v1 (ML-DSA-65 + Ed25519)";
+    if (profile === "ed25519") return "ed25519 (classical signature only)";
+    return "unsigned preview";
+  }
+  function profileShort(profile) {
+    if (profile === "ed25519") return "ed25519 (classical only)";
+    return profile ? "pqc-hybrid-v1" : "unsigned";
+  }
   function renderCharter() {
     const docs = buildCharterDocs(); $("charterKid").textContent = "kid: " + state.charterKid;
+    const badgeEl = $("charterProfileBadge");
+    if (badgeEl) {
+      badgeEl.textContent = state.charterVerified === false
+        ? "NOT VERIFIED"
+        : state.charterProfile
+          ? "VERIFIED · " + profileLabel(state.charterProfile)
+          : "PREVIEW · unsigned until scaffolded";
+    }
     $("charterSha").textContent = "sha256: " + docs.sha.slice(0, 12) + "..." + docs.sha.slice(-8);
     $("charterSignedAt").textContent = "ROBOT.md v1.1 · " + state.charterSignedAt;
     $("charterCodeViewer").textContent = docs[state.charterDoc] || docs.robot_md; const pGrid = $("charterPresetGrid");
@@ -5261,14 +5279,14 @@
     if (!coreGrid || !optList) return;
     const stack = state.ossStack || {}; const core = stack.core || {}; const be = core.bounded_embodiment || {}; const rmd = core.robot_md || {};
     const gc = core.graft_core || {}; const beSpec = be.spec || "graft.envelope/0.2";
-    const beDetail = "Envelope 0.2 + " + (be.canonical || "JCS") + " + " + (be.signing || "Ed25519") + (be.version ? (" · v" + be.version) : "");
+    const beDetail = "Envelope 0.2 + " + (be.canonical || "JCS") + " + " + (be.signing || "pqc-hybrid-v1") + (be.version ? (" · v" + be.version) : "");
     const rmdSpec = rmd.spec || (core.robot_md_spec ? ("ROBOT.md/" + core.robot_md_spec) : "ROBOT.md/1.1");
     const gcActive = Boolean(gc.rust_kernel_active || gc.rustKernelActive);
     const gcDetail = gcActive ? ("Rust kernel active" + (gc.version ? (" · v" + gc.version) : ""))
       : ("Deterministic kernel" + (gc.version ? (" · v" + gc.version) : " · Offline fallback"));
     const coreCards = [
       { name: "bounded-embodiment", spec: beSpec, sub: beDetail, badge: "ACTIVE" },
-      { name: rmdSpec, spec: "Ed25519 charter", sub: "Signed workspace & operator boundary", badge: "ACTIVE" },
+      { name: rmdSpec, spec: "Signed charter (pqc-hybrid-v1)", sub: "Signed workspace & operator boundary", badge: "ACTIVE" },
       { name: "graft-core", spec: "Swept-AABB kernel", sub: gcDetail, badge: "ACTIVE" }
     ];
     coreGrid.innerHTML = coreCards.map((c) =>
@@ -5422,9 +5440,9 @@
     const gwKid = (state.gatewayInfo && state.gatewayInfo.attestationKid) || (state.bridge && state.bridge.gatewayAttestationKid) || "--";
     const gwSpoc = (state.gatewayInfo && state.gatewayInfo.spocStatus) || (state.bridge && state.bridge.spocStatus) || "UNAVAILABLE";
     const rows = [
-      ["ROBOT.md", "Signed v1.1 cell charter and operator boundary", "Ed25519 · " + state.charterKid, "sha256:" + sha.slice(0, 12)],
-      ["envelope.json", "Workspace AABB and " + state.bounds.keepOuts.length + " keep-out volumes", "Ed25519 covered", "50 mm grid · metres"],
-      ["gate.yaml", "Deterministic Kay-Kajiya speed/force rules", "Ed25519 covered", state.maxSpeed + " m/s · " + state.maxForce + " N"],
+      ["ROBOT.md", "Signed v1.1 cell charter and operator boundary", profileShort(state.charterProfile) + " · " + state.charterKid, "sha256:" + sha.slice(0, 12)],
+      ["envelope.json", "Workspace AABB and " + state.bounds.keepOuts.length + " keep-out volumes", "Signature covered", "50 mm grid · metres"],
+      ["gate.yaml", "Deterministic Kay-Kajiya speed/force rules", "Signature covered", state.maxSpeed + " m/s · " + state.maxForce + " N"],
       ["hardware_safety_boundary.json", "0 PL/SIL software boundary + ISO 13850 mapping", "Read-only firewall", "E-STOP: " + state.estopState],
       ["robot-md-gateway (:8080)", "Optional enforcement gateway attestation & SPOC guard", gwOk ? "GATEWAY LIVE" : "OPT-IN · OFF", "kid: " + gwKid + " · SPOC: " + gwSpoc],
       ["receipts.ndjson", "Append-only hash-chained gate & motion audit log", "SHA-256 chain OK", state.receipts.length + " receipts · " + tip.slice(0, 8)],
@@ -6817,6 +6835,7 @@
     }
     if (data.charter && typeof data.charter === "object") {
       if (data.charter.kid) state.charterKid = data.charter.kid;
+      if ("signatureProfile" in data.charter) state.charterProfile = data.charter.signatureProfile || null;
       if (typeof data.charter.signed === "boolean") state.charterVerified = data.charter.signed || !data.initialized;
       const rMd = data.charter.robotMdText || data.charter.robotMd || null;
       const eJson = data.charter.envelopeJsonText || data.charter.envelopeJson || null;
@@ -9662,6 +9681,7 @@
       })); state.bounds = clone(state.draftBounds); state.charterSignedAt = new Date().toISOString().replace(/\.\d+Z$/, "Z");
       if (res && res.charter) {
         if (res.charter.kid) state.charterKid = res.charter.kid;
+        if ("signatureProfile" in res.charter) state.charterProfile = res.charter.signatureProfile || null;
         const rMd = res.charter.robotMdText || res.charter.robotMd || null;
         const eJson = res.charter.envelopeJsonText || res.charter.envelopeJson || null;
         const gYaml = res.charter.gateYamlText || res.charter.gateYaml || null;
@@ -9670,7 +9690,7 @@
       if ((diff.widened || (res && res.widened)) && state.trustTier !== "L0_OBSERVE") {
         setTrustLevelState("L0_OBSERVE", 0); state.trustExpiryTs = null;
       }
-      appendReceipt("CHARTER", diff.widened ? "Bounds Widened & Re-Signed (Reset L0_OBSERVE)" : "Bounds Tightened & Ed25519 Re-Signed", {
+      appendReceipt("CHARTER", diff.widened ? "Bounds Widened & Re-Signed (Reset L0_OBSERVE)" : "Bounds Tightened & Re-Signed", {
         verdict: "SIGNED",
         clearanceMm: 0,
         checkLatencyUs: 76,
@@ -9683,7 +9703,7 @@
           vel_force: { ok: true, detail: state.maxSpeed + " m/s" },
           trust: { ok: true, detail: state.trustTier }
         }
-      }); renderAll(); showToast(diff.widened ? "Re-signed with Ed25519 · Trust reset to L0_OBSERVE" : "Bounds tightened & Ed25519 re-signed");
+      }); renderAll(); showToast(diff.widened ? "Re-signed (ML-DSA-65 + Ed25519) · Trust reset to L0_OBSERVE" : "Bounds tightened & re-signed (ML-DSA-65 + Ed25519)");
     }); const btnRunCompliance = $("btnRunComplianceAudit");
     if (btnRunCompliance) {
       btnRunCompliance.addEventListener("click", async () => {
@@ -9774,6 +9794,7 @@
         if (res.kid) state.charterKid = res.kid;
         if (res.charter) {
           if (res.charter.kid) state.charterKid = res.charter.kid;
+          if ("signatureProfile" in res.charter) state.charterProfile = res.charter.signatureProfile || null;
           const rMd = res.charter.robotMdText || res.charter.robotMd || null;
           const eJson = res.charter.envelopeJsonText || res.charter.envelopeJson || null;
           const gYaml = res.charter.gateYamlText || res.charter.gateYaml || null;
@@ -9781,7 +9802,7 @@
         }
         updateServosFromTcp(state.tcp);
       }
-      appendReceipt("CHARTER", "Scaffolded & Ed25519 Signed '" + state.cellName + "' (" + state.presetId + ")", {
+      appendReceipt("CHARTER", "Scaffolded & Signed '" + state.cellName + "' (" + state.presetId + ")", {
         verdict: "SIGNED",
         clearanceMm: 0,
         checkLatencyUs: 88,
@@ -9795,7 +9816,7 @@
           trust: { ok: true, detail: "L0_OBSERVE" }
         }
       }); $("scaffoldHereStatus").textContent = "✓ Signed " + state.cellName + " (" + state.presetId + ") in L0_OBSERVE";
-      renderAll(); showToast("Cell '" + state.cellName + "' scaffolded & Ed25519 signed");
+      renderAll(); showToast("Cell '" + state.cellName + "' scaffolded & signed (ML-DSA-65 + Ed25519)");
     });
     document.querySelectorAll("#receiptFilters .nav-tab").forEach((b) => {
       b.addEventListener("click", () => {
@@ -9883,7 +9904,7 @@
           const drvDesc = rDrvs.length ? (" Also install matched device/webcam drivers: " + rDrvs.map((d) => d.label + " (`" + d.installCmd + "`)").join(", ") + ".") : "";
           const optInDesc = built.labels.length ? (" Include operator-selected opt-in layer(s): " + built.labels.join(", ") + ".")
             : " Install core offline stack only (do NOT install optional robot-md-gateway, rcan, rrf, or castor-hal).";
-          const prompt = "Provision " + target + " (" + role + ") as a bounded Graft Robotics node: SSH in, check and install missing packages (" + requestedPkgs.join(", ") + "), install the graft-robotics plugin," + optInDesc + drvDesc + " scaffold an Ed25519-signed ROBOT.md/1.1 cell starting in L0_OBSERVE (0 PL/SIL), and report its live webcam/sensor readiness.";
+          const prompt = "Provision " + target + " (" + role + ") as a bounded Graft Robotics node: SSH in, check and install missing packages (" + requestedPkgs.join(", ") + "), install the graft-robotics plugin," + optInDesc + drvDesc + " scaffold a signed ROBOT.md/1.1 cell (ML-DSA-65 + Ed25519) starting in L0_OBSERVE (0 PL/SIL), and report its live webcam/sensor readiness.";
           const sent = await bridge.sendMessage(prompt);
           if (sent) {
             showToast("Sent provisioning request to chat for " + target + (built.labels.length ? (" (+" + built.labels.length + " opt-in)") : " (core only)"));

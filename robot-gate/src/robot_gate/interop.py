@@ -3,14 +3,14 @@
 Implements the Envelope 0.3 multi-robot foundation under strict Zero Implicit Trust
 ("Leaders Propose; Followers Gate"):
 
-  1. TrustedPeer        : Registered peer identity, Ed25519 public key, action allowlist,
+  1. TrustedPeer        : Registered peer identity, public key (ML-DSA-65 + Ed25519), action allowlist,
                           trust cap, and revocation flag.
-  2. IntentProposal     : Canonical RFC 8785 JCS leader proposal signed with Ed25519
+  2. IntentProposal     : Canonical RFC 8785 JCS leader proposal signed with ML-DSA-65 + Ed25519 (pqc-hybrid-v1)
                           (`graft.intent_proposal/0.3`), carrying `leader_world_model_sha256`,
                           unique `nonce`, and monotonic/TTL expiry bounds.
   3. CausalReceipt &
      DelegationGate     : Follower-side fail-closed gate verifying target, peer trust,
-                          Ed25519 signature, replay nonce, expiry, leader demotion state,
+                          pqc-hybrid-v1 signature, replay nonce, expiry, leader demotion state,
                           action scope, and follower-local bounds/policy, emitting a
                           follower-signed `CausalReceipt` linked to `parent_proposal_sha256`
                           and appending `delegation.evaluated` to the SHA-256 audit chain.
@@ -28,8 +28,6 @@ Mandatory Safety Boundary:
 
 from __future__ import annotations
 
-import base64
-import binascii
 import json
 import threading
 import time
@@ -40,13 +38,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-    Ed25519PrivateKey,
-    Ed25519PublicKey,
-)
-
+from . import pqsig
 from .audit import append_audit_record
 from .bounded_bridge import canonical_json_bytes, sha256_canonical
 
@@ -114,19 +106,18 @@ def current_monotonic_ms() -> int:
     return time.monotonic_ns() // 1_000_000
 
 
-def generate_ed25519_keypair_pem() -> tuple[str, str]:
-    """Generate an Ed25519 keypair as (private_key_pem, public_key_pem) UTF-8 strings."""
-    priv = Ed25519PrivateKey.generate()
-    priv_pem = priv.private_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.PKCS8,
-        encryption_algorithm=serialization.NoEncryption(),
-    ).decode("utf-8")
-    pub_pem = priv.public_key().public_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo,
-    ).decode("utf-8")
-    return priv_pem, pub_pem
+def generate_signing_keypair_text() -> tuple[str, str]:
+    """Mint a pqc-hybrid-v1 key (Ed25519 + ML-DSA-65) as (private key JSON, public key JSON) strings.
+
+    Every `*_pem` parameter in this module accepts this key-file JSON text as well as a legacy
+    Ed25519 PEM; the names are kept so existing trusted_peers.json files keep loading.
+    """
+    key = pqsig.generate_signing_key()
+    return json.dumps(key.to_json(), sort_keys=True), json.dumps(key.public.to_json(), sort_keys=True)
+
+
+# Old name kept for callers: now mints a hybrid key too.
+generate_ed25519_keypair_pem = generate_signing_keypair_text
 
 
 def _pem_to_bytes(key_pem: str | bytes | Path) -> bytes:
@@ -139,55 +130,49 @@ def _pem_to_bytes(key_pem: str | bytes | Path) -> bytes:
     raise TypeError(f"Unsupported PEM key input type: {type(key_pem).__name__}")
 
 
-def _load_ed25519_private_key(private_key_pem: str | bytes | Path) -> Ed25519PrivateKey:
-    priv = serialization.load_pem_private_key(_pem_to_bytes(private_key_pem), password=None)
-    if not isinstance(priv, Ed25519PrivateKey):
-        raise ValueError("Signing key must be Ed25519")
-    return priv
+def _load_signing_key(private_key_pem: str | bytes | Path) -> pqsig.SigningKey:
+    return pqsig.load_signing_key(_pem_to_bytes(private_key_pem))
 
 
-def _load_ed25519_public_key(public_key_pem: str | bytes | Path) -> Ed25519PublicKey:
-    pub = serialization.load_pem_public_key(_pem_to_bytes(public_key_pem))
-    if not isinstance(pub, Ed25519PublicKey):
-        raise ValueError("Verification key must be Ed25519")
-    return pub
+def _load_public_keys(public_key_pem: str | bytes | Path) -> pqsig.PublicKeys:
+    return pqsig.load_public_keys(_pem_to_bytes(public_key_pem))
 
 
-def _ed25519_sign_body(body: dict[str, Any], private_key_pem: str | bytes | Path) -> str:
-    priv = _load_ed25519_private_key(private_key_pem)
-    raw_bytes = canonical_json_bytes(body)
-    return base64.b64encode(priv.sign(raw_bytes)).decode("ascii")
+def _public_key_text(pub: pqsig.PublicKeys) -> str:
+    """Normalized public key text: key-file JSON for hybrid keys, SPKI PEM for legacy Ed25519."""
+    if pub.is_hybrid:
+        return json.dumps(pub.to_json(), sort_keys=True)
+    return pub.to_pem().decode("utf-8")
 
 
-def _ed25519_verify_body(
+def _sign_body(body: dict[str, Any], private_key_pem: str | bytes | Path) -> str:
+    """pqc-hybrid-v1 signature (Ed25519 + ML-DSA-65) over RFC 8785 JCS canonical bytes."""
+    key = _load_signing_key(private_key_pem)
+    return key.sign(canonical_json_bytes(body))
+
+
+def _verify_body(
     body: dict[str, Any],
     signature_b64: str | None,
     public_key_pem: str | bytes | Path,
+    *,
+    require_pq: bool = False,
 ) -> tuple[bool, str]:
-    """Fail-closed Ed25519 signature verification over RFC 8785 JCS canonical bytes."""
+    """Fail-closed signature verification over RFC 8785 JCS canonical bytes (no downgrade)."""
     if not signature_b64 or not isinstance(signature_b64, str):
         return False, "missing signature_b64"
     try:
-        pub = _load_ed25519_public_key(public_key_pem)
+        pub = _load_public_keys(public_key_pem)
     except Exception as exc:
-        return False, f"public key unreadable for ed25519 verification: {exc}"
-    try:
-        sig_bytes = base64.b64decode(signature_b64, validate=True)
-    except (binascii.Error, ValueError):
-        return False, "ed25519 signature malformed base64"
-    if len(sig_bytes) != 64:
-        return False, f"ed25519 signature invalid length ({len(sig_bytes)} bytes)"
+        return False, f"public key unreadable for signature verification: {exc}"
     try:
         raw_bytes = canonical_json_bytes(body)
     except Exception as exc:
         return False, f"body cannot be canonicalized (RFC 8785 JCS): {exc}"
-    try:
-        pub.verify(sig_bytes, raw_bytes)
-    except InvalidSignature:
-        return False, "ed25519 signature invalid (forgery or tampering detected)"
-    except Exception as exc:
-        return False, f"ed25519 verification failed: {exc}"
-    return True, "ok (ed25519)"
+    res = pqsig.verify(pub, raw_bytes, signature_b64, require_pq=require_pq)
+    if not res.ok:
+        return False, f"signature rejected (forgery, tampering or downgrade): {res.reason}"
+    return True, res.reason
 
 
 def _record_audit(
@@ -274,6 +259,13 @@ def _normalize_allowed_actions(
     raise ValueError(f"allowed_actions/scopes must be a list of strings (got {type(raw_actions).__name__})")
 
 
+def _maybe_json(text: str) -> Any:
+    try:
+        return json.loads(text) if text.lstrip().startswith("{") else None
+    except ValueError:
+        return None
+
+
 def parse_trusted_peer(
     raw: dict[str, Any],
     *,
@@ -310,6 +302,8 @@ def parse_trusted_peer(
     raw_pub = raw.get("public_key_pem")
     if raw_pub is None:
         raw_pub = raw.get("pubkey_pem")
+    if raw_pub is None and isinstance(raw.get("public_key"), dict):
+        raw_pub = json.dumps(raw["public_key"])
     if raw_pub is None:
         raw_file = raw.get("public_key_file") or raw.get("pubkey_file")
         if raw_file is not None:
@@ -326,16 +320,14 @@ def parse_trusted_peer(
                 raise ValueError(f"TrustedPeer '{peer_id}' public key file unreadable: {exc}") from exc
 
     if not isinstance(raw_pub, str) or not raw_pub.strip():
-        raise ValueError(f"TrustedPeer '{peer_id}' missing Ed25519 'public_key_pem'")
+        raise ValueError(f"TrustedPeer '{peer_id}' missing 'public_key_pem' (or 'public_key')")
 
+    if pqsig.looks_like_private_key_json(raw_pub if not isinstance(raw_pub, str) else _maybe_json(raw_pub)):
+        raise ValueError(f"TrustedPeer '{peer_id}' public key field contains private key material")
     try:
-        pub_key = _load_ed25519_public_key(raw_pub)
-        normalized_pem = pub_key.public_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PublicFormat.SubjectPublicKeyInfo,
-        ).decode("utf-8")
+        normalized_pem = _public_key_text(_load_public_keys(raw_pub))
     except Exception as exc:
-        raise ValueError(f"TrustedPeer '{peer_id}' has invalid Ed25519 public key: {exc}") from exc
+        raise ValueError(f"TrustedPeer '{peer_id}' has invalid public key: {exc}") from exc
 
     if "allowed_actions" in raw:
         actions = _normalize_allowed_actions(raw.get("allowed_actions"), default_actions=default_actions)
@@ -591,21 +583,23 @@ def sign_proposal(
     proposal: IntentProposal,
     private_key_pem: str | bytes | Path,
 ) -> IntentProposal:
-    """Sign an `IntentProposal` using Ed25519 over RFC 8785 JCS canonical bytes."""
-    sig_b64 = _ed25519_sign_body(proposal.body_dict(), private_key_pem)
+    """Sign an `IntentProposal` with pqc-hybrid-v1 (Ed25519 + ML-DSA-65) over RFC 8785 JCS bytes."""
+    sig_b64 = _sign_body(proposal.body_dict(), private_key_pem)
     return replace(proposal, signature_b64=sig_b64)
 
 
 def verify_proposal_signature(
     proposal: IntentProposal | dict[str, Any],
     public_key_pem: str | bytes | Path,
+    *,
+    require_pq: bool = False,
 ) -> tuple[bool, str]:
-    """Verify an `IntentProposal`'s Ed25519 signature (strictly fail-closed)."""
+    """Verify an `IntentProposal`'s signature (pqc-hybrid-v1; strictly fail-closed, no downgrade)."""
     try:
         body, sig_b64 = _proposal_body_and_sig(proposal)
     except Exception as exc:
         return False, f"invalid proposal object: {exc}"
-    return _ed25519_verify_body(body, sig_b64, public_key_pem)
+    return _verify_body(body, sig_b64, public_key_pem, require_pq=require_pq)
 
 
 # --------------------------------------------------------------------------- 3. CausalReceipt & DelegationGate
@@ -688,16 +682,18 @@ def sign_causal_receipt(
     receipt: CausalReceipt,
     private_key_pem: str | bytes | Path,
 ) -> CausalReceipt:
-    """Sign a `CausalReceipt` using the follower's Ed25519 private key over RFC 8785 JCS."""
-    sig_b64 = _ed25519_sign_body(receipt.body_dict(), private_key_pem)
+    """Sign a `CausalReceipt` with the follower's pqc-hybrid-v1 key over RFC 8785 JCS."""
+    sig_b64 = _sign_body(receipt.body_dict(), private_key_pem)
     return replace(receipt, follower_signature_b64=sig_b64)
 
 
 def verify_causal_receipt_signature(
     receipt: CausalReceipt | dict[str, Any],
     public_key_pem: str | bytes | Path,
+    *,
+    require_pq: bool = False,
 ) -> tuple[bool, str]:
-    """Verify a `CausalReceipt`'s follower Ed25519 signature (fail-closed)."""
+    """Verify a `CausalReceipt`'s follower signature (pqc-hybrid-v1; fail-closed, no downgrade)."""
     if isinstance(receipt, CausalReceipt):
         body = receipt.body_dict()
         sig_b64 = receipt.follower_signature_b64
@@ -707,7 +703,7 @@ def verify_causal_receipt_signature(
         body = {k: v for k, v in receipt.items() if k != "follower_signature_b64"}
     else:
         return False, f"invalid receipt object: {type(receipt).__name__}"
-    return _ed25519_verify_body(body, sig_b64, public_key_pem)
+    return _verify_body(body, sig_b64, public_key_pem, require_pq=require_pq)
 
 
 def _interpret_local_evaluator_result(result: Any) -> tuple[bool, str, str]:
@@ -766,16 +762,13 @@ class DelegationGate:
     ) -> None:
         self.follower_id = str(follower_id)
         self.follower_key_id = str(follower_key_id)
-        self._follower_private_key = _load_ed25519_private_key(follower_private_key_pem)
-        self._follower_private_key_pem = self._follower_private_key.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.PKCS8,
-            encryption_algorithm=serialization.NoEncryption(),
-        ).decode("utf-8")
-        self._follower_public_key_pem = self._follower_private_key.public_key().public_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PublicFormat.SubjectPublicKeyInfo,
-        ).decode("utf-8")
+        self._follower_private_key = _load_signing_key(follower_private_key_pem)
+        if not self._follower_private_key.is_hybrid:
+            raise pqsig.LegacySigningKeyError(
+                "follower key is Ed25519 only; causal receipts are signed pqc-hybrid-v1 (Ed25519 + ML-DSA-65)"
+            )
+        self._follower_private_key_pem = _pem_to_bytes(follower_private_key_pem).decode("utf-8")
+        self._follower_public_key_pem = _public_key_text(self._follower_private_key.public)
         self.trusted_peers: dict[str, TrustedPeer] = dict(trusted_peers or {})
         self.local_evaluator = local_evaluator
         self.audit_chain = audit_chain
@@ -1028,7 +1021,7 @@ class DelegationGate:
                     f"leader_key_id '{parsed.leader_key_id}' does not match registered key_id '{peer.key_id}'",
                 )
 
-            # 4. Ed25519 signature verification (fail-closed)
+            # 4. Signature verification (pqc-hybrid-v1 or legacy Ed25519; fail-closed)
             sig_ok, sig_note = verify_proposal_signature(parsed, peer.public_key_pem)
             if not sig_ok:
                 return _deny(ERR_INVALID_SIGNATURE, sig_note)
@@ -1129,13 +1122,15 @@ def verify_causal_chain(
     leader_proposals: list[dict[str, Any] | IntentProposal],
     follower_receipts: list[dict[str, Any] | CausalReceipt],
     peer_public_keys: dict[str, str],
+    *,
+    require_pq: bool = False,
 ) -> dict[str, Any]:
     """Offline verifier reconstructing and validating cross-robot dual-signed custody.
 
     Verifies for every link:
       - Parent `IntentProposal` canonical SHA-256 matches `receipt.parent_proposal_sha256`
-      - Leader Ed25519 signature on `IntentProposal` is cryptographically valid
-      - Follower Ed25519 signature on `CausalReceipt` is cryptographically valid
+      - Leader signature on `IntentProposal` verifies (pqc-hybrid-v1; legacy Ed25519 is classical only)
+      - Follower signature on `CausalReceipt` verifies (same policy; `require_pq` rejects legacy)
       - Metadata consistency (`parent_robot_id`, `parent_proposal_id`, `action`,
         `leader_world_model_sha256`) matches between leader proposal and follower receipt
     """
@@ -1163,7 +1158,7 @@ def verify_causal_chain(
             sig_ok, sig_note = False, f"missing public key for leader '{leader_id}'"
             errors.append(f"proposal[{idx}] ({pdict.get('proposal_id', phash[:12])}): {sig_note}")
         else:
-            sig_ok, sig_note = verify_proposal_signature(pdict, leader_pub)
+            sig_ok, sig_note = verify_proposal_signature(pdict, leader_pub, require_pq=require_pq)
             if not sig_ok:
                 errors.append(
                     f"proposal[{idx}] ({pdict.get('proposal_id', phash[:12])}): leader signature invalid: {sig_note}"
@@ -1189,7 +1184,7 @@ def verify_causal_chain(
         if not follower_pub:
             f_ok, f_note = False, f"missing public key for follower '{follower_id}'"
         else:
-            f_ok, f_note = verify_causal_receipt_signature(rdict, follower_pub)
+            f_ok, f_note = verify_causal_receipt_signature(rdict, follower_pub, require_pq=require_pq)
         if not f_ok:
             errors.append(f"receipt[{idx}] ({receipt_id}): follower signature invalid: {f_note}")
 
@@ -1695,6 +1690,7 @@ __all__ = [
     "current_monotonic_ms",
     "current_utc_iso",
     "generate_ed25519_keypair_pem",
+    "generate_signing_keypair_text",
     "load_trusted_peers_file",
     "load_trusted_peers_from_entries",
     "load_trusted_peers_from_manifest_data",

@@ -55,7 +55,7 @@ def test_onboard_all_personas_quick_and_advanced_non_interactive(
     coach_md = out_dir / "llm-coach-prompt.md"
     quickstart_txt = out_dir / "cell-quickstart.txt"
     selftest_json = out_dir / ".robot-gate" / "onboard_selftest.json"
-    pub_key = out_dir / ".robot-gate" / "keys" / "robot_gate.pub.pem"
+    pub_key = out_dir / ".robot-gate" / "keys" / "robot_gate.pub.json"
     trust_state = out_dir / ".robot-gate" / "trust_ladder.json"
 
     for p in (robot_md, coach_md, quickstart_txt, selftest_json, pub_key, trust_state):
@@ -354,7 +354,7 @@ def test_onboard_interactive_advanced_with_help_and_fail_closed_nan_rejection(
 
     sig_res = verify_manifest_signature(
         out_dir / "ROBOT.md",
-        out_dir / ".robot-gate" / "keys" / "robot_gate.pub.pem",
+        out_dir / ".robot-gate" / "keys" / "robot_gate.pub.json",
         expected_kid="lab-audit-2026",
     )
     assert sig_res.valid and sig_res.kid == "lab-audit-2026"
@@ -384,7 +384,7 @@ def test_onboard_tampered_robot_md_fails_signature_check(tmp_path: Path) -> None
     out_dir = tmp_path / "tamper_cell"
     assert main(["onboard", "--persona", "ehs", "--quick", "--out", str(out_dir), "--non-interactive"]) == 0
     robot_md = out_dir / "ROBOT.md"
-    pub_key = out_dir / ".robot-gate" / "keys" / "robot_gate.pub.pem"
+    pub_key = out_dir / ".robot-gate" / "keys" / "robot_gate.pub.json"
     assert verify_manifest_signature(robot_md, pub_key).valid
 
     # Tampering a safety limit breaks Ed25519 signature immediately

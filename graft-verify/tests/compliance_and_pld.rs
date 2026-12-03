@@ -510,6 +510,7 @@ fn pld_bundle_verifies_redacted_chain_witness_and_selective_disclosure() {
         witness_heads,
         disclosed_values: disclosed,
         require_witness_match: true,
+        require_pq: false,
     };
     let checked = verify_pld_bundle(&bundle, &opts).unwrap();
     assert_eq!(checked.entry_count, 3);

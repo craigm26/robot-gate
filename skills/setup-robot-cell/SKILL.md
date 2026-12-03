@@ -1,6 +1,6 @@
 ---
 name: setup-robot-cell
-description: Inspect local robot arms, cameras, iPhone Pro LiDAR, calibration, and optional MuJoCo sim readiness, then scaffold an Ed25519-signed L0_OBSERVE robot cell in the visual Cell Scaffolder.
+description: Inspect local robot arms, cameras, iPhone Pro LiDAR, calibration, and optional MuJoCo sim readiness, then scaffold a signed L0_OBSERVE robot cell (ML-DSA-65 + Ed25519) in the visual Cell Scaffolder.
 ---
 
 # Setup Robot Cell (`L0_OBSERVE` Default)
@@ -14,7 +14,7 @@ Initialize a new signed robot workspace (zero-hardware `demo-arm` or physical be
    - Never silently overwrite an existing signed cell; open `open_workbench(tab="bounds")` instead so bounds changes compute Tighten/Widen diffs and re-sign automatically.
 2. **Preview & Scaffold (`scaffold_robot_cell`):**
    - Call `scaffold_robot_cell(writeNow: false)` first (use operator preset, or default `so-arm101` when USB serial arm detected, or `demo-arm` for zero-hardware sim; pass `mountHeightMm` and `addChassisKeepOut` for elevated/wheeled mounts).
-   - On confirmation, write with `writeNow: true`: starts strictly in read-only **`L0_OBSERVE`** (motors locked) with Ed25519-signed `ROBOT.md` v1.1, `envelope.json`, `gate.yaml` (all opt-in integrations OFF), `foreseen_changes.yaml`, `hardware_safety_boundary.json`, loopback gateway files, `.robot-gate/trust_ladder.json`, signed `.robot-gate/gate_receipt.json`, and SHA-256 `.robot-gate/audit_log.jsonl`.
+   - On confirmation, write with `writeNow: true`: starts strictly in read-only **`L0_OBSERVE`** (motors locked) with signed `ROBOT.md` v1.1 (`pqc-hybrid-v1`: ML-DSA-65 + Ed25519), `envelope.json`, `gate.yaml` (all opt-in integrations OFF), `foreseen_changes.yaml`, `hardware_safety_boundary.json`, loopback gateway files, `.robot-gate/trust_ladder.json`, signed `.robot-gate/gate_receipt.json`, and SHA-256 `.robot-gate/audit_log.jsonl`.
 3. **Optional Bring-Up & Calibration (Strictly Opt-In):**
    - If `roboticsEcosystem.googleRoboticsPlugin.installed` is true: run `so101-bringup` torque-OFF checks ONLY before `robot-gate serve` owns `/dev/ttyACM*`, and `workspace-calibration` to cache `.robot_calibration.json` (real hardware only, never shared with MuJoCo sim). `robot-gate` (`:8785`) owns physical actuation once running.
 4. **Open Workbench, Audit & Safety Handoff:**
