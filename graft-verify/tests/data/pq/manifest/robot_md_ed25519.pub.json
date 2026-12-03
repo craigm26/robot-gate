@@ -1,0 +1,7 @@
+{
+  "kind": "robot-gate-public-key",
+  "ed25519": {
+    "pub": "PwhCuqdzB59cd5ft510b9xxLYZ40gcsHr0qJ6yTYWi4="
+  },
+  "profile": "ed25519"
+}

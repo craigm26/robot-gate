@@ -223,3 +223,163 @@ def test_cross_implementation_vectors(name: str) -> None:
             assert res.profile == case["profile"]
         if case.get("require_pq_expect") == "reject":
             assert not pqsig.verify(keys[case["key"]], msg, case["sig"], alg=case["alg"], require_pq=True).ok
+
+
+# ---------------------------------------------------------------- ROBOT.md footer (robot-md v=3 / v=2)
+
+import os  # noqa: E402
+import sys  # noqa: E402
+
+MANIFEST_FX = VECTORS / "manifest"
+GATEWAY_SRC = Path(os.path.expanduser(os.environ.get("ROBOT_MD_GATEWAY_SRC", "~/projects/robot-md-gateway-pq-wt/src")))
+ROBOT_MD_SRC = Path(os.path.expanduser(os.environ.get("ROBOT_MD_SRC", "~/projects/robot-md-pq-wt/cli/src")))
+
+
+def _import_from(monkeypatch: pytest.MonkeyPatch, src: Path, module: str):
+    """Import ``module`` from the sibling worktree ``src``, not from site-packages.
+
+    The venv may hold an older released robot_md_gateway / robot_md that other tests import first.
+    For this test only, the package's cached modules are set aside and ``src`` goes first on
+    sys.path (lazy imports inside the package need it too); monkeypatch restores both afterwards.
+    """
+    import importlib
+
+    top = module.split(".")[0]
+    if not (src / top).is_dir():
+        pytest.skip(f"{src} not present (set ROBOT_MD_GATEWAY_SRC / ROBOT_MD_SRC)")
+    for k in [k for k in sys.modules if k == top or k.startswith(top + ".")]:
+        monkeypatch.delitem(sys.modules, k)
+    monkeypatch.syspath_prepend(str(src))
+    mod = importlib.import_module(module)
+    assert Path(mod.__file__).resolve().is_relative_to(src.resolve()), mod.__file__
+    return mod
+
+
+def test_robot_gate_footer_matches_robot_md_byte_for_byte() -> None:
+    from robot_gate import manifest as m
+
+    text = (MANIFEST_FX / "robot_gate_v3.ROBOT.md").read_text()
+    assert m.MANIFEST_SIG_CONTEXT == b"robot-md/manifest-signature/v2\n"
+    match = m.SIG_RE.search(text)
+    assert match and match.group("v") == "3" and match.group("pq_kid")
+    assert text.endswith(f"\n<!-- ROBOT-MD-SIG v=3 kid={match.group('kid')} pq_kid={match.group('pq_kid')} sig={match.group('sig')} -->\n")
+
+
+@pytest.mark.parametrize(
+    ("manifest", "key", "profile", "version"),
+    [
+        ("robot_md_v3.ROBOT.md", "robot_md_hybrid.pub.json", "pqc-hybrid-v1", "3"),
+        ("robot_gate_v3.ROBOT.md", "robot_gate_hybrid.pub.json", "pqc-hybrid-v1", "3"),
+        ("js_v3.ROBOT.md", "js_hybrid.pub.json", "pqc-hybrid-v1", "3"),
+        ("robot_md_v2.ROBOT.md", "robot_md_ed25519.pub.json", "ed25519", "2"),
+        ("legacy_unversioned.ROBOT.md", "legacy_ed25519.pub.json", "ed25519", "legacy"),
+    ],
+)
+def test_footer_versions_verify_with_profile(manifest: str, key: str, profile: str, version: str) -> None:
+    from robot_gate.manifest import verify_manifest_signature
+
+    res = verify_manifest_signature(MANIFEST_FX / manifest, MANIFEST_FX / key)
+    assert res.valid, res.reason
+    assert res.profile == profile and res.footer_version == version
+    strict = verify_manifest_signature(MANIFEST_FX / manifest, MANIFEST_FX / key, require_pq=True)
+    assert strict.valid is (profile == "pqc-hybrid-v1")
+
+
+def test_v2_and_legacy_footers_rejected_from_a_hybrid_key(tmp_path: Path) -> None:
+    """No downgrade: an Ed25519-only footer (v=2 or unversioned) by a key with an ML-DSA-65 half."""
+    from robot_gate.manifest import MANIFEST_SIG_CONTEXT, sign_manifest, verify_manifest_signature
+
+    priv, pub = tmp_path / "k.key.json", tmp_path / "k.pub.json"
+    pqsig.generate_keypair_files(priv, pub)
+    key = pqsig.load_signing_key(priv)
+    m = tmp_path / "ROBOT.md"
+    m.write_text("---\nrobot_md_version: '1.1'\n---\n# cell\n")
+    sign_manifest(m, priv, "cell-1")
+    assert verify_manifest_signature(m, pub).profile == "pqc-hybrid-v1"
+    body = m.read_text().split("\n<!-- ROBOT-MD-SIG")[0]
+    ed_v2 = base64.b64encode(key.sign_ed25519_only(MANIFEST_SIG_CONTEXT + body.encode())).decode()
+    m.write_text(f"{body}\n<!-- ROBOT-MD-SIG v=2 kid=cell-1 sig={ed_v2} -->\n")
+    assert not verify_manifest_signature(m, pub).valid
+    ed_legacy = base64.b64encode(key.sign_ed25519_only(body.encode())).decode()
+    m.write_text(f"{body}\n<!-- ROBOT-MD-SIG kid=cell-1 sig={ed_legacy} -->\n")
+    assert not verify_manifest_signature(m, pub).valid
+    # Hybrid value relabelled v=2, or a v=3 footer stripped of pq_kid.
+    sign_manifest(m, priv, "cell-1")
+    t = m.read_text()
+    m.write_text(t.replace("v=3 ", "v=2 "))
+    assert not verify_manifest_signature(m, pub).valid
+    m.write_text(t.replace(f" pq_kid={key.pq_kid}", ""))
+    assert not verify_manifest_signature(m, pub).valid
+    # Body tamper.
+    m.write_text(t.replace("# cell", "# cel1"))
+    assert not verify_manifest_signature(m, pub).valid
+
+
+@pytest.mark.parametrize(
+    ("manifest", "key", "kid"),
+    [("robot_gate_v3.ROBOT.md", "robot_gate_hybrid.pub.json", "robot-gate-test-1"), ("js_v3.ROBOT.md", "js_hybrid.pub.json", "js-test-1")],
+    ids=["python-signed", "js-signed"],
+)
+def test_robot_gate_signed_manifest_verifies_in_robot_md_gateway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manifest: str, key: str, kid: str
+) -> None:
+    from robot_gate.manifest import sign_manifest
+
+    gw = _import_from(monkeypatch, GATEWAY_SRC, "robot_md_gateway.manifest_provenance")
+    pub = pqsig.load_public_keys(MANIFEST_FX / key)
+
+    class Resolver:
+        def __init__(self, kid: str, pub: pqsig.PublicKeys) -> None:
+            self.kid, self.pub = kid, pub
+
+        def resolve_public_key_pem(self, k: str) -> bytes | None:
+            return self.pub.to_pem() if k == self.kid else None
+
+        def resolve_pq_public_key(self, k: str) -> bytes | None:
+            return self.pub.ml_dsa_pub if k == self.kid else None
+
+    res = gw.verify_manifest(MANIFEST_FX / manifest, resolver=Resolver(kid, pub), require_pq=True)
+    assert res.accepted and res.profile == "pqc-hybrid-v1", res.reason
+
+    # Live: robot-gate signs now; the gateway accepts it, and refuses a body tamper.
+    priv, livepub = tmp_path / "k.key.json", tmp_path / "k.pub.json"
+    pqsig.generate_keypair_files(priv, livepub)
+    m = tmp_path / "ROBOT.md"
+    m.write_text("---\nrobot_md_version: '1.1'\n---\n# live cell\n\n")
+    sign_manifest(m, priv, "live-1")
+    r = Resolver("live-1", pqsig.load_public_keys(livepub))
+    assert gw.verify_manifest(m, resolver=r, require_pq=True).accepted
+    m.write_text(m.read_text().replace("live cell", "live ce11"))
+    assert not gw.verify_manifest(m, resolver=r).accepted
+
+
+def test_robot_gate_signed_manifest_verifies_in_robot_md_and_robot_md_signed_in_robot_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    ms = _import_from(monkeypatch, ROBOT_MD_SRC, "robot_md.manifest_sig")
+    sg = _import_from(monkeypatch, ROBOT_MD_SRC, "robot_md.signing")
+    pub = pqsig.load_public_keys(MANIFEST_FX / "robot_gate_hybrid.pub.json")
+    ok, kid = ms.verify_manifest_text(
+        (MANIFEST_FX / "robot_gate_v3.ROBOT.md").read_text(),
+        Ed25519PublicKey.from_public_bytes(pub.ed25519_raw),
+        pub.ml_dsa_pub,
+        require_pq=True,
+    )
+    assert ok and kid == "robot-gate-test-1", kid
+
+    # Live: robot-md signs now, robot-gate verifies.
+    from robot_gate.manifest import verify_manifest_signature
+
+    kp = sg.generate_keypair()
+    m = tmp_path / "ROBOT.md"
+    m.write_text(ms.signed_manifest_text("---\nrobot_md_version: '1.1'\n---\n# live\n", kp, kid="live-1"))
+    p = tmp_path / "k.pub.json"
+    p.write_text(json.dumps({
+        "ed25519": {"pub": base64.b64encode(kp.ed25519_pub).decode()},
+        "ml_dsa": {"pub": base64.b64encode(kp.ml_dsa.public_key_bytes).decode()},
+        "pq_kid": kp.pq_kid,
+    }))
+    res = verify_manifest_signature(m, p, require_pq=True)
+    assert res.valid and res.profile == "pqc-hybrid-v1" and res.footer_version == "3", res.reason

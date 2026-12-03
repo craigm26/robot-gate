@@ -13,6 +13,14 @@
   footers, hazard advisories, interop proposals and causal receipts, PLD evidence, bench records
   and the compliance pack. Envelope 0.2 documents carry the two halves as bounded-embodiment's own
   `Ed25519` + `ML-DSA-65` entries, because the 0.2 schema allows only `{alg, kid, sig}`.
+- **ROBOT.md footer is robot-md's v=3, byte for byte.** `robot-gate sign` writes
+  `<!-- ROBOT-MD-SIG v=3 kid=<kid> pq_kid=<8 hex> sig=pqc-hybrid-v1.<ed>.<ml> -->` over
+  `robot-md/manifest-signature/v2\n` + the body (content up to the newline before the footer),
+  the same footer and pre-image as `robot-md sign-manifest` and robot-md-gateway's verifier. v=3
+  verifies as hybrid; v=2 (Ed25519 only, same pre-image) and the older unversioned robot-gate
+  footer (Ed25519 over the bare body) verify as classical signature only, and are rejected from a
+  key with an ML-DSA-65 half or under `--require-pq`. robot-md-gateway refuses the unversioned
+  footer, so re-sign old cells.
 - **Key files.** New keys are `.robot-gate/keys/robot_gate.key.json` / `robot_gate.pub.json`:
   `{"ed25519": {"pub", "sec"}, "ml_dsa": {"pub", "seed"}, "pq_kid"}` (robot-md's `ml_dsa.sec`
   is also read; signing with it needs `dilithium-py`). Legacy `.pem` keys still verify; signing with

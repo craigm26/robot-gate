@@ -200,10 +200,12 @@ function verifyHybridIndependent(payload, value, pub, label) {
 function verifyRobotMdIndependent(robotMdPath, pubKeyPath) {
   const text = fs.readFileSync(robotMdPath, "utf8");
   const pub = readHybridPublicKey(pubKeyPath);
-  const m = /<!--\s*ROBOT-MD-SIG\s+kid=([^\s]+)\s+pq_kid=([0-9a-f]{8})\s+sig=([^\s]+)\s*-->\s*$/.exec(text);
-  assert(m, "ROBOT.md missing <!-- ROBOT-MD-SIG kid=... pq_kid=... sig=pqc-hybrid-v1... --> footer");
+  // v=3 footer, as robot-md / robot-md-gateway define it: MANIFEST_SIG_CONTEXT + body, where the body
+  // ends before the newline that precedes the footer.
+  const m = /\n<!--\s*ROBOT-MD-SIG\s+v=3\s+kid=(\S+)\s+pq_kid=([0-9a-f]{8})\s+sig=([A-Za-z0-9+/=._-]+)\s*-->\s*$/.exec(text);
+  assert(m, "ROBOT.md missing <!-- ROBOT-MD-SIG v=3 kid=... pq_kid=... sig=pqc-hybrid-v1... --> footer");
   assert.equal(m[2], pub.pqKid, "ROBOT.md footer pq_kid must match the cell key");
-  const body = text.slice(0, m.index);
+  const body = Buffer.concat([Buffer.from("robot-md/manifest-signature/v2\n", "utf8"), Buffer.from(text.slice(0, m.index), "utf8")]);
   verifyHybridIndependent(body, m[3], pub, "ROBOT.md");
   return { kid: m[1] };
 }
