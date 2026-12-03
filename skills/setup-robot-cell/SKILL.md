@@ -1,6 +1,6 @@
 ---
 name: setup-robot-cell
-description: Set up a safe, Ed25519-signed robot workspace starting in read-only Observe mode, detect connected arms or cameras, and open the visual Cell Scaffolder.
+description: Set up a signed robot workspace (ML-DSA-65 + Ed25519) starting in read-only Observe mode, detect connected arms or cameras, and open the visual Cell Scaffolder.
 ---
 
 # Setup Robot Cell
@@ -17,7 +17,7 @@ Use this skill when initializing a new robot workspace, onboarding a robot bench
 2. **Open the Visual Cell Scaffolder Preview Card**:
    - When the workspace is not yet initialized, call `scaffold_robot_cell` with `writeNow: false` (preview mode) using the operator's requested preset, or default to `so-arm101` if a USB serial arm was detected, or `demo-arm` for zero-hardware laptops.
    - Let the operator pick or adjust the preset, cell name, and organization directly inside the inline Cell Scaffolder card, or confirm writing with `writeNow: true`.
-   - Every scaffolded cell starts strictly in **`L0_OBSERVE`** (read-only Observe mode, where motors stay locked) and writes Ed25519-signed `ROBOT.md`, `envelope.json`, `gate.yaml`, `hardware_safety_boundary.json`, loopback gateway files, `.robot-gate/trust_ladder.json`, `.robot-gate/gate_receipt.json`, and `.robot-gate/audit_log.jsonl`.
+   - Every scaffolded cell starts strictly in **`L0_OBSERVE`** (read-only Observe mode, where motors stay locked) and writes `ROBOT.md`, `envelope.json`, `gate.yaml`, `hardware_safety_boundary.json`, loopback gateway files, `.robot-gate/trust_ladder.json`, `.robot-gate/gate_receipt.json`, and `.robot-gate/audit_log.jsonl`.
 
 3. **Open the Workbench & Keep Chat Brief**:
    - After scaffolding (or to edit keep-out zones on an existing cell), call `open_workbench(tab="cell")` or `open_workbench(tab="bounds")`.

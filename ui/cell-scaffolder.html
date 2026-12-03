@@ -489,7 +489,7 @@
     flex-wrap: wrap;
   }
 
-  /* Signed Confirmation View (Ed25519 Signed badge shown ONLY after signing succeeds) */
+  /* Signed Confirmation View (Signed badge shown ONLY after signing succeeds) */
   .signed-banner {
     padding: 9px 10px;
     border-radius: var(--radius-md);
@@ -625,7 +625,7 @@
       <!-- Collapsed 1-Line Artifact Manifest Toggle -->
       <details class="files-details" id="filesDetails">
         <summary class="files-summary">
-          <span class="files-summary-text"><strong>6 Ed25519-signed files:</strong> ROBOT.md, envelope.json, gate.yaml +3</span>
+          <span class="files-summary-text"><strong>6 signed files (ML-DSA-65 + Ed25519):</strong> ROBOT.md, envelope.json, gate.yaml +3</span>
           <svg class="files-chev" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
             <path d="M2.5 4.5L6 8L9.5 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
@@ -647,7 +647,7 @@
         <div class="signed-head">
           <strong style="color:var(--c-allow);font-size:12.5px">✓ Cell Scaffolded</strong>
           <div class="signed-badges">
-            <span class="badge allow">✓ Ed25519 Signed</span>
+            <span class="badge allow" id="confProfile">✓ Signed · pqc-hybrid-v1 (ML-DSA-65 + Ed25519)</span>
             <span class="badge l0">L0_OBSERVE</span>
           </div>
         </div>
@@ -1066,6 +1066,13 @@
       document.getElementById("confCell").textContent = state.signedResult.cellName;
       document.getElementById("confPreset").textContent = state.signedResult.preset;
       document.getElementById("confKid").textContent = state.signedResult.kid;
+      const prof = state.signedResult.signatureProfile;
+      document.getElementById("confProfile").textContent =
+        prof === "pqc-hybrid-v1"
+          ? "✓ Signed · pqc-hybrid-v1 (ML-DSA-65 + Ed25519)"
+          : prof === "ed25519"
+            ? "✓ Signed · ed25519 (classical signature only)"
+            : "✓ Signed";
       const sha = state.signedResult.sha256 || "";
       document.getElementById("confSha").textContent = sha.length > 16 ? (sha.slice(0, 10) + "..." + sha.slice(-6)) : sha;
       renderFilesList("confirmedFilesList", true);
@@ -1118,6 +1125,7 @@
           cellName: (sr && sr.cellName) || sc.cellName || sc.cell_name || state.cellName,
           preset: (sr && sr.preset) || sc.preset || state.selectedPreset,
           kid: (sr && sr.kid) || sc.kid || "ed25519-bench-01",
+          signatureProfile: (sc.charter && sc.charter.signatureProfile) || (sr && sr.signatureProfile) || null,
           sha256: (sr && sr.robotMdSha256) || sc.sha256 || sc.charterSha256 || fnvHex(state.cellName + ":" + state.selectedPreset, 64)
         };
       }
@@ -1168,7 +1176,7 @@
     const cellName = (document.getElementById("cellNameInput").value || "bench-cell-01").trim();
     state.cellName = cellName;
     btn.disabled = true;
-    btn.textContent = "Signing Ed25519...";
+    btn.textContent = "Signing (ML-DSA-65 + Ed25519)...";
 
     const res = await bridge.callTool("app_scaffold_cell", {
       preset: state.selectedPreset,
@@ -1179,6 +1187,7 @@
       cellName: (res && (res.cellName || res.cell_name)) || cellName,
       preset: (res && res.preset) || state.selectedPreset,
       kid: (res && (res.kid || (res.signature && res.signature.kid))) || ("ed25519-" + fnvHex(cellName, 8)),
+      signatureProfile: (res && ((res.charter && res.charter.signatureProfile) || res.signatureProfile)) || null,
       sha256: (res && (res.sha256 || res.charterSha256 || res.charterHash)) || fnvHex(cellName + "|" + state.selectedPreset, 64)
     };
 

@@ -6,13 +6,13 @@
 //! - Sensitive prompt/IP fields may be replaced by structured redaction tombstones
 //!   `{"redacted": true, "sha256": "<64-hex>", "reason": "..."}` while preserving the
 //!   committed `content_sha256` and unbroken `prev_sha256` chain.
-//! - Verifies optional Ed25519 signatures (per-entry and/or bundle-level).
+//! - Verifies optional signatures (pqc-hybrid-v1 or Ed25519) (per-entry and/or bundle-level).
 //! - Verifies optional external witness heads (`heads.jsonl` or structured witness list).
 //! - Supports optional selective disclosure checks proving a disclosed raw value hashes to a
 //!   redacted field's committed `sha256`.
 
 use crate::{
-    canonicalize, decode_base64_any, ed25519_verify, has_private_key, normalize_sha256_hex,
+    canonicalize, decode_base64_any, has_private_key, normalize_sha256_hex,
     parse_public_keys_value, sha256_hex, without, CHANGE_RECORD_GENESIS,
 };
 use serde_json::Value;
@@ -31,7 +31,7 @@ pub struct WitnessHead {
 
 #[derive(Debug, Clone, Default)]
 pub struct PldBundleOptions {
-    /// Ed25519 public key(s) as base64url-no-pad 32-byte `x` strings.
+    /// Public key strings (see `crate::pq`): Ed25519 `x`, plus the ML-DSA-65 half for hybrid keys.
     pub pubkeys: Vec<String>,
     /// Optional external witness heads to cross-check against the bundle chain.
     pub witness_heads: Vec<WitnessHead>,
@@ -39,6 +39,8 @@ pub struct PldBundleOptions {
     pub disclosed_values: BTreeMap<String, Value>,
     /// If true and witness heads were provided, fail if zero witness heads fell within the bundle range.
     pub require_witness_match: bool,
+    /// Reject Ed25519-only (classical) signatures; every entry must be pqc-hybrid-v1.
+    pub require_pq: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -211,6 +213,7 @@ fn verify_sigs_on_object(
     obj: &serde_json::Map<String, Value>,
     sigs: &[Value],
     pubkeys: &[String],
+    require_pq: bool,
     label: &str,
 ) -> Result<bool, String> {
     if sigs.is_empty() {
@@ -230,10 +233,20 @@ fn verify_sigs_on_object(
         let Some(sig_str) = so.get("sig").and_then(Value::as_str) else {
             return Err(format!("{label}: signature[{i}] missing sig"));
         };
+        let alg_low = alg.to_ascii_lowercase();
+        if alg_low == crate::pq::PROFILE_HYBRID {
+            if pubkeys.is_empty() {
+                return Err(format!("{label}: public key missing"));
+            }
+            let pq_kid = so.get("pq_kid").and_then(Value::as_str);
+            crate::pq::verify_sig_any(pubkeys, sig_str, Some(crate::pq::PROFILE_HYBRID), pq_kid, bytes, require_pq)
+                .map_err(|e| format!("{label}: signature does not match: {e}"))?;
+            verified_any = true;
+            continue;
+        }
         let Some(raw) = decode_base64_any(sig_str) else {
             return Err(format!("{label}: signature[{i}] is not valid base64"));
         };
-        let alg_low = alg.to_ascii_lowercase();
         if alg_low == "ed25519" {
             if raw.len() != 64 {
                 return Err(format!("{label}: signature[{i}] Ed25519 signature must be 64 bytes"));
@@ -241,8 +254,13 @@ fn verify_sigs_on_object(
             if pubkeys.is_empty() {
                 return Err(format!("{label}: Ed25519 public key missing"));
             }
-            if !pubkeys.iter().any(|x| ed25519_verify(x, sig_str, bytes)) {
-                return Err(format!("{label}: Ed25519 signature does not match"));
+            if let Err(e) = crate::pq::verify_sig_any(pubkeys, sig_str, Some("ed25519"), None, bytes, require_pq) {
+                let plain = !require_pq && pubkeys.iter().all(|k| !crate::pq::key_has_pq(k));
+                return Err(if plain {
+                    format!("{label}: Ed25519 signature does not match")
+                } else {
+                    format!("{label}: Ed25519 signature does not match: {e}")
+                });
             }
             verified_any = true;
         } else if alg_low == "sha256" {
@@ -325,7 +343,7 @@ pub fn verify_pld_bundle(
     if let Some(bo) = bundle_obj_opt {
         if let Some(sigs) = bo.get("signature").and_then(Value::as_array) {
             if !sigs.is_empty() {
-                match verify_sigs_on_object(bo, sigs, &pubkeys, "bundle") {
+                match verify_sigs_on_object(bo, sigs, &pubkeys, opts.require_pq, "bundle") {
                     Ok(v) => bundle_sig_verified = Some(v),
                     Err(e) => return Err(vec![e]),
                 }
@@ -497,7 +515,7 @@ pub fn verify_pld_bundle(
         let mut sig_verified = None;
         if let Some(sigs) = eo.get("signature").and_then(Value::as_array) {
             if !sigs.is_empty() {
-                match verify_sigs_on_object(eo, sigs, &pubkeys, &format!("entry {seq}")) {
+                match verify_sigs_on_object(eo, sigs, &pubkeys, opts.require_pq, &format!("entry {seq}")) {
                     Ok(v) => {
                         sig_verified = Some(v);
                         if v {

@@ -1,7 +1,7 @@
 """CLI entry point for `robot-gate`.
 
 Commands:
-  robot-gate init            Scaffold ROBOT.md, gate.yaml, optional Ed25519 keys, and baseline profile
+  robot-gate init            Scaffold ROBOT.md, gate.yaml, optional signing keys (ML-DSA-65 + Ed25519), and baseline profile
   robot-gate connect         Generate MCP/ROS 2 client integration kit (connect-graft.sh, AI client config, ROBOT.md, FIRST_PROMPT.md)
   robot-gate onboard         Guided offline self-serve onboarding wizard (6 personas incl. ros2, ROBOT.md v1.1, L0 self-test)
   robot-gate demo            1-command local demo (Graft Cell Console or `--ros2` zero-ROS-install ROS 2 + compliance demo)
@@ -131,6 +131,15 @@ from .compliance_pack import (
 from .device_discovery import discover_environment_devices
 from .changes import list_records as _list_change_records
 from .changes import DecisionError, decide, load_foreseen, record_change, verify_change_log
+from .gate import resolve_key_file
+from .pqsig import (
+    describe as describe_profile,
+    generate_keypair_files,
+    generate_signing_key,
+    load_public_keys,
+    load_signing_key,
+    write_key_files,
+)
 from .changes import capture_state as _capture_change_state
 from .changes import status as _change_status
 from . import foreseen as _foreseen
@@ -364,7 +373,7 @@ def _adopt_existing_manifest(
 
     print(f"Using the existing {manifest_path.name} in {root}")
     print(f"  Robot:        {emb.name} ({emb.dof}-DoF)")
-    print(f"  Manifest:     {'signed with a new Ed25519 key' if args.sign else 'unchanged'}")
+    print(f"  Manifest:     {'signed with a new key (ML-DSA-65 + Ed25519)' if args.sign else 'unchanged'}")
     print(f"  Config:       {gate_yaml}")
     print(f"\nNext: robot-gate check --dir {root} --sim-only")
     _print_next_actions_footer(root)
@@ -411,10 +420,10 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
     print(f"Initialized robot-gate workspace in {root}")
     print(f"  Preset:       {args.preset} ({emb.dof}-DoF)")
-    print(f"  Manifest:     {manifest_path} ({'Ed25519 signed' if args.sign else 'unsigned'})")
+    print(f"  Manifest:     {manifest_path} ({'signed, ML-DSA-65 + Ed25519' if args.sign else 'unsigned'})")
     if not args.sign:
         print(
-            "  Tip:          Pass `--sign` to generate an Ed25519 keypair and cryptographically "
+            "  Tip:          Pass `--sign` to generate a signing key (ML-DSA-65 + Ed25519) and cryptographically "
             "sign ROBOT.md for production receipt latches."
         )
     print(f"  Config:       {gate_yaml}")
@@ -607,15 +616,24 @@ def _cmd_check(args: argparse.Namespace) -> int:
 def _cmd_change(args: argparse.Namespace) -> int:
     root = Path(args.dir).resolve()
     cfg = GateConfig.load(root / "gate.yaml")
-    pub = (root / cfg.public_key_path) if cfg.public_key_path else None
+    pub = resolve_key_file(root / cfg.public_key_path) if cfg.public_key_path else None
 
     if args.action == "verify":
         approver_pub = Path(args.approver_pubkey).expanduser().resolve() if getattr(args, "approver_pubkey", None) else None
-        res = verify_change_log(root, pub, approver_public_keys=approver_pub, require_approver_keys=approver_pub is not None)
+        res = verify_change_log(
+            root,
+            pub,
+            approver_public_keys=approver_pub,
+            require_approver_keys=approver_pub is not None,
+            require_pq=bool(getattr(args, "require_pq", False)),
+        )
         if args.json:
-            print(json.dumps({"valid": res.valid, "count": res.count, "error": res.error}, indent=2))
+            print(json.dumps({"valid": res.valid, "count": res.count, "error": res.error, "profile": res.profile}, indent=2))
         elif res.valid:
-            print(f"Change log OK: {res.count} record(s), signatures and chain intact.")
+            print(
+                f"Change log OK: {res.count} record(s), signatures and chain intact. "
+                f"Signatures: {describe_profile(res.profile)}."
+            )
         else:
             print(f"Change log FAILED after {res.count} good record(s): {res.error}", file=sys.stderr)
         return 0 if res.valid else 1
@@ -871,9 +889,77 @@ def _cmd_stack(args: argparse.Namespace) -> int:
     return 0
 
 
+def _default_pub_path(priv: Path) -> Path:
+    name = priv.name
+    if ".key." in name:
+        return priv.with_name(name.replace(".key.", ".pub.", 1))
+    return priv.with_name(priv.stem + ".pub.json")
+
+
+def _cmd_keys_new(args: argparse.Namespace) -> int:
+    out = Path(args.out).expanduser().resolve()
+    pub = Path(args.pub).expanduser().resolve() if args.pub else _default_pub_path(out)
+    if out.exists() and not args.force:
+        print(f"error: {out} exists; pass --force to replace it (anything pinned to the old key stops verifying)", file=sys.stderr)
+        return 2
+    key = generate_keypair_files(out, pub)
+    print(f"Wrote {out} (mode 0600) and {pub}")
+    print(f"  profile pqc-hybrid-v1 (ML-DSA-65 + Ed25519), pq_kid {key.pq_kid}")
+    return 0
+
+
+def _cmd_keys_upgrade(args: argparse.Namespace) -> int:
+    src = Path(args.key).expanduser().resolve()
+    if not src.is_file():
+        print(f"error: {src} not found", file=sys.stderr)
+        return 2
+    try:
+        key = load_signing_key(src)
+    except Exception as exc:  # noqa: BLE001
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if key.is_hybrid:
+        print(f"{src} already has an ML-DSA-65 half (pq_kid {key.pq_kid}); nothing to do.")
+        return 0
+    out = Path(args.out).expanduser().resolve() if args.out else (src.with_suffix(".json") if src.suffix == ".pem" else src)
+    pub = Path(args.pub).expanduser().resolve() if args.pub else _default_pub_path(out)
+    hybrid = generate_signing_key(key.ed25519)
+    write_key_files(hybrid, out, pub)
+    print(f"Wrote {out} (mode 0600) and {pub}; the Ed25519 half is unchanged, pq_kid {hybrid.pq_kid}")
+    if out != src:
+        print(f"Point gate.yaml at the new files, then remove {src} once nothing reads it.")
+    print("Re-sign with the hybrid key: robot-gate sign, robot-gate foreseen sign, and the next robot-gate check.")
+    return 0
+
+
+def _cmd_keys_show(args: argparse.Namespace) -> int:
+    p = Path(args.key).expanduser().resolve()
+    try:
+        pub = load_public_keys(p)
+    except Exception as exc:  # noqa: BLE001
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    from .pqsig import jwk_thumbprint
+
+    jwk = pub.okp_jwk()
+    info = {
+        "path": str(p),
+        "profile": pub.profile,
+        "ed25519_kid": jwk_thumbprint(jwk["x"]),
+        "pq_kid": pub.pq_kid,
+    }
+    if args.json:
+        print(json.dumps(info, indent=2))
+    else:
+        print(f"{p}: {describe_profile(pub.profile)}")
+        print(f"  Ed25519 kid (RFC 7638): {info['ed25519_kid']}")
+        print(f"  pq_kid: {info['pq_kid'] or 'none (no ML-DSA-65 half)'}")
+    return 0
+
+
 def _cmd_verify(args: argparse.Namespace) -> int:
     root = Path(args.dir).resolve()
-    res = verify_cell_workspace(root)
+    res = verify_cell_workspace(root, require_pq=bool(getattr(args, "require_pq", False)))
     if args.json:
         print(json.dumps(res, indent=2))
     elif res["ok"]:
@@ -887,6 +973,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             f"bounded-embodiment {res['bounded_embodiment_version']}, "
             f"audit={a.get('record_count', 0)} record(s))"
         )
+        print(f"  ROBOT.md signature: {describe_profile(m.get('signature_profile'))}")
     else:
         print(f"FAILED: {root} ({len(res['errors'])} error(s))", file=sys.stderr)
         for err in res["errors"]:
@@ -970,7 +1057,7 @@ def _render_systemd_unit(
         f"{user_line}"
         f"WorkingDirectory={ws_str}\n"
         "Environment=PYTHONDONTWRITEBYTECODE=1\n"
-        "# Optional isolated Ed25519 key custody (recommended in production, chmod 0400):\n"
+        "# Optional isolated signing-key custody (recommended in production, chmod 0400):\n"
         "# Environment=GRAFT_SIGNING_KEY_PATH=/etc/robot-gate/keys/robot_gate.key.pem\n"
         "# Run 4-stage deterministic pre-flight gate before starting harness (fails closed on non-zero)\n"
         f'ExecStartPre=/usr/bin/env robot-gate check --dir "{ws_str}" --sim-only\n'
@@ -1099,7 +1186,7 @@ def _run_ros2_zero_install_demo(args: argparse.Namespace) -> int:
     organization = "Graft Robotics ROS 2 Demo"
     kid = "demo-ros2-ur5e-1"
 
-    # 1. Scaffold signed UR5e ROBOT.md v1.1 + Ed25519 keys + gate.yaml + baseline + signed envelope.json
+    # 1. Scaffold signed UR5e ROBOT.md v1.1 + signing keys (ML-DSA-65 + Ed25519) + gate.yaml + baseline + signed envelope.json
     manifest_doc = {
         "schema_version": "1.1",
         "organization": organization,
@@ -1200,7 +1287,7 @@ def _run_ros2_zero_install_demo(args: argparse.Namespace) -> int:
     # promotion left over from an earlier run in the same folder would make the L0 case fail.
     (root / ".robot-gate" / "trust_ladder.json").unlink(missing_ok=True)
 
-    # 2. Run 4-stage deterministic gate check (latches Ed25519-signed gate_receipt.json)
+    # 2. Run 4-stage deterministic gate check (latches signed gate_receipt.json)
     receipt = run_gate_check(root, cfg, sim_only=True)
 
     # 3. Feed realistic ROS 2 mock command stream through ROS2BoundaryGate (ZERO rclpy required!)
@@ -1971,7 +2058,7 @@ def _cmd_ros2_bridge(args: argparse.Namespace) -> int:
 
 def _cmd_compliance_pack(args: argparse.Namespace) -> int:
     if args.verify:
-        res = verify_compliance_pack(Path(args.verify).resolve())
+        res = verify_compliance_pack(Path(args.verify).resolve(), require_pq=bool(getattr(args, "require_pq", False)))
         if args.json:
             print(json.dumps(res.to_dict(), indent=2))
         elif res.valid:
@@ -2240,6 +2327,7 @@ def _cmd_evidence_export(args: argparse.Namespace) -> int:
         ver = verify_pld_evidence_bundle(
             Path(args.verify).expanduser().resolve(),
             public_key_path=getattr(args, "pubkey", None),
+            require_pq=bool(getattr(args, "require_pq", False)),
         )
         if args.json:
             print(json.dumps(ver.to_dict(), indent=2))
@@ -2909,7 +2997,7 @@ def _cmd_connect(args: argparse.Namespace) -> int:
     # Initialize Trust Ladder explicitly in L0_OBSERVE
     TrustLadder(state_path=root / ".robot-gate" / "trust_ladder.json").get(emb_name)
 
-    # Run offline sim-only pre-flight check to latch initial Ed25519 receipt
+    # Run offline sim-only pre-flight check to latch the initial signed receipt
     receipt = run_gate_check(root, cfg, sim_only=True)
 
     # Emit ROS 2 launch bundle for ROS 2 / arm targets
@@ -3008,7 +3096,7 @@ def _cmd_connect(args: argparse.Namespace) -> int:
         print(f"  Mode          : {'ITAR / Air-Gapped LAN (zero cloud/vault)' if airgapped else ('Cloudflare Fleet Vault opt-in' if vault_enabled else '100% Offline Local Core')}")
         print(f"  Connect script: {script_path} (executable)")
         print(f"  Client config : {config_path}")
-        print(f"  ROBOT.md      : {manifest_path} (Ed25519 signed · gate={gate_state})")
+        print(f"  ROBOT.md      : {manifest_path} (signed · gate={gate_state})")
         if ros2_files:
             print(f"  ROS 2 bundle  : {root / 'ros2'}")
         print(f"  First prompt  : {prompt_path}")
@@ -3170,7 +3258,7 @@ def _cmd_interop_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_interop_add_peer(args: argparse.Namespace) -> int:
-    """Register or update a validated Ed25519 peer in `.robot-gate/trusted_peers.json`."""
+    """Register or update a validated peer (ML-DSA-65 + Ed25519 key) in `.robot-gate/trusted_peers.json`."""
     root = Path(args.dir).resolve()
     peers_file = root / ".robot-gate" / TRUSTED_PEERS_FILENAME
 
@@ -3248,7 +3336,7 @@ def _cmd_interop_add_peer(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2))
     else:
         print(f"Registered trusted peer '{peer.peer_id}' (role={peer.role}) -> {saved_path}")
-        print(f"  Key ID  : {peer.key_id or '(any matching Ed25519 key_id)'}")
+        print(f"  Key ID  : {peer.key_id or '(any matching key_id)'}")
         print(f"  Scopes  : {', '.join(peer.allowed_actions) or '(none)'}")
         print(f"  Peers   : {len(all_peers)} total in {saved_path.name}")
     return 0
@@ -3311,11 +3399,11 @@ def _cmd_interop_verify_chain(args: argparse.Namespace) -> int:
             keys_raw = raw_keys["keys"]
         else:
             keys_raw = raw_keys
-        keys = {str(k): str(v) for k, v in keys_raw.items()}
+        keys = {str(k): (v if isinstance(v, str) else json.dumps(v)) for k, v in keys_raw.items()}
     else:
-        return _fail("keys JSON must be a JSON object mapping robot_id (or robot_id:key_id) -> Ed25519 public PEM")
+        return _fail("keys JSON must be a JSON object mapping robot_id (or robot_id:key_id) -> public key (pqc-hybrid-v1 key file JSON or Ed25519 PEM)")
 
-    res = verify_causal_chain(proposals, receipts, keys)
+    res = verify_causal_chain(proposals, receipts, keys, require_pq=bool(getattr(args, "require_pq", False)))
 
     if args.json:
         print(json.dumps(res, indent=2))
@@ -3453,7 +3541,7 @@ def _cmd_sensors_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_sensors_propose(args: argparse.Namespace) -> int:
-    """Emit a ready-to-sign `ROBOT.md` `sensors:` YAML stanza with Art. 3(16) Ed25519 reminder."""
+    """Emit a ready-to-sign `ROBOT.md` `sensors:` YAML stanza with Art. 3(16) re-sign reminder."""
     criticality = args.criticality
     if not criticality:
         criticality = "advisory" if args.modality == "vision_audio" else "hard_gate"
@@ -3478,7 +3566,7 @@ def _cmd_sensors_propose(args: argparse.Namespace) -> int:
     reminder = (
         "EU 2023/1230 Art. 3(16) Reminder: Adding, swapping, or recalibrating a sensor may "
         "constitute a substantial modification. Review this stanza and re-sign ROBOT.md with "
-        "your Ed25519 key (then run `robot-gate check --dir . --sim-only`) before arming actuators."
+        "your signing key (then run `robot-gate check --dir . --sim-only`) before arming actuators."
     )
 
     if args.json:
@@ -3587,7 +3675,7 @@ def _cmd_registry_check(args: argparse.Namespace) -> int:
 
 
 def _find_workspace_public_key(root: Path) -> Path | None:
-    """Locate a workspace's Ed25519 public key (never private keys)."""
+    """Locate a workspace's public key (never private keys)."""
     candidates: list[Path] = []
     gate_yaml = root / "gate.yaml"
     if gate_yaml.is_file():
@@ -3599,6 +3687,7 @@ def _find_workspace_public_key(root: Path) -> Path | None:
             pass
     candidates.extend(
         [
+            root / ".robot-gate" / "keys" / "robot_gate.pub.json",
             root / ".robot-gate" / "keys" / "robot_gate.pub.pem",
             root / ".robot-gate" / "keys" / "ed25519_public.pem",
             root / "keys" / "ed25519_public.pem",
@@ -3769,12 +3858,14 @@ def _cmd_passport_verify_chain(args: argparse.Namespace) -> int:
             "retention_years": None,
             "verified_passports": 0,
             "errors": [
-                "no Ed25519 public verification key provided (pass --key or run inside a signed workspace)"
+                "no public verification key provided (pass --key or run inside a signed workspace)"
             ],
             "warnings": [],
         }
     else:
-        result = verify_passport_lineage(passports, key, require_signatures=True)
+        result = verify_passport_lineage(
+            passports, key, require_signatures=True, require_pq=bool(getattr(args, "require_pq", False))
+        )
 
     log_checks: list[dict[str, Any]] = []
     if getattr(args, "check_log", False):
@@ -3868,7 +3959,9 @@ def _cmd_passport_verify(args: argparse.Namespace) -> int:
                 key_source = ", ".join(sorted({p["domain"] for p in pubs}))
                 break
     try:
-        result = verify_cell_passport(passport, key, require_signature=key is not None)
+        result = verify_cell_passport(
+            passport, key, require_signature=key is not None, require_pq=bool(getattr(args, "require_pq", False))
+        )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -3965,7 +4058,14 @@ def _cmd_passport_handover(args: argparse.Namespace) -> int:
     if not pack.is_file() or not key.is_file():
         print(f"error: need an existing --pack zip and --key file ({pack}, {key})", file=sys.stderr)
         return 2
-    if "PRIVATE KEY" in key.read_text(encoding="utf-8", errors="ignore"):
+    key_text = key.read_text(encoding="utf-8", errors="ignore")
+    try:
+        key_json = json.loads(key_text) if key_text.lstrip().startswith("{") else None
+    except ValueError:
+        key_json = None
+    from .pqsig import looks_like_private_key_json
+
+    if "PRIVATE KEY" in key_text or (key_json is not None and looks_like_private_key_json(key_json)):
         print("error: --key is a private key. Give the PUBLIC key; never hand over a private key.", file=sys.stderr)
         return 2
     try:
@@ -4021,7 +4121,7 @@ def _cmd_passport_handover(args: argparse.Namespace) -> int:
         print(f"error: {out} exists and is not empty", file=sys.stderr)
         return 2
     out.mkdir(parents=True, exist_ok=True)
-    key_name = "signer.pub.pem" if key.suffix.lower() == ".pem" else key.name
+    key_name = "signer.pub.json" if key_json is not None else ("signer.pub.pem" if key.suffix.lower() == ".pem" else key.name)
     shutil.copy2(pack, out / pack.name)
     shutil.copy2(key, out / key_name)
     (out / PASSPORT_FILENAME).write_text(json.dumps(passport, indent=2) + "\n", encoding="utf-8")
@@ -4364,7 +4464,7 @@ def build_parser() -> argparse.ArgumentParser:
         "Workflow Tracks (Offline by Default · 0 Phone-Home):\n"
         "  1. Quickstart & Local Cell Console\n"
         "       robot-gate demo --ros2                        <10s zero-ROS UR5e boundary + compliance demo\n"
-        "       robot-gate init --preset ur5e --sign          Scaffold Ed25519-signed ROBOT.md & gate.yaml\n"
+        "       robot-gate init --preset ur5e --sign          Scaffold signed ROBOT.md & gate.yaml (ML-DSA-65 + Ed25519)\n"
         f"       robot-gate serve --dir . --port {DEFAULT_CONSOLE_PORT} --open   Launch local Graft Cell Console in browser\n"
         "\n"
         "  2. AI / MCP & ROS 2 Runtime Integration\n"
@@ -4395,7 +4495,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--preset", choices=sorted(PRESET_EMBODIMENTS), default="so-arm101")
     p_init.add_argument("--org", default="Graft Robotics")
     p_init.add_argument("--kid", default="local-dev-1")
-    p_init.add_argument("--sign", action="store_true", help="Generate Ed25519 keypair and sign ROBOT.md")
+    p_init.add_argument("--sign", action="store_true", help="Generate a signing key (ML-DSA-65 + Ed25519) and sign ROBOT.md")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing ROBOT.md")
     p_init.add_argument(
         "--with-gateway",
@@ -4442,6 +4542,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_verify.add_argument("--dir", default=".", help="Workspace directory to verify")
     p_verify.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_verify.add_argument("--require-pq", action="store_true", help="Reject Ed25519-only (classical signature only) records; accept only pqc-hybrid-v1 (ML-DSA-65 + Ed25519)")
     p_verify.set_defaults(func=_cmd_verify)
 
     p_conn = sub.add_parser(
@@ -4567,18 +4668,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_chg.add_argument(
         "--approver-key",
         default=None,
-        help="Optional per-approver Ed25519 private key PEM to co-sign confirm/reject decisions",
+        help="Optional per-approver signing key (pqc-hybrid-v1 key file) to co-sign confirm/reject decisions",
     )
     p_chg.add_argument(
         "--approver-kid",
         default=None,
-        help="Optional key ID for per-approver Ed25519 signature (defaults to --approver-id)",
+        help="Optional key ID for the per-approver signature (defaults to --approver-id)",
     )
     p_chg.add_argument(
         "--approver-pubkey",
         default=None,
-        help="verify: Ed25519 public key PEM file or directory of approver public keys",
+        help="verify: approver public key file (JSON or PEM) or directory of approver public keys",
     )
+    p_chg.add_argument("--require-pq", action="store_true", help="Reject Ed25519-only (classical signature only) records; accept only pqc-hybrid-v1 (ML-DSA-65 + Ed25519)")
     p_chg.add_argument("--note", default=None, help="Why (kept in the record)")
     p_chg.add_argument("--dir", default=".")
     p_chg.add_argument("--live", action="store_true", help="Re-run the checks against the live arm (default: simulation)")
@@ -4599,10 +4701,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_fs.add_argument("action", choices=["init", "sign", "show"])
     p_fs.add_argument("--dir", default=".")
     p_fs.add_argument("--force", action="store_true", help="init: overwrite an existing file")
-    p_fs.add_argument("--key", default=None, help="sign: an Ed25519 private key other than the cell's (e.g. the integrator's)")
+    p_fs.add_argument("--key", default=None, help="sign: a private key (JSON key file) other than the cell's (e.g. the integrator's)")
     p_fs.add_argument("--kid", default=None, help="sign: key id written in the signature")
     p_fs.add_argument("--json", action="store_true")
     p_fs.set_defaults(func=_cmd_foreseen)
+
+    p_keys = sub.add_parser(
+        "keys",
+        help="Make or upgrade signing keys (pqc-hybrid-v1: Ed25519 + ML-DSA-65)",
+    )
+    keys_sub = p_keys.add_subparsers(dest="keys_cmd", required=True)
+    p_kn = keys_sub.add_parser("new", help="Mint a new pqc-hybrid-v1 key pair (JSON key files, private file mode 0600)")
+    p_kn.add_argument("--out", required=True, help="Private key file to write (e.g. .robot-gate/keys/robot_gate.key.json)")
+    p_kn.add_argument("--pub", default=None, help="Public key file to write (default: <out> with .key. replaced by .pub.)")
+    p_kn.add_argument("--force", action="store_true", help="Replace an existing key file")
+    p_kn.set_defaults(func=_cmd_keys_new)
+    p_ku = keys_sub.add_parser(
+        "upgrade",
+        help="Add an ML-DSA-65 half to an Ed25519 key, keeping the Ed25519 half and its kid",
+    )
+    p_ku.add_argument("--key", required=True, help="Existing private key (Ed25519 PEM or JSON key file)")
+    p_ku.add_argument("--out", default=None, help="Hybrid private key file to write (default: <key> with .pem replaced by .json)")
+    p_ku.add_argument("--pub", default=None, help="Public key file to write (default: <out> with .key. replaced by .pub.)")
+    p_ku.set_defaults(func=_cmd_keys_upgrade)
+    p_ks = keys_sub.add_parser("show", help="Show a key file's profile, Ed25519 kid and pq_kid (public facts only)")
+    p_ks.add_argument("key", help="Public or private key file")
+    p_ks.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_ks.set_defaults(func=_cmd_keys_show)
 
     p_aud = sub.add_parser("verify-audit", help="Verify offline SHA-256 hash-chained audit ledger")
     p_aud.add_argument("--dir", default=".")
@@ -4613,7 +4738,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Verify a signed bounded-embodiment test run directory using bounded_embodiment.report.verify",
     )
     p_rep.add_argument("--run-dir", required=True, help="Path to bounded-embodiment run directory")
-    p_rep.add_argument("--key", help="Public Ed25519 PEM or lab keyring JSON")
+    p_rep.add_argument("--key", help="Public key (PEM or JSON key file) or lab keyring JSON")
     p_rep.add_argument("--json", action="store_true", help="Output verification result as JSON")
     p_rep.set_defaults(func=_cmd_verify_report)
 
@@ -4686,7 +4811,7 @@ def build_parser() -> argparse.ArgumentParser:
                          help="systemd --user unit to stop for the run and restart after (repeatable)")
     p_bench.add_argument("--cwd", default=None, help="Working directory for --check and --run")
     p_bench.add_argument("--robot", default=None, help="Robot name shown on the page and in the record")
-    p_bench.add_argument("--key", default=None, help="Ed25519 private key (PEM) to sign with; default a one-off key")
+    p_bench.add_argument("--key", default=None, help="Private key file (ML-DSA-65 + Ed25519 JSON) to sign with; default a one-off key")
     p_bench.add_argument("--verify", default=None, metavar="DIR", help="Verify a run folder offline and exit")
     p_bench.add_argument("--video", default=None, metavar="DIR",
                          help="Make a finished video (wide and vertical) and stills from a run folder, then exit")
@@ -4695,7 +4820,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--main-camera", default=None, help="With --video: camera id to use as the main picture")
     p_bench.add_argument("--story", default="graft", choices=["graft", "eu", "none"],
                          help="With --video: graft adds the opening and closing story cards (eu: EU Machinery Regulation framing); none keeps title and end only")
-    p_bench.add_argument("--trusted-key", default=None, help="With --verify: public key (PEM) the record must be signed with")
+    p_bench.add_argument("--trusted-key", default=None, help="With --verify: public key file (JSON or PEM) the record must be signed with")
+    p_bench.add_argument("--require-pq", action="store_true", help="Reject Ed25519-only (classical signature only) records; accept only pqc-hybrid-v1 (ML-DSA-65 + Ed25519)")
     p_bench.set_defaults(func=_cmd_bench)
 
     p_demo = sub.add_parser(
@@ -4753,7 +4879,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pi.add_argument("pack_id", choices=sorted(SKILL_PACK_CATALOG))
     p_pi.add_argument("--dir", required=True, help="Target workspace directory")
     p_pi.add_argument("--org", default="Graft Robotics Shop")
-    p_pi.add_argument("--sign", action="store_true", default=True, help="Sign ROBOT.md with Ed25519")
+    p_pi.add_argument("--sign", action="store_true", default=True, help="Sign ROBOT.md (ML-DSA-65 + Ed25519)")
     p_pi.add_argument("--json", action="store_true")
     p_pi.set_defaults(func=_cmd_packs_install)
 
@@ -4909,6 +5035,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Offline fail-closed verification of a compliance pack ZIP or directory",
     )
     p_comp.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_comp.add_argument("--require-pq", action="store_true", help="Reject Ed25519-only (classical signature only) records; accept only pqc-hybrid-v1 (ML-DSA-65 + Ed25519)")
     p_comp.set_defaults(func=_cmd_compliance_pack)
 
     p_vault = sub.add_parser(
@@ -4989,7 +5116,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--witness", default=None, help="Optional witness heads JSONL path")
     p_ev.add_argument("--out", default=None, help="Output bundle path (default: <dir>/.robot-gate/pld_evidence_bundle.json)")
     p_ev.add_argument("--verify", default=None, metavar="PATH", help="Offline verify an existing PLD evidence bundle JSON")
-    p_ev.add_argument("--pubkey", default=None, help="verify: optional Ed25519 public key PEM")
+    p_ev.add_argument("--pubkey", default=None, help="verify: optional public key file (pqc-hybrid-v1 JSON or Ed25519 PEM)")
+    p_ev.add_argument("--require-pq", action="store_true", help="Reject Ed25519-only (classical signature only) records; accept only pqc-hybrid-v1 (ML-DSA-65 + Ed25519)")
     p_ev.add_argument("--json", action="store_true", help="Output structured JSON")
     p_ev.set_defaults(func=_cmd_evidence_export)
 
@@ -5052,12 +5180,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ia = interop_sub.add_parser(
         "add-peer",
-        help="Add or update a validated Ed25519 peer in `.robot-gate/trusted_peers.json` for zero-wrapper pairing",
+        help="Add or update a validated peer in `.robot-gate/trusted_peers.json` for zero-wrapper pairing",
     )
     p_ia.add_argument("--dir", default=".", help="Target robot-gate workspace directory (default: .)")
     p_ia.add_argument("--peer-id", required=True, help="Peer robot identifier (e.g. ur5e_leader)")
-    p_ia.add_argument("--pubkey-file", default=None, help="Path to peer's Ed25519 public key PEM file")
-    p_ia.add_argument("--pubkey-pem", default=None, help="Inline peer Ed25519 public key PEM string")
+    p_ia.add_argument("--pubkey-file", default=None, help="Path to the peer's public key file (JSON key file, or legacy Ed25519 PEM)")
+    p_ia.add_argument("--pubkey-pem", default=None, help="Inline peer public key (JSON key text, or legacy Ed25519 PEM)")
     p_ia.add_argument(
         "--role",
         choices=list(VALID_PEER_ROLES),
@@ -5067,7 +5195,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ia.add_argument(
         "--key-id",
         default="",
-        help="Optional Ed25519 key_id to enforce on incoming IntentProposals (empty accepts any key_id signed by this pubkey)",
+        help="Optional key_id to enforce on incoming IntentProposals (empty accepts any key_id signed by this pubkey)",
     )
     p_ia.add_argument(
         "--scopes",
@@ -5086,12 +5214,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_iv = interop_sub.add_parser(
         "verify-chain",
-        help="Offline Ed25519 verification of cross-robot IntentProposal -> CausalReceipt custody chain",
+        help="Offline signature verification (ML-DSA-65 + Ed25519) of cross-robot IntentProposal -> CausalReceipt custody chain",
     )
     p_iv.add_argument("--proposals", required=True, help="Path to JSON file containing leader IntentProposal(s)")
     p_iv.add_argument("--receipts", required=True, help="Path to JSON file containing follower CausalReceipt(s)")
-    p_iv.add_argument("--keys", required=True, help="Path to JSON file mapping robot_id -> Ed25519 public key PEM")
+    p_iv.add_argument("--keys", required=True, help="Path to JSON file mapping robot_id -> public key (JSON key or PEM)")
     p_iv.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_iv.add_argument("--require-pq", action="store_true", help="Reject Ed25519-only (classical signature only) records; accept only pqc-hybrid-v1 (ML-DSA-65 + Ed25519)")
     p_iv.set_defaults(func=_cmd_interop_verify_chain)
 
     p_sensors = sub.add_parser(
@@ -5121,7 +5250,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_sp = sensors_sub.add_parser(
         "propose",
-        help="Emit ready-to-sign ROBOT.md sensors: YAML stanza with EU 2023/1230 Art. 3(16) Ed25519 reminder",
+        help="Emit ready-to-sign ROBOT.md sensors: YAML stanza with EU 2023/1230 Art. 3(16) re-sign reminder",
     )
     p_sp.add_argument("--id", required=True, help="Unique sensor_id (e.g. front_lidar_0)")
     p_sp.add_argument(
@@ -5196,7 +5325,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_rs.add_argument("--dir", default=".", help="Target robot-gate workspace directory (default: .)")
     p_rs.add_argument("--out", default=None, help="Optional explicit overlay output path")
-    p_rs.add_argument("--key", default=None, help="Optional Ed25519 public key PEM to verify signed advisories")
+    p_rs.add_argument("--key", default=None, help="Optional public key (JSON key file or PEM) to verify signed advisories")
     p_rs.add_argument("--json", action="store_true", help="Output structured JSON")
     p_rs.set_defaults(func=_cmd_registry_sync)
 
@@ -5215,10 +5344,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_pp = sub.add_parser("passport", help="Offline-verify a signed cell passport or 10-year Annex IV lineage chain")
     pp_sub = p_pp.add_subparsers(dest="passport_cmd", required=True)
-    p_pv = pp_sub.add_parser("verify", help="Check a passport's hash, safety boundary, lineage fields and Ed25519 signature")
+    p_pv = pp_sub.add_parser("verify", help="Check a passport's hash, safety boundary, lineage fields and signature (ML-DSA-65 + Ed25519)")
     p_pv.add_argument("passport", help="Path to GRAFT_CELL_PASSPORT.json")
     p_pv.add_argument("--key", default=None, help="Signer's public key: PEM file, JWK JSON or keyring JSON. Without it, --check-log takes the key from the signer directory; with neither, the result is FAIL.")
     p_pv.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_pv.add_argument("--require-pq", action="store_true", help="Reject Ed25519-only (classical signature only) records; accept only pqc-hybrid-v1 (ML-DSA-65 + Ed25519)")
     p_pv.add_argument("--check-log", action="store_true", help="Also look the passport up in the public log (sends only its hash)")
     p_pv.add_argument("--api", default=PASSPORT_LOG_API, help=argparse.SUPPRESS)
     p_pv.add_argument("--signers-api", default=SIGNERS_API, help=argparse.SUPPRESS)
@@ -5235,6 +5365,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pvc.add_argument("--api", default=PASSPORT_LOG_API, help=argparse.SUPPRESS)
     p_pvc.add_argument("--signers-api", default=SIGNERS_API, help=argparse.SUPPRESS)
     p_pvc.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_pvc.add_argument("--require-pq", action="store_true", help="Reject Ed25519-only (classical signature only) records; accept only pqc-hybrid-v1 (ML-DSA-65 + Ed25519)")
     p_pvc.set_defaults(func=_cmd_passport_verify_chain)
 
     p_sf = pp_sub.add_parser("signer-file", help="Make the RCAN rcan-keys.json you publish on your website so customers can find your key")

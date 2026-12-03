@@ -29,16 +29,14 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
-from . import SAFETY_BOUNDARY_STATEMENT
+from . import SAFETY_BOUNDARY_STATEMENT, pqsig
 from . import foreseen as fs
 from .audit import append_audit_record
 from .bounded_bridge import build_envelope_doc, canonical_json_bytes
 from .fingerprint import compute_fingerprint, sha256_file
 from .gate import GateConfig, GateReceipt
+from .gate import resolve_key_file as _rkf
 from .manifest import load_manifest
 
 CHANGE_RECORD_VERSION = "0.1-draft"
@@ -105,6 +103,17 @@ def _box(b: Any) -> dict[str, list[float]]:
     return {"min": [float(v) for v in b.bmin], "max": [float(v) for v in b.bmax]}
 
 
+def _manifest_body_sha256(path: Path) -> str | None:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    from .manifest import _strip_sig_footer
+
+    body, _kid, _sig = _strip_sig_footer(text)
+    return hashlib.sha256(body.rstrip("\n").encode("utf-8")).hexdigest()
+
+
 def capture_state(root: Path, config: GateConfig) -> dict[str, Any]:
     """Parse the cell into the plain state the change check compares."""
     root = root.resolve()
@@ -120,6 +129,9 @@ def capture_state(root: Path, config: GateConfig) -> dict[str, Any]:
         "limits": None,
         "tools": None,
         "envelope_sha256": None,
+        # ROBOT.md without its ROBOT-MD-SIG footer. ML-DSA-65 signatures are randomized, so
+        # re-signing an unchanged ROBOT.md changes the file bytes but not this hash.
+        "manifest_body_sha256": _manifest_body_sha256(root / config.manifest_path),
     }
 
     try:
@@ -410,6 +422,9 @@ def classify(before: dict[str, Any], after: dict[str, Any], config: GateConfig) 
         explained.add(config.manifest_path)
     if any(c.kind == "checks" for c in out):
         explained.add("gate.yaml")
+    mb, ma = before.get("manifest_body_sha256"), after.get("manifest_body_sha256")
+    if mb is not None and mb == ma:
+        explained.add(config.manifest_path)  # re-signed only; the signed content is the same
     bf, af = before.get("files", {}), after.get("files", {})
     for k in sorted(set(bf) | set(af)):
         if k in explained or bf.get(k) == af.get(k):
@@ -445,11 +460,10 @@ def _body(record: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in record.items() if k != "signature"}
 
 
-def _sign_ed25519(msg: bytes, private_key_path: Path) -> str:
-    priv = serialization.load_pem_private_key(private_key_path.read_bytes(), password=None)
-    if not isinstance(priv, Ed25519PrivateKey):
-        raise ValueError("change record signing key must be Ed25519")
-    return base64.b64encode(priv.sign(msg)).decode("ascii")
+def _sign_hybrid(msg: bytes, private_key_path: Path) -> tuple[str, str | None]:
+    """pqc-hybrid-v1 signature (Ed25519 + ML-DSA-65) over ``msg``; returns (value, pq_kid)."""
+    key = pqsig.load_signing_key(private_key_path)
+    return key.sign(msg), key.pq_kid
 
 
 def _sign(
@@ -464,16 +478,19 @@ def _sign(
     msg = canonical_json_bytes(body)
     sigs: list[dict[str, str]] = []
     if private_key_path is not None and private_key_path.exists():
-        sigs.append({"alg": "ed25519", "kid": kid, "sig": _sign_ed25519(msg, private_key_path)})
+        value, pq_kid = _sign_hybrid(msg, private_key_path)
+        sigs.append({"alg": pqsig.PROFILE_HYBRID, "kid": kid, "pq_kid": pq_kid or "", "sig": value})
     elif approver_key_path is None:
         sigs.append({"alg": "sha256", "kid": "none", "sig": base64.b64encode(hashlib.sha256(msg).digest()).decode("ascii")})
     if approver_key_path is not None:
         resolved_kid = (approver_kid or "").strip() or (approver_id or "").strip() or "approver"
+        a_value, a_pq_kid = _sign_hybrid(msg, approver_key_path)
         entry: dict[str, str] = {
-            "alg": "ed25519",
+            "alg": pqsig.PROFILE_HYBRID,
             "kid": resolved_kid,
+            "pq_kid": a_pq_kid or "",
             "role": "approver",
-            "sig": _sign_ed25519(msg, approver_key_path),
+            "sig": a_value,
         }
         if approver_id and approver_id.strip():
             entry["approver_id"] = approver_id.strip()
@@ -538,7 +555,9 @@ def _write_record(
         "statement": RECORD_STATEMENT,
         "safety_boundary": SAFETY_BOUNDARY_STATEMENT,
     }
-    priv = (root / config.private_key_path) if config.private_key_path else None
+    from .gate import resolve_key_file
+
+    priv = resolve_key_file(root / config.private_key_path) if config.private_key_path else None
     record = {
         **full,
         "signature": _sign(
@@ -582,7 +601,12 @@ def record_change(
     before: dict[str, Any] | None = None
     changes: list[Change] = []
     if prev is not None:
-        if not classify(_state(d, int(prev["seq"])), after, config):
+        prev_state = _state(d, int(prev["seq"]))
+        # A blocked record followed by a re-sign of the same ROBOT.md content is still new state
+        # (the signature now verifies), so only identical bytes skip after a blocked record.
+        if not classify(prev_state, after, config) and (
+            prev.get("verdict") != "blocked" or prev_state.get("fingerprint") == after.get("fingerprint")
+        ):
             return ChangeResult(None, None, [], int(prev["seq"]))
         base = _accepted_base(records)
         before = _state(d, int(base["seq"]))
@@ -699,7 +723,7 @@ def decide(
 ) -> tuple[dict[str, Any], Path]:
     """A named person or pseudonymized role token confirms or rejects the latest `review` record.
 
-    Written as its own hash-chained record. Supports optional per-approver Ed25519 signing
+    Written as its own hash-chained record. Supports optional per-approver pqc-hybrid-v1 signing
     (`approver_key_path`) alongside the cell key for GDPR/Betriebsrat role-token workflows.
     """
     if decision not in ("confirmed", "rejected"):
@@ -730,13 +754,18 @@ def decide(
         if not approver_key.is_file():
             raise DecisionError(f"approver signing key not found: {approver_key}")
         try:
-            loaded_priv = serialization.load_pem_private_key(approver_key.read_bytes(), password=None)
+            loaded_priv = pqsig.load_signing_key(approver_key)
         except Exception as exc:  # noqa: BLE001
             raise DecisionError(f"approver signing key could not be loaded: {exc}") from exc
-        if not isinstance(loaded_priv, Ed25519PrivateKey):
-            raise DecisionError("approver signing key must be Ed25519")
+        if not loaded_priv.is_hybrid:
+            raise DecisionError(
+                "approver signing key is Ed25519 only; decisions are signed pqc-hybrid-v1 "
+                "(run `robot-gate keys upgrade --key <path>`)"
+            )
 
-    cell_priv = (root / config.private_key_path) if config.private_key_path else None
+    from .gate import resolve_key_file
+
+    cell_priv = resolve_key_file(root / config.private_key_path) if config.private_key_path else None
     has_cell_key = cell_priv is not None and cell_priv.exists()
     if approver_key is not None:
         signed_with = "cell+approver" if has_cell_key else "approver key"
@@ -824,43 +853,67 @@ class ChangeLogCheck:
     valid: bool
     count: int
     error: str | None = None
+    # "pqc-hybrid-v1" when every signed record is hybrid, "ed25519" when any record is classical
+    # signature only, None when the log is empty or digest-only.
+    profile: str | None = None
 
 
-def _load_ed25519_pub(path: Path | None) -> Ed25519PublicKey | None:
+def _load_pub(path: Path | None) -> pqsig.PublicKeys | None:
+    if path is None:
+        return None
+    from .gate import resolve_key_file
+
+    path = resolve_key_file(path)
     if path is None or not path.is_file():
         return None
-    loaded = serialization.load_pem_public_key(path.read_bytes())
-    return loaded if isinstance(loaded, Ed25519PublicKey) else None
+    pub, _problem = pqsig.try_load_public_keys(path)
+    return pub
 
 
 def _resolve_approver_pub(
     sig: dict[str, Any],
     approver_public_keys: dict[str, Path] | Path | None,
-) -> Ed25519PublicKey | None:
+) -> pqsig.PublicKeys | None:
     if approver_public_keys is None:
         return None
     if isinstance(approver_public_keys, Path):
         if approver_public_keys.is_file():
-            return _load_ed25519_pub(approver_public_keys)
+            return _load_pub(approver_public_keys)
         if approver_public_keys.is_dir():
             for key_name in (sig.get("kid"), sig.get("approver_id")):
                 if not isinstance(key_name, str) or not key_name.strip():
                     continue
                 safe = key_name.strip().replace(":", "_").replace("/", "_")
                 for cand in (
+                    approver_public_keys / f"{key_name}.pub.json",
                     approver_public_keys / f"{key_name}.pub.pem",
                     approver_public_keys / f"{key_name}.pem",
+                    approver_public_keys / f"{safe}.pub.json",
                     approver_public_keys / f"{safe}.pub.pem",
                     approver_public_keys / f"{safe}.pem",
                 ):
-                    pub = _load_ed25519_pub(cand)
+                    if not cand.is_file():
+                        continue
+                    pub = _load_pub(cand)
                     if pub is not None:
                         return pub
         return None
     for lookup in (sig.get("kid"), sig.get("approver_id")):
         if isinstance(lookup, str) and lookup in approver_public_keys:
-            return _load_ed25519_pub(approver_public_keys[lookup])
+            return _load_pub(approver_public_keys[lookup])
     return None
+
+
+def _check_sig(pub: pqsig.PublicKeys, msg: bytes, sig: dict[str, Any], require_pq: bool) -> pqsig.VerifyResult:
+    pq_kid = sig.get("pq_kid")
+    return pqsig.verify(
+        pub,
+        msg,
+        sig.get("sig") if isinstance(sig.get("sig"), str) else None,
+        alg=str(sig.get("alg")),
+        require_pq=require_pq,
+        pq_kid=pq_kid if isinstance(pq_kid, str) and pq_kid else None,
+    )
 
 
 def verify_change_log(
@@ -869,13 +922,21 @@ def verify_change_log(
     *,
     approver_public_keys: dict[str, Path] | Path | None = None,
     require_approver_keys: bool = False,
+    require_pq: bool = False,
 ) -> ChangeLogCheck:
-    """Check every record's signature(s), the hash chain, sequence numbers and state files."""
+    """Check every record's signature(s), the hash chain, sequence numbers and state files.
+
+    Signatures are pqc-hybrid-v1 (both halves must verify). Legacy Ed25519 records verify as
+    classical signature only (profile "ed25519"), are rejected when the key has an ML-DSA-65
+    half, and are rejected when ``require_pq`` is set.
+    """
     root = root.resolve()
     d = _changes_dir(root)
     records = list_records(root)
     prev_sha = GENESIS
-    pub = _load_ed25519_pub(public_key_path)
+    pub = _load_pub(public_key_path)
+    signed_algs = {pqsig.PROFILE_HYBRID, *pqsig.LEGACY_ALGS}
+    profiles: set[str] = set()
     for i, rec in enumerate(records, start=1):
         seq = int(rec.get("seq", -1))
         if seq != i:
@@ -891,50 +952,51 @@ def verify_change_log(
         if not cell_sigs and not approver_sigs:
             return ChangeLogCheck(False, i - 1, f"record {i}: no valid signature entry")
         if pub is not None and not cell_sigs:
-            return ChangeLogCheck(False, i - 1, f"record {i}: cell Ed25519 signature missing in signed cell")
+            return ChangeLogCheck(False, i - 1, f"record {i}: cell signature missing in signed cell")
         for sig in cell_sigs:
-            try:
-                raw = base64.b64decode(sig.get("sig", ""), validate=True)
-            except (binascii.Error, ValueError):
-                return ChangeLogCheck(False, i - 1, f"record {i}: signature is not valid base64")
-            if sig.get("alg") == "ed25519":
+            alg = sig.get("alg")
+            if alg in signed_algs:
                 if pub is None:
-                    return ChangeLogCheck(False, i - 1, f"record {i}: Ed25519 public key missing")
-                try:
-                    pub.verify(raw, msg)
-                except InvalidSignature:
-                    return ChangeLogCheck(False, i - 1, f"record {i}: signature does not match (record changed)")
-            elif sig.get("alg") == "sha256":
+                    return ChangeLogCheck(False, i - 1, f"record {i}: cell public key missing")
+                res = _check_sig(pub, msg, sig, require_pq)
+                if not res.ok:
+                    return ChangeLogCheck(False, i - 1, f"record {i}: signature rejected: {res.reason}")
+                profiles.add(res.profile or "")
+            elif alg == "sha256":
                 if pub is not None:
                     return ChangeLogCheck(False, i - 1, f"record {i}: unsigned record in a signed cell (downgrade)")
+                if require_pq:
+                    return ChangeLogCheck(False, i - 1, f"record {i}: digest only; --require-pq needs pqc-hybrid-v1")
+                try:
+                    raw = base64.b64decode(sig.get("sig", ""), validate=True)
+                except (binascii.Error, ValueError):
+                    return ChangeLogCheck(False, i - 1, f"record {i}: signature is not valid base64")
                 if raw != hashlib.sha256(msg).digest():
                     return ChangeLogCheck(False, i - 1, f"record {i}: digest does not match (record changed)")
             else:
-                return ChangeLogCheck(False, i - 1, f"record {i}: unknown signature algorithm {sig.get('alg')!r}")
+                return ChangeLogCheck(False, i - 1, f"record {i}: unknown signature algorithm {alg!r}")
         for sig in approver_sigs:
-            try:
-                raw = base64.b64decode(sig.get("sig", ""), validate=True)
-            except (binascii.Error, ValueError):
-                return ChangeLogCheck(False, i - 1, f"record {i}: approver signature is not valid base64")
-            if sig.get("alg") != "ed25519":
-                return ChangeLogCheck(False, i - 1, f"record {i}: approver signature must use ed25519")
+            if sig.get("alg") not in signed_algs:
+                return ChangeLogCheck(
+                    False, i - 1, f"record {i}: approver signature must use pqc-hybrid-v1 (or legacy ed25519)"
+                )
             apub = _resolve_approver_pub(sig, approver_public_keys)
             if apub is None:
                 if require_approver_keys or not cell_sigs:
                     return ChangeLogCheck(
                         False,
                         i - 1,
-                        f"record {i}: approver Ed25519 public key missing for kid={sig.get('kid')!r}",
+                        f"record {i}: approver public key missing for kid={sig.get('kid')!r}",
                     )
             else:
-                try:
-                    apub.verify(raw, msg)
-                except InvalidSignature:
+                res = _check_sig(apub, msg, sig, require_pq)
+                if not res.ok:
                     return ChangeLogCheck(
                         False,
                         i - 1,
-                        f"record {i}: approver signature does not match (record changed)",
+                        f"record {i}: approver signature rejected: {res.reason}",
                     )
+                profiles.add(res.profile or "")
         state_path = d / f"{seq}.state.json"
         if not state_path.exists():
             return ChangeLogCheck(False, i - 1, f"record {i}: state file missing")
@@ -942,7 +1004,10 @@ def verify_change_log(
         if _sha(state) != (rec.get("after") or {}).get("state_sha256"):
             return ChangeLogCheck(False, i - 1, f"record {i}: state file does not match the record")
         prev_sha = record_sha256(rec)
-    return ChangeLogCheck(True, len(records))
+    profile = None
+    if profiles:
+        profile = pqsig.PROFILE_HYBRID if profiles == {pqsig.PROFILE_HYBRID} else pqsig.PROFILE_ED25519
+    return ChangeLogCheck(True, len(records), profile=profile)
 
 
 def summarize_change_history(
@@ -958,7 +1023,7 @@ def summarize_change_history(
     foreseen = load_foreseen(root, config)
     pub = public_key_path
     if pub is None and config.public_key_path:
-        cand = root / config.public_key_path
+        cand = _rkf(root / config.public_key_path)
         if cand.is_file():
             pub = cand
     chain_check = verify_change_log(root, pub, approver_public_keys=approver_public_keys)

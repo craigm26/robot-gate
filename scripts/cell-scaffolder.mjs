@@ -1,7 +1,7 @@
 /**
- * Graft Robotics Cell Scaffolder & On-Disk State Loader - Zero-Dependency Node.js ESM (>=20)
+ * Graft Robotics Cell Scaffolder & On-Disk State Loader - Node.js ESM (>=20), no npm install
  *
- * Manages Ed25519-signed cell workspaces:
+ * Manages cell workspaces signed with pqc-hybrid-v1 (ML-DSA-65 + Ed25519; both must verify):
  * - scaffoldCell / scaffoldRobotCell({ workspaceDir, preset, cellName, organization, optIn })
  * - updateBoundsAndResign({ workspaceDir, workspace, keepOuts, limits })
  * - readOssStackStatus(workspaceDir)
@@ -22,20 +22,29 @@ import {
   computeAnalyticalJoints,
   deriveKidFromPublicKey,
   evaluateSweptPlan,
-  generateEd25519Keypair,
+  generateCellKeypair,
   getPreset,
   getTrustTier,
   isValidBox,
   normalizePresetId,
   sha256Hex,
   signCanonicalObject,
-  signEd25519,
+  signRecord,
   verifyCanonicalObject,
-  verifyEd25519,
+  verifyRecord,
 } from "./geometry-kernel.mjs";
+import { PROFILE_ED25519, PROFILE_HYBRID, describeProfile, generateHybridKeypair, tryLoadPublicKey } from "./pqsig.mjs";
 
 const ZERO_HASH = "0".repeat(64);
-const SIG_FOOTER_RE = /<!--\s*ROBOT-MD-SIG\s+kid=([^\s]+)\s+sig=([^\s]+)\s*-->\s*$/;
+// <!-- ROBOT-MD-SIG kid=<kid> [pq_kid=<8 hex>] sig=<pqc-hybrid-v1.<ed>.<ml> | legacy Ed25519 base64> -->
+const SIG_FOOTER_RE = /<!--\s*ROBOT-MD-SIG\s+kid=([^\s]+)\s+(?:pq_kid=([0-9a-f]{8})\s+)?sig=([^\s]+)\s*-->\s*$/;
+
+// Hybrid key files written by robot-gate and this scaffolder (pqc-hybrid-v1 JSON); the legacy
+// Ed25519 PEM names are still read so older cells verify (classical signature only).
+export const CELL_PRIVATE_KEY_REL = ".robot-gate/keys/robot_gate.key.json";
+export const CELL_PUBLIC_KEY_REL = ".robot-gate/keys/robot_gate.pub.json";
+const LEGACY_PRIVATE_KEY_REL = ".robot-gate/keys/robot_gate.key.pem";
+const LEGACY_PUBLIC_KEY_REL = ".robot-gate/keys/robot_gate.pub.pem";
 
 /* -------------------------------------------------------------------------- */
 /*  Safe Filesystem & Runtime Persistence Helpers                             */
@@ -569,10 +578,11 @@ export function readOssStackStatus(workspaceDir, { gatewayReachable = false } = 
         package: "bounded-embodiment",
         spec: "graft.envelope/0.2",
         canonical: "RFC8785-JCS",
-        signing: "Ed25519",
+        signing: "pqc-hybrid-v1 (ML-DSA-65 + Ed25519)",
         active: true,
         offline: true,
-        description: "Envelope 0.2 spatial and limit bounds, RFC 8785 JCS canonicalization, and Ed25519 signing.",
+        description:
+          "Envelope 0.2 spatial and limit bounds, RFC 8785 JCS canonicalization, signed with ML-DSA-65 (FIPS 204) and Ed25519; both must verify.",
       },
       robot_md: {
         spec: "ROBOT.md/1.1",
@@ -645,9 +655,9 @@ export function readOssStackStatus(workspaceDir, { gatewayReachable = false } = 
 /* -------------------------------------------------------------------------- */
 
 export function ensureCellKeypair(workspaceDir) {
-  const keysDir = path.join(workspaceDir, ".robot-gate", "keys");
-  const privPath = path.join(keysDir, "robot_gate.key.pem");
-  const pubPath = path.join(keysDir, "robot_gate.pub.pem");
+  const privPath = path.join(workspaceDir, CELL_PRIVATE_KEY_REL);
+  const pubPath = path.join(workspaceDir, CELL_PUBLIC_KEY_REL);
+  const keysDir = path.dirname(privPath);
 
   const existingPriv = safeReadText(privPath);
   const existingPub = safeReadText(pubPath);
@@ -658,51 +668,98 @@ export function ensureCellKeypair(workspaceDir) {
     } catch {
       // ignore
     }
+    const pub = tryLoadPublicKey(existingPub);
     return {
-      privateKeyPem: existingPriv,
-      publicKeyPem: existingPub,
+      privateKeyText: existingPriv,
+      publicKeyText: existingPub,
       kid: deriveKidFromPublicKey(existingPub),
+      pqKid: pub ? pub.pqKid : null,
       privPath,
       pubPath,
       created: false,
     };
   }
 
+  // A legacy Ed25519-only cell (robot_gate.key.pem) cannot sign new records. Upgrade it: keep the
+  // Ed25519 half (so the kid stays the same) and add an ML-DSA-65 half, written as hybrid JSON.
   ensureDir(keysDir);
-  const kp = generateEd25519Keypair();
-  writeAtomic(privPath, kp.privateKeyPem, 0o600);
-  writeAtomic(pubPath, kp.publicKeyPem, 0o644);
+  const legacyPriv = safeReadText(path.join(workspaceDir, LEGACY_PRIVATE_KEY_REL));
+  let kp;
+  if (legacyPriv && legacyPriv.includes("PRIVATE KEY")) {
+    const up = generateHybridKeypair(legacyPriv);
+    kp = {
+      privateKeyText: up.privateKeyJson,
+      publicKeyText: up.publicKeyJson,
+      kid: deriveKidFromPublicKey(up.publicPem),
+      pqKid: up.pqKid,
+    };
+  } else {
+    kp = generateCellKeypair();
+  }
+  repointGateYamlKeys(workspaceDir);
+  writeAtomic(privPath, kp.privateKeyText, 0o600);
+  writeAtomic(pubPath, kp.publicKeyText, 0o644);
   return {
-    privateKeyPem: kp.privateKeyPem,
-    publicKeyPem: kp.publicKeyPem,
+    privateKeyText: kp.privateKeyText,
+    publicKeyText: kp.publicKeyText,
     kid: kp.kid,
+    pqKid: kp.pqKid,
     privPath,
     pubPath,
     created: true,
   };
 }
 
-function normalizePublicKeyList(publicKeyPemOrList) {
-  if (!publicKeyPemOrList) return [];
-  const rawList = Array.isArray(publicKeyPemOrList) ? publicKeyPemOrList : [publicKeyPemOrList];
+/** Point gate.yaml at the hybrid key files when it still names the legacy PEM files. */
+function repointGateYamlKeys(workspaceDir) {
+  const gatePath = path.join(workspaceDir, "gate.yaml");
+  const text = safeReadText(gatePath);
+  if (!text) return;
+  const next = text
+    .replaceAll(LEGACY_PUBLIC_KEY_REL, CELL_PUBLIC_KEY_REL)
+    .replaceAll(LEGACY_PRIVATE_KEY_REL, CELL_PRIVATE_KEY_REL);
+  if (next !== text) writeAtomic(gatePath, next, 0o644);
+}
+
+function normalizePublicKeyList(publicKeyOrList) {
+  if (!publicKeyOrList) return [];
+  const rawList = Array.isArray(publicKeyOrList) ? publicKeyOrList : [publicKeyOrList];
   const out = [];
   const seen = new Set();
   for (const item of rawList) {
-    const pem = typeof item === "string" ? item : item && typeof item === "object" ? item.pem : null;
-    if (typeof pem === "string" && pem.trim().length > 0 && !seen.has(pem)) {
-      seen.add(pem);
-      out.push(pem);
+    const text =
+      typeof item === "string" ? item : item && typeof item === "object" ? item.text || item.pem : null;
+    if (typeof text === "string" && text.trim().length > 0 && !seen.has(text)) {
+      seen.add(text);
+      out.push(text);
     }
   }
   return out;
 }
 
+function looksLikePublicKeyText(text) {
+  if (!text) return false;
+  if (text.includes("BEGIN PUBLIC KEY")) return true;
+  if (!text.trimStart().startsWith("{")) return false;
+  try {
+    const doc = JSON.parse(text);
+    // Never treat a private key file as a trusted public key source.
+    if (doc && doc.ed25519 && doc.ed25519.sec) return false;
+    if (doc && doc.ml_dsa && (doc.ml_dsa.seed || doc.ml_dsa.sec)) return false;
+  } catch {
+    return false;
+  }
+  return tryLoadPublicKey(text) !== null;
+}
+
 /**
- * Resolves trusted workspace Ed25519 public keys in priority order:
+ * Resolves trusted workspace public keys in priority order (each may be pqc-hybrid-v1 key-file
+ * JSON or a legacy Ed25519 PEM):
  * 1. `public_key_path` declared in `gate.yaml`
- * 2. `.robot-gate/keys/robot_gate.pub.pem`
+ * 2. `.robot-gate/keys/robot_gate.pub.json` (then legacy `robot_gate.pub.pem`)
  * 3. `keys/manifest-ed25519-public.pem`
- * 4. `keys/rrf/<kid>.pem` (when `kid` is a safe identifier)
+ * 4. `keys/rrf/<kid>.json` / `keys/rrf/<kid>.pem` (when `kid` is a safe identifier)
+ * Each entry: { path, text, pem (same as text, kept for older callers), source, profile }.
  */
 export function resolveCellPublicKeys(workspaceDir, { gateYamlText = null, kid = null } = {}) {
   const absDir = path.resolve(workspaceDir || process.cwd());
@@ -713,134 +770,187 @@ export function resolveCellPublicKeys(workspaceDir, { gateYamlText = null, kid =
   if (configuredRel && configuredRel !== "null" && configuredRel !== "~") {
     candidates.push({ path: path.resolve(absDir, configuredRel), source: "gate_yaml" });
   }
-  candidates.push({
-    path: path.join(absDir, ".robot-gate", "keys", "robot_gate.pub.pem"),
-    source: "robot_gate_keys",
-  });
+  candidates.push({ path: path.join(absDir, CELL_PUBLIC_KEY_REL), source: "robot_gate_keys" });
+  candidates.push({ path: path.join(absDir, LEGACY_PUBLIC_KEY_REL), source: "robot_gate_keys_legacy" });
   candidates.push({
     path: path.join(absDir, "keys", "manifest-ed25519-public.pem"),
     source: "manifest_keys",
   });
   if (typeof kid === "string" && /^[A-Za-z0-9._-]+$/.test(kid)) {
-    candidates.push({
-      path: path.join(absDir, "keys", "rrf", `${kid}.pem`),
-      source: "rrf_keys",
-    });
+    candidates.push({ path: path.join(absDir, "keys", "rrf", `${kid}.json`), source: "rrf_keys" });
+    candidates.push({ path: path.join(absDir, "keys", "rrf", `${kid}.pem`), source: "rrf_keys" });
   }
 
   const seenPaths = new Set();
-  const seenPems = new Set();
+  const seenTexts = new Set();
   const keys = [];
   for (const c of candidates) {
     const normPath = path.resolve(c.path);
     if (seenPaths.has(normPath)) continue;
     seenPaths.add(normPath);
-    const pem = safeReadText(normPath);
-    if (!pem || !pem.includes("BEGIN PUBLIC KEY") || seenPems.has(pem)) continue;
-    seenPems.add(pem);
-    keys.push({ path: normPath, pem, source: c.source });
+    const text = safeReadText(normPath);
+    if (!text || !looksLikePublicKeyText(text) || seenTexts.has(text)) continue;
+    seenTexts.add(text);
+    const loaded = tryLoadPublicKey(text);
+    keys.push({
+      path: normPath,
+      text,
+      pem: text,
+      source: c.source,
+      profile: loaded && loaded.isHybrid ? PROFILE_HYBRID : PROFILE_ED25519,
+    });
   }
   return keys;
 }
 
-export function signRobotMdContent(bodyWithoutFooter, privateKeyPem, kid) {
+/** Sign ROBOT.md (body before the footer) with the cell's hybrid key. */
+export function signRobotMdContent(bodyWithoutFooter, privateKeyText, kid) {
   const normalizedBody = bodyWithoutFooter.endsWith("\n")
     ? bodyWithoutFooter
     : `${bodyWithoutFooter}\n`;
-  // Emit standard base64 so both Python robot-gate (ROBOT-MD-SIG regex [A-Za-z0-9+/=]+)
-  // and JS/Node verifiers (decodeSig / verifyEd25519) decode cleanly.
-  const sig = crypto.sign(null, Buffer.from(normalizedBody, "utf8"), privateKeyPem).toString("base64");
-  return `${normalizedBody}<!-- ROBOT-MD-SIG kid=${kid} sig=${sig} -->\n`;
+  const sig = signRecord(Buffer.from(normalizedBody, "utf8"), privateKeyText);
+  const pub = tryLoadPublicKey(privateKeyText);
+  const pqKid = pub && pub.pqKid ? ` pq_kid=${pub.pqKid}` : "";
+  return `${normalizedBody}<!-- ROBOT-MD-SIG kid=${kid}${pqKid} sig=${sig} -->\n`;
 }
 
-export function verifyRobotMdSignature(robotMdText, publicKeyPem) {
+/** First verified result across keys, else the first failure (fail closed). */
+function verifyAcrossKeys(keys, attempt) {
+  let firstFail = null;
+  for (const key of keys) {
+    const r = attempt(key);
+    if (r.ok) return r;
+    firstFail = firstFail || r;
+  }
+  return firstFail || { ok: false, profile: null, reason: "no public key available" };
+}
+
+export function verifyRobotMdSignature(robotMdText, publicKeyOrList, { requirePq = false } = {}) {
   if (!robotMdText || typeof robotMdText !== "string") {
-    return { hasFooter: false, signed: false, valid: false, kid: null, sig: null, sha256: null };
+    return { hasFooter: false, signed: false, valid: false, kid: null, sig: null, sha256: null, profile: null };
   }
   const sha256 = sha256Hex(robotMdText);
   const match = SIG_FOOTER_RE.exec(robotMdText);
   if (!match) {
-    return { hasFooter: false, signed: false, valid: false, kid: null, sig: null, sha256 };
+    return { hasFooter: false, signed: false, valid: false, kid: null, sig: null, sha256, profile: null };
   }
   const kid = match[1];
-  const sig = match[2];
+  const pqKid = match[2] || null;
+  const sig = match[3];
   const bodyWithNl = robotMdText.slice(0, match.index);
   // Python robot-gate / robot-md-gateway signs the body WITHOUT the trailing newline before the footer;
   // JS cell-scaffolder signs WITH the trailing newline. Both verify strictly against the full body.
   const bodyWithoutNl = bodyWithNl.replace(/\r?\n$/, "");
-  const bufWithNl = Buffer.from(bodyWithNl, "utf8");
-  const bufWithoutNl = bodyWithoutNl !== bodyWithNl ? Buffer.from(bodyWithoutNl, "utf8") : null;
+  const payloads = [Buffer.from(bodyWithNl, "utf8")];
+  if (bodyWithoutNl !== bodyWithNl) payloads.push(Buffer.from(bodyWithoutNl, "utf8"));
 
-  const pems = normalizePublicKeyList(publicKeyPem);
-  let valid = false;
-  for (const pem of pems) {
-    if (verifyEd25519(bufWithNl, sig, pem)) {
-      valid = true;
-      break;
+  const keys = normalizePublicKeyList(publicKeyOrList);
+  const res = verifyAcrossKeys(keys, (key) => {
+    let first = null;
+    for (const p of payloads) {
+      const r = verifyRecord(p, sig, key, { requirePq, pqKid });
+      if (r.ok) return r;
+      first = first || r;
     }
-    if (bufWithoutNl && verifyEd25519(bufWithoutNl, sig, pem)) {
-      valid = true;
-      break;
-    }
-  }
+    return first;
+  });
   return {
     hasFooter: true,
-    signed: valid,
-    valid,
+    signed: res.ok,
+    valid: res.ok,
     kid,
+    pqKid,
     sig,
     sha256,
+    profile: res.ok ? res.profile : null,
+    profileLabel: res.ok ? describeProfile(res.profile) : "invalid",
+    reason: res.reason,
   };
 }
 
-export function verifyEnvelopeSignature(envelopeObj, publicKeyPem) {
+export function verifyEnvelopeSignature(envelopeObj, publicKeyOrList, { requirePq = false } = {}) {
   if (!envelopeObj || typeof envelopeObj !== "object" || !envelopeObj.signature) {
-    return { signed: false, valid: false, kid: null, sha256: null };
+    return { signed: false, valid: false, kid: null, sha256: null, profile: null };
   }
   const { signature, ...unsigned } = envelopeObj;
   let canonical;
   try {
     canonical = canonicalizeJcs(unsigned);
   } catch {
-    return { signed: false, valid: false, kid: null, sha256: null };
+    return { signed: false, valid: false, kid: null, sha256: null, profile: null };
   }
   const computedSha = sha256Hex(canonical);
-  const pems = normalizePublicKeyList(publicKeyPem);
+  const keys = normalizePublicKeyList(publicKeyOrList);
+  const fail = (kid, reason) => ({ signed: false, valid: false, kid, sha256: computedSha, profile: null, reason });
 
-  // Support bounded-embodiment Envelope 0.2 signature list format: [{ alg, kid, sig }]
+  // bounded-embodiment Envelope 0.2 signature list: [{ alg, kid, pq_kid?, sig }].
+  // Envelope 0.2's schema only allows {alg, kid, sig} with base64url values, so robot-gate writes the
+  // hybrid as bounded-embodiment's two entries, "Ed25519" + "ML-DSA-65" over the same bytes. An
+  // Ed25519 entry is paired with an ML-DSA-65 entry and checked as one pqc-hybrid-v1 signature.
+  // Every entry must verify; at least one must be present; an unpaired ML-DSA-65 entry fails.
   if (Array.isArray(signature)) {
-    if (signature.length === 0) {
-      return { signed: false, valid: false, kid: null, sha256: computedSha };
-    }
-    let ed25519Valid = false;
+    if (signature.length === 0) return fail(null, "no signature entries");
     let firstKid = null;
+    let verifiedProfiles = [];
+    const mlEntries = signature.filter((e) => e && typeof e === "object" && e.alg === "ML-DSA-65" && typeof e.sig === "string");
+    const usedMl = new Set();
     for (const entry of signature) {
       if (!entry || typeof entry !== "object" || typeof entry.sig !== "string") {
-        return { signed: false, valid: false, kid: firstKid, sha256: computedSha };
+        return fail(firstKid, "malformed signature entry");
       }
       if (!firstKid && entry.kid) firstKid = entry.kid;
-      if (entry.alg === "Ed25519") {
-        const ok = pems.some((pem) => verifyCanonicalObject(unsigned, entry.sig, pem));
-        if (!ok) return { signed: false, valid: false, kid: entry.kid || firstKid, sha256: computedSha };
-        ed25519Valid = true;
+      const alg = typeof entry.alg === "string" ? entry.alg : null;
+      if (alg !== PROFILE_HYBRID && alg !== "Ed25519" && alg !== "ed25519") continue;
+      const check = (sig, a) =>
+        verifyAcrossKeys(keys, (key) =>
+          verifyCanonicalObject(unsigned, sig, key, {
+            alg: a,
+            requirePq,
+            pqKid: typeof entry.pq_kid === "string" ? entry.pq_kid : null,
+          }),
+        );
+      let r = null;
+      if (alg !== PROFILE_HYBRID) {
+        for (const ml of mlEntries) {
+          if (usedMl.has(ml)) continue;
+          const pr = check(`${PROFILE_HYBRID}.${entry.sig}.${ml.sig}`, PROFILE_HYBRID);
+          if (pr.ok) {
+            usedMl.add(ml);
+            r = pr;
+            break;
+          }
+        }
       }
+      if (!r) r = check(entry.sig, alg);
+      if (!r.ok) return fail(entry.kid || firstKid, r.reason);
+      verifiedProfiles.push(r.profile);
     }
-    return {
-      signed: ed25519Valid,
-      valid: ed25519Valid,
-      kid: firstKid,
-      sha256: computedSha,
-    };
+    if (mlEntries.some((m) => !usedMl.has(m))) {
+      return fail(firstKid, "ML-DSA-65 entry has no matching Ed25519 entry; both halves are required");
+    }
+    if (verifiedProfiles.length === 0) return fail(firstKid, "no supported signature entry");
+    const profile = verifiedProfiles.every((p) => p === PROFILE_HYBRID) ? PROFILE_HYBRID : PROFILE_ED25519;
+    return { signed: true, valid: true, kid: firstKid, sha256: computedSha, profile, reason: "ok" };
   }
 
+  // graft.envelope/0.2 detached object: { alg?, kid, pq_kid?, sha256, sig, ... }.
   const shaOk = !signature.sha256 || signature.sha256 === computedSha;
-  const sigOk = pems.some((pem) => verifyCanonicalObject(unsigned, signature.sig, pem));
-  const valid = Boolean(shaOk && sigOk);
+  const alg = typeof signature.alg === "string" ? signature.alg : null;
+  const r = verifyAcrossKeys(keys, (key) =>
+    verifyCanonicalObject(unsigned, signature.sig, key, {
+      alg,
+      requirePq,
+      pqKid: typeof signature.pq_kid === "string" ? signature.pq_kid : null,
+    }),
+  );
+  const valid = Boolean(shaOk && r.ok);
   return {
     signed: valid,
     valid,
     kid: signature.kid || null,
     sha256: computedSha,
+    profile: valid ? r.profile : null,
+    reason: shaOk ? r.reason : "sha256 mismatch (tampered envelope)",
   };
 }
 
@@ -945,8 +1055,9 @@ export function verifyAuditChain(auditLogPath, publicKeyPem = null) {
       if (computedHash !== entryHash) {
         errors.push(`Line ${i + 1}: entryHash mismatch (tampered record)`);
       }
-      if (pems.length > 0 && signature && !pems.some((pem) => verifyEd25519(entryHash, signature, pem))) {
-        errors.push(`Line ${i + 1}: invalid Ed25519 entry signature`);
+      if (pems.length > 0 && signature) {
+        const r = verifyAcrossKeys(pems, (key) => verifyRecord(entryHash, signature, key));
+        if (!r.ok) errors.push(`Line ${i + 1}: invalid audit entry signature (${r.reason})`);
       }
       prevHash = entryHash || prevHash;
       entries.push(parsed);
@@ -1011,9 +1122,9 @@ export function appendAuditEntry(workspaceDir, event, details = {}, actor = "gra
   };
   const entryHash = sha256Hex(canonicalizeJcs(unsigned));
 
-  const privPath = path.join(workspaceDir, ".robot-gate", "keys", "robot_gate.key.pem");
-  const privPem = safeReadText(privPath);
-  const signature = privPem ? signEd25519(entryHash, privPem) : null;
+  // Legacy JS-format ledger: sign the entry hash with the cell's hybrid key when there is one.
+  const privText = safeReadText(path.join(workspaceDir, CELL_PRIVATE_KEY_REL));
+  const signature = privText ? signRecord(entryHash, privText) : null;
 
   const fullEntry = {
     ...unsigned,
@@ -1144,7 +1255,7 @@ export function buildSignedEnvelopeObject({
   workspace,
   keepOuts,
   limits,
-  privateKeyPem,
+  privateKeyText,
   kid,
 }) {
   const unsigned = {
@@ -1178,11 +1289,11 @@ export function buildSignedEnvelopeObject({
     updated_at: new Date().toISOString(),
   };
 
-  if (!privateKeyPem) {
+  if (!privateKeyText) {
     return unsigned;
   }
 
-  const signature = signCanonicalObject(unsigned, privateKeyPem, kid);
+  const signature = signCanonicalObject(unsigned, privateKeyText, kid);
   return {
     ...unsigned,
     signature,
@@ -1203,8 +1314,8 @@ trust_ladder_path: "./.robot-gate/trust_ladder.json"
 audit_path: "./.robot-gate/audit_log.jsonl"
 audit_log_path: "./.robot-gate/audit_log.jsonl"
 receipt_path: "./.robot-gate/gate_receipt.json"
-public_key_path: "./.robot-gate/keys/robot_gate.pub.pem"
-private_key_path: "./.robot-gate/keys/robot_gate.key.pem"
+public_key_path: "./${CELL_PUBLIC_KEY_REL}"
+private_key_path: "./${CELL_PRIVATE_KEY_REL}"
 ${kid ? `signing_kid: ${yamlStr(kid)}\n` : ""}hardware_safety_boundary_path: "./hardware_safety_boundary.json"
 starting_trust_level: "L0_OBSERVE"
 fail_closed: true
@@ -1638,7 +1749,7 @@ export function scaffoldCell({
     maxForceN: presetObj.limits.maxForceN,
   };
 
-  // 1. ROBOT.md (v1.1 + Ed25519 signature footer)
+  // 1. ROBOT.md (v1.1 + pqc-hybrid-v1 signature footer)
   const robotMdBody = renderRobotMdBody({
     cellName: resolvedCellName,
     organization: resolvedOrg,
@@ -1649,11 +1760,11 @@ export function scaffoldCell({
     limits,
     trustLevel: "L0_OBSERVE",
   });
-  const robotMdSigned = signRobotMdContent(robotMdBody, kp.privateKeyPem, kp.kid);
+  const robotMdSigned = signRobotMdContent(robotMdBody, kp.privateKeyText, kp.kid);
   const robotMdPath = path.join(absDir, "ROBOT.md");
   writeAtomic(robotMdPath, robotMdSigned, 0o644);
 
-  // 2. envelope.json + .robot-gate/envelope.json (Envelope 0.2 + Ed25519 JCS signature)
+  // 2. envelope.json + .robot-gate/envelope.json (Envelope 0.2 + pqc-hybrid-v1 signature over RFC 8785 JCS)
   const signedEnvelope = buildSignedEnvelopeObject({
     cellName: resolvedCellName,
     organization: resolvedOrg,
@@ -1662,7 +1773,7 @@ export function scaffoldCell({
     workspace,
     keepOuts,
     limits,
-    privateKeyPem: kp.privateKeyPem,
+    privateKeyText: kp.privateKeyText,
     kid: kp.kid,
   });
   const envelopeJsonText = JSON.stringify(signedEnvelope, null, 2) + "\n";
@@ -1705,7 +1816,7 @@ export function scaffoldCell({
   const trustLadderPath = path.join(absDir, ".robot-gate", "trust_ladder.json");
   writeAtomic(trustLadderPath, JSON.stringify(trustLadder, null, 2) + "\n", 0o644);
 
-  // 9. .robot-gate/gate_receipt.json (Ed25519 signed L0 home-pose receipt)
+  // 9. .robot-gate/gate_receipt.json (pqc-hybrid-v1 signed L0 home-pose receipt)
   const initialEval = evaluateSweptPlan({
     goal: "Initial L0_OBSERVE charter & home-pose verification",
     steps: [{ label: "Home perch check", tool: "arm.home", target_m: presetObj.home_m }],
@@ -1739,12 +1850,12 @@ export function scaffoldCell({
   };
   const signedReceipt = {
     ...receiptUnsigned,
-    signature: signCanonicalObject(receiptUnsigned, kp.privateKeyPem, kp.kid),
+    signature: signCanonicalObject(receiptUnsigned, kp.privateKeyText, kp.kid),
   };
   const receiptPath = path.join(absDir, ".robot-gate", "gate_receipt.json");
   writeAtomic(receiptPath, JSON.stringify(signedReceipt, null, 2) + "\n", 0o644);
 
-  // 10. .robot-gate/audit_log.jsonl (SHA-256 hash-chained & Ed25519-signed init entry)
+  // 10. .robot-gate/audit_log.jsonl (SHA-256 hash-chained init entry)
   const auditEntry = appendAuditEntry(
     absDir,
     "CELL_SCAFFOLDED",
@@ -1784,8 +1895,8 @@ export function scaffoldCell({
       "hardware_safety_boundary.json",
       "gateway/bearers.yaml",
       "gateway/start-gateway.sh",
-      ".robot-gate/keys/robot_gate.key.pem",
-      ".robot-gate/keys/robot_gate.pub.pem",
+      CELL_PRIVATE_KEY_REL,
+      CELL_PUBLIC_KEY_REL,
       ".robot-gate/trust_ladder.json",
       ".robot-gate/gate_receipt.json",
       ".robot-gate/audit_log.jsonl",
@@ -1933,7 +2044,7 @@ export function updateBoundsAndResign({
     limits: nextLimits,
     trustLevel: trustLadder.level,
   });
-  const robotMdSigned = signRobotMdContent(robotMdBody, kp.privateKeyPem, kp.kid);
+  const robotMdSigned = signRobotMdContent(robotMdBody, kp.privateKeyText, kp.kid);
   writeAtomic(path.join(absDir, "ROBOT.md"), robotMdSigned, 0o644);
 
   // Re-sign envelope.json & .robot-gate/envelope.json
@@ -1945,7 +2056,7 @@ export function updateBoundsAndResign({
     workspace: normalizedWs,
     keepOuts: normalizedKeepOuts,
     limits: nextLimits,
-    privateKeyPem: kp.privateKeyPem,
+    privateKeyText: kp.privateKeyText,
     kid: kp.kid,
   });
   const envelopeText = JSON.stringify(signedEnvelope, null, 2) + "\n";
@@ -1963,7 +2074,7 @@ export function updateBoundsAndResign({
     trustLevel: trustLadder.level,
     shadowOnly: trustLadder.level === "L0_OBSERVE",
     planHash: signedEnvelope.signature.sha256,
-    goal: `Bounds ${diff.classification} & Ed25519 re-signed`,
+    goal: `Bounds ${diff.classification} & re-signed (pqc-hybrid-v1)`,
     minMarginMm: 0,
     checkLatencyUs: 0.1,
     robotMdSha256: sha256Hex(robotMdSigned),
@@ -1973,7 +2084,7 @@ export function updateBoundsAndResign({
   };
   const signedReceipt = {
     ...receiptUnsigned,
-    signature: signCanonicalObject(receiptUnsigned, kp.privateKeyPem, kp.kid),
+    signature: signCanonicalObject(receiptUnsigned, kp.privateKeyText, kp.kid),
   };
   writeAtomic(
     path.join(absDir, ".robot-gate", "gate_receipt.json"),
@@ -2059,18 +2170,16 @@ export function incrementCleanRunsOnDisk(workspaceDir) {
 
 export function recordSignedReceiptOnDisk({ workspaceDir, receipt }) {
   const absDir = path.resolve(workspaceDir);
-  const privPath = path.join(absDir, ".robot-gate", "keys", "robot_gate.key.pem");
-  const pubPath = path.join(absDir, ".robot-gate", "keys", "robot_gate.pub.pem");
-  const privPem = safeReadText(privPath);
-  const pubPem = safeReadText(pubPath);
+  const privText = safeReadText(path.join(absDir, CELL_PRIVATE_KEY_REL));
+  const pubText = safeReadText(path.join(absDir, CELL_PUBLIC_KEY_REL));
 
   let finalReceipt = { ...receipt };
-  if (privPem && pubPem && !finalReceipt.signature) {
-    const kid = deriveKidFromPublicKey(pubPem);
+  if (privText && pubText && !finalReceipt.signature) {
+    const kid = deriveKidFromPublicKey(pubText);
     const { signature: _ignored, ...unsigned } = finalReceipt;
     finalReceipt = {
       ...unsigned,
-      signature: signCanonicalObject(unsigned, privPem, kid),
+      signature: signCanonicalObject(unsigned, privText, kid),
     };
   }
 
@@ -2157,7 +2266,8 @@ function buildBenchInfo(workspaceDir, presetId, cellUrl) {
  * Loads the complete CellState for workspaceDir.
  * - Never throws on empty, missing, or uninitialized directories.
  * - Uninitialized dirs return initialized: false with demo-arm ready in 0 seconds.
- * - Initialized dirs verify ROBOT.md + envelope.json Ed25519 signatures and audit_log.jsonl hash chain.
+ * - Initialized dirs verify ROBOT.md + envelope.json signatures (pqc-hybrid-v1, or legacy Ed25519 reported as
+ *   classical only) and the audit_log.jsonl hash chain.
  */
 export function loadCellState(workspaceDir, fallbackDataDir) {
   const absDir = path.resolve(workspaceDir || process.cwd());
@@ -2283,7 +2393,7 @@ export function loadCellState(workspaceDir, fallbackDataDir) {
       workspace,
       keepOuts,
       limits,
-      privateKeyPem: null,
+      privateKeyText: null,
       kid: null,
     });
     const previewGateYaml = renderGateYaml({ cellName, presetId });
@@ -2331,6 +2441,8 @@ export function loadCellState(workspaceDir, fallbackDataDir) {
       charter: {
         signed: false,
         kid: null,
+        signatureProfile: null,
+        signatureProfileLabel: "unsigned",
         sha256: sha256Hex(previewRobotMd),
         robotMdText: previewRobotMd,
         envelopeJsonText: JSON.stringify(previewEnv, null, 2) + "\n",
@@ -2456,6 +2568,18 @@ export function loadCellState(workspaceDir, fallbackDataDir) {
     (robotMdDisk ? robotSig.valid : true) && allEnvelopesValid,
   );
   const kid = robotSig.kid || envSig.kid || (primaryPubKeyPem ? deriveKidFromPublicKey(primaryPubKeyPem) : null);
+  // Weakest verified profile across ROBOT.md and the envelope(s): any classical-only part makes the
+  // whole charter "ed25519 (classical signature only)".
+  const verifiedProfiles = [robotMdDisk ? robotSig.profile : null, existingEnvelopes.length > 0 ? envSig.profile : null].filter(
+    Boolean,
+  );
+  const signatureProfile = !charterSigned
+    ? null
+    : verifiedProfiles.length > 0 && verifiedProfiles.every((p) => p === PROFILE_HYBRID)
+      ? PROFILE_HYBRID
+      : verifiedProfiles.length > 0
+        ? PROFILE_ED25519
+        : null;
 
   // Verify SHA-256 hash chain of .robot-gate/audit_log.jsonl (both JS & Python formats)
   const auditResult = verifyAuditChain(auditPath, pubKeyPems);
@@ -2545,6 +2669,8 @@ export function loadCellState(workspaceDir, fallbackDataDir) {
     charter: {
       signed: charterSigned,
       kid,
+      signatureProfile,
+      signatureProfileLabel: describeProfile(signatureProfile),
       sha256: robotSig.sha256 || envSig.sha256 || sha256Hex(envDiskText || ""),
       robotMdText: robotMdDisk || "",
       envelopeJsonText: envDiskText || "",

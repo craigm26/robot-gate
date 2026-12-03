@@ -12,7 +12,7 @@ Setting up an SO-ARM101 from scratch, including optional registration with the R
 
 ## Open-Source Stack (Core Specs + Strictly Opt-In Layers)
 
-Graft Robotics builds on an offline-first open-source core (**`bounded-embodiment`** Envelope 0.2 + RFC 8785 JCS + Ed25519, **`ROBOT.md/1.1`**, **`graft-core`**, and **`graft-verify`**) with local keys by default and zero forced network calls. Higher-level ecosystem layers (**`robot-md-gateway`**, **`robot-md`**, **`RCAN`**, **`RRF`**, and **`castor-hal`**) are **strictly opt-in** (`enabled: false` by default in `gate.yaml`).
+Graft Robotics builds on an offline-first open-source core (**`bounded-embodiment`** Envelope 0.2 + RFC 8785 JCS + pqc-hybrid-v1 signatures (ML-DSA-65 + Ed25519), **`ROBOT.md/1.1`**, **`graft-core`**, and **`graft-verify`**) with local keys by default and zero forced network calls. Higher-level ecosystem layers (**`robot-md-gateway`**, **`robot-md`**, **`RCAN`**, **`RRF`**, and **`castor-hal`**) are **strictly opt-in** (`enabled: false` by default in `gate.yaml`).
 
 ```bash
 # Inspect active core specs and opt-in layer status offline
@@ -38,7 +38,7 @@ A web page that runs a robot, films it from every camera you connect, and signs 
 ![Graft Bench running the demo: four moves allowed, two denied, an iPhone recording](docs/graft-bench.png)
 
 - **Any camera.** Your laptop webcam works on localhost. Add `--lan` and open the link on a phone to film from there too; each device uploads its recording when the run ends. `--camera /dev/video0` records a camera plugged into the machine running the bench.
-- **One signed record.** `bench-record.json` lists every move and verdict, every camera recording and every file the run wrote, each with its SHA-256, signed with Ed25519 over RFC 8785 canonical JSON. Check it offline with `robot-gate bench --verify <folder>`. Change one byte of a video and the check fails.
+- **One signed record.** `bench-record.json` lists every move and verdict, every camera recording and every file the run wrote, each with its SHA-256, signed with ML-DSA-65 (FIPS 204) and Ed25519 over RFC 8785 canonical JSON; both must verify. Check it offline with `robot-gate bench --verify <folder>`. Change one byte of a video and the check fails.
 - **Your own robot.** `--check` and `--run` wrap your hardware scripts. When your script asks for a typed confirmation, the page shows the question and passes on exactly what the person types; the bench never answers for them. Run it at the robot, with the hardwired stop in reach.
 
 ```bash
@@ -49,7 +49,7 @@ robot-gate bench --lan --camera /dev/video0 \
 
 ## Claude Code & Claude Desktop (Anthropic)
 
-Connect Anthropic Claude Code or Claude Desktop to the Graft Robotics Workbench MCP Apps server (`io.modelcontextprotocol/ui`) for interactive swept-path collision previews, Ed25519-signed `ROBOT.md` cells, and offline compliance checks. Every session starts in read-only **`L0_OBSERVE`** mode (**0 PL/SIL** credit; keep a hardwired **ISO 13850** E-stop within reach whenever hardware has power).
+Connect Anthropic Claude Code or Claude Desktop to the Graft Robotics Workbench MCP Apps server (`io.modelcontextprotocol/ui`) for interactive swept-path collision previews, `ROBOT.md` cells signed with ML-DSA-65 and Ed25519, and offline compliance checks. Every session starts in read-only **`L0_OBSERVE`** mode (**0 PL/SIL** credit; keep a hardwired **ISO 13850** E-stop within reach whenever hardware has power).
 
 **Claude Code Plugin (recommended):**
 

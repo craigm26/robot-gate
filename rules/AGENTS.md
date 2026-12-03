@@ -20,7 +20,7 @@ Follow these mandatory invariants whenever working with robotics hardware, `ROBO
    - On any fault, unexpected deviation, or operator concern, call `software_hold` immediately (noting it is a software stop only, not an E-stop).
 
 5. **Preserve Cryptographic `ROBOT.md` Integrity & Signed Receipts**:
-   - Never hand-edit `ROBOT.md` without immediately re-signing its Ed25519 signature. Direct workspace/keep-out edits to the Workbench Bounds editor (`open_workbench(tab="bounds")`), which automatically computes Tighten vs Widen diffs, re-signs `ROBOT.md` and `envelope.json`, and auto-demotes to `L0_OBSERVE` on widen. For approved CLI edits, run `robot-gate sign` (or `uvx --from "robot-gate>=0.5.1" robot-gate sign`) immediately.
+   - Never hand-edit `ROBOT.md` without immediately re-signing it (ML-DSA-65 + Ed25519). Direct workspace/keep-out edits to the Workbench Bounds editor (`open_workbench(tab="bounds")`), which automatically computes Tighten vs Widen diffs, re-signs `ROBOT.md` and `envelope.json`, and auto-demotes to `L0_OBSERVE` on widen. For approved CLI edits, run `robot-gate sign` (or `uvx --from "robot-gate>=0.5.1" robot-gate sign`) immediately.
    - Treat missing, invalid, or mismatched signatures as a hard blocker to actuation.
    - Signed receipts live at `.robot-gate/gate_receipt.json` and the SHA-256 hash-chained audit ledger lives at `.robot-gate/audit_log.jsonl`.
 

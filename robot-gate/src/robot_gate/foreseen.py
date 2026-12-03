@@ -7,7 +7,11 @@ and within what bounds. The change check then marks a matching change `inside`.
 
 The file is YAML with a signature footer on its last line:
 
-    # FORESEEN-SIG kid=<kid> sig=<base64 Ed25519 over everything before the footer>
+    # FORESEEN-SIG kid=<kid> pq_kid=<8 hex> sig=pqc-hybrid-v1.<ed25519>.<ml_dsa>
+
+signed with Ed25519 and ML-DSA-65 (FIPS 204) over everything before the footer; both must
+verify. Older files carry `sig=<base64 Ed25519>` and load as classical signature only, unless
+the key has an ML-DSA-65 half.
 
 It can be signed with the cell's key or with a different key (for example the
 integrator's), set by `foreseen_public_key_path` in gate.yaml.
@@ -18,8 +22,6 @@ falls inside what was declared; anything else goes to a person.
 
 from __future__ import annotations
 
-import base64
-import binascii
 import fnmatch
 import hashlib
 import re
@@ -29,14 +31,15 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+
+from . import pqsig
 
 FORESEEN_VERSION = "0.1-draft"
 DEFAULT_FILE = "foreseen_changes.yaml"
 
-_SIG_RE = re.compile(r"\n# FORESEEN-SIG kid=(?P<kid>\S+) sig=(?P<sig>[A-Za-z0-9+/=]+)\s*\Z")
+_SIG_RE = re.compile(
+    r"\n# FORESEEN-SIG kid=(?P<kid>\S+)(?: pq_kid=(?P<pq_kid>[0-9a-f]{8}))? sig=(?P<sig>[A-Za-z0-9+/=_.-]+)\s*\Z"
+)
 
 # Allowed keys per rule kind. Unknown kinds or keys make the whole file invalid (fail closed).
 RULE_KEYS: dict[str, set[str]] = {
@@ -68,6 +71,7 @@ class Foreseen:
     kid: str | None = None
     sha256: str | None = None
     error: str | None = None
+    profile: str | None = None  # pqc-hybrid-v1 | ed25519 (classical signature only)
 
     @property
     def usable(self) -> bool:
@@ -79,6 +83,7 @@ class Foreseen:
             "status": self.status,
             "sha256": self.sha256,
             "kid": self.kid,
+            "signature_profile": self.profile,
             "declared_by": self.declared_by,
             "declared_on": self.declared_on,
             "risk_assessment_ref": self.risk_assessment_ref,
@@ -91,6 +96,11 @@ def _split(text: str) -> tuple[str, str | None, str | None]:
     if m is None:
         return text, None, None
     return text[: m.start()], m.group("kid"), m.group("sig")
+
+
+def _pq_kid(text: str) -> str | None:
+    m = _SIG_RE.search(text)
+    return m.group("pq_kid") if m else None
 
 
 def validate(data: Any) -> list[dict[str, Any]]:
@@ -139,7 +149,7 @@ def validate(data: Any) -> list[dict[str, Any]]:
     return rules
 
 
-def load(path: Path, public_key_path: Path | None) -> Foreseen:
+def load(path: Path, public_key_path: Path | None, *, require_pq: bool = False) -> Foreseen:
     if not path.exists():
         return Foreseen(path, "absent")
     raw = path.read_text(encoding="utf-8")
@@ -159,14 +169,13 @@ def load(path: Path, public_key_path: Path | None) -> Foreseen:
         return Foreseen(status="unsigned", error="file has no FORESEEN-SIG footer; run `robot-gate foreseen sign`", **base)
     if public_key_path is None or not public_key_path.exists():
         return Foreseen(status="invalid_signature", error=f"public key not found: {public_key_path}", **base)
-    try:
-        pub = serialization.load_pem_public_key(public_key_path.read_bytes())
-        if not isinstance(pub, Ed25519PublicKey):
-            raise ValueError("not an Ed25519 public key")
-        pub.verify(base64.b64decode(sig, validate=True), body.rstrip("\n").encode("utf-8"))
-    except (InvalidSignature, binascii.Error, ValueError) as exc:
-        return Foreseen(status="invalid_signature", error=f"signature does not match: {exc or 'changed after signing'}", **base)
-    return Foreseen(status="valid", **base)
+    pub, problem = pqsig.try_load_public_keys(public_key_path)
+    if pub is None:
+        return Foreseen(status="invalid_signature", error=problem, **base)
+    res = pqsig.verify(pub, body.rstrip("\n").encode("utf-8"), sig, require_pq=require_pq, pq_kid=_pq_kid(raw))
+    if not res.ok:
+        return Foreseen(status="invalid_signature", error=f"signature rejected: {res.reason}", profile=res.profile, **base)
+    return Foreseen(status="valid", profile=res.profile, **base)
 
 
 def sign(path: Path, private_key_path: Path, kid: str) -> None:
@@ -176,11 +185,9 @@ def sign(path: Path, private_key_path: Path, kid: str) -> None:
     if "REPLACE:" in body:
         raise ForeseenError("fill in the REPLACE: placeholders (declared_by, risk_assessment_ref) before signing")
     body = body.rstrip("\n")
-    priv = serialization.load_pem_private_key(private_key_path.read_bytes(), password=None)
-    if not isinstance(priv, Ed25519PrivateKey):
-        raise ValueError("signing key must be Ed25519")
-    sig = base64.b64encode(priv.sign(body.encode("utf-8"))).decode("ascii")
-    path.write_text(f"{body}\n# FORESEEN-SIG kid={kid} sig={sig}\n", encoding="utf-8")
+    key = pqsig.load_signing_key(private_key_path)
+    sig = key.sign(body.encode("utf-8"))
+    path.write_text(f"{body}\n# FORESEEN-SIG kid={kid} pq_kid={key.pq_kid} sig={sig}\n", encoding="utf-8")
 
 
 def template(state: dict[str, Any]) -> str:

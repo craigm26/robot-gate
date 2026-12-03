@@ -16,7 +16,7 @@ Run offline-verifiable compliance checks and generate signed technical documenta
 ## Workflow
 
 1. **Inspect cell state first:**
-   - Call `get_cell_status` to confirm the active cell directory, Ed25519 `ROBOT.md` signature validity, SHA-256 audit chain status, Stage 1-4 receipt latch, and SPOC status.
+   - Call `get_cell_status` to confirm the active cell directory, `ROBOT.md` signature validity (ML-DSA-65 + Ed25519), SHA-256 audit chain status, Stage 1-4 receipt latch, and SPOC status.
 2. **Run compliance readiness checks (`run_compliance_check`):**
    - Start with `run_compliance_check(check="summary")` for an all-in-one readout across:
      - `boundary` (`hardware_safety_boundary.json` ISO 13850 / 0 PL/SIL declaration)

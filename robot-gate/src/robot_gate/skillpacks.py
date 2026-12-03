@@ -258,7 +258,7 @@ def install_skill_pack(
     root = Path(target_dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
 
-    # 1. Write ROBOT.md + GateConfig + optional Ed25519 signing
+    # 1. Write ROBOT.md + GateConfig + optional signing (ML-DSA-65 + Ed25519)
     manifest_path = root / "ROBOT.md"
     manifest_path.write_text(render_preset_manifest(sp.manifest_preset, organization=organization), encoding="utf-8")
     cfg = GateConfig(

@@ -12,7 +12,7 @@ Arguments passed by operator: `$ARGUMENTS`
 ## Steps
 
 1. **Verify cell readiness**:
-   - Call `get_cell_status` if cell state is not yet loaded to confirm `ROBOT.md` Ed25519 signature validity, active trust tier (`L0_OBSERVE` vs `L1+`), workspace bounds, and that no `software_hold` or `.robot-gate/fault.json` is active.
+   - Call `get_cell_status` if cell state is not yet loaded to confirm `ROBOT.md` signature validity (ML-DSA-65 + Ed25519), active trust tier (`L0_OBSERVE` vs `L1+`), workspace bounds, and that no `software_hold` or `.robot-gate/fault.json` is active.
 2. **Run deterministic pre-flight preview (`propose_motion`)**:
    - Parse `$ARGUMENTS` into `pose` (`home`, `ready`, `inspect_mat`, `retract`), `target_m` (`[x, y, z]` in metres), `steps`, or `demoMove` (`safe_approach`, `over_tray`, `tray_collision`, `workspace_breach`, `home`). If no argument is given, preview `demoMove: "safe_approach"` or `pose: "ready"`.
    - Call `propose_motion` (zero actuation) to evaluate workspace bounds, keep-out obstacles, whole-arm links (`TCP`, `WRIST`, `FOREARM`, `UPPER_ARM`), and velocity/force caps, and render the inline Motion Approval card.

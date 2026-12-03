@@ -7,7 +7,7 @@
  * - 3 ui:// MCP App HTML resources (strict CSP, text/html;profile=mcp-app) + graft://cell/state
  * - Real live HTTP bridging to `robot-gate serve` (:8785) and `robot-md-gateway` (:8080)
  *   with automatic sim/offline fallback, live STS3215 telemetry, camera frames, and Bob poses
- * - Exact Kay-Kajiya 5-stage swept-path evaluation, Ed25519 cell scaffolding,
+ * - Exact Kay-Kajiya 5-stage swept-path evaluation, cell scaffolding signed with pqc-hybrid-v1 (ML-DSA-65 + Ed25519),
  *   Tighten/Widen auto-demotion, and persistent state under GRAFT_DATA_DIR.
  *
  * Hardware Safety Boundary: 0 PL/SIL software pre-flight check only.
@@ -2474,7 +2474,7 @@ function formatStateSummary(state, { compact = false } = {}) {
     `Cell: ${state.cellName} (${state.preset}, ${state.initialized ? "signed on disk" : "zero-hardware demo"}) · ${modeLabel} · ${state.workspaceDir}`,
     `Trust: ${formatTrustBrief(state.trust)} · ${holdSummary} · Gripper: ${state.gripperPct ?? 50}%`,
     `Bridge (:8785): ${bridgeSummary} · Gateway (:8080): ${gatewaySummary} · Local /dev: serial=[${serialSummary}], cameras=[${camSummary}]`,
-    `Charter: ${state.charter.signed ? `Ed25519 verified (kid=${state.charter.kid})` : state.initialized ? "UNSIGNED / TAMPERED" : "preview (not yet scaffolded)"} · Audit chain: ${state.auditChainValid ? "VALID" : "BROKEN"} · Receipts: ${state.receipts.length}`,
+    `Charter: ${state.charter.signed ? `${state.charter.signatureProfileLabel || "pqc-hybrid-v1 (ML-DSA-65 + Ed25519)"} verified (kid=${state.charter.kid})` : state.initialized ? "UNSIGNED / TAMPERED" : "preview (not yet scaffolded)"} · Audit chain: ${state.auditChainValid ? "VALID" : "BROKEN"} · Receipts: ${state.receipts.length}`,
     workbenchContextLine,
     `TCP: [${tcp}] · Workspace: [${ws.min_m.join(", ")}]..[${ws.max_m.join(", ")}] m · Keep-outs: ${koNames} · Limits: <= ${state.limits.maxVelocityMps} m/s, <= ${state.limits.maxForceN} N`,
     `Safety note: software checks provide 0 PL/SIL credit and never replace a physical ISO 13850 E-stop.`,
@@ -2560,7 +2560,7 @@ const UI_RESOURCES = Object.freeze({
     filename: "workbench.html",
     name: "Graft Robotics Workbench",
     description:
-      "Interactive swept-path safety cockpit, bounds editor, Ed25519 charter viewer, receipt ledger, and bench toolkit.",
+      "Interactive swept-path safety cockpit, bounds editor, signed charter viewer (pqc-hybrid-v1), receipt ledger, and bench toolkit.",
     mimeType: MCP_APP_MIME,
   },
   "ui://graft-robotics/motion-approval.html": {
@@ -2574,7 +2574,7 @@ const UI_RESOURCES = Object.freeze({
     filename: "cell-scaffolder.html",
     name: "Graft Cell Scaffolder Card",
     description:
-      "Inline chat card for choosing a robot preset and scaffolding an Ed25519-signed L0_OBSERVE cell workspace.",
+      "Inline chat card for choosing a robot preset and scaffolding an L0_OBSERVE cell workspace signed with ML-DSA-65 and Ed25519.",
     mimeType: MCP_APP_MIME,
   },
 });
@@ -2779,7 +2779,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "scaffold_robot_cell",
     description:
-      "Open the inline Cell Scaffolder card or immediately write an Ed25519-signed L0_OBSERVE robot cell (ROBOT.md v1.1, Envelope 0.2, gate.yaml, hardware_safety_boundary.json, loopback gateway scripts, trust ladder, and SHA-256 audit log).",
+      "Open the inline Cell Scaffolder card or immediately write an L0_OBSERVE robot cell signed with ML-DSA-65 and Ed25519, pqc-hybrid-v1 (ROBOT.md v1.1, Envelope 0.2, gate.yaml, hardware_safety_boundary.json, loopback gateway scripts, trust ladder, and SHA-256 audit log).",
     inputSchema: {
       type: "object",
       properties: {
@@ -2808,7 +2808,7 @@ const TOOL_DEFINITIONS = [
         },
         writeNow: {
           type: "boolean",
-          description: "If true, writes and Ed25519-signs all cell files immediately; if false/omitted, previews in the inline scaffolder card.",
+          description: "If true, writes and signs all cell files immediately (pqc-hybrid-v1: ML-DSA-65 + Ed25519); if false/omitted, previews in the inline scaffolder card.",
         },
         optIn: {
           type: "object",
@@ -2847,7 +2847,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "get_cell_status",
     description:
-      "Read the complete Graft Robotics CellState including workspace bounds, keep-out zones, trust tier, Ed25519 charter signature verification, audit chain validity, TCP/joints, local USB/camera scan, bridge status, and recent receipts.",
+      "Read the complete Graft Robotics CellState including workspace bounds, keep-out zones, trust tier, charter signature verification and its profile (pqc-hybrid-v1, or ed25519 = classical signature only), audit chain validity, TCP/joints, local USB/camera scan, bridge status, and recent receipts.",
     inputSchema: {
       type: "object",
       properties: {
@@ -3087,7 +3087,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_scaffold_cell",
-    description: "App-only: scaffold and Ed25519-sign a complete L0_OBSERVE robot cell workspace on disk.",
+    description: "App-only: scaffold and sign (pqc-hybrid-v1) a complete L0_OBSERVE robot cell workspace on disk.",
     inputSchema: {
       type: "object",
       properties: {
@@ -3163,7 +3163,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_update_bounds",
-    description: "App-only: update workspace and keep-out boxes, compute Tighten vs Widen diff, Ed25519 re-sign, and auto-demote to L0_OBSERVE on widen.",
+    description: "App-only: update workspace and keep-out boxes, compute Tighten vs Widen diff, re-sign (pqc-hybrid-v1), and auto-demote to L0_OBSERVE on widen.",
     inputSchema: {
       type: "object",
       properties: {
@@ -3663,6 +3663,7 @@ function runPreviewInternal(workspaceDir, args, isWorkbenchPointPreview = false)
     limits: state.limits,
     trustLevel: state.trust.level,
     signatureValid: state.initialized ? state.charter.signed : true,
+    signatureProfile: state.initialized ? state.charter.signatureProfile : null,
     softwareHold: state.estop.softwareHold,
     mode: "preview",
     initialized: state.initialized,
@@ -3830,6 +3831,7 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
     limits: state.limits,
     trustLevel: state.trust.level,
     signatureValid: state.initialized ? state.charter.signed : true,
+    signatureProfile: state.initialized ? state.charter.signatureProfile : null,
     softwareHold: state.estop.softwareHold,
     mode: dryRunRequested ? "preview" : "execute",
     initialized: state.initialized,
@@ -4077,7 +4079,7 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
     `Goal: ${proposal.goal} (${proposal.planHash.slice(0, 12)}…)`,
     `Plan Hash: ${proposal.planHash}`,
     `Final TCP: [${nextTcp.map((v) => `${(v * 1000).toFixed(1)}mm`).join(", ")}] · Min Margin: ${recheck.minMarginMm} mm · Latency: ${recheck.checkLatencyUs} µs`,
-    `Receipt: ${receipt.receiptId}${receipt.signature ? ` (Ed25519 signed, kid=${receipt.signature.kid})` : ""} · Clean Runs: ${nextState.trust.cleanRuns}`,
+    `Receipt: ${receipt.receiptId}${receipt.signature ? ` (signed ${receipt.signature.alg || receipt.signature.algorithm || "pqc-hybrid-v1"}, kid=${receipt.signature.kid})` : ""} · Clean Runs: ${nextState.trust.cleanRuns}`,
     `Safety note: software checks provide 0 PL/SIL credit; keep a physical ISO 13850 E-stop within reach.`,
   ].join("\n");
 
@@ -4300,7 +4302,7 @@ async function handleToolCall(name, rawArgs) {
             {
               type: "text",
               text: [
-                `Scaffolded & Ed25519-signed robot cell '${result.cellName}' (${presetId}) in ${result.workspaceDir}`,
+                `Scaffolded & signed (pqc-hybrid-v1) robot cell '${result.cellName}' (${presetId}) in ${result.workspaceDir}`,
                 `Trust Tier: L0_OBSERVE (0% motion) | Key ID: ${result.kid}`,
                 `Files written (${result.files.length}): ${result.files.join(", ")}`,
                 `Safety Boundary: ${SAFETY_NOTICE}`,
@@ -4325,7 +4327,7 @@ async function handleToolCall(name, rawArgs) {
               `Proposed Cell Name: ${cellName} | Organization: ${organization}`,
               `Workspace: [${presetObj.workspace.min_m.join(", ")}]..[${presetObj.workspace.max_m.join(", ")}] m`,
               `Keep-Outs: ${presetObj.keepOuts.map((k) => k.id).join(", ")} | Limits: <= ${presetObj.v_max} m/s, <= ${presetObj.f_max} N`,
-              `Confirm in the inline card or call scaffold_robot_cell with writeNow=true to write & Ed25519-sign files in L0_OBSERVE.`,
+              `Confirm in the inline card or call scaffold_robot_cell with writeNow=true to write & sign files (ML-DSA-65 + Ed25519) in L0_OBSERVE.`,
             ].join("\n"),
           },
         ],
@@ -4634,7 +4636,7 @@ async function handleToolCall(name, rawArgs) {
         content: [
           {
             type: "text",
-            text: `Scaffolded & Ed25519-signed '${result.cellName}' (${presetId}) in ${result.workspaceDir} at L0_OBSERVE (kid=${result.kid}).`,
+            text: `Scaffolded & signed (pqc-hybrid-v1) '${result.cellName}' (${presetId}) in ${result.workspaceDir} at L0_OBSERVE (kid=${result.kid}).`,
           },
         ],
         structuredContent: {
@@ -4686,6 +4688,7 @@ async function handleToolCall(name, rawArgs) {
           limits: evalLimits,
           trustLevel: state0.trust.level,
           signatureValid: state0.initialized ? state0.charter.signed : true,
+          signatureProfile: state0.initialized ? state0.charter.signatureProfile : null,
           softwareHold: state0.estop.softwareHold,
           mode: "preview",
           initialized: state0.initialized,
@@ -4819,7 +4822,7 @@ async function handleToolCall(name, rawArgs) {
             {
               type: "text",
               text: [
-                `Bounds ${res.classification} & Ed25519 Re-Signed (kid=${res.kid})`,
+                `Bounds ${res.classification} & Re-Signed, pqc-hybrid-v1 (kid=${res.kid})`,
                 res.demotedToL0
                   ? `AUTO-DEMOTED to L0_OBSERVE because bounds were widened or a keep-out was shrunk/removed.`
                   : `Trust tier preserved (${state.trust.level}).`,
@@ -4861,7 +4864,7 @@ async function handleToolCall(name, rawArgs) {
         content: [
           {
             type: "text",
-            text: `Demo Bounds ${diff.classification}.${demotedToL0 ? " Trust auto-demoted to L0_OBSERVE." : ""} Scaffold the cell to Ed25519-sign on disk.`,
+            text: `Demo Bounds ${diff.classification}.${demotedToL0 ? " Trust auto-demoted to L0_OBSERVE." : ""} Scaffold the cell to sign it on disk (ML-DSA-65 + Ed25519).`,
           },
         ],
         structuredContent: {
@@ -5289,6 +5292,7 @@ async function handleToolCall(name, rawArgs) {
         limits: stateBefore.limits,
         trustLevel: stateBefore.trust.level,
         signatureValid: stateBefore.initialized ? stateBefore.charter.signed : true,
+        signatureProfile: stateBefore.initialized ? stateBefore.charter.signatureProfile : null,
         softwareHold: stateBefore.estop.softwareHold,
         mode: liveHardware ? "execute" : "preview",
         initialized: stateBefore.initialized,
@@ -5473,7 +5477,7 @@ async function handleToolCall(name, rawArgs) {
             text: [
               `Bob pose '${pose}' (${poseSpec.label}) ${liveDispatched ? "DISPATCHED TO LIVE HARDWARE (:8785)" : "updated in simulation"}.`,
               `TCP: [${nextTcp.map((v) => `${(v * 1000).toFixed(1)}mm`).join(", ")}] | Gripper: ${targetGripperPct}% | Margin: ${proposal.minMarginMm} mm`,
-              `Receipt: ${receipt.receiptId}${receipt.signature ? ` (Ed25519 signed, kid=${receipt.signature.kid})` : ""}`,
+              `Receipt: ${receipt.receiptId}${receipt.signature ? ` (signed ${receipt.signature.alg || receipt.signature.algorithm || "pqc-hybrid-v1"}, kid=${receipt.signature.kid})` : ""}`,
             ].join("\n"),
           },
         ],
@@ -6246,7 +6250,7 @@ function buildPromptMessages(name, args = {}) {
               text:
                 `Run read-only diagnostics in L0_OBSERVE: call get_cell_status and open_workbench(tab="bench") to inspect ` +
                 `connected USB serial devices, V4L2 cameras, local bridge (:8785) / gateway (:8080) reachability, ROBOT.md ` +
-                `Ed25519 signature status, and any .robot-gate/fault.json file. Summarize actionable findings concisely without actuating motors.`,
+                `charter signature status and profile (pqc-hybrid-v1 or ed25519 classical only), and any .robot-gate/fault.json file. Summarize actionable findings concisely without actuating motors.`,
             },
           },
         ],
@@ -6374,7 +6378,7 @@ async function handleRequest(req) {
               uri: "graft://cell/state",
               name: "Graft Cell State",
               description:
-                "Current robot cell envelope, trust ladder tier, Ed25519 charter status, hardware probe, and receipts (JSON).",
+                "Current robot cell envelope, trust ladder tier, charter signature status and profile, hardware probe, and receipts (JSON).",
               mimeType: "application/json",
             },
           ];

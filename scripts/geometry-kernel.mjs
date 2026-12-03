@@ -1,12 +1,13 @@
 /**
- * Graft Robotics Safety Kernel — Zero-Dependency Node.js ESM (>=20)
+ * Graft Robotics Safety Kernel: Node.js ESM (>=20), no npm install (one vendored file, scripts/vendor)
  *
  * Implements:
  * - Real robot-gate presets (demo-arm, so-arm101, ur5e, fairino-fr5, xarm6, asimov-1)
  * - Exact Kay-Kajiya continuous segment-AABB slab intersection
  * - Exact signed workspace margin & analytical segment-to-AABB keep-out clearance
  * - Deterministic 5-stage swept-path evaluator with pre-hash step normalization
- * - Strict RFC 8785 JCS canonical JSON + Node crypto Ed25519 keygen/sign/verify + SHA-256
+ * - Strict RFC 8785 JCS canonical JSON + SHA-256 + pqc-hybrid-v1 keygen/sign/verify
+ *   (Ed25519 via node:crypto and ML-DSA-65 via vendored @noble/post-quantum; both must verify)
  * - Safe local serial/camera/bridge/gateway hardware prober (350ms HTTP timeout)
  *
  * Hardware Safety Boundary: 0 PL/SIL software pre-flight check only.
@@ -18,6 +19,14 @@ import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
+import {
+  PROFILE_HYBRID,
+  generateHybridKeypair,
+  loadSigningKey,
+  signHybrid,
+  tryLoadPublicKey,
+  verifySignature,
+} from "./pqsig.mjs";
 
 export const SAFETY_NOTICE =
   "0 PL/SIL software pre-flight boundary only — NEVER replaces hardwired ISO 13850 emergency stops, ISO 13849-1 safety relays, physical guarding, or an ISO 12100 risk assessment. Software HOLD is NOT an E-stop.";
@@ -1560,7 +1569,7 @@ export function computeArmLinks6DoF(presetId = "demo-arm", tcpM = null, opts = {
 }
 
 /* -------------------------------------------------------------------------- */
-/*  RFC 8785 JCS Canonical JSON & Ed25519 / SHA-256 Cryptography              */
+/*  RFC 8785 JCS, pqc-hybrid-v1 (ML-DSA-65 + Ed25519) and SHA-256            */
 /* -------------------------------------------------------------------------- */
 
 /**
@@ -1625,17 +1634,32 @@ export function sha256Hex(input) {
   return crypto.createHash("sha256").update(buf).digest("hex");
 }
 
-export function deriveKidFromPublicKey(publicKeyPem) {
-  return `graft-ed25519-${sha256Hex(String(publicKeyPem).trim()).slice(0, 12)}`;
+/**
+ * Cell kid: `graft-ed25519-<12 hex>` over the Ed25519 half's SPKI PEM, so a cell keeps the same
+ * kid when its key gains an ML-DSA-65 half. Accepts PEM or pqc-hybrid-v1 key-file JSON text.
+ */
+export function deriveKidFromPublicKey(publicKeyText) {
+  let pem = String(publicKeyText);
+  if (pem.trimStart().startsWith("{")) {
+    const pub = tryLoadPublicKey(pem);
+    if (pub) pem = pub.publicPem;
+  }
+  return `graft-ed25519-${sha256Hex(pem.trim()).slice(0, 12)}`;
 }
 
-export function generateEd25519Keypair() {
-  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519", {
-    publicKeyEncoding: { type: "spki", format: "pem" },
-    privateKeyEncoding: { type: "pkcs8", format: "pem" },
-  });
-  const kid = deriveKidFromPublicKey(publicKey);
-  return { publicKeyPem: publicKey, privateKeyPem: privateKey, kid };
+/**
+ * Mint a pqc-hybrid-v1 cell key (Ed25519 + ML-DSA-65).
+ * Returns { privateKeyText, publicKeyText (key-file JSON), publicKeyPem (Ed25519 half), kid, pqKid }.
+ */
+export function generateCellKeypair() {
+  const kp = generateHybridKeypair();
+  return {
+    privateKeyText: kp.privateKeyJson,
+    publicKeyText: kp.publicKeyJson,
+    publicKeyPem: kp.publicPem,
+    kid: deriveKidFromPublicKey(kp.publicPem),
+    pqKid: kp.pqKid,
+  };
 }
 
 function toPayloadBuffer(payload) {
@@ -1645,54 +1669,48 @@ function toPayloadBuffer(payload) {
   return Buffer.from(canonicalizeJcs(payload), "utf8");
 }
 
-function decodeSignatureBytes(sig) {
-  if (Buffer.isBuffer(sig)) return sig;
-  if (typeof sig !== "string" || sig.length === 0) return null;
-  const trimmed = sig.trim();
-  if (trimmed.includes("+") || trimmed.includes("/") || trimmed.includes("=")) {
-    return Buffer.from(trimmed, "base64");
-  }
-  return Buffer.from(trimmed, "base64url");
+/** Sign with the cell's hybrid key (key-file JSON text). Returns `pqc-hybrid-v1.<ed>.<ml>`. */
+export function signRecord(payload, privateKeyText) {
+  return signHybrid(toPayloadBuffer(payload), privateKeyText);
 }
 
-export function signEd25519(payload, privateKeyPem) {
-  const buf = toPayloadBuffer(payload);
-  const sigBuf = crypto.sign(null, buf, privateKeyPem);
-  return sigBuf.toString("base64url");
-}
-
-export function verifyEd25519(payload, signature, publicKeyPem) {
+/**
+ * Verify a record signature with the no-downgrade policy. Returns { ok, profile, reason }.
+ * opts: { alg, requirePq, pqKid }.
+ */
+export function verifyRecord(payload, signature, publicKeyText, opts = {}) {
+  if (!signature || !publicKeyText) return { ok: false, profile: null, reason: "signature or public key missing" };
   try {
-    if (!signature || !publicKeyPem) return false;
-    const buf = toPayloadBuffer(payload);
-    const sigBuf = decodeSignatureBytes(signature);
-    if (!sigBuf || sigBuf.length !== 64) return false;
-    return crypto.verify(null, buf, publicKeyPem, sigBuf);
-  } catch {
-    return false;
+    return verifySignature(toPayloadBuffer(payload), signature, publicKeyText, opts);
+  } catch (err) {
+    return { ok: false, profile: null, reason: String(err && err.message ? err.message : err) };
   }
 }
 
-export function signCanonicalObject(obj, privateKeyPem, kid) {
+export function signCanonicalObject(obj, privateKeyText, kid) {
   const canonical = canonicalizeJcs(obj);
   const sha256 = sha256Hex(canonical);
-  const sig = signEd25519(Buffer.from(canonical, "utf8"), privateKeyPem);
+  const key = loadSigningKey(privateKeyText);
+  const sig = signHybrid(Buffer.from(canonical, "utf8"), key);
   return {
-    algorithm: "Ed25519",
+    alg: PROFILE_HYBRID,
+    algorithm: PROFILE_HYBRID,
     canonicalization: "RFC8785-JCS",
     kid: kid || "graft-ed25519-local",
+    pq_kid: key.pqKid,
     sha256,
     sig,
     signedAt: new Date().toISOString(),
   };
 }
 
-export function verifyCanonicalObject(obj, signature, publicKeyPem) {
+/** Verify a detached signature over the JCS form of `obj`. Returns { ok, profile, reason }. */
+export function verifyCanonicalObject(obj, signature, publicKeyText, opts = {}) {
   try {
     const canonical = canonicalizeJcs(obj);
-    return verifyEd25519(Buffer.from(canonical, "utf8"), signature, publicKeyPem);
-  } catch {
-    return false;
+    return verifyRecord(Buffer.from(canonical, "utf8"), signature, publicKeyText, opts);
+  } catch (err) {
+    return { ok: false, profile: null, reason: String(err && err.message ? err.message : err) };
   }
 }
 
@@ -2109,6 +2127,7 @@ export function evaluateSweptPlan({
   limits,
   trustLevel = "L0_OBSERVE",
   signatureValid = true,
+  signatureProfile = null,
   softwareHold = false,
   mode = "preview", // "preview" | "execute"
   initialized = true,
@@ -2157,8 +2176,10 @@ export function evaluateSweptPlan({
   let charterPassed = true;
   let charterCode = "OK";
   let charterDetail = initialized
-    ? "Charter v1.1 Ed25519 signature verified; envelope boxes & tools valid"
-    : "Demo Charter v1.1 active (unsigned preview — scaffold workspace to Ed25519-sign on disk)";
+    ? signatureProfile === "ed25519"
+      ? "Charter v1.1 signature verified, ed25519 (classical signature only); envelope boxes & tools valid"
+      : "Charter v1.1 signature verified, pqc-hybrid-v1 (ML-DSA-65 + Ed25519); envelope boxes & tools valid"
+    : "Demo Charter v1.1 active (unsigned preview; scaffold the workspace to sign it on disk with ML-DSA-65 + Ed25519)";
 
   const allKeepOutsValid = keepOuts.every((k) => isValidBox(k));
   const hasNonFiniteStart = !isValidPoint3(normalizedStart);
@@ -2173,7 +2194,7 @@ export function evaluateSweptPlan({
   if (signatureValid === false) {
     charterPassed = false;
     charterCode = "ERR_INVALID_SIGNATURE";
-    charterDetail = "ROBOT.md / envelope.json Ed25519 signature invalid or tampered (fail-closed)";
+    charterDetail = "ROBOT.md / envelope.json signature invalid or tampered (fail-closed)";
   } else if (!isValidBox(ws) || !allKeepOutsValid) {
     charterPassed = false;
     charterCode = "INVALID_ENVELOPE_BOX";

@@ -237,7 +237,7 @@ def inspect_oss_stack(
                 "package": "bounded-embodiment",
                 "spec": "graft.envelope/0.2",
                 "canonical": "RFC8785-JCS",
-                "signing": "Ed25519",
+                "signing": "pqc-hybrid-v1 (ML-DSA-65 + Ed25519)",
                 "version": bounded_embodiment_version(),
                 "active": True,
             },
@@ -270,7 +270,7 @@ def format_oss_stack_text(stack: Mapping[str, Any]) -> str:
     lines.append("Core Open-Source Foundation (Active, Offline, 0 Network Calls):")
     lines.append(
         f"  bounded-embodiment: v{be.get('version', 'unknown')} "
-        f"[ACTIVE | Envelope 0.2 + {be.get('canonical', 'RFC8785-JCS')} + {be.get('signing', 'Ed25519')}]"
+        f"[ACTIVE | Envelope 0.2 + {be.get('canonical', 'RFC8785-JCS')} + {be.get('signing', 'pqc-hybrid-v1 (ML-DSA-65 + Ed25519)')}]"
     )
     lines.append(f"  ROBOT.md spec     : v{core.get('robot_md_spec', ROBOT_MD_SPEC_VERSION)} [ACTIVE]")
     gc_state = (
