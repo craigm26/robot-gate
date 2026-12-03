@@ -58,6 +58,7 @@ def test_envelope_ed25519_signing_and_tamper_detection(tmp_path: Path) -> None:
     signed_env, kid = sign_envelope_doc(env_doc, priv)
     assert len(kid) == 43  # RFC 7638 base64url SHA-256 thumbprint
     assert signed_env["signature"][0]["alg"] == "Ed25519"
+    assert signed_env["signature"][1]["alg"] == "ML-DSA-65"  # bounded-embodiment's two-entry hybrid
     assert signed_env["signature"][0]["kid"] == kid
 
     vsig_ok, vsig_note = verify_envelope_signature(signed_env, pub)
@@ -98,7 +99,7 @@ def test_hostile_command_generator_and_full_gate_integration(tmp_path: Path) -> 
     s1 = next(s for s in receipt.stages if s.name == "manifest_provenance")
     assert s1.metrics["bounded_embodiment_version"] == bounded_embodiment.__version__
     assert "envelope_kid" in s1.metrics
-    assert "ed25519-jcs-verified" in s1.metrics["envelope_signature"]
+    assert "pqc-hybrid-v1 (ML-DSA-65 + Ed25519) jcs-verified" in s1.metrics["envelope_signature"]
     exported_env = json.loads((tmp_path / ".robot-gate/envelope.json").read_text(encoding="utf-8"))
     assert exported_env["envelope_version"] == "0.2"
     assert exported_env["signature"][0]["kid"] == s1.metrics["envelope_kid"]

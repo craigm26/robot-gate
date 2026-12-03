@@ -322,7 +322,7 @@ def test_bob_real_test_suite_dry_run_measured_stage2_sensor_fabric_and_zero_writ
 
     # Ed25519 signature verification & ISO 13850 boundary & 0 private keys
     receipt = json.loads((out_dir / "bob-ev03-hardware-receipt.json").read_text(encoding="utf-8"))
-    pub_path = ws_dir / "keys" / "ed25519_public.pem"
+    pub_path = ws_dir / "keys" / "robot_gate.pub.json"
     sig_ok, sig_note = verify_envelope_signature(receipt, pub_path)
     assert sig_ok is True, sig_note
     assert receipt["live_hardware_verified"] is False
@@ -462,7 +462,7 @@ def test_bob_real_test_suite_simulated_live_bounded_motion_zero_delta_hostile_an
         assert entry["serial_write_packets_delta"] == 0
         assert entry["max_abs_delta_steps"] == 0
 
-    pub_path = ws_dir / "keys" / "ed25519_public.pem"
+    pub_path = ws_dir / "keys" / "robot_gate.pub.json"
     sig_ok, sig_note = verify_envelope_signature(receipt, pub_path)
     assert sig_ok is True, sig_note
     _assert_exported_bundle_has_zero_private_keys(out_dir)

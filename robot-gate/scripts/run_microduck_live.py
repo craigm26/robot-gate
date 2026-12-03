@@ -11,7 +11,7 @@ Safety Architecture & Hard Interlocks:
       3. Every candidate frontier swept path passes Rust `graft-core` `check_swept_path_fast`
          (strictly rejecting any trajectory crossing stairwell/drop-off keep-outs), AND
       4. The operator confirms interactive per-waypoint `[y/N]` human approval before every step.
-  - Generates a signed Ed25519 `ROBOT.md` v1.1 manifest for MicroDuck (mobile biped bounds,
+  - Generates a pqc-hybrid-v1 signed (ML-DSA-65 + Ed25519) `ROBOT.md` v1.1 manifest for MicroDuck (mobile biped bounds,
     stairwell drop-off keep-out, and onboard camera mount) and exports an RFC 8785 SHA-256
     hash-chained dual-recording session bundle (`simulation` or `physical_hardware`).
   - Software gates and receipts are NEVER a safety-rated ISO 13850 emergency stop.
@@ -168,7 +168,7 @@ def write_and_sign_microduck_manifest(
     *,
     kid: str = "microduck-open-duck-mini-v1",
 ) -> tuple[Path, Path, Path, str]:
-    """Generate, Ed25519-sign, and verify `ROBOT.md` v1.1 for MicroDuck."""
+    """Generate, sign (pqc-hybrid-v1), and verify `ROBOT.md` v1.1 for MicroDuck."""
     out_dir.mkdir(parents=True, exist_ok=True)
     keys_dir = out_dir / "keys"
     priv_path = keys_dir / f"{kid}.private.pem"
@@ -427,7 +427,7 @@ def run_microduck_live(
     print(f"GRAFT ROBOTICS · Pollen Robotics MicroDuck Mapper [{mode.upper()} · {trust_tier}]")
     print("=" * 78)
     print(f"Provenance: {resolved_provenance.upper()} | Rust Core: active={rust_kernel_active()} ({graft_core_version() or 'fallback'})")
-    print(f"ROBOT.md  : {manifest_path} (v1.1 Ed25519 {sig_check.kid} valid={sig_check.valid})")
+    print(f"ROBOT.md  : {manifest_path} (v1.1 {sig_check.profile} {sig_check.kid} valid={sig_check.valid})")
     print(
         f"Health    : ALLOW | batt={battery_v:.2f}V (>= {DEFAULT_MIN_BATTERY_V:.1f}V) | "
         f"IMU=({imu_roll_deg:+.1f}deg, {imu_pitch_deg:+.1f}deg) | cam_age={camera_age_s:.2f}s"

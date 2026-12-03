@@ -55,6 +55,7 @@ from .bounded_bridge import (
     verify_envelope_signature,
 )
 from .fingerprint import compute_fingerprint
+from .gate import resolve_key_file as _rkf
 from .gate import (
     GateConfig,
     GateReceipt,
@@ -1565,7 +1566,7 @@ class RobotGateRuntime:
     def _load_startup_trusted_peers(self, audit_path: Path) -> dict[str, TrustedPeer]:
         """Load and validate trusted peers from ROBOT.md frontmatter + `.robot-gate/trusted_peers.json`.
 
-        Strictly fail-closed: every entry's Ed25519 public key and fields are validated;
+        Strictly fail-closed: every entry's public key and fields are validated;
         malformed entries are never registered and are audited as `interop.peer.load_denied`.
         """
         peers: dict[str, TrustedPeer] = {}
@@ -1608,7 +1609,7 @@ class RobotGateRuntime:
         trusted_peers = self._load_startup_trusted_peers(audit_path)
         priv_candidate: Path | None = None
         if self.config.private_key_path:
-            candidate = self.root / self.config.private_key_path
+            candidate = _rkf(self.root / self.config.private_key_path)
             if candidate.is_file():
                 priv_candidate = candidate
         if priv_candidate is not None:
@@ -1894,7 +1895,7 @@ class RobotGateRuntime:
             "art_3_16_resign_warning": (
                 "EU Machinery Regulation (EU) 2023/1230 Art. 3(16): Registering, swapping, or "
                 "recalibrating a sensor may constitute a substantial modification. Review the "
-                "proposed ROBOT.md sensors: stanza and re-sign ROBOT.md with an Ed25519 key "
+                "proposed ROBOT.md sensors: stanza and re-sign ROBOT.md (ML-DSA-65 + Ed25519) "
                 "before arming actuators."
             ),
             "iso_13850_safety_boundary": SENSOR_FABRIC_ISO_13850_BOUNDARY,
@@ -2125,7 +2126,7 @@ class RobotGateRuntime:
         if not manifest_path.exists():
             return False, f"ROBOT.md not found at {manifest_path}"
 
-        pub_path = (self.root / self.config.public_key_path) if self.config.public_key_path else None
+        pub_path = _rkf(self.root / self.config.public_key_path) if self.config.public_key_path else None
         if self.config.require_signed_manifest:
             if pub_path is None or not pub_path.exists():
                 return False, f"public key required for signed ROBOT.md verification ({pub_path})"
@@ -2187,7 +2188,7 @@ class RobotGateRuntime:
         except Exception as exc:
             return False, f"gate_receipt.json unreadable: {exc}", None
 
-        pub_path = (self.root / self.config.public_key_path) if self.config.public_key_path else None
+        pub_path = _rkf(self.root / self.config.public_key_path) if self.config.public_key_path else None
         if pub_path is not None and not self.config.require_signed_manifest and not pub_path.exists():
             pub_path = None
         sig_ok, sig_msg = verify_receipt_signature(receipt, pub_path)
@@ -3205,7 +3206,7 @@ class RobotGateRuntime:
 
             keyring = None
             if self.config.public_key_path:
-                pub_path = self.root / self.config.public_key_path
+                pub_path = _rkf(self.root / self.config.public_key_path)
                 if pub_path.exists():
                     try:
                         keyring = keyring_from_public_pem(pub_path)

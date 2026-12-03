@@ -1,0 +1,50 @@
+{
+  "schema": "graft.cell_passport/0.1",
+  "passport_id": "gcp-sample-0001",
+  "issued_at_utc": "2026-11-27T12:00:00Z",
+  "cell": {
+    "organization": "Sample machine shop (not a real customer)",
+    "embodiment": "so-arm101",
+    "robot_md_sha256": "sha256:d4971b7fa063d2208848692c5b8d8821fd4c826a0fbf12f8a378b2424b402f77",
+    "trust_level": "L0_OBSERVE",
+    "stage2_measured": false,
+    "sensor_fabric_manifest_sha256": null
+  },
+  "integrator": {
+    "partner_org": "Sample integrator (not a real company)",
+    "partner_id": null,
+    "commissioning_engineer": "Sample engineer",
+    "commissioning_date": "2026-11-27"
+  },
+  "lineage": {
+    "retention_years": 10,
+    "sequence_number": 1,
+    "supersedes_passport_sha256": null,
+    "chain_root_sha256": null
+  },
+  "verification": {
+    "offline_cli": "uvx robot-gate compliance-pack --verify graft-compliance-pack.zip",
+    "offline_web_verifier": "https://graftrobotics.ai/compliance/#verify",
+    "zero_upload_required": true
+  },
+  "safety_boundary": {
+    "software_pl_sil_credit": 0,
+    "replaces_iso_13850_estop": false,
+    "standards": [
+      "ISO 13850",
+      "ISO 13849-1:2023",
+      "ANSI/A3 R15.06-2025",
+      "ISO 12100"
+    ],
+    "statement": "robot-gate and robot-md-gateway provide a deterministic, default-deny software enforcement gateway, pre-flight regression gate, and offline-verifiable audit layer. They are NOT a safety-rated emergency stop (ISO 13850) and never replace certified hardwired power cutoffs or ISO 13849-1 safety relays."
+  },
+  "passport_sha256": "sha256:fb0a81251f7f5e94fc5f1054bcb0bf05d11c45d04b78d9322a6248dd9068335b",
+  "signature": [
+    {
+      "alg": "pqc-hybrid-v1",
+      "kid": "p_I1qRKaqH-Od7yNhQVfGAbillZu12QhhJ1BPguWuhg",
+      "pq_kid": "789ad67f",
+      "sig": "pqc-hybrid-v1.HuZ4ICdECyQsAa9sCSQTnJ7pcMqPisWRBGs6zbo1B5_UsHodNNem9NK2Vjv2aR1vANrQ0mhDvlQF0xmBMlQcCw.Uot0XcZ7ScirNb4dE2dtstY9n5HU2bVLt6ne_aOV6VcHx0aY9rufhNyacK1EHko9jsWKeTbArhE1vPp8LSbGIVTaKSYU0Sew9_nizx5HSzmrGjzPQf6Z1rEdXWtYik4V_wtZbGBzFS3HU8HcV2v2eYS26kiU_n5a2u1J1zP7BD94hsYKRN3-SUqAqNQSR-acvZt_q1F2flizPIxtUytQizfP_Lsfm8QAdgIVHItysEKoF4uDj_q7no6GXexmczyCDIsxh5MhWYTH4qZ2AadYwbw2GMRWsrp14axCEkfm-kbWXXEsuy5q8_Y21Kk9z6NhOrgxM0SXczzCQOWLSGPVqj1uCvvyytd-p0xXMtshsZK5Q59AaJZgEGdZu9OAWeJGBAJFDbusHGmwkIA8bgSvejFHnzVy7lgP2YPOyKdN-ZzDkW3I5hMq6ehXEyBw0F6QO-4iCvLb07jlAWRCGml5aJ4vqbIVGX76R2DQEhw_8-Qz8ExKqGbNpHzZ0j4YY_ZtvsoanY5X2JxXmwFcw8tZZ9dZBRrC5fZIlsTdWFAL0Coiglcd9IuV3y-8EXtNKKln7lZc0aCp7FqNSi4I_vm_b5hqcliEh2rHoZWuY-E4HgsJpm3DoiLlU9cHHg3M2CobuXzeI9cPKdMnzsfvBqxV6aIXhMbiavFEtjexov6McE5WA_N6aJrOWAXXmmCYU-mf8tggphdXOQecLz46wCUX4APbTICgW5fhlK-3YRFIKshGKg3pmNWP1gUT_0a-0scMn2PgT3wL2NGO6mufunsl16TyovbRMZpq5HcxY_wXKgguNRHq5eNNaRCnSIKrArfX61sSFFLny8tHIyKYZbCAAQF7GhAnaZaK7vSut8VAhaegSjS_v4xrYpSN_1Oj6A9mEDOD6Rrbm5FwjbKqmxPy70RTsCrbbAgo6A7UEaRRXybpJXV64Z3BF3Hh-VV6iwdSS8csoo-rUa88yLcU-ZNTo7TcOefxMmkAp5-460wcEI_h11pHqOaSxFTp8iAVHXxv_QDR0iGKFUM2-uQP_DzhE25ZsOMscYX3h5cqLZdfbkcpsBeje1MUnv9mYv21Skk2fkgDaHV_7Q-lheYh6rQ3xrqDX_vXpYULie_gB_B7naqBhcLLHA69SsqtxBGw8VoggTxzwqj21PUP7KKaj6y8Ix5z1-1NsNQOkhSRbmsWlm4_7ebHR7rnJq4e30cE8TUfQmY4YSbMT4KB4WkyOYHsf49IeoQMpX0nnyUjw1EnnrTyRhzwydN1j2hg0eiQhj6GVxtjkhLpneYkZ0DK6U9EBqBp_Y6vFa_PAWtx9k_emScY9XtRiSXMngAG6ez0aMmvROvOGY3F-FGzBQpTu-FfLYmbctcysRQgABfhW_f3hRmmHhobz0K8MT1Byn_mkSk4Ss8g1oAVs43JW4YyQBP9r4sTOPbwP-PZm6issSSGSl0IjhuB_RqXm8WTKKJPhC4zBJ4W1KHWPGhViLjrYwXFUywt2qY8hoOrR2wV1CFeM0NUj4pVN65gAdrpAQ32rhus7WjwU_OINJ7fyqzEOdr_A69nqIpliorgV2fJD5s8v0WHZ1vpinOJn5hMY3nvxVtBB_ilV6Now2MlrVcuoly2ya03RlO2VR3umZzys1o0lUHD0e-YjxQ71cIgdoMmEnYx1G6Tiz1f3OxLpkT-yVRIWsoS4yOdin1fOE5w3klXDN6lMr_leyvFsldDMwD1P_nM5tH6v1h41HWSMIE4wAp1zOsuCksVCs9DBncXUfXKQo024bKTDl8RC-VD72ZHltH7jzCXaGZodnfi_uXO-owYUw_pKRaxDIpWYEQKN0EQ-rDSAcnYtTidcAd7mbbwyAuB8Ij5xW-uNaVyVtJtP6jqNi9ZZzY5tZbuPa27ftkftd8H6NqkYbOw1ualFmFkuE8w2F6c1yBROATdaXKCiwmwZpOl18xweDNTb5Z_1OjzOofT8y5Hva1eHsrHpKVDKTX2Hd9QgolbxFGZ-qMZaMxvbAQ1CXhKwvgx3QAJD29yRaeVWtU5Xwpm7PmNC2smavi-YOr3-yvAgUoPfS4N4Y7C79DvHE2hvBUjyrGppUOgl9x3OMAZnnZcYZb4iKU1PrjCyhefAJqfkCTOb9AOCY3Pjq2zvmM7Bz-LTWMIP8Vd-McoIekcZdD0YsyBQ8qRf81ND2FQbvmojseq_7GypeO84L5_EgtJAhwpM1qe3J3RkS8GR1hG-Pm7WTuGeXfVUZou8uBtdxI4Tn-dVFtlAExSoGOHXuYnwjTnnlJ19m_swhz9-5xw9VHSLjAIK230w_XOVnHR1ecBEr8v59MH2-qBpU-0BX0Znbv2plwLrxMdHY70L5B5_qmFIqbzc_O8sFtGdkMxyMDvq4_xo5Hb4wWt2-uuCuU4_CCvBrKzYpOKc5UV4LhG8uotjFfJBODUjvahw2FWP1a40NqDVHffV6Neuq4PBC750lp3Es14PC6Ua3HZkRkaiP8gr6qbK7a4Dez6rBYrJ1O2JftO8Q75e3Hm36Zjauix8yBj9oma9mo2LclXR9FhpRz5C_Jn6yKxih4GnrzeDWJoLhWJoAHYx1JqSvnRHZvolmnGCF_bWe4yv5AbCdZSjmod8PCLgOwijKP5iojIcyAvQs-y8uRC8FYSJq_eOWF4Rd8Pa-d4DYRvV2TYjZM1GdZe0VZZlUlD5OUgNDzfdXhzgz9Qeg_CoZZKM15eb7tn1nnEBcJWUrwFa9WyQno1QdT09bqDMLo-FVA_asul8O6elaw0qwZofGllZ2Tny-cUEgnKOZsiAe4Ry1sRC2JrmArny8AvTCl3MU5NS9KRX6b60uAFny-aE9L8tuEp5NZYWRQZ3gbclf4o5v-UUji-M5vIu5XrR9HjZeQWc52WdELBA7B1lzGsGXFLDpevHnvnS6mAwMbtVuXOClJ6vsISfaDwDilyBDFPkdRjkPjQSTKEWqHzL-Rarw6_BePic429MJO9ZPAajLdyZT-RtpCr5EnpMoWUP3yISGb9BCJnH27a-Lj0Lanby7qDuz2AZeDRjn9Ee6q9RK37ZKcrZ2a7kALaQCtHA1UoSlcIpPJeUNP56BppIxTBTdeBrhJ2U1l93dGQyZ6W1jWwjwDTysk33lQBB8z0uV-TJo5Az46ZTlKErPK7iiMYTz-qH51A4B1p53dklCIqsM_ZsIctfDxlYSM9Mpq_hLaVwRyF0zwVLv7JiV52cFftfzEuB4OIRo2bUB8AsK32pxvrKzH34ybIxXcMZU3U_AiF_T98qZm8Od9oKN5Rz_jT2uvZrzc3Zl-6RdiZyRWUL73Yrz-WMaA9ta_iggZXBThOdoCDMhPl1P9vB02w7csI0xqhP93ln99pvuMHAQ7NBtgqGhaaVT5Em8y0m1-YvjHfVbDjgPGZpZm-Gu5-L9oLbhhlHzJuN3DAy0UVtEv4q6frtJMLJ226U8pVREubsF2ZOs8uj7-sVtIzkMqdI3RwiKJP6XCHXyDURV60EnKERkQNPPewP_0iBobqbvv4iiNnRd_yCutP9hZsYCwzmiMC0r7kI9Pz6dxSVJSAHdE2XVXdrEacXgtp6MFtqRMN4w9BqMj_CSn2pU6FGoSU9JMxEyzBW_Xq_T-oa15A7CDXEH4YDzMX0-e0zwG-r97tMez8MqPQVjMlbe3o58ljqzu7EL8rLDQria-E8jkSlGDZhZt61yRqIeVBebVZP9K-KfAY69382z5vo3YP8LABsQRBxMHbn5KdgM0LpfGIUdsvDuXAym3MJIoO5SR3Iv0bzNgwvw2i1YTxpe1UhvtKbLEpJuUJuY1l82fi5vlvfNOqd0qeAfgVh_X7L1P4_0NbXejmeb_5KbB6SqX6RhLUbkOCCYG7f_m6KamUT-0WWzxpLJlfKtjwO-Do_HLWn5QPW_jUck5UQ0bzARsr1xnUzE6OsfwkPMG5oOrs8lo_f435GIywctefWlTCG-J8w3d0mqZWxr0WzsWq4vJAy_S75nS_O-m0aa54MXvinY1qRSefDYnNuwA_OtTt0MX52qS7tOcJNrW523jjVfgtGU8djI6TJ8yzsmwNK5IWK85cB2DLbboG4vkxyWG5FZdz8L90KBy9NzBAianN2Q4WXcduEnr8_q2y06KhYYyF8IFiXDV0cJ5dkeiDQ3sHSfbSaaucyLmABiCERQAffoItqZ6u4506va4A5zfHeI3IXXgjOflh8K03xfjjYHmbLUpmGB5OGKeqeGY9QlE0mTz4jJckGf1XjzPBpj4IRYD6SWiemX1K3I63E4JogYtfrGvV2L0rdQFO5Ws_creX5nDUbzS1g1TjRCEP80dCHQa5JXSK21aAdmyWxqk6R0hleoS29v0bKnDc_ztJXKS_4xpkn7nmMUNJVmVtdpkIE1NkwcfX_gAAAAAAAAAAAAAAAAAACQ4UGSEp"
+    }
+  ]
+}

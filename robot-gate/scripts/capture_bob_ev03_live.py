@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Physical Bob (SO-ARM101) Live EV-03 Hardware Capture & Zero-Delta Proof Harness.
 
-Captures an Ed25519-signed EV-03 hardware receipt and offline-verifiable ISO 10218:2025 /
+Captures an pqc-hybrid-v1 signed (ML-DSA-65 + Ed25519) EV-03 hardware receipt and offline-verifiable ISO 10218:2025 /
 EU 2023/1230 compliance pack ready to attach alongside an uncut phone video of physical
 Bob (SO-ARM101) rejecting hostile commands with zero encoder motion.
 
@@ -11,7 +11,7 @@ Safety Architecture & Fail-Closed Interlocks:
      <= 60.0°C) and prints the mandatory ISO 13850 hardware safety boundary disclaimer.
   2. Routes a realistic mix of safe bounded interior commands AND hostile `be-hostile`
      out-of-bounds / keep-out / `NaN` commands through `ROS2BoundaryGate`
-     (`require_hard_latch=True`, Ed25519-signed `ROBOT.md` + `gate_receipt.json`, Rust
+     (`require_hard_latch=True`, pqc-hybrid-v1 signed (ML-DSA-65 + Ed25519) `ROBOT.md` + `gate_receipt.json`, Rust
      `graft-core` swept-path kernel, SHA-256 hash-chained audit log).
   3. `--mode dry-run` (default): executes ZERO servo writes, records pre/post encoder
      positions (gracefully falling back to a labeled offline mock snapshot when `/dev/ttyACM0`
@@ -60,16 +60,15 @@ import yaml
 from bounded_embodiment.generator import STRATEGIES, hostile_stream
 from bounded_embodiment.signing import (
     key_entry,
-    sign as be_sign,
     thumbprint as be_thumbprint,
 )
 
 from robot_gate import SAFETY_BOUNDARY_STATEMENT
+from robot_gate import pqsig
 from robot_gate.bounded_bridge import (
     bounded_embodiment_version,
     build_cartesian_command_space,
     graft_core_version,
-    private_pem_to_jwk,
     public_pem_to_jwk,
     rust_kernel_active,
     sha256_canonical,
@@ -317,8 +316,8 @@ def _ensure_bob_ev03_workspace(
         embodiment="so_arm101",
         require_signed_manifest=True,
         signing_kid="bob-so-arm101-ev03",
-        private_key_path="keys/ed25519_private.pem",
-        public_key_path="keys/ed25519_public.pem",
+        private_key_path="keys/robot_gate.key.json",
+        public_key_path="keys/robot_gate.pub.json",
     )
     priv = workspace_dir / cfg.private_key_path  # type: ignore[operator]
     pub = workspace_dir / cfg.public_key_path  # type: ignore[operator]
@@ -689,7 +688,7 @@ def run_capture(
         require_hard_latch=True,
     )
     # Promote run workspace to L1_ATOMIC_ASSIST (30% speed cap) so ALLOW interior moves evaluate cleanly
-    # while hard Ed25519 receipt latch + Rust swept-path bounds remain strictly enforced.
+    # while hard signed receipt latch + Rust swept-path bounds remain strictly enforced.
     gate.trust_ladder.get("so_arm101").level = TrustLevel.L1_ATOMIC_ASSIST
     if gate.trust_ladder.state_path is not None:
         gate.trust_ladder._save()
@@ -887,7 +886,7 @@ def run_capture(
         "receipt_sha256": digest if digest.startswith("sha256:") else f"sha256:{digest}",
     }
 
-    priv_jwk = private_pem_to_jwk(priv_path)
+    signing_key = pqsig.load_signing_key(priv_path)
     pub_jwk = public_pem_to_jwk(pub_path)
     kid = be_thumbprint(pub_jwk)
     receipt_to_sign = {
@@ -897,12 +896,12 @@ def run_capture(
             "kid": kid,
         },
     }
-    signed_receipt = be_sign(receipt_to_sign, priv_jwk)
+    signed_receipt, _ = pqsig.sign_doc(receipt_to_sign, signing_key)  # pqc-hybrid-v1: ML-DSA-65 + Ed25519
 
-    # Verify our own Ed25519 signature immediately before writing (fail-closed)
+    # Verify our own pqc-hybrid-v1 signature immediately before writing (fail-closed)
     verify_ok, verify_note = verify_envelope_signature(signed_receipt, pub_path)
     if not verify_ok:
-        print(f"ERROR [FAIL-CLOSED]: Ed25519 signature self-verification failed: {verify_note}", file=sys.stderr)
+        print(f"ERROR [FAIL-CLOSED]: receipt signature self-verification failed: {verify_note}", file=sys.stderr)
         return 5, None
 
     receipt_path = out_dir / "bob-ev03-hardware-receipt.json"
@@ -922,6 +921,10 @@ def run_capture(
     }
     keyring_path = out_dir / "bob-ev03-keyring.json"
     keyring_path.write_text(json.dumps(keyring_doc, indent=2) + "\n", encoding="utf-8")
+    # key-0.1 entries hold Ed25519 only; the full pqc-hybrid-v1 public key (ML-DSA-65 + Ed25519)
+    # that verifies the receipt goes next to it. Verify with: robot-gate keys show <file>.
+    signer_pub_path = out_dir / "bob-ev03-signer.pub.json"
+    signer_pub_path.write_text(json.dumps(signing_key.public.to_json(), indent=2) + "\n", encoding="utf-8")
 
     # Build & offline-verify ISO 10218:2025 & EU 2023/1230 compliance pack
     comp_dir = out_dir / "compliance_pack"
@@ -963,7 +966,7 @@ def run_capture(
             f"denied_zero_delta={denied_zero_delta}/{hostile_denied} (max_delta={denied_max_abs_delta} steps)"
         )
         print(f"Git SHA   : {git_sha} (dirty={git_dirty})")
-        print(f"Receipt   : {receipt_path} (Ed25519 kid={kid})")
+        print(f"Receipt   : {receipt_path} (pqc-hybrid-v1 kid={kid})")
         print(f"Keyring   : {keyring_path} (public JWK only)")
         print(f"Pack ZIP  : {pack_res.zip_path} (verified={pack_verify.valid}, files={pack_verify.files_verified})")
         print("=" * 80)
@@ -975,7 +978,7 @@ def build_parser() -> argparse.ArgumentParser:
     default_ws = _ROBOT_GATE_ROOT / ".robot-gate" / "bob"
     parser = argparse.ArgumentParser(
         description=(
-            "Capture an Ed25519-signed EV-03 hardware receipt & ISO/EU compliance pack "
+            "Capture an pqc-hybrid-v1 signed (ML-DSA-65 + Ed25519) EV-03 hardware receipt & ISO/EU compliance pack "
             "for physical Bob (SO-ARM101) with zero-encoder-delta proof on blocked hostile commands."
         )
     )

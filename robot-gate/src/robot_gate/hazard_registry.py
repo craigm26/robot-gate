@@ -6,7 +6,7 @@ Implements the Graft Robotics Hazard & Boundary Signature Registry (`graft.hazar
      local/fleet overlay file (`.robot-gate/hazard_registry.json`) with ZERO
      silent network calls or telemetry uploads (ITAR / air-gap safe by default).
   2. Deterministic RFC 8785 JCS canonical hashing (`canonical_sha256`) and optional
-     Ed25519 signature generation & fail-closed verification over canonical bytes.
+     pqc-hybrid-v1 (Ed25519 + ML-DSA-65) signing & fail-closed verification over canonical bytes.
   3. Zero-IP / Zero-PII anonymized incident export (`anonymize_incident_to_advisory`)
      that strips customer/org/operator/host/IP/path/SKU/coordinate data, runs a
      fail-closed leakage self-check, and emits an auditable `graft.hazard_advisory_draft/0.1`.
@@ -21,8 +21,6 @@ Mandatory Hardware Safety Boundary:
 
 from __future__ import annotations
 
-import base64
-import binascii
 import json
 import math
 import os
@@ -37,13 +35,8 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-    Ed25519PrivateKey,
-    Ed25519PublicKey,
-)
 
+from . import pqsig
 from .bounded_bridge import canonical_json_bytes, sha256_canonical
 from .gate import GateConfig, GateReceipt
 from .interop import TRUSTED_PEERS_FILENAME, load_trusted_peers_file
@@ -164,18 +157,13 @@ def _pem_to_bytes(key_pem: str | bytes | Path) -> bytes:
     raise TypeError(f"Unsupported PEM key input type: {type(key_pem).__name__}")
 
 
-def _load_ed25519_private_key(private_key_pem: str | bytes | Path) -> Ed25519PrivateKey:
-    priv = serialization.load_pem_private_key(_pem_to_bytes(private_key_pem), password=None)
-    if not isinstance(priv, Ed25519PrivateKey):
-        raise ValueError("Advisory signing key must be Ed25519")
-    return priv
+def _load_signing_key(private_key_pem: str | bytes | Path) -> pqsig.SigningKey:
+    """Signing key from a hybrid JSON key file (path, text or bytes) or a legacy Ed25519 PEM."""
+    return pqsig.load_signing_key(private_key_pem if isinstance(private_key_pem, Path) else _pem_to_bytes(private_key_pem))
 
 
-def _load_ed25519_public_key(public_key_pem: str | bytes | Path) -> Ed25519PublicKey:
-    pub = serialization.load_pem_public_key(_pem_to_bytes(public_key_pem))
-    if not isinstance(pub, Ed25519PublicKey):
-        raise ValueError("Advisory verification key must be Ed25519")
-    return pub
+def _load_public_keys(public_key_pem: str | bytes | Path) -> pqsig.PublicKeys:
+    return pqsig.load_public_keys(public_key_pem if isinstance(public_key_pem, Path) else _pem_to_bytes(public_key_pem))
 
 
 # --------------------------------------------------------------------------- 1. HazardAdvisory Schema
@@ -361,18 +349,20 @@ def sign_advisory(
     key_id: str = "graft-registry-1",
     signed_at_utc: str | None = None,
 ) -> HazardAdvisory:
-    """Sign a `HazardAdvisory` with Ed25519 over RFC 8785 JCS canonical body bytes."""
+    """Sign a `HazardAdvisory` with pqc-hybrid-v1 (Ed25519 + ML-DSA-65) over RFC 8785 JCS canonical
+    body bytes. The signature block keeps its fields; `sig_b64` holds the combined string."""
     kid = str(key_id).strip()
     if not kid:
         raise ValueError("key_id must be non-empty")
-    priv = _load_ed25519_private_key(private_key_pem)
+    key = _load_signing_key(private_key_pem)
     body = advisory.canonical_body()
     raw_bytes = canonical_json_bytes(body)
     digest = _jcs_sha256_hex(body)
-    sig_b64 = base64.b64encode(priv.sign(raw_bytes)).decode("ascii")
+    sig_b64 = key.sign(raw_bytes)
     sig_block = {
-        "alg": "Ed25519",
+        "alg": pqsig.PROFILE_HYBRID,
         "key_id": kid,
+        "pq_kid": key.pq_kid,
         "sig_b64": sig_b64,
         "signed_sha256": digest,
         "signed_at_utc": signed_at_utc or _utc_now_iso(),
@@ -385,8 +375,10 @@ def verify_advisory_signature(
     public_key_pem: str | bytes | Path,
     *,
     expected_key_id: str | None = None,
+    require_pq: bool = False,
 ) -> tuple[bool, str]:
-    """Fail-closed RFC 8785 JCS + Ed25519 verification of a `HazardAdvisory`."""
+    """Fail-closed RFC 8785 JCS verification of a `HazardAdvisory` signature (pqc-hybrid-v1; legacy
+    Ed25519 is classical signature only and is refused for a hybrid key or with `require_pq`)."""
     try:
         adv = advisory if isinstance(advisory, HazardAdvisory) else HazardAdvisory.from_dict(advisory)
     except Exception as exc:
@@ -400,7 +392,8 @@ def verify_advisory_signature(
     if not isinstance(sig, Mapping):
         return False, f"{adv.advisory_id}: missing signature block"
 
-    if str(sig.get("alg", "")).strip() != "Ed25519":
+    alg = str(sig.get("alg", "")).strip()
+    if alg not in {pqsig.PROFILE_HYBRID, *pqsig.LEGACY_ALGS}:
         return False, f"{adv.advisory_id}: unsupported signature alg {sig.get('alg')!r}"
 
     kid = str(sig.get("key_id", "")).strip()
@@ -418,26 +411,26 @@ def verify_advisory_signature(
         return False, f"{adv.advisory_id}: missing signature sig_b64"
 
     try:
-        pub = _load_ed25519_public_key(public_key_pem)
+        pub = _load_public_keys(public_key_pem)
     except Exception as exc:
         return False, f"{adv.advisory_id}: public key unreadable: {exc}"
 
     try:
-        sig_bytes = base64.b64decode(sig_b64, validate=True)
-    except (binascii.Error, ValueError):
-        return False, f"{adv.advisory_id}: malformed base64 signature"
-    if len(sig_bytes) != 64:
-        return False, f"{adv.advisory_id}: invalid Ed25519 signature length ({len(sig_bytes)} bytes)"
-
-    try:
         raw_bytes = canonical_json_bytes(adv.canonical_body())
-        pub.verify(sig_bytes, raw_bytes)
-    except InvalidSignature:
-        return False, f"{adv.advisory_id}: Ed25519 signature invalid (tampering or wrong key)"
     except Exception as exc:
-        return False, f"{adv.advisory_id}: Ed25519 verification error: {exc}"
-
-    return True, f"ok (ed25519-jcs kid={kid})"
+        return False, f"{adv.advisory_id}: canonicalization error: {exc}"
+    pq_kid = sig.get("pq_kid")
+    res = pqsig.verify(
+        pub,
+        raw_bytes,
+        sig_b64.strip(),
+        alg=alg,
+        require_pq=require_pq,
+        pq_kid=pq_kid if isinstance(pq_kid, str) and pq_kid else None,
+    )
+    if not res.ok:
+        return False, f"{adv.advisory_id}: signature rejected: {res.reason}"
+    return True, f"ok ({pqsig.describe(res.profile)} jcs kid={kid})"
 
 
 # --------------------------------------------------------------------------- 2. Bundled Curated Baseline (8 Advisories)
@@ -532,7 +525,7 @@ BUNDLED_ADVISORIES: tuple[HazardAdvisory, ...] = (
         ),
         deny_code="NON_FINITE_COMMAND",
         remediation_summary=(
-            "Sign ROBOT.md with Ed25519 (require_signed_manifest=true) and pass Stage 3 regression_suite "
+            "Sign ROBOT.md (ML-DSA-65 + Ed25519, require_signed_manifest=true) and pass Stage 3 regression_suite "
             "(bounded-embodiment hostile-stream non-finite denial checks) before arming the cell."
         ),
         recommended_rule={
@@ -608,11 +601,11 @@ BUNDLED_ADVISORIES: tuple[HazardAdvisory, ...] = (
         failure_class="unleased_shared_zone_collision",
         trigger_condition=(
             "Cooperating robots enter a shared handoff region without an active monotonic ZoneLease "
-            "(500..5000ms TTL, fail-closed KEEP_OUT) and Ed25519 TrustedPeer verification"
+            "(500..5000ms TTL, fail-closed KEEP_OUT) and signed TrustedPeer verification"
         ),
         deny_code="ERR_ZONE_LEASE_CONFLICT",
         remediation_summary=(
-            "Configure .robot-gate/trusted_peers.json with Ed25519 peer keys and enable interop.require_zone_lease=true "
+            "Configure .robot-gate/trusted_peers.json with peer keys (ML-DSA-65 + Ed25519) and enable interop.require_zone_lease=true "
             "with monotonic zone_lease_ttl_ms in 500..5000ms; pair with ISO 10218-2 safety-rated PLC zone interlocks."
         ),
         recommended_rule={
@@ -718,7 +711,7 @@ class HazardRegistry:
                 if public_key_pem is not None:
                     ok_sig, sig_msg = verify_advisory_signature(adv, public_key_pem)
                     if not ok_sig:
-                        raise ValueError(f"Overlay advisory failed Ed25519 signature check: {sig_msg}")
+                        raise ValueError(f"Overlay advisory failed signature check: {sig_msg}")
                 merged[adv.advisory_id] = adv
             overlay_loaded = True
         elif overlay_path is not None:
@@ -933,7 +926,7 @@ _DENY_CODE_DEFAULTS: dict[str, dict[str, Any]] = {
         "modality": "runtime",
         "severity": "critical",
         "failure_class": "non_finite_vla_command_injection",
-        "remediation": "Require Ed25519-signed ROBOT.md and Stage 3 hostile-stream regression before actuation.",
+        "remediation": "Require a signed ROBOT.md (ML-DSA-65 + Ed25519) and Stage 3 hostile-stream regression before actuation.",
         "recommended_rule": {"target": "ROBOT.md", "gate_patch": {"require_signed_manifest": True}},
     },
     "ERR_SPINDLE_INTERLOCK": {
@@ -960,7 +953,7 @@ _DENY_CODE_DEFAULTS: dict[str, dict[str, Any]] = {
         "modality": "interop",
         "severity": "high",
         "failure_class": "unleased_shared_zone_collision",
-        "remediation": "Configure Ed25519 trusted_peers.json and enforce monotonic ZoneLease TTL (500..5000ms).",
+        "remediation": "Configure trusted_peers.json and enforce monotonic ZoneLease TTL (500..5000ms).",
         "recommended_rule": {"target": ".robot-gate/trusted_peers.json", "interop_patch": {"require_zone_lease": True}},
     },
     "SLIP_RISK": {
@@ -1655,14 +1648,14 @@ def _evaluate_advisory_against_context(
                 deny_code=adv.deny_code,
                 modalities=adv.modalities,
                 status="COVERED",
-                reason="ROBOT.md is Ed25519-signed and Stage 3 regression_suite (hostile non-finite checks) passed",
+                reason="ROBOT.md is signed and Stage 3 regression_suite (hostile non-finite checks) passed",
                 remediation_action="None required.",
                 recommended_rule=adv.recommended_rule,
                 canonical_sha256=adv.canonical_sha256,
             )
         gaps = []
         if not signed_manifest:
-            gaps.append("ROBOT.md lacks Ed25519 signature")
+            gaps.append("ROBOT.md lacks a valid signature")
         if not reg_passed:
             gaps.append("Stage 3 regression_suite / manifest_provenance receipt not passing")
         return AdvisoryAuditFinding(
@@ -1673,7 +1666,7 @@ def _evaluate_advisory_against_context(
             modalities=adv.modalities,
             status="EXPOSED",
             reason="; ".join(gaps),
-            remediation_action="Sign ROBOT.md with Ed25519 (`robot-gate init --sign`) and run `robot-gate check --dir .`.",
+            remediation_action="Sign ROBOT.md (`robot-gate init --sign`, ML-DSA-65 + Ed25519) and run `robot-gate check --dir .`.",
             recommended_rule=adv.recommended_rule,
             canonical_sha256=adv.canonical_sha256,
         )
@@ -1769,7 +1762,7 @@ def _evaluate_advisory_against_context(
                 modalities=adv.modalities,
                 status="COVERED",
                 reason=(
-                    f"{len(ctx.trusted_peers)} active Ed25519 trusted peer(s) configured with monotonic ZoneLease guard"
+                    f"{len(ctx.trusted_peers)} active signed trusted peer(s) configured with monotonic ZoneLease guard"
                 ),
                 remediation_action="None required (pair with ISO 10218-2 safety-rated PLC zone interlock).",
                 recommended_rule=adv.recommended_rule,
@@ -1777,7 +1770,7 @@ def _evaluate_advisory_against_context(
             )
         gaps = []
         if not ctx.trusted_peers:
-            gaps.append("no active non-revoked Ed25519 peers in .robot-gate/trusted_peers.json")
+            gaps.append("no active non-revoked peers in .robot-gate/trusted_peers.json")
         if not (lease_req or ttl_ok):
             gaps.append("interop.require_zone_lease=true / zone_lease_ttl_ms (500..5000ms) missing in ROBOT.md")
         return AdvisoryAuditFinding(
@@ -2064,7 +2057,7 @@ def sync_registry_from_url(
     """Explicit opt-in fetch of `graft.hazard_registry/0.1` with fail-closed integrity checks.
 
     NEVER called automatically — robot-gate remains 100% air-gap safe by default.
-    Validates every advisory's RFC 8785 JCS `canonical_sha256` (and Ed25519 signature if
+    Validates every advisory's RFC 8785 JCS `canonical_sha256` (and signature, pqc-hybrid-v1 or legacy Ed25519, if
     `verify_key_path` is provided) before atomically writing `.robot-gate/hazard_registry.json`.
     """
     clean_url = _validate_http_url(url)
@@ -2123,7 +2116,7 @@ def sync_registry_from_url(
         if verify_key_pem is not None:
             ok_sig, sig_msg = verify_advisory_signature(adv, verify_key_pem)
             if not ok_sig:
-                raise ValueError(f"Remote advisory failed Ed25519 signature verification: {sig_msg}")
+                raise ValueError(f"Remote advisory failed signature verification: {sig_msg}")
         validated.append(adv)
 
     # Verify manifest digest when full unfiltered registry manifest hash is provided

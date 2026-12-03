@@ -8,10 +8,10 @@ specialist:
   - Plain-English `?` contextual help at every interactive prompt (what it is, what to
     check in the shop, and the safe default)
   - Strictly read-only optional `--probe-hardware` via `device_discovery.py` (NEVER moves)
-  - Generates an Ed25519-signed `ROBOT.md` v1.1 (with 6-family Hand HAL & Envelope 0.2
+  - Generates a signed `ROBOT.md` v1.1 (ML-DSA-65 + Ed25519) (with 6-family Hand HAL & Envelope 0.2
     keep-outs, always starting in `L0_OBSERVE`), `llm-coach-prompt.md`,
     `cell-quickstart.txt`, `gate.yaml`, `envelope.json`, and `hardware_profile.json`
-  - Runs an automatic offline `L0 OBSERVE` self-test (Ed25519 signature check, Hand HAL
+  - Runs an automatic offline `L0 OBSERVE` self-test (signature check, Hand HAL
     physics check, 1 in-bounds ALLOW, 1 keep-out DENY, and RFC 8785 JCS SHA-256 summary)
 
 Safety framing: `robot-gate` is a deterministic, default-deny software pre-flight and
@@ -1145,7 +1145,7 @@ def gather_onboard_config(
         )
         exclusion_boxes[0]["name"] = _sanitize_robot_name(primary_ko_name, str(exclusion_boxes[0]["name"]))
         signing_kid = _ask_text(
-            "Ed25519 manifest signing key ID (kid)",
+            "Manifest signing key ID (kid)",
             default=signing_kid,
             help_info=PromptHelp(
                 explanation="Identifier recorded in the `<!-- ROBOT-MD-SIG kid=... -->` cryptographic signature footer.",
@@ -1465,13 +1465,13 @@ and operator-approved; any fault, drift, or manifest tamper auto-demotes.
 --------------------------------------------------------------------------------
 4. FILES IN THIS CELL FOLDER
 --------------------------------------------------------------------------------
-  - ROBOT.md                         Ed25519-signed v1.1 manifest (bounds + Hand HAL)
+  - ROBOT.md                         signed v1.1 manifest (bounds + Hand HAL)
   - gate.yaml                        Deterministic 4-stage gate config
   - envelope.json                    Signed bounded-embodiment Envelope 0.2
   - hardware_profile.json            Baseline actuator telemetry profile
   - llm-coach-prompt.md              Copy-paste photo coaching prompt for your AI
   - cell-quickstart.txt              This 1-page shop operator guide
-{ros2_files_lines}  - .robot-gate/keys/                Local Ed25519 signing keypair
+{ros2_files_lines}  - .robot-gate/keys/                Local signing key (ML-DSA-65 + Ed25519)
   - .robot-gate/trust_ladder.json    Hash-chained Trust Ladder state (starts L0_OBSERVE)
   - .robot-gate/onboard_selftest.json Offline L0 verification receipt & SHA-256 hashes
 ================================================================================
@@ -1492,7 +1492,7 @@ def run_offline_l0_selftest(
     manifest_path = out_dir / gate_cfg.manifest_path
     pub_key_path = out_dir / str(gate_cfg.public_key_path)
 
-    # 1. Verify Ed25519 signature on ROBOT.md v1.1
+    # 1. Verify the signature on ROBOT.md v1.1
     sig_res = verify_manifest_signature(manifest_path, pub_key_path, expected_kid=cfg.signing_kid)
 
     # 2. Load manifest + verify Hand HAL config via mechanics.py
@@ -1623,7 +1623,7 @@ def execute_onboard(
         probe_path.parent.mkdir(parents=True, exist_ok=True)
         probe_path.write_text(json.dumps(probe_result, indent=2) + "\n", encoding="utf-8")
 
-    # 2. Write ROBOT.md v1.1 + Ed25519 keypair + signature + gate.yaml
+    # 2. Write ROBOT.md v1.1 + signing key + signature + gate.yaml
     manifest_path = root / "ROBOT.md"
     manifest_path.write_text(render_robot_md_v1_1(cfg), encoding="utf-8")
 
@@ -1766,7 +1766,7 @@ def format_onboard_summary(result: dict[str, Any]) -> str:
     artifact_lines = [
         "",
         "  Generated Cell Artifacts:",
-        f"    - ROBOT.md            (v1.1 Ed25519 signed, sha256={st['file_sha256']['ROBOT.md'][:16]}...)",
+        f"    - ROBOT.md            (v1.1 signed, sha256={st['file_sha256']['ROBOT.md'][:16]}...)",
         f"    - llm-coach-prompt.md (photo coach prompt,  sha256={st['file_sha256']['llm-coach-prompt.md'][:16]}...)",
         f"    - cell-quickstart.txt (1-page shop guide,   sha256={st['file_sha256']['cell-quickstart.txt'][:16]}...)",
         f"    - envelope.json       (Envelope 0.2 signed, sha256={st['file_sha256']['envelope.json'][:16]}...)",
@@ -1784,7 +1784,7 @@ def format_onboard_summary(result: dict[str, Any]) -> str:
         [
             "",
             f"  Offline L0 OBSERVE Self-Test: {'PASS' if st['passed'] else 'FAIL'}",
-            f"    [{'PASS' if checks['ed25519_signature']['passed'] else 'FAIL'}] Ed25519 signature : kid={checks['ed25519_signature']['kid']} ({checks['ed25519_signature']['verified_via']})",
+            f"    [{'PASS' if checks['ed25519_signature']['passed'] else 'FAIL'}] Signature : kid={checks['ed25519_signature']['kid']} ({checks['ed25519_signature']['verified_via']})",
             f"    [{'PASS' if checks['envelope_0_2']['passed'] else 'FAIL'}] Envelope 0.2      : {checks['envelope_0_2']['note']}",
             f"    [{'PASS' if checks['hand_hal_mechanics']['passed'] else 'FAIL'}] Hand HAL ({checks['hand_hal_mechanics']['family']}) : {checks['hand_hal_mechanics']['decision']} ({checks['hand_hal_mechanics']['verdict_sha256'][:23]}...)",
             f"    [{'PASS' if checks['in_bounds_move']['passed'] else 'FAIL'}] In-bounds move    : {checks['in_bounds_move']['decision']} @ {checks['in_bounds_move']['target_xyz_m']} (h={checks['in_bounds_move']['h_margin_m']}m)",

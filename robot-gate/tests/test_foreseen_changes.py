@@ -343,7 +343,7 @@ def test_status_and_reject(tmp_path: Path) -> None:
     d["embodiments"][EMB]["max_contact_force_n"] = 25.0
     _write(tmp_path, cfg, d)
     rec = _record(tmp_path)
-    assert rec["verdict"] == "inside" and rec["changes"] == []
+    assert rec["verdict"] == "inside" and rec["changes"] == [], rec["changes"]
     assert "back to the state of accepted record #1" in rec["verdict_note"]
     assert ch.status(tmp_path, cfg)["ok_to_run"] is True
     assert ch.verify_change_log(tmp_path, tmp_path / ".robot-gate/keys/robot_gate.pub.pem").valid

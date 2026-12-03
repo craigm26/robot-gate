@@ -4,7 +4,7 @@ This repository provides the Graft Robotics Workbench MCP Apps server (`scripts/
 
 ## 1. Hard Safety Boundary (0 PL/SIL Credit)
 
-- Every software check in Graft Robotics (swept-path and whole-arm link collision checks, Ed25519 signatures on `ROBOT.md`, `gate.yaml` bounds, gateway bearer tokens, PreToolUse hooks, and `software_hold`) provides **0 PL/SIL** functional-safety credit.
+- Every software check in Graft Robotics (swept-path and whole-arm link collision checks, ML-DSA-65 + Ed25519 signatures on `ROBOT.md`, `gate.yaml` bounds, gateway bearer tokens, PreToolUse hooks, and `software_hold`) provides **0 PL/SIL** functional-safety credit.
 - Software checks never replace a dedicated hardware safety controller, physical safeguarding, an integrator risk assessment, or a hardwired, immediately reachable **ISO 13850 Emergency Stop (E-stop)**.
 - Records and evidence bundles state verifiable facts only; manufacturers and integrators make all conformity and modification determinations.
 
@@ -18,7 +18,7 @@ This repository provides the Graft Robotics Workbench MCP Apps server (`scripts/
 
 Follow this exact sequence for every motion request:
 
-1. Call `get_cell_status` to check active trust tier, `ROBOT.md` Ed25519 signature validity, Stage 1-4 receipt latch, SPOC status, active faults (`.robot-gate/fault.json`), and `software_hold`.
+1. Call `get_cell_status` to check active trust tier, `ROBOT.md` signature validity (pqc-hybrid-v1: ML-DSA-65 + Ed25519), Stage 1-4 receipt latch, SPOC status, active faults (`.robot-gate/fault.json`), and `software_hold`.
 2. Call `propose_motion` (`pose`, `target_m`, `steps`, or `demoMove`) to run the deterministic 5-stage swept-path and whole-arm link clearance check (`TCP`, `WRIST`, `FOREARM`, `UPPER_ARM`) and render the inline Motion Approval MCP App card.
 3. Summarize the verdict, minimum clearance (mm), and any colliding link or suggested `safeZLiftM` in 2-4 concise plain-English lines. On `DENY`, stop immediately and propose a collision-free revision; never bypass the gate.
 4. Only when the plan is `ALLOW`, trust tier is `L1_ATOMIC` or higher, live motors are armed, and the operator explicitly confirms workspace clearance and hardwired **ISO 13850 E-stop** readiness, call `execute_verified_motion` with the exact `planHash`, `humanConfirmed: true`, and `estopVerified: true`.
@@ -31,7 +31,7 @@ Follow this exact sequence for every motion request:
 
 ## 5. Cryptographic `ROBOT.md` Integrity & Audit Ledger
 
-- Never hand-edit `ROBOT.md` or `envelope.json` without immediately re-signing with Ed25519.
+- Never hand-edit `ROBOT.md` or `envelope.json` without immediately re-signing it (pqc-hybrid-v1: ML-DSA-65 + Ed25519).
 - Prefer `open_workbench(tab="bounds")` for workspace and keep-out edits: it computes Tighten vs Widen diffs, auto-demotes to `L0_OBSERVE` on widen, and re-signs `ROBOT.md` and `envelope.json` automatically.
 - After any approved CLI edit to `ROBOT.md`, immediately run `robot-gate sign` (or `uvx --from "robot-gate>=0.5.1" robot-gate sign`). Treat missing, malformed, or invalid signatures as a hard blocker to actuation.
 - Signed receipts live at `.robot-gate/gate_receipt.json` and the tamper-evident SHA-256 hash-chained audit ledger lives at `.robot-gate/audit_log.jsonl`.
@@ -50,7 +50,7 @@ The bundled `graft-robotics` MCP server (`scripts/workbench-mcp.mjs`, advertisin
 
 ## 7. Open-Source Spec Core & Strictly Opt-In Ecosystem Layers
 
-- **Offline Spec Core (Always Active):** `bounded-embodiment` (Envelope 0.2 `graft.envelope/0.2` + RFC 8785 JCS + Ed25519), `ROBOT.md/1.1`, `graft-core`, and `graft-verify` run locally with offline Ed25519 keys by default and zero outbound network calls.
+- **Offline Spec Core (Always Active):** `bounded-embodiment` (Envelope 0.2 `graft.envelope/0.2` + RFC 8785 JCS + ML-DSA-65 + Ed25519), `ROBOT.md/1.1`, `graft-core`, and `graft-verify` run locally with offline hybrid keys (ML-DSA-65 + Ed25519) by default and zero outbound network calls.
 - **Strictly Opt-In Rule:** Higher-level integrations (`robot-md-gateway`, `robot-md`, `RCAN`, `RRF`, `castor-hal`) default to `enabled: false` in `gate.yaml` and are **strictly opt-in**. Never auto-install, force, or assume these optional layers during cell scaffolding, CLI setup, or SSH fleet provisioning unless the operator explicitly opts in (`robot-gate[gateway]`, `robot-gate[robot-md]`, `robot-gate[rcan]`, `robot-gate[hal]`, `robot-gate[stack]`, or `robot-gate init --with-gateway / --with-robot-md / --with-rcan / --rrf-url / --with-hal`).
 - Inspect active stack status offline with `robot-gate stack --dir . --json`. See [docs/OPEN_SOURCE_STACK.md](docs/OPEN_SOURCE_STACK.md).
 

@@ -197,7 +197,7 @@ def test_advisory_ed25519_signing_verification_and_tamper_fail_closed() -> None:
     adv = BUNDLED_ADVISORIES[0]
     signed = sign_advisory(adv, priv_pem, key_id="graft-reg-test-1")
     assert signed.signature is not None
-    assert signed.signature["alg"] == "Ed25519"
+    assert signed.signature["alg"] == "pqc-hybrid-v1"
     assert signed.signature["key_id"] == "graft-reg-test-1"
     assert signed.signature["signed_sha256"] == signed.canonical_sha256
 
@@ -207,7 +207,7 @@ def test_advisory_ed25519_signing_verification_and_tamper_fail_closed() -> None:
     # Wrong public key fails closed
     ok_wrong_key, msg_wrong = verify_advisory_signature(signed, wrong_pub_pem)
     assert ok_wrong_key is False
-    assert "invalid" in msg_wrong.lower()
+    assert "rejected" in msg_wrong.lower() or "invalid" in msg_wrong.lower()
 
     # Wrong expected_key_id fails closed
     ok_kid, msg_kid = verify_advisory_signature(signed, pub_pem, expected_key_id="other-kid")
@@ -565,7 +565,7 @@ def test_signed_overlay_verification_and_multi_robot_exposure(tmp_path: Path) ->
     # Verified overlay loads cleanly with right key and fails closed with wrong key
     reg = HazardRegistry.load(tmp_path, public_key_pem=pub_pem)
     assert reg.get("FLEET-ADV-2026-0200") is not None
-    with pytest.raises(ValueError, match="Ed25519 signature"):
+    with pytest.raises(ValueError, match="signature"):
         HazardRegistry.load(tmp_path, public_key_pem=wrong_pub)
 
     # Multi-robot handoff zone without trusted_peers.json marks GRAFT-ADV-2026-0007 as EXPOSED

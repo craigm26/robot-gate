@@ -17,7 +17,7 @@ Arguments passed by operator: `$ARGUMENTS`
 ## Steps
 
 1. **Read current cell status**:
-   - Call `get_cell_status` to confirm the active cell directory, Ed25519 `ROBOT.md` signature status, SHA-256 audit chain integrity, Stage 1-4 receipt latch, and SPOC authority state.
+   - Call `get_cell_status` to confirm the active cell directory, `ROBOT.md` signature status (ML-DSA-65 + Ed25519), SHA-256 audit chain integrity, Stage 1-4 receipt latch, and SPOC authority state.
 2. **Dispatch the requested check or export**:
    - Default or `summary`: call `run_compliance_check(check="summary")` across `boundary`, `change_status`, `spoc_status`, `cra_hardening`, `verify_audit`, `registry_check`, and `passport_verify`.
    - Individual check (`boundary`, `change_status`, `spoc_status`, `cra_hardening`, `verify_audit`, `registry_check`, `passport_verify`, `sensor_fabric`, `interop_lease`): call `run_compliance_check(check=...)`.

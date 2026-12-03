@@ -1,10 +1,10 @@
 [package]
 name = "graft-verify"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Offline verifier for Graft Robotics cell passports, change-record chains, the public passport log and RCAN §5.8 signer key files. One implementation, no network, no Python."
-rust-version = "1.75"
+rust-version = "1.87"
 
 [lib]
 name = "graft_verify"
@@ -20,6 +20,7 @@ sha2 = "0.10"
 base64 = "0.22"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 ryu-js = "1"
+ml-dsa = { version = "0.1.2", default-features = false }
 
 [profile.release]
 opt-level = "z"

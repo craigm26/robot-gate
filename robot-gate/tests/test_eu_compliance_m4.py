@@ -147,7 +147,8 @@ def test_per_approver_ed25519_signing_and_pseudonymized_role_token(tmp_path: Pat
     assert rec5["decision"]["signed_with"] == "cell+approver"
     assert rec5["foreseen_changes_sha256"] is not None
     assert len(rec5["signature"]) == 2
-    assert rec5["signature"][0]["alg"] == "ed25519"
+    assert rec5["signature"][0]["alg"] == "pqc-hybrid-v1"
+    assert rec5["signature"][1]["alg"] == "pqc-hybrid-v1"
     assert rec5["signature"][1]["role"] == "approver"
     assert rec5["signature"][1]["approver_id"] == "role:cell_tech_shift_a"
     assert rec5["signature"][1]["kid"] == "role:cell_tech_shift_a"
@@ -164,7 +165,7 @@ def test_per_approver_ed25519_signing_and_pseudonymized_role_token(tmp_path: Pat
 
     # Fails closed when require_approver_keys=True and approver key missing
     missing_res = ch.verify_change_log(tmp_path, cell_pub, require_approver_keys=True)
-    assert not missing_res.valid and "approver Ed25519 public key missing" in (missing_res.error or "")
+    assert not missing_res.valid and "approver public key missing" in (missing_res.error or "")
 
     # Fails closed when verified against a different approver key
     wrong_priv, wrong_pub = tmp_path / "wrong.key.pem", tmp_path / "wrong.pub.pem"
@@ -175,7 +176,7 @@ def test_per_approver_ed25519_signing_and_pseudonymized_role_token(tmp_path: Pat
         approver_public_keys={"role:cell_tech_shift_a": wrong_pub},
         require_approver_keys=True,
     )
-    assert not bad_res.valid and "approver signature does not match" in (bad_res.error or "")
+    assert not bad_res.valid and "approver signature" in (bad_res.error or "")
 
     # CLI verify with --approver-pubkey passes
     assert cli_main(["change", "verify", "--dir", str(tmp_path), "--approver-pubkey", str(approver_pub)]) == 0
@@ -489,7 +490,7 @@ def test_tampered_change_record_in_compliance_pack_zip_fails_even_if_manifest_re
     ver = verify_compliance_pack(tampered_zip)
     assert not ver.valid
     assert ver.change_chain_verified is False
-    assert any("Ed25519 signature invalid" in e for e in ver.errors)
+    assert any("signature rejected" in e for e in ver.errors)
 
 
 # ---------------------------------------------------------------- hardware safety boundary schema & CLI

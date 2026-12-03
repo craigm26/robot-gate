@@ -1,7 +1,7 @@
 {
   "name": "graft-robotics",
   "version": "0.6.1",
-  "description": "Visual robot workbench, deterministic swept-path pre-flight collision checks, Ed25519-signed ROBOT.md cells, and offline compliance tooling starting in read-only L0_OBSERVE mode (0 PL/SIL; pair with a hardwired ISO 13850 E-stop).",
+  "description": "Visual robot workbench, deterministic swept-path pre-flight collision checks, ROBOT.md cells signed with ML-DSA-65 and Ed25519, and offline compliance tooling starting in read-only L0_OBSERVE mode (0 PL/SIL; pair with a hardwired ISO 13850 E-stop).",
   "author": {
     "name": "Graft Robotics",
     "url": "https://graftrobotics.ai"

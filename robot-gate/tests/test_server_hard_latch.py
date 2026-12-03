@@ -586,14 +586,13 @@ def test_p0_3_loopback_clear_token_audit_and_stage2_not_measured_arm_refusal(
             st["metrics"]["measured"] = False
     rec_dict["passed"] = False
     rec_dict["sim_only_passed"] = True
-    # Re-sign receipt cleanly using workspace Ed25519 private key
+    # Re-sign receipt cleanly using the workspace's pqc-hybrid-v1 key
+    from robot_gate import pqsig
     from robot_gate.gate import _canonical_receipt_bytes
-    from cryptography.hazmat.primitives import serialization
-    import base64
 
-    priv_key = serialization.load_pem_private_key((tmp_path / cfg.private_key_path).read_bytes(), password=None)
-    body_for_sig = {k: v for k, v in rec_dict.items() if k != "signature_b64"}
-    rec_dict["signature_b64"] = base64.b64encode(priv_key.sign(_canonical_receipt_bytes(body_for_sig))).decode("ascii")
+    priv_key = pqsig.load_signing_key(tmp_path / cfg.private_key_path)
+    body_for_sig = {k: v for k, v in rec_dict.items() if k not in ("signature_b64", "signature_pq_kid")}
+    rec_dict["signature_b64"] = priv_key.sign(_canonical_receipt_bytes(body_for_sig))
     rec_path.write_text(_json.dumps(rec_dict, indent=2) + "\n", encoding="utf-8")
 
     # Monkeypatch StageReport / GateReceipt load compatibility if gate.py hasn't added `status` field yet

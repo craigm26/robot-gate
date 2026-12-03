@@ -235,7 +235,7 @@ function checkProtectedManifestEdit(args) {
     if (PROTECTED_MANIFEST_BASENAMES.has(base.toLowerCase())) {
       return (
         `Confirm direct edit to ${base} (${rawPath}). ` +
-        `Modifying ${base} directly invalidates its Ed25519 signature and locks out robot motion until re-signed. ` +
+        `Modifying ${base} directly invalidates its signature (ML-DSA-65 + Ed25519) and locks out robot motion until re-signed. ` +
         'Prefer the Workbench Bounds editor via open_workbench(tab="bounds"), or re-sign immediately with `robot-gate sign` after saving. ' +
         'Software checks provide 0 PL/SIL safety credit and never replace a hardwired ISO 13850 E-stop.'
       );
@@ -374,7 +374,7 @@ function checkRunCommandViolation(cmd) {
   const includesResignRe = /\brobot-gate\s+sign\b|\bscaffold_robot_cell\b|\bcell-scaffolder\.mjs\b/i;
   if (modifiesRobotMdRe.test(cmd) && !includesResignRe.test(cmd)) {
     return (
-      'Paused: editing ROBOT.md directly without re-signing breaks its Ed25519 signature and locks out motion. ' +
+      'Paused: editing ROBOT.md directly without re-signing breaks its signature (ML-DSA-65 + Ed25519) and locks out motion. ' +
       'Safe next step: update bounds in the Workbench via open_workbench(tab="bounds"), or run `robot-gate sign` right after your edit.'
     );
   }

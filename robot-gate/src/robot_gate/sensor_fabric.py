@@ -1052,7 +1052,7 @@ def propose_robot_md_stanza(spec: SensorSpec | Mapping[str, Any]) -> str:
     lines = [
         "# EU Machinery Regulation (EU) 2023/1230 Art. 3(16) Notice:",
         "# Adding, swapping, or recalibrating a sensor may constitute a substantial modification.",
-        "# Operator MUST review this stanza and re-sign ROBOT.md with an Ed25519 key before arming actuators.",
+        "# Operator MUST review this stanza and re-sign ROBOT.md (ML-DSA-65 + Ed25519) before arming actuators.",
         "sensors:",
         f"  - sensor_id: {_yaml_scalar(s.sensor_id)}",
         f"    modality: {_yaml_scalar(s.modality)}",
@@ -1407,7 +1407,7 @@ class SensorFabric:
 
     @staticmethod
     def propose_robot_md_stanza(spec: SensorSpec | Mapping[str, Any]) -> str:
-        """Emit a `ROBOT.md` `sensors:` YAML stanza with Art. 3(16) Ed25519 re-sign reminder."""
+        """Emit a `ROBOT.md` `sensors:` YAML stanza with Art. 3(16) re-sign reminder."""
         return propose_robot_md_stanza(spec)
 
 

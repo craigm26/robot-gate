@@ -1,6 +1,6 @@
 # Graft Robotics for Claude Code & Claude Desktop (Anthropic)
 
-Connect Anthropic Claude Code and Claude Desktop to the Graft Robotics Workbench MCP Apps server (`scripts/workbench-mcp.mjs`) for deterministic swept-path and whole-arm pre-flight collision checks, Ed25519-signed `ROBOT.md` cells, and offline compliance tooling.
+Connect Anthropic Claude Code and Claude Desktop to the Graft Robotics Workbench MCP Apps server (`scripts/workbench-mcp.mjs`) for deterministic swept-path and whole-arm pre-flight collision checks, `ROBOT.md` cells signed with ML-DSA-65 and Ed25519, and offline compliance tooling.
 
 > **Safety Boundary (0 PL/SIL):** Every session and newly scaffolded cell starts in read-only **`L0_OBSERVE`** mode (motors locked). All software checks, hooks, signatures, and `software_hold` carry **0 PL/SIL** functional-safety credit and never replace a dedicated hardware safety controller, physical guarding, or a hardwired **ISO 13850** Emergency Stop (E-stop) within reach.
 
@@ -26,7 +26,7 @@ Run these two commands in Claude Code:
 
 | Command | Purpose |
 | --- | --- |
-| `/graft-robotics:setup-cell` | Scan local USB arms/cameras and scaffold an Ed25519-signed `L0_OBSERVE` cell |
+| `/graft-robotics:setup-cell` | Scan local USB arms/cameras and scaffold a signed `L0_OBSERVE` cell (ML-DSA-65 + Ed25519) |
 | `/graft-robotics:preflight` | Run a 5-stage swept-path and whole-arm link collision preview (`propose_motion`) |
 | `/graft-robotics:diagnose` | Strictly read-only `L0_OBSERVE` hardware, bridge, signature, and fault check |
 | `/graft-robotics:compliance` | Run ISO 10218:2025, Annex M 29-region contact, SPOC, CRA, and EU 2023/1230 checks/exports |
@@ -126,7 +126,7 @@ You can also set `"GRAFT_WORKSPACE_DIR": "/ABSOLUTE/PATH/TO/YOUR/ROBOT-CELL"` in
 | --- | --- | --- |
 | `ui://graft-robotics/workbench.html` | `open_workbench`, `open_charter_viewer` | Swept-path 2D XY/XZ cockpit, whole-arm link collision overlay, bounds editor with Tighten/Widen auto-re-signing, signed `ROBOT.md` charter viewer, audit ledger, Bench hardware/camera monitor, a chat panel (`workbench_say`) and camera scene marks (`get_scene_marks`, `annotate_scene`; information only) |
 | `ui://graft-robotics/motion-approval.html` | `propose_motion` | Inline 5-stage pre-flight Motion Approval card with clearance margins (mm), colliding link highlight, `planHash`, and `L0_OBSERVE` / live arming indicators |
-| `ui://graft-robotics/cell-scaffolder.html` | `scaffold_robot_cell` | Interactive preset selector across 28 robot, cobot, CNC, mobile, humanoid, and agricultural embodiments with one-click Ed25519 signing |
+| `ui://graft-robotics/cell-scaffolder.html` | `scaffold_robot_cell` | Interactive preset selector across 28 robot, cobot, CNC, mobile, humanoid, and agricultural embodiments with one-click signing (ML-DSA-65 + Ed25519) |
 
 Try these first prompts in Claude Code or Claude Desktop (zero hardware required; starts safely in read-only `L0_OBSERVE` mode):
 

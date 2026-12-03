@@ -7,14 +7,14 @@
     "url": "https://graftrobotics.ai"
   },
   "metadata": {
-    "description": "Graft Robotics plugin marketplace for deterministic pre-flight motion checks, Ed25519-signed ROBOT.md cells, interactive MCP Apps Workbench UI, and offline compliance bundles (0 PL/SIL; hardwired ISO 13850 E-stop required).",
+    "description": "Graft Robotics plugin marketplace for deterministic pre-flight motion checks, ROBOT.md cells signed with ML-DSA-65 and Ed25519, interactive MCP Apps Workbench UI, and offline compliance bundles (0 PL/SIL; hardwired ISO 13850 E-stop required).",
     "version": "0.6.1"
   },
   "plugins": [
     {
       "name": "graft-robotics",
       "source": "./",
-      "description": "Visual robot workbench, deterministic swept-path pre-flight collision checks, Ed25519-signed ROBOT.md cells, and offline compliance tooling starting in read-only L0_OBSERVE mode (0 PL/SIL; hardwired ISO 13850 E-stop required).",
+      "description": "Visual robot workbench, deterministic swept-path pre-flight collision checks, ROBOT.md cells signed with ML-DSA-65 and Ed25519, and offline compliance tooling starting in read-only L0_OBSERVE mode (0 PL/SIL; hardwired ISO 13850 E-stop required).",
       "version": "0.6.1",
       "author": {
         "name": "Graft Robotics",

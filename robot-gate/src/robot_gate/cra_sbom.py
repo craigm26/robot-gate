@@ -32,6 +32,7 @@ from .bounded_bridge import bounded_embodiment_version, graft_core_version, rust
 from .changes import load_foreseen
 from .constants import DEFAULT_CONSOLE_PORT
 from .gate import GateConfig
+from .gate import resolve_key_file as _rkf
 from .manifest import verify_manifest_signature
 
 CRA_VENDOR_NAME = "Craig Merry, sole proprietor, Carmichael, California (Graft Robotics)"
@@ -387,13 +388,15 @@ def _contains_priv_marker(path: Path) -> bool:
     for marker in _PRIVATE_KEY_MARKERS:
         if marker in raw:
             return True
-    if b'"kty"' in raw and b'"Ed25519"' in raw and b'"d"' in raw:
+    if (b'"kty"' in raw and b'"d"' in raw) or b'"sec"' in raw or b'"seed"' in raw:
         try:
             doc = json.loads(raw.decode("utf-8"))
-            if isinstance(doc, dict) and doc.get("kty") == "OKP" and doc.get("d"):
-                return True
         except Exception:
-            pass
+            return False
+        from .pqsig import looks_like_private_key_json
+
+        if looks_like_private_key_json(doc):
+            return True
     return False
 
 
@@ -411,7 +414,7 @@ def run_cra_hardening_check(
 
     # 1. Signed ROBOT.md manifest
     manifest_path = root / cfg.manifest_path
-    pub_path = (root / cfg.public_key_path) if cfg.public_key_path else None
+    pub_path = _rkf(root / cfg.public_key_path) if cfg.public_key_path else None
     if not manifest_path.is_file():
         checks.append(
             HardeningCheckItem(
@@ -430,7 +433,7 @@ def run_cra_hardening_check(
                     id="signed_manifest",
                     clause="ISO 10218-1:2025 Cl. 5.1.16 / 10218-2 Cl. 5.2.16",
                     status="PASS",
-                    summary=f"ROBOT.md Ed25519 signature verified (kid={sig_res.kid})",
+                    summary=f"ROBOT.md signature verified ({sig_res.profile}, kid={sig_res.kid})",
                 )
             )
         else:
@@ -440,7 +443,7 @@ def run_cra_hardening_check(
                     clause="ISO 10218-1:2025 Cl. 5.1.16 / 10218-2 Cl. 5.2.16",
                     status="FAIL",
                     summary=f"ROBOT.md signature not verified: {sig_res.reason}",
-                    remediation="Run `robot-gate sign --dir .` with your Ed25519 key.",
+                    remediation="Run `robot-gate sign --dir .` with your signing key (ML-DSA-65 + Ed25519).",
                 )
             )
 
@@ -452,7 +455,7 @@ def run_cra_hardening_check(
                 id="signed_foreseen_changes",
                 clause="EU 2023/1230 Art. 3(16) / ISO 10218-2 Cl. 5.2.16",
                 status="PASS",
-                summary=f"foreseen_changes.yaml Ed25519 signature valid (declared_by={fs_res.declared_by})",
+                summary=f"foreseen_changes.yaml signature valid (declared_by={fs_res.declared_by})",
             )
         )
     elif fs_res.status == "absent":
@@ -478,14 +481,14 @@ def run_cra_hardening_check(
 
     # 3. Private key file permissions (mode 0600 or 0400, no group/other bits)
     env_key = (os.environ.get("GRAFT_SIGNING_KEY_PATH") or "").strip()
-    priv_path = Path(env_key).expanduser().resolve() if env_key else ((root / cfg.private_key_path) if cfg.private_key_path else None)
+    priv_path = Path(env_key).expanduser().resolve() if env_key else (_rkf(root / cfg.private_key_path) if cfg.private_key_path else None)
     if priv_path is None or not priv_path.is_file():
         checks.append(
             HardeningCheckItem(
                 id="private_key_permissions",
                 clause="ISO 10218-1:2025 Cl. 5.1.16 / CRA Annex I Part I",
                 status="WARN",
-                summary="No local Ed25519 private key file found (acceptable when signing offline or via external custody)",
+                summary="No local private key file found (acceptable when signing offline or via external custody)",
             )
         )
     else:
