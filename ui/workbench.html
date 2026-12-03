@@ -1475,6 +1475,44 @@
     object-fit: contain;
   }
 
+  .cam-depth-img {
+    position: absolute;
+    inset: 0;
+    opacity: 0.55;
+    pointer-events: none;
+  }
+
+  .cam-source-tag {
+    position: absolute;
+    right: 7px;
+    top: 7px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: var(--bg-chrome);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+    font-size: 10px;
+    pointer-events: none;
+  }
+
+  .cam-source-tag.is-oak {
+    color: var(--c-l0);
+  }
+
+  .cam-mark-depth {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 10.5px;
+    color: var(--text-secondary);
+  }
+
+  .cam-mark-depth.none {
+    color: var(--text-muted);
+    font-style: italic;
+  }
+
   .cam-mark-canvas {
     position: absolute;
     inset: 0;
@@ -3261,7 +3299,7 @@
                   <rect x="1.8" y="4" width="8.8" height="8" rx="1.6" stroke="currentColor" stroke-width="1.35"/>
                   <path d="M10.6 6.4L14.2 4.6V11.4L10.6 9.6V6.4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
                 </svg>
-                <span class="card-title">USB Camera</span>
+                <span class="card-title" id="camCardTitle">Camera</span>
                 <span class="cam-status-inline" id="camDeviceBadge">· Offline</span>
               </div>
               <div style="display:flex;align-items:center;gap:5px;flex-wrap:nowrap">
@@ -3286,8 +3324,10 @@
             </div>
             <div class="card-body cam-body" style="padding:8px 10px 10px">
               <div class="cam-viewport" id="camViewport">
-                <img class="cam-img" id="camFeedImg" alt="Live USB camera frame" style="display:none">
+                <img class="cam-img" id="camFeedImg" alt="Live camera frame" style="display:none">
+                <img class="cam-img cam-depth-img" id="camDepthImg" alt="" aria-hidden="true" style="display:none">
                 <canvas class="cam-mark-canvas" id="camMarkCanvas" aria-label="Scene marks over the camera image"></canvas>
+                <div class="cam-source-tag mono" id="camSourceTag" style="display:none"></div>
                 <div class="cam-frozen-tag mono" id="camFrozenTag" style="display:none">Frozen</div>
                 <div class="cam-meta mono" id="camMetaBadge" style="display:none"></div>
               </div>
@@ -3298,11 +3338,13 @@
                   <button type="button" class="view-seg" data-mark-kind="point">Point</button>
                 </div>
                 <button type="button" class="btn btn-sm" id="btnMarkFreeze" aria-pressed="false" title="Pause live updates while you mark">Freeze</button>
+                <button type="button" class="btn btn-sm" id="btnDepthOverlay" aria-pressed="false" disabled title="Blend the OAK-D Lite depth picture over the camera image (blue near, red far, black = no depth)">Depth</button>
                 <button type="button" class="btn btn-sm" id="btnMarkClear" title="Remove all marks and saved frames">Clear</button>
                 <span class="spacer"></span>
                 <button type="button" class="btn btn-sm btn-accent" id="btnMarkAsk" title="Send the marks to the chat and ask the model about them">Ask about marks</button>
               </div>
               <div class="cam-mark-hint" id="camMarkHint">Marks tell the model what things are. They are information only: they never move the arm or change the trust tier.</div>
+              <div class="cam-mark-hint" id="camDepthHint" style="display:none">Distances come from the OAK-D Lite's passive stereo: estimates for information only. They never become gate bounds.</div>
               <div class="cam-mark-form" id="camMarkForm" role="group" aria-label="Describe this mark">
                 <div class="row">
                   <input type="text" class="wb-input" id="markLabelInput" maxlength="80" placeholder="Label (required), e.g. red cup" aria-label="Mark label">
@@ -4629,9 +4671,15 @@
       dataUri: null,
       bytes: 0,
       source: "offline",
+      cameraSource: null,
+      depthVisUri: null,
+      snapshot: null,
+      capturedAt: null,
+      depthValidPct: null,
       fetchedAt: null,
       live: false,
-      busy: false
+      busy: false,
+      showDepth: false
     },
     overheadUnderlay: false,
     cameraCalibration: null,
@@ -6851,12 +6899,41 @@
 
     if (camCard) camCard.classList.toggle("is-offline", !hasValidFrame);
 
+    const shownSource = sceneShownSource();
+    const isOak = shownSource === "oakd-lite";
     if (badge) {
       badge.textContent = hasValidFrame
-        ? ("· " + (state.camera.device || state.bridge.cameraDevice || "/dev/video0"))
+        ? ("· " + (isOak ? "OAK-D Lite" : (state.camera.device || state.bridge.cameraDevice || "/dev/video0")))
         : "· Offline";
       badge.style.color = hasValidFrame ? "var(--c-allow)" : "";
     }
+    const srcTag = document.getElementById("camSourceTag");
+    if (srcTag) {
+      srcTag.style.display = hasValidFrame ? "block" : "none";
+      srcTag.textContent = isOak ? "OAK-D Lite colour" : "USB webcam";
+      srcTag.classList.toggle("is-oak", isOak);
+    }
+    const depthUri = sceneShownDepthUri();
+    const depthImg = document.getElementById("camDepthImg");
+    const depthBtn = document.getElementById("btnDepthOverlay");
+    if (depthBtn) {
+      depthBtn.disabled = !depthUri;
+      depthBtn.classList.toggle("btn-accent", Boolean(depthUri && state.camera.showDepth));
+      depthBtn.setAttribute("aria-pressed", depthUri && state.camera.showDepth ? "true" : "false");
+      depthBtn.title = depthUri
+        ? "Blend the OAK-D Lite depth picture over the camera image (blue near, red far, black = no depth)"
+        : "Depth overlay needs the OAK-D Lite depth sidecar (sidecars/oakd-depth, :8787)";
+    }
+    if (depthImg) {
+      if (hasValidFrame && depthUri && state.camera.showDepth) {
+        if (depthImg.src !== depthUri) depthImg.src = depthUri;
+        depthImg.style.display = "block";
+      } else {
+        depthImg.style.display = "none";
+      }
+    }
+    const depthHint = document.getElementById("camDepthHint");
+    if (depthHint) depthHint.style.display = isOak ? "block" : "none";
 
     if (hasValidFrame) {
       if (img) {
@@ -6866,7 +6943,8 @@
       if (meta) {
         const kb = state.camera.bytes ? (Math.round(state.camera.bytes / 102.4) / 10 + " KB") : "frame";
         const tStr = state.camera.fetchedAt ? String(state.camera.fetchedAt).slice(11, 19) : "";
-        meta.textContent = (state.camera.source || "v4l2") + " · " + kb + (tStr ? (" · " + tStr) : "");
+        const validStr = isOak && state.camera.depthValidPct !== null && !scene.frozen ? (" · depth " + Math.round(state.camera.depthValidPct) + "% valid") : "";
+        meta.textContent = (isOak ? "oakd-lite" : (state.camera.source || "v4l2")) + " · " + kb + validStr + (tStr ? (" · " + tStr) : "");
         meta.style.display = "block";
       }
     } else {
@@ -7826,6 +7904,11 @@
         state.camera.dataUri = res.dataUri;
         state.camera.bytes = Number(res.bytes || 0);
         state.camera.source = res.source || "v4l2";
+        state.camera.cameraSource = res.cameraSource || (res.source === "oakd-lite" ? "oakd-lite" : "usb-webcam");
+        state.camera.depthVisUri = typeof res.depthVisUri === "string" && res.depthVisUri.startsWith("data:image/") ? res.depthVisUri : null;
+        state.camera.snapshot = res.snapshot || null;
+        state.camera.capturedAt = res.capturedAt || null;
+        state.camera.depthValidPct = Number.isFinite(Number(res.depthValidPct)) ? Number(res.depthValidPct) : null;
         state.camera.fetchedAt = res.fetchedAt || new Date().toISOString();
         if (camOverlayImg.src !== res.dataUri) {
           camOverlayReady = false;
@@ -7838,6 +7921,9 @@
       state.camera.connected = false;
       state.camera.device = (res && res.device) || null;
       state.camera.source = (res && res.source) || "offline";
+      state.camera.cameraSource = null;
+      state.camera.depthVisUri = null;
+      state.camera.snapshot = null;
       state.camera.fetchedAt = (res && res.fetchedAt) || new Date().toISOString();
       if (state.camera.live) {
         stopCameraFeed("Camera offline: live feed paused");
@@ -7878,6 +7964,9 @@
     frozenUri: null,
     frozenAt: null,
     frozenDevice: null,
+    frozenSource: null,
+    frozenSnapshot: null,
+    frozenDepthUri: null,
     annotatedUri: null,
     savedFrameKey: null,
     marks: [],
@@ -7911,6 +8000,31 @@
     if (scene.frozen && scene.frozenUri) return scene.frozenUri;
     const ok = state.camera.connected && typeof state.camera.dataUri === "string" && state.camera.dataUri.startsWith("data:image/");
     return ok ? state.camera.dataUri : null;
+  }
+
+  function sceneShownSource() {
+    if (scene.frozen && scene.frozenUri) return scene.frozenSource;
+    return state.camera.connected ? state.camera.cameraSource : null;
+  }
+
+  /** Depth picture that belongs to the shown frame (the frozen one while frozen). */
+  function sceneShownDepthUri() {
+    if (scene.frozen && scene.frozenUri) return scene.frozenDepthUri;
+    return state.camera.connected && state.camera.cameraSource === "oakd-lite" ? state.camera.depthVisUri : null;
+  }
+
+  /** "0.52 m · 11 x 7 cm", or "no depth" plus the reason, or "" when depth does not apply. */
+  function markDepthText(m, withReason) {
+    const d = m && m.depth;
+    if (!d) return "";
+    if (d.median_m === null || d.median_m === undefined) {
+      return withReason && d.reason ? ("no depth: " + d.reason) : "no depth";
+    }
+    let t = Number(d.median_m).toFixed(2) + " m";
+    if (Array.isArray(d.size_m) && d.size_m.length === 2) {
+      t += " · " + Math.round(d.size_m[0] * 100) + " x " + Math.round(d.size_m[1] * 100) + " cm";
+    }
+    return t;
   }
 
   /** Displayed image rectangle inside the viewport, honoring object-fit contain/cover. */
@@ -7962,7 +8076,8 @@
         ctx.fill();
       }
       ctx.setLineDash([]);
-      const tag = String(m.label || "") + (m.role ? " · " + m.role : "");
+      const dTxt = markDepthText(m, false);
+      const tag = String(m.label || "") + (m.role ? " · " + m.role : "") + (dTxt ? " · " + dTxt : "");
       const pad = 3 * scale;
       const tw = ctx.measureText(tag).width + pad * 2;
       const th = 15 * scale;
@@ -8074,9 +8189,20 @@
       const meta = document.createElement("span");
       meta.className = "meta mono";
       meta.textContent = m.role + " · " + m.kind + " · " + (m.source === "model" ? "model" : "you") + (m.note ? " · " + m.note : "");
-      txt.title = m.label + " (" + m.role + ")" + (m.note ? ": " + m.note : "");
+      const dTxt = markDepthText(m, true);
+      txt.title = m.label + " (" + m.role + ")" + (m.note ? ": " + m.note : "") + (dTxt ? " | " + dTxt : "");
       txt.appendChild(name);
-      txt.appendChild(meta);
+      if (dTxt) {
+        const dep = document.createElement("span");
+        dep.className = "cam-mark-depth mono" + (m.depth && m.depth.median_m != null ? "" : " none");
+        dep.textContent = m.depth && m.depth.median_m != null
+          ? dTxt + (Number.isFinite(Number(m.depth.valid_pct)) ? " (" + Math.round(m.depth.valid_pct) + "% valid)" : "")
+          : dTxt;
+        txt.appendChild(meta);
+        txt.appendChild(dep);
+      } else {
+        txt.appendChild(meta);
+      }
       const acts = document.createElement("span");
       acts.className = "cam-mark-actions";
       const ed = document.createElement("button");
@@ -8124,12 +8250,22 @@
       }
       scene.frozen = true;
       scene.frozenUri = uri;
-      scene.frozenAt = state.camera.fetchedAt || new Date().toISOString();
+      scene.frozenAt = state.camera.capturedAt || state.camera.fetchedAt || new Date().toISOString();
       scene.frozenDevice = state.camera.device || state.bridge.cameraDevice || null;
+      scene.frozenSource = state.camera.cameraSource || "usb-webcam";
+      scene.frozenSnapshot = scene.frozenSource === "oakd-lite" ? state.camera.snapshot : null;
+      scene.frozenDepthUri = scene.frozenSource === "oakd-lite" ? state.camera.depthVisUri : null;
+      // Keep the depth that matches this frozen picture so marks measure against it.
+      if (scene.frozenSnapshot) {
+        bridge.callTool("app_scene_marks", withWorkspace({ action: "pin", snapshot: scene.frozenSnapshot })).catch(() => {});
+      }
     } else {
       scene.frozen = false;
       scene.frozenUri = null;
       scene.frozenAt = null;
+      scene.frozenSource = null;
+      scene.frozenSnapshot = null;
+      scene.frozenDepthUri = null;
     }
     renderCameraFeed();
     renderScene();
@@ -8185,6 +8321,7 @@
         payload.frameDataUri = await renderSceneJpeg(uri, null);
         payload.frameCapturedAt = scene.frozen ? scene.frozenAt : (state.camera.fetchedAt || new Date().toISOString());
         payload.device = (scene.frozen ? scene.frozenDevice : state.camera.device) || "";
+        Object.assign(payload, frameDepthArgs());
       }
       const res = await bridge.callTool("app_scene_marks", withWorkspace(payload));
       if (res && res.marks) {
@@ -8198,6 +8335,15 @@
     } catch (_e) {
       return false;
     }
+  }
+
+  /** Which camera the frame being saved came from, and its depth snapshot id. */
+  function frameDepthArgs() {
+    const src = scene.frozen ? scene.frozenSource : state.camera.cameraSource;
+    const snap = scene.frozen ? scene.frozenSnapshot : state.camera.snapshot;
+    const out = { frameSource: src === "oakd-lite" ? "oakd-lite" : "usb-webcam" };
+    if (out.frameSource === "oakd-lite" && snap) out.snapshot = snap;
+    return out;
   }
 
   function openMarkForm(pending) {
@@ -8255,6 +8401,7 @@
         payload.frameDataUri = await renderSceneJpeg(frameUri, null);
         payload.frameCapturedAt = scene.frozen ? scene.frozenAt : (state.camera.fetchedAt || new Date().toISOString());
         payload.device = (scene.frozen ? scene.frozenDevice : state.camera.device) || "";
+        Object.assign(payload, frameDepthArgs());
       } catch (_e) {}
     }
     const res = await bridge.callTool("app_scene_marks", withWorkspace(payload));
@@ -8273,7 +8420,9 @@
     renderScene();
     await saveSceneComposite();
     bridge.updateModelContext({ event: "scene_marks_changed", marks: scene.marks, frame: scene.frame });
-    showToast("Mark saved: " + label);
+    const savedMark = res.mark || scene.marks.find((x) => x.label === label);
+    const dt = savedMark ? markDepthText(savedMark, false) : "";
+    showToast("Mark saved: " + label + (dt ? " (" + dt + ")" : ""));
   }
 
   async function deleteMark(id) {
@@ -8311,7 +8460,8 @@
     const geom = m.kind === "box"
       ? ("box x=" + m.x + " y=" + m.y + " w=" + m.w + " h=" + m.h)
       : ("point x=" + m.x + " y=" + m.y);
-    return "- \"" + m.label + "\" (" + m.role + ", " + geom + ", by " + (m.source === "model" ? "model" : "operator") + ")" + (m.note ? " note: " + m.note : "");
+    const dt = markDepthText(m, true);
+    return "- \"" + m.label + "\" (" + m.role + ", " + geom + ", by " + (m.source === "model" ? "model" : "operator") + ")" + (m.note ? " note: " + m.note : "") + (dt ? " [depth estimate: " + dt + "]" : "");
   }
 
   function buildChatSuffix() {
@@ -8515,6 +8665,10 @@
       clearMarks();
     });
     document.getElementById("btnMarkAsk").addEventListener("click", () => askAboutMarks());
+    document.getElementById("btnDepthOverlay").addEventListener("click", () => {
+      state.camera.showDepth = !state.camera.showDepth;
+      renderCameraFeed();
+    });
     document.getElementById("btnMarkCancel").addEventListener("click", () => closeMarkForm());
     document.getElementById("btnMarkSave").addEventListener("click", () => saveMarkFromForm());
     ["markLabelInput", "markNoteInput"].forEach((id) => {

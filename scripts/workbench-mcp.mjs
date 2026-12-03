@@ -65,6 +65,8 @@ import {
 
 import {
   BOB_NAMED_POSES,
+  DEFAULT_DEPTH_URL,
+  createDepthClient,
   createLiveBridge,
 } from "./live-bridge.mjs";
 
@@ -1532,7 +1534,87 @@ function scenePaths(workspaceDir) {
     marks: path.join(dir, "scene_marks.json"),
     frame: path.join(dir, "scene_frame.jpg"),
     marked: path.join(dir, "scene_marked.jpg"),
+    depthVis: path.join(dir, "scene_depth_vis.jpg"),
   };
+}
+
+/* ---------- OAK-D Lite depth for scene marks (passive stereo, information only) ---------- */
+
+const DEPTH_NOTICE =
+  "Depth numbers are passive-stereo estimates from the OAK-D Lite, information only. They never become gate bounds or keep-out zones.";
+
+function depthClientFromEnv() {
+  return createDepthClient({ depthUrl: process.env.GRAFT_DEPTH_URL || DEFAULT_DEPTH_URL });
+}
+
+function sanitizeSnapshotId(v) {
+  return typeof v === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(v) ? v : null;
+}
+
+function round3(n) {
+  return Number.isFinite(Number(n)) ? Math.round(Number(n) * 1000) / 1000 : null;
+}
+
+/**
+ * Measure a normalized mark against the depth that belongs to the marked frame.
+ * frame = { source, snapshot, file } (the saved frame, or the one being saved).
+ * Returns undefined when depth does not apply (the marks sit on a USB webcam frame),
+ * otherwise a depth record; median_m is null with a reason when it cannot be measured.
+ */
+async function measureMarkDepth(mark, frame) {
+  const hasFrame = Boolean(frame && frame.file);
+  const isOak = Boolean(frame && frame.source === "oakd-lite");
+  if (hasFrame && !isOak) return undefined;
+  const client = depthClientFromEnv();
+  const now = new Date().toISOString();
+  const snapshot = isOak ? sanitizeSnapshotId(frame.snapshot) : null;
+  if (!snapshot) {
+    if (isOak) {
+      return { median_m: null, reason: "the saved OAK-D frame has no depth snapshot id", measured_at: now, source: "oakd-lite" };
+    }
+    // No saved frame yet: measure the live depth frame, if the sidecar is up.
+    const h = await client.health();
+    if (!h.ok) return undefined;
+  }
+  const body = { kind: mark.kind, x: mark.x, y: mark.y };
+  if (mark.kind === "box") {
+    body.w = mark.w;
+    body.h = mark.h;
+  }
+  if (snapshot) body.snapshot = snapshot;
+  const res = await client.measure(body);
+  if (!res.ok) {
+    const reason = res.status === 404
+      ? `the depth snapshot for this frame is gone (${res.error}); unfreeze, freeze and mark again`
+      : `depth sidecar unavailable (${res.error})`;
+    return { median_m: null, reason, measured_at: now, source: "oakd-lite", snapshot: snapshot || null };
+  }
+  const depth = {
+    median_m: res.median_m ?? null,
+    valid_pct: res.valid_pct ?? null,
+    center_cam_m: Array.isArray(res.center_cam_m) ? res.center_cam_m.map(round3) : null,
+    size_m: Array.isArray(res.size_m) ? res.size_m.map(round3) : null,
+    spread_m: Array.isArray(res.spread_mm) ? res.spread_mm.map((v) => round3(v / 1000)) : null,
+    measured_at: res.measured_at || now,
+    source: "oakd-lite",
+    snapshot: res.snapshot || snapshot || null,
+    basis: snapshot ? "marked frame" : "live frame",
+    rotation_deg: res.rotation_deg ?? null,
+  };
+  if (depth.median_m === null) depth.reason = res.reason || "not enough valid stereo pixels";
+  return depth;
+}
+
+function formatMarkDepth(d) {
+  if (!d) return "";
+  if (d.median_m === null || d.median_m === undefined) return ` | no depth: ${d.reason || "unknown"}`;
+  let out = ` | depth ~${d.median_m} m (${d.valid_pct}% valid`;
+  if (Array.isArray(d.spread_m)) out += `, p10-p90 ${d.spread_m[0]}-${d.spread_m[1]} m`;
+  out += ")";
+  if (Array.isArray(d.size_m)) out += `, size ~${Math.round(d.size_m[0] * 100)} x ${Math.round(d.size_m[1] * 100)} cm`;
+  if (Array.isArray(d.center_cam_m)) out += `, centre in camera frame [${d.center_cam_m.join(", ")}] m (x right, y down, z forward)`;
+  if (d.basis === "live frame") out += ", measured on the live depth frame";
+  return out;
 }
 
 function readSceneMarks(workspaceDir) {
@@ -1603,7 +1685,12 @@ function normalizeSceneMark(input, source) {
   return { mark: out };
 }
 
-function upsertSceneMark(workspaceDir, input, source) {
+function sameMarkGeometry(a, b) {
+  return Boolean(a && b) && a.kind === b.kind && a.x === b.x && a.y === b.y && (a.w ?? null) === (b.w ?? null) && (a.h ?? null) === (b.h ?? null);
+}
+
+/** extra.depth: a depth record from measureMarkDepth, or undefined when depth does not apply. */
+function upsertSceneMark(workspaceDir, input, source, extra = {}) {
   const res = normalizeSceneMark(input, source);
   if (res.error) return { ok: false, error: res.error };
   const doc = readSceneMarks(workspaceDir);
@@ -1625,10 +1712,17 @@ function upsertSceneMark(workspaceDir, input, source) {
     }
     // An update that leaves the note out keeps the earlier note.
     if (input?.note === undefined && prev.note && !mark.note) mark.note = prev.note;
+    const measured = extra.depth && extra.depth.median_m !== null && extra.depth.median_m !== undefined;
+    if (measured || (extra.depth && !(sameMarkGeometry(prev, mark) && prev.depth?.median_m))) {
+      mark.depth = extra.depth;
+    } else if (sameMarkGeometry(prev, mark) && prev.depth) {
+      mark.depth = prev.depth; // same box, measurement unavailable now: keep the earlier one
+    }
     doc.marks[idx] = mark;
   } else {
     if (doc.marks.length >= SCENE_MARKS_MAX) return { ok: false, error: `at most ${SCENE_MARKS_MAX} marks; delete some first` };
     mark = { ...res.mark, id: `m-${sha256Hex(`${now}:${Math.random()}:${res.mark.label}`).slice(0, 8)}`, createdAt: now, updatedAt: now };
+    if (extra.depth) mark.depth = extra.depth;
     doc.marks.push(mark);
   }
   const saved = writeSceneMarks(workspaceDir, doc, { bump: true });
@@ -1671,12 +1765,14 @@ function formatSceneMarksText(doc) {
     lines.push(`${doc.marks.length} scene mark(s) on the camera image (normalized 0..1 coordinates, x right, y down):`);
     for (const m of doc.marks) {
       const geom = m.kind === "box" ? `box x=${m.x} y=${m.y} w=${m.w} h=${m.h}` : `point x=${m.x} y=${m.y}`;
-      lines.push(`- [${m.id}] "${m.label}" role=${m.role} ${geom} by ${m.source}${m.note ? ` note: ${m.note}` : ""}`);
+      lines.push(`- [${m.id}] "${m.label}" role=${m.role} ${geom} by ${m.source}${m.note ? ` note: ${m.note}` : ""}${formatMarkDepth(m.depth)}`);
     }
   }
   if (doc.frame) {
-    lines.push(`Frame: captured ${doc.frame.capturedAt || "unknown time"} from ${doc.frame.device || "unknown camera"}.`);
+    const src = doc.frame.source === "oakd-lite" ? "OAK-D Lite colour" : doc.frame.source === "usb-webcam" ? "USB webcam" : null;
+    lines.push(`Frame: captured ${doc.frame.capturedAt || "unknown time"} from ${doc.frame.device || "unknown camera"}${src ? ` (${src})` : ""}.`);
   }
+  if (doc.marks.some((m) => m.depth)) lines.push(DEPTH_NOTICE);
   lines.push(SCENE_INFO_NOTICE);
   return lines.join("\n");
 }
@@ -2905,10 +3001,11 @@ const TOOL_DEFINITIONS = [
   {
     name: "get_scene_marks",
     description:
-      "Read the scene marks the operator (or you) placed on the Workbench USB camera image: label, role (object, target, keep-out, tool, landmark, unknown), note, and a normalized 0..1 box or point for each. Returns the marks as text plus the camera frame with the marks drawn on it as an image when one has been saved. Use it to identify what the marked things are and what the operator wants done with them. Marks are information only: they never command motion, never change the trust tier, and a keep-out mark here is not a signed keep-out zone. Every move still goes through propose_motion and the gate.",
+      "Read the scene marks the operator (or you) placed on the Workbench camera image: label, role (object, target, keep-out, tool, landmark, unknown), note, and a normalized 0..1 box or point for each. When the frame came from the OAK-D Lite, each mark also carries a depth estimate: median distance (m), valid-pixel %, centre in the camera frame (m) and approximate box size (m). Returns the marks as text plus the camera frame with the marks drawn on it as an image when one has been saved; includeDepth adds the depth colormap image. Use it to identify what the marked things are and what the operator wants done with them. Marks and depth are information only: depth is a passive-stereo estimate, marks never command motion, never change the trust tier, and a keep-out mark here is not a signed keep-out zone. Every move still goes through propose_motion and the gate.",
     inputSchema: {
       type: "object",
       properties: {
+        includeDepth: { type: "boolean", description: "Also return the depth visualisation (colormap, near = blue, far = red, black = no depth) for the marked frame." },
         workspaceDir: { type: "string", description: "Optional robot cell workspace directory." },
       },
       additionalProperties: false,
@@ -2918,7 +3015,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "annotate_scene",
     description:
-      "Add or update a scene mark on the Workbench camera image so the operator sees what you identified (world building in both directions). Coordinates are normalized 0..1 image coordinates, x to the right and y down; a box needs w and h. Pass 'id' to update an existing mark; a mark you added before with the same label is updated in place. The mark shows up on the camera card on the Workbench's next poll. Marks are information only: they never command motion, never change the trust tier, and never edit the signed envelope. Every move still goes through propose_motion and the gate.",
+      "Add or update a scene mark on the Workbench camera image so the operator sees what you identified (world building in both directions). Coordinates are normalized 0..1 image coordinates, x to the right and y down; a box needs w and h. Pass 'id' to update an existing mark; a mark you added before with the same label is updated in place. When the marked frame came from the OAK-D Lite, the mark is measured against that frame's depth (passive-stereo estimate, information only). The mark shows up on the camera card on the Workbench's next poll. Marks are information only: they never command motion, never change the trust tier, and never edit the signed envelope. Every move still goes through propose_motion and the gate.",
     inputSchema: {
       type: "object",
       required: ["label", "role", "kind", "x", "y"],
@@ -3140,10 +3237,16 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_get_camera_frame",
-    description: "App-only: fetch the latest JPEG camera frame from robot-gate (:8785) or return an inline offline fallback SVG data URI.",
+    description: "App-only: fetch the latest camera frame. source 'auto' (default) uses the OAK-D Lite depth sidecar (GRAFT_DEPTH_URL, :8787) when its /health answers within 500 ms and returns colour plus a depth visualisation and a snapshot id; otherwise the USB webcam via robot-gate (:8785); otherwise an inline offline fallback SVG data URI. Reports which source was used.",
     inputSchema: {
       type: "object",
-      properties: {},
+      properties: {
+        source: {
+          type: "string",
+          enum: ["auto", "oakd", "usb"],
+          description: "auto (default): OAK-D Lite if its sidecar is healthy, else the USB webcam. oakd or usb force one.",
+        },
+      },
       additionalProperties: false,
     },
     _meta: WORKBENCH_APP_ONLY_META,
@@ -3283,11 +3386,13 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_scene_marks",
-    description: "App-only: list, save, delete or clear operator scene marks on the camera image, and store the frozen frame and the marked composite as JPEG. Information only; never commands motion.",
+    description: "App-only: list, save, delete or clear operator scene marks on the camera image, store the frozen frame and the marked composite as JPEG, and pin an OAK-D depth snapshot at freeze time so marks are measured against the frozen frame. Information only; never commands motion.",
     inputSchema: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["list", "save", "delete", "clear"], description: "Operation to run." },
+        action: { type: "string", enum: ["list", "save", "delete", "clear", "pin"], description: "Operation to run. pin keeps an OAK-D depth snapshot (snapshot) for later measuring." },
+        snapshot: { type: "string", description: "OAK-D depth snapshot id of the frame (from app_get_camera_frame); for pin, or with frameDataUri on save." },
+        frameSource: { type: "string", enum: ["oakd-lite", "usb-webcam"], description: "Which camera frameDataUri came from." },
         mark: { type: "object", description: "For save: the mark to add or update (id optional)." },
         id: { type: "string", description: "For delete: mark id." },
         frameDataUri: { type: "string", description: "Optional JPEG data URI of the frozen frame." },
@@ -5057,6 +5162,51 @@ async function handleToolCall(name, rawArgs) {
     }
 
     case "app_get_camera_frame": {
+      const want = ["oakd", "usb"].includes(String(args.source || "").toLowerCase()) ? String(args.source).toLowerCase() : "auto";
+      let depthNote = null;
+      if (want !== "usb") {
+        const depth = depthClientFromEnv();
+        const h = await depth.health({ fresh: want === "oakd" });
+        if (h.ok) {
+          const pair = await depth.pair({ vis: true });
+          if (pair.ok && pair.color_jpeg_b64) {
+            const payload = {
+              connected: true,
+              device: `OAK-D Lite${h.mxid ? ` ${h.mxid}` : ""}`,
+              dataUri: `data:image/jpeg;base64,${pair.color_jpeg_b64}`,
+              bytes: Math.floor((pair.color_jpeg_b64.length * 3) / 4),
+              source: "oakd-lite",
+              cameraSource: "oakd-lite",
+              depthVisUri: pair.depth_vis_jpeg_b64 ? `data:image/jpeg;base64,${pair.depth_vis_jpeg_b64}` : null,
+              snapshot: pair.snapshot,
+              capturedAt: pair.captured_at,
+              depthValidPct: pair.depth_valid_pct,
+              rotationDeg: pair.rotation_deg,
+              width: pair.width,
+              height: pair.height,
+              fetchedAt: new Date().toISOString(),
+            };
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `OAK-D Lite colour frame ${pair.snapshot} (${payload.bytes} bytes, depth valid ${pair.depth_valid_pct}%, rotation ${pair.rotation_deg} deg). Depth is a passive-stereo estimate, information only.`,
+                },
+              ],
+              structuredContent: payload,
+            };
+          }
+          depthNote = `OAK-D sidecar answered /health but /pair failed (${pair.error})`;
+        } else {
+          depthNote = `OAK-D sidecar not available (${h.error || h.state || "no answer"})`;
+        }
+        if (want === "oakd") {
+          return {
+            content: [{ type: "text", text: `${depthNote}. Start sidecars/oakd-depth or use source 'usb'.` }],
+            structuredContent: { connected: false, device: null, dataUri: null, bytes: 0, source: "offline", cameraSource: null, depthNote, fetchedAt: new Date().toISOString() },
+          };
+        }
+      }
       const bridge = createBridgeForState(workspaceDir);
       const frame = await bridge.fetchCameraFrame();
       const payload = {
@@ -5065,15 +5215,18 @@ async function handleToolCall(name, rawArgs) {
         dataUri: frame.dataUri,
         bytes: frame.bytes,
         source: frame.source,
+        cameraSource: frame.connected ? "usb-webcam" : null,
+        depthNote,
         fetchedAt: frame.fetchedAt,
       };
       return {
         content: [
           {
             type: "text",
-            text: payload.connected
-              ? `Live camera frame captured from ${payload.device || "camera"} (${payload.bytes} bytes).`
-              : `Camera offline (${payload.source}): inline fallback SVG returned (${payload.bytes} bytes).`,
+            text: (payload.connected
+              ? `USB webcam frame captured from ${payload.device || "camera"} via robot-gate :8785 (${payload.bytes} bytes).`
+              : `Camera offline (${payload.source}): inline fallback SVG returned (${payload.bytes} bytes).`) +
+              (depthNote && want === "auto" ? ` ${depthNote}.` : ""),
           },
         ],
         structuredContent: payload,
@@ -5766,14 +5919,50 @@ async function handleToolCall(name, rawArgs) {
       } else if (!imageKind) {
         content[0].text += "\nNo camera frame has been saved with the marks yet.";
       }
+      let depthImage = null;
+      if (args.includeDepth) {
+        let buf = null;
+        if (doc.frame?.source === "oakd-lite") {
+          try {
+            buf = fs.readFileSync(p.depthVis);
+            depthImage = "marked frame";
+          } catch {
+            buf = null;
+          }
+        }
+        if (!buf && !(doc.frame?.file && doc.frame?.source !== "oakd-lite")) {
+          const client = depthClientFromEnv();
+          const snap = sanitizeSnapshotId(doc.frame?.snapshot);
+          let res = snap ? await client.depthVisJpeg(snap) : { ok: false };
+          if (res.ok) depthImage = "marked frame";
+          else {
+            res = await client.depthVisJpeg(null);
+            if (res.ok) depthImage = "live frame";
+          }
+          if (res.ok) buf = res.buffer;
+        }
+        if (buf) {
+          content.push({ type: "image", data: buf.toString("base64"), mimeType: "image/jpeg" });
+          content[0].text += `\nThe last picture is the OAK-D depth colormap of the ${depthImage} (blue near, red far at about 3 m, black = no stereo depth). ${DEPTH_NOTICE}`;
+        } else {
+          content[0].text += doc.frame?.file && doc.frame?.source !== "oakd-lite"
+            ? "\nNo depth picture: the marks sit on a USB webcam frame, and depth only comes with OAK-D Lite frames."
+            : "\nNo depth picture: the OAK-D depth sidecar is not reachable.";
+        }
+      }
       return {
         content,
-        structuredContent: { ...doc, image: imageKind, notice: SCENE_INFO_NOTICE },
+        structuredContent: { ...doc, image: imageKind, depthImage, notice: SCENE_INFO_NOTICE },
       };
     }
 
     case "annotate_scene": {
-      const res = upsertSceneMark(workspaceDir, args, "model");
+      const pre = normalizeSceneMark(args, "model");
+      if (pre.error) {
+        return { isError: true, content: [{ type: "text", text: `annotate_scene: ${pre.error}` }], structuredContent: { ok: false, error: pre.error } };
+      }
+      const depth = await measureMarkDepth(pre.mark, readSceneMarks(workspaceDir).frame);
+      const res = upsertSceneMark(workspaceDir, args, "model", { depth });
       if (!res.ok) {
         return { isError: true, content: [{ type: "text", text: `annotate_scene: ${res.error}` }], structuredContent: res };
       }
@@ -5782,7 +5971,7 @@ async function handleToolCall(name, rawArgs) {
         content: [
           {
             type: "text",
-            text: `ok: mark ${m.id} "${m.label}" (${m.role}, ${m.kind}) saved; it shows on the Workbench camera card on the next poll. ${SCENE_INFO_NOTICE}`,
+            text: `ok: mark ${m.id} "${m.label}" (${m.role}, ${m.kind}) saved${formatMarkDepth(m.depth)}; it shows on the Workbench camera card on the next poll. ${m.depth ? `${DEPTH_NOTICE} ` : ""}${SCENE_INFO_NOTICE}`,
           },
         ],
         structuredContent: { ok: true, mark: m, count: res.doc.marks.length },
@@ -5810,14 +5999,42 @@ async function handleToolCall(name, rawArgs) {
         const compositeStale = Boolean(
           args.markedDataUri !== undefined && !hasMark && hasMarkedRev && requestedMarkedRev !== preDoc.revision,
         );
+        if (hasMark) {
+          const pre = normalizeSceneMark(args.mark, "operator");
+          if (pre.error) {
+            return { isError: true, content: [{ type: "text", text: `app_scene_marks: ${pre.error}` }], structuredContent: { ok: false, error: pre.error } };
+          }
+        }
         const imgArgs = compositeStale ? { frameDataUri: args.frameDataUri } : args;
         const img = writeSceneImages(workspaceDir, imgArgs);
         if (!img.ok) {
           return { isError: true, content: [{ type: "text", text: `app_scene_marks: ${img.error}` }], structuredContent: img };
         }
+        // The frame this save belongs to: the one written now, else the saved one.
+        const newFrameSource = args.frameSource === "oakd-lite" || args.frameSource === "usb-webcam" ? args.frameSource : null;
+        const newSnapshot = sanitizeSnapshotId(args.snapshot);
+        const frameForDepth = img.written.frame
+          ? { file: "scene_frame.jpg", source: newFrameSource || (newSnapshot ? "oakd-lite" : "usb-webcam"), snapshot: newSnapshot }
+          : preDoc.frame;
+        if (img.written.frame) {
+          // Keep the depth that matches the saved frame: pin the snapshot and store its colormap.
+          try {
+            fs.unlinkSync(p.depthVis);
+          } catch {
+            // none saved
+          }
+          if (frameForDepth.source === "oakd-lite" && newSnapshot) {
+            const client = depthClientFromEnv();
+            await client.pin(newSnapshot);
+            const vis = await client.depthVisJpeg(newSnapshot);
+            if (vis.ok) fs.writeFileSync(p.depthVis, vis.buffer, { mode: 0o600 });
+          }
+        }
         let mark = null;
         if (hasMark) {
-          const res = upsertSceneMark(workspaceDir, args.mark, "operator");
+          const pre = normalizeSceneMark(args.mark, "operator");
+          const depth = await measureMarkDepth(pre.mark, frameForDepth);
+          const res = upsertSceneMark(workspaceDir, args.mark, "operator", { depth });
           if (!res.ok) {
             return { isError: true, content: [{ type: "text", text: `app_scene_marks: ${res.error}` }], structuredContent: res };
           }
@@ -5830,6 +6047,9 @@ async function handleToolCall(name, rawArgs) {
             frame.capturedAt = typeof args.frameCapturedAt === "string" ? args.frameCapturedAt.slice(0, 40) : new Date().toISOString();
             frame.device = typeof args.device === "string" ? args.device.slice(0, 120) : frame.device || null;
             frame.file = "scene_frame.jpg";
+            frame.source = frameForDepth.source;
+            frame.snapshot = frameForDepth.snapshot || null;
+            frame.depthVisFile = fs.existsSync(p.depthVis) ? "scene_depth_vis.jpg" : null;
           }
           if (img.written.marked) {
             frame.markedFile = "scene_marked.jpg";
@@ -5843,7 +6063,7 @@ async function handleToolCall(name, rawArgs) {
               type: "text",
               text: compositeStale
                 ? `Skipped stale composite (rendered rev ${requestedMarkedRev}, current rev ${doc.revision}).`
-                : (mark ? `Saved mark ${mark.id} "${mark.label}".` : "Saved scene images."),
+                : (mark ? `Saved mark ${mark.id} "${mark.label}"${formatMarkDepth(mark.depth)}.` : "Saved scene images."),
             },
           ],
           structuredContent: { ok: true, stale: compositeStale, mark, ...doc },
@@ -5879,8 +6099,17 @@ async function handleToolCall(name, rawArgs) {
           structuredContent: { ok: true, stale: compositeStale, ...saved },
         };
       }
+      if (action === "pin") {
+        const snap = sanitizeSnapshotId(args.snapshot);
+        if (!snap) return { isError: true, content: [{ type: "text", text: "app_scene_marks: pin needs a snapshot id." }] };
+        const res = await depthClientFromEnv().pin(snap);
+        return {
+          content: [{ type: "text", text: res.ok ? `Pinned depth snapshot ${snap}.` : `Could not pin ${snap}: ${res.error}` }],
+          structuredContent: res,
+        };
+      }
       if (action === "clear") {
-        for (const f of [p.frame, p.marked]) {
+        for (const f of [p.frame, p.marked, p.depthVis]) {
           try {
             fs.unlinkSync(f);
           } catch {

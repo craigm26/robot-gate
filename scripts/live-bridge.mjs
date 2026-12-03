@@ -920,3 +920,107 @@ export function createLiveBridge({
     dispatchGateway,
   };
 }
+
+/* -------------------------------------------------------------------------- */
+/*  OAK-D Lite depth sidecar (sidecars/oakd-depth, default :8787)              */
+/*  Passive stereo estimates, information only; never a gate bound.           */
+/* -------------------------------------------------------------------------- */
+
+export const DEFAULT_DEPTH_URL = "http://127.0.0.1:8787";
+export const DEPTH_HEALTH_TIMEOUT_MS = 500;
+export const DEPTH_CALL_TIMEOUT_MS = 2500;
+
+const depthHealthCache = new Map(); // baseUrl -> { at, result }
+
+/**
+ * Small client for the depth sidecar. Every method resolves (never throws):
+ * { ok: false, error } when the sidecar is down or refuses.
+ */
+export function createDepthClient({ depthUrl, healthTtlMs = 4000 } = {}) {
+  const base = normalizeBaseUrl(depthUrl, DEFAULT_DEPTH_URL);
+
+  async function getJson(pathAndQuery, timeoutMs) {
+    try {
+      const res = await fetch(`${base}${pathAndQuery}`, { signal: AbortSignal.timeout(timeoutMs) });
+      let data = null;
+      try {
+        data = await res.json();
+      } catch {
+        data = null;
+      }
+      if (!res.ok) return { ok: false, status: res.status, error: data?.error || `HTTP ${res.status}`, data };
+      return { ok: true, status: res.status, data };
+    } catch (err) {
+      return { ok: false, error: describeFetchError(err, timeoutMs) };
+    }
+  }
+
+  async function postJson(pathName, body, timeoutMs = DEPTH_CALL_TIMEOUT_MS) {
+    try {
+      const res = await fetch(`${base}${pathName}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body ?? {}),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      let data = null;
+      try {
+        data = await res.json();
+      } catch {
+        data = null;
+      }
+      if (!res.ok) return { ok: false, status: res.status, error: data?.error || `HTTP ${res.status}`, data };
+      return { ok: true, status: res.status, data };
+    } catch (err) {
+      return { ok: false, error: describeFetchError(err, timeoutMs) };
+    }
+  }
+
+  /** /health within 500 ms; cached briefly so camera polling stays cheap. */
+  async function health({ fresh = false } = {}) {
+    const cached = depthHealthCache.get(base);
+    if (!fresh && cached && Date.now() - cached.at < healthTtlMs) return cached.result;
+    const res = await getJson("/health", DEPTH_HEALTH_TIMEOUT_MS);
+    const result = res.ok && res.data?.ok
+      ? { ok: true, url: base, ...res.data }
+      : { ok: false, url: base, error: res.error || res.data?.error || "depth sidecar not streaming", ...(res.data || {}) };
+    depthHealthCache.set(base, { at: Date.now(), result });
+    return result;
+  }
+
+  /** Colour + depth visualisation with one timestamp and a snapshot id. */
+  async function pair({ vis = true, pin = false } = {}) {
+    const res = await getJson(`/pair?vis=${vis ? 1 : 0}${pin ? "&pin=1" : ""}`, DEPTH_CALL_TIMEOUT_MS);
+    if (!res.ok) {
+      depthHealthCache.delete(base);
+      return { ok: false, error: res.error };
+    }
+    return { ok: true, ...res.data };
+  }
+
+  async function pin(snapshot) {
+    const res = await postJson("/pin", { snapshot });
+    return res.ok ? { ok: true, ...res.data } : { ok: false, error: res.error };
+  }
+
+  async function measure(body) {
+    const res = await postJson("/measure", body);
+    if (!res.ok) return { ok: false, status: res.status ?? null, error: res.error };
+    return { ok: true, ...res.data };
+  }
+
+  /** JPEG bytes of the depth colormap (latest, or a held snapshot). */
+  async function depthVisJpeg(snapshot = null) {
+    const q = snapshot ? `?snapshot=${encodeURIComponent(snapshot)}` : "";
+    try {
+      const res = await fetch(`${base}/depth_vis.jpg${q}`, { signal: AbortSignal.timeout(DEPTH_CALL_TIMEOUT_MS) });
+      if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
+      const buf = Buffer.from(await res.arrayBuffer());
+      return { ok: true, buffer: buf, snapshot: res.headers.get("x-snapshot-id") };
+    } catch (err) {
+      return { ok: false, error: describeFetchError(err, DEPTH_CALL_TIMEOUT_MS) };
+    }
+  }
+
+  return { url: base, health, pair, pin, measure, depthVisJpeg };
+}

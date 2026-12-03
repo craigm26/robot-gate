@@ -1,0 +1,27 @@
+# systemd user unit for the OAK-D Lite depth sidecar.
+#   cp oakd-depth.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now oakd-depth
+# Edit ExecStart for your paths. The example uses the robot Pi's venv
+# (~/venvs/be-rec has depthai 2.x, numpy, opencv) and the installed Antigravity
+# plugin copy. Add --rotate 90|180|270 if the camera is mounted rotated.
+# Only one process can open the OAK-D: stop this unit before running anything
+# else that uses the camera.
+
+[Unit]
+Description=OAK-D Lite depth sidecar for the Graft Robotics Workbench (127.0.0.1:8787)
+After=default.target
+# The script retries a missing or unplugged camera itself with a 2 to 30 s
+# backoff; these limits only stop a crash loop if Python itself keeps failing.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=%h/venvs/be-rec/bin/python %h/.gemini/config/plugins/graft-robotics/sidecars/oakd-depth/oakd_depth.py --host 127.0.0.1 --port 8787 --rotate 0 --fps 10
+Restart=on-failure
+RestartSec=10
+Nice=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target
