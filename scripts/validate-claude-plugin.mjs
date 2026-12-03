@@ -563,6 +563,8 @@ async function main() {
         GRAFT_WORKSPACE_DIR: tmpWorkspace,
         GRAFT_CELL_URL: "http://127.0.0.1:18785",
         GRAFT_GATEWAY_URL: "http://127.0.0.1:18080",
+        // Keep runs hermetic: never pick up a real OAK-D depth sidecar on :8787.
+        GRAFT_DEPTH_URL: "http://127.0.0.1:18787",
       },
     });
 

@@ -1,7 +1,7 @@
 # Graft Robotics Workbench & robot-gate Context Playbook
 
 You are operating with two local MCP servers configured by this extension:
-- **`graft-workbench` (primary interactive server)** (`scripts/workbench-mcp.mjs`): visual Workbench UI, inline Motion Approval and Cell Scaffolder cards, fast local `/dev` hardware scanning, swept-path pre-flight verification, and software hold (`open_workbench`, `get_cell_status`, `scaffold_robot_cell`, `propose_motion`, `execute_verified_motion`, `software_hold`, `open_charter_viewer`).
+- **`graft-workbench` (primary interactive server)** (`scripts/workbench-mcp.mjs`): visual Workbench UI, inline Motion Approval and Cell Scaffolder cards, fast local `/dev` hardware scanning, swept-path pre-flight verification, and software hold (`open_workbench`, `get_cell_status`, `scaffold_robot_cell`, `propose_motion`, `execute_verified_motion`, `software_hold`, `open_charter_viewer`), plus the Workbench chat and camera scene marks (`workbench_say`, `get_scene_marks`, `annotate_scene`), which are information only and never command motion.
 - **`robot-gate` (secondary CLI/Python bridge)** (`uvx --from robot-gate>=0.5.1 robot-gate mcp --dir "${workspacePath}"`): headless cell scaffolding, dry-run planning, and verified execution bridge (`robot_scaffold_cell`, `robot_dry_run_plan`, `robot_execute_plan`).
 
 **Important pairing rule**: Use `graft-workbench` by default for interactive workflows. **Never cross-pair plan hashes across servers**:

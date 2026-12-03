@@ -3,7 +3,7 @@
  * Graft Robotics Workbench MCP Server - Zero-Dependency Node.js ESM (>=20)
  *
  * Newline-delimited JSON-RPC 2.0 stdio MCP server exposing:
- * - 10 model-callable tools + 15 app-only tools (_meta.ui.visibility: ["app"]) = 25 total
+ * - 13 model-callable tools + 17 app-only tools (_meta.ui.visibility: ["app"]) = 30 total
  * - 3 ui:// MCP App HTML resources (strict CSP, text/html;profile=mcp-app) + graft://cell/state
  * - Real live HTTP bridging to `robot-gate serve` (:8785) and `robot-md-gateway` (:8080)
  *   with automatic sim/offline fallback, live STS3215 telemetry, camera frames, and Bob poses
@@ -65,6 +65,8 @@ import {
 
 import {
   BOB_NAMED_POSES,
+  DEFAULT_DEPTH_URL,
+  createDepthClient,
   createLiveBridge,
 } from "./live-bridge.mjs";
 
@@ -1455,6 +1457,326 @@ function pushRuntimeReceipt(workspaceDir, receipt) {
   return next;
 }
 
+/* -------------------------------------------------------------------------- */
+/*  Workbench Chat Log & Scene Marks (information only, never motion)          */
+/* -------------------------------------------------------------------------- */
+
+const CHAT_LOG_MAX = 500;
+const CHAT_TEXT_MAX = 8000;
+const SCENE_MARKS_SCHEMA = "graft.scene_marks/0.1";
+const SCENE_MARK_ROLES = Object.freeze(["object", "target", "keep-out", "tool", "landmark", "unknown"]);
+const SCENE_MARKS_MAX = 64;
+const SCENE_IMAGE_MAX_BYTES = 6 * 1024 * 1024;
+const SCENE_INFO_NOTICE =
+  "Marks and chat are information only. They never command motion and never change the trust tier; every move still goes through propose_motion and the gate.";
+
+/** Per-workspace folder next to the runtime state file (STATE_DIR/cell-<key>/). */
+function workspaceStateSubdir(workspaceDir) {
+  const key = sha256Hex(path.resolve(workspaceDir || process.cwd())).slice(0, 16);
+  const dir = path.join(STATE_DIR, `cell-${key}`);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function readChatLog(workspaceDir) {
+  const file = path.join(workspaceStateSubdir(workspaceDir), "chat.jsonl");
+  let raw = "";
+  try {
+    raw = fs.readFileSync(file, "utf8");
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const msg = JSON.parse(line);
+      if (msg && Number.isFinite(msg.id) && typeof msg.text === "string") out.push(msg);
+    } catch {
+      // skip a torn line
+    }
+  }
+  return out;
+}
+
+function appendChatMessage(workspaceDir, { role, text, marks }) {
+  const clean = String(text ?? "").replace(/\r\n/g, "\n").trim().slice(0, CHAT_TEXT_MAX);
+  if (!clean) return { ok: false, error: "text is required" };
+  const file = path.join(workspaceStateSubdir(workspaceDir), "chat.jsonl");
+  const log = readChatLog(workspaceDir);
+  const lastId = log.length ? log[log.length - 1].id : 0;
+  const msg = { id: lastId + 1, ts: new Date().toISOString(), role, text: clean };
+  if (Array.isArray(marks) && marks.length) msg.marks = marks.map((m) => String(m).slice(0, 80)).slice(0, 32);
+  log.push(msg);
+  if (log.length > CHAT_LOG_MAX) {
+    const kept = log.slice(-CHAT_LOG_MAX);
+    const tmp = `${file}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, kept.map((m) => JSON.stringify(m)).join("\n") + "\n", { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } else {
+    fs.appendFileSync(file, JSON.stringify(msg) + "\n", { mode: 0o600 });
+  }
+  return { ok: true, message: msg };
+}
+
+function listChatMessages(workspaceDir, since) {
+  const log = readChatLog(workspaceDir);
+  const cursor = Number.isFinite(Number(since)) ? Number(since) : 0;
+  const messages = log.filter((m) => m.id > cursor);
+  const lastId = log.length ? log[log.length - 1].id : 0;
+  return { ok: true, messages, cursor: Math.max(lastId, 0), total: log.length };
+}
+
+function scenePaths(workspaceDir) {
+  const dir = workspaceStateSubdir(workspaceDir);
+  return {
+    dir,
+    marks: path.join(dir, "scene_marks.json"),
+    frame: path.join(dir, "scene_frame.jpg"),
+    marked: path.join(dir, "scene_marked.jpg"),
+    depthVis: path.join(dir, "scene_depth_vis.jpg"),
+  };
+}
+
+/* ---------- OAK-D Lite depth for scene marks (passive stereo, information only) ---------- */
+
+const DEPTH_NOTICE =
+  "Depth numbers are passive-stereo estimates from the OAK-D Lite, information only. They never become gate bounds or keep-out zones.";
+
+function depthClientFromEnv() {
+  return createDepthClient({ depthUrl: process.env.GRAFT_DEPTH_URL || DEFAULT_DEPTH_URL });
+}
+
+function sanitizeSnapshotId(v) {
+  return typeof v === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(v) ? v : null;
+}
+
+function round3(n) {
+  return Number.isFinite(Number(n)) ? Math.round(Number(n) * 1000) / 1000 : null;
+}
+
+/**
+ * Measure a normalized mark against the depth that belongs to the marked frame.
+ * frame = { source, snapshot, file } (the saved frame, or the one being saved).
+ * Returns undefined when depth does not apply (the marks sit on a USB webcam frame),
+ * otherwise a depth record; median_m is null with a reason when it cannot be measured.
+ */
+async function measureMarkDepth(mark, frame) {
+  const hasFrame = Boolean(frame && frame.file);
+  const isOak = Boolean(frame && frame.source === "oakd-lite");
+  if (hasFrame && !isOak) return undefined;
+  const client = depthClientFromEnv();
+  const now = new Date().toISOString();
+  const snapshot = isOak ? sanitizeSnapshotId(frame.snapshot) : null;
+  if (!snapshot) {
+    if (isOak) {
+      return { median_m: null, reason: "the saved OAK-D frame has no depth snapshot id", measured_at: now, source: "oakd-lite" };
+    }
+    // No saved frame yet: measure the live depth frame, if the sidecar is up.
+    const h = await client.health();
+    if (!h.ok) return undefined;
+  }
+  const body = { kind: mark.kind, x: mark.x, y: mark.y };
+  if (mark.kind === "box") {
+    body.w = mark.w;
+    body.h = mark.h;
+  }
+  if (snapshot) body.snapshot = snapshot;
+  const res = await client.measure(body);
+  if (!res.ok) {
+    const reason = res.status === 404
+      ? `the depth snapshot for this frame is gone (${res.error}); unfreeze, freeze and mark again`
+      : `depth sidecar unavailable (${res.error})`;
+    return { median_m: null, reason, measured_at: now, source: "oakd-lite", snapshot: snapshot || null };
+  }
+  const depth = {
+    median_m: res.median_m ?? null,
+    valid_pct: res.valid_pct ?? null,
+    center_cam_m: Array.isArray(res.center_cam_m) ? res.center_cam_m.map(round3) : null,
+    size_m: Array.isArray(res.size_m) ? res.size_m.map(round3) : null,
+    spread_m: Array.isArray(res.spread_mm) ? res.spread_mm.map((v) => round3(v / 1000)) : null,
+    measured_at: res.measured_at || now,
+    source: "oakd-lite",
+    snapshot: res.snapshot || snapshot || null,
+    basis: snapshot ? "marked frame" : "live frame",
+    rotation_deg: res.rotation_deg ?? null,
+  };
+  if (depth.median_m === null) depth.reason = res.reason || "not enough valid stereo pixels";
+  return depth;
+}
+
+function formatMarkDepth(d) {
+  if (!d) return "";
+  if (d.median_m === null || d.median_m === undefined) return ` | no depth: ${d.reason || "unknown"}`;
+  let out = ` | depth ~${d.median_m} m (${d.valid_pct}% valid`;
+  if (Array.isArray(d.spread_m)) out += `, p10-p90 ${d.spread_m[0]}-${d.spread_m[1]} m`;
+  out += ")";
+  if (Array.isArray(d.size_m)) out += `, size ~${Math.round(d.size_m[0] * 100)} x ${Math.round(d.size_m[1] * 100)} cm`;
+  if (Array.isArray(d.center_cam_m)) out += `, centre in camera frame [${d.center_cam_m.join(", ")}] m (x right, y down, z forward)`;
+  if (d.basis === "live frame") out += ", measured on the live depth frame";
+  return out;
+}
+
+function readSceneMarks(workspaceDir) {
+  const p = scenePaths(workspaceDir);
+  let doc = null;
+  try {
+    doc = JSON.parse(fs.readFileSync(p.marks, "utf8"));
+  } catch {
+    doc = null;
+  }
+  const base = { schema: SCENE_MARKS_SCHEMA, revision: 0, updatedAt: null, frame: null, marks: [] };
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return base;
+  return {
+    ...base,
+    ...doc,
+    marks: Array.isArray(doc.marks) ? doc.marks : [],
+  };
+}
+
+/** Write the marks doc. `bump` advances `revision` (marks changed); frame-only writes keep it. */
+function writeSceneMarks(workspaceDir, doc, { bump = false } = {}) {
+  const p = scenePaths(workspaceDir);
+  const prevRev = Number.isFinite(Number(doc.revision)) ? Number(doc.revision) : 0;
+  const next = {
+    ...doc,
+    schema: SCENE_MARKS_SCHEMA,
+    revision: bump ? prevRev + 1 : prevRev,
+    updatedAt: new Date().toISOString(),
+  };
+  const tmp = `${p.marks}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
+  fs.renameSync(tmp, p.marks);
+  return next;
+}
+
+function round4(n) {
+  return Math.round(Number(n) * 10000) / 10000;
+}
+
+/** Validate a mark. Coordinates are normalized 0..1 image coordinates (x right, y down). */
+function normalizeSceneMark(input, source) {
+  const m = input && typeof input === "object" ? input : {};
+  const label = String(m.label ?? "").trim().slice(0, 80);
+  if (!label) return { error: "label is required" };
+  const roleRaw = String(m.role ?? "unknown").trim().toLowerCase().replace(/[_\s]+/g, "-");
+  const role = roleRaw === "keepout" ? "keep-out" : roleRaw === "ask" || roleRaw === "unknown/ask" ? "unknown" : roleRaw;
+  if (!SCENE_MARK_ROLES.includes(role)) {
+    return { error: `role must be one of: ${SCENE_MARK_ROLES.join(", ")}` };
+  }
+  const kind = String(m.kind ?? (m.w !== undefined || m.h !== undefined ? "box" : "point")).trim().toLowerCase();
+  if (kind !== "box" && kind !== "point") return { error: "kind must be 'box' or 'point'" };
+  const inUnit = (v) => Number.isFinite(Number(v)) && Number(v) >= 0 && Number(v) <= 1;
+  if (!inUnit(m.x) || !inUnit(m.y)) return { error: "x and y must be numbers in 0..1 (normalized image coordinates)" };
+  const out = { label, role, kind, x: round4(m.x), y: round4(m.y) };
+  if (kind === "box") {
+    if (!inUnit(m.w) || !inUnit(m.h) || Number(m.w) <= 0 || Number(m.h) <= 0) {
+      return { error: "a box needs w and h in (0..1]" };
+    }
+    if (Number(m.x) + Number(m.w) > 1.0001 || Number(m.y) + Number(m.h) > 1.0001) {
+      return { error: "box must stay inside the image: x + w <= 1 and y + h <= 1" };
+    }
+    out.w = round4(m.w);
+    out.h = round4(m.h);
+  }
+  const note = String(m.note ?? "").trim().slice(0, 400);
+  if (note) out.note = note;
+  out.source = source === "model" ? "model" : "operator";
+  return { mark: out };
+}
+
+function sameMarkGeometry(a, b) {
+  return Boolean(a && b) && a.kind === b.kind && a.x === b.x && a.y === b.y && (a.w ?? null) === (b.w ?? null) && (a.h ?? null) === (b.h ?? null);
+}
+
+/** extra.depth: a depth record from measureMarkDepth, or undefined when depth does not apply. */
+function upsertSceneMark(workspaceDir, input, source, extra = {}) {
+  const res = normalizeSceneMark(input, source);
+  if (res.error) return { ok: false, error: res.error };
+  const doc = readSceneMarks(workspaceDir);
+  const now = new Date().toISOString();
+  const wantId = typeof input?.id === "string" && input.id.trim() ? input.id.trim() : null;
+  let idx = wantId ? doc.marks.findIndex((m) => m.id === wantId) : -1;
+  if (wantId && idx < 0) return { ok: false, error: `no mark with id '${wantId}'` };
+  if (idx < 0 && source === "model") {
+    // The model updating its own mark by label keeps the list tidy.
+    idx = doc.marks.findIndex((m) => m.source === "model" && String(m.label).toLowerCase() === res.mark.label.toLowerCase());
+  }
+  let mark;
+  if (idx >= 0) {
+    const prev = doc.marks[idx];
+    mark = { ...res.mark, id: prev.id, source: prev.source || res.mark.source, createdAt: prev.createdAt || now, updatedAt: now, lastEditedBy: source };
+    if (res.mark.kind === "point") {
+      delete mark.w;
+      delete mark.h;
+    }
+    // An update that leaves the note out keeps the earlier note.
+    if (input?.note === undefined && prev.note && !mark.note) mark.note = prev.note;
+    const measured = extra.depth && extra.depth.median_m !== null && extra.depth.median_m !== undefined;
+    if (measured || (extra.depth && !(sameMarkGeometry(prev, mark) && prev.depth?.median_m))) {
+      mark.depth = extra.depth;
+    } else if (sameMarkGeometry(prev, mark) && prev.depth) {
+      mark.depth = prev.depth; // same box, measurement unavailable now: keep the earlier one
+    }
+    doc.marks[idx] = mark;
+  } else {
+    if (doc.marks.length >= SCENE_MARKS_MAX) return { ok: false, error: `at most ${SCENE_MARKS_MAX} marks; delete some first` };
+    mark = { ...res.mark, id: `m-${sha256Hex(`${now}:${Math.random()}:${res.mark.label}`).slice(0, 8)}`, createdAt: now, updatedAt: now };
+    if (extra.depth) mark.depth = extra.depth;
+    doc.marks.push(mark);
+  }
+  const saved = writeSceneMarks(workspaceDir, doc, { bump: true });
+  return { ok: true, mark, doc: saved };
+}
+
+function decodeJpegDataUri(dataUri) {
+  if (typeof dataUri !== "string") return null;
+  const m = dataUri.match(/^data:image\/jpeg;base64,([A-Za-z0-9+/=\s]+)$/);
+  if (!m) return null;
+  const buf = Buffer.from(m[1], "base64");
+  if (buf.length < 4 || buf.length > SCENE_IMAGE_MAX_BYTES) return null;
+  if (buf[0] !== 0xff || buf[1] !== 0xd8) return null; // JPEG SOI marker
+  return buf;
+}
+
+function writeSceneImages(workspaceDir, args) {
+  const p = scenePaths(workspaceDir);
+  const written = {};
+  if (args.frameDataUri !== undefined) {
+    const buf = decodeJpegDataUri(args.frameDataUri);
+    if (!buf) return { ok: false, error: "frameDataUri must be a base64 JPEG data URI (data:image/jpeg;base64,...) under 6 MB" };
+    fs.writeFileSync(p.frame, buf, { mode: 0o600 });
+    written.frame = buf.length;
+  }
+  if (args.markedDataUri !== undefined) {
+    const buf = decodeJpegDataUri(args.markedDataUri);
+    if (!buf) return { ok: false, error: "markedDataUri must be a base64 JPEG data URI (data:image/jpeg;base64,...) under 6 MB" };
+    fs.writeFileSync(p.marked, buf, { mode: 0o600 });
+    written.marked = buf.length;
+  }
+  return { ok: true, written };
+}
+
+function formatSceneMarksText(doc) {
+  const lines = [];
+  if (!doc.marks.length) {
+    lines.push("No scene marks yet. The operator can mark objects on the Workbench camera card (Cell tab), or you can add one with annotate_scene.");
+  } else {
+    lines.push(`${doc.marks.length} scene mark(s) on the camera image (normalized 0..1 coordinates, x right, y down):`);
+    for (const m of doc.marks) {
+      const geom = m.kind === "box" ? `box x=${m.x} y=${m.y} w=${m.w} h=${m.h}` : `point x=${m.x} y=${m.y}`;
+      lines.push(`- [${m.id}] "${m.label}" role=${m.role} ${geom} by ${m.source}${m.note ? ` note: ${m.note}` : ""}${formatMarkDepth(m.depth)}`);
+    }
+  }
+  if (doc.frame) {
+    const src = doc.frame.source === "oakd-lite" ? "OAK-D Lite colour" : doc.frame.source === "usb-webcam" ? "USB webcam" : null;
+    lines.push(`Frame: captured ${doc.frame.capturedAt || "unknown time"} from ${doc.frame.device || "unknown camera"}${src ? ` (${src})` : ""}.`);
+  }
+  if (doc.marks.some((m) => m.depth)) lines.push(DEPTH_NOTICE);
+  lines.push(SCENE_INFO_NOTICE);
+  return lines.join("\n");
+}
+
 function toStageMap(stages) {
   const byId = new Map((Array.isArray(stages) ? stages : []).map((s) => [s.id, s]));
   const pick = (id) => {
@@ -2296,7 +2618,7 @@ function readUiHtml(uri) {
 }
 
 /* -------------------------------------------------------------------------- */
-/*  MCP Tool Definitions (EXACTLY 10 Model-Callable + 15 App-Only = 25 Tools) */
+/*  MCP Tool Definitions (EXACTLY 13 Model-Callable + 17 App-Only = 30 Tools) */
 /* -------------------------------------------------------------------------- */
 
 const APP_ONLY_META = Object.freeze({ ui: { visibility: ["app"] } });
@@ -2309,7 +2631,7 @@ const WORKBENCH_APP_ONLY_META = Object.freeze({
 });
 
 const TOOL_DEFINITIONS = [
-  /* --- 10 Model-Callable Tools --- */
+  /* --- 13 Model-Callable Tools --- */
   {
     name: "open_workbench",
     description:
@@ -2656,7 +2978,69 @@ const TOOL_DEFINITIONS = [
     },
   },
 
-  /* --- 15 App-Only Tools (_meta.ui.visibility: ["app"]) --- */
+  {
+    name: "workbench_say",
+    description:
+      "Post a reply into the chat panel inside the Graft Robotics Workbench. Use this when the operator wrote to you from the Workbench chat, so the answer shows up where they are looking. Optional 'marks' lists the labels of scene marks the reply refers to. Chat is information only: it never commands motion and never changes the trust tier. Every move still goes through get_cell_status, propose_motion and the gate.",
+    inputSchema: {
+      type: "object",
+      required: ["text"],
+      properties: {
+        text: { type: "string", description: "The reply to show in the Workbench chat (plain text, up to 8000 characters)." },
+        marks: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional labels of scene marks this reply refers to.",
+        },
+        workspaceDir: { type: "string", description: "Optional robot cell workspace directory." },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ["model", "app"] } },
+  },
+  {
+    name: "get_scene_marks",
+    description:
+      "Read the scene marks the operator (or you) placed on the Workbench camera image: label, role (object, target, keep-out, tool, landmark, unknown), note, and a normalized 0..1 box or point for each. When the frame came from the OAK-D Lite, each mark also carries a depth estimate: median distance (m), valid-pixel %, centre in the camera frame (m) and approximate box size (m). Returns the marks as text plus the camera frame with the marks drawn on it as an image when one has been saved; includeDepth adds the depth colormap image. Use it to identify what the marked things are and what the operator wants done with them. Marks and depth are information only: depth is a passive-stereo estimate, marks never command motion, never change the trust tier, and a keep-out mark here is not a signed keep-out zone. Every move still goes through propose_motion and the gate.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        includeDepth: { type: "boolean", description: "Also return the depth visualisation (colormap, near = blue, far = red, black = no depth) for the marked frame." },
+        workspaceDir: { type: "string", description: "Optional robot cell workspace directory." },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ["model", "app"] } },
+  },
+  {
+    name: "annotate_scene",
+    description:
+      "Add or update a scene mark on the Workbench camera image so the operator sees what you identified (world building in both directions). Coordinates are normalized 0..1 image coordinates, x to the right and y down; a box needs w and h. Pass 'id' to update an existing mark; a mark you added before with the same label is updated in place. When the marked frame came from the OAK-D Lite, the mark is measured against that frame's depth (passive-stereo estimate, information only). The mark shows up on the camera card on the Workbench's next poll. Marks are information only: they never command motion, never change the trust tier, and never edit the signed envelope. Every move still goes through propose_motion and the gate.",
+    inputSchema: {
+      type: "object",
+      required: ["label", "role", "kind", "x", "y"],
+      properties: {
+        label: { type: "string", description: "Short name of the thing, e.g. 'red cup'." },
+        role: {
+          type: "string",
+          enum: ["object", "target", "keep-out", "tool", "landmark", "unknown"],
+          description: "What the thing is for in this cell.",
+        },
+        kind: { type: "string", enum: ["box", "point"], description: "Box (x, y, w, h) or point (x, y)." },
+        x: { type: "number", minimum: 0, maximum: 1, description: "Left edge (box) or point x, 0..1 of image width." },
+        y: { type: "number", minimum: 0, maximum: 1, description: "Top edge (box) or point y, 0..1 of image height." },
+        w: { type: "number", minimum: 0, maximum: 1, description: "Box width, 0..1 of image width." },
+        h: { type: "number", minimum: 0, maximum: 1, description: "Box height, 0..1 of image height." },
+        note: { type: "string", description: "Optional note, e.g. 'pick this up' or 'fragile, don't touch'." },
+        id: { type: "string", description: "Optional id of an existing mark to update." },
+        workspaceDir: { type: "string", description: "Optional robot cell workspace directory." },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ["model", "app"] } },
+  },
+
+  /* --- 17 App-Only Tools (_meta.ui.visibility: ["app"]) --- */
   {
     name: "app_get_state",
     description: "App-only: retrieve current CellState (optionally switching uninitialized demo preset).",
@@ -2853,10 +3237,16 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_get_camera_frame",
-    description: "App-only: fetch the latest JPEG camera frame from robot-gate (:8785) or return an inline offline fallback SVG data URI.",
+    description: "App-only: fetch the latest camera frame. source 'auto' (default) uses the OAK-D Lite depth sidecar (GRAFT_DEPTH_URL, :8787) when its /health answers within 500 ms and returns colour plus a depth visualisation and a snapshot id; otherwise the USB webcam via robot-gate (:8785); otherwise an inline offline fallback SVG data URI. Reports which source was used.",
     inputSchema: {
       type: "object",
-      properties: {},
+      properties: {
+        source: {
+          type: "string",
+          enum: ["auto", "oakd", "usb"],
+          description: "auto (default): OAK-D Lite if its sidecar is healthy, else the USB webcam. oakd or usb force one.",
+        },
+      },
       additionalProperties: false,
     },
     _meta: WORKBENCH_APP_ONLY_META,
@@ -2979,6 +3369,43 @@ const TOOL_DEFINITIONS = [
     },
     _meta: WORKBENCH_APP_ONLY_META,
   },
+  {
+    name: "app_chat",
+    description: "App-only: append an operator message to the Workbench chat log, or list messages after a cursor. Information only; never commands motion.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["append", "list"], description: "append an operator message, or list messages." },
+        text: { type: "string", description: "Message text for append." },
+        since: { type: "number", description: "For list: return messages with id greater than this cursor." },
+        workspaceDir: { type: "string", description: "Optional robot cell workspace directory." },
+      },
+      additionalProperties: false,
+    },
+    _meta: WORKBENCH_APP_ONLY_META,
+  },
+  {
+    name: "app_scene_marks",
+    description: "App-only: list, save, delete or clear operator scene marks on the camera image, store the frozen frame and the marked composite as JPEG, and pin an OAK-D depth snapshot at freeze time so marks are measured against the frozen frame. Information only; never commands motion.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "save", "delete", "clear", "pin"], description: "Operation to run. pin keeps an OAK-D depth snapshot (snapshot) for later measuring." },
+        snapshot: { type: "string", description: "OAK-D depth snapshot id of the frame (from app_get_camera_frame); for pin, or with frameDataUri on save." },
+        frameSource: { type: "string", enum: ["oakd-lite", "usb-webcam"], description: "Which camera frameDataUri came from." },
+        mark: { type: "object", description: "For save: the mark to add or update (id optional)." },
+        id: { type: "string", description: "For delete: mark id." },
+        frameDataUri: { type: "string", description: "Optional JPEG data URI of the frozen frame." },
+        markedDataUri: { type: "string", description: "Optional JPEG data URI of the frame with marks drawn." },
+        markedRevision: { type: "number", description: "Optional scene marks revision that markedDataUri was rendered from." },
+        frameCapturedAt: { type: "string", description: "Optional ISO time the frame was captured." },
+        device: { type: "string", description: "Optional camera device the frame came from." },
+        workspaceDir: { type: "string", description: "Optional robot cell workspace directory." },
+      },
+      additionalProperties: false,
+    },
+    _meta: WORKBENCH_APP_ONLY_META,
+  },
 ];
 
 /** MCP protocol versions this server speaks, newest first. */
@@ -3024,6 +3451,11 @@ const TOOL_ANNOTATIONS = Object.freeze({
   app_command_gripper: { title: "Command the gripper", ...MOTION },
   app_arm_hardware: { title: "Arm or disarm actuators", ...MOTION },
   app_run_compliance: { title: "Run checks or export evidence", ...WRITE },
+  workbench_say: { title: "Reply in the Workbench chat", ...WRITE },
+  get_scene_marks: { title: "Read camera scene marks", ...RO },
+  annotate_scene: { title: "Mark something on the camera image", ...WRITE },
+  app_chat: { title: "Workbench chat log", ...WRITE },
+  app_scene_marks: { title: "Edit camera scene marks", ...WRITE },
 });
 for (const tool of TOOL_DEFINITIONS) {
   const annotations = TOOL_ANNOTATIONS[tool.name];
@@ -3742,7 +4174,7 @@ async function handleToolCall(name, rawArgs) {
   const workspaceDir = resolveWorkspaceDir(args);
 
   switch (name) {
-    /* -------------------- 7 Model-Callable Tools -------------------- */
+    /* -------------------- Model-Callable Tools -------------------- */
     case "open_workbench": {
       const tab = normalizeTabName(args.tab);
       const openTrust =
@@ -3916,7 +4348,7 @@ async function handleToolCall(name, rawArgs) {
       return await engageSoftwareHold(workspaceDir, args.reason);
     }
 
-    /* -------------------- 14 App-Only Tools -------------------- */
+    /* -------------------- App-Only Tools -------------------- */
     case "app_get_state": {
       if (args.preset) {
         const cur = loadCellState(workspaceDir, STATE_DIR);
@@ -4730,6 +5162,51 @@ async function handleToolCall(name, rawArgs) {
     }
 
     case "app_get_camera_frame": {
+      const want = ["oakd", "usb"].includes(String(args.source || "").toLowerCase()) ? String(args.source).toLowerCase() : "auto";
+      let depthNote = null;
+      if (want !== "usb") {
+        const depth = depthClientFromEnv();
+        const h = await depth.health({ fresh: want === "oakd" });
+        if (h.ok) {
+          const pair = await depth.pair({ vis: true });
+          if (pair.ok && pair.color_jpeg_b64) {
+            const payload = {
+              connected: true,
+              device: `OAK-D Lite${h.mxid ? ` ${h.mxid}` : ""}`,
+              dataUri: `data:image/jpeg;base64,${pair.color_jpeg_b64}`,
+              bytes: Math.floor((pair.color_jpeg_b64.length * 3) / 4),
+              source: "oakd-lite",
+              cameraSource: "oakd-lite",
+              depthVisUri: pair.depth_vis_jpeg_b64 ? `data:image/jpeg;base64,${pair.depth_vis_jpeg_b64}` : null,
+              snapshot: pair.snapshot,
+              capturedAt: pair.captured_at,
+              depthValidPct: pair.depth_valid_pct,
+              rotationDeg: pair.rotation_deg,
+              width: pair.width,
+              height: pair.height,
+              fetchedAt: new Date().toISOString(),
+            };
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `OAK-D Lite colour frame ${pair.snapshot} (${payload.bytes} bytes, depth valid ${pair.depth_valid_pct}%, rotation ${pair.rotation_deg} deg). Depth is a passive-stereo estimate, information only.`,
+                },
+              ],
+              structuredContent: payload,
+            };
+          }
+          depthNote = `OAK-D sidecar answered /health but /pair failed (${pair.error})`;
+        } else {
+          depthNote = `OAK-D sidecar not available (${h.error || h.state || "no answer"})`;
+        }
+        if (want === "oakd") {
+          return {
+            content: [{ type: "text", text: `${depthNote}. Start sidecars/oakd-depth or use source 'usb'.` }],
+            structuredContent: { connected: false, device: null, dataUri: null, bytes: 0, source: "offline", cameraSource: null, depthNote, fetchedAt: new Date().toISOString() },
+          };
+        }
+      }
       const bridge = createBridgeForState(workspaceDir);
       const frame = await bridge.fetchCameraFrame();
       const payload = {
@@ -4738,15 +5215,18 @@ async function handleToolCall(name, rawArgs) {
         dataUri: frame.dataUri,
         bytes: frame.bytes,
         source: frame.source,
+        cameraSource: frame.connected ? "usb-webcam" : null,
+        depthNote,
         fetchedAt: frame.fetchedAt,
       };
       return {
         content: [
           {
             type: "text",
-            text: payload.connected
-              ? `Live camera frame captured from ${payload.device || "camera"} (${payload.bytes} bytes).`
-              : `Camera offline (${payload.source}): inline fallback SVG returned (${payload.bytes} bytes).`,
+            text: (payload.connected
+              ? `USB webcam frame captured from ${payload.device || "camera"} via robot-gate :8785 (${payload.bytes} bytes).`
+              : `Camera offline (${payload.source}): inline fallback SVG returned (${payload.bytes} bytes).`) +
+              (depthNote && want === "auto" ? ` ${depthNote}.` : ""),
           },
         ],
         structuredContent: payload,
@@ -5377,6 +5857,272 @@ async function handleToolCall(name, rawArgs) {
         content: [{ type: "text", text: `Compliance Summary: ${summary.passCount}/${summary.totalChecks} PASS` }],
         structuredContent: { action: "summary", summary },
       };
+    }
+
+    /* ---------- Workbench chat + scene marks (information only) ---------- */
+    case "workbench_say": {
+      const res = appendChatMessage(workspaceDir, {
+        role: "assistant",
+        text: args.text,
+        marks: Array.isArray(args.marks) ? args.marks : undefined,
+      });
+      if (!res.ok) {
+        return { isError: true, content: [{ type: "text", text: `workbench_say: ${res.error}` }], structuredContent: res };
+      }
+      return {
+        content: [{ type: "text", text: `ok: posted to the Workbench chat (message ${res.message.id}).` }],
+        structuredContent: { ok: true, id: res.message.id },
+      };
+    }
+
+    case "app_chat": {
+      const action = String(args.action || "list").trim().toLowerCase();
+      if (action === "append") {
+        const res = appendChatMessage(workspaceDir, { role: "operator", text: args.text });
+        if (!res.ok) {
+          return { isError: true, content: [{ type: "text", text: `app_chat: ${res.error}` }], structuredContent: res };
+        }
+        return {
+          content: [{ type: "text", text: `Chat message ${res.message.id} saved.` }],
+          structuredContent: { ok: true, message: res.message, cursor: res.message.id },
+        };
+      }
+      if (action === "list") {
+        const res = listChatMessages(workspaceDir, args.since);
+        return {
+          content: [{ type: "text", text: `${res.messages.length} new chat message(s); cursor ${res.cursor}.` }],
+          structuredContent: res,
+        };
+      }
+      return { isError: true, content: [{ type: "text", text: `app_chat: unknown action '${action}' (append or list).` }] };
+    }
+
+    case "get_scene_marks": {
+      const doc = readSceneMarks(workspaceDir);
+      const p = scenePaths(workspaceDir);
+      const content = [{ type: "text", text: formatSceneMarksText(doc) }];
+      let imageKind = null;
+      for (const [kind, file] of [["marked", p.marked], ["frame", p.frame]]) {
+        try {
+          const buf = fs.readFileSync(file);
+          content.push({ type: "image", data: buf.toString("base64"), mimeType: "image/jpeg" });
+          imageKind = kind;
+          break;
+        } catch {
+          // try the next image
+        }
+      }
+      if (imageKind === "marked" && doc.frame?.markedRevision !== doc.revision) {
+        content[0].text += "\nThe attached picture was drawn before the latest mark change, so it may not show every mark listed above.";
+      } else if (imageKind === "frame") {
+        content[0].text += "\nThe attached picture is the saved frame without marks drawn on it.";
+      } else if (!imageKind) {
+        content[0].text += "\nNo camera frame has been saved with the marks yet.";
+      }
+      let depthImage = null;
+      if (args.includeDepth) {
+        let buf = null;
+        if (doc.frame?.source === "oakd-lite") {
+          try {
+            buf = fs.readFileSync(p.depthVis);
+            depthImage = "marked frame";
+          } catch {
+            buf = null;
+          }
+        }
+        if (!buf && !(doc.frame?.file && doc.frame?.source !== "oakd-lite")) {
+          const client = depthClientFromEnv();
+          const snap = sanitizeSnapshotId(doc.frame?.snapshot);
+          let res = snap ? await client.depthVisJpeg(snap) : { ok: false };
+          if (res.ok) depthImage = "marked frame";
+          else {
+            res = await client.depthVisJpeg(null);
+            if (res.ok) depthImage = "live frame";
+          }
+          if (res.ok) buf = res.buffer;
+        }
+        if (buf) {
+          content.push({ type: "image", data: buf.toString("base64"), mimeType: "image/jpeg" });
+          content[0].text += `\nThe last picture is the OAK-D depth colormap of the ${depthImage} (blue near, red far at about 3 m, black = no stereo depth). ${DEPTH_NOTICE}`;
+        } else {
+          content[0].text += doc.frame?.file && doc.frame?.source !== "oakd-lite"
+            ? "\nNo depth picture: the marks sit on a USB webcam frame, and depth only comes with OAK-D Lite frames."
+            : "\nNo depth picture: the OAK-D depth sidecar is not reachable.";
+        }
+      }
+      return {
+        content,
+        structuredContent: { ...doc, image: imageKind, depthImage, notice: SCENE_INFO_NOTICE },
+      };
+    }
+
+    case "annotate_scene": {
+      const pre = normalizeSceneMark(args, "model");
+      if (pre.error) {
+        return { isError: true, content: [{ type: "text", text: `annotate_scene: ${pre.error}` }], structuredContent: { ok: false, error: pre.error } };
+      }
+      const depth = await measureMarkDepth(pre.mark, readSceneMarks(workspaceDir).frame);
+      const res = upsertSceneMark(workspaceDir, args, "model", { depth });
+      if (!res.ok) {
+        return { isError: true, content: [{ type: "text", text: `annotate_scene: ${res.error}` }], structuredContent: res };
+      }
+      const m = res.mark;
+      return {
+        content: [
+          {
+            type: "text",
+            text: `ok: mark ${m.id} "${m.label}" (${m.role}, ${m.kind}) saved${formatMarkDepth(m.depth)}; it shows on the Workbench camera card on the next poll. ${m.depth ? `${DEPTH_NOTICE} ` : ""}${SCENE_INFO_NOTICE}`,
+          },
+        ],
+        structuredContent: { ok: true, mark: m, count: res.doc.marks.length },
+      };
+    }
+
+    case "app_scene_marks": {
+      const action = String(args.action || "list").trim().toLowerCase();
+      const p = scenePaths(workspaceDir);
+      if (action === "list") {
+        const doc = readSceneMarks(workspaceDir);
+        return {
+          content: [{ type: "text", text: `${doc.marks.length} scene mark(s).` }],
+          structuredContent: { ok: true, ...doc },
+        };
+      }
+      if (action === "save") {
+        const hasMarkedRev = args.markedRevision !== undefined && args.markedRevision !== null;
+        const requestedMarkedRev = hasMarkedRev ? Number(args.markedRevision) : null;
+        if (hasMarkedRev && (!Number.isInteger(requestedMarkedRev) || requestedMarkedRev < 0)) {
+          return { isError: true, content: [{ type: "text", text: "app_scene_marks: markedRevision must be a non-negative integer." }] };
+        }
+        const hasMark = Boolean(args.mark && typeof args.mark === "object");
+        const preDoc = readSceneMarks(workspaceDir);
+        const compositeStale = Boolean(
+          args.markedDataUri !== undefined && !hasMark && hasMarkedRev && requestedMarkedRev !== preDoc.revision,
+        );
+        if (hasMark) {
+          const pre = normalizeSceneMark(args.mark, "operator");
+          if (pre.error) {
+            return { isError: true, content: [{ type: "text", text: `app_scene_marks: ${pre.error}` }], structuredContent: { ok: false, error: pre.error } };
+          }
+        }
+        const imgArgs = compositeStale ? { frameDataUri: args.frameDataUri } : args;
+        const img = writeSceneImages(workspaceDir, imgArgs);
+        if (!img.ok) {
+          return { isError: true, content: [{ type: "text", text: `app_scene_marks: ${img.error}` }], structuredContent: img };
+        }
+        // The frame this save belongs to: the one written now, else the saved one.
+        const newFrameSource = args.frameSource === "oakd-lite" || args.frameSource === "usb-webcam" ? args.frameSource : null;
+        const newSnapshot = sanitizeSnapshotId(args.snapshot);
+        const frameForDepth = img.written.frame
+          ? { file: "scene_frame.jpg", source: newFrameSource || (newSnapshot ? "oakd-lite" : "usb-webcam"), snapshot: newSnapshot }
+          : preDoc.frame;
+        if (img.written.frame) {
+          // Keep the depth that matches the saved frame: pin the snapshot and store its colormap.
+          try {
+            fs.unlinkSync(p.depthVis);
+          } catch {
+            // none saved
+          }
+          if (frameForDepth.source === "oakd-lite" && newSnapshot) {
+            const client = depthClientFromEnv();
+            await client.pin(newSnapshot);
+            const vis = await client.depthVisJpeg(newSnapshot);
+            if (vis.ok) fs.writeFileSync(p.depthVis, vis.buffer, { mode: 0o600 });
+          }
+        }
+        let mark = null;
+        if (hasMark) {
+          const pre = normalizeSceneMark(args.mark, "operator");
+          const depth = await measureMarkDepth(pre.mark, frameForDepth);
+          const res = upsertSceneMark(workspaceDir, args.mark, "operator", { depth });
+          if (!res.ok) {
+            return { isError: true, content: [{ type: "text", text: `app_scene_marks: ${res.error}` }], structuredContent: res };
+          }
+          mark = res.mark;
+        }
+        let doc = readSceneMarks(workspaceDir);
+        if (img.written.frame || img.written.marked) {
+          const frame = { ...(doc.frame || {}) };
+          if (img.written.frame) {
+            frame.capturedAt = typeof args.frameCapturedAt === "string" ? args.frameCapturedAt.slice(0, 40) : new Date().toISOString();
+            frame.device = typeof args.device === "string" ? args.device.slice(0, 120) : frame.device || null;
+            frame.file = "scene_frame.jpg";
+            frame.source = frameForDepth.source;
+            frame.snapshot = frameForDepth.snapshot || null;
+            frame.depthVisFile = fs.existsSync(p.depthVis) ? "scene_depth_vis.jpg" : null;
+          }
+          if (img.written.marked) {
+            frame.markedFile = "scene_marked.jpg";
+            frame.markedRevision = hasMarkedRev ? requestedMarkedRev : doc.revision;
+          }
+          doc = writeSceneMarks(workspaceDir, { ...doc, frame });
+        }
+        return {
+          content: [
+            {
+              type: "text",
+              text: compositeStale
+                ? `Skipped stale composite (rendered rev ${requestedMarkedRev}, current rev ${doc.revision}).`
+                : (mark ? `Saved mark ${mark.id} "${mark.label}"${formatMarkDepth(mark.depth)}.` : "Saved scene images."),
+            },
+          ],
+          structuredContent: { ok: true, stale: compositeStale, mark, ...doc },
+        };
+      }
+      if (action === "delete") {
+        const id = String(args.id || "").trim();
+        const hasMarkedRev = args.markedRevision !== undefined && args.markedRevision !== null;
+        const requestedMarkedRev = hasMarkedRev ? Number(args.markedRevision) : null;
+        if (hasMarkedRev && (!Number.isInteger(requestedMarkedRev) || requestedMarkedRev < 0)) {
+          return { isError: true, content: [{ type: "text", text: "app_scene_marks: markedRevision must be a non-negative integer." }] };
+        }
+        const doc = readSceneMarks(workspaceDir);
+        const preRev = doc.revision;
+        const before = doc.marks.length;
+        doc.marks = doc.marks.filter((m) => m.id !== id);
+        if (doc.marks.length === before) {
+          return { isError: true, content: [{ type: "text", text: `app_scene_marks: no mark with id '${id}'.` }] };
+        }
+        let saved = writeSceneMarks(workspaceDir, doc, { bump: true });
+        const compositeStale = Boolean(args.markedDataUri !== undefined && hasMarkedRev && requestedMarkedRev !== preRev);
+        if (args.markedDataUri !== undefined && !compositeStale) {
+          const img = writeSceneImages(workspaceDir, { markedDataUri: args.markedDataUri });
+          if (img.ok) {
+            saved = writeSceneMarks(workspaceDir, {
+              ...saved,
+              frame: { ...(saved.frame || {}), markedFile: "scene_marked.jpg", markedRevision: saved.revision },
+            });
+          }
+        }
+        return {
+          content: [{ type: "text", text: `Deleted mark ${id}.` }],
+          structuredContent: { ok: true, stale: compositeStale, ...saved },
+        };
+      }
+      if (action === "pin") {
+        const snap = sanitizeSnapshotId(args.snapshot);
+        if (!snap) return { isError: true, content: [{ type: "text", text: "app_scene_marks: pin needs a snapshot id." }] };
+        const res = await depthClientFromEnv().pin(snap);
+        return {
+          content: [{ type: "text", text: res.ok ? `Pinned depth snapshot ${snap}.` : `Could not pin ${snap}: ${res.error}` }],
+          structuredContent: res,
+        };
+      }
+      if (action === "clear") {
+        for (const f of [p.frame, p.marked, p.depthVis]) {
+          try {
+            fs.unlinkSync(f);
+          } catch {
+            // already gone
+          }
+        }
+        const saved = writeSceneMarks(workspaceDir, { ...readSceneMarks(workspaceDir), marks: [], frame: null }, { bump: true });
+        return {
+          content: [{ type: "text", text: "Cleared all scene marks and saved frames." }],
+          structuredContent: { ok: true, ...saved },
+        };
+      }
+      return { isError: true, content: [{ type: "text", text: `app_scene_marks: unknown action '${action}'.` }] };
     }
 
     default:

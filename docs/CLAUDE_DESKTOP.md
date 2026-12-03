@@ -124,7 +124,7 @@ You can also set `"GRAFT_WORKSPACE_DIR": "/ABSOLUTE/PATH/TO/YOUR/ROBOT-CELL"` in
 
 | MCP App Resource URI | Triggered By | Purpose |
 | --- | --- | --- |
-| `ui://graft-robotics/workbench.html` | `open_workbench`, `open_charter_viewer` | Swept-path 2D XY/XZ cockpit, whole-arm link collision overlay, bounds editor with Tighten/Widen auto-re-signing, signed `ROBOT.md` charter viewer, audit ledger, and Bench hardware/camera monitor |
+| `ui://graft-robotics/workbench.html` | `open_workbench`, `open_charter_viewer` | Swept-path 2D XY/XZ cockpit, whole-arm link collision overlay, bounds editor with Tighten/Widen auto-re-signing, signed `ROBOT.md` charter viewer, audit ledger, Bench hardware/camera monitor, a chat panel (`workbench_say`) and camera scene marks (`get_scene_marks`, `annotate_scene`; information only) |
 | `ui://graft-robotics/motion-approval.html` | `propose_motion` | Inline 5-stage pre-flight Motion Approval card with clearance margins (mm), colliding link highlight, `planHash`, and `L0_OBSERVE` / live arming indicators |
 | `ui://graft-robotics/cell-scaffolder.html` | `scaffold_robot_cell` | Interactive preset selector across 28 robot, cobot, CNC, mobile, humanoid, and agricultural embodiments with one-click Ed25519 signing |
 
