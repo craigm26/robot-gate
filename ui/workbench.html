@@ -1469,6 +1469,290 @@
     pointer-events: none;
   }
 
+  /* ==================== SCENE MARKS (camera annotation, information only) ==================== */
+  .cam-viewport.is-annotating .cam-img,
+  .cam-viewport.has-marks .cam-img {
+    object-fit: contain;
+  }
+
+  .cam-mark-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    touch-action: none;
+  }
+
+  .cam-viewport.is-annotating .cam-mark-canvas {
+    pointer-events: auto;
+    cursor: crosshair;
+  }
+
+  .cam-frozen-tag {
+    position: absolute;
+    right: 7px;
+    bottom: 7px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: var(--c-l1-bg);
+    border: 1px solid var(--c-l1-bd);
+    color: var(--c-l1);
+    font-size: 10px;
+    pointer-events: none;
+  }
+
+  .cam-mark-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+    margin-top: 7px;
+  }
+
+  .cam-mark-bar .view-switch {
+    display: inline-flex;
+  }
+
+  .cam-mark-bar .spacer {
+    flex: 1;
+  }
+
+  .cam-mark-hint {
+    margin-top: 5px;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .cam-mark-form {
+    display: none;
+    margin-top: 7px;
+    padding: 8px;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-focus);
+    gap: 6px;
+    flex-direction: column;
+  }
+
+  .cam-mark-form.show {
+    display: flex;
+  }
+
+  .cam-mark-form .row {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .wb-input {
+    flex: 1;
+    min-width: 0;
+    padding: 5px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-control);
+    color: var(--text-primary);
+    font: inherit;
+    font-size: 12px;
+  }
+
+  .wb-input:focus {
+    outline: none;
+    border-color: var(--border-focus);
+  }
+
+  select.wb-input {
+    flex: 0 0 auto;
+  }
+
+  .cam-mark-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 7px;
+  }
+
+  .cam-mark-item {
+    display: grid;
+    grid-template-columns: 10px 1fr auto;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 6px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-control);
+    border: 1px solid var(--border-subtle);
+    font-size: 11.5px;
+  }
+
+  .cam-mark-swatch {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+  }
+
+  .cam-mark-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .cam-mark-text .meta {
+    color: var(--text-muted);
+    margin-left: 5px;
+  }
+
+  .cam-mark-actions {
+    display: flex;
+    gap: 4px;
+  }
+
+  /* ==================== WORKBENCH CHAT DOCK ==================== */
+  .chat-dock {
+    position: sticky;
+    bottom: 0;
+    z-index: 60;
+    display: flex;
+    justify-content: flex-end;
+    padding: 0 12px 8px;
+    pointer-events: none;
+  }
+
+  .chat-panel {
+    pointer-events: auto;
+    width: min(440px, 100%);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-focus);
+    border-radius: var(--radius-lg);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
+    overflow: hidden;
+  }
+
+  .chat-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    width: 100%;
+    padding: 7px 10px;
+    background: transparent;
+    border: 0;
+    color: var(--text-primary);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .chat-head .sub {
+    flex: 1;
+    font-weight: 400;
+    color: var(--text-muted);
+    font-size: 11px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .chat-unread {
+    display: none;
+    min-width: 18px;
+    padding: 0 5px;
+    border-radius: 9px;
+    background: var(--c-l2-bg);
+    border: 1px solid var(--c-l2-bd);
+    color: var(--c-l2);
+    font-size: 10.5px;
+    text-align: center;
+  }
+
+  .chat-unread.show {
+    display: inline-block;
+  }
+
+  .chat-chevron {
+    transition: transform 0.15s ease;
+  }
+
+  .chat-panel.open .chat-chevron {
+    transform: rotate(180deg);
+  }
+
+  .chat-body {
+    display: none;
+    border-top: 1px solid var(--border);
+  }
+
+  .chat-panel.open .chat-body {
+    display: block;
+  }
+
+  .chat-thread {
+    max-height: 280px;
+    min-height: 90px;
+    overflow-y: auto;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .chat-empty {
+    color: var(--text-muted);
+    font-size: 11.5px;
+  }
+
+  .chat-msg {
+    max-width: 88%;
+    padding: 6px 9px;
+    border-radius: var(--radius-md);
+    font-size: 12px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .chat-msg.operator {
+    align-self: flex-end;
+    background: var(--bg-active);
+    border: 1px solid var(--border-focus);
+  }
+
+  .chat-msg.assistant {
+    align-self: flex-start;
+    background: var(--c-l2-bg);
+    border: 1px solid var(--c-l2-bd);
+  }
+
+  .chat-msg .chat-meta {
+    display: block;
+    margin-top: 3px;
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+
+  .chat-compose {
+    display: flex;
+    gap: 6px;
+    align-items: flex-end;
+    padding: 8px 10px;
+    border-top: 1px solid var(--border);
+  }
+
+  .chat-compose textarea {
+    flex: 1;
+    min-height: 34px;
+    max-height: 120px;
+    resize: vertical;
+  }
+
+  .chat-foot {
+    padding: 0 10px 7px;
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
   /* Servo Table */
   .servo-list {
     display: flex;
@@ -3003,8 +3287,44 @@
             <div class="card-body cam-body" style="padding:8px 10px 10px">
               <div class="cam-viewport" id="camViewport">
                 <img class="cam-img" id="camFeedImg" alt="Live USB camera frame" style="display:none">
+                <canvas class="cam-mark-canvas" id="camMarkCanvas" aria-label="Scene marks over the camera image"></canvas>
+                <div class="cam-frozen-tag mono" id="camFrozenTag" style="display:none">Frozen</div>
                 <div class="cam-meta mono" id="camMetaBadge" style="display:none"></div>
               </div>
+              <div class="cam-mark-bar" id="camMarkBar">
+                <button type="button" class="btn btn-sm" id="btnMarkToggle" aria-pressed="false" title="Mark things on the camera image so the model knows what they are (information only)">Mark</button>
+                <div class="view-switch" id="markModeSwitch" role="group" aria-label="Mark shape">
+                  <button type="button" class="view-seg active" data-mark-kind="box">Box</button>
+                  <button type="button" class="view-seg" data-mark-kind="point">Point</button>
+                </div>
+                <button type="button" class="btn btn-sm" id="btnMarkFreeze" aria-pressed="false" title="Pause live updates while you mark">Freeze</button>
+                <button type="button" class="btn btn-sm" id="btnMarkClear" title="Remove all marks and saved frames">Clear</button>
+                <span class="spacer"></span>
+                <button type="button" class="btn btn-sm btn-accent" id="btnMarkAsk" title="Send the marks to the chat and ask the model about them">Ask about marks</button>
+              </div>
+              <div class="cam-mark-hint" id="camMarkHint">Marks tell the model what things are. They are information only: they never move the arm or change the trust tier.</div>
+              <div class="cam-mark-form" id="camMarkForm" role="group" aria-label="Describe this mark">
+                <div class="row">
+                  <input type="text" class="wb-input" id="markLabelInput" maxlength="80" placeholder="Label (required), e.g. red cup" aria-label="Mark label">
+                  <select class="wb-input" id="markRoleSelect" aria-label="Mark role">
+                    <option value="object">object</option>
+                    <option value="target">target</option>
+                    <option value="keep-out">keep-out</option>
+                    <option value="tool">tool</option>
+                    <option value="landmark">landmark</option>
+                    <option value="unknown">unknown / ask</option>
+                  </select>
+                </div>
+                <div class="row">
+                  <input type="text" class="wb-input" id="markNoteInput" maxlength="400" placeholder="Note (optional), e.g. pick this up, don't touch" aria-label="Mark note">
+                </div>
+                <div class="row" style="justify-content:flex-end">
+                  <span class="mono" id="markFormError" style="flex:1;color:var(--c-deny);font-size:11px"></span>
+                  <button type="button" class="btn btn-sm" id="btnMarkCancel">Cancel</button>
+                  <button type="button" class="btn btn-sm btn-accent" id="btnMarkSave">Save mark</button>
+                </div>
+              </div>
+              <div class="cam-mark-list" id="camMarkList"></div>
             </div>
           </div>
 
@@ -3513,6 +3833,33 @@
       </div>
     </section>
   </main>
+
+  <!-- WORKBENCH CHAT DOCK (talks to the host model; information only) -->
+  <div class="chat-dock" id="chatDock">
+    <section class="chat-panel" id="chatPanel" aria-label="Workbench chat">
+      <button type="button" class="chat-head" id="chatHead" aria-expanded="false" aria-controls="chatBody">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M2.5 3.5H13.5V10.5H7L4 13V10.5H2.5V3.5Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+        </svg>
+        <span>Chat</span>
+        <span class="sub" id="chatSub">Ask the model about this cell</span>
+        <span class="chat-unread mono" id="chatUnread">0</span>
+        <svg class="chat-chevron" width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M3.5 10L8 5.5L12.5 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </button>
+      <div class="chat-body" id="chatBody">
+        <div class="chat-thread" id="chatThread" role="log" aria-live="polite">
+          <div class="chat-empty" id="chatEmpty">Messages go to the model in the host chat. Its replies show up here.</div>
+        </div>
+        <div class="chat-compose">
+          <textarea class="wb-input" id="chatInput" rows="2" maxlength="8000" placeholder="Message the model (Enter sends, Shift+Enter for a new line)" aria-label="Chat message"></textarea>
+          <button type="button" class="btn btn-sm btn-accent" id="btnChatSend">Send</button>
+        </div>
+        <div class="chat-foot">Chat is information only. Every move still goes through the gate (0 PL/SIL; keep the hardwired E-stop in reach).</div>
+      </div>
+    </section>
+  </div>
 
   <footer class="safety-footer">
     <span>Software pre-flight only (0 PL/SIL). Physical ISO 13850 E-stop required for all powered motion. Shortcut: Space / Esc -&gt; SW HOLD.</span>
@@ -6499,11 +6846,8 @@
     if (iconPause) iconPause.style.display = state.camera.live ? "inline" : "none";
     if (toggleLbl) toggleLbl.textContent = state.camera.live ? "Pause" : "Live Feed";
 
-    const hasValidFrame = Boolean(
-      state.camera.connected &&
-      typeof state.camera.dataUri === "string" &&
-      state.camera.dataUri.startsWith("data:image/")
-    );
+    const shownUri = sceneShownUri();
+    const hasValidFrame = Boolean(shownUri);
 
     if (camCard) camCard.classList.toggle("is-offline", !hasValidFrame);
 
@@ -6516,7 +6860,7 @@
 
     if (hasValidFrame) {
       if (img) {
-        if (img.src !== state.camera.dataUri) img.src = state.camera.dataUri;
+        if (img.src !== shownUri) img.src = shownUri;
         img.style.display = "block";
       }
       if (meta) {
@@ -7523,6 +7867,726 @@
     }, 1400);
   }
 
+  /* ==================== SCENE MARKS + WORKBENCH CHAT (information only) ==================== */
+  // Marks and chat never command motion and never change the trust tier.
+  // Every move still goes through propose_motion and the gate.
+  const MARK_ROLES = ["object", "target", "keep-out", "tool", "landmark", "unknown"];
+  const scene = {
+    annotating: false,
+    kind: "box",
+    frozen: false,
+    frozenUri: null,
+    frozenAt: null,
+    frozenDevice: null,
+    savedFrameKey: null,
+    marks: [],
+    revision: -1,
+    frame: null,
+    drag: null,
+    pending: null,
+    img: new Image(),
+    imgUri: null
+  };
+  const chat = {
+    open: false,
+    cursor: 0,
+    seen: new Set(),
+    unread: 0,
+    busy: false,
+    pollTimer: 0,
+    polling: false
+  };
+
+  function cssVar(name, fallback) {
+    const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    return v || fallback;
+  }
+
+  function markColor(mark) {
+    return mark && mark.source === "model" ? cssVar("--c-l1", "#E5A93B") : cssVar("--c-l0", "#2DD4BF");
+  }
+
+  function sceneShownUri() {
+    if (scene.frozen && scene.frozenUri) return scene.frozenUri;
+    const ok = state.camera.connected && typeof state.camera.dataUri === "string" && state.camera.dataUri.startsWith("data:image/");
+    return ok ? state.camera.dataUri : null;
+  }
+
+  /** Displayed image rectangle inside the viewport, honoring object-fit contain/cover. */
+  function sceneImageRect() {
+    const vp = document.getElementById("camViewport");
+    const img = document.getElementById("camFeedImg");
+    if (!vp || !img) return null;
+    const vw = vp.clientWidth;
+    const vh = vp.clientHeight;
+    const iw = img.naturalWidth || 0;
+    const ih = img.naturalHeight || 0;
+    if (!vw || !vh || !iw || !ih || img.style.display === "none") return null;
+    const fit = getComputedStyle(img).objectFit;
+    const s = fit === "cover" ? Math.max(vw / iw, vh / ih) : (fit === "fill" ? null : Math.min(vw / iw, vh / ih));
+    if (s === null) return { x: 0, y: 0, w: vw, h: vh, vw, vh };
+    const w = iw * s;
+    const h = ih * s;
+    return { x: (vw - w) / 2, y: (vh - h) / 2, w, h, vw, vh };
+  }
+
+  function drawMarksOn(ctx, rect, marks, opts) {
+    const o = opts || {};
+    const scale = o.scale || 1;
+    ctx.save();
+    ctx.lineJoin = "round";
+    ctx.font = "600 " + Math.round(11 * scale) + "px " + (o.font || "system-ui, sans-serif");
+    ctx.textBaseline = "top";
+    for (const m of marks) {
+      const col = markColor(m);
+      const x = rect.x + m.x * rect.w;
+      const y = rect.y + m.y * rect.h;
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 2 * scale;
+      ctx.setLineDash(m.role === "keep-out" ? [6 * scale, 4 * scale] : []);
+      if (m.kind === "box") {
+        const w = (m.w || 0) * rect.w;
+        const h = (m.h || 0) * rect.h;
+        ctx.fillStyle = m.role === "keep-out" ? "rgba(218,81,85,0.16)" : "rgba(0,0,0,0.10)";
+        ctx.fillRect(x, y, w, h);
+        ctx.strokeRect(x, y, w, h);
+      } else {
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.arc(x, y, 6 * scale, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(x, y, 2 * scale, 0, Math.PI * 2);
+        ctx.fillStyle = col;
+        ctx.fill();
+      }
+      ctx.setLineDash([]);
+      const tag = String(m.label || "") + (m.role ? " · " + m.role : "");
+      const pad = 3 * scale;
+      const tw = ctx.measureText(tag).width + pad * 2;
+      const th = 15 * scale;
+      let tx = m.kind === "box" ? x : x + 8 * scale;
+      let ty = m.kind === "box" ? y - th - 2 * scale : y - th / 2;
+      if (ty < rect.y) ty = m.kind === "box" ? y + 2 * scale : rect.y;
+      if (tx + tw > rect.x + rect.w) tx = Math.max(rect.x, rect.x + rect.w - tw);
+      ctx.fillStyle = "rgba(11,11,14,0.86)";
+      ctx.fillRect(tx, ty, tw, th);
+      ctx.fillStyle = col;
+      ctx.fillText(tag, tx + pad, ty + 2 * scale);
+    }
+    ctx.restore();
+  }
+
+  function renderSceneOverlay() {
+    const cv = document.getElementById("camMarkCanvas");
+    const vp = document.getElementById("camViewport");
+    if (!cv || !vp) return;
+    vp.classList.toggle("is-annotating", scene.annotating);
+    vp.classList.toggle("has-marks", scene.marks.length > 0);
+    const dpr = window.devicePixelRatio || 1;
+    const vw = vp.clientWidth;
+    const vh = vp.clientHeight;
+    if (cv.width !== Math.round(vw * dpr) || cv.height !== Math.round(vh * dpr)) {
+      cv.width = Math.round(vw * dpr);
+      cv.height = Math.round(vh * dpr);
+    }
+    const ctx = cv.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, vw, vh);
+    const rect = sceneImageRect();
+    if (!rect) return;
+    const marks = scene.marks.slice();
+    if (scene.pending) marks.push(Object.assign({ label: scene.pending.label || "new mark", role: "", source: "operator" }, scene.pending));
+    if (scene.drag && scene.drag.cur) {
+      const d = normDragBox(scene.drag);
+      marks.push({ kind: "box", x: d.x, y: d.y, w: d.w, h: d.h, label: "", role: "", source: "operator" });
+    }
+    drawMarksOn(ctx, rect, marks, { font: cssVar("--font-sans", "system-ui, sans-serif") });
+  }
+
+  function normDragBox(drag) {
+    const x0 = Math.min(drag.start.x, drag.cur.x);
+    const y0 = Math.min(drag.start.y, drag.cur.y);
+    const x1 = Math.max(drag.start.x, drag.cur.x);
+    const y1 = Math.max(drag.start.y, drag.cur.y);
+    return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+  }
+
+  function eventToNorm(ev) {
+    const rect = sceneImageRect();
+    const cv = document.getElementById("camMarkCanvas");
+    if (!rect || !cv) return null;
+    const b = cv.getBoundingClientRect();
+    const px = ev.clientX - b.left;
+    const py = ev.clientY - b.top;
+    const clamp = (v) => Math.min(1, Math.max(0, v));
+    return {
+      x: clamp((px - rect.x) / rect.w),
+      y: clamp((py - rect.y) / rect.h),
+      inside: px >= rect.x && px <= rect.x + rect.w && py >= rect.y && py <= rect.y + rect.h
+    };
+  }
+
+  function renderSceneControls() {
+    const t = document.getElementById("btnMarkToggle");
+    const f = document.getElementById("btnMarkFreeze");
+    const tag = document.getElementById("camFrozenTag");
+    const hint = document.getElementById("camMarkHint");
+    if (t) {
+      t.classList.toggle("btn-accent", scene.annotating);
+      t.setAttribute("aria-pressed", scene.annotating ? "true" : "false");
+      t.textContent = scene.annotating ? "Marking" : "Mark";
+    }
+    if (f) {
+      f.classList.toggle("btn-accent", scene.frozen);
+      f.setAttribute("aria-pressed", scene.frozen ? "true" : "false");
+      f.textContent = scene.frozen ? "Unfreeze" : "Freeze";
+    }
+    document.querySelectorAll("#markModeSwitch .view-seg").forEach((b) => {
+      b.classList.toggle("active", b.getAttribute("data-mark-kind") === scene.kind);
+    });
+    if (tag) {
+      tag.style.display = scene.frozen ? "block" : "none";
+      tag.textContent = "Frozen" + (scene.frozenAt ? " " + String(scene.frozenAt).slice(11, 19) : "");
+    }
+    if (hint) {
+      hint.textContent = scene.annotating
+        ? (scene.kind === "box" ? "Drag on the image to draw a box, then describe it." : "Click on the image to drop a point, then describe it.")
+        : "Marks tell the model what things are. They are information only: they never move the arm or change the trust tier.";
+    }
+  }
+
+  function renderMarkList() {
+    const list = document.getElementById("camMarkList");
+    if (!list) return;
+    list.textContent = "";
+    for (const m of scene.marks) {
+      const row = document.createElement("div");
+      row.className = "cam-mark-item";
+      const sw = document.createElement("span");
+      sw.className = "cam-mark-swatch";
+      sw.style.background = markColor(m);
+      const txt = document.createElement("span");
+      txt.className = "cam-mark-text";
+      const name = document.createElement("strong");
+      name.textContent = m.label;
+      const meta = document.createElement("span");
+      meta.className = "meta mono";
+      meta.textContent = m.role + " · " + m.kind + " · " + (m.source === "model" ? "model" : "you") + (m.note ? " · " + m.note : "");
+      txt.title = m.label + " (" + m.role + ")" + (m.note ? ": " + m.note : "");
+      txt.appendChild(name);
+      txt.appendChild(meta);
+      const acts = document.createElement("span");
+      acts.className = "cam-mark-actions";
+      const ed = document.createElement("button");
+      ed.type = "button";
+      ed.className = "btn btn-sm";
+      ed.textContent = "Edit";
+      ed.setAttribute("data-mark-edit", m.id);
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "btn btn-sm";
+      del.textContent = "Delete";
+      del.setAttribute("data-mark-del", m.id);
+      acts.appendChild(ed);
+      acts.appendChild(del);
+      row.appendChild(sw);
+      row.appendChild(txt);
+      row.appendChild(acts);
+      list.appendChild(row);
+    }
+  }
+
+  function renderScene() {
+    renderSceneControls();
+    renderMarkList();
+    renderSceneOverlay();
+  }
+
+  function applyMarksDoc(doc) {
+    if (!doc || !Array.isArray(doc.marks)) return false;
+    const rev = Number(doc.revision);
+    const changed = rev !== scene.revision || doc.marks.length !== scene.marks.length;
+    scene.marks = doc.marks.filter((m) => m && typeof m.label === "string" && Number.isFinite(Number(m.x)) && Number.isFinite(Number(m.y)));
+    scene.revision = Number.isFinite(rev) ? rev : scene.revision;
+    scene.frame = doc.frame || null;
+    if (changed) renderScene();
+    return changed;
+  }
+
+  function setFrozen(on) {
+    if (on) {
+      const uri = sceneShownUri();
+      if (!uri) {
+        showToast("No camera frame yet. Start the live feed or take a snapshot first.");
+        return false;
+      }
+      scene.frozen = true;
+      scene.frozenUri = uri;
+      scene.frozenAt = state.camera.fetchedAt || new Date().toISOString();
+      scene.frozenDevice = state.camera.device || state.bridge.cameraDevice || null;
+    } else {
+      scene.frozen = false;
+      scene.frozenUri = null;
+      scene.frozenAt = null;
+    }
+    renderCameraFeed();
+    renderScene();
+    return true;
+  }
+
+  function loadImage(uri) {
+    return new Promise((resolve, reject) => {
+      if (scene.imgUri === uri && scene.img.complete && scene.img.naturalWidth) {
+        resolve(scene.img);
+        return;
+      }
+      const im = new Image();
+      im.onload = () => {
+        scene.img = im;
+        scene.imgUri = uri;
+        resolve(im);
+      };
+      im.onerror = () => reject(new Error("frame did not decode"));
+      im.src = uri;
+    });
+  }
+
+  /** JPEG of the frame, optionally with marks drawn at full image resolution. */
+  async function renderSceneJpeg(uri, marks) {
+    const im = await loadImage(uri);
+    const w = im.naturalWidth || 640;
+    const h = im.naturalHeight || 360;
+    const cv = document.createElement("canvas");
+    cv.width = w;
+    cv.height = h;
+    const ctx = cv.getContext("2d");
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(im, 0, 0, w, h);
+    if (marks && marks.length) {
+      drawMarksOn(ctx, { x: 0, y: 0, w, h }, marks, { scale: Math.max(1, w / 640) });
+    }
+    return cv.toDataURL("image/jpeg", 0.88);
+  }
+
+  async function saveSceneComposite() {
+    const uri = scene.frozenUri || sceneShownUri();
+    if (!uri) return false;
+    try {
+      const marked = await renderSceneJpeg(uri, scene.marks);
+      const res = await bridge.callTool("app_scene_marks", withWorkspace({ action: "save", markedDataUri: marked }));
+      if (res && res.marks) applyMarksDoc(res);
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function openMarkForm(pending) {
+    scene.pending = pending;
+    const form = document.getElementById("camMarkForm");
+    const lab = document.getElementById("markLabelInput");
+    const role = document.getElementById("markRoleSelect");
+    const note = document.getElementById("markNoteInput");
+    const err = document.getElementById("markFormError");
+    lab.value = pending.label || "";
+    role.value = MARK_ROLES.includes(pending.role) ? pending.role : "object";
+    note.value = pending.note || "";
+    err.textContent = "";
+    document.getElementById("btnMarkSave").textContent = pending.id ? "Update mark" : "Save mark";
+    form.classList.add("show");
+    renderSceneOverlay();
+    setTimeout(() => lab.focus(), 0);
+  }
+
+  function closeMarkForm() {
+    scene.pending = null;
+    document.getElementById("camMarkForm").classList.remove("show");
+    renderSceneOverlay();
+  }
+
+  async function saveMarkFromForm() {
+    const p = scene.pending;
+    if (!p) return;
+    const label = document.getElementById("markLabelInput").value.trim();
+    const err = document.getElementById("markFormError");
+    if (!label) {
+      err.textContent = "Label is required.";
+      document.getElementById("markLabelInput").focus();
+      return;
+    }
+    const mark = {
+      label,
+      role: document.getElementById("markRoleSelect").value,
+      note: document.getElementById("markNoteInput").value.trim(),
+      kind: p.kind,
+      x: p.x,
+      y: p.y
+    };
+    if (p.kind === "box") {
+      mark.w = p.w;
+      mark.h = p.h;
+    }
+    if (p.id) mark.id = p.id;
+    const payload = { action: "save", mark };
+    const frameUri = scene.frozenUri || sceneShownUri();
+    const frameKey = scene.frozen ? ("frozen:" + scene.frozenAt) : ("live:" + state.camera.fetchedAt);
+    if (frameUri && frameKey !== scene.savedFrameKey) {
+      try {
+        payload.frameDataUri = await renderSceneJpeg(frameUri, null);
+        payload.frameCapturedAt = scene.frozen ? scene.frozenAt : (state.camera.fetchedAt || new Date().toISOString());
+        payload.device = (scene.frozen ? scene.frozenDevice : state.camera.device) || "";
+      } catch (_e) {}
+    }
+    const res = await bridge.callTool("app_scene_marks", withWorkspace(payload));
+    if (!res || res.ok === false || !Array.isArray(res.marks)) {
+      err.textContent = (res && res.error) ? String(res.error) : "Could not save the mark.";
+      return;
+    }
+    if (payload.frameDataUri) scene.savedFrameKey = frameKey;
+    closeMarkForm();
+    applyMarksDoc(res);
+    renderScene();
+    await saveSceneComposite();
+    bridge.updateModelContext({ event: "scene_marks_changed", marks: scene.marks, frame: scene.frame });
+    showToast("Mark saved: " + label);
+  }
+
+  async function deleteMark(id) {
+    const remaining = scene.marks.filter((m) => m.id !== id);
+    const args = { action: "delete", id };
+    const uri = scene.frozenUri || sceneShownUri();
+    if (uri && scene.frame && scene.frame.file) {
+      try { args.markedDataUri = await renderSceneJpeg(uri, remaining); } catch (_e) {}
+    }
+    const res = await bridge.callTool("app_scene_marks", withWorkspace(args));
+    if (res && Array.isArray(res.marks)) {
+      applyMarksDoc(res);
+      renderScene();
+    }
+  }
+
+  async function clearMarks() {
+    const res = await bridge.callTool("app_scene_marks", withWorkspace({ action: "clear" }));
+    closeMarkForm();
+    scene.savedFrameKey = null;
+    if (res && Array.isArray(res.marks)) applyMarksDoc(res);
+    scene.marks = [];
+    renderScene();
+    showToast("Marks cleared");
+  }
+
+  function describeMarksLine(m) {
+    const geom = m.kind === "box"
+      ? ("box x=" + m.x + " y=" + m.y + " w=" + m.w + " h=" + m.h)
+      : ("point x=" + m.x + " y=" + m.y);
+    return "- \"" + m.label + "\" (" + m.role + ", " + geom + ", by " + (m.source === "model" ? "model" : "operator") + ")" + (m.note ? " note: " + m.note : "");
+  }
+
+  function buildChatSuffix() {
+    const lines = [
+      "",
+      "[Sent from the Graft Robotics Workbench chat] Reply with the workbench_say tool so the answer appears in the Workbench chat.",
+      "Context: cell " + state.cellName + " (" + state.presetId + "), mode " + state.mode + ", trust tier " + state.trustTier + (state.swHold ? ", SW HOLD active" : "") + "."
+    ];
+    if (scene.marks.length) {
+      lines.push("Scene marks on the camera image (normalized 0..1):");
+      scene.marks.slice(0, 24).forEach((m) => lines.push(describeMarksLine(m)));
+    } else {
+      lines.push("Scene marks: none.");
+    }
+    lines.push("Chat and marks are information only; any motion still goes through get_cell_status, propose_motion and the gate.");
+    return lines.join("\n");
+  }
+
+  function appendChatBubble(msg) {
+    if (!msg || chat.seen.has(msg.id)) return false;
+    chat.seen.add(msg.id);
+    const thread = document.getElementById("chatThread");
+    const empty = document.getElementById("chatEmpty");
+    if (empty) empty.style.display = "none";
+    const nearBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 40;
+    const el = document.createElement("div");
+    el.className = "chat-msg " + (msg.role === "assistant" ? "assistant" : "operator");
+    el.textContent = String(msg.text || "");
+    const meta = document.createElement("span");
+    meta.className = "chat-meta mono";
+    const t = msg.ts ? String(msg.ts).slice(11, 16) : "";
+    meta.textContent = (msg.role === "assistant" ? "Model" : "You") + (t ? " · " + t : "") + (Array.isArray(msg.marks) && msg.marks.length ? " · marks: " + msg.marks.join(", ") : "");
+    el.appendChild(meta);
+    thread.appendChild(el);
+    if (nearBottom || msg.role !== "assistant") thread.scrollTop = thread.scrollHeight;
+    return true;
+  }
+
+  function renderChatHead() {
+    const panel = document.getElementById("chatPanel");
+    const head = document.getElementById("chatHead");
+    const badge = document.getElementById("chatUnread");
+    panel.classList.toggle("open", chat.open);
+    head.setAttribute("aria-expanded", chat.open ? "true" : "false");
+    badge.textContent = String(chat.unread);
+    badge.classList.toggle("show", chat.unread > 0 && !chat.open);
+  }
+
+  async function sendChatText(text) {
+    const clean = String(text || "").trim();
+    if (!clean || chat.busy) return false;
+    chat.busy = true;
+    try {
+      const res = await bridge.callTool("app_chat", withWorkspace({ action: "append", text: clean }));
+      if (res && res.message) appendChatBubble(res.message);
+      const prompt = clean + "\n" + buildChatSuffix();
+      const sent = await bridge.sendMessage(prompt);
+      if (!sent) {
+        copyText(prompt, "message; not embedded, paste it into the chat");
+      }
+      return true;
+    } finally {
+      chat.busy = false;
+    }
+  }
+
+  async function askAboutMarks() {
+    if (!scene.marks.length) {
+      showToast("No marks yet. Turn on Mark and draw on the camera image first.");
+      return;
+    }
+    await saveSceneComposite();
+    bridge.updateModelContext({ event: "scene_marks", marks: scene.marks, frame: scene.frame });
+    const lines = ["I marked " + scene.marks.length + " thing(s) on the Workbench camera image:"];
+    scene.marks.forEach((m) => lines.push(describeMarksLine(m)));
+    lines.push("Call get_scene_marks to see the picture with the marks drawn on it. Identify or confirm what each marked thing is, flag anything that looks wrong, and propose what to do with them. Use annotate_scene to mark anything I missed.");
+    chat.open = true;
+    renderChatHead();
+    await sendChatText(lines.join("\n"));
+  }
+
+  async function pollChatAndMarks() {
+    if (document.hidden || chat.polling) return;
+    chat.polling = true;
+    try {
+      const res = await bridge.callTool("app_chat", withWorkspace({ action: "list", since: chat.cursor }));
+      if (res && Array.isArray(res.messages)) {
+        for (const m of res.messages) {
+          const added = appendChatBubble(m);
+          if (added && m.role === "assistant" && !chat.open) chat.unread += 1;
+        }
+        if (Number.isFinite(Number(res.cursor))) chat.cursor = Math.max(chat.cursor, Number(res.cursor));
+        renderChatHead();
+      }
+      const doc = await bridge.callTool("app_scene_marks", withWorkspace({ action: "list" }));
+      if (doc && Array.isArray(doc.marks)) {
+        const changed = applyMarksDoc(doc);
+        // A model-added mark leaves the saved composite stale; redraw it from the frozen frame.
+        if (changed && scene.frozen && doc.frame && doc.frame.file && doc.frame.markedRevision !== doc.revision) {
+          await saveSceneComposite();
+        }
+      }
+    } catch (_e) {
+      // keep polling quietly
+    } finally {
+      chat.polling = false;
+    }
+  }
+
+  /* Standalone preview (no host): keep chat and marks in memory so the UI still works. */
+  const localScene = { chat: [], doc: { schema: "graft.scene_marks/0.1", revision: 0, updatedAt: null, frame: null, marks: [] } };
+  function localSceneChatFallback(name, args) {
+    const a = args || {};
+    if (name === "app_chat") {
+      if (a.action === "append") {
+        const text = String(a.text || "").trim().slice(0, 8000);
+        if (!text) return { ok: false, error: "text is required" };
+        const prev = localScene.chat.length ? localScene.chat[localScene.chat.length - 1].id : 0;
+        const message = { id: prev + 1, ts: new Date().toISOString(), role: "operator", text };
+        localScene.chat.push(message);
+        localScene.chat = localScene.chat.slice(-500);
+        return { ok: true, message, cursor: message.id };
+      }
+      const since = Number(a.since) || 0;
+      const last = localScene.chat.length ? localScene.chat[localScene.chat.length - 1].id : 0;
+      return { ok: true, messages: localScene.chat.filter((m) => m.id > since), cursor: last, total: localScene.chat.length };
+    }
+    const d = localScene.doc;
+    const bump = () => { d.revision += 1; d.updatedAt = new Date().toISOString(); };
+    if (a.action === "save") {
+      if (a.mark) {
+        const m = Object.assign({}, a.mark, { source: "operator" });
+        if (!m.label || !MARK_ROLES.includes(m.role)) return { ok: false, error: "label and a valid role are required" };
+        const idx = m.id ? d.marks.findIndex((x) => x.id === m.id) : -1;
+        if (idx >= 0) d.marks[idx] = Object.assign({}, d.marks[idx], m);
+        else d.marks.push(Object.assign(m, { id: "m-" + Math.random().toString(16).slice(2, 10) }));
+        bump();
+      }
+      if (a.frameDataUri) d.frame = Object.assign({}, d.frame, { file: "scene_frame.jpg", capturedAt: a.frameCapturedAt || null, device: a.device || null });
+      if (a.markedDataUri) d.frame = Object.assign({}, d.frame, { markedFile: "scene_marked.jpg", markedRevision: d.revision });
+      return Object.assign({ ok: true }, JSON.parse(JSON.stringify(d)));
+    }
+    if (a.action === "delete") {
+      d.marks = d.marks.filter((x) => x.id !== a.id);
+      bump();
+      return Object.assign({ ok: true }, JSON.parse(JSON.stringify(d)));
+    }
+    if (a.action === "clear") {
+      d.marks = [];
+      d.frame = null;
+      bump();
+      return Object.assign({ ok: true }, JSON.parse(JSON.stringify(d)));
+    }
+    return Object.assign({ ok: true }, JSON.parse(JSON.stringify(d)));
+  }
+
+  function wireSceneAndChat() {
+    const cv = document.getElementById("camMarkCanvas");
+    const feedImg = document.getElementById("camFeedImg");
+    if (feedImg) feedImg.addEventListener("load", () => renderSceneOverlay());
+
+    document.getElementById("btnMarkToggle").addEventListener("click", () => {
+      if (!scene.annotating) {
+        if (!scene.frozen && !setFrozen(true)) return;
+        scene.annotating = true;
+      } else {
+        scene.annotating = false;
+        scene.drag = null;
+      }
+      renderScene();
+    });
+    document.querySelectorAll("#markModeSwitch .view-seg").forEach((b) => {
+      b.addEventListener("click", () => {
+        scene.kind = b.getAttribute("data-mark-kind") === "point" ? "point" : "box";
+        renderSceneControls();
+      });
+    });
+    document.getElementById("btnMarkFreeze").addEventListener("click", () => {
+      if (scene.frozen) {
+        scene.annotating = false;
+        setFrozen(false);
+      } else {
+        setFrozen(true);
+      }
+    });
+    document.getElementById("btnMarkClear").addEventListener("click", () => {
+      const btn = document.getElementById("btnMarkClear");
+      // Two-click confirm without window.confirm (dialogs break in iframes).
+      if (btn.getAttribute("data-armed") !== "1") {
+        btn.setAttribute("data-armed", "1");
+        btn.textContent = "Clear all?";
+        setTimeout(() => { btn.removeAttribute("data-armed"); btn.textContent = "Clear"; }, 3000);
+        return;
+      }
+      btn.removeAttribute("data-armed");
+      btn.textContent = "Clear";
+      clearMarks();
+    });
+    document.getElementById("btnMarkAsk").addEventListener("click", () => askAboutMarks());
+    document.getElementById("btnMarkCancel").addEventListener("click", () => closeMarkForm());
+    document.getElementById("btnMarkSave").addEventListener("click", () => saveMarkFromForm());
+    ["markLabelInput", "markNoteInput"].forEach((id) => {
+      document.getElementById(id).addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" && !ev.isComposing) {
+          ev.preventDefault();
+          saveMarkFromForm();
+        } else if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeMarkForm();
+        }
+      });
+    });
+    document.getElementById("camMarkList").addEventListener("click", (ev) => {
+      const ed = ev.target.closest("[data-mark-edit]");
+      const del = ev.target.closest("[data-mark-del]");
+      if (ed) {
+        const m = scene.marks.find((x) => x.id === ed.getAttribute("data-mark-edit"));
+        if (m) openMarkForm(Object.assign({}, m));
+      } else if (del) {
+        deleteMark(del.getAttribute("data-mark-del"));
+      }
+    });
+
+    cv.addEventListener("pointerdown", (ev) => {
+      if (!scene.annotating || scene.pending) return;
+      const p = eventToNorm(ev);
+      if (!p || !p.inside) return;
+      ev.preventDefault();
+      if (scene.kind === "box") {
+        scene.drag = { start: p, cur: p };
+        try { cv.setPointerCapture(ev.pointerId); } catch (_e) {}
+      }
+    });
+    cv.addEventListener("pointermove", (ev) => {
+      if (!scene.drag) return;
+      const p = eventToNorm(ev);
+      if (!p) return;
+      scene.drag.cur = p;
+      renderSceneOverlay();
+    });
+    cv.addEventListener("pointerup", (ev) => {
+      if (!scene.annotating || scene.pending) return;
+      const p = eventToNorm(ev);
+      if (scene.kind === "point") {
+        if (p && p.inside) openMarkForm({ kind: "point", x: round4(p.x), y: round4(p.y) });
+        return;
+      }
+      if (!scene.drag) return;
+      if (p) scene.drag.cur = p;
+      const d = normDragBox(scene.drag);
+      scene.drag = null;
+      if (d.w < 0.01 || d.h < 0.01) {
+        renderSceneOverlay();
+        showToast("Drag to draw a box (or switch to Point)");
+        return;
+      }
+      openMarkForm({ kind: "box", x: round4(d.x), y: round4(d.y), w: round4(d.w), h: round4(d.h) });
+    });
+    cv.addEventListener("pointercancel", () => {
+      scene.drag = null;
+      renderSceneOverlay();
+    });
+    if (typeof ResizeObserver !== "undefined") {
+      new ResizeObserver(() => renderSceneOverlay()).observe(document.getElementById("camViewport"));
+    }
+
+    // Chat dock
+    document.getElementById("chatHead").addEventListener("click", () => {
+      chat.open = !chat.open;
+      if (chat.open) {
+        chat.unread = 0;
+        const thread = document.getElementById("chatThread");
+        setTimeout(() => { thread.scrollTop = thread.scrollHeight; document.getElementById("chatInput").focus(); }, 0);
+      }
+      renderChatHead();
+    });
+    const input = document.getElementById("chatInput");
+    const doSend = async () => {
+      const text = input.value;
+      if (!text.trim()) return;
+      input.value = "";
+      const ok = await sendChatText(text);
+      if (!ok) input.value = text;
+    };
+    input.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
+        ev.preventDefault();
+        doSend();
+      }
+    });
+    document.getElementById("btnChatSend").addEventListener("click", doSend);
+
+    chat.pollTimer = setInterval(pollChatAndMarks, 2500);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) pollChatAndMarks();
+    });
+    renderChatHead();
+    renderScene();
+  }
+
+  function round4(n) {
+    return Math.round(Number(n) * 10000) / 10000;
+  }
+
   /* ==================== TOOL BRIDGE INTEGRATION ==================== */
   let hydratedOnce = false;
   let serverCharterDocs = null;
@@ -7844,6 +8908,9 @@
   }
 
   function localToolFallback(name, args) {
+    if (name === "app_chat" || name === "app_scene_marks") {
+      return localSceneChatFallback(name, args);
+    }
     if (name === "app_get_camera_frame") {
       return {
         connected: false,
@@ -9985,6 +11052,7 @@
   seedInitialReceipts();
   syncThemeIcons();
   wireEvents();
+  wireSceneAndChat();
   renderAll();
   bridge.start();
 })();

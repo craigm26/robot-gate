@@ -42,6 +42,7 @@ The bundled `graft-robotics` MCP server (`scripts/workbench-mcp.mjs`, advertisin
 
 - **Cell & Workbench**: `open_workbench`, `get_cell_status`, `scaffold_robot_cell`, `open_charter_viewer`
 - **Verified Motion & Hold**: `propose_motion`, `execute_verified_motion`, `software_hold`
+- **Workbench Chat & Scene Marks (information only)**: `workbench_say` (reply into the Workbench chat panel when the operator writes from it), `get_scene_marks` (the operator's labeled boxes and points on the USB camera image, plus the marked frame as an image), `annotate_scene` (add or update a mark). Marks and chat never command motion, never change the trust tier, and a keep-out mark is not a signed keep-out zone; every move still goes through `propose_motion` and the gate.
 - **Compliance & Regulatory Checks**:
   - `run_compliance_check`: offline checks for `summary`, `boundary`, `change_status`, `spoc_status` (ISO 10218-2:2025 Single Point of Control), `cra_hardening` (EU CRA 2024/2847), `verify_audit`, `registry_check` (Hazard Registry), `passport_verify` (10-year EU 2023/1230 Annex IV chain), plus network/agentic fleet checks `sensor_fabric` and `interop_lease`.
   - `check_annex_m_contact`: ISO 10218-2:2025 Annex M 29-region collaborative contact force (N) and pressure (N/cm2) reference check (fails closed on prohibited transient regions `skull_forehead`, `face`, `neck_larynx`).

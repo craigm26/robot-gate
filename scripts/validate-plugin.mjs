@@ -685,7 +685,7 @@ async function main() {
       return `server=${init.serverInfo.name}@${init.serverInfo.version}, entrypoints=[${agUi.entrypoints.join(", ")}]`;
     });
 
-    await check("mcp", "tools/list: 10 model + 15 app-only tools, exact entrypoints & eager tool parity", async () => {
+    await check("mcp", "tools/list: 13 model + 17 app-only tools, exact entrypoints & eager tool parity", async () => {
       const listed = await mcp.request("tools/list", {});
       assert(Array.isArray(listed.tools), "tools/list must return tools array");
 
@@ -701,12 +701,12 @@ async function main() {
         }
       }
 
-      assert.equal(modelTools.length, 10, `Expected 10 model tools, got ${modelTools.length}: ${modelTools.join(", ")}`);
-      assert.equal(appOnlyTools.length, 15, `Expected 15 app-only tools, got ${appOnlyTools.length}: ${appOnlyTools.join(", ")}`);
-      for (const reqModel of ["run_compliance_check", "check_annex_m_contact", "export_compliance_bundle"]) {
+      assert.equal(modelTools.length, 13, `Expected 13 model tools, got ${modelTools.length}: ${modelTools.join(", ")}`);
+      assert.equal(appOnlyTools.length, 17, `Expected 17 app-only tools, got ${appOnlyTools.length}: ${appOnlyTools.join(", ")}`);
+      for (const reqModel of ["run_compliance_check", "check_annex_m_contact", "export_compliance_bundle", "workbench_say", "get_scene_marks", "annotate_scene"]) {
         assert(modelTools.includes(reqModel), `Missing expected compliance model tool: ${reqModel}`);
       }
-      for (const reqApp of ["app_get_camera_frame", "app_bob_move_pose", "app_command_gripper", "app_arm_hardware", "app_run_compliance"]) {
+      for (const reqApp of ["app_get_camera_frame", "app_bob_move_pose", "app_command_gripper", "app_arm_hardware", "app_run_compliance", "app_chat", "app_scene_marks"]) {
         assert(appOnlyTools.includes(reqApp), `Missing expected live-bridge/compliance app-only tool: ${reqApp}`);
       }
 
@@ -746,7 +746,7 @@ async function main() {
         assert.equal(liveToolsByName.get(name)?.annotations?.destructiveHint, true, `${name} must be destructiveHint: true`);
       }
 
-      return `10 model + 15 app-only = ${listed.tools.length} tools, all annotated; all ${eagerToolNames.length} eager tools verified`;
+      return `13 model + 17 app-only = ${listed.tools.length} tools, all annotated; all ${eagerToolNames.length} eager tools verified`;
     });
 
     await check("mcp", "resources/list & resources/read serve all 3 ui:// HTML apps with strict CSP", async () => {
