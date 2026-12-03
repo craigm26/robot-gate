@@ -7878,6 +7878,7 @@
     frozenUri: null,
     frozenAt: null,
     frozenDevice: null,
+    annotatedUri: null,
     savedFrameKey: null,
     marks: [],
     revision: -1,
@@ -8170,13 +8171,29 @@
     return cv.toDataURL("image/jpeg", 0.88);
   }
 
-  async function saveSceneComposite() {
-    const uri = scene.frozenUri || sceneShownUri();
+  async function saveSceneComposite(attempt) {
+    const tries = Number(attempt) || 0;
+    const hasSavedFrame = Boolean(scene.frame && scene.frame.file);
+    const uri = scene.annotatedUri || (hasSavedFrame ? null : (scene.frozenUri || sceneShownUri()));
     if (!uri) return false;
+    const rev = scene.revision;
+    const marksSnapshot = scene.marks.slice();
     try {
-      const marked = await renderSceneJpeg(uri, scene.marks);
-      const res = await bridge.callTool("app_scene_marks", withWorkspace({ action: "save", markedDataUri: marked }));
-      if (res && res.marks) applyMarksDoc(res);
+      const marked = await renderSceneJpeg(uri, marksSnapshot);
+      const payload = { action: "save", markedDataUri: marked, markedRevision: rev };
+      if (!hasSavedFrame) {
+        payload.frameDataUri = await renderSceneJpeg(uri, null);
+        payload.frameCapturedAt = scene.frozen ? scene.frozenAt : (state.camera.fetchedAt || new Date().toISOString());
+        payload.device = (scene.frozen ? scene.frozenDevice : state.camera.device) || "";
+      }
+      const res = await bridge.callTool("app_scene_marks", withWorkspace(payload));
+      if (res && res.marks) {
+        if (payload.frameDataUri) scene.annotatedUri = uri;
+        applyMarksDoc(res);
+        if (res.stale && tries < 1 && scene.revision !== rev) {
+          return saveSceneComposite(tries + 1);
+        }
+      }
       return true;
     } catch (_e) {
       return false;
@@ -8230,7 +8247,8 @@
     }
     if (p.id) mark.id = p.id;
     const payload = { action: "save", mark };
-    const frameUri = scene.frozenUri || sceneShownUri();
+    const shouldCaptureFrame = !p.id || !scene.annotatedUri;
+    const frameUri = shouldCaptureFrame ? (scene.frozenUri || sceneShownUri()) : null;
     const frameKey = scene.frozen ? ("frozen:" + scene.frozenAt) : ("live:" + state.camera.fetchedAt);
     if (frameUri && frameKey !== scene.savedFrameKey) {
       try {
@@ -8244,7 +8262,12 @@
       err.textContent = (res && res.error) ? String(res.error) : "Could not save the mark.";
       return;
     }
-    if (payload.frameDataUri) scene.savedFrameKey = frameKey;
+    if (payload.frameDataUri) {
+      scene.savedFrameKey = frameKey;
+      scene.annotatedUri = frameUri;
+    } else if (!scene.annotatedUri && frameUri) {
+      scene.annotatedUri = frameUri;
+    }
     closeMarkForm();
     applyMarksDoc(res);
     renderScene();
@@ -8256,14 +8279,20 @@
   async function deleteMark(id) {
     const remaining = scene.marks.filter((m) => m.id !== id);
     const args = { action: "delete", id };
-    const uri = scene.frozenUri || sceneShownUri();
+    const uri = scene.annotatedUri;
     if (uri && scene.frame && scene.frame.file) {
-      try { args.markedDataUri = await renderSceneJpeg(uri, remaining); } catch (_e) {}
+      try {
+        args.markedDataUri = await renderSceneJpeg(uri, remaining);
+        args.markedRevision = scene.revision;
+      } catch (_e) {}
     }
     const res = await bridge.callTool("app_scene_marks", withWorkspace(args));
     if (res && Array.isArray(res.marks)) {
       applyMarksDoc(res);
       renderScene();
+      if (res.stale && scene.annotatedUri) {
+        await saveSceneComposite();
+      }
     }
   }
 
@@ -8271,6 +8300,7 @@
     const res = await bridge.callTool("app_scene_marks", withWorkspace({ action: "clear" }));
     closeMarkForm();
     scene.savedFrameKey = null;
+    scene.annotatedUri = null;
     if (res && Array.isArray(res.marks)) applyMarksDoc(res);
     scene.marks = [];
     renderScene();
@@ -8378,9 +8408,9 @@
       }
       const doc = await bridge.callTool("app_scene_marks", withWorkspace({ action: "list" }));
       if (doc && Array.isArray(doc.marks)) {
-        const changed = applyMarksDoc(doc);
-        // A model-added mark leaves the saved composite stale; redraw it from the frozen frame.
-        if (changed && scene.frozen && doc.frame && doc.frame.file && doc.frame.markedRevision !== doc.revision) {
+        applyMarksDoc(doc);
+        // A model-added mark leaves the saved composite stale; redraw it from the annotated frame.
+        if (scene.annotatedUri && doc.frame && doc.frame.file && doc.frame.markedRevision !== doc.revision) {
           await saveSceneComposite();
         }
       }
@@ -8421,8 +8451,12 @@
         bump();
       }
       if (a.frameDataUri) d.frame = Object.assign({}, d.frame, { file: "scene_frame.jpg", capturedAt: a.frameCapturedAt || null, device: a.device || null });
-      if (a.markedDataUri) d.frame = Object.assign({}, d.frame, { markedFile: "scene_marked.jpg", markedRevision: d.revision });
-      return Object.assign({ ok: true }, JSON.parse(JSON.stringify(d)));
+      if (a.markedDataUri) {
+        const stale = !a.mark && Number.isInteger(Number(a.markedRevision)) && Number(a.markedRevision) !== d.revision;
+        if (!stale) d.frame = Object.assign({}, d.frame, { markedFile: "scene_marked.jpg", markedRevision: d.revision });
+        return Object.assign({ ok: true, stale }, JSON.parse(JSON.stringify(d)));
+      }
+      return Object.assign({ ok: true, stale: false }, JSON.parse(JSON.stringify(d)));
     }
     if (a.action === "delete") {
       d.marks = d.marks.filter((x) => x.id !== a.id);

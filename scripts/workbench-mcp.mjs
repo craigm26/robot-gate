@@ -1666,7 +1666,7 @@ function writeSceneImages(workspaceDir, args) {
 function formatSceneMarksText(doc) {
   const lines = [];
   if (!doc.marks.length) {
-    lines.push("No scene marks yet. The operator can mark objects on the Workbench camera card (Bench tab), or you can add one with annotate_scene.");
+    lines.push("No scene marks yet. The operator can mark objects on the Workbench camera card (Cell tab), or you can add one with annotate_scene.");
   } else {
     lines.push(`${doc.marks.length} scene mark(s) on the camera image (normalized 0..1 coordinates, x right, y down):`);
     for (const m of doc.marks) {
@@ -3292,6 +3292,7 @@ const TOOL_DEFINITIONS = [
         id: { type: "string", description: "For delete: mark id." },
         frameDataUri: { type: "string", description: "Optional JPEG data URI of the frozen frame." },
         markedDataUri: { type: "string", description: "Optional JPEG data URI of the frame with marks drawn." },
+        markedRevision: { type: "number", description: "Optional scene marks revision that markedDataUri was rendered from." },
         frameCapturedAt: { type: "string", description: "Optional ISO time the frame was captured." },
         device: { type: "string", description: "Optional camera device the frame came from." },
         workspaceDir: { type: "string", description: "Optional robot cell workspace directory." },
@@ -5799,12 +5800,23 @@ async function handleToolCall(name, rawArgs) {
         };
       }
       if (action === "save") {
-        const img = writeSceneImages(workspaceDir, args);
+        const hasMarkedRev = args.markedRevision !== undefined && args.markedRevision !== null;
+        const requestedMarkedRev = hasMarkedRev ? Number(args.markedRevision) : null;
+        if (hasMarkedRev && (!Number.isInteger(requestedMarkedRev) || requestedMarkedRev < 0)) {
+          return { isError: true, content: [{ type: "text", text: "app_scene_marks: markedRevision must be a non-negative integer." }] };
+        }
+        const hasMark = Boolean(args.mark && typeof args.mark === "object");
+        const preDoc = readSceneMarks(workspaceDir);
+        const compositeStale = Boolean(
+          args.markedDataUri !== undefined && !hasMark && hasMarkedRev && requestedMarkedRev !== preDoc.revision,
+        );
+        const imgArgs = compositeStale ? { frameDataUri: args.frameDataUri } : args;
+        const img = writeSceneImages(workspaceDir, imgArgs);
         if (!img.ok) {
           return { isError: true, content: [{ type: "text", text: `app_scene_marks: ${img.error}` }], structuredContent: img };
         }
         let mark = null;
-        if (args.mark && typeof args.mark === "object") {
+        if (hasMark) {
           const res = upsertSceneMark(workspaceDir, args.mark, "operator");
           if (!res.ok) {
             return { isError: true, content: [{ type: "text", text: `app_scene_marks: ${res.error}` }], structuredContent: res };
@@ -5821,25 +5833,39 @@ async function handleToolCall(name, rawArgs) {
           }
           if (img.written.marked) {
             frame.markedFile = "scene_marked.jpg";
-            frame.markedRevision = doc.revision;
+            frame.markedRevision = hasMarkedRev ? requestedMarkedRev : doc.revision;
           }
           doc = writeSceneMarks(workspaceDir, { ...doc, frame });
         }
         return {
-          content: [{ type: "text", text: mark ? `Saved mark ${mark.id} "${mark.label}".` : "Saved scene images." }],
-          structuredContent: { ok: true, mark, ...doc },
+          content: [
+            {
+              type: "text",
+              text: compositeStale
+                ? `Skipped stale composite (rendered rev ${requestedMarkedRev}, current rev ${doc.revision}).`
+                : (mark ? `Saved mark ${mark.id} "${mark.label}".` : "Saved scene images."),
+            },
+          ],
+          structuredContent: { ok: true, stale: compositeStale, mark, ...doc },
         };
       }
       if (action === "delete") {
         const id = String(args.id || "").trim();
+        const hasMarkedRev = args.markedRevision !== undefined && args.markedRevision !== null;
+        const requestedMarkedRev = hasMarkedRev ? Number(args.markedRevision) : null;
+        if (hasMarkedRev && (!Number.isInteger(requestedMarkedRev) || requestedMarkedRev < 0)) {
+          return { isError: true, content: [{ type: "text", text: "app_scene_marks: markedRevision must be a non-negative integer." }] };
+        }
         const doc = readSceneMarks(workspaceDir);
+        const preRev = doc.revision;
         const before = doc.marks.length;
         doc.marks = doc.marks.filter((m) => m.id !== id);
         if (doc.marks.length === before) {
           return { isError: true, content: [{ type: "text", text: `app_scene_marks: no mark with id '${id}'.` }] };
         }
         let saved = writeSceneMarks(workspaceDir, doc, { bump: true });
-        if (args.markedDataUri !== undefined) {
+        const compositeStale = Boolean(args.markedDataUri !== undefined && hasMarkedRev && requestedMarkedRev !== preRev);
+        if (args.markedDataUri !== undefined && !compositeStale) {
           const img = writeSceneImages(workspaceDir, { markedDataUri: args.markedDataUri });
           if (img.ok) {
             saved = writeSceneMarks(workspaceDir, {
@@ -5850,7 +5876,7 @@ async function handleToolCall(name, rawArgs) {
         }
         return {
           content: [{ type: "text", text: `Deleted mark ${id}.` }],
-          structuredContent: { ok: true, ...saved },
+          structuredContent: { ok: true, stale: compositeStale, ...saved },
         };
       }
       if (action === "clear") {
