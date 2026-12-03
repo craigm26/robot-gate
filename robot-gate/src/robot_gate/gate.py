@@ -802,16 +802,24 @@ def run_gate_check(
     return signed_receipt
 
 
-def _resolve_verify_public_key(root: Path, config: GateConfig) -> Path | None:
-    candidates: list[Path] = []
-    if config.public_key_path:
-        candidates.append((root / config.public_key_path).resolve())
-    candidates.append((root / ".robot-gate" / "keys" / "robot_gate.pub.pem").resolve())
-    candidates.append((root / ".robot-gate" / "keys" / "cell.pub").resolve())
+def _resolve_verify_public_key(
+    root: Path, config: GateConfig, *, kid: str | None = None
+) -> tuple[Path | None, bool]:
+    """Resolve workspace Ed25519 public key. Returns (path, matched_configured_path)."""
+    configured_path = (root / config.public_key_path).resolve() if config.public_key_path else None
+    if configured_path is not None and configured_path.is_file():
+        return configured_path, True
+    candidates: list[Path] = [
+        (root / ".robot-gate" / "keys" / "robot_gate.pub.pem").resolve(),
+        (root / ".robot-gate" / "keys" / "cell.pub").resolve(),
+        (root / "keys" / "manifest-ed25519-public.pem").resolve(),
+    ]
+    if kid and all(ch.isalnum() or ch in "._-" for ch in kid):
+        candidates.append((root / "keys" / "rrf" / f"{kid}.pem").resolve())
     for cand in candidates:
         if cand.is_file():
-            return cand
-    return (root / config.public_key_path).resolve() if config.public_key_path else None
+            return cand, False
+    return configured_path, False
 
 
 def verify_cell_workspace(
@@ -836,7 +844,7 @@ def verify_cell_workspace(
             raw_gate_yaml = loaded_raw
     cfg = config if config is not None else (GateConfig.load(gate_yaml_path) if gate_yaml_path.is_file() else GateConfig())
     explicit_kid = str(raw_gate_yaml["signing_kid"]) if "signing_kid" in raw_gate_yaml and raw_gate_yaml["signing_kid"] else None
-    pub_key_path = _resolve_verify_public_key(root, cfg)
+    pub_key_path, matched_configured_key = _resolve_verify_public_key(root, cfg)
 
     errors: list[str] = []
     checks: dict[str, Any] = {}
@@ -863,10 +871,16 @@ def verify_cell_workspace(
             manifest_info["signed"] = bool(manifest.signature_b64)
             manifest_info["signature_kid"] = manifest.signature_kid
             if cfg.require_signed_manifest or manifest.signature_b64:
+                manifest_pub_key, manifest_key_configured = _resolve_verify_public_key(
+                    root, cfg, kid=manifest.signature_kid
+                )
+                if manifest_pub_key is not None:
+                    pub_key_path = manifest_pub_key
+                enforce_kid = explicit_kid if (cfg.require_signed_manifest or manifest_key_configured or matched_configured_key) else None
                 sig_res = verify_manifest_signature(
                     manifest_path,
                     pub_key_path,
-                    expected_kid=explicit_kid,
+                    expected_kid=enforce_kid,
                 )
                 manifest_info["signature_valid"] = sig_res.valid
                 manifest_info["signature_verified_via"] = sig_res.verified_via
