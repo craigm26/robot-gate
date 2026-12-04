@@ -1102,9 +1102,18 @@
     padding: 10px 12px 12px;
   }
 
-  /* Main Container & Tabs */
+  /* Main Container & Tabs (with persistent collapsible left-side Chat rail) */
+  .workspace-shell {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+    align-items: stretch;
+    width: 100%;
+  }
+
   .main {
     flex: 1;
+    min-width: 0;
     padding: 10px 12px 14px;
     max-width: 1560px;
     width: 100%;
@@ -1694,24 +1703,34 @@
     gap: 4px;
   }
 
-  /* ==================== WORKBENCH CHAT DOCK ==================== */
+  /* ==================== WORKBENCH PERSISTENT LEFT CHAT RAIL ==================== */
   .chat-dock {
     position: sticky;
-    bottom: 0;
-    z-index: 60;
+    top: 86px;
+    align-self: flex-start;
+    z-index: 30;
+    width: 316px;
+    flex-shrink: 0;
+    height: calc(100dvh - 114px);
+    min-height: 360px;
+    background: var(--bg-elevated);
+    border-right: 1px solid var(--border);
     display: flex;
-    justify-content: flex-end;
-    padding: 0 12px 8px;
-    pointer-events: none;
+    flex-direction: column;
+    transition: width 0.16s ease;
+  }
+
+  .chat-dock.collapsed {
+    width: 44px;
   }
 
   .chat-panel {
-    pointer-events: auto;
-    width: min(440px, 100%);
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-focus);
-    border-radius: var(--radius-lg);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    background: transparent;
     overflow: hidden;
   }
 
@@ -1720,25 +1739,38 @@
     align-items: center;
     gap: 7px;
     width: 100%;
-    padding: 7px 10px;
-    background: transparent;
+    padding: 9px 10px;
+    background: var(--bg-panel);
     border: 0;
+    border-bottom: 1px solid var(--border);
     color: var(--text-primary);
     font: inherit;
     font-size: 12px;
     font-weight: 600;
     cursor: pointer;
     text-align: left;
+    flex-shrink: 0;
+  }
+
+  .chat-head:hover {
+    background: var(--bg-hover);
   }
 
   .chat-head .sub {
-    flex: 1;
-    font-weight: 400;
-    color: var(--text-muted);
-    font-size: 11px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    display: none;
+  }
+
+  .chat-tab-pill {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--c-l2-bg);
+    border: 1px solid var(--c-l2-bd);
+    color: var(--c-l2);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin-left: auto;
   }
 
   .chat-unread {
@@ -1759,38 +1791,76 @@
 
   .chat-chevron {
     transition: transform 0.15s ease;
+    color: var(--text-muted);
   }
 
-  .chat-panel.open .chat-chevron {
+  .chat-dock.collapsed .chat-head {
+    flex-direction: column;
+    justify-content: flex-start;
+    padding: 12px 6px;
+    gap: 10px;
+    height: 100%;
+    border-bottom: 0;
+  }
+
+  .chat-dock.collapsed .chat-head-label {
+    writing-mode: vertical-rl;
+    transform: rotate(180deg);
+    letter-spacing: 0.06em;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .chat-dock.collapsed .chat-tab-pill {
+    display: none;
+  }
+
+  .chat-dock.collapsed .chat-chevron {
     transform: rotate(180deg);
   }
 
   .chat-body {
     display: none;
-    border-top: 1px solid var(--border);
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
   }
 
   .chat-panel.open .chat-body {
-    display: block;
+    display: flex;
+  }
+
+  .chat-context-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 6px 10px;
+    font-size: 10.5px;
+    color: var(--text-muted);
+    background: var(--bg-canvas);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
   }
 
   .chat-thread {
-    max-height: 280px;
-    min-height: 90px;
+    flex: 1;
+    min-height: 100px;
     overflow-y: auto;
-    padding: 8px 10px;
+    padding: 10px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 7px;
   }
 
   .chat-empty {
     color: var(--text-muted);
     font-size: 11.5px;
+    line-height: 1.45;
   }
 
   .chat-msg {
-    max-width: 88%;
+    max-width: 92%;
     padding: 6px 9px;
     border-radius: var(--radius-md);
     font-size: 12px;
@@ -1824,6 +1894,8 @@
     align-items: flex-end;
     padding: 8px 10px;
     border-top: 1px solid var(--border);
+    background: var(--bg-panel);
+    flex-shrink: 0;
   }
 
   .chat-compose textarea {
@@ -1834,9 +1906,45 @@
   }
 
   .chat-foot {
-    padding: 0 10px 7px;
-    font-size: 10.5px;
+    padding: 5px 10px 7px;
+    font-size: 10px;
     color: var(--text-muted);
+    background: var(--bg-panel);
+    flex-shrink: 0;
+  }
+
+  @media (max-width: 860px) {
+    .workspace-shell {
+      flex-direction: column;
+    }
+    .chat-dock {
+      position: relative;
+      top: 0;
+      width: 100%;
+      height: auto;
+      min-height: 0;
+      border-right: 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .chat-dock.collapsed {
+      width: 100%;
+    }
+    .chat-dock.collapsed .chat-head {
+      flex-direction: row;
+      padding: 7px 10px;
+      height: auto;
+      gap: 7px;
+    }
+    .chat-dock.collapsed .chat-head-label {
+      writing-mode: horizontal-tb;
+      transform: none;
+    }
+    .chat-dock.collapsed .chat-tab-pill {
+      display: inline-block;
+    }
+    .chat-thread {
+      max-height: 220px;
+    }
   }
 
   /* Servo Table */
@@ -3191,7 +3299,39 @@
     </button>
   </div>
 
-  <main class="main">
+  <div class="workspace-shell" id="workspaceShell">
+    <!-- PERSISTENT COLLAPSIBLE LEFT-SIDE CHAT RAIL (connected to active tab & cell) -->
+    <aside class="chat-dock" id="chatDock" aria-label="Persistent Workbench chat rail">
+      <section class="chat-panel open" id="chatPanel" aria-label="Workbench chat">
+        <button type="button" class="chat-head" id="chatHead" aria-expanded="true" aria-controls="chatBody" title="Collapse or expand chat rail">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M2.5 3.5H13.5V10.5H7L4 13V10.5H2.5V3.5Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+          </svg>
+          <span class="chat-head-label">Chat</span>
+          <span class="sub" id="chatSub">Connected to Cell</span>
+          <span class="chat-tab-pill mono" id="chatTabPill">CELL</span>
+          <span class="chat-unread mono" id="chatUnread">0</span>
+          <svg class="chat-chevron" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M10 3.5L5.5 8L10 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <div class="chat-body" id="chatBody">
+          <div class="chat-context-bar mono" id="chatContextBar">
+            <span id="chatContextText">Tab: Cell · L0_OBSERVE</span>
+          </div>
+          <div class="chat-thread" id="chatThread" role="log" aria-live="polite">
+            <div class="chat-empty" id="chatEmpty">Persistent chat connected across every Workbench tab. Messages go to the model with your active tab and cell state.</div>
+          </div>
+          <div class="chat-compose">
+            <textarea class="wb-input" id="chatInput" rows="2" maxlength="8000" placeholder="Ask about this tab or cell (Enter sends, Shift+Enter newline)" aria-label="Chat message"></textarea>
+            <button type="button" class="btn btn-sm btn-accent" id="btnChatSend">Send</button>
+          </div>
+          <div class="chat-foot">Chat is information only. Every move still goes through the gate (0 PL/SIL; keep the hardwired E-stop in reach).</div>
+        </div>
+      </section>
+    </aside>
+
+    <main class="main">
     <!-- ==================== TAB 1: CELL COCKPIT ==================== -->
     <section class="tab-pane active" id="tab-cell" role="tabpanel">
       <div class="cockpit-grid">
@@ -3931,32 +4071,6 @@
       </div>
     </section>
   </main>
-
-  <!-- WORKBENCH CHAT DOCK (talks to the host model; information only) -->
-  <div class="chat-dock" id="chatDock">
-    <section class="chat-panel" id="chatPanel" aria-label="Workbench chat">
-      <button type="button" class="chat-head" id="chatHead" aria-expanded="false" aria-controls="chatBody">
-        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-          <path d="M2.5 3.5H13.5V10.5H7L4 13V10.5H2.5V3.5Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
-        </svg>
-        <span>Chat</span>
-        <span class="sub" id="chatSub">Ask the model about this cell</span>
-        <span class="chat-unread mono" id="chatUnread">0</span>
-        <svg class="chat-chevron" width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-          <path d="M3.5 10L8 5.5L12.5 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-        </svg>
-      </button>
-      <div class="chat-body" id="chatBody">
-        <div class="chat-thread" id="chatThread" role="log" aria-live="polite">
-          <div class="chat-empty" id="chatEmpty">Messages go to the model in the host chat. Its replies show up here.</div>
-        </div>
-        <div class="chat-compose">
-          <textarea class="wb-input" id="chatInput" rows="2" maxlength="8000" placeholder="Message the model (Enter sends, Shift+Enter for a new line)" aria-label="Chat message"></textarea>
-          <button type="button" class="btn btn-sm btn-accent" id="btnChatSend">Send</button>
-        </div>
-        <div class="chat-foot">Chat is information only. Every move still goes through the gate (0 PL/SIL; keep the hardwired E-stop in reach).</div>
-      </div>
-    </section>
   </div>
 
   <footer class="safety-footer">
@@ -8071,8 +8185,16 @@
     img: new Image(),
     imgUri: null
   };
+  const _savedChatOpen = (() => {
+    try {
+      const v = localStorage.getItem("graft_wb_chat_open");
+      if (v === "0" || v === "false") return false;
+      if (v === "1" || v === "true") return true;
+    } catch {}
+    return typeof window !== "undefined" ? window.innerWidth > 860 : true;
+  })();
   const chat = {
-    open: false,
+    open: _savedChatOpen,
     cursor: 0,
     seen: new Set(),
     unread: 0,
@@ -9110,7 +9232,7 @@
     const lines = [
       "",
       "[Sent from the Graft Robotics Workbench chat] Reply with the workbench_say tool so the answer appears in the Workbench chat.",
-      "Context: cell " + state.cellName + " (" + state.presetId + "), mode " + state.mode + ", trust tier " + state.trustTier + (state.swHold ? ", SW HOLD active" : "") + "."
+      "Context: tab " + (state.activeTab || "cell") + ", cell " + state.cellName + " (" + state.presetId + "), mode " + state.mode + ", trust tier " + state.trustTier + (state.swHold ? ", SW HOLD active" : "") + "."
     ];
     if (scene.marks.length) {
       lines.push("Scene marks on the camera image (normalized 0..1):");
@@ -9143,13 +9265,25 @@
   }
 
   function renderChatHead() {
+    const dock = document.getElementById("chatDock");
     const panel = document.getElementById("chatPanel");
     const head = document.getElementById("chatHead");
     const badge = document.getElementById("chatUnread");
-    panel.classList.toggle("open", chat.open);
-    head.setAttribute("aria-expanded", chat.open ? "true" : "false");
-    badge.textContent = String(chat.unread);
-    badge.classList.toggle("show", chat.unread > 0 && !chat.open);
+    const tabPill = document.getElementById("chatTabPill");
+    const ctxText = document.getElementById("chatContextText");
+    const tabName = String(state.activeTab || "cell");
+    const tabLabel = tabName.charAt(0).toUpperCase() + tabName.slice(1);
+    if (dock) dock.classList.toggle("collapsed", !chat.open);
+    if (panel) panel.classList.toggle("open", chat.open);
+    if (head) head.setAttribute("aria-expanded", chat.open ? "true" : "false");
+    if (tabPill) tabPill.textContent = tabLabel.toUpperCase();
+    if (ctxText) {
+      ctxText.textContent = "Tab: " + tabLabel + " · " + (state.cellName || "cell") + " · " + (state.trustTier || "L0_OBSERVE");
+    }
+    if (badge) {
+      badge.textContent = String(chat.unread);
+      badge.classList.toggle("show", chat.unread > 0 && !chat.open);
+    }
   }
 
   async function sendChatText(text) {
@@ -9410,15 +9544,17 @@
       new ResizeObserver(() => renderSceneOverlay()).observe(document.getElementById("camViewport"));
     }
 
-    // Chat dock
+    // Persistent collapsible left-side chat rail
     document.getElementById("chatHead").addEventListener("click", () => {
       chat.open = !chat.open;
+      try { localStorage.setItem("graft_wb_chat_open", chat.open ? "1" : "0"); } catch {}
       if (chat.open) {
         chat.unread = 0;
         const thread = document.getElementById("chatThread");
         setTimeout(() => { thread.scrollTop = thread.scrollHeight; document.getElementById("chatInput").focus(); }, 0);
       }
       renderChatHead();
+      requestAnimationFrame(renderCanvases);
     });
     const input = document.getElementById("chatInput");
     const doSend = async () => {
@@ -9990,6 +10126,7 @@
     document.querySelectorAll(".tab-pane").forEach((pane) => {
       pane.classList.toggle("active", pane.id === "tab-" + tab);
     });
+    renderChatHead();
     if (tab === "bounds") renderBoundsEditor();
     if (tab === "charter") renderCharter();
     if (tab === "receipts") renderReceipts();

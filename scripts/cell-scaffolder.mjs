@@ -1247,68 +1247,83 @@ cell_bridge:
 `;
 }
 
-function renderForeseenChangesYaml({ cellName, presetId }) {
-  return `# EU 2023/1230 Art. 3(16) & ISO 10218:2025 Foreseen Changes Register
-schema: "graft.foreseen_changes/1.0"
+function renderForeseenChangesYaml({ cellName, presetId, organization = "Graft Robotics", privateKeyPem = null, kid = null }) {
+  const today = new Date().toISOString().slice(0, 10);
+  const declaredBy = String(organization || cellName || "Integrators").trim() || "Integrators";
+  const body = `# Foreseen changes for this cell (draft format 0.1).
+# Declare only changes your risk assessment actually covers. Anything not listed
+# goes to a named person for review. Edit and re-sign: robot-gate foreseen sign --dir .
+version: 0.1-draft
+declared_by: ${yamlStr(declaredBy)}
+declared_on: '${today}'
+risk_assessment_ref: 'PENDING-RA-REF (replace with your ISO 12100 risk assessment ref and re-sign)'
 cell_name: ${yamlStr(cellName)}
 preset: ${yamlStr(presetId)}
-foreseen_non_substantial_changes:
-  - id: "workspace_tighten"
-    description: "Inward workspace reduction within originally validated bounds"
-    requires_resign: true
-    demotes_trust_to_l0: false
-  - id: "keepout_add_or_expand"
-    description: "Adding a new keep-out AABB or expanding an existing exclusion zone"
-    requires_resign: true
-    demotes_trust_to_l0: false
-  - id: "limit_reduction"
-    description: "Reducing max_tcp_velocity_mps or max_contact_force_n"
-    requires_resign: true
-    demotes_trust_to_l0: false
-substantial_modifications_requiring_l0_demotion:
-  - id: "workspace_widen"
-    description: "Any outward expansion of workspace_box_m"
-    requires_resign: true
-    demotes_trust_to_l0: true
-    requires_iso_12100_review: true
-  - id: "keepout_shrink_or_remove"
-    description: "Shrinking or removing any declared exclusion box"
-    requires_resign: true
-    demotes_trust_to_l0: true
-    requires_iso_12100_review: true
-  - id: "limit_increase"
-    description: "Increasing max TCP velocity or contact force ceiling"
-    requires_resign: true
-    demotes_trust_to_l0: true
-    requires_iso_12100_review: true
-  - id: "hardware_or_sensor_swap"
-    description: "Replacing end-effector, actuator bus, or hard_gate sensor"
-    requires_resign: true
-    demotes_trust_to_l0: true
-    requires_iso_12100_review: true
-`;
+rules:
+  - kind: limits
+    direction: tighter_only
+  - kind: hardware
+    remeasure: true
+  - kind: task
+    paths:
+      - skills/*
+      - policies/*
+  - kind: checks
+    allow_added: true
+  - kind: software
+    log_only: true
+    review_on: major_version`;
+  if (privateKeyPem && kid) {
+    const sig = crypto.sign(null, Buffer.from(body, "utf8"), privateKeyPem).toString("base64");
+    return `${body}\n# FORESEEN-SIG kid=${kid} sig=${sig}\n`;
+  }
+  return `${body}\n`;
 }
 
-function buildHardwareSafetyBoundary({ cellName, presetId }) {
+function buildHardwareSafetyBoundary({ cellName, presetId, organization = "Graft Robotics" }) {
+  const today = new Date().toISOString().slice(0, 10);
+  const plainDecl =
+    "Graft Robotics software (robot-gate, graft-core, robot-md-gateway) is a software-only pre-flight check and audit layer. It claims 0 PL/SIL risk-reduction credit, is NOT a safety component under EU 2023/1230, and NEVER replaces a hardwired ISO 13850 emergency stop or ISO 13849-1 safety relays.";
   return {
-    schema: "graft.hardware_safety_boundary/1.0",
-    cell_name: cellName,
-    preset: presetId,
-    pl_sil_credit: "0 PL/SIL",
-    pl_sil_numeric: 0,
-    iso_13850_hardwired_estop_required: true,
-    iso_13849_safety_relay_required: true,
-    software_hold_is_not_estop: true,
-    statement: SAFETY_NOTICE,
-    standards_reference: [
-      "ISO 10218-1:2025",
-      "ISO 10218-2:2025",
-      "ISO 13850",
-      "ISO 13849-1",
-      "ISO/TS 15066",
-      "EU 2023/1230",
-    ],
-    created_at: new Date().toISOString(),
+    schema_version: "0.1-draft",
+    status: "draft_template",
+    cell_id: String(cellName || `${presetId}-cell-1`),
+    embodiment: String(presetId || "so-arm101").replace(/-/g, "_"),
+    rrn: null,
+    organization: String(organization || "REPLACE: Manufacturer or System Integrator Legal Name"),
+    updated_at_utc: new Date().toISOString(),
+    software_pl_sil_credit: 0,
+    zero_pl_sil_credit: true,
+    non_safety_component_declaration: plainDecl,
+    canonical_safety_boundary: plainDecl,
+    safety_plc: {
+      manufacturer: "REPLACE: e.g. Pilz / Siemens / Sick",
+      model: "REPLACE: e.g. PNOZmulti 2 PNOZ m B0",
+      firmware_version: "REPLACE: firmware revision",
+      certificate_ref: "REPLACE: TUV / DGUV / Notified Body certificate number",
+    },
+    estop_circuit: {
+      circuit_id: "REPLACE: e.g. ES-CELL-01",
+      standard: "ISO 13850",
+      stop_category: "0",
+      hardwired_independent_of_host: true,
+      actuators_power_removed: true,
+      notes: "Hardwired emergency stop circuit removes actuator energy independently of host OS and robot-gate.",
+    },
+    functional_safety: {
+      standard: "ISO 13849-1:2023",
+      target_pl: "PLd",
+      category: "Cat 3",
+      sistema_report_ref: "REPLACE: e.g. SISTEMA-CELL-01-revA.pdf",
+      sistema_sha256: null,
+    },
+    risk_assessment: {
+      standard: "ISO 12100:2010",
+      document_ref: "REPLACE: e.g. RA-2027-014",
+      revision: "rev A",
+      assessor: "REPLACE: Responsible safety engineer or consultant",
+      date: today,
+    },
   };
 }
 
@@ -1690,12 +1705,26 @@ export function scaffoldCell({
   const gateYamlPath = path.join(absDir, "gate.yaml");
   writeAtomic(gateYamlPath, gateYamlText, 0o644);
 
-  // 4. foreseen_changes.yaml
+  // 4. foreseen_changes.yaml (0.1-draft, Ed25519 FORESEEN-SIG signed)
   const foreseenPath = path.join(absDir, "foreseen_changes.yaml");
-  writeAtomic(foreseenPath, renderForeseenChangesYaml({ cellName: resolvedCellName, presetId }), 0o644);
+  writeAtomic(
+    foreseenPath,
+    renderForeseenChangesYaml({
+      cellName: resolvedCellName,
+      presetId,
+      organization: resolvedOrg,
+      privateKeyPem: kp.privateKeyPem,
+      kid: kp.kid,
+    }),
+    0o644,
+  );
 
-  // 5. hardware_safety_boundary.json
-  const boundaryObj = buildHardwareSafetyBoundary({ cellName: resolvedCellName, presetId });
+  // 5. hardware_safety_boundary.json (0.1-draft template)
+  const boundaryObj = buildHardwareSafetyBoundary({
+    cellName: resolvedCellName,
+    presetId,
+    organization: resolvedOrg,
+  });
   const boundaryPath = path.join(absDir, "hardware_safety_boundary.json");
   writeAtomic(boundaryPath, JSON.stringify(boundaryObj, null, 2) + "\n", 0o644);
 

@@ -1811,6 +1811,19 @@ function readGatewayBearerToken(workspaceDir) {
   }
 }
 
+function isBridgeBoundToWorkspace(workspaceDir, stateLike) {
+  if (!stateLike?.bridge?.reachable) return false;
+  const liveDir = stateLike.liveCellDir || stateLike.bridge?.liveCellDir || null;
+  if (!liveDir || typeof liveDir !== "string" || !liveDir.trim()) {
+    return true;
+  }
+  try {
+    return path.resolve(workspaceDir) === path.resolve(liveDir.trim());
+  } catch {
+    return false;
+  }
+}
+
 function createBridgeForState(workspaceDir, stateLike = null) {
   return createLiveBridge({
     cellUrl: stateLike?.cellUrl || process.env.GRAFT_CELL_URL || "http://127.0.0.1:8785",
@@ -3919,7 +3932,8 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
   let forwardedToGateway = false;
   let gatewayResponse = null;
 
-  if (!dryRunRequested && state.bridge?.reachable && state.armed === true) {
+  const bridgeMatched = isBridgeBoundToWorkspace(workspaceDir, state);
+  if (!dryRunRequested && bridgeMatched && state.armed === true) {
     const planPayload = {
       goal: proposal.goal,
       plan_hash: proposal.planHash,
@@ -3999,7 +4013,7 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
     forwardedToBridge = true;
   }
 
-  if (dryRunRequested && state.bridge?.reachable && typeof bridge.recordTrustRun === "function") {
+  if (dryRunRequested && bridgeMatched && typeof bridge.recordTrustRun === "function") {
     await bridge.recordTrustRun({ skill_name: "workbench_verified_dry_run" }).catch(() => {});
   }
 
@@ -4133,7 +4147,7 @@ async function engageSoftwareHold(workspaceDir, reason) {
   const bridge = createBridgeForState(workspaceDir, state);
   let bridgeForwarded = false;
   let bridgeResponse = null;
-  if (state.bridge?.reachable) {
+  if (isBridgeBoundToWorkspace(workspaceDir, state)) {
     bridgeResponse = await bridge.engageHold(holdReason);
     bridgeForwarded = Boolean(bridgeResponse.ok);
   }
@@ -4956,10 +4970,10 @@ async function handleToolCall(name, rawArgs) {
         }
       }
 
-      // Forward to live robot-gate (:8785) if reachable
+      // Forward to live robot-gate (:8785) only when bound to this workspace
       let bridgeForwarded = false;
       let bridgeResponse = null;
-      if (stateBefore.bridge?.reachable) {
+      if (isBridgeBoundToWorkspace(effectiveDir, stateBefore)) {
         const bridge = createBridgeForState(effectiveDir, stateBefore);
         if (isPromotion) {
           bridgeResponse = await bridge.promoteTrust({
@@ -5100,7 +5114,7 @@ async function handleToolCall(name, rawArgs) {
 
       let bridgeForwarded = false;
       let bridgeResponse = null;
-      if (stateBefore.bridge?.reachable) {
+      if (isBridgeBoundToWorkspace(workspaceDir, stateBefore)) {
         const bridge = createBridgeForState(workspaceDir, stateBefore);
         bridgeResponse = await bridge.releaseHold({
           operator,
@@ -5355,7 +5369,7 @@ async function handleToolCall(name, rawArgs) {
       let liveDispatched = false;
       let bridgeResponse = null;
 
-      if (liveHardware && stateBefore.bridge?.reachable) {
+      if (liveHardware && isBridgeBoundToWorkspace(workspaceDir, stateBefore)) {
         bridgeResponse = await bridge.moveBob({
           pose,
           xyz_m: [...poseSpec.tcp_xyz_m],
@@ -5568,7 +5582,7 @@ async function handleToolCall(name, rawArgs) {
       let liveDispatched = false;
       let bridgeResponse = null;
 
-      if (liveHardware && stateBefore.bridge?.reachable) {
+      if (liveHardware && isBridgeBoundToWorkspace(workspaceDir, stateBefore)) {
         bridgeResponse = await bridge.commandGripper({
           action,
           position_pct: targetPct,
@@ -5704,7 +5718,7 @@ async function handleToolCall(name, rawArgs) {
 
       let liveDispatched = false;
       let bridgeResponse = null;
-      if (stateBefore.bridge?.reachable) {
+      if (isBridgeBoundToWorkspace(workspaceDir, stateBefore)) {
         const bridge = createBridgeForState(workspaceDir, stateBefore);
         bridgeResponse = targetArmed
           ? await bridge.arm({ estop_verified: estopVerified, confirm_hardware_estop: estopVerified })

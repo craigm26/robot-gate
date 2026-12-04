@@ -535,10 +535,12 @@ export function createLiveBridge({
 
     const activeCellDir = bridgeReachable
       ? (bobStatus?.workspace_dir ??
+          bobStatus?.workspace ??
           bobStatus?.cell_dir ??
           bobStatus?.root_dir ??
           bobStatus?.dir ??
           healthRes.data?.workspace_dir ??
+          healthRes.data?.workspace ??
           healthRes.data?.cell_dir ??
           healthRes.data?.root_dir ??
           healthRes.data?.dir ??
