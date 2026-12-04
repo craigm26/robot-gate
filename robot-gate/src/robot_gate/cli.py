@@ -2396,18 +2396,18 @@ def _cmd_digital_instructions(args: argparse.Namespace) -> int:
     return 0
 
 
-_CONNECT_CLOUD_CLIENTS: frozenset[str] = frozenset({"claude", "antigravity", "codex", "gemini"})
+_CONNECT_CLOUD_CLIENTS: frozenset[str] = frozenset({"claude", "antigravity", "codex", "gemini", "cursor"})
 
 _CONNECT_CLIENTS: dict[str, dict[str, str]] = {
     "claude": {
         "label": "Claude Code",
         "config_filename": ".mcp.json",
-        "transport": "MCP v0.5.0 (19 tools / 7 playbooks)",
+        "transport": "MCP plugin 0.6.1 (30 tools, 9 playbooks) + robot-gate 0.5.1 (23 OSS MCP tools)",
     },
     "antigravity": {
         "label": "Google Antigravity",
         "config_filename": "mcp_config.json",
-        "transport": "Side-Pane MCP App Workbench v0.5.0",
+        "transport": "Side-Pane MCP App Workbench 0.6.1 (30 tools, 9 playbooks)",
     },
     "codex": {
         "label": "OpenAI Codex CLI",
@@ -2417,7 +2417,12 @@ _CONNECT_CLIENTS: dict[str, dict[str, str]] = {
     "gemini": {
         "label": "Gemini CLI",
         "config_filename": "gemini-extension.json",
-        "transport": "Gemini CLI Extension + MCP v0.5.0",
+        "transport": "Gemini CLI Extension + robot-gate 0.5.1 MCP",
+    },
+    "cursor": {
+        "label": "Cursor",
+        "config_filename": "cursor-mcp.json",
+        "transport": "Cursor MCP Server (.cursor/mcp.json) + robot-gate 0.5.1",
     },
     "mlx": {
         "label": "Apple Silicon MLX (Air-Gapped LAN)",
@@ -2597,7 +2602,7 @@ def _render_connect_client_config(
     if client == "gemini":
         doc = {
             "name": "graft-robotics",
-            "version": "0.5.0",
+            "version": "0.5.1",
             "description": f"Deterministic L0 OBSERVE pre-flight safety boundary for {robot_label} ({env_label})",
             "mcpServers": {
                 "graft_robotics": {
@@ -2608,6 +2613,25 @@ def _render_connect_client_config(
             "contextFileName": "FIRST_PROMPT.md",
         }
         return "gemini-extension.json", json.dumps(doc, indent=2) + "\n"
+
+    if client == "cursor":
+        doc = {
+            "mcpServers": {
+                "graft-robotics": {
+                    "command": "uvx",
+                    "args": ["robot-gate", "mcp", "--dir", ws_str],
+                    "env": {
+                        "GRAFT_STARTING_TRUST_LEVEL": "L0_OBSERVE",
+                    },
+                }
+            },
+            "_meta": {
+                "client": "cursor",
+                "target_path": ".cursor/mcp.json",
+                "safety_boundary": SAFETY_BOUNDARY_STATEMENT,
+            },
+        }
+        return "cursor-mcp.json", json.dumps(doc, indent=2) + "\n"
 
     if client == "mlx":
         doc = {

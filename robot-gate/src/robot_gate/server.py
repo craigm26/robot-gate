@@ -6058,6 +6058,7 @@ def create_app(
             "ok": True,
             "version": __version__,
             "mode": runtime.mode,
+            "workspace": str(runtime.root),
             "estop_latched": runtime.estop_latched,
             "watchdog": runtime._watchdog_status(),
             "safety_boundary": SAFETY_BOUNDARY_STATEMENT,

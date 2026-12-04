@@ -61,11 +61,15 @@ const FILE_EDIT_TOOL_NAMES = new Set([
   'Write',
   'Edit',
   'MultiEdit',
+  'write_file',
+  'edit_file',
 ]);
 
 const PROTECTED_MANIFEST_BASENAMES = new Set([
   'robot.md',
   'envelope.json',
+  'foreseen_changes.yaml',
+  'hardware_safety_boundary.json',
 ]);
 
 function readStdinSync() {
@@ -198,6 +202,7 @@ function extractEditedFilePaths(args) {
     args.file_path,
     args.filePath,
     args.path,
+    args.Path,
     args.target_file,
     args.TargetFile,
   ];

@@ -133,6 +133,9 @@ _CONNECT_CLIENT_ALIASES: dict[str, str] = {
     "gemini": "gemini",
     "gemini-cli": "gemini",
     "gemini_cli": "gemini",
+    "cursor": "cursor",
+    "cursor-ide": "cursor",
+    "cursor_ide": "cursor",
     "apple_mlx": "apple_mlx",
     "apple-mlx": "apple_mlx",
     "mlx": "apple_mlx",
@@ -239,7 +242,7 @@ def build_connect_agent_bundle(
     raw_client = (client or "claude").strip().lower()
     norm_client = _CONNECT_CLIENT_ALIASES.get(raw_client)
     if norm_client is None:
-        supported = ["claude", "antigravity", "codex", "gemini", "apple_mlx", "google_gemma4"]
+        supported = ["claude", "antigravity", "codex", "gemini", "cursor", "apple_mlx", "google_gemma4"]
         raise ValueError(f"Unsupported client '{client}'. Expected one of: {supported}")
 
     raw_robot = (robot or "ur5e").strip().lower().replace("-", "_")
@@ -362,6 +365,25 @@ def build_connect_agent_bundle(
             "gemini extensions install https://github.com/craigm26/robot-gate",
             "uvx robot-gate mcp --dir .",
             "uv tool install robot-md-gateway --with-executables-from robot-md --with bounded-embodiment --with castor-hal",
+        ]
+    elif norm_client == "cursor":
+        config_filename = ".cursor/mcp.json"
+        config_format = "json"
+        server_env = {"GRAFT_CELL_URL": "http://127.0.0.1:8785", **vault_env_block}
+        config_obj = {
+            "mcpServers": {
+                "graft-robotics": {
+                    "command": "uvx",
+                    "args": ["robot-gate", "mcp", "--dir", "."],
+                    "env": server_env,
+                },
+            }
+        }
+        config_text = json.dumps(config_obj, indent=2)
+        client_label = f"Cursor (.cursor/mcp.json, robot-gate {__version__})"
+        install_commands = [
+            "uvx robot-gate mcp --dir .",
+            'uvx robot-gate connect --client cursor --robot ur5e --env industrial',
         ]
     elif norm_client == "apple_mlx":
         config_filename = "graft-apple-mlx.json"
@@ -918,16 +940,24 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         ),
         "inputSchema": {
             "type": "object",
-            "required": ["robot_name"],
+            "required": [],
             "properties": {
                 "robot_name": {
                     "type": "string",
-                    "description": "Name of the robot cell (e.g. desk_arm_01 or bob).",
+                    "description": "Name of the robot cell (e.g. desk_arm_01 or bob). Alias: cellName.",
+                },
+                "cellName": {
+                    "type": "string",
+                    "description": "Alias for robot_name (plugin parity).",
                 },
                 "robot_type": {
                     "type": "string",
                     "default": "so-arm101",
-                    "description": "Robot preset or type (so-arm101, ur5e, fairino-fr5, xarm6, asimov-1).",
+                    "description": "Robot preset or type (so-arm101, ur5e, fairino-fr5, xarm6, asimov-1). Alias: preset.",
+                },
+                "preset": {
+                    "type": "string",
+                    "description": "Alias for robot_type (plugin parity).",
                 },
                 "workspace_bounds_m": {
                     "type": "object",
@@ -1170,7 +1200,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "client": {
                     "type": "string",
                     "default": "claude",
-                    "description": "AI client: claude | antigravity | codex | gemini | apple_mlx | google_gemma4.",
+                    "description": "AI client: claude | antigravity | codex | gemini | cursor | apple_mlx | google_gemma4.",
                 },
                 "robot": {
                     "type": "string",
@@ -1367,6 +1397,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "force_n": {"type": "number", "description": "Contact force in Newtons."},
                 "pressure_n_cm2": {"type": "number", "description": "Optional contact pressure in N/cm2."},
                 "contact_mode": {"type": "string", "enum": ["quasi_static", "transient"], "default": "quasi_static"},
+                "transient": {
+                    "type": "boolean",
+                    "description": "Alias for contact_mode: true sets contact_mode='transient', false sets 'quasi_static'.",
+                },
             },
             "required": ["body_region", "force_n"],
             "additionalProperties": False,
@@ -1597,6 +1631,31 @@ def _render_prompt(name: str, arguments: dict[str, Any]) -> dict[str, Any] | Non
     }
 
 
+def _normalize_plan_args(args: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    """Normalize MCP plan arguments so plugin-style step keys (target_m, label) work cleanly."""
+    if not isinstance(args, dict):
+        return {}, "plan arguments must be an object"
+    raw_steps = args.get("steps")
+    if not isinstance(raw_steps, list) or not raw_steps:
+        return {}, "steps must be a non-empty list of waypoint objects"
+    norm_steps: list[dict[str, Any]] = []
+    for idx, step in enumerate(raw_steps):
+        if not isinstance(step, dict):
+            return {}, f"steps[{idx}] must be an object"
+        s = dict(step)
+        if "target_xyz_m" not in s and "target_m" in s:
+            s["target_xyz_m"] = s["target_m"]
+        if "target_xyz_m" not in s:
+            return {}, f"steps[{idx}] missing target_xyz_m (or target_m) [x, y, z] coordinates"
+        if not s.get("name"):
+            s["name"] = str(s.get("label") or f"step_{idx + 1}")
+        norm_steps.append(s)
+    out = dict(args)
+    out["goal"] = str(args.get("goal") or "Verified motion plan")
+    out["steps"] = norm_steps
+    return out, None
+
+
 class RobotGateMCPServer:
     """Stateful MCP JSON-RPC 2.0 handler backed by RobotGateRuntime."""
 
@@ -1636,14 +1695,23 @@ class RobotGateMCPServer:
 
     def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "robot_scaffold_cell":
+            resolved_name = str(
+                args.get("robot_name") or args.get("cellName") or args.get("cell_name") or ""
+            ).strip()
+            resolved_type = str(
+                args.get("robot_type") or args.get("preset") or "so-arm101"
+            ).strip()
+            resolved_org = str(
+                args.get("declared_by") or args.get("organization") or "integrator"
+            ).strip()
             res = _scaffold_robot_cell(
                 self.root,
-                robot_name=str(args.get("robot_name") or ""),
-                robot_type=str(args.get("robot_type") or "so-arm101"),
+                robot_name=resolved_name,
+                robot_type=resolved_type,
                 workspace_bounds_m=args.get("workspace_bounds_m"),
                 max_speed_mps=args.get("max_speed_mps", 0.25),
                 max_payload_kg=args.get("max_payload_kg", 0.5),
-                declared_by=str(args.get("declared_by") or "integrator"),
+                declared_by=resolved_org,
                 include_gateway=bool(args.get("include_gateway", True)),
                 overwrite=bool(args.get("overwrite", False)),
             )
@@ -1706,7 +1774,10 @@ class RobotGateMCPServer:
         if name == "robot_dry_run_plan":
             if not self._manifest_exists():
                 return self._uninitialized_response("robot_dry_run_plan")
-            plan = IntentPlan.from_dict(args)
+            norm_args, norm_err = _normalize_plan_args(args)
+            if norm_err:
+                return {"ok": False, "approved": False, "error": norm_err}
+            plan = IntentPlan.from_dict(norm_args)
             res = dry_run_plan(self.root, self.config, plan)
             if res.approved:
                 self._approved_dry_runs[res.plan_hash] = res
@@ -1715,7 +1786,10 @@ class RobotGateMCPServer:
         if name == "robot_execute_plan":
             if not self._manifest_exists():
                 return self._uninitialized_response("robot_execute_plan")
-            plan = IntentPlan.from_dict(args)
+            norm_args, norm_err = _normalize_plan_args(args)
+            if norm_err:
+                return {"ok": False, "succeeded": False, "error": norm_err}
+            plan = IntentPlan.from_dict(norm_args)
             p_hash = plan.plan_hash()
             dry = self._approved_dry_runs.get(p_hash)
             if dry is None:
@@ -2120,7 +2194,26 @@ class RobotGateMCPServer:
             body_region = str(args.get("body_region") or "")
             force_n = float(args.get("force_n", 0.0))
             pressure = float(args["pressure_n_cm2"]) if args.get("pressure_n_cm2") is not None else None
-            mode = str(args.get("contact_mode") or "quasi_static")
+            raw_mode = args.get("contact_mode")
+            raw_transient = args.get("transient")
+            if raw_transient is not None and not isinstance(raw_transient, bool):
+                return {"ok": False, "allowed": False, "error": "transient must be a boolean"}
+            if raw_mode is not None and raw_transient is not None:
+                expected = "transient" if raw_transient else "quasi_static"
+                if str(raw_mode) != expected:
+                    return {
+                        "ok": False,
+                        "allowed": False,
+                        "error": f"conflicting contact_mode={raw_mode!r} and transient={raw_transient!r}",
+                    }
+            if raw_mode is not None:
+                mode = str(raw_mode)
+            elif raw_transient is not None:
+                mode = "transient" if raw_transient else "quasi_static"
+            else:
+                mode = "quasi_static"
+            if mode not in ("quasi_static", "transient"):
+                return {"ok": False, "allowed": False, "error": f"invalid contact_mode: {mode!r}"}
             verdict = check_collaborative_contact_limits(
                 body_region,
                 force_n=force_n,
