@@ -342,6 +342,14 @@ def load_manifest(path: Path) -> RobotManifest:
         if rcan_emb is not None:
             embodiments[rcan_emb.name] = rcan_emb
             top_level_ee_consumed = True
+        elif str(data.get("driver", "")).strip().lower() == "microduck" or isinstance(data.get("microduck"), dict):
+            # Compatibility with OpenCastor `castor duck` ROBOT.md manifests
+            # (flat `robot_name: duck / driver: microduck / microduck: {transport, host, port}`).
+            md_preset = dict(PRESET_EMBODIMENTS["microduck"])
+            md_preset["allowed_tools"] = list(_PRESET_ALLOWED_TOOLS["microduck"])
+            emb_name = str(data.get("robot_name") or "microduck")
+            embodiments[emb_name] = _parse_embodiment(emb_name, md_preset)
+            top_level_ee_consumed = True
 
     all_ees: list[EndEffectorConfig] = []
     for emb in embodiments.values():
@@ -575,16 +583,16 @@ PRESET_EMBODIMENTS: dict[str, dict[str, Any]] = {
         "max_tcp_drift_mm": 0.50,
     },
     "microduck": {
-        "hal_driver": "castor_hal.drivers.microduck",
+        "hal_driver": "castor.drivers.microduck_driver",
         "dof": 14,
         "workspace_box_m": {"x": [-0.60, 0.60], "y": [-0.60, 0.60], "z": [0.00, 0.35]},
         "exclusion_boxes_m": [
             {"name": "floor_plane", "min": [-0.65, -0.65, -0.05], "max": [0.65, 0.65, 0.00]},
             {"name": "bench_edge", "min": [0.55, -0.65, -0.05], "max": [0.75, 0.65, 0.35]},
         ],
-        "max_tcp_velocity_mps": 0.25,
+        "max_tcp_velocity_mps": 0.20,
         "max_contact_force_n": 8.0,
-        "min_bus_voltage_v": 7.0,
+        "min_bus_voltage_v": 6.6,
         "max_temp_c": 55.0,
         "max_joint_drift_rad": 0.05,
         "max_tcp_drift_mm": 2.0,
