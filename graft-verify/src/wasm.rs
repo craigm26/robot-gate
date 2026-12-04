@@ -343,6 +343,8 @@ pub fn checked_compliance_pack_to_json(c: &CheckedCompliancePack) -> Value {
             "estop_circuit_id": h.estop_circuit_id,
             "estop_standard": h.estop_standard,
             "target_pl": h.target_pl,
+            "is_draft_template": h.is_draft_template,
+            "placeholder_fields": h.placeholder_fields,
         })),
         "sbom": c.sbom.as_ref().map(|s| json!({
             "format": s.format,

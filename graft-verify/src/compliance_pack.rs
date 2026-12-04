@@ -69,6 +69,51 @@ pub struct HardwareBoundarySummary {
     pub estop_circuit_id: Option<String>,
     pub estop_standard: Option<String>,
     pub target_pl: Option<String>,
+    pub is_draft_template: bool,
+    pub placeholder_fields: Vec<String>,
+}
+
+fn collect_hsb_placeholders(val: &Value, prefix: &str, out: &mut Vec<String>) {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let path = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                collect_hsb_placeholders(v, &path, out);
+            }
+        }
+        Value::Array(arr) => {
+            for (idx, item) in arr.iter().enumerate() {
+                collect_hsb_placeholders(item, &format!("{prefix}[{idx}]"), out);
+            }
+        }
+        Value::String(s) => {
+            if s.contains("REPLACE:") {
+                out.push(if prefix.is_empty() {
+                    "value".into()
+                } else {
+                    prefix.to_string()
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn detect_hsb_draft(doc: &Value) -> (bool, Vec<String>) {
+    let mut fields = Vec::new();
+    let status_is_draft = doc
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("draft_template"));
+    if status_is_draft {
+        fields.push("status=draft_template".into());
+    }
+    collect_hsb_placeholders(doc, "", &mut fields);
+    (!fields.is_empty(), fields)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -275,6 +320,7 @@ pub fn validate_hardware_safety_boundary(doc: &Value) -> Result<HardwareBoundary
         if !errors.is_empty() {
             return Err(errors);
         }
+        let (is_draft_template, placeholder_fields) = detect_hsb_draft(doc);
         return Ok(HardwareBoundarySummary {
             schema_style: "m5-0.1".into(),
             zero_pl_sil_credit: true,
@@ -283,6 +329,8 @@ pub fn validate_hardware_safety_boundary(doc: &Value) -> Result<HardwareBoundary
             estop_circuit_id,
             estop_standard,
             target_pl,
+            is_draft_template,
+            placeholder_fields,
         });
     }
 
@@ -403,6 +451,7 @@ pub fn validate_hardware_safety_boundary(doc: &Value) -> Result<HardwareBoundary
         return Err(errors);
     }
 
+    let (is_draft_template, placeholder_fields) = detect_hsb_draft(doc);
     Ok(HardwareBoundarySummary {
         schema_style: "eu-compliance-0.1".into(),
         zero_pl_sil_credit: true,
@@ -411,6 +460,8 @@ pub fn validate_hardware_safety_boundary(doc: &Value) -> Result<HardwareBoundary
         estop_circuit_id,
         estop_standard,
         target_pl,
+        is_draft_template,
+        placeholder_fields,
     })
 }
 
@@ -797,7 +848,21 @@ pub fn verify_compliance_pack(
     let mut hardware_safety_boundary = None;
     if let Some(hsb) = &input.hardware_safety_boundary {
         match validate_hardware_safety_boundary(hsb) {
-            Ok(summary) => hardware_safety_boundary = Some(summary),
+            Ok(summary) => {
+                if summary.is_draft_template {
+                    warnings.push(format!(
+                        "hardware_safety_boundary.json is an unfilled draft_template ({})",
+                        summary
+                            .placeholder_fields
+                            .iter()
+                            .take(4)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                hardware_safety_boundary = Some(summary);
+            }
             Err(errs) => errors.extend(errs),
         }
     }

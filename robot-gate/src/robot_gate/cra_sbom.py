@@ -31,8 +31,8 @@ from . import SAFETY_BOUNDARY_STATEMENT, __version__
 from .bounded_bridge import bounded_embodiment_version, graft_core_version, rust_kernel_active
 from .changes import load_foreseen
 from .constants import DEFAULT_CONSOLE_PORT
-from .gate import GateConfig
-from .manifest import verify_manifest_signature
+from .gate import GateConfig, _resolve_verify_public_key
+from .manifest import load_manifest, verify_manifest_signature
 
 CRA_VENDOR_NAME = "Craig Merry, sole proprietor, Carmichael, California (Graft Robotics)"
 CRA_SECURITY_CONTACT = "mailto:security@graftrobotics.ai"
@@ -411,7 +411,6 @@ def run_cra_hardening_check(
 
     # 1. Signed ROBOT.md manifest
     manifest_path = root / cfg.manifest_path
-    pub_path = (root / cfg.public_key_path) if cfg.public_key_path else None
     if not manifest_path.is_file():
         checks.append(
             HardeningCheckItem(
@@ -423,7 +422,14 @@ def run_cra_hardening_check(
             )
         )
     else:
-        sig_res = verify_manifest_signature(manifest_path, pub_path, expected_kid=cfg.signing_kid)
+        manifest_kid: str | None = None
+        try:
+            manifest_kid = load_manifest(manifest_path).signature_kid
+        except Exception:  # noqa: BLE001
+            manifest_kid = None
+        pub_path, matched_configured_key = _resolve_verify_public_key(root, cfg, kid=manifest_kid)
+        enforce_kid = cfg.signing_kid if (cfg.require_signed_manifest or matched_configured_key) else None
+        sig_res = verify_manifest_signature(manifest_path, pub_path, expected_kid=enforce_kid)
         if sig_res.valid:
             checks.append(
                 HardeningCheckItem(
@@ -478,8 +484,23 @@ def run_cra_hardening_check(
 
     # 3. Private key file permissions (mode 0600 or 0400, no group/other bits)
     env_key = (os.environ.get("GRAFT_SIGNING_KEY_PATH") or "").strip()
-    priv_path = Path(env_key).expanduser().resolve() if env_key else ((root / cfg.private_key_path) if cfg.private_key_path else None)
-    if priv_path is None or not priv_path.is_file():
+    priv_candidates: list[Path] = []
+    if env_key:
+        p = Path(env_key).expanduser().resolve()
+        if p.is_file():
+            priv_candidates.append(p)
+    else:
+        if cfg.private_key_path:
+            p = (root / cfg.private_key_path).resolve()
+            if p.is_file():
+                priv_candidates.append(p)
+        robot_md_key_dir = (root / "keys").resolve()
+        if robot_md_key_dir.is_dir():
+            for kp in sorted(robot_md_key_dir.glob("*.pem")):
+                if kp.is_file() and _contains_priv_marker(kp):
+                    if kp.resolve() not in priv_candidates:
+                        priv_candidates.append(kp.resolve())
+    if not priv_candidates:
         checks.append(
             HardeningCheckItem(
                 id="private_key_permissions",
@@ -489,29 +510,36 @@ def run_cra_hardening_check(
             )
         )
     else:
-        mode = stat.S_IMODE(priv_path.stat().st_mode)
-        if mode & 0o077:
+        bad_perms = [p for p in priv_candidates if stat.S_IMODE(p.stat().st_mode) & 0o077]
+        if bad_perms:
+            first = bad_perms[0]
+            mode = stat.S_IMODE(first.stat().st_mode)
             checks.append(
                 HardeningCheckItem(
                     id="private_key_permissions",
                     clause="ISO 10218-1:2025 Cl. 5.1.16 / CRA Annex I Part I",
                     status="FAIL",
-                    summary=f"Private key {priv_path.name} has overly permissive mode {oct(mode)} (group/other accessible)",
-                    remediation=f"Run `chmod 0600 {priv_path}` (or store outside workspace via GRAFT_SIGNING_KEY_PATH with mode 0400).",
+                    summary=f"Private key {first.name} has overly permissive mode {oct(mode)} (group/other accessible)",
+                    remediation=f"Run `chmod 0600 {first}` (or store outside workspace via GRAFT_SIGNING_KEY_PATH with mode 0400).",
                 )
             )
         else:
+            names = ", ".join(p.name for p in priv_candidates[:3])
+            mode = stat.S_IMODE(priv_candidates[0].stat().st_mode)
             checks.append(
                 HardeningCheckItem(
                     id="private_key_permissions",
                     clause="ISO 10218-1:2025 Cl. 5.1.16 / CRA Annex I Part I",
                     status="PASS",
-                    summary=f"Private key {priv_path.name} permissions restricted ({oct(mode)})",
+                    summary=f"Private key {names} permissions restricted ({oct(mode)})",
                 )
             )
 
-    # 4. Leaked private key / secret scan outside .robot-gate/keys/
-    allowed_key_dir = (root / ".robot-gate" / "keys").resolve()
+    # 4. Leaked private key / secret scan outside .robot-gate/keys/ and robot-md keys/
+    allowed_key_dirs = (
+        (root / ".robot-gate" / "keys").resolve(),
+        (root / "keys").resolve(),
+    )
     leaked: list[str] = []
     for p in sorted(root.rglob("*")):
         if not p.is_file():
@@ -519,7 +547,7 @@ def run_cra_hardening_check(
         if any(part in {".git", "__pycache__", ".venv", "compliance_pack"} for part in p.parts):
             continue
         resolved = p.resolve()
-        if allowed_key_dir in resolved.parents:
+        if any(kd in resolved.parents for kd in allowed_key_dirs):
             continue
         if p.suffix.lower() in {".pem", ".key", ".json", ".yaml", ".yml", ".txt", ".env"} and _contains_priv_marker(resolved):
             leaked.append(resolved.relative_to(root).as_posix())
@@ -529,7 +557,7 @@ def run_cra_hardening_check(
                 id="no_leaked_private_keys",
                 clause="ISO 10218-2:2025 Cl. 5.2.16 / CRA Annex I Part I",
                 status="FAIL",
-                summary=f"Private key material found outside .robot-gate/keys/: {', '.join(leaked[:5])}",
+                summary=f"Private key material found outside .robot-gate/keys/ or keys/: {', '.join(leaked[:5])}",
                 remediation="Move private keys to isolated custody (GRAFT_SIGNING_KEY_PATH, mode 0400) and rotate compromised keys.",
             )
         )
@@ -539,7 +567,7 @@ def run_cra_hardening_check(
                 id="no_leaked_private_keys",
                 clause="ISO 10218-2:2025 Cl. 5.2.16 / CRA Annex I Part I",
                 status="PASS",
-                summary="No private key material detected outside .robot-gate/keys/",
+                summary="No private key material detected outside designated key directories (.robot-gate/keys/, keys/)",
             )
         )
 
