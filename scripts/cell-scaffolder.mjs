@@ -1081,7 +1081,11 @@ export function renderRobotMdBody({
           .map((k) => `| \`${k.id}\` | \`${fmtVec(k.min_m)}\` | \`${fmtVec(k.max_m)}\` |`)
           .join("\n");
 
-  const toolsYaml = ALLOWED_TOOLS.map((t) => `  - ${yamlStr(t)}`).join("\n");
+  const toolsList =
+    Array.isArray(presetObj?.allowedTools) && presetObj.allowedTools.length > 0
+      ? presetObj.allowedTools
+      : ALLOWED_TOOLS;
+  const toolsYaml = toolsList.map((t) => `  - ${yamlStr(t)}`).join("\n");
 
   return `---
 schema_version: "1.1"
@@ -1397,6 +1401,7 @@ function buildTrustLadderInit(reason = "cell_scaffold_init") {
     leaseExpiresAt: null,
     cleanRuns: 0,
     updatedAt: tsUtc,
+    head_sha256: entryHash,
     history: [
       {
         ...entryUnsigned,
@@ -1413,7 +1418,7 @@ function appendTrustLadderTransition(existingLadder, toLevel, reason, extra = {}
   const tier = getTrustTier(toLevel);
   const tsUtc = new Date().toISOString();
   const last = ladder.history[ladder.history.length - 1];
-  const prevHash = last?.entryHash || ZERO_HASH;
+  const prevHash = last?.entryHash || last?.sha256 || ZERO_HASH;
   const seq = ladder.history.length + 1;
 
   const entryUnsigned = {
@@ -1444,6 +1449,7 @@ function appendTrustLadderTransition(existingLadder, toLevel, reason, extra = {}
     ladder.cleanRuns = extra.cleanRuns;
   }
   ladder.updatedAt = tsUtc;
+  ladder.head_sha256 = entryHash;
   ladder.history.push({ ...entryUnsigned, entryHash });
   return ladder;
 }
@@ -2465,8 +2471,62 @@ export function loadCellState(workspaceDir, fallbackDataDir) {
 
   let envSig = { signed: true, valid: true, kid: null, sha256: null };
   let allEnvelopesValid = true;
+  // Project any envelope schema (graft.envelope/0.2 or bounded-embodiment 0.2) to its
+  // canonical geometric bounds + limits so legitimate cross-tool re-writes (e.g. Python
+  // robot-gate check writing bounded-embodiment 0.2 to .robot-gate/envelope.json) pass
+  // when both files carry valid Ed25519 signatures and identical bounds, while any
+  // split-brain bounds/limit tamper still fails closed.
+  const projectEnvelopeBounds = (envObj) => {
+    const round6 = (arr) =>
+      Array.isArray(arr) ? arr.slice(0, 3).map((n) => Math.round(Number(n) * 1e6) / 1e6) : null;
+    let wsMin = null;
+    let wsMax = null;
+    let keepOuts = [];
+    if (envObj?.workspace && Array.isArray(envObj.workspace.zones)) {
+      const keepIn = envObj.workspace.zones.find((z) => z?.kind === "keep_in" && z?.box);
+      if (keepIn) {
+        wsMin = round6(keepIn.box.min_m);
+        wsMax = round6(keepIn.box.max_m);
+      }
+      keepOuts = envObj.workspace.zones
+        .filter((z) => z?.kind === "keep_out" && z?.box)
+        .map((z) => ({
+          id: String(z.id || z.name || ""),
+          min_m: round6(z.box.min_m),
+          max_m: round6(z.box.max_m),
+        }));
+    } else if (envObj?.workspace && Array.isArray(envObj.workspace.min_m)) {
+      wsMin = round6(envObj.workspace.min_m);
+      wsMax = round6(envObj.workspace.max_m);
+      keepOuts = (Array.isArray(envObj.keep_outs) ? envObj.keep_outs : []).map((z) => ({
+        id: String(z.id || z.name || ""),
+        min_m: round6(z.min_m || z.min),
+        max_m: round6(z.max_m || z.max),
+      }));
+    }
+    keepOuts.sort((a, b) => a.id.localeCompare(b.id));
+    const maxSpeed = Number(
+      envObj?.limits?.max_velocity_mps ??
+        envObj?.limits?.maxVelocityMps ??
+        envObj?.motion?.max_speed_mps ??
+        NaN,
+    );
+    const maxForce = Number(
+      envObj?.limits?.max_force_n ??
+        envObj?.limits?.maxForceN ??
+        envObj?.force?.max_contact_force_n ??
+        NaN,
+    );
+    return {
+      workspace: { min_m: wsMin, max_m: wsMax },
+      keepOuts,
+      maxSpeed: Number.isFinite(maxSpeed) ? Math.round(maxSpeed * 1e6) / 1e6 : null,
+      maxForce: Number.isFinite(maxForce) ? Math.round(maxForce * 1e6) / 1e6 : null,
+    };
+  };
+
   if (existingEnvelopes.length > 0) {
-    let refUnsignedCanonical = null;
+    let refBoundsCanonical = null;
     for (let i = 0; i < existingEnvelopes.length; i++) {
       const entry = existingEnvelopes[i];
       if (!entry.json) {
@@ -2482,11 +2542,10 @@ export function loadCellState(workspaceDir, fallbackDataDir) {
         allEnvelopesValid = false;
       }
       try {
-        const { signature: _ignoredSig, ...unsignedBody } = entry.json;
-        const canon = canonicalizeJcs(unsignedBody);
-        if (refUnsignedCanonical === null) {
-          refUnsignedCanonical = canon;
-        } else if (canon !== refUnsignedCanonical) {
+        const canon = canonicalizeJcs(projectEnvelopeBounds(entry.json));
+        if (refBoundsCanonical === null) {
+          refBoundsCanonical = canon;
+        } else if (canon !== refBoundsCanonical) {
           allEnvelopesValid = false;
         }
       } catch {

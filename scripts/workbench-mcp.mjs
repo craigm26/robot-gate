@@ -389,7 +389,7 @@ const DRIVER_SIGNATURES = Object.freeze([
     packages: ["microduck", "onnxruntime", "castor-hal", "robot-gate[server]"],
     installCmd: 'uv pip install onnxruntime castor-hal && uv tool install "robot-gate[server]"',
     checkKey: "microduck",
-    notes: "50 Hz ONNX walking policies (alpha_walking.onnx) + Feetech/BNO055 runtime or duckbench.",
+    notes: "50 Hz ONNX walking policies (alpha_walking.onnx) + Dynamixel XL330-M288-T / BNO055 Robot HAT runtime or duckbench.",
   },
   {
     id: "asimov-1",
@@ -2153,15 +2153,29 @@ function enrichCellState(
     ? Boolean(probeResult.gatewayReachable)
     : Boolean(runtime.bridge?.gatewayReachable ?? baseState.hardware?.gatewayReachable);
 
-  const mode = bridgeReachable ? "live_bridge" : "sim";
+  const resolvedLiveCellDir =
+    liveCellDir !== undefined
+      ? liveCellDir
+      : (probeResult ? resolveLiveCellDir(probeResult) : (runtime.bridge?.liveCellDir ?? null));
+  // Only bind live bridge mode, arming, gripper, and joint telemetry when the local bridge
+  // serves this exact workspace (or does not report a different liveCellDir). Otherwise
+  // another robot on :8785 (e.g. Bob SO-ARM101) would contaminate a simulated MicroDuck cell.
+  const bridgeMatchesWorkspace =
+    !resolvedLiveCellDir ||
+    path.resolve(resolvedLiveCellDir) === path.resolve(workspaceDir);
+  const activeBridgeForCell = bridgeReachable && bridgeMatchesWorkspace;
+
+  const mode = activeBridgeForCell ? "live_bridge" : "sim";
 
   let armed = Boolean(runtime.armed ?? false);
-  if (probeResult?.bridgeReachable) {
+  if (activeBridgeForCell && probeResult?.bridgeReachable) {
     if (typeof probeResult.bobStatus?.armed === "boolean") {
       armed = probeResult.bobStatus.armed;
     } else if (typeof probeResult.health?.armed === "boolean") {
       armed = probeResult.health.armed;
     }
+  } else if (!bridgeMatchesWorkspace) {
+    armed = false;
   }
   if (baseState.estop?.softwareHold) {
     armed = false;
@@ -2170,7 +2184,11 @@ function enrichCellState(
   let gripperPct = Number.isFinite(Number(runtime.gripperPct))
     ? clampPct(runtime.gripperPct, 50)
     : 50;
-  if (probeResult?.bridgeReachable && Number.isFinite(Number(probeResult.bobStatus?.gripper_pct))) {
+  if (
+    activeBridgeForCell &&
+    probeResult?.bridgeReachable &&
+    Number.isFinite(Number(probeResult.bobStatus?.gripper_pct))
+  ) {
     gripperPct = clampPct(probeResult.bobStatus.gripper_pct, gripperPct);
   }
 
@@ -2201,10 +2219,6 @@ function enrichCellState(
     probeResult?.gatewayVersion ??
     runtime.bridge?.gatewayVersion ??
     null;
-  const resolvedLiveCellDir =
-    liveCellDir !== undefined
-      ? liveCellDir
-      : (probeResult ? resolveLiveCellDir(probeResult) : (runtime.bridge?.liveCellDir ?? null));
   const activeEmbodiment =
     probeResult?.activeEmbodiment ??
     runtime.bridge?.activeEmbodiment ??
@@ -2214,6 +2228,7 @@ function enrichCellState(
     cellUrl: baseState.cellUrl,
     gatewayUrl: baseState.gatewayUrl,
     reachable: bridgeReachable,
+    matchesWorkspace: bridgeMatchesWorkspace,
     latencyMs: probeResult ? probeResult.bridgeLatencyMs : (runtime.bridge?.latencyMs ?? null),
     version:
       probeResult?.health?.version ??
@@ -2265,9 +2280,9 @@ function enrichCellState(
   const ossStack = readOssStackStatus(workspaceDir, { gatewayReachable });
 
   const liveJoints =
-    liveServos?.ok && Array.isArray(liveServos.joints) && liveServos.joints.length > 0
+    activeBridgeForCell && liveServos?.ok && Array.isArray(liveServos.joints) && liveServos.joints.length > 0
       ? liveServos.joints
-      : bridgeReachable && Array.isArray(runtime.liveJoints) && runtime.liveJoints.length > 0
+      : activeBridgeForCell && Array.isArray(runtime.liveJoints) && runtime.liveJoints.length > 0
         ? runtime.liveJoints
         : null;
 
@@ -2338,8 +2353,11 @@ async function loadEnrichedCellState(
     autoBoundLiveCell = true;
   }
 
+  const bridgeMatchesEffectiveDir =
+    !liveCellDir || path.resolve(liveCellDir) === path.resolve(effectiveDir);
+
   let liveServos = null;
-  if (probeResult.bridgeReachable && readServos) {
+  if (probeResult.bridgeReachable && bridgeMatchesEffectiveDir && readServos) {
     liveServos = await bridge.readLiveServos();
   }
 
@@ -2385,13 +2403,18 @@ async function loadEnrichedCellState(
     },
   };
 
-  if (liveServos?.ok && Array.isArray(liveServos.joints) && liveServos.joints.length > 0) {
+  if (
+    bridgeMatchesEffectiveDir &&
+    liveServos?.ok &&
+    Array.isArray(liveServos.joints) &&
+    liveServos.joints.length > 0
+  ) {
     patch.liveJoints = liveServos.joints;
-  } else if (!probeResult.bridgeReachable) {
+  } else if (!probeResult.bridgeReachable || !bridgeMatchesEffectiveDir) {
     patch.liveJoints = null;
   }
 
-  if (probeResult.bridgeReachable && probeResult.bobStatus) {
+  if (bridgeMatchesEffectiveDir && probeResult.bridgeReachable && probeResult.bobStatus) {
     if (typeof probeResult.bobStatus.armed === "boolean") {
       patch.armed = baseState.estop?.softwareHold ? false : probeResult.bobStatus.armed;
     }

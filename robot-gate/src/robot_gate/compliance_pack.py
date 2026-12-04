@@ -433,20 +433,28 @@ def _verify_trust_ladder_file(trust_path: Path) -> dict[str, Any]:
     history = list(raw.get("history", []))
     chain_valid = True
     chain_error: str | None = None
+    computed_head = ""
     if history:
-        prev = str(history[0].get("prev_sha256", "0" * 64))
+        # Support both Python snake_case (prev_sha256 / sha256) and Plugin camelCase
+        # (graft.trust_ladder/0.2: prevHash / entryHash) hash chains.
+        is_camel = "entryHash" in history[0] and "sha256" not in history[0]
+        prev_key = "prevHash" if is_camel else "prev_sha256"
+        hash_key = "entryHash" if is_camel else "sha256"
+        prev = str(history[0].get(prev_key, "0" * 64))
         for idx, entry in enumerate(history):
-            if str(entry.get("prev_sha256")) != prev:
+            if str(entry.get(prev_key)) != prev:
                 chain_valid = False
-                chain_error = f"history[{idx}] broken prev_sha256 link"
+                chain_error = f"history[{idx}] broken {prev_key} link"
                 break
-            body = {k: v for k, v in entry.items() if k != "sha256"}
-            expected = sha256_canonical(body)
-            if str(entry.get("sha256")) != expected:
+            body = {k: v for k, v in entry.items() if k != hash_key}
+            expected_raw = sha256_canonical(body)
+            expected = expected_raw.removeprefix("sha256:") if is_camel else expected_raw
+            if str(entry.get(hash_key)) != expected:
                 chain_valid = False
-                chain_error = f"history[{idx}] sha256 mismatch"
+                chain_error = f"history[{idx}] {hash_key} mismatch"
                 break
             prev = expected
+        computed_head = prev
         if chain_valid and raw.get("head_sha256") and str(raw.get("head_sha256")) != prev:
             chain_valid = False
             chain_error = "head_sha256 does not match final history entry"
@@ -470,10 +478,33 @@ def _verify_trust_ladder_file(trust_path: Path) -> dict[str, Any]:
             "last_event": str(rec.get("last_event", "")),
         }
 
+    if not robots_out and ("levelNumber" in raw or "level" in raw):
+        lvl_num_raw = raw.get("levelNumber")
+        if lvl_num_raw is None:
+            lvl_str = str(raw.get("level", "L0_OBSERVE")).upper()
+            lvl_map = {"L0_OBSERVE": 0, "L1_ATOMIC": 1, "L2_SUPERVISED": 2, "L3_FROZEN": 3}
+            lvl_num_raw = lvl_map.get(lvl_str, 0)
+        lvl_int = int(lvl_num_raw)
+        lvl = TrustLevel(lvl_int)
+        pol = TRUST_POLICIES[lvl]
+        robots_out["default"] = {
+            "level": lvl_int,
+            "level_name": lvl.name,
+            "label": pol.label,
+            "speed_scale": pol.speed_scale,
+            "force_scale": pol.force_scale,
+            "requires_hitl": pol.requires_hitl_approval,
+            "clean_runs_at_level": int(raw.get("cleanRuns", 0)),
+            "total_verified_runs": int(raw.get("cleanRuns", 0)),
+            "demotions": 0,
+            "unlocked_skills": [],
+            "last_event": str(history[-1].get("reason", "")) if history else "",
+        }
+
     return {
         "present": True,
         "chain_valid": chain_valid,
-        "head_sha256": str(raw.get("head_sha256", "")),
+        "head_sha256": str(raw.get("head_sha256") or computed_head),
         "robots": robots_out,
         "history_count": len(history),
         "error": chain_error,

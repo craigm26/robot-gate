@@ -1798,6 +1798,28 @@ def _evaluate_advisory_against_context(
 
     if aid == "GRAFT-ADV-2026-0008":
         ee = ctx.embodiment.get_end_effector() if ctx.embodiment else None
+        emb_low = str(ctx.embodiment_name or "").lower()
+        if ee is None and any(
+            tok in emb_low for tok in ("microduck", "open_duck", "openduck", "bittle", "unitree_go2", "boston_spot")
+        ):
+            return AdvisoryAuditFinding(
+                advisory_id=aid,
+                title=adv.title,
+                severity=adv.severity,
+                deny_code=adv.deny_code,
+                modalities=adv.modalities,
+                status="ADVISORY_ONLY",
+                reason=(
+                    f"Legged embodiment '{ctx.embodiment_name}' has no manipulator gripper (end_effector); "
+                    "SLIP_RISK applies if a gripper is attached."
+                ),
+                remediation_action=(
+                    "No gripper slip guard required for gripper-less legged locomotion. "
+                    "If attaching a manipulator, declare `end_effector` with `slip_safety_factor >= 1.8`."
+                ),
+                recommended_rule=adv.recommended_rule,
+                canonical_sha256=adv.canonical_sha256,
+            )
         slip_sf = float(ee.slip_safety_factor) if ee is not None else 0.0
         has_ft, ft_note = _has_hard_gate_sensor(ctx.sensors, "force_tactile", max_ttl_ms=1000)
         if ee is not None and slip_sf >= 1.8 and has_ft:

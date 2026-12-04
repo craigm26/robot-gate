@@ -311,6 +311,12 @@ def pick_motion_tool(allowed_tools: Any) -> str:
     for name in allowed:
         if name.startswith("arm.") and name not in ("arm.home", "arm.stop", "arm.estop"):
             return name
+    for name in allowed:
+        if (
+            any(name.startswith(pfx) for pfx in ("biped.", "quadruped.", "mobile.", "base.", "nav.", "cnc.", "ag."))
+            and not any(name.endswith(sfx) for sfx in (".state", ".hold", ".estop", ".stop", ".status"))
+        ):
+            return name
     return "arm.move_bounded"
 
 
