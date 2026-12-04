@@ -20,7 +20,7 @@ import https from "node:https";
 import path from "node:path";
 
 export const SAFETY_NOTICE =
-  "0 PL/SIL software pre-flight boundary only — NEVER replaces hardwired ISO 13850 emergency stops, ISO 13849-1 safety relays, physical guarding, or an ISO 12100 risk assessment. Software HOLD is NOT an E-stop.";
+  "0 PL/SIL software pre-flight boundary only: NEVER replaces hardwired ISO 13850 emergency stops, ISO 13849-1 safety relays, physical guarding, or an ISO 12100 risk assessment. Software HOLD is NOT an E-stop.";
 
 export const ALLOWED_TOOLS = Object.freeze([
   "arm.move_bounded",
@@ -32,6 +32,16 @@ export const ALLOWED_TOOLS = Object.freeze([
   "gripper.open",
   "gripper.close",
   "vision.inspect",
+]);
+
+export const BIPED_ALLOWED_TOOLS = Object.freeze([
+  "status.report",
+  "biped.state",
+  "camera.observe",
+  "map.segment_zones",
+  "biped.walk_waypoint_bounded",
+  "biped.hold",
+  "biped.estop",
 ]);
 
 export const TRUST_ORDER = Object.freeze([
@@ -544,23 +554,24 @@ export const PRESETS = Object.freeze({
       maxVelocityMps: 0.25,
       maxForceN: 8.0,
     },
-    busVoltageMinV: 6.8,
+    busVoltageMinV: 7.0,
     maxTempC: 55.0,
+    allowedTools: BIPED_ALLOWED_TOOLS,
     joints: [
-      makeJoint("left_hip_yaw", 0, -45, 45, { voltageV: 7.4 }),
-      makeJoint("left_hip_roll", 0, -35, 35, { voltageV: 7.4 }),
-      makeJoint("left_hip_pitch", -15, -75, 65, { voltageV: 7.4 }),
-      makeJoint("left_knee", 30, 0, 110, { voltageV: 7.4 }),
-      makeJoint("left_ankle", -15, -55, 55, { voltageV: 7.4 }),
-      makeJoint("right_hip_yaw", 0, -45, 45, { voltageV: 7.4 }),
-      makeJoint("right_hip_roll", 0, -35, 35, { voltageV: 7.4 }),
-      makeJoint("right_hip_pitch", -15, -75, 65, { voltageV: 7.4 }),
-      makeJoint("right_knee", 30, 0, 110, { voltageV: 7.4 }),
-      makeJoint("right_ankle", -15, -55, 55, { voltageV: 7.4 }),
-      makeJoint("neck_pitch", 0, -35, 35, { voltageV: 7.4 }),
-      makeJoint("head_pitch", 0, -40, 40, { voltageV: 7.4 }),
-      makeJoint("head_yaw", 0, -60, 60, { voltageV: 7.4 }),
-      makeJoint("head_roll", 0, -30, 30, { voltageV: 7.4 }),
+      makeJoint("left_hip_yaw", 0, -45, 45, { voltageV: 5.0 }),
+      makeJoint("left_hip_roll", 0, -35, 35, { voltageV: 5.0 }),
+      makeJoint("left_hip_pitch", -15, -75, 65, { voltageV: 5.0 }),
+      makeJoint("left_knee", 30, 0, 110, { voltageV: 5.0 }),
+      makeJoint("left_ankle", -15, -55, 55, { voltageV: 5.0 }),
+      makeJoint("right_hip_yaw", 0, -45, 45, { voltageV: 5.0 }),
+      makeJoint("right_hip_roll", 0, -35, 35, { voltageV: 5.0 }),
+      makeJoint("right_hip_pitch", -15, -75, 65, { voltageV: 5.0 }),
+      makeJoint("right_knee", 30, 0, 110, { voltageV: 5.0 }),
+      makeJoint("right_ankle", -15, -55, 55, { voltageV: 5.0 }),
+      makeJoint("neck_pitch", 0, -35, 35, { voltageV: 5.0 }),
+      makeJoint("head_pitch", 0, -40, 40, { voltageV: 5.0 }),
+      makeJoint("head_yaw", 0, -60, 60, { voltageV: 5.0 }),
+      makeJoint("head_roll", 0, -30, 30, { voltageV: 5.0 }),
     ],
   },
 

@@ -463,11 +463,36 @@ def build_envelope_doc(
                 },
             }
         )
+    # Envelope 0.2 machine.class enum: arm | mobile_base | mobile_manipulator | legged | other
+    mid_low = str(machine_id or "").lower()
+    if any(
+        tok in mid_low
+        for tok in (
+            "microduck",
+            "open_duck",
+            "openduck",
+            "biped",
+            "humanoid",
+            "asimov",
+            "bittle",
+            "quadruped",
+            "unitree",
+            "spot",
+            "legged",
+        )
+    ):
+        machine_class = "legged"
+    elif any(tok in mid_low for tok in ("tractor", "rover", "husky", "turtlebot", "ugv", "amr")):
+        machine_class = "mobile_base"
+    elif any(tok in mid_low for tok in ("cnc", "haas", "tormach", "grbl", "robodrill")):
+        machine_class = "other"
+    else:
+        machine_class = "arm"
     doc: dict[str, Any] = {
         "envelope_version": "0.2",
         "machine": {
             "id": machine_id,
-            "class": "arm",
+            "class": machine_class,
         },
         "frame": frame,
         "points": [

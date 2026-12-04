@@ -59,7 +59,7 @@ DEFAULT_MIN_BATTERY_V: float = 7.0  # 2S LiPo fail-closed sag floor (nominal 7.4
 DEFAULT_MAX_TILT_DEG: float = 22.0  # Roll/pitch fall-risk fail-closed ceiling
 DEFAULT_MAX_CAMERA_AGE_S: float = 1.5  # Camera freshness TTL
 DEFAULT_MIN_HUMAN_DISTANCE_M: float = 0.65  # Conservative bipedal human-proximity HOLD radius
-DEFAULT_MAX_SERVO_TEMP_C: float = 65.0  # Feetech STS3215 thermal fail-closed ceiling
+DEFAULT_MAX_SERVO_TEMP_C: float = 65.0  # Dynamixel XL330-M288-T thermal fail-closed ceiling (5.0V bus regulated from 2S LiPo)
 DEFAULT_OPERATING_Z_M: float = 0.20  # Nominal torso/CoM Z height above floor
 
 

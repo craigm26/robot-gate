@@ -202,10 +202,17 @@ _CONNECT_ROBOT_PROFILES: dict[str, dict[str, Any]] = {
     },
     "asimov1": {
         "label": "Asimov 1 Dual-Arm Humanoid",
-        "preset": "ur5e",
+        "preset": "asimov-1",
         "ros2_stack": "moveit2",
         "frame_id": "pelvis_link",
         "hand_family": "bimanual_coordinated",
+    },
+    "microduck": {
+        "label": "Pollen Robotics MicroDuck (Open Duck Mini 14-DoF Biped)",
+        "preset": "microduck",
+        "ros2_stack": None,
+        "frame_id": "base_link",
+        "hand_family": "none",
     },
 }
 
@@ -521,6 +528,10 @@ _ROBOT_TYPE_ALIASES: dict[str, str] = {
     "asimov-1": "asimov-1",
     "asimov_1": "asimov-1",
     "asimov1": "asimov-1",
+    "microduck": "microduck",
+    "open-duck-mini": "microduck",
+    "open_duck_mini": "microduck",
+    "openduck": "microduck",
 }
 
 

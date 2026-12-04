@@ -2491,6 +2491,15 @@ _CONNECT_ROBOTS: dict[str, dict[str, object]] = {
         "hand_family": "dexterous_5f",
         "persona": "oem",
     },
+    "microduck": {
+        "label": "Pollen Robotics MicroDuck (Open Duck Mini 14-DoF Biped)",
+        "embodiment": "microduck",
+        "preset": "microduck",
+        "hal_driver": "castor_hal.drivers.microduck",
+        "ros2_stack": None,
+        "hand_family": "none",
+        "persona": "biped",
+    },
 }
 
 _CONNECT_ENVIRONMENTS: dict[str, dict[str, object]] = {
@@ -2896,26 +2905,37 @@ def _cmd_connect(args: argparse.Namespace) -> int:
             "iso_13849_safety_relay_required": True,
             "software_hold_is_not_estop": True,
         },
-        "embodiments": {
-            emb_name: {
-                "hal_driver": str(robot_meta["hal_driver"]),
-                "dof": int(base_preset["dof"]),
-                "starting_trust_level": TrustLevel.L0_OBSERVE.name,
-                "workspace_box_m": base_preset["workspace_box_m"],
-                "exclusion_boxes_m": exclusions,
-                "max_tcp_velocity_mps": max_vel,
-                "max_contact_force_n": max_force,
-                "min_bus_voltage_v": float(base_preset["min_bus_voltage_v"]),
-                "max_temp_c": float(base_preset["max_temp_c"]),
-                "max_joint_drift_rad": float(base_preset["max_joint_drift_rad"]),
-                "max_tcp_drift_mm": float(base_preset["max_tcp_drift_mm"]),
-                "end_effector": build_end_effector_dict(
-                    str(robot_meta["hand_family"]),
-                    persona=str(robot_meta["persona"]),
-                ),
-            }
-        },
     }
+    emb_entry: dict[str, Any] = {
+        "hal_driver": str(robot_meta["hal_driver"]),
+        "dof": int(base_preset["dof"]),
+        "starting_trust_level": TrustLevel.L0_OBSERVE.name,
+        "workspace_box_m": base_preset["workspace_box_m"],
+        "exclusion_boxes_m": exclusions,
+        "max_tcp_velocity_mps": max_vel,
+        "max_contact_force_n": max_force,
+        "min_bus_voltage_v": float(base_preset["min_bus_voltage_v"]),
+        "max_temp_c": float(base_preset["max_temp_c"]),
+        "max_joint_drift_rad": float(base_preset["max_joint_drift_rad"]),
+        "max_tcp_drift_mm": float(base_preset["max_tcp_drift_mm"]),
+    }
+    hand_fam = str(robot_meta.get("hand_family") or "").strip().lower()
+    if hand_fam and hand_fam != "none":
+        emb_entry["end_effector"] = build_end_effector_dict(
+            hand_fam,
+            persona=str(robot_meta["persona"]),
+        )
+    if robot == "microduck":
+        emb_entry["allowed_tools"] = [
+            "status.report",
+            "biped.state",
+            "camera.observe",
+            "map.segment_zones",
+            "biped.walk_waypoint_bounded",
+            "biped.hold",
+            "biped.estop",
+        ]
+    manifest_doc["embodiments"] = {emb_name: emb_entry}
 
     manifest_path = root / "ROBOT.md"
     manifest_path.write_text(yaml.safe_dump(manifest_doc, sort_keys=False), encoding="utf-8")
