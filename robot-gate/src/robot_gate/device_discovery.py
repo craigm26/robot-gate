@@ -116,19 +116,42 @@ def _scan_local_wifi_sensing() -> list[DiscoveredDevice]:
     return devices
 
 
+def _resolve_serial_by_id(dev_path: str) -> str:
+    """Resolve /dev/ttyACM* or /dev/ttyUSB* to a stable /dev/serial/by-id/* symlink when present."""
+    by_id_dir = Path("/dev/serial/by-id")
+    if not by_id_dir.is_dir():
+        return dev_path
+    try:
+        target = Path(dev_path).resolve()
+        for link in sorted(by_id_dir.iterdir()):
+            try:
+                if link.resolve() == target:
+                    return str(link)
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return dev_path
+
+
 def _scan_local_serial_buses() -> list[DiscoveredDevice]:
     devices: list[DiscoveredDevice] = []
     for pat in ("/dev/ttyACM*", "/dev/ttyUSB*"):
         for path in sorted(glob.glob(pat)):
             name = Path(path).name
+            stable_endpoint = _resolve_serial_by_id(path)
+            meta: dict[str, Any] = {}
+            if stable_endpoint != path:
+                meta["kernel_device"] = path
             devices.append(
                 DiscoveredDevice(
                     device_id=f"serial_{name}",
                     modality="serial_bus",
                     transport="local_serial",
-                    endpoint=path,
+                    endpoint=stable_endpoint,
                     robot_benefit="Direct actuator telemetry (Feetech/Dynamixel servos, F/T bridges, or USB LiDAR).",
                     suggested_role="actuator_or_lidar_serial",
+                    metadata=meta,
                 )
             )
     return devices

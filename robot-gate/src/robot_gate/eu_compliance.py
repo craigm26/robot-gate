@@ -136,7 +136,34 @@ def build_hardware_safety_boundary_template(
     }
 
 
-def validate_hardware_safety_boundary(data: Any) -> tuple[bool, list[str]]:
+def find_hardware_boundary_placeholders(data: Any) -> list[str]:
+    """Return dotted paths for unfilled REPLACE: placeholders (or status=draft_template) in a boundary doc."""
+    found: list[str] = []
+
+    def _walk(node: Any, prefix: str) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                path = f"{prefix}.{k}" if prefix else str(k)
+                _walk(v, path)
+        elif isinstance(node, list):
+            for idx, item in enumerate(node):
+                _walk(item, f"{prefix}[{idx}]")
+        elif isinstance(node, str):
+            if "REPLACE:" in node:
+                found.append(prefix or "value")
+
+    if isinstance(data, dict):
+        if str(data.get("status") or "").strip().lower() == "draft_template":
+            found.append("status=draft_template")
+        _walk(data, "")
+    return found
+
+
+def validate_hardware_safety_boundary(
+    data: Any,
+    *,
+    require_completed: bool = False,
+) -> tuple[bool, list[str]]:
     """Validate a hardware_safety_boundary.json mapping. Fails closed on non-zero software PL/SIL credit."""
     errors: list[str] = []
     if not isinstance(data, dict):
@@ -193,6 +220,13 @@ def validate_hardware_safety_boundary(data: Any) -> tuple[bool, list[str]]:
         s_sha = fs.get("sistema_sha256")
         if s_sha is not None and (not isinstance(s_sha, str) or not _SHA256_RE.fullmatch(s_sha.strip())):
             errors.append("functional_safety.sistema_sha256 must be null or a 64-hex SHA-256 digest")
+
+    if require_completed:
+        placeholders = find_hardware_boundary_placeholders(data)
+        if placeholders:
+            errors.append(
+                f"hardware_safety_boundary.json has unfilled template placeholders: {', '.join(placeholders[:6])}"
+            )
 
     return (len(errors) == 0), errors
 

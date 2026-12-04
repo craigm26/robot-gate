@@ -794,11 +794,18 @@ fn cmd_compliance_pack(raw: &[String]) -> Result<(), Fail> {
         ));
     }
     if let Some(hsb) = &checked.hardware_safety_boundary {
-        ok(format!(
-            "hardware safety boundary valid (0 PL/SIL credit, E-stop {}, style {})",
-            hsb.estop_circuit_id.as_deref().unwrap_or("declared"),
-            hsb.schema_style
-        ));
+        if hsb.is_draft_template {
+            println!(
+                "WARN  hardware safety boundary is an unfilled draft_template (0 PL/SIL credit; replace REPLACE: fields before commissioning, style {})",
+                hsb.schema_style
+            );
+        } else {
+            ok(format!(
+                "hardware safety boundary valid (0 PL/SIL credit, E-stop {}, style {})",
+                hsb.estop_circuit_id.as_deref().unwrap_or("declared"),
+                hsb.schema_style
+            ));
+        }
     }
     if let Some(sbom) = &checked.sbom {
         ok(format!(

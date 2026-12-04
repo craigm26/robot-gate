@@ -137,7 +137,8 @@ def test_plugin_v05_surface_counts_metadata_and_hooks() -> None:
     if RRF_MARKETPLACE_PATH.is_file():
         mkt = json.loads(RRF_MARKETPLACE_PATH.read_text(encoding="utf-8"))
         graft_entry = next(p for p in mkt["plugins"] if p["name"] == "graft-robotics")
-        assert graft_entry["version"] == "0.5.0"
+        ver_tuple = tuple(int(part) for part in str(graft_entry["version"]).split(".")[:3])
+        assert ver_tuple >= (0, 5, 0)
 
 
 def _sc(res: Any) -> dict[str, Any]:

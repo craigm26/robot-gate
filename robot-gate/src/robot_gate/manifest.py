@@ -581,7 +581,7 @@ def render_preset_manifest(preset: str, organization: str = "Graft Robotics") ->
     if preset not in PRESET_EMBODIMENTS:
         raise ValueError(f"Unknown preset '{preset}'. Choose from: {sorted(PRESET_EMBODIMENTS)}")
     doc = {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "organization": organization,
         "hardware_safety_boundary": {"statement": SAFETY_BOUNDARY_STATEMENT},
         "embodiments": {

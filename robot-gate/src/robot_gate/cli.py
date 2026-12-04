@@ -214,6 +214,7 @@ from .eu_compliance import (
     HARDWARE_BOUNDARY_FILENAME,
     SUPPORTED_PACK_LANGUAGES,
     build_hardware_safety_boundary_template,
+    find_hardware_boundary_placeholders,
     load_hardware_safety_boundary,
 )
 from .eu_shadow import generate_eu_shadow_report
@@ -358,6 +359,10 @@ def _adopt_existing_manifest(
         pub = root / cfg.public_key_path  # type: ignore[operator]
         generate_ed25519_keypair(priv, pub)
         sign_manifest(manifest_path, priv, cfg.signing_kid)
+        # Initialize default fail-closed L0_OBSERVE trust ladder ledger
+        trust_path = root / ".robot-gate" / "trust_ladder.json"
+        if not trust_path.is_file():
+            TrustLadder(state_path=trust_path).get(cfg.embodiment)
     cfg.save(gate_yaml)
     emb = manifest.get_embodiment(cfg.embodiment)
     StaticBaselineProvider().read_snapshot(emb).save(root / cfg.hardware_profile_path)
@@ -401,6 +406,10 @@ def _cmd_init(args: argparse.Namespace) -> int:
         pub = root / cfg.public_key_path  # type: ignore[operator]
         generate_ed25519_keypair(priv, pub)
         sign_manifest(manifest_path, priv, cfg.signing_kid)
+        # Initialize default fail-closed L0_OBSERVE trust ladder ledger
+        trust_path = root / ".robot-gate" / "trust_ladder.json"
+        if not trust_path.is_file():
+            TrustLadder(state_path=trust_path).get(cfg.embodiment)
     cfg.save(gate_yaml)
 
     # Also capture an initial offline baseline snapshot so `robot-gate check --sim-only` works immediately
@@ -2164,6 +2173,11 @@ def _cmd_boundary(args: argparse.Namespace) -> int:
         return 0
 
     doc, found_path, errs = load_hardware_safety_boundary(root, getattr(args, "path", None))
+    placeholders = find_hardware_boundary_placeholders(doc) if doc is not None else []
+    is_draft = bool(placeholders)
+    strict = bool(getattr(args, "strict", False))
+    if strict and is_draft:
+        errs = [*errs, f"unfilled draft template placeholders: {', '.join(placeholders[:6])}"]
     valid = doc is not None and len(errs) == 0
     if args.json:
         print(
@@ -2171,12 +2185,19 @@ def _cmd_boundary(args: argparse.Namespace) -> int:
                 {
                     "valid": valid,
                     "present": doc is not None,
+                    "is_draft_template": is_draft,
+                    "placeholder_fields": placeholders,
                     "path": str(found_path) if found_path else None,
                     "errors": errs,
                     "boundary": doc,
                 },
                 indent=2,
             )
+        )
+    elif valid and is_draft:
+        print(
+            f"Hardware safety boundary DRAFT TEMPLATE ({found_path}): software_pl_sil_credit=0, "
+            f"status={doc.get('status')} (replace placeholders before commissioning: {', '.join(placeholders[:4])})"
         )
     elif valid:
         print(f"Hardware safety boundary OK ({found_path}): software_pl_sil_credit=0, status={doc.get('status')}")
@@ -4962,6 +4983,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bnd.add_argument("--embodiment", default=None, help="Embodiment name override (init)")
     p_bnd.add_argument("--org", default=None, help="Organization legal name (init)")
     p_bnd.add_argument("--rrn", default=None, help="Optional RRN (init)")
+    p_bnd.add_argument("--strict", action="store_true", help="Fail check if draft_template or REPLACE: placeholders remain")
     p_bnd.add_argument("--force", action="store_true", help="Overwrite existing file (init)")
     p_bnd.add_argument("--json", action="store_true", help="Output structured JSON")
     p_bnd.set_defaults(func=_cmd_boundary)

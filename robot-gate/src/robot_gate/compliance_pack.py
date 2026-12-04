@@ -58,6 +58,7 @@ from .eu_compliance import (
     build_annex_v_doi_draft,
     build_hardware_safety_boundary_template,
     build_iso12100_risk_register,
+    find_hardware_boundary_placeholders,
     load_hardware_safety_boundary,
     render_annex_iv_checklist_md,
     render_executive_summary_md,
@@ -1979,10 +1980,13 @@ def generate_compliance_pack(
     if hardware_boundary_path is not None and hb_errors:
         raise ValueError(f"Invalid hardware safety boundary ({hardware_boundary_path}): {'; '.join(hb_errors)}")
     if hb_doc is not None and not hb_errors:
+        hb_placeholders = find_hardware_boundary_placeholders(hb_doc)
         manifest_body["hardware_safety_boundary"] = {
             "present": True,
             "valid": True,
             "status": str(hb_doc.get("status") or "declared"),
+            "is_draft_template": bool(hb_placeholders),
+            "placeholder_fields": hb_placeholders,
             "source_path": str(hb_src_path.name) if hb_src_path else HARDWARE_BOUNDARY_FILENAME,
             "software_pl_sil_credit": int(hb_doc.get("software_pl_sil_credit", 0)),
             "safety_plc": hb_doc.get("safety_plc"),
