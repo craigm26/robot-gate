@@ -16,6 +16,7 @@
 
 import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -385,11 +386,11 @@ const DRIVER_SIGNATURES = Object.freeze([
     label: "Pollen Robotics MicroDuck (14-DoF Biped)",
     category: "biped",
     presetHint: "microduck",
-    patterns: [/microduck/i, /pollen[-_ ]?robotics/i, /duckbench/i, /duck-studio/i, /bno055/i],
-    packages: ["microduck", "onnxruntime", "castor-hal", "robot-gate[server]"],
-    installCmd: 'uv pip install onnxruntime castor-hal && uv tool install "robot-gate[server]"',
+    patterns: [/microduck/i, /pollen[-_ ]?robotics/i, /duckbench/i, /duck-studio/i, /robotd/i],
+    packages: ["opencastor>=3.1", "robot-gate[server]"],
+    installCmd: 'uv tool install "robot-gate[server]" && robot-gate microduck pair --host microduck.local --port 7788',
     checkKey: "microduck",
-    notes: "50 Hz ONNX walking policies (alpha_walking.onnx) + Dynamixel XL330-M288-T / BNO055 Robot HAT runtime or duckbench.",
+    notes: "RK3566 / Armbian robotd (50 Hz ONNX) + 15 Dynamixel v2 servos; pair via castor.microduck_bridge (:7788) or /run/robotd.sock.",
   },
   {
     id: "asimov-1",
@@ -4502,8 +4503,86 @@ async function handleToolCall(name, rawArgs) {
         writeCameraCalibration(effectiveDir, args.cameraCalibration);
       }
 
+function probeTcpOrUnix(target, timeoutMs = 250) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (!settled) {
+        settled = true;
+        resolve(ok);
+      }
+    };
+    const sock = net.createConnection(target);
+    sock.setTimeout(timeoutMs);
+    sock.once("connect", () => {
+      sock.destroy();
+      finish(true);
+    });
+    sock.once("timeout", () => {
+      sock.destroy();
+      finish(false);
+    });
+    sock.once("error", () => {
+      sock.destroy();
+      finish(false);
+    });
+  });
+}
+
+async function probeMicroduckEndpoints(workspaceDir) {
+  const found = [];
+  let pairing = null;
+  try {
+    const p = path.join(workspaceDir, ".robot-gate", "microduck_pairing.json");
+    if (fs.existsSync(p)) pairing = JSON.parse(fs.readFileSync(p, "utf8"));
+  } catch {
+    pairing = null;
+  }
+
+  const sockPath = process.env.GRAFT_MICRODUCK_SOCKET || pairing?.socket_path || "/run/robotd.sock";
+  if (fs.existsSync(sockPath)) {
+    const ok = await probeTcpOrUnix({ path: sockPath }, 250);
+    found.push({
+      transport: "unix",
+      socketPath: sockPath,
+      reachable: ok,
+      label: `Local robotd (${sockPath})`,
+      pairCmd: `robot-gate microduck pair --socket "${sockPath}" --dir .`,
+    });
+  }
+
+  const port = Number(process.env.GRAFT_MICRODUCK_PORT || pairing?.port || 7788);
+  const hosts = [];
+  if (pairing?.host && !hosts.includes(pairing.host)) hosts.push(pairing.host);
+  for (const h of ["127.0.0.1", "microduck.local", "duckling.local"]) {
+    if (!hosts.includes(h)) hosts.push(h);
+  }
+  const checks = await Promise.all(
+    hosts.map(async (host) => ({
+      host,
+      ok: await probeTcpOrUnix({ host, port }, 250),
+    })),
+  );
+  for (const c of checks) {
+    if (c.ok) {
+      found.push({
+        transport: "tcp",
+        host: c.host,
+        port,
+        reachable: true,
+        label: `microduck-bridge (${c.host}:${port})`,
+        pairCmd: `robot-gate microduck pair --host ${c.host} --port ${port} --dir .`,
+      });
+    }
+  }
+  return found;
+}
+
+      const bridgeMatchesEffectiveDir =
+        !liveCellDir || path.resolve(liveCellDir) === path.resolve(effectiveDir);
+
       let liveServos = null;
-      if (bridgeProbe.bridgeReachable) {
+      if (bridgeProbe.bridgeReachable && bridgeMatchesEffectiveDir) {
         liveServos = await bridge.readLiveServos();
       }
 
@@ -4562,13 +4641,29 @@ async function handleToolCall(name, rawArgs) {
         ? effectiveDir
         : (liveCellDir || effectiveDir);
 
-      const [driverScan, networkHosts, sshProbe, sshLaunch, liveCheckResult] = await Promise.all([
+      const [driverScan, microduckEndpoints, networkHosts, sshProbe, sshLaunch, liveCheckResult] = await Promise.all([
         probeLocalDriverMatches(mergedHw),
+        probeMicroduckEndpoints(effectiveDir),
         args.includeNetwork ? discoverNetworkHosts({ optIn: args.optIn }) : Promise.resolve(null),
         args.probeSshHost ? probeRemoteSshHost(args.probeSshHost, { optIn: args.optIn }) : Promise.resolve(null),
         args.openSshHost ? launchAntigravitySshWindow(args.openSshHost) : Promise.resolve(null),
         runLiveCheckFlag ? runLiveHardwareCheck(liveCheckDir) : Promise.resolve(null),
       ]);
+
+      if (microduckEndpoints.length > 0 && !driverScan.recommendedDrivers.some((d) => d.id === "microduck")) {
+        const ep = microduckEndpoints[0];
+        driverScan.recommendedDrivers.unshift({
+          id: "microduck",
+          label: "Pollen Robotics MicroDuck (14-DoF Biped)",
+          category: "biped",
+          matchedBy: ep.label,
+          packages: ["opencastor>=3.1", "robot-gate[server]"],
+          installed: true,
+          installCmd: ep.pairCmd,
+          presetHint: "microduck",
+          notes: "RK3566 / Armbian robotd (50 Hz ONNX) + 15 Dynamixel v2 servos; pair read-only at L0_OBSERVE.",
+        });
+      }
 
       if (sshProbe && (stateBefore.initialized || hasCellCharterOnDisk(effectiveDir))) {
         const prevCtx = readWorkbenchContext(effectiveDir);
@@ -4620,6 +4715,9 @@ async function handleToolCall(name, rawArgs) {
               driverScan.recommendedDrivers.length
                 ? `  Matched Drivers: ${driverScan.recommendedDrivers.map((d) => `${d.label} (${d.packages[0]}${d.installed === true ? " OK" : d.installed === false ? " MISSING" : ""})`).join("; ")}`
                 : null,
+              microduckEndpoints.length
+                ? `  MicroDuck Endpoints: ${microduckEndpoints.map((e) => `${e.label} [${e.reachable ? "REACHABLE" : "PRESENT"}]`).join("; ")}`
+                : null,
               networkHosts ? `  Network Hosts: ${networkHosts.length} discovered` : null,
               sshProbe ? `  SSH Probe (${sshProbe.target}): ${sshProbe.reachable ? `ONLINE (agy=${sshProbe.hasAgy ? "yes" : "needs install"}, robot-gate=${sshProbe.hasRobotGate ? "yes" : "needs install"}, drivers=${(sshProbe.recommendedDrivers || []).map((d) => d.id).join(",") || "none"})` : `UNREACHABLE (${sshProbe.error})`}` : null,
               sshLaunch ? `  SSH Launch (${sshLaunch.target}): ${sshLaunch.launched ? "opened Antigravity SSH window" : (sshLaunch.reason || sshLaunch.error || "command ready")}` : null,
@@ -4635,6 +4733,7 @@ async function handleToolCall(name, rawArgs) {
           cameras: mergedHw.cameras.map((p) => ({ path: p, desc: "V4L2 Camera" })),
           video_devices: mergedHw.cameras.map((p) => ({ path: p, desc: "V4L2 Camera" })),
           recommendedDrivers: driverScan.recommendedDrivers,
+          microduckEndpoints,
           ...(hasSaveContext ? { contextSaved: true } : {}),
           ...(hasCameraCalibration ? { cameraCalibrationSaved: true } : {}),
           ...(networkHosts ? { networkHosts } : {}),

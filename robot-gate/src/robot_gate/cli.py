@@ -2495,7 +2495,7 @@ _CONNECT_ROBOTS: dict[str, dict[str, object]] = {
         "label": "Pollen Robotics MicroDuck (Open Duck Mini 14-DoF Biped)",
         "embodiment": "microduck",
         "preset": "microduck",
-        "hal_driver": "castor_hal.drivers.microduck",
+        "hal_driver": "castor.drivers.microduck_driver",
         "ros2_stack": None,
         "hand_family": "none",
         "persona": "biped",
@@ -5353,7 +5353,342 @@ def build_parser() -> argparse.ArgumentParser:
     p_ph.add_argument("--passports-api", default=PASSPORTS_API, help=argparse.SUPPRESS)
     p_ph.set_defaults(func=_cmd_passport_handover)
 
+    p_md = sub.add_parser(
+        "microduck",
+        help="Discover, pair (L0_OBSERVE), health-check, stop, or import a Pollen Robotics MicroDuck via robotd or microduck-bridge (:7788)",
+    )
+    md_sub = p_md.add_subparsers(dest="microduck_cmd", required=True)
+
+    p_mdp = md_sub.add_parser("probe", help="Read-only probe for local /run/robotd.sock or LAN microduck-bridge (:7788)")
+    p_mdp.add_argument("--host", default=None, help="Specific hostname/IP to probe (default: 127.0.0.1, microduck.local, duckling.local)")
+    p_mdp.add_argument("--port", type=int, default=7788, help="microduck-bridge TCP port (default: 7788)")
+    p_mdp.add_argument("--socket", default="/run/robotd.sock", help="Local robotd Unix socket path")
+    p_mdp.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_mdp.set_defaults(func=_cmd_microduck_probe)
+
+    p_mdpair = md_sub.add_parser("pair", help="Read-only L0_OBSERVE pairing against robotd or microduck-bridge (:7788) and scaffold signed cell")
+    p_mdpair.add_argument("--dir", default=".", help="Target robot-gate workspace directory (default: .)")
+    p_mdpair.add_argument("--transport", choices=["tcp", "unix"], default="tcp", help="Bridge transport (default: tcp)")
+    p_mdpair.add_argument("--host", default=None, help="MicroDuck host/IP for TCP bridge (default: microduck.local)")
+    p_mdpair.add_argument("--port", type=int, default=7788, help="microduck-bridge TCP port (default: 7788)")
+    p_mdpair.add_argument("--socket", default=None, help="Local robotd Unix socket path (implies --transport unix when --host omitted)")
+    p_mdpair.add_argument("--token", default=None, help="microduck-bridge token (or use --token-file / GRAFT_MICRODUCK_TOKEN)")
+    p_mdpair.add_argument("--token-file", default=None, help="Path to microduck-bridge token file")
+    p_mdpair.add_argument("--org", default="Graft Robotics", help="Organization name recorded in ROBOT.md")
+    p_mdpair.add_argument("--kid", default="cell-ed25519-1", help="Ed25519 key ID")
+    p_mdpair.add_argument("--timeout", type=float, default=2.0, help="RPC timeout seconds (default: 2.0)")
+    p_mdpair.add_argument("--force", action="store_true", help="Overwrite existing ROBOT.md if present")
+    p_mdpair.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_mdpair.set_defaults(func=_cmd_microduck_pair)
+
+    p_mdh = md_sub.add_parser("health", help="Read-only robot.health check against a paired MicroDuck")
+    p_mdh.add_argument("--dir", default=".", help="Workspace directory containing .robot-gate/microduck_pairing.json")
+    p_mdh.add_argument("--transport", choices=["tcp", "unix"], default=None, help="Override transport")
+    p_mdh.add_argument("--host", default=None, help="Override host")
+    p_mdh.add_argument("--port", type=int, default=None, help="Override TCP port")
+    p_mdh.add_argument("--socket", default=None, help="Override Unix socket path")
+    p_mdh.add_argument("--token", default=None, help="Override bridge token")
+    p_mdh.add_argument("--token-file", default=None, help="Override bridge token file")
+    p_mdh.add_argument("--timeout", type=float, default=2.0, help="RPC timeout seconds")
+    p_mdh.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_mdh.set_defaults(func=_cmd_microduck_health)
+
+    p_mds = md_sub.add_parser("stop", help="Send software STOP (zeroed robot.move + robot.stop) to a paired MicroDuck (0 PL/SIL)")
+    p_mds.add_argument("--dir", default=".", help="Workspace directory containing .robot-gate/microduck_pairing.json")
+    p_mds.add_argument("--transport", choices=["tcp", "unix"], default=None, help="Override transport")
+    p_mds.add_argument("--host", default=None, help="Override host")
+    p_mds.add_argument("--port", type=int, default=None, help="Override TCP port")
+    p_mds.add_argument("--socket", default=None, help="Override Unix socket path")
+    p_mds.add_argument("--token", default=None, help="Override bridge token")
+    p_mds.add_argument("--token-file", default=None, help="Override bridge token file")
+    p_mds.add_argument("--timeout", type=float, default=2.0, help="RPC timeout seconds")
+    p_mds.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_mds.set_defaults(func=_cmd_microduck_stop)
+
+    p_mdi = md_sub.add_parser("import-castor", help="Import an OpenCastor `castor duck` ROBOT.md into an Ed25519-signed Graft cell")
+    p_mdi.add_argument("--from", dest="source", required=True, help="Path to OpenCastor duck.ROBOT.md (e.g. ~/.config/opencastor/duck.ROBOT.md)")
+    p_mdi.add_argument("--dir", default=".", help="Target robot-gate workspace directory")
+    p_mdi.add_argument("--token-file", default=None, help="Optional microduck-bridge token file path")
+    p_mdi.add_argument("--org", default="Graft Robotics", help="Organization name")
+    p_mdi.add_argument("--kid", default="cell-ed25519-1", help="Ed25519 key ID")
+    p_mdi.add_argument("--force", action="store_true", help="Overwrite existing ROBOT.md if present")
+    p_mdi.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_mdi.set_defaults(func=_cmd_microduck_import_castor)
+
     return parser
+
+
+def _cmd_microduck_probe(args: argparse.Namespace) -> int:
+    from .microduck_bridge_client import (
+        DEFAULT_BRIDGE_PORT,
+        DEFAULT_DISCOVERY_HOSTS,
+        DEFAULT_ROBOTD_SOCKET,
+        probe_microduck_endpoints,
+    )
+
+    hosts = (args.host,) if args.host else DEFAULT_DISCOVERY_HOSTS
+    found = probe_microduck_endpoints(
+        hosts=hosts,
+        port=int(args.port or DEFAULT_BRIDGE_PORT),
+        socket_path=str(args.socket or DEFAULT_ROBOTD_SOCKET),
+    )
+    if args.json:
+        print(json.dumps({"ok": True, "endpoints": found, "software_pl_sil_credit": 0}, indent=2))
+        return 0
+    if not found:
+        print("No local robotd Unix socket or LAN microduck-bridge (:7788) found.")
+        print("On the MicroDuck, run: python3 -m castor.microduck_bridge --port 7788")
+        return 0
+    for ep in found:
+        status = "REACHABLE" if ep.get("reachable") else "PRESENT (unreachable)"
+        print(f"  [{status}] {ep['label']} (transport={ep['transport']})")
+    return 0
+
+
+def _cmd_microduck_pair(args: argparse.Namespace) -> int:
+    from .microduck_bridge_client import (
+        DEFAULT_BRIDGE_PORT,
+        DEFAULT_ROBOTD_SOCKET,
+        MicroDuckBridgeClient,
+        MicroDuckBridgeError,
+        resolve_token,
+        save_pairing_metadata,
+    )
+
+    root = Path(args.dir).resolve()
+    transport = "unix" if args.socket and not args.host else str(args.transport or "tcp")
+    host = str(args.host or "microduck.local")
+    port = int(args.port or DEFAULT_BRIDGE_PORT)
+    sock_path = str(args.socket or DEFAULT_ROBOTD_SOCKET)
+    token = resolve_token(args.token, args.token_file) if transport == "tcp" else None
+
+    try:
+        with MicroDuckBridgeClient(
+            transport=transport,
+            host=host,
+            port=port,
+            socket_path=sock_path,
+            token=token,
+            timeout_s=float(args.timeout),
+        ) as cli:
+            greeting = cli.greeting
+            health = cli.health()
+    except MicroDuckBridgeError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"error: MicroDuck pairing failed (fail-closed): {exc}", file=sys.stderr)
+        return 1
+
+    # Scaffold and Ed25519-sign a Graft MicroDuck L0_OBSERVE workspace if not yet initialized
+    if not (root / "ROBOT.md").is_file() or args.force:
+        import contextlib
+        import io
+
+        init_ns = argparse.Namespace(
+            dir=str(root),
+            preset="microduck",
+            org=args.org,
+            kid=args.kid,
+            sign=True,
+            force=bool(args.force),
+            with_gateway=False,
+            with_robot_md=False,
+            with_rcan=False,
+            rrf_url=None,
+            with_hal=False,
+        )
+        if args.json:
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = _cmd_init(init_ns)
+        else:
+            rc = _cmd_init(init_ns)
+        if rc != 0:
+            return rc
+
+    pair_path = save_pairing_metadata(
+        root,
+        transport=transport,
+        host=host if transport == "tcp" else None,
+        port=port,
+        socket_path=sock_path,
+        token_file=args.token_file,
+        greeting=greeting,
+        health=health,
+    )
+
+    result = {
+        "ok": True,
+        "workspace": str(root),
+        "pairing_file": str(pair_path),
+        "transport": transport,
+        "host": host if transport == "tcp" else None,
+        "port": port if transport == "tcp" else None,
+        "socket_path": sock_path if transport == "unix" else None,
+        "trust_tier": "L0_OBSERVE",
+        "greeting": greeting,
+        "health": health,
+        "software_pl_sil_credit": 0,
+        "replaces_iso_13850_estop": False,
+    }
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    batt = (health or {}).get("battery") or {}
+    loop_hz = (health or {}).get("loop_hz")
+    print(f"PAIRED MicroDuck ({transport}: {sock_path if transport == 'unix' else f'{host}:{port}'})")
+    print(f"  Workspace : {root} (Trust: L0_OBSERVE, 0% motion)")
+    print(f"  Health    : ok={(health or {}).get('ok')} | loop={loop_hz} Hz | battery={batt.get('volts')} V ({batt.get('percent')}%)")
+    print(f"  Pairing   : {pair_path} (no raw token stored)")
+    print("  Boundary  : 0 PL/SIL software credit; pair with a hardwired power cutoff / ISO 13850 E-stop.")
+    return 0
+
+
+def _cmd_microduck_health(args: argparse.Namespace) -> int:
+    from .microduck_bridge_client import (
+        DEFAULT_BRIDGE_PORT,
+        DEFAULT_ROBOTD_SOCKET,
+        MicroDuckBridgeClient,
+        MicroDuckBridgeError,
+        load_pairing_metadata,
+        resolve_token,
+    )
+
+    root = Path(args.dir).resolve()
+    meta = load_pairing_metadata(root) or {}
+    transport = str(args.transport or meta.get("transport") or ("unix" if args.socket else "tcp"))
+    host = str(args.host or meta.get("host") or "microduck.local")
+    port = int(args.port or meta.get("port") or DEFAULT_BRIDGE_PORT)
+    sock_path = str(args.socket or meta.get("socket_path") or DEFAULT_ROBOTD_SOCKET)
+    token = resolve_token(args.token, args.token_file or meta.get("token_file")) if transport == "tcp" else None
+
+    try:
+        with MicroDuckBridgeClient(
+            transport=transport,
+            host=host,
+            port=port,
+            socket_path=sock_path,
+            token=token,
+            timeout_s=float(args.timeout),
+        ) as cli:
+            health = cli.health()
+            greeting = cli.greeting
+    except MicroDuckBridgeError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"error: MicroDuck health check failed: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps({"ok": True, "greeting": greeting, "health": health, "software_pl_sil_credit": 0}, indent=2))
+        return 0
+    print(f"MicroDuck health ({transport}): {json.dumps(health)}")
+    return 0
+
+
+def _cmd_microduck_stop(args: argparse.Namespace) -> int:
+    from .microduck_bridge_client import (
+        DEFAULT_BRIDGE_PORT,
+        DEFAULT_ROBOTD_SOCKET,
+        MicroDuckBridgeClient,
+        MicroDuckBridgeError,
+        load_pairing_metadata,
+        resolve_token,
+    )
+
+    root = Path(args.dir).resolve()
+    meta = load_pairing_metadata(root) or {}
+    transport = str(args.transport or meta.get("transport") or ("unix" if args.socket else "tcp"))
+    host = str(args.host or meta.get("host") or "microduck.local")
+    port = int(args.port or meta.get("port") or DEFAULT_BRIDGE_PORT)
+    sock_path = str(args.socket or meta.get("socket_path") or DEFAULT_ROBOTD_SOCKET)
+    token = resolve_token(args.token, args.token_file or meta.get("token_file")) if transport == "tcp" else None
+
+    try:
+        with MicroDuckBridgeClient(
+            transport=transport,
+            host=host,
+            port=port,
+            socket_path=sock_path,
+            token=token,
+            timeout_s=float(args.timeout),
+        ) as cli:
+            ack = cli.stop()
+    except MicroDuckBridgeError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"error: MicroDuck stop failed: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps({"ok": True, "ack": ack, "software_pl_sil_credit": 0, "replaces_iso_13850_estop": False}, indent=2))
+        return 0
+    print(f"MicroDuck software STOP sent (zeroed robot.move + robot.stop): {ack}")
+    print("Note: software stop carries 0 PL/SIL credit and never replaces a hardwired power cutoff / ISO 13850 E-stop.")
+    return 0
+
+
+def _cmd_microduck_import_castor(args: argparse.Namespace) -> int:
+    import contextlib
+    import io
+    from .manifest import _parse_yaml_body, _strip_sig_footer
+    from .microduck_bridge_client import DEFAULT_BRIDGE_PORT, DEFAULT_ROBOTD_SOCKET, save_pairing_metadata
+
+    src = Path(args.source).expanduser().resolve()
+    if not src.is_file():
+        print(f"error: OpenCastor manifest not found: {src}", file=sys.stderr)
+        return 2
+    load_manifest(src)  # Validate that source parses as a valid MicroDuck/ROBOT.md manifest
+    raw_body, _, _ = _strip_sig_footer(src.read_text(encoding="utf-8"))
+    raw_md = _parse_yaml_body(raw_body)
+    md_block = raw_md.get("microduck") if isinstance(raw_md.get("microduck"), dict) else {}
+    transport = str(md_block.get("transport") or "tcp").lower()
+    if transport not in ("tcp", "unix"):
+        transport = "tcp"
+    host = str(md_block.get("host") or "microduck.local")
+    port = int(md_block.get("port") or DEFAULT_BRIDGE_PORT)
+    sock_path = str(md_block.get("socket") or DEFAULT_ROBOTD_SOCKET)
+
+    root = Path(args.dir).resolve()
+    init_ns = argparse.Namespace(
+        dir=str(root),
+        preset="microduck",
+        org=args.org,
+        kid=args.kid,
+        sign=True,
+        force=bool(args.force),
+        with_gateway=False,
+        with_robot_md=False,
+        with_rcan=False,
+        rrf_url=None,
+        with_hal=False,
+    )
+    if args.json:
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = _cmd_init(init_ns)
+    else:
+        rc = _cmd_init(init_ns)
+    if rc != 0:
+        return rc
+    pair_path = save_pairing_metadata(
+        root,
+        transport=transport,
+        host=host if transport == "tcp" else None,
+        port=port,
+        socket_path=sock_path,
+        token_file=args.token_file,
+        greeting={"imported_from": str(src)},
+        health=None,
+    )
+    if args.json:
+        print(json.dumps({"ok": True, "workspace": str(root), "imported_from": str(src), "pairing_file": str(pair_path)}, indent=2))
+        return 0
+    print(f"Imported OpenCastor MicroDuck manifest ({src}) into Ed25519-signed Graft cell: {root}")
+    print(f"  Pairing: {pair_path} (transport={transport}, endpoint={sock_path if transport == 'unix' else f'{host}:{port}'})")
+    print("  Next   : robot-gate microduck health --dir " + str(root))
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
