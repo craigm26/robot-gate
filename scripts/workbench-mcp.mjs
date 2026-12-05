@@ -1539,6 +1539,245 @@ function listChatMessages(workspaceDir, since) {
   return { ok: true, messages, cursor: Math.max(lastId, 0), total: log.length };
 }
 
+async function dispatchChatToLoadedLlm(workspaceDir, text, fullPrompt) {
+  const cleanText = String(text || "").trim();
+  const state = loadCellState(workspaceDir, STATE_DIR);
+  const history = readChatLog(workspaceDir).slice(-10);
+  const historyText = history
+    .map((m) => `${m.role === "assistant" ? "Assistant" : "Operator"}: ${m.text}`)
+    .join("\n");
+  const promptBody = String(fullPrompt || cleanText).trim();
+  const multiTurnPrompt = history.length > 1
+    ? `Recent Workbench chat history:\n${historyText}\n\nLatest operator message:\n${promptBody}`
+    : promptBody;
+
+  // Tier 1: Antigravity ConversationService (loaded Antigravity LLM with full MCP tools)
+  const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  if (lsAddr && csrf) {
+    try {
+      const url = `http://${lsAddr.replace(/^https?:\/\//, "")}/product.v1.ConversationService/CreateConversation`;
+      const body = {
+        title: `Workbench: ${state.cellName || "robot-cell"}`,
+        tags: ["graft-workbench"],
+        prompt: [{ text: multiTurnPrompt }],
+      };
+      if (process.env.ANTIGRAVITY_PROJECT_ID) {
+        body.projectId = process.env.ANTIGRAVITY_PROJECT_ID;
+      }
+      const res = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Connect-Protocol-Version": "1",
+          "x-antigravity-csrf-token": csrf,
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        const convId = data?.conversation?.id || null;
+        return {
+          ok: true,
+          dispatched: true,
+          async: true,
+          backend: "antigravity_llm",
+          conversationId: convId,
+        };
+      }
+    } catch {
+      // fall through to next tier
+    }
+  }
+
+  // Tier 2: Direct configured LLM API (Gemini / Anthropic / OpenAI / local Ollama)
+  const systemPrompt = [
+    "You are the Graft Robotics Workbench assistant helping an operator inspect and plan safe robot actions.",
+    `Active cell: ${state.cellName || "robot-cell"} (${state.preset || "so-arm101"}), trust=${state.trust?.level || "L0_OBSERVE"}, armed=${Boolean(state.armed)}, swHold=${Boolean(state.estop?.softwareHold)}.`,
+    "Chat is information only: never claim motors moved from chat, never claim software provides PL/SIL credit (0 PL/SIL), and always remind operators that a physical ISO 13850 E-stop is required for powered motion.",
+    "Be concise and actionable (2-6 short lines).",
+  ].join(" ");
+
+  const geminiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
+  if (geminiKey) {
+    try {
+      const model = process.env.GRAFT_GEMINI_MODEL || "gemini-2.5-flash";
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiKey)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: systemPrompt }] },
+            contents: [{ role: "user", parts: [{ text: multiTurnPrompt }] }],
+          }),
+          signal: AbortSignal.timeout(18000),
+        },
+      );
+      if (res.ok) {
+        const data = await res.json();
+        const reply = data?.candidates?.[0]?.content?.parts?.map((p) => p?.text || "").join("").trim();
+        if (reply) {
+          const saved = appendChatMessage(workspaceDir, { role: "assistant", text: reply });
+          return { ok: true, dispatched: true, async: false, backend: `gemini:${model}`, message: saved.message };
+        }
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  const anthropicKey = process.env.ANTHROPIC_API_KEY;
+  if (anthropicKey) {
+    try {
+      const model = process.env.GRAFT_ANTHROPIC_MODEL || "claude-sonnet-4-20250514";
+      const res = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-api-key": anthropicKey,
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify({
+          model,
+          max_tokens: 600,
+          system: systemPrompt,
+          messages: [{ role: "user", content: multiTurnPrompt }],
+        }),
+        signal: AbortSignal.timeout(18000),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const reply = Array.isArray(data?.content)
+          ? data.content.map((c) => (c?.type === "text" ? c.text : "")).join("").trim()
+          : "";
+        if (reply) {
+          const saved = appendChatMessage(workspaceDir, { role: "assistant", text: reply });
+          return { ok: true, dispatched: true, async: false, backend: `anthropic:${model}`, message: saved.message };
+        }
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  const openaiKey = process.env.OPENAI_API_KEY;
+  if (openaiKey) {
+    try {
+      const model = process.env.GRAFT_OPENAI_MODEL || "gpt-4o-mini";
+      const res = await fetch("https://api.openai.com/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${openaiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: multiTurnPrompt },
+          ],
+        }),
+        signal: AbortSignal.timeout(18000),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const reply = data?.choices?.[0]?.message?.content?.trim();
+        if (reply) {
+          const saved = appendChatMessage(workspaceDir, { role: "assistant", text: reply });
+          return { ok: true, dispatched: true, async: false, backend: `openai:${model}`, message: saved.message };
+        }
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  // Local Ollama check (fast 1.2s probe; never blocks if offline)
+  const ollamaBase = (process.env.OLLAMA_HOST || "http://127.0.0.1:11434").replace(/\/+$/, "");
+  try {
+    const tagsRes = await fetch(`${ollamaBase}/api/tags`, { signal: AbortSignal.timeout(800) });
+    if (tagsRes.ok) {
+      const tags = await tagsRes.json();
+      const firstModel = process.env.GRAFT_OLLAMA_MODEL || tags?.models?.[0]?.name;
+      if (firstModel) {
+        const genRes = await fetch(`${ollamaBase}/api/chat`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: firstModel,
+            stream: false,
+            messages: [
+              { role: "system", content: systemPrompt },
+              { role: "user", content: multiTurnPrompt },
+            ],
+          }),
+          signal: AbortSignal.timeout(25000),
+        });
+        if (genRes.ok) {
+          const gen = await genRes.json();
+          const reply = gen?.message?.content?.trim();
+          if (reply) {
+            const saved = appendChatMessage(workspaceDir, { role: "assistant", text: reply });
+            return { ok: true, dispatched: true, async: false, backend: `ollama:${firstModel}`, message: saved.message };
+          }
+        }
+      }
+    }
+  } catch {
+    // ollama not running
+  }
+
+  // Tier 3: Live robot-gate bridge (:8785) /v1/chat/command local planner fallback
+  const cellUrl = (state.cellUrl || process.env.GRAFT_CELL_URL || "http://127.0.0.1:8785").replace(/\/+$/, "");
+  try {
+    const res = await fetch(`${cellUrl}/v1/chat/command`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        message: cleanText,
+        provider: "auto",
+        execute_if_approved: false,
+        confirm_hardware_estop: false,
+      }),
+      signal: AbortSignal.timeout(4000),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const baseReply = String(data?.assistant_reply || data?.reason || "").trim();
+      const verdict = data?.gate_verdict ? ` [Gate: ${data.gate_verdict}]` : "";
+      const backend = data?.llm_backend || "bridge_planner";
+      const note = backend === "deterministic_local_parser"
+        ? "\n(Answered by local :8785 rule planner because this sidebar tab has no Antigravity conversation attached. For full LLM reasoning with camera/marks, open Workbench inside '+ New Conversation' via 'open workbench'.)"
+        : "";
+      if (baseReply) {
+        const saved = appendChatMessage(workspaceDir, {
+          role: "assistant",
+          text: `${baseReply}${verdict}${note}`,
+        });
+        return {
+          ok: true,
+          dispatched: true,
+          async: false,
+          backend,
+          message: saved.message,
+        };
+      }
+    }
+  } catch {
+    // bridge offline
+  }
+
+  return {
+    ok: false,
+    dispatched: false,
+    async: false,
+    backend: "none",
+    error: "No attached Antigravity conversation, configured LLM API, or reachable :8785 chat planner.",
+  };
+}
+
 function scenePaths(workspaceDir) {
   const dir = workspaceStateSubdir(workspaceDir);
   return {
@@ -3432,12 +3671,13 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_chat",
-    description: "App-only: append an operator message to the Workbench chat log, or list messages after a cursor. Information only; never commands motion.",
+    description: "App-only: append an operator message, list messages after a cursor, or dispatch to the loaded LLM / Antigravity ConversationService / local :8785 planner when opened outside a conversation. Information only; never commands motion.",
     inputSchema: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["append", "list"], description: "append an operator message, or list messages." },
-        text: { type: "string", description: "Message text for append." },
+        action: { type: "string", enum: ["append", "list", "dispatch"], description: "append an operator message, list messages, or dispatch to the loaded LLM." },
+        text: { type: "string", description: "Message text for append or dispatch." },
+        prompt: { type: "string", description: "Optional enriched prompt (with scene marks & context) for dispatch." },
         since: { type: "number", description: "For list: return messages with id greater than this cursor." },
         workspaceDir: { type: "string", description: "Optional robot cell workspace directory." },
       },
@@ -6277,7 +6517,14 @@ async function probeMicroduckEndpoints(workspaceDir) {
           structuredContent: res,
         };
       }
-      return { isError: true, content: [{ type: "text", text: `app_chat: unknown action '${action}' (append or list).` }] };
+      if (action === "dispatch") {
+        const disp = await dispatchChatToLoadedLlm(workspaceDir, args.text, args.prompt);
+        return {
+          content: [{ type: "text", text: disp.ok ? `Dispatched chat via ${disp.backend}.` : (disp.error || "Dispatch unavailable.") }],
+          structuredContent: disp,
+        };
+      }
+      return { isError: true, content: [{ type: "text", text: `app_chat: unknown action '${action}' (append, list, or dispatch).` }] };
     }
 
     case "get_scene_marks": {

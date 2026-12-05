@@ -4745,6 +4745,8 @@
       this.nextId = 1;
       this.pending = new Map();
       this.lastSize = { w: 0, h: 0 };
+      this.hostCapabilities = {};
+      this.lastMessageMode = null;
       this._appliedHostVars = new Set();
       this._lastTheme = null;
       this._onMessage = this._onMessage.bind(this);
@@ -4763,6 +4765,9 @@
         appInfo: { name: this.appName, version: "0.6.1" }
       }, 4000).then((res) => {
         this.initialized = true;
+        this.hostCapabilities = (res && res.hostCapabilities && typeof res.hostCapabilities === "object")
+          ? res.hostCapabilities
+          : {};
         if (res && res.hostContext) {
           this.applyHostContext(res.hostContext);
         }
@@ -4963,13 +4968,33 @@
     }
 
     async sendMessage(text) {
+      this.lastMessageMode = null;
       if (this.isEmbedded && this.initialized) {
+        const hasMsgCap = Boolean(this.hostCapabilities && this.hostCapabilities.message);
+        // 1. Inside an active conversation (aux_pane / inline): send directly to the owning conversation
+        if (hasMsgCap) {
+          try {
+            const res = await this._request("ui/message", {
+              role: "user",
+              content: [{ type: "text", text }]
+            }, 5000);
+            if (!res || res.isError !== true) {
+              this.lastMessageMode = "conversation";
+              return true;
+            }
+          } catch (_err) {}
+        }
+        // 2. Global sidebar view (or fallback): use Antigravity's background-conversation extension
         try {
-          await this._request("ui/message", {
+          const bgRes = await this._request("ui/message", {
             role: "user",
-            content: [{ type: "text", text }]
+            content: [{ type: "text", text }],
+            _meta: { "com.google.antigravity/message": { target: "new" } }
           }, 5000);
-          return true;
+          if (bgRes && bgRes.isError !== true) {
+            this.lastMessageMode = "background";
+            return true;
+          }
         } catch (_err) {}
       }
       return false;
@@ -10032,7 +10057,7 @@
       return;
     }
     const secs = Math.max(0, Math.floor((Date.now() - chat.pendingSince) / 1000));
-    const timedOut = Boolean(chat.hostRejected || secs >= 12);
+    const timedOut = Boolean(chat.hostRejected || secs >= 45);
     let row = document.getElementById("chatThinkingRow");
     if (!row) {
       row = document.createElement("div");
@@ -10047,9 +10072,12 @@
     const dot = document.createElement("span");
     dot.className = "chat-pulse-dot";
     const lbl = document.createElement("span");
+    const viaLabel = chat.dispatchBackend === "antigravity_llm"
+      ? "Antigravity LLM"
+      : (bridge.lastMessageMode === "background" ? "Antigravity LLM (background)" : "AI agent");
     lbl.textContent = chat.hostRejected
       ? "No active AI conversation attached"
-      : (timedOut ? ("Waiting for AI agent (" + secs + "s)...") : ("Thinking · waiting for AI agent (" + secs + "s)..."));
+      : (timedOut ? ("Still waiting for " + viaLabel + " (" + secs + "s)...") : ("Thinking · " + viaLabel + " (" + secs + "s)..."));
     head.appendChild(dot);
     head.appendChild(lbl);
     row.appendChild(head);
@@ -10097,16 +10125,41 @@
     const clean = String(text || "").trim();
     if (!clean || chat.busy) return false;
     chat.busy = true;
+    chat.dispatchBackend = null;
     try {
       const res = await bridge.callTool("app_chat", withWorkspace({ action: "append", text: clean }));
-      if (res && res.message) appendChatBubble(res.message);
+      if (res && res.message) {
+        appendChatBubble(res.message);
+        if (Number.isFinite(Number(res.cursor))) chat.cursor = Math.max(chat.cursor, Number(res.cursor));
+      }
       const prompt = clean + "\n" + buildChatSuffix();
       startChatThinking(prompt, false);
       const sent = await bridge.sendMessage(prompt);
-      if (!sent) {
-        copyText(prompt, "message; not embedded, paste into a conversation");
-        startChatThinking(prompt, true);
+      if (sent) {
+        chat.dispatchBackend = bridge.lastMessageMode === "background" ? "antigravity_llm" : "conversation";
+        renderChatThinking();
+        return true;
       }
+      // Host surface (e.g. Global sidebar view) did not accept ui/message:
+      // route through MCP server's loaded LLM / ConversationService / :8785 planner dispatch.
+      const disp = await bridge.callTool("app_chat", withWorkspace({
+        action: "dispatch",
+        text: clean,
+        prompt
+      }));
+      if (disp && disp.message) {
+        appendChatBubble(disp.message);
+        if (Number.isFinite(Number(disp.message.id))) chat.cursor = Math.max(chat.cursor, Number(disp.message.id));
+        clearChatThinking();
+        return true;
+      }
+      if (disp && disp.dispatched && disp.async) {
+        chat.dispatchBackend = disp.backend || "antigravity_llm";
+        renderChatThinking();
+        return true;
+      }
+      copyText(prompt, "message; not embedded, paste into a conversation");
+      startChatThinking(prompt, true);
       return true;
     } finally {
       chat.busy = false;
