@@ -3274,7 +3274,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_get_camera_frame",
-    description: "App-only: fetch the latest camera frame. source 'auto' (default) uses the OAK-D Lite depth sidecar (GRAFT_DEPTH_URL, :8787) when its /health answers within 500 ms and returns colour plus a depth visualisation and a snapshot id; otherwise the USB webcam via robot-gate (:8785); otherwise an inline offline fallback SVG data URI. Reports which source was used.",
+    description: "App-only: fetch the latest camera frame. source 'auto' (default) uses the OAK-D Lite depth sidecar (GRAFT_DEPTH_URL, :8787) when its /health answers within 500 ms and returns colour plus a depth visualisation and a snapshot id; otherwise the USB webcam via robot-gate (:8785) or a selected /dev/videoN device; otherwise an inline offline fallback SVG data URI. Reports which source was used and lists availableCameras.",
     inputSchema: {
       type: "object",
       properties: {
@@ -3282,6 +3282,10 @@ const TOOL_DEFINITIONS = [
           type: "string",
           enum: ["auto", "oakd", "usb"],
           description: "auto (default): OAK-D Lite if its sidecar is healthy, else the USB webcam. oakd or usb force one.",
+        },
+        device: {
+          type: "string",
+          description: "Optional specific V4L2 camera device path (e.g. /dev/video0) when source is 'usb'.",
         },
         detect: {
           type: "boolean",
@@ -5303,11 +5307,113 @@ async function probeMicroduckEndpoints(workspaceDir) {
 
     case "app_get_camera_frame": {
       const want = ["oakd", "usb"].includes(String(args.source || "").toLowerCase()) ? String(args.source).toLowerCase() : "auto";
+      const requestedDevice = typeof args.device === "string" && /^\/dev\/video\d+$/.test(args.device.trim()) ? args.device.trim() : null;
       const wantDetect = args.detect !== false;
+
+      const listRealCameras = (oakdHealth) => {
+        const cams = [
+          { id: "auto", source: "auto", device: null, label: oakdHealth?.ok ? "Auto (OAK-D Lite)" : "Auto (Best Camera)" },
+          {
+            id: "oakd",
+            source: "oakd",
+            device: "oakd-lite",
+            label: oakdHealth?.ok ? `OAK-D Lite${oakdHealth.mxid ? ` (${oakdHealth.mxid.slice(-4)})` : ""} · Depth` : "OAK-D Lite (offline)",
+            online: Boolean(oakdHealth?.ok),
+          },
+        ];
+        const seenCards = new Set();
+        try {
+          const sysDir = "/sys/class/video4linux";
+          if (fs.existsSync(sysDir)) {
+            const entries = fs
+              .readdirSync(sysDir)
+              .filter((n) => /^video\d+$/.test(n))
+              .sort((a, b) => Number(a.slice(5)) - Number(b.slice(5)));
+            for (const ent of entries) {
+              const namePath = path.join(sysDir, ent, "name");
+              const rawName = fs.existsSync(namePath) ? fs.readFileSync(namePath, "utf8").trim() : ent;
+              if (/pispbe|rpi-hevc|bcm2835-isp|bcm2835-codec|rpivid/i.test(rawName)) continue;
+              let devReal = ent;
+              try {
+                devReal = fs.realpathSync(path.join(sysDir, ent, "device"));
+              } catch {
+                devReal = rawName;
+              }
+              const groupKey = `${rawName}::${devReal}`;
+              if (seenCards.has(groupKey)) continue;
+              seenCards.add(groupKey);
+              const devPath = `/dev/${ent}`;
+              cams.push({
+                id: `usb:${devPath}`,
+                source: "usb",
+                device: devPath,
+                label: `${rawName.replace(/:.*$/, "").trim() || "USB Cam"} (${devPath})`,
+                online: true,
+              });
+            }
+          }
+        } catch {
+          // ignore non-Linux / restricted sysfs
+        }
+        if (!cams.some((c) => c.source === "usb")) {
+          cams.push({ id: "usb", source: "usb", device: "/dev/video0", label: "USB Webcam (:8785)", online: null });
+        }
+        return cams;
+      };
+
+      const captureLocalV4l2Jpeg = (devPath) =>
+        new Promise((resolve) => {
+          const chunks = [];
+          const proc = spawn("ffmpeg", [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "v4l2",
+            "-video_size",
+            "640x480",
+            "-i",
+            devPath,
+            "-frames:v",
+            "1",
+            "-q:v",
+            "6",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-",
+          ]);
+          const timer = setTimeout(() => {
+            try {
+              proc.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+            resolve(null);
+          }, 2200);
+          proc.stdout.on("data", (d) => chunks.push(d));
+          proc.on("error", () => {
+            clearTimeout(timer);
+            resolve(null);
+          });
+          proc.on("close", (code) => {
+            clearTimeout(timer);
+            const buf = Buffer.concat(chunks);
+            if (code === 0 && buf.length > 256) {
+              resolve({ dataUri: `data:image/jpeg;base64,${buf.toString("base64")}`, bytes: buf.length });
+            } else {
+              resolve(null);
+            }
+          });
+        });
+
+      const depth = depthClientFromEnv();
+      const h = await depth.health({ fresh: want === "oakd" });
+      const availableCameras = listRealCameras(h);
+
       let depthNote = null;
-      if (want !== "usb") {
-        const depth = depthClientFromEnv();
-        const h = await depth.health({ fresh: want === "oakd" });
+      if (want !== "usb" && !requestedDevice) {
         if (h.ok) {
           const pair = await depth.pair({ vis: true, detect: wantDetect });
           if (pair.ok && pair.color_jpeg_b64) {
@@ -5329,6 +5435,7 @@ async function probeMicroduckEndpoints(workspaceDir) {
               detections: Array.isArray(det?.objects) ? det.objects : [],
               sceneMetrics: det?.scene || null,
               detectMs: Number.isFinite(Number(det?.elapsed_ms)) ? Number(det.elapsed_ms) : null,
+              availableCameras,
               fetchedAt: new Date().toISOString(),
             };
             return {
@@ -5348,19 +5455,65 @@ async function probeMicroduckEndpoints(workspaceDir) {
         if (want === "oakd") {
           return {
             content: [{ type: "text", text: `${depthNote}. Start sidecars/oakd-depth or use source 'usb'.` }],
-            structuredContent: { connected: false, device: null, dataUri: null, bytes: 0, source: "offline", cameraSource: null, depthNote, fetchedAt: new Date().toISOString() },
+            structuredContent: {
+              connected: false,
+              device: null,
+              dataUri: null,
+              bytes: 0,
+              source: "offline",
+              cameraSource: null,
+              depthNote,
+              availableCameras,
+              fetchedAt: new Date().toISOString(),
+            },
           };
         }
       }
+
+      if (requestedDevice && requestedDevice !== "/dev/video0") {
+        const direct = await captureLocalV4l2Jpeg(requestedDevice);
+        if (direct) {
+          const payload = {
+            connected: true,
+            device: requestedDevice,
+            dataUri: direct.dataUri,
+            bytes: direct.bytes,
+            source: "v4l2-direct",
+            cameraSource: "usb-webcam",
+            availableCameras,
+            fetchedAt: new Date().toISOString(),
+          };
+          return {
+            content: [{ type: "text", text: `USB webcam frame captured from ${requestedDevice} (${direct.bytes} bytes).` }],
+            structuredContent: payload,
+          };
+        }
+      }
+
       const bridge = createBridgeForState(workspaceDir);
       const frame = await bridge.fetchCameraFrame();
+      let connected = Boolean(frame.connected);
+      let dataUri = frame.dataUri;
+      let bytes = frame.bytes;
+      let devUsed = requestedDevice || frame.device || null;
+      let srcUsed = frame.source;
+      if (!connected && requestedDevice) {
+        const direct = await captureLocalV4l2Jpeg(requestedDevice);
+        if (direct) {
+          connected = true;
+          dataUri = direct.dataUri;
+          bytes = direct.bytes;
+          srcUsed = "v4l2-direct";
+        }
+      }
       const payload = {
-        connected: Boolean(frame.connected),
-        device: frame.device ?? null,
-        dataUri: frame.dataUri,
-        bytes: frame.bytes,
-        source: frame.source,
-        cameraSource: frame.connected ? "usb-webcam" : null,
+        connected,
+        device: devUsed,
+        dataUri,
+        bytes,
+        source: srcUsed,
+        cameraSource: connected ? "usb-webcam" : null,
+        availableCameras,
         depthNote,
         fetchedAt: frame.fetchedAt,
       };

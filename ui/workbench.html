@@ -1445,6 +1445,139 @@
     color: var(--c-allow);
   }
 
+  .cam-select {
+    height: 24px;
+    max-width: 175px;
+    padding: 0 6px;
+    border-radius: 6px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-panel);
+    color: var(--text-primary);
+    font-size: 10.5px;
+    cursor: pointer;
+  }
+  .cam-select:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+
+  .world-mesh-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: none;
+    z-index: 4;
+    cursor: grab;
+    background: radial-gradient(circle at 50% 40%, rgba(18, 28, 42, 0.96), rgba(8, 12, 18, 0.99));
+  }
+  .world-mesh-canvas.active {
+    display: block;
+  }
+  .world-mesh-canvas:active {
+    cursor: grabbing;
+  }
+
+  .chat-thinking {
+    align-self: flex-start;
+    max-width: 94%;
+    padding: 8px 10px;
+    border-radius: 9px;
+    border: 1px dashed var(--border-strong);
+    background: var(--bg-elevated, rgba(255, 255, 255, 0.03));
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    line-height: 1.45;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .chat-thinking-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .chat-pulse-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent, #3b82f6);
+    flex-shrink: 0;
+    animation: chatPulse 1.1s ease-in-out infinite;
+  }
+  .chat-thinking.is-warn .chat-pulse-dot {
+    background: var(--c-warn, #f59e0b);
+    animation: none;
+  }
+  @keyframes chatPulse {
+    0%, 100% { opacity: 0.35; transform: scale(0.85); }
+    50% { opacity: 1; transform: scale(1.2); }
+  }
+  .chat-thinking-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .chat-sub-thinking {
+    color: var(--accent, #60a5fa) !important;
+    font-weight: 600;
+  }
+
+  .cmd-status-bar {
+    margin-top: 8px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-panel);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 11.5px;
+    line-height: 1.38;
+    color: var(--text-secondary);
+  }
+  .cmd-status-bar.is-live {
+    border-color: rgba(34, 197, 94, 0.45);
+    background: rgba(34, 197, 94, 0.08);
+    color: var(--text-primary);
+  }
+  .cmd-status-bar.is-sim {
+    border-color: rgba(245, 158, 11, 0.45);
+    background: rgba(245, 158, 11, 0.08);
+    color: var(--text-primary);
+  }
+  .cmd-status-bar.is-busy {
+    border-color: rgba(96, 165, 250, 0.5);
+    background: rgba(59, 130, 246, 0.1);
+    color: var(--text-primary);
+  }
+  .cmd-status-bar.is-deny {
+    border-color: rgba(239, 68, 68, 0.5);
+    background: rgba(239, 68, 68, 0.1);
+    color: var(--text-primary);
+  }
+  .cmd-status-pill {
+    font-weight: 700;
+    font-size: 10.5px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    white-space: nowrap;
+  }
+  .cmd-status-bar.is-live .cmd-status-pill { background: rgba(34, 197, 94, 0.22); color: #86efac; }
+  .cmd-status-bar.is-sim .cmd-status-pill { background: rgba(245, 158, 11, 0.22); color: #fcd34d; }
+  .cmd-status-bar.is-busy .cmd-status-pill { background: rgba(59, 130, 246, 0.24); color: #93c5fd; }
+  .cmd-status-bar.is-deny .cmd-status-pill { background: rgba(239, 68, 68, 0.24); color: #fca5a5; }
+  .cmd-status-detail {
+    flex: 1;
+    min-width: 180px;
+  }
+
   .cam-viewport {
     position: relative;
     width: 100%;
@@ -3407,6 +3540,13 @@
               </div>
             </div>
 
+            <!-- Persistent Live Command-Dispatch & Motion Status Strip -->
+            <div class="cmd-status-bar" id="cmdStatusBar" role="status" aria-live="polite">
+              <span class="cmd-status-pill mono" id="cmdStatusPill">IDLE · L0_OBSERVE</span>
+              <span class="cmd-status-detail" id="cmdStatusDetail">Read-only Observe mode. Click XY/XZ to preview; promote to L1+ and Arm Motors to move physical servos (0 PL/SIL).</span>
+              <span class="mono" id="cmdStatusMeta" style="font-size:10px;color:var(--text-muted)"></span>
+            </div>
+
             <!-- Teach & Train 6-DoF Trajectory Strip -->
             <div class="teach-strip" id="teachStrip">
               <div class="teach-head">
@@ -3490,7 +3630,12 @@
                 <span class="card-title" id="camCardTitle">Camera</span>
                 <span class="cam-status-inline" id="camDeviceBadge">· Offline</span>
               </div>
-              <div style="display:flex;align-items:center;gap:5px;flex-wrap:nowrap">
+              <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+                <select class="cam-select mono" id="camDeviceSelect" aria-label="Select camera device" title="Choose between OAK-D Lite stereo depth (:8787) and any connected USB / V4L2 camera">
+                  <option value="auto">Auto (Best Camera)</option>
+                  <option value="oakd">OAK-D Lite · Depth</option>
+                  <option value="usb">USB Webcam (:8785)</option>
+                </select>
                 <div class="view-switch" id="camSourceSwitch" role="group" aria-label="Camera source" title="Switch between Auto (prefers OAK-D Lite), OAK-D Lite (:8787), or USB webcam (:8785)">
                   <button type="button" class="view-seg active" data-cam-src="auto">Auto</button>
                   <button type="button" class="view-seg" data-cam-src="oakd">OAK-D</button>
@@ -3520,6 +3665,7 @@
                 <img class="cam-img" id="camFeedImg" alt="Live camera frame" style="display:none">
                 <img class="cam-img cam-depth-img" id="camDepthImg" alt="" aria-hidden="true" style="display:none">
                 <canvas class="cam-mark-canvas" id="camMarkCanvas" aria-label="Scene marks over the camera image"></canvas>
+                <canvas class="world-mesh-canvas" id="worldMeshCanvas" aria-label="3D runtime world model and depth mesh (drag to orbit)"></canvas>
                 <div class="cam-source-tag mono" id="camSourceTag" style="display:none"></div>
                 <div class="cam-frozen-tag mono" id="camFrozenTag" style="display:none">Frozen</div>
                 <div class="cam-meta mono" id="camMetaBadge" style="display:none"></div>
@@ -3534,6 +3680,7 @@
                 <button type="button" class="btn btn-sm btn-accent" id="btnDetectOverlay" aria-pressed="true" title="Show automatic object detections (3D stereo on OAK-D Lite, color/contrast/motion on USB webcam; information only, 0 PL/SIL)">Detect</button>
                 <button type="button" class="btn btn-sm btn-accent" id="btnHudOverlay" aria-pressed="true" title="Show optical reticle, range telemetry, lighting, and TCP HUD overlay">HUD</button>
                 <button type="button" class="btn btn-sm" id="btnDepthOverlay" aria-pressed="false" disabled title="Blend the OAK-D Lite depth picture over the camera image (blue near, red far, black = no depth)">Depth</button>
+                <button type="button" class="btn btn-sm" id="btnWorldMesh" aria-pressed="false" title="Interactive 3D Runtime World Model: depth mesh, workspace/keep-out bounds, robot skeleton, and 3D detected objects (drag to orbit; 0 PL/SIL estimates)">Mesh 3D</button>
                 <button type="button" class="btn btn-sm" id="btnMarkClear" title="Remove all marks and saved frames">Clear</button>
                 <span class="spacer"></span>
                 <button type="button" class="btn btn-sm btn-accent" id="btnMarkAsk" title="Send the marks to the chat and ask the model about them">Ask about marks</button>
@@ -4845,6 +4992,8 @@
       source: "offline",
       cameraSource: null,
       preferredSource: "auto",
+      preferredDevice: null,
+      availableCameras: [],
       depthVisUri: null,
       snapshot: null,
       capturedAt: null,
@@ -4853,8 +5002,11 @@
       live: false,
       busy: false,
       showDepth: false,
+      showMesh: false,
       showDetect: true,
       showHud: true,
+      meshOrbit: { yaw: -0.62, pitch: 0.48, zoom: 1.0, dragging: false, lastX: 0, lastY: 0 },
+      lastCmdStatus: null,
       detections: [],
       sceneMetrics: null,
       detectMs: null,
@@ -6812,6 +6964,9 @@
     if (state.activeTab === "cell") {
       vtCellXY = drawOrthoCanvas(document.getElementById("cellCanvasXY"), state.bounds, "XY", { editMode: false });
       vtCellXZ = drawOrthoCanvas(document.getElementById("cellCanvasXZ"), state.bounds, "XZ", { editMode: false });
+      if (state.camera && state.camera.showMesh && typeof renderWorldMesh3D === "function") {
+        renderWorldMesh3D();
+      }
     } else if (state.activeTab === "bounds") {
       vtBoundsXY = drawOrthoCanvas(document.getElementById("boundsCanvasXY"), state.draftBounds, "XY", { editMode: true, selectedBoxId: state.selectedBoxId });
       vtBoundsXZ = drawOrthoCanvas(document.getElementById("boundsCanvasXZ"), state.draftBounds, "XZ", { editMode: true, selectedBoxId: state.selectedBoxId });
@@ -7057,6 +7212,323 @@
       modeTag.textContent = isLiveArmed ? "(LIVE ARMED)" : (state.mode === "live_bridge" ? "(LIVE · DISARMED)" : "(SIM)");
       modeTag.style.color = isLiveArmed ? "var(--c-armed)" : "var(--c-l0)";
     }
+    renderCommandStatus();
+  }
+
+  function setCommandStatus(kind, pill, detail, meta) {
+    state.camera.lastCmdStatus = {
+      kind: kind || "",
+      pill: String(pill || "IDLE"),
+      detail: String(detail || ""),
+      meta: String(meta || new Date().toISOString().slice(11, 19)),
+      ts: Date.now()
+    };
+    renderCommandStatus();
+  }
+
+  function renderCommandStatus() {
+    const bar = document.getElementById("cmdStatusBar");
+    const pillEl = document.getElementById("cmdStatusPill");
+    const detEl = document.getElementById("cmdStatusDetail");
+    const metaEl = document.getElementById("cmdStatusMeta");
+    if (!bar || !pillEl || !detEl) return;
+
+    const recent = state.camera.lastCmdStatus && (Date.now() - state.camera.lastCmdStatus.ts < 45000)
+      ? state.camera.lastCmdStatus
+      : null;
+
+    bar.classList.remove("is-live", "is-sim", "is-busy", "is-deny");
+    if (recent) {
+      if (recent.kind) bar.classList.add(recent.kind);
+      pillEl.textContent = recent.pill;
+      detEl.textContent = recent.detail;
+      if (metaEl) metaEl.textContent = recent.meta || "";
+      return;
+    }
+
+    if (state.swHold) {
+      bar.classList.add("is-deny");
+      pillEl.textContent = "BLOCKED · SW HOLD";
+      detEl.textContent = "Software HOLD is latched. Release SW HOLD above after verifying physical clearance and ISO 13850 E-stop.";
+    } else if (getTrustLevelNumber() < 1) {
+      bar.classList.add("is-sim");
+      pillEl.textContent = "LOCKED · L0_OBSERVE";
+      detEl.textContent = "Read-only Observe mode. Moves preview in sim only; promote Trust Ladder to L1+ to enable execution.";
+    } else if (state.mode === "live_bridge" && !state.armed) {
+      bar.classList.add("is-sim");
+      pillEl.textContent = "DISARMED · SIM PREVIEW";
+      detEl.textContent = "Connected to :8785, motors DISARMED. Pose clicks preview in sim only; verify physical ISO 13850 E-stop and click 'Arm Motors' (top right) to move real servos.";
+    } else if (state.mode === "live_bridge" && state.armed) {
+      bar.classList.add("is-live");
+      pillEl.textContent = "ARMED · LIVE SERVOS";
+      detEl.textContent = "Motors ARMED on :8785. Approved Execute and Pose buttons dispatch to physical servos (0 PL/SIL; keep E-stop in reach).";
+    } else {
+      bar.classList.add("is-sim");
+      pillEl.textContent = "SIM READY · " + (state.trustTier || "L1_ATOMIC");
+      detEl.textContent = "Zero-hardware simulation mode. Approved Execute and Pose buttons move the simulated robot and write signed receipts.";
+    }
+    if (metaEl) metaEl.textContent = "";
+  }
+
+  /* ==================== 3D RUNTIME WORLD MODEL & DEPTH MESH ==================== */
+  const worldMeshScratch = { cv: null, ctx: null, lastUri: null, grid: null };
+  function sampleDepthMeshGrid() {
+    const depthImg = document.getElementById("camDepthImg");
+    const uri = sceneShownDepthUri();
+    if (!uri || !depthImg || !depthImg.complete || !depthImg.naturalWidth) return null;
+    if (worldMeshScratch.lastUri === uri && worldMeshScratch.grid) return worldMeshScratch.grid;
+    try {
+      if (!worldMeshScratch.cv) {
+        worldMeshScratch.cv = document.createElement("canvas");
+        worldMeshScratch.cv.width = 16;
+        worldMeshScratch.cv.height = 12;
+        worldMeshScratch.ctx = worldMeshScratch.cv.getContext("2d", { willReadFrequently: true });
+      }
+      worldMeshScratch.ctx.drawImage(depthImg, 0, 0, 16, 12);
+      const px = worldMeshScratch.ctx.getImageData(0, 0, 16, 12).data;
+      const grid = [];
+      for (let r = 0; r < 12; r++) {
+        const row = [];
+        for (let c = 0; c < 16; c++) {
+          const idx = (r * 16 + c) * 4;
+          const R = px[idx], G = px[idx + 1], B = px[idx + 2];
+          // Turbo/Jet depth colormap: black=invalid, blue=near, green=mid, red=far
+          const lum = (R + G + B) / 3;
+          if (lum < 14) {
+            row.push(null);
+          } else {
+            const norm = Math.max(0, Math.min(1, (R * 0.9 + G * 0.45 - B * 0.35 + 90) / 340));
+            row.push(norm);
+          }
+        }
+        grid.push(row);
+      }
+      worldMeshScratch.lastUri = uri;
+      worldMeshScratch.grid = grid;
+      return grid;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function renderWorldMesh3D() {
+    const cv = document.getElementById("worldMeshCanvas");
+    if (!cv || !state.camera.showMesh) return;
+    const rect = cv.getBoundingClientRect();
+    const W = Math.max(260, Math.round(rect.width || 420));
+    const H = Math.max(160, Math.round(rect.height || 236));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+      cv.width = Math.round(W * dpr);
+      cv.height = Math.round(H * dpr);
+    }
+    const ctx = cv.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+
+    const ws = state.workspace || { min: [-0.35, -0.35, 0], max: [0.35, 0.35, 0.45] };
+    const cx = (ws.min[0] + ws.max[0]) * 0.5;
+    const cy = (ws.min[1] + ws.max[1]) * 0.5;
+    const cz = (ws.min[2] + ws.max[2]) * 0.4;
+    const span = Math.max(0.45, ws.max[0] - ws.min[0], ws.max[1] - ws.min[1], ws.max[2] - ws.min[2]);
+    const orb = state.camera.meshOrbit || { yaw: -0.62, pitch: 0.48, zoom: 1.0 };
+    const cyaw = Math.cos(orb.yaw), syaw = Math.sin(orb.yaw);
+    const cp = Math.cos(orb.pitch), sp = Math.sin(orb.pitch);
+    const scale = (Math.min(W, H) * 0.72 * orb.zoom) / span;
+
+    const proj = (x, y, z) => {
+      const dx = x - cx, dy = y - cy, dz = z - cz;
+      const rx = dx * cyaw - dy * syaw;
+      const ry = dx * syaw + dy * cyaw;
+      const rz = dz * cp - ry * sp;
+      const depth = ry * cp + dz * sp + span * 1.9;
+      const persp = (span * 1.9) / Math.max(0.25, depth);
+      return [W * 0.5 + rx * scale * persp, H * 0.54 - rz * scale * persp, depth];
+    };
+
+    const drawBox3D = (bmin, bmax, stroke, fill, lineW) => {
+      const pts = [
+        proj(bmin[0], bmin[1], bmin[2]), proj(bmax[0], bmin[1], bmin[2]),
+        proj(bmax[0], bmax[1], bmin[2]), proj(bmin[0], bmax[1], bmin[2]),
+        proj(bmin[0], bmin[1], bmax[2]), proj(bmax[0], bmin[1], bmax[2]),
+        proj(bmax[0], bmax[1], bmax[2]), proj(bmin[0], bmax[1], bmax[2])
+      ];
+      const edges = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
+      if (fill) {
+        ctx.fillStyle = fill;
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], pts[0][1]);
+        ctx.lineTo(pts[1][0], pts[1][1]);
+        ctx.lineTo(pts[2][0], pts[2][1]);
+        ctx.lineTo(pts[3][0], pts[3][1]);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = lineW || 1.1;
+      ctx.beginPath();
+      edges.forEach(([a, b]) => {
+        ctx.moveTo(pts[a][0], pts[a][1]);
+        ctx.lineTo(pts[b][0], pts[b][1]);
+      });
+      ctx.stroke();
+      return pts;
+    };
+
+    // 1. Live OAK-D Depth / LiDAR Relief Mesh (or metric floor wireframe grid)
+    const depthGrid = sampleDepthMeshGrid();
+    const cols = depthGrid ? 16 : 9;
+    const rows = depthGrid ? 12 : 9;
+    const meshPts = [];
+    for (let r = 0; r < rows; r++) {
+      const mrow = [];
+      for (let c = 0; c < cols; c++) {
+        const u = c / (cols - 1);
+        const v = r / (rows - 1);
+        const wx = ws.min[0] + u * (ws.max[0] - ws.min[0]);
+        const wy = ws.min[1] + v * (ws.max[1] - ws.min[1]);
+        const dVal = depthGrid ? depthGrid[r][c] : null;
+        const wz = dVal !== null ? (ws.min[2] + (1 - dVal) * Math.min(0.24, (ws.max[2] - ws.min[2]) * 0.55)) : ws.min[2];
+        mrow.push({ p: proj(wx, wy, wz), d: dVal });
+      }
+      meshPts.push(mrow);
+    }
+    ctx.lineWidth = 0.75;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const cur = meshPts[r][c];
+        const colStr = cur.d === null
+          ? "rgba(100, 116, 139, 0.28)"
+          : (cur.d < 0.35 ? "rgba(34, 211, 238, 0.55)" : (cur.d < 0.7 ? "rgba(52, 211, 153, 0.45)" : "rgba(251, 191, 36, 0.40)"));
+        ctx.strokeStyle = colStr;
+        if (c + 1 < cols) {
+          ctx.beginPath();
+          ctx.moveTo(cur.p[0], cur.p[1]);
+          ctx.lineTo(meshPts[r][c + 1].p[0], meshPts[r][c + 1].p[1]);
+          ctx.stroke();
+        }
+        if (r + 1 < rows) {
+          ctx.beginPath();
+          ctx.moveTo(cur.p[0], cur.p[1]);
+          ctx.lineTo(meshPts[r + 1][c].p[0], meshPts[r + 1][c].p[1]);
+          ctx.stroke();
+        }
+      }
+    }
+
+    // 2. Signed Workspace Keep-In Box & Keep-Out Zones
+    drawBox3D(ws.min, ws.max, "rgba(56, 189, 248, 0.42)", null, 1.0);
+    (state.keepOuts || []).forEach((ko) => {
+      if (!ko || !ko.min || !ko.max) return;
+      drawBox3D(ko.min, ko.max, "rgba(248, 113, 113, 0.72)", "rgba(239, 68, 68, 0.14)", 1.15);
+    });
+
+    // 3. Detected 3D Objects (OAK-D stereo detections + Operator Marks) in Runtime World Space
+    const tcp3 = proj(state.tcp[0], state.tcp[1], state.tcp[2]);
+    const dets = (state.camera.cameraSource === "oakd-lite" ? state.camera.detections : state.camera.usbDetections) || [];
+    const worldItems = [];
+    dets.slice(0, 8).forEach((d) => {
+      const box = d.box || [0.4, 0.4, 0.15, 0.15];
+      const u = (box[0] + (box[2] || 0.1) * 0.5) - 0.5;
+      const dist = Number(d.distance_m || d.depth_m || 0.5);
+      const wx = Math.max(ws.min[0] + 0.04, Math.min(ws.max[0] - 0.04, dist * 0.55));
+      const wy = Math.max(ws.min[1] + 0.04, Math.min(ws.max[1] - 0.04, -u * (ws.max[1] - ws.min[1]) * 0.85));
+      const half = Math.max(0.025, Math.min(0.08, Number(d.width_m || 0.06) * 0.5));
+      worldItems.push({
+        label: (d.label || "object") + (Number.isFinite(dist) ? (" " + dist.toFixed(2) + "m") : ""),
+        bmin: [wx - half, wy - half, ws.min[2]],
+        bmax: [wx + half, wy + half, ws.min[2] + half * 1.6],
+        color: "rgba(96, 165, 250, 0.92)",
+        fill: "rgba(59, 130, 246, 0.22)"
+      });
+    });
+    (scene.marks || []).slice(0, 8).forEach((m) => {
+      const nx = m.kind === "box" ? ((m.x1 + m.x2) * 0.5) : (m.x || 0.5);
+      const dist = Number(m.depth && m.depth.median_m) || 0.45;
+      const wx = Math.max(ws.min[0] + 0.04, Math.min(ws.max[0] - 0.04, dist * 0.55));
+      const wy = Math.max(ws.min[1] + 0.04, Math.min(ws.max[1] - 0.04, -(nx - 0.5) * (ws.max[1] - ws.min[1]) * 0.85));
+      const half = 0.032;
+      worldItems.push({
+        label: m.label + (m.depth && m.depth.median_m ? (" " + Number(m.depth.median_m).toFixed(2) + "m") : ""),
+        bmin: [wx - half, wy - half, ws.min[2]],
+        bmax: [wx + half, wy + half, ws.min[2] + 0.06],
+        color: m.role === "keep-out" ? "rgba(248, 113, 113, 0.95)" : "rgba(52, 211, 153, 0.95)",
+        fill: m.role === "keep-out" ? "rgba(239, 68, 68, 0.26)" : "rgba(16, 185, 129, 0.22)"
+      });
+    });
+    ctx.font = '10px "JetBrains Mono", ui-monospace, monospace';
+    worldItems.forEach((it) => {
+      const pts = drawBox3D(it.bmin, it.bmax, it.color, it.fill, 1.3);
+      const topCenter = [(pts[4][0] + pts[6][0]) * 0.5, (pts[4][1] + pts[6][1]) * 0.5];
+      ctx.save();
+      ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.45)";
+      ctx.beginPath();
+      ctx.moveTo(tcp3[0], tcp3[1]);
+      ctx.lineTo(topCenter[0], topCenter[1]);
+      ctx.stroke();
+      ctx.restore();
+      ctx.fillStyle = it.color;
+      ctx.fillText(it.label, topCenter[0] + 5, topCenter[1] - 4);
+    });
+
+    // 4. Live Robot Kinematic Chain + Swept-Path Preview Vector
+    const rk = getPresetRenderKind(state.presetId);
+    const chainPts = [];
+    if (rk === "cobot" && typeof computeArmFk6DoF === "function") {
+      const fk = computeArmFk6DoF(state.servos, state.gripperPct);
+      if (fk && Array.isArray(fk.joints)) {
+        fk.joints.forEach((pt) => chainPts.push(proj(pt[0], pt[1], pt[2])));
+      }
+    }
+    if (!chainPts.length) {
+      chainPts.push(proj(0, 0, ws.min[2]), proj(state.tcp[0] * 0.45, state.tcp[1] * 0.45, Math.max(ws.min[2] + 0.08, state.tcp[2] * 0.7)), tcp3);
+    }
+    ctx.strokeStyle = "#f8fafc";
+    ctx.lineWidth = 3.2;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    chainPts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p[0], p[1]) : ctx.lineTo(p[0], p[1])));
+    ctx.stroke();
+    chainPts.forEach((p, idx) => {
+      ctx.fillStyle = idx === chainPts.length - 1 ? "#38bdf8" : "#cbd5e1";
+      ctx.beginPath();
+      ctx.arc(p[0], p[1], idx === chainPts.length - 1 ? 4.5 : 3.0, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    if (state.preview && Array.isArray(state.preview.target)) {
+      const tgt3 = proj(state.preview.target[0], state.preview.target[1], state.preview.target[2]);
+      const pCol = state.preview.verdict === "ALLOW" ? "#4ade80" : "#f87171";
+      ctx.save();
+      ctx.strokeStyle = pCol;
+      ctx.lineWidth = 2.2;
+      ctx.setLineDash([5, 3]);
+      ctx.beginPath();
+      ctx.moveTo(tcp3[0], tcp3[1]);
+      ctx.lineTo(tgt3[0], tgt3[1]);
+      ctx.stroke();
+      ctx.restore();
+      ctx.fillStyle = pCol;
+      ctx.beginPath();
+      ctx.arc(tgt3[0], tgt3[1], 4.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 5. Runtime World Model HUD Header & Safety Footer
+    ctx.fillStyle = "rgba(15, 23, 42, 0.78)";
+    ctx.fillRect(8, 8, Math.min(W - 16, 290), 20);
+    ctx.fillStyle = "#e2e8f0";
+    ctx.fillText(
+      "WORLD MESH · " + (depthGrid ? "OAK-D STEREO RELIEF" : "METRIC GRID") + " · " + worldItems.length + " obj",
+      14,
+      21
+    );
+    ctx.fillStyle = "rgba(15, 23, 42, 0.76)";
+    ctx.fillRect(8, H - 24, Math.min(W - 16, 325), 18);
+    ctx.fillStyle = "#94a3b8";
+    ctx.fillText("Drag to orbit · scroll zoom · dbl-click reset · 0 PL/SIL estimates", 14, H - 12);
   }
 
   function renderCameraFeed() {
@@ -7096,6 +7568,39 @@
     const depthUri = sceneShownDepthUri();
     const depthImg = document.getElementById("camDepthImg");
     const depthBtn = document.getElementById("btnDepthOverlay");
+    const meshBtn = document.getElementById("btnWorldMesh");
+    const meshCanvas = document.getElementById("worldMeshCanvas");
+    if (meshBtn) {
+      meshBtn.classList.toggle("btn-accent", Boolean(state.camera.showMesh));
+      meshBtn.setAttribute("aria-pressed", state.camera.showMesh ? "true" : "false");
+    }
+    if (meshCanvas) {
+      meshCanvas.classList.toggle("active", Boolean(state.camera.showMesh));
+      if (state.camera.showMesh && typeof renderWorldMesh3D === "function") {
+        renderWorldMesh3D();
+      }
+    }
+    const camSel = document.getElementById("camDeviceSelect");
+    if (camSel && Array.isArray(state.camera.availableCameras) && state.camera.availableCameras.length) {
+      const wantVal = state.camera.preferredDevice ? ("usb:" + state.camera.preferredDevice) : (state.camera.preferredSource || "auto");
+      const key = state.camera.availableCameras.map((c) => c.id + "|" + c.label).join(";;");
+      if (camSel.dataset.camKey !== key) {
+        camSel.dataset.camKey = key;
+        camSel.innerHTML = "";
+        state.camera.availableCameras.forEach((c) => {
+          const opt = document.createElement("option");
+          opt.value = c.id;
+          opt.textContent = c.label;
+          camSel.appendChild(opt);
+        });
+      }
+      if ([...camSel.options].some((o) => o.value === wantVal)) {
+        camSel.value = wantVal;
+      }
+    }
+    if (camCard && state.camera.showMesh) {
+      camCard.classList.remove("is-offline");
+    }
     if (depthBtn) {
       depthBtn.disabled = !depthUri;
       depthBtn.classList.toggle("btn-accent", Boolean(depthUri && state.camera.showDepth));
@@ -8086,10 +8591,15 @@
     if (state.camera.busy) return null;
     state.camera.busy = true;
     try {
-      const res = await bridge.callTool("app_get_camera_frame", {
+      const camArgs = {
         source: state.camera.preferredSource || "auto",
         detect: Boolean(state.camera.showDetect)
-      });
+      };
+      if (state.camera.preferredDevice) camArgs.device = state.camera.preferredDevice;
+      const res = await bridge.callTool("app_get_camera_frame", camArgs);
+      if (res && Array.isArray(res.availableCameras) && res.availableCameras.length) {
+        state.camera.availableCameras = res.availableCameras;
+      }
       const ok = Boolean(
         res &&
         res.connected &&
@@ -8202,7 +8712,11 @@
     unread: 0,
     busy: false,
     pollTimer: 0,
-    polling: false
+    polling: false,
+    pendingSince: 0,
+    pendingTimer: 0,
+    hostRejected: false,
+    lastPrompt: ""
   };
 
   function cssVar(name, fallback) {
@@ -9279,6 +9793,17 @@
     if (panel) panel.classList.toggle("open", chat.open);
     if (head) head.setAttribute("aria-expanded", chat.open ? "true" : "false");
     if (tabPill) tabPill.textContent = tabLabel.toUpperCase();
+    const subEl = document.getElementById("chatSub");
+    if (subEl) {
+      if (chat.pendingSince) {
+        const secs = Math.max(0, Math.floor((Date.now() - chat.pendingSince) / 1000));
+        subEl.textContent = secs >= 12 ? ("No reply (" + secs + "s)") : ("Thinking " + secs + "s...");
+        subEl.classList.add("chat-sub-thinking");
+      } else {
+        subEl.textContent = "Connected to " + tabLabel;
+        subEl.classList.remove("chat-sub-thinking");
+      }
+    }
     if (ctxText) {
       ctxText.textContent = "Tab: " + tabLabel + " · " + (state.cellName || "cell") + " · " + (state.trustTier || "L0_OBSERVE");
     }
@@ -9286,6 +9811,89 @@
       badge.textContent = String(chat.unread);
       badge.classList.toggle("show", chat.unread > 0 && !chat.open);
     }
+  }
+
+  function clearChatThinking() {
+    chat.pendingSince = 0;
+    chat.hostRejected = false;
+    if (chat.pendingTimer) {
+      clearInterval(chat.pendingTimer);
+      chat.pendingTimer = 0;
+    }
+    const row = document.getElementById("chatThinkingRow");
+    if (row) row.remove();
+    renderChatHead();
+  }
+
+  function renderChatThinking() {
+    const thread = document.getElementById("chatThread");
+    if (!thread) return;
+    if (!chat.pendingSince) {
+      const old = document.getElementById("chatThinkingRow");
+      if (old) old.remove();
+      renderChatHead();
+      return;
+    }
+    const secs = Math.max(0, Math.floor((Date.now() - chat.pendingSince) / 1000));
+    const timedOut = Boolean(chat.hostRejected || secs >= 12);
+    let row = document.getElementById("chatThinkingRow");
+    if (!row) {
+      row = document.createElement("div");
+      row.id = "chatThinkingRow";
+      row.className = "chat-thinking";
+      thread.appendChild(row);
+    }
+    row.classList.toggle("is-warn", timedOut);
+    row.innerHTML = "";
+    const head = document.createElement("div");
+    head.className = "chat-thinking-head";
+    const dot = document.createElement("span");
+    dot.className = "chat-pulse-dot";
+    const lbl = document.createElement("span");
+    lbl.textContent = chat.hostRejected
+      ? "No active AI conversation attached"
+      : (timedOut ? ("Waiting for AI agent (" + secs + "s)...") : ("Thinking · waiting for AI agent (" + secs + "s)..."));
+    head.appendChild(dot);
+    head.appendChild(lbl);
+    row.appendChild(head);
+
+    if (timedOut) {
+      const hint = document.createElement("div");
+      hint.textContent = "Workbench opened from the sidebar has no conversation attached to answer chat. Click '+ New Conversation' in Antigravity and ask it to open the Workbench (or paste the copied prompt there), or use the direct Execute/Pose controls on the right.";
+      row.appendChild(hint);
+    }
+
+    const acts = document.createElement("div");
+    acts.className = "chat-thinking-actions";
+    if (chat.lastPrompt) {
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "btn btn-sm";
+      copyBtn.textContent = "Copy prompt";
+      copyBtn.addEventListener("click", () => copyText(chat.lastPrompt, "chat prompt"));
+      acts.appendChild(copyBtn);
+    }
+    const dismissBtn = document.createElement("button");
+    dismissBtn.type = "button";
+    dismissBtn.className = "btn btn-sm";
+    dismissBtn.textContent = "Dismiss";
+    dismissBtn.addEventListener("click", () => clearChatThinking());
+    acts.appendChild(dismissBtn);
+    row.appendChild(acts);
+    thread.scrollTop = thread.scrollHeight;
+    renderChatHead();
+  }
+
+  function startChatThinking(promptText, hostRejected) {
+    chat.lastPrompt = promptText || "";
+    chat.hostRejected = Boolean(hostRejected);
+    chat.pendingSince = Date.now();
+    if (chat.pendingTimer) clearInterval(chat.pendingTimer);
+    chat.pendingTimer = setInterval(() => {
+      if (!chat.pendingSince) return;
+      renderChatThinking();
+    }, 1000);
+    renderChatThinking();
   }
 
   async function sendChatText(text) {
@@ -9296,9 +9904,11 @@
       const res = await bridge.callTool("app_chat", withWorkspace({ action: "append", text: clean }));
       if (res && res.message) appendChatBubble(res.message);
       const prompt = clean + "\n" + buildChatSuffix();
+      startChatThinking(prompt, false);
       const sent = await bridge.sendMessage(prompt);
       if (!sent) {
-        copyText(prompt, "message; not embedded, paste it into the chat");
+        copyText(prompt, "message; not embedded, paste into a conversation");
+        startChatThinking(prompt, true);
       }
       return true;
     } finally {
@@ -9329,7 +9939,10 @@
       if (res && Array.isArray(res.messages)) {
         for (const m of res.messages) {
           const added = appendChatBubble(m);
-          if (added && m.role === "assistant" && !chat.open) chat.unread += 1;
+          if (added && m.role === "assistant") {
+            clearChatThinking();
+            if (!chat.open) chat.unread += 1;
+          }
         }
         if (Number.isFinite(Number(res.cursor))) chat.cursor = Math.max(chat.cursor, Number(res.cursor));
         renderChatHead();
@@ -9447,6 +10060,64 @@
       state.camera.showDepth = !state.camera.showDepth;
       renderCameraFeed();
     });
+    const meshToggleBtn = document.getElementById("btnWorldMesh");
+    if (meshToggleBtn) {
+      meshToggleBtn.addEventListener("click", () => {
+        state.camera.showMesh = !state.camera.showMesh;
+        renderCameraFeed();
+      });
+    }
+    const camDevSel = document.getElementById("camDeviceSelect");
+    if (camDevSel) {
+      camDevSel.addEventListener("change", () => {
+        const val = String(camDevSel.value || "auto");
+        if (val.startsWith("usb:")) {
+          state.camera.preferredSource = "usb";
+          state.camera.preferredDevice = val.slice(4);
+        } else {
+          state.camera.preferredSource = val;
+          state.camera.preferredDevice = null;
+        }
+        usbCv.prevLuma = null;
+        usbCv.lastUri = null;
+        if (scene.frozen) setFrozen(false);
+        renderCameraFeed();
+        fetchCameraFrame(true);
+      });
+    }
+    const meshCv = document.getElementById("worldMeshCanvas");
+    if (meshCv) {
+      meshCv.addEventListener("pointerdown", (ev) => {
+        state.camera.meshOrbit.dragging = true;
+        state.camera.meshOrbit.lastX = ev.clientX;
+        state.camera.meshOrbit.lastY = ev.clientY;
+        try { meshCv.setPointerCapture(ev.pointerId); } catch (_e) {}
+      });
+      meshCv.addEventListener("pointermove", (ev) => {
+        if (!state.camera.meshOrbit.dragging) return;
+        const dx = ev.clientX - state.camera.meshOrbit.lastX;
+        const dy = ev.clientY - state.camera.meshOrbit.lastY;
+        state.camera.meshOrbit.lastX = ev.clientX;
+        state.camera.meshOrbit.lastY = ev.clientY;
+        state.camera.meshOrbit.yaw += dx * 0.012;
+        state.camera.meshOrbit.pitch = Math.max(-0.2, Math.min(1.35, state.camera.meshOrbit.pitch + dy * 0.01));
+        renderWorldMesh3D();
+      });
+      ["pointerup", "pointercancel"].forEach((evName) => meshCv.addEventListener(evName, () => {
+        state.camera.meshOrbit.dragging = false;
+      }));
+      meshCv.addEventListener("wheel", (ev) => {
+        ev.preventDefault();
+        state.camera.meshOrbit.zoom = Math.max(0.55, Math.min(2.2, state.camera.meshOrbit.zoom * (ev.deltaY > 0 ? 0.92 : 1.08)));
+        renderWorldMesh3D();
+      }, { passive: false });
+      meshCv.addEventListener("dblclick", () => {
+        state.camera.meshOrbit.yaw = -0.62;
+        state.camera.meshOrbit.pitch = 0.48;
+        state.camera.meshOrbit.zoom = 1.0;
+        renderWorldMesh3D();
+      });
+    }
     document.getElementById("btnDetectOverlay").addEventListener("click", () => {
       state.camera.showDetect = !state.camera.showDetect;
       renderCameraFeed();
@@ -10439,10 +11110,12 @@
       state.teachLegVerdicts.every((v) => v && v.verdict === "ALLOW")
     );
     if (!allAllow || getTrustLevelNumber() < 1 || state.armed !== true || state.swHold) {
+      setCommandStatus("deny", "BLOCKED", "Verify all legs ALLOW, Trust >= L1_ATOMIC, and click 'Arm Motors' (top right) first.");
       showToast("Live execute blocked: verify all legs ALLOW, Trust >= L1_ATOMIC, and Arm Motors first");
       updateTeachLiveButton();
       return;
     }
+    setCommandStatus("busy", "DISPATCHING...", "Sending " + state.teachWaypoints.length + " verified waypoints to live servos...");
     const res = await bridge.callTool("app_execute_motion", withWorkspace({
       planHash: state.teachPlanHash,
       dry_run: false,
@@ -10452,10 +11125,19 @@
     }));
     if (res && res.executed === false) {
       const codes = Array.isArray(res.denyCodes) && res.denyCodes.length ? res.denyCodes.join(", ") : (res.reason || "DENY");
+      setCommandStatus("deny", "BLOCKED · " + codes, "Multi-step trajectory did NOT actuate motors.");
       showToast("Live trajectory blocked (" + codes + ")");
       return;
     }
     const lastWp = state.teachWaypoints[state.teachWaypoints.length - 1];
+    const hwActuated = Boolean(res && res.hardwareDispatched);
+    setCommandStatus(
+      hwActuated ? "live" : "sim",
+      hwActuated ? "REAL SERVOS MOVED" : "SIMULATED ONLY",
+      hwActuated
+        ? ("Executed " + state.teachWaypoints.length + " teach legs on physical servos (0 PL/SIL).")
+        : ("Replayed " + state.teachWaypoints.length + " teach legs in simulation only.")
+    );
     appendReceipt("EXECUTE", "Live Multi-Step Teach (" + state.teachWaypoints.length + " legs)", state.preview || normalizePreview({ verdict: "ALLOW", planHash: state.teachPlanHash }, state.tcp.slice(), lastWp.tcp));
     showToast("Live multi-step trajectory dispatched (0 PL/SIL; keep ISO 13850 E-stop in reach)");
     if (res && (res.tcp_m || res.bridge || res.mode)) {
@@ -10756,6 +11438,8 @@
     if (!state.preview || state.preview.verdict !== "ALLOW") return;
     const pv = state.preview;
     const dryRun = state.trustTier === "L0_OBSERVE";
+    const tgtStr = "(" + pv.target.map((n) => Math.round(n * 1000)).join(", ") + ") mm";
+    setCommandStatus("is-busy", "DISPATCHING...", "Sending verified move to " + tgtStr + "...", "");
     const res = await bridge.callTool("app_execute_motion", withWorkspace({
       planHash: pv.planHash,
       dry_run: dryRun,
@@ -10765,14 +11449,25 @@
     }));
     if (res && res.executed === false) {
       const codes = Array.isArray(res.denyCodes) && res.denyCodes.length ? res.denyCodes.join(", ") : "DENY";
+      const hint = codes.includes("HARDWARE_DISARMED")
+        ? "Motors are DISARMED. Verify physical ISO 13850 E-stop, then click 'Arm Motors' (top right) first."
+        : ("Pre-flight gate blocked execution: " + codes);
+      setCommandStatus("is-deny", "BLOCKED · " + codes, hint);
       showToast("Execution blocked (" + codes + ")");
       renderPreviewBanner();
       return;
     }
-    appendReceipt(dryRun ? "DRY_RUN" : "EXECUTE", (dryRun ? "Dry-Run -> " : "Executed -> ") + "(" + pv.target.map((n) => Math.round(n * 1000)).join(", ") + ") mm", pv);
+    const wentLive = Boolean((res && res.execution && res.execution.forwardedToBridge) || (state.mode === "live_bridge" && state.armed && !dryRun));
+    const rcptId = res && res.execution && res.execution.receipt && res.execution.receipt.receiptId ? (" · " + res.execution.receipt.receiptId) : "";
+    if (wentLive) {
+      setCommandStatus("is-live", "REAL SERVOS MOVED", "Dispatched verified move to " + tgtStr + " on :8785" + rcptId);
+    } else {
+      setCommandStatus("is-sim", "SIMULATED ONLY", "Moved in simulation to " + tgtStr + (state.mode === "live_bridge" ? " (click 'Arm Motors' top right to move real servos)" : " (zero-hardware sim)") + rcptId);
+    }
+    appendReceipt(dryRun ? "DRY_RUN" : "EXECUTE", (dryRun ? "Dry-Run -> " : "Executed -> ") + tgtStr, pv);
     animateTcpTo(pv.target, 600, (ok) => {
       if (ok) {
-        showToast(dryRun ? "Dry-run simulated in L0_OBSERVE" : "Motion executed cleanly");
+        showToast(wentLive ? "Real servos moved cleanly" : (dryRun ? "Dry-run simulated in L0_OBSERVE" : "Motion simulated cleanly"));
         state.preview = null;
         renderPreviewBanner();
         renderCanvases();
@@ -11038,12 +11733,15 @@
 
     async function moveToNamedPose(pose) {
       if (state.swHold) {
+        setCommandStatus("is-deny", "BLOCKED · SW HOLD", "Release SW HOLD before moving to pose '" + pose + "'.");
         showToast("Motion blocked: SW HOLD (0 PL/SIL) is active");
         return;
       }
+      const wantLive = Boolean(state.armed && state.mode === "live_bridge");
+      setCommandStatus("is-busy", "DISPATCHING...", (wantLive ? "Moving real servos to pose '" : "Simulating pose '") + pose + "'...", "");
       const res = await bridge.callTool("app_bob_move_pose", withWorkspace({
         pose,
-        liveHardware: Boolean(state.armed && state.mode === "live_bridge"),
+        liveHardware: wantLive,
         estopVerified: getTrustLevelNumber() >= 1,
         speedPct: 30,
         gripperPct: state.gripperPct
@@ -11054,6 +11752,7 @@
           || (Array.isArray(res.denyCodes) && res.denyCodes)
           || [];
         const errMsg = res.reason || res.error || (denyCodes.length ? denyCodes.join(", ") : "Pose blocked");
+        setCommandStatus("is-deny", "BLOCKED · " + (denyCodes[0] || "DENY"), "Pose '" + pose + "' refused: " + errMsg);
         showErrorToast("Pose '" + pose + "' blocked", errMsg, denyCodes.length ? ("denyCodes: " + denyCodes.join(", ")) : "");
         if (nestedState && nestedState !== res) {
           hydrateFromStructured(nestedState, { skipTcp: true });
@@ -11091,8 +11790,14 @@
         state.tcp.slice(),
         nextTcp
       );
+      const didLive = Boolean((res && res.liveDispatched) || (wantLive && state.armed));
+      if (didLive) {
+        setCommandStatus("is-live", "REAL SERVOS MOVED", "Dispatched pose '" + pose + "' to live servos on :8785.");
+      } else {
+        setCommandStatus("is-sim", "SIMULATED ONLY", "Pose '" + pose + "' updated in sim only" + (state.mode === "live_bridge" ? " (motors DISARMED: click 'Arm Motors' top right to move Bob)." : " (zero-hardware sim)."));
+      }
       appendReceipt(
-        (res && res.liveDispatched) || (state.armed && state.mode === "live_bridge") ? "EXECUTE" : "PREFLIGHT",
+        didLive ? "EXECUTE" : "PREFLIGHT",
         "Bob Pose: " + pose + " -> (" + nextTcp.map((n) => Math.round(n * 1000)).join(", ") + ") mm",
         ev
       );
@@ -11184,7 +11889,9 @@
       if (!nestedState && res && (res.bridge || res.mode || res.trust)) {
         hydrateFromStructured(res, { skipTcp: true });
       }
+      state.camera.lastCmdStatus = null;
       renderTopBar();
+      renderCommandStatus();
       showToast(state.armed ? "Hardware ARMED (verify physical ISO 13850 E-stop)" : "Hardware disarmed");
     });
 
@@ -11192,6 +11899,8 @@
     document.getElementById("swHoldBtn").addEventListener("click", async () => {
       if (!state.swHold) {
         await engageSwHold("Operator engaged SW HOLD (0 PL/SIL) in Workbench");
+        state.camera.lastCmdStatus = null;
+        renderCommandStatus();
       } else {
         state.swHold = false;
         await bridge.callTool("app_clear_software_hold", withWorkspace({
@@ -11199,8 +11908,10 @@
           estopVerified: true,
           reason: "Operator released SW HOLD in Workbench"
         }));
+        state.camera.lastCmdStatus = null;
         showToast("SW HOLD released");
         renderTopBar();
+        renderCommandStatus();
         renderTelemetry();
       }
     });
