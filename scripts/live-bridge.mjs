@@ -583,7 +583,7 @@ export function createLiveBridge({
         : "";
     const res = await requestJson(resolvedCellUrl, `/v1/servos/read${query}`, {
       method: "GET",
-      timeoutMs: callTimeoutMs,
+      timeoutMs: Math.max(callTimeoutMs, 3500),
     });
 
     if (!res.ok || !res.data) {
