@@ -2944,11 +2944,47 @@ export async function probeLocalHardware({
     serialSet.add(path.posix.join("/dev/serial/by-id", entry));
   }
 
-  for (const entry of safeReadDir("/dev")) {
+  const virtualV4l2Re = /pispbe|rpi-hevc|bcm2835-isp|bcm2835-codec|rpivid|unicam|v4l2loopback/i;
+  const seenPhysicalCamCards = new Set();
+  const devEntries = safeReadDir("/dev").sort((a, b) => {
+    const ma = a.match(/^video(\d+)$/);
+    const mb = b.match(/^video(\d+)$/);
+    if (ma && mb) return Number(ma[1]) - Number(mb[1]);
+    return a.localeCompare(b);
+  });
+
+  for (const entry of devEntries) {
     if (entry.startsWith("ttyACM") || entry.startsWith("ttyUSB")) {
       serialSet.add(path.posix.join("/dev", entry));
     } else if (/^video\d+$/.test(entry)) {
-      cameraSet.add(path.posix.join("/dev", entry));
+      let skip = false;
+      try {
+        const namePath = `/sys/class/video4linux/${entry}/name`;
+        if (fs.existsSync(namePath)) {
+          const cardName = fs.readFileSync(namePath, "utf8").trim();
+          if (virtualV4l2Re.test(cardName)) {
+            skip = true;
+          } else {
+            const devLink = `/sys/class/video4linux/${entry}/device`;
+            let physKey = cardName;
+            try {
+              physKey = fs.realpathSync(devLink);
+            } catch {
+              // ignore
+            }
+            if (seenPhysicalCamCards.has(physKey)) {
+              skip = true;
+            } else {
+              seenPhysicalCamCards.add(physKey);
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+      if (!skip) {
+        cameraSet.add(path.posix.join("/dev", entry));
+      }
     }
   }
 
