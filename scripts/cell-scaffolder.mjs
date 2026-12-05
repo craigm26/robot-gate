@@ -2123,11 +2123,27 @@ export function recordSignedReceiptOnDisk({ workspaceDir, receipt }) {
     };
   }
 
-  writeAtomic(
-    path.join(absDir, ".robot-gate", "gate_receipt.json"),
-    JSON.stringify(finalReceipt, null, 2) + "\n",
-    0o644,
+  const gateReceiptPath = path.join(absDir, ".robot-gate", "gate_receipt.json");
+  const motionReceiptPath = path.join(absDir, ".robot-gate", "motion_receipt.json");
+  const serialized = JSON.stringify(finalReceipt, null, 2) + "\n";
+
+  // Always persist the latest signed motion/pre-flight receipt to motion_receipt.json.
+  writeAtomic(motionReceiptPath, serialized, 0o644);
+
+  // NEVER clobber a Python robot-gate 4-stage Hard Receipt Latch in gate_receipt.json
+  // (which holds workspace_fingerprint + 4-stage check verdicts required by :8785 validate_latch()).
+  // Only write gate_receipt.json when it does not exist yet or already holds a JS graft.gate_receipt/0.2 doc.
+  const existingGateReceipt = safeReadJson(gateReceiptPath);
+  const isPythonLatchReceipt = Boolean(
+    existingGateReceipt &&
+      existingGateReceipt.schema !== "graft.gate_receipt/0.2" &&
+      (typeof existingGateReceipt.workspace_fingerprint === "string" ||
+        typeof existingGateReceipt.passed === "boolean" ||
+        (existingGateReceipt.stages && typeof existingGateReceipt.stages === "object")),
   );
+  if (!isPythonLatchReceipt) {
+    writeAtomic(gateReceiptPath, serialized, 0o644);
+  }
   appendAuditEntry(
     absDir,
     finalReceipt.verdict === "ALLOW" ? "MOTION_VERIFIED_ALLOW" : "MOTION_VERIFIED_DENY",

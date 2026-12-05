@@ -2425,6 +2425,8 @@ function enrichCellState(
       armed = probeResult.bobStatus.armed;
     } else if (typeof probeResult.health?.armed === "boolean") {
       armed = probeResult.health.armed;
+    } else if (typeof probeResult.health?.mode === "string") {
+      armed = probeResult.health.mode.trim().toLowerCase() === "armed";
     }
   } else if (!bridgeMatchesWorkspace) {
     armed = false;
@@ -2666,11 +2668,17 @@ async function loadEnrichedCellState(
     patch.liveJoints = null;
   }
 
-  if (bridgeMatchesEffectiveDir && probeResult.bridgeReachable && probeResult.bobStatus) {
-    if (typeof probeResult.bobStatus.armed === "boolean") {
+  if (bridgeMatchesEffectiveDir && probeResult.bridgeReachable) {
+    if (typeof probeResult.bobStatus?.armed === "boolean") {
       patch.armed = baseState.estop?.softwareHold ? false : probeResult.bobStatus.armed;
+    } else if (typeof probeResult.health?.armed === "boolean") {
+      patch.armed = baseState.estop?.softwareHold ? false : probeResult.health.armed;
+    } else if (typeof probeResult.health?.mode === "string") {
+      patch.armed = baseState.estop?.softwareHold
+        ? false
+        : probeResult.health.mode.trim().toLowerCase() === "armed";
     }
-    if (Number.isFinite(Number(probeResult.bobStatus.gripper_pct))) {
+    if (Number.isFinite(Number(probeResult.bobStatus?.gripper_pct))) {
       patch.gripperPct = clampPct(probeResult.bobStatus.gripper_pct, rt.gripperPct ?? 50);
     }
   }
@@ -4318,6 +4326,9 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
       if (state.initialized) {
         recordSignedReceiptOnDisk({ workspaceDir, receipt: denyReceipt });
       }
+      if (/HARD_RECEIPT_LATCH_DISARMED|HARD_RECEIPT_LATCH_INVALID/i.test(bridgeReason)) {
+        patchRuntimeState(workspaceDir, STATE_DIR, { armed: false });
+      }
       const nextState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
       return {
         isError: true,
@@ -4940,11 +4951,17 @@ async function probeMicroduckEndpoints(workspaceDir) {
         bridge: nextBridge,
         liveJoints: liveServos?.ok && liveServos.joints.length > 0 ? liveServos.joints : null,
       };
-      if (bridgeProbe.bridgeReachable && bridgeProbe.bobStatus) {
-        if (typeof bridgeProbe.bobStatus.armed === "boolean") {
+      if (bridgeProbe.bridgeReachable) {
+        if (typeof bridgeProbe.bobStatus?.armed === "boolean") {
           patch.armed = stateBefore.estop?.softwareHold ? false : bridgeProbe.bobStatus.armed;
+        } else if (typeof bridgeProbe.health?.armed === "boolean") {
+          patch.armed = stateBefore.estop?.softwareHold ? false : bridgeProbe.health.armed;
+        } else if (typeof bridgeProbe.health?.mode === "string") {
+          patch.armed = stateBefore.estop?.softwareHold
+            ? false
+            : bridgeProbe.health.mode.trim().toLowerCase() === "armed";
         }
-        if (Number.isFinite(Number(bridgeProbe.bobStatus.gripper_pct))) {
+        if (Number.isFinite(Number(bridgeProbe.bobStatus?.gripper_pct))) {
           patch.gripperPct = clampPct(bridgeProbe.bobStatus.gripper_pct, rt.gripperPct ?? 50);
         }
       }
@@ -5990,6 +6007,9 @@ async function probeMicroduckEndpoints(workspaceDir) {
           pushRuntimeReceipt(workspaceDir, denyReceipt);
           if (stateBefore.initialized) {
             recordSignedReceiptOnDisk({ workspaceDir, receipt: denyReceipt });
+          }
+          if (/HARD_RECEIPT_LATCH_DISARMED|HARD_RECEIPT_LATCH_INVALID/i.test(bridgeReason)) {
+            patchRuntimeState(workspaceDir, STATE_DIR, { armed: false });
           }
           const nextState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
           return {
