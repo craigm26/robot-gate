@@ -1,6 +1,6 @@
 {
   "name": "robot-gate",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "description": "Scaffold signed ROBOT.md v1.1 bounds, gateway config, and deterministic pre-flight motion checks (0 PL/SIL; pair with hardwired ISO 13850 E-stop).",
   "contextFileName": "GEMINI.md",
   "mcpServers": {
@@ -8,7 +8,7 @@
       "command": "uvx",
       "args": [
         "--from",
-        "robot-gate>=0.5.2",
+        "robot-gate>=0.5.3",
         "robot-gate",
         "mcp",
         "--dir",
