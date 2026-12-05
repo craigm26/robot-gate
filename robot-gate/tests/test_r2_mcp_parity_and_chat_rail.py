@@ -152,14 +152,12 @@ def test_r2_6_safety_gate_protects_antigravity_edits_and_signed_files() -> None:
         assert decision in ("ask", "force_ask", "deny"), f"Expected edit confirmation for {target_file}, got {out}"
 
 
-def test_workbench_persistent_collapsible_left_chat_rail() -> None:
+def test_workbench_uses_full_width_and_native_host_conversation() -> None:
     wb = (REPO_ROOT / "ui" / "workbench.html").read_text(encoding="utf-8")
     assert 'class="workspace-shell"' in wb
-    assert '<aside class="chat-dock" id="chatDock"' in wb
-    assert 'id="chatTabPill"' in wb
-    assert 'id="chatContextBar"' in wb
-    assert 'graft_wb_chat_open' in wb
-    # Chat aside sits BEFORE <main class="main"> on the left side of the flex workspace shell
-    assert wb.index('<aside class="chat-dock" id="chatDock"') < wb.index('<main class="main">')
-    # Active tab is included in chat context suffix sent to model
+    assert '<main class="main">' in wb
+    # Duplicate left chat box removed so the Workbench pairs cleanly alongside the host's native LLM conversation pane
+    assert '<aside class="chat-dock" id="chatDock"' not in wb
+    # Active tab is still included in context sent to the host conversation via bridge.sendMessage
     assert '"Context: tab " + (state.activeTab || "cell")' in wb
+    assert "bridge.sendMessage(prompt)" in wb
