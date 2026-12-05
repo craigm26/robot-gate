@@ -3344,7 +3344,8 @@
                 <div class="latch-item" data-stage="audit"><span class="latch-name">Audit</span><span class="latch-val">--</span></div>
               </div>
               <div class="latch-check-row" id="liveHwCheckRow">
-                <button type="button" class="btn btn-sm btn-accent" id="btnRunLiveHwCheck" style="width:100%" title="Read-only L0_OBSERVE live snapshot + drift verification (never energizes motors)">Run Live Hardware Check (L0)</button>
+                <button type="button" class="btn btn-sm btn-accent" id="btnRunLiveHwCheck" style="width:100%" title="Read-only L0_OBSERVE live drift verification (never energizes motors)">Run Live Hardware Check (L0)</button>
+                <button type="button" class="btn btn-sm" id="btnRebaselineHw" style="width:100%;display:none;margin-top:4px" title="Visually confirm the arm's current physical pose, then save it as the new L0_OBSERVE baseline (read-only, never energizes motors)">Accept Current Pose as Baseline (L0)</button>
                 <div class="latch-note" id="liveHwCheckNote" style="display:none"></div>
               </div>
             </div>
@@ -3388,9 +3389,10 @@
               <div class="trust-error-hint" id="trustErrorHint"></div>
               <div class="trust-error-raw" id="trustErrorRaw"></div>
               <div class="trust-error-actions">
-                <button type="button" class="btn btn-sm btn-accent" id="btnDiagnoseTrustError">Diagnose in Chat</button>
-                <button type="button" class="btn btn-sm" id="btnCopyTrustError">Copy Error</button>
+                <button type="button" class="btn btn-sm btn-accent" id="btnFixTrustRebaseline" style="display:none" title="Visually verify the physical arm pose first, then save current servo angles as the new L0 baseline (read-only)">Accept Pose as Baseline (L0)</button>
                 <button type="button" class="btn btn-sm" id="btnFixTrustLiveCheck" style="display:none">Run Live Check (L0)</button>
+                <button type="button" class="btn btn-sm" id="btnDiagnoseTrustError">Diagnose in Chat</button>
+                <button type="button" class="btn btn-sm" id="btnCopyTrustError">Copy Error</button>
               </div>
             </div>
 
@@ -5554,6 +5556,12 @@
 
   function explainTrustError(errorMsg) {
     const s = String(errorMsg || "");
+    if (/bus voltage|temperature|offline|checksum|hardware_error|overload/i.test(s)) {
+      return "Real servo bus or thermal fault detected. Check the 12V power supply, USB serial connection, and servo temperatures before retrying (do not mask a bus fault).";
+    }
+    if (/zero\/pose drift|TCP calibration drift/i.test(s)) {
+      return "The physical arm is at a different pose than its saved baseline (for example after moving to Ready/Home or opening the gripper). Visually verify Bob's current physical pose is safe, then click 'Accept Pose as Baseline (L0)' below (read-only, motors stay locked).";
+    }
     if (/EVIDENCE_INCOMPLETE|clean verified runs/i.test(s)) {
       return "Bob needs at least 1 clean verified L0 run logged on :8785 before promoting to L1. Click 'Run Live Check (L0)' below (read-only, motors stay locked) to verify hardware and log a clean L0 run, then click Apply Tier again.";
     }
@@ -5561,7 +5569,7 @@
       return "Your 4-stage gate receipt exceeded its TTL. Click 'Run Live Check (L0)' below to refresh it (read-only, motors stay locked), then click Apply Tier again.";
     }
     if (/NOT_MEASURED|hardware_drift/i.test(s)) {
-      return "Hardware drift has not been measured yet on the live arm. Click 'Run Live Check (L0)' below to measure servos in L0_OBSERVE, then retry Apply Tier.";
+      return "Hardware drift check has not passed yet on the live arm. Click 'Run Live Check (L0)' below to measure servos in L0_OBSERVE, or accept the current physical pose as baseline if you intentionally moved the arm.";
     }
     if (/SOFTWARE_ESTOP|HOLD/i.test(s)) {
       return "Software HOLD (0 PL/SIL) is latched. Verify workspace clearance and physical ISO 13850 E-stop, release SW HOLD, then retry.";
@@ -5589,9 +5597,15 @@
     const hintEl = document.getElementById("trustErrorHint");
     const rawEl = document.getElementById("trustErrorRaw");
     const fixBtn = document.getElementById("btnFixTrustLiveCheck");
+    const rebaseBtn = document.getElementById("btnFixTrustRebaseline");
     if (titleEl) titleEl.textContent = lastTrustError.title;
     if (hintEl) hintEl.textContent = explainTrustError(msgStr);
     if (rawEl) rawEl.textContent = msgStr;
+    const isBusFault = /bus voltage|temperature|offline|checksum|hardware_error|overload/i.test(msgStr);
+    const isPoseDrift = !isBusFault && /zero\/pose drift|TCP calibration drift/i.test(msgStr);
+    if (rebaseBtn) {
+      rebaseBtn.style.display = isPoseDrift ? "inline-flex" : "none";
+    }
     if (fixBtn) {
       const needsCheck = /EVIDENCE_INCOMPLETE|clean verified runs|HARD_RECEIPT_LATCH_INVALID|expired|NOT_MEASURED|hardware_drift|receipt|robot-gate check/i.test(msgStr);
       fixBtn.style.display = needsCheck ? "inline-flex" : "none";
@@ -7253,6 +7267,13 @@
         btn.textContent = "Re-run Live Hardware Check (L0)";
       }
       checkRow.style.display = "flex";
+    }
+    const rebaseHwBtn = document.getElementById("btnRebaselineHw");
+    if (rebaseHwBtn) {
+      const showRebase = clsFor(hwDriftSt) === "fail";
+      rebaseHwBtn.style.display = showRebase ? "inline-flex" : "none";
+      rebaseHwBtn.disabled = Boolean(state.liveCheckRunning);
+      rebaseHwBtn.textContent = state.liveCheckRunning ? "Saving Baseline (L0)..." : "Accept Current Pose as Baseline (L0)";
     }
     if (noteEl) {
       const displayNote = state.liveCheckNote || (isExpired
@@ -11052,15 +11073,18 @@
     }, 450);
   }
 
-  async function runLiveHardwareCheck() {
+  async function runLiveHardwareCheck(opts) {
     if (state.liveCheckRunning) return;
+    const wantRebaseline = Boolean(opts && opts.rebaseline);
     state.liveCheckRunning = true;
-    state.liveCheckNote = "Running read-only L0_OBSERVE live hardware check...";
+    state.liveCheckNote = wantRebaseline
+      ? "Capturing read-only L0_OBSERVE baseline snapshot & verifying servos..."
+      : "Running read-only L0_OBSERVE live hardware check...";
     renderTrustLatch();
     try {
-      const res = await bridge.callTool("app_probe_hardware", withWorkspace({
-        runLiveCheck: true
-      }));
+      const args = { runLiveCheck: true };
+      if (wantRebaseline) args.rebaseline = true;
+      const res = await bridge.callTool("app_probe_hardware", withWorkspace(args));
       if (res) {
         if (res.bridge || res.gatewayInfo || res.workspaceDir || res.cellName) {
           hydrateFromStructured(res, { skipTcp: true });
@@ -12309,6 +12333,20 @@
       btnFixTrustLiveCheck.addEventListener("click", (e) => {
         e.stopPropagation();
         runLiveHardwareCheck();
+      });
+    }
+    const btnFixTrustRebaseline = document.getElementById("btnFixTrustRebaseline");
+    if (btnFixTrustRebaseline) {
+      btnFixTrustRebaseline.addEventListener("click", (e) => {
+        e.stopPropagation();
+        runLiveHardwareCheck({ rebaseline: true });
+      });
+    }
+    const btnRebaselineHw = document.getElementById("btnRebaselineHw");
+    if (btnRebaselineHw) {
+      btnRebaselineHw.addEventListener("click", (e) => {
+        e.stopPropagation();
+        runLiveHardwareCheck({ rebaseline: true });
       });
     }
 

@@ -77,8 +77,19 @@ const MCP_APP_MIME = "text/html;profile=mcp-app";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.resolve(SCRIPT_DIR, "../ui");
+function resolveDefaultDataBaseDir() {
+  if (process.env.GRAFT_DATA_DIR) return process.env.GRAFT_DATA_DIR;
+  try {
+    const agyDataDir = path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "graft-robotics");
+    if (fs.existsSync(agyDataDir)) return agyDataDir;
+  } catch {
+    // ignore
+  }
+  return os.tmpdir();
+}
+
 const STATE_DIR = getDefaultStateDir(
-  path.join(process.env.GRAFT_DATA_DIR || os.tmpdir(), "graft-robotics-state"),
+  path.join(resolveDefaultDataBaseDir(), "graft-robotics-state"),
 );
 const ACTIVE_WORKSPACE_FILE = path.join(STATE_DIR, "active-workspace.json");
 
@@ -2034,7 +2045,7 @@ async function resolveRobotGateBin() {
   return null;
 }
 
-async function runLiveHardwareCheck(cellDir) {
+async function runLiveHardwareCheck(cellDir, { rebaseline = false } = {}) {
   const absDir = path.resolve(cellDir);
   const tsUtc = new Date().toISOString();
   if (!hasCellCharterOnDisk(absDir) && !fs.existsSync(path.join(absDir, "gate.yaml"))) {
@@ -2065,13 +2076,14 @@ async function runLiveHardwareCheck(cellDir) {
   }
 
   // Strictly read-only L0_OBSERVE commands via execFile (no shell, never energizes motors).
-  // Only capture a baseline hardware_profile.json if one does not exist yet, so real hardware drift is never masked.
+  // Capture a baseline hardware_profile.json automatically only if one does not exist yet, or when
+  // the operator explicitly requests rebaseline=true after visually confirming the arm's current pose.
   const hwProfilePath = path.join(absDir, "hardware_profile.json");
   const hadBaseline = fs.existsSync(hwProfilePath);
   let snapshotOut = "";
   let snapshotOk = hadBaseline;
   let snapshotRan = false;
-  if (!hadBaseline) {
+  if (!hadBaseline || rebaseline === true) {
     snapshotRan = true;
     try {
       const res = await execFileAsync(rgBin, ["snapshot", "--dir", absDir, "--live"], {
@@ -3111,7 +3123,11 @@ const TOOL_DEFINITIONS = [
         },
         runLiveCheck: {
           type: "boolean",
-          description: "Run read-only L0_OBSERVE live hardware verification (robot-gate snapshot --live && robot-gate check --live) without energizing motors.",
+          description: "Run read-only L0_OBSERVE live hardware verification (robot-gate check --live; auto-snapshots only if no baseline exists) without energizing motors.",
+        },
+        rebaseline: {
+          type: "boolean",
+          description: "With runLiveCheck=true: explicit operator-approved read-only L0_OBSERVE baseline re-snapshot (robot-gate snapshot --live) after visually confirming the physical arm's current pose, followed by robot-gate check --live.",
         },
         optIn: {
           type: "object",
@@ -4704,7 +4720,9 @@ async function probeMicroduckEndpoints(workspaceDir) {
         args.includeNetwork ? discoverNetworkHosts({ optIn: args.optIn }) : Promise.resolve(null),
         args.probeSshHost ? probeRemoteSshHost(args.probeSshHost, { optIn: args.optIn }) : Promise.resolve(null),
         args.openSshHost ? launchAntigravitySshWindow(args.openSshHost) : Promise.resolve(null),
-        runLiveCheckFlag ? runLiveHardwareCheck(liveCheckDir) : Promise.resolve(null),
+        runLiveCheckFlag
+          ? runLiveHardwareCheck(liveCheckDir, { rebaseline: Boolean(args.rebaseline) })
+          : Promise.resolve(null),
       ]);
 
       if (microduckEndpoints.length > 0 && !driverScan.recommendedDrivers.some((d) => d.id === "microduck")) {
