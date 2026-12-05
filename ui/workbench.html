@@ -3478,37 +3478,6 @@
   </div>
 
   <div class="workspace-shell" id="workspaceShell">
-    <!-- PERSISTENT COLLAPSIBLE LEFT-SIDE CHAT RAIL (connected to active tab & cell) -->
-    <aside class="chat-dock" id="chatDock" aria-label="Persistent Workbench chat rail">
-      <section class="chat-panel open" id="chatPanel" aria-label="Workbench chat">
-        <button type="button" class="chat-head" id="chatHead" aria-expanded="true" aria-controls="chatBody" title="Collapse or expand chat rail">
-          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <path d="M2.5 3.5H13.5V10.5H7L4 13V10.5H2.5V3.5Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
-          </svg>
-          <span class="chat-head-label">Chat</span>
-          <span class="sub" id="chatSub">Connected to Cell</span>
-          <span class="chat-tab-pill mono" id="chatTabPill">CELL</span>
-          <span class="chat-unread mono" id="chatUnread">0</span>
-          <svg class="chat-chevron" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <path d="M10 3.5L5.5 8L10 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-        </button>
-        <div class="chat-body" id="chatBody">
-          <div class="chat-context-bar mono" id="chatContextBar">
-            <span id="chatContextText">Tab: Cell · L0_OBSERVE</span>
-          </div>
-          <div class="chat-thread" id="chatThread" role="log" aria-live="polite">
-            <div class="chat-empty" id="chatEmpty">Persistent chat connected across every Workbench tab. Messages go to the model with your active tab and cell state.</div>
-          </div>
-          <div class="chat-compose">
-            <textarea class="wb-input" id="chatInput" rows="2" maxlength="8000" placeholder="Ask about this tab or cell (Enter sends, Shift+Enter newline)" aria-label="Chat message"></textarea>
-            <button type="button" class="btn btn-sm btn-accent" id="btnChatSend">Send</button>
-          </div>
-          <div class="chat-foot">Chat is information only. Every move still goes through the gate (0 PL/SIL; keep the hardwired E-stop in reach).</div>
-        </div>
-      </section>
-    </aside>
-
     <main class="main">
     <!-- ==================== TAB 1: CELL COCKPIT ==================== -->
     <section class="tab-pane active" id="tab-cell" role="tabpanel">
@@ -9969,7 +9938,7 @@
   function buildChatSuffix() {
     const lines = [
       "",
-      "[Sent from the Graft Robotics Workbench chat] Reply with the workbench_say tool so the answer appears in the Workbench chat.",
+      "[Sent from the Graft Robotics Workbench]",
       "Context: tab " + (state.activeTab || "cell") + ", cell " + state.cellName + " (" + state.presetId + "), mode " + state.mode + ", trust tier " + state.trustTier + (state.swHold ? ", SW HOLD active" : "") + "."
     ];
     if (scene.marks.length) {
@@ -9978,188 +9947,26 @@
     } else {
       lines.push("Scene marks: none.");
     }
-    lines.push("Chat and marks are information only; any motion still goes through get_cell_status, propose_motion and the gate.");
+    lines.push("Marks are information only; any motion still goes through get_cell_status, propose_motion and the gate.");
     return lines.join("\n");
   }
 
-  function appendChatBubble(msg) {
-    if (!msg || chat.seen.has(msg.id)) return false;
-    chat.seen.add(msg.id);
-    const thread = document.getElementById("chatThread");
-    const empty = document.getElementById("chatEmpty");
-    if (empty) empty.style.display = "none";
-    const nearBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 40;
-    const el = document.createElement("div");
-    el.className = "chat-msg " + (msg.role === "assistant" ? "assistant" : "operator");
-    el.textContent = String(msg.text || "");
-    const meta = document.createElement("span");
-    meta.className = "chat-meta mono";
-    const t = msg.ts ? String(msg.ts).slice(11, 16) : "";
-    meta.textContent = (msg.role === "assistant" ? "Model" : "You") + (t ? " · " + t : "") + (Array.isArray(msg.marks) && msg.marks.length ? " · marks: " + msg.marks.join(", ") : "");
-    el.appendChild(meta);
-    thread.appendChild(el);
-    if (nearBottom || msg.role !== "assistant") thread.scrollTop = thread.scrollHeight;
-    return true;
-  }
-
   function renderChatHead() {
-    const dock = document.getElementById("chatDock");
-    const panel = document.getElementById("chatPanel");
-    const head = document.getElementById("chatHead");
-    const badge = document.getElementById("chatUnread");
-    const tabPill = document.getElementById("chatTabPill");
-    const ctxText = document.getElementById("chatContextText");
-    const tabName = String(state.activeTab || "cell");
-    const tabLabel = tabName.charAt(0).toUpperCase() + tabName.slice(1);
-    if (dock) dock.classList.toggle("collapsed", !chat.open);
-    if (panel) panel.classList.toggle("open", chat.open);
-    if (head) head.setAttribute("aria-expanded", chat.open ? "true" : "false");
-    if (tabPill) tabPill.textContent = tabLabel.toUpperCase();
-    const subEl = document.getElementById("chatSub");
-    if (subEl) {
-      if (chat.pendingSince) {
-        const secs = Math.max(0, Math.floor((Date.now() - chat.pendingSince) / 1000));
-        subEl.textContent = secs >= 12 ? ("No reply (" + secs + "s)") : ("Thinking " + secs + "s...");
-        subEl.classList.add("chat-sub-thinking");
-      } else {
-        subEl.textContent = "Connected to " + tabLabel;
-        subEl.classList.remove("chat-sub-thinking");
-      }
-    }
-    if (ctxText) {
-      ctxText.textContent = "Tab: " + tabLabel + " · " + (state.cellName || "cell") + " · " + (state.trustTier || "L0_OBSERVE");
-    }
-    if (badge) {
-      badge.textContent = String(chat.unread);
-      badge.classList.toggle("show", chat.unread > 0 && !chat.open);
-    }
-  }
-
-  function clearChatThinking() {
-    chat.pendingSince = 0;
-    chat.hostRejected = false;
-    if (chat.pendingTimer) {
-      clearInterval(chat.pendingTimer);
-      chat.pendingTimer = 0;
-    }
-    const row = document.getElementById("chatThinkingRow");
-    if (row) row.remove();
-    renderChatHead();
-  }
-
-  function renderChatThinking() {
-    const thread = document.getElementById("chatThread");
-    if (!thread) return;
-    if (!chat.pendingSince) {
-      const old = document.getElementById("chatThinkingRow");
-      if (old) old.remove();
-      renderChatHead();
-      return;
-    }
-    const secs = Math.max(0, Math.floor((Date.now() - chat.pendingSince) / 1000));
-    const timedOut = Boolean(chat.hostRejected || secs >= 45);
-    let row = document.getElementById("chatThinkingRow");
-    if (!row) {
-      row = document.createElement("div");
-      row.id = "chatThinkingRow";
-      row.className = "chat-thinking";
-      thread.appendChild(row);
-    }
-    row.classList.toggle("is-warn", timedOut);
-    row.innerHTML = "";
-    const head = document.createElement("div");
-    head.className = "chat-thinking-head";
-    const dot = document.createElement("span");
-    dot.className = "chat-pulse-dot";
-    const lbl = document.createElement("span");
-    const viaLabel = chat.dispatchBackend === "antigravity_llm"
-      ? "Antigravity LLM"
-      : (bridge.lastMessageMode === "background" ? "Antigravity LLM (background)" : "AI agent");
-    lbl.textContent = chat.hostRejected
-      ? "No active AI conversation attached"
-      : (timedOut ? ("Still waiting for " + viaLabel + " (" + secs + "s)...") : ("Thinking · " + viaLabel + " (" + secs + "s)..."));
-    head.appendChild(dot);
-    head.appendChild(lbl);
-    row.appendChild(head);
-
-    if (timedOut) {
-      const hint = document.createElement("div");
-      hint.textContent = "Workbench opened from the sidebar has no conversation attached to answer chat. Click '+ New Conversation' in Antigravity and ask it to open the Workbench (or paste the copied prompt there), or use the direct Execute/Pose controls on the right.";
-      row.appendChild(hint);
-    }
-
-    const acts = document.createElement("div");
-    acts.className = "chat-thinking-actions";
-    if (chat.lastPrompt) {
-      const copyBtn = document.createElement("button");
-      copyBtn.type = "button";
-      copyBtn.className = "btn btn-sm";
-      copyBtn.textContent = "Copy prompt";
-      copyBtn.addEventListener("click", () => copyText(chat.lastPrompt, "chat prompt"));
-      acts.appendChild(copyBtn);
-    }
-    const dismissBtn = document.createElement("button");
-    dismissBtn.type = "button";
-    dismissBtn.className = "btn btn-sm";
-    dismissBtn.textContent = "Dismiss";
-    dismissBtn.addEventListener("click", () => clearChatThinking());
-    acts.appendChild(dismissBtn);
-    row.appendChild(acts);
-    thread.scrollTop = thread.scrollHeight;
-    renderChatHead();
-  }
-
-  function startChatThinking(promptText, hostRejected) {
-    chat.lastPrompt = promptText || "";
-    chat.hostRejected = Boolean(hostRejected);
-    chat.pendingSince = Date.now();
-    if (chat.pendingTimer) clearInterval(chat.pendingTimer);
-    chat.pendingTimer = setInterval(() => {
-      if (!chat.pendingSince) return;
-      renderChatThinking();
-    }, 1000);
-    renderChatThinking();
+    // Workbench uses the host's native conversation pane side-by-side (no duplicate chat rail).
   }
 
   async function sendChatText(text) {
     const clean = String(text || "").trim();
     if (!clean || chat.busy) return false;
     chat.busy = true;
-    chat.dispatchBackend = null;
     try {
-      const res = await bridge.callTool("app_chat", withWorkspace({ action: "append", text: clean }));
-      if (res && res.message) {
-        appendChatBubble(res.message);
-        if (Number.isFinite(Number(res.cursor))) chat.cursor = Math.max(chat.cursor, Number(res.cursor));
-      }
       const prompt = clean + "\n" + buildChatSuffix();
-      startChatThinking(prompt, false);
       const sent = await bridge.sendMessage(prompt);
       if (sent) {
-        chat.dispatchBackend = bridge.lastMessageMode === "background" ? "antigravity_llm" : "conversation";
-        renderChatThinking();
-        return true;
+        showToast("Sent to conversation");
+      } else {
+        copyText(prompt, "prompt (paste into your conversation)");
       }
-      // Host surface (e.g. Global sidebar view) did not accept ui/message:
-      // route through MCP server's loaded LLM / ConversationService / :8785 planner dispatch.
-      const disp = await bridge.callTool("app_chat", withWorkspace({
-        action: "dispatch",
-        text: clean,
-        prompt
-      }));
-      if (disp && disp.message) {
-        appendChatBubble(disp.message);
-        if (Number.isFinite(Number(disp.message.id))) chat.cursor = Math.max(chat.cursor, Number(disp.message.id));
-        clearChatThinking();
-        return true;
-      }
-      if (disp && disp.dispatched && disp.async) {
-        chat.dispatchBackend = disp.backend || "antigravity_llm";
-        renderChatThinking();
-        return true;
-      }
-      copyText(prompt, "message; not embedded, paste into a conversation");
-      startChatThinking(prompt, true);
       return true;
     } finally {
       chat.busy = false;
@@ -10176,8 +9983,6 @@
     const lines = ["I marked " + scene.marks.length + " thing(s) on the Workbench camera image:"];
     scene.marks.forEach((m) => lines.push(describeMarksLine(m)));
     lines.push("Call get_scene_marks to see the picture with the marks drawn on it. Identify or confirm what each marked thing is, flag anything that looks wrong, and propose what to do with them. Use annotate_scene to mark anything I missed.");
-    chat.open = true;
-    renderChatHead();
     await sendChatText(lines.join("\n"));
   }
 
@@ -10185,18 +9990,6 @@
     if (document.hidden || chat.polling) return;
     chat.polling = true;
     try {
-      const res = await bridge.callTool("app_chat", withWorkspace({ action: "list", since: chat.cursor }));
-      if (res && Array.isArray(res.messages)) {
-        for (const m of res.messages) {
-          const added = appendChatBubble(m);
-          if (added && m.role === "assistant") {
-            clearChatThinking();
-            if (!chat.open) chat.unread += 1;
-          }
-        }
-        if (Number.isFinite(Number(res.cursor))) chat.cursor = Math.max(chat.cursor, Number(res.cursor));
-        renderChatHead();
-      }
       const doc = await bridge.callTool("app_scene_marks", withWorkspace({ action: "list" }));
       if (doc && Array.isArray(doc.marks)) {
         applyMarksDoc(doc);
@@ -10501,39 +10294,10 @@
       new ResizeObserver(() => renderSceneOverlay()).observe(document.getElementById("camViewport"));
     }
 
-    // Persistent collapsible left-side chat rail
-    document.getElementById("chatHead").addEventListener("click", () => {
-      chat.open = !chat.open;
-      try { localStorage.setItem("graft_wb_chat_open", chat.open ? "1" : "0"); } catch {}
-      if (chat.open) {
-        chat.unread = 0;
-        const thread = document.getElementById("chatThread");
-        setTimeout(() => { thread.scrollTop = thread.scrollHeight; document.getElementById("chatInput").focus(); }, 0);
-      }
-      renderChatHead();
-      requestAnimationFrame(renderCanvases);
-    });
-    const input = document.getElementById("chatInput");
-    const doSend = async () => {
-      const text = input.value;
-      if (!text.trim()) return;
-      input.value = "";
-      const ok = await sendChatText(text);
-      if (!ok) input.value = text;
-    };
-    input.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
-        ev.preventDefault();
-        doSend();
-      }
-    });
-    document.getElementById("btnChatSend").addEventListener("click", doSend);
-
     chat.pollTimer = setInterval(pollChatAndMarks, 2500);
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) pollChatAndMarks();
     });
-    renderChatHead();
     renderScene();
   }
 
