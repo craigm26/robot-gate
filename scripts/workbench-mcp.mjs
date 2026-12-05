@@ -3962,24 +3962,37 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
 
   const bridgeMatched = isBridgeBoundToWorkspace(workspaceDir, state);
   if (!dryRunRequested && bridgeMatched && state.armed === true) {
+    const normalizedPlanSteps = (recheck.normalizedSteps || []).map((s, idx) => ({
+      name: s.label || `step_${idx + 1}`,
+      label: s.label || `Leg ${idx + 1}`,
+      tool: s.tool || "arm.move_to",
+      target_xyz_m: s.target_m,
+      target_m: s.target_m,
+      velocity_mps: s.velocity_mps ?? 0.15,
+      force_n: s.force_n ?? 5.0,
+    }));
     const planPayload = {
       goal: proposal.goal,
       plan_hash: proposal.planHash,
       planHash: proposal.planHash,
-      steps: recheck.normalizedSteps,
+      steps: normalizedPlanSteps,
       trust_level: state.trust.level,
       human_confirmed: true,
       confirm_hardware_estop: true,
       live_hardware: true,
     };
 
-    let res = await bridge.executePlan(planPayload);
-    // Fallback to sequential /v1/bob/move legs if bridge does not mount /v1/plan/dry-run
-    if (!res.ok && res.status === 404) {
-      const segs =
-        recheck.segments.length > 0
-          ? recheck.segments
-          : [{ to_m: nextTcp, velocity_mps: 0.15, force_n: 5.0 }];
+    const segs =
+      recheck.segments.length > 0
+        ? recheck.segments
+        : [{ to_m: nextTcp, velocity_mps: 0.15, force_n: 5.0 }];
+
+    // For Bob / SO-ARM101 live bridges, /v1/bob/move is the real STS3215 servo actuation
+    // endpoint (with Rust Envelope 0.2 + swept-path + 6/6 servo health). Other bridges use
+    // /v1/plan/dry-run -> /v1/plan/execute with automatic fallback to /v1/bob/move on 404/422.
+    const preferBobMove = state.preset === "so-arm101";
+    let res = null;
+    if (preferBobMove) {
       for (const seg of segs) {
         const speedPct = clampPct(
           ((seg?.velocity_mps ?? 0.15) / Math.max(0.01, state.limits.maxVelocityMps)) * 100,
@@ -3993,12 +4006,49 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
           live_hardware: true,
           confirm_hardware_estop: true,
         });
-        if (!res.ok) break;
+        const segRejected =
+          !res.ok ||
+          res.data?.ok === false ||
+          res.data?.allowed === false ||
+          res.data?.decision === "DENY";
+        if (segRejected) break;
+      }
+    } else {
+      res = await bridge.executePlan(planPayload);
+      if (!res.ok && (res.status === 404 || res.status === 422)) {
+        for (const seg of segs) {
+          const speedPct = clampPct(
+            ((seg?.velocity_mps ?? 0.15) / Math.max(0.01, state.limits.maxVelocityMps)) * 100,
+            30,
+          );
+          res = await bridge.moveBob({
+            xyz_m: seg.to_m,
+            gripper_pct: state.gripperPct,
+            speed_pct: speedPct,
+            force_n: seg?.force_n ?? 5.0,
+            live_hardware: true,
+            confirm_hardware_estop: true,
+          });
+          const segRejected =
+            !res.ok ||
+            res.data?.ok === false ||
+            res.data?.allowed === false ||
+            res.data?.decision === "DENY";
+          if (segRejected) break;
+        }
       }
     }
 
     bridgeResponse = res;
-    if (!res.ok) {
+    const bridgeRejected =
+      !res ||
+      !res.ok ||
+      res.data?.ok === false ||
+      res.data?.allowed === false ||
+      res.data?.decision === "DENY";
+    if (bridgeRejected) {
+      const bridgeReason =
+        res?.data?.reason || res?.data?.detail || res?.error || "bridge rejected motion";
       const bridgeDenyCodes = ["BRIDGE_EXECUTION_DENIED"];
       const denyReceipt = {
         ...recheck.receiptPreview,
@@ -4006,7 +4056,7 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
         verdict: "DENY",
         denyCodes: bridgeDenyCodes,
         executed: false,
-        bridgeError: res.error,
+        bridgeError: bridgeReason,
       };
       pushRuntimeReceipt(workspaceDir, denyReceipt);
       if (state.initialized) {
@@ -4018,7 +4068,7 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
         content: [
           {
             type: "text",
-            text: `EXECUTION DENIED BY LIVE BRIDGE (${res.error || "bridge rejected motion"}).\nPlan Hash: ${proposal.planHash}`,
+            text: `EXECUTION DENIED BY LIVE BRIDGE (${bridgeReason}).\nPlan Hash: ${proposal.planHash}`,
           },
         ],
         structuredContent: {
@@ -4026,10 +4076,13 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
           executed: false,
           verdict: "DENY",
           denyCodes: bridgeDenyCodes,
+          bridgeError: bridgeReason,
+          reason: bridgeReason,
           execution: {
             executed: false,
             verdict: "DENY",
             denyCodes: bridgeDenyCodes,
+            bridgeError: bridgeReason,
             receipt: denyReceipt,
             forwardedToBridge: false,
             bridgeResponse,
@@ -5655,7 +5708,17 @@ async function probeMicroduckEndpoints(workspaceDir) {
           live_hardware: true,
           confirm_hardware_estop: true,
         });
-        if (!bridgeResponse.ok || bridgeResponse.data?.ok === false) {
+        const poseRejected =
+          !bridgeResponse.ok ||
+          bridgeResponse.data?.ok === false ||
+          bridgeResponse.data?.allowed === false ||
+          bridgeResponse.data?.decision === "DENY";
+        if (poseRejected) {
+          const bridgeReason =
+            bridgeResponse.data?.reason ||
+            bridgeResponse.data?.detail ||
+            bridgeResponse.error ||
+            "bridge error";
           const denyReceipt = {
             ...proposal.receiptPreview,
             receiptId: `rcpt-${sha256Hex(proposal.planHash + "bridge-pose-deny" + Date.now()).slice(0, 12)}`,
@@ -5664,7 +5727,7 @@ async function probeMicroduckEndpoints(workspaceDir) {
             executed: false,
             pose,
             liveHardware: true,
-            bridgeError: bridgeResponse.error,
+            bridgeError: bridgeReason,
           };
           pushRuntimeReceipt(workspaceDir, denyReceipt);
           if (stateBefore.initialized) {
@@ -5676,12 +5739,16 @@ async function probeMicroduckEndpoints(workspaceDir) {
             content: [
               {
                 type: "text",
-                text: `LIVE POSE MOVE DENIED BY BRIDGE: '${pose}' rejected (${bridgeResponse.error || "bridge error"}).`,
+                text: `LIVE POSE MOVE DENIED BY BRIDGE: '${pose}' rejected (${bridgeReason}).`,
               },
             ],
             structuredContent: {
               moved: false,
+              executed: false,
               pose,
+              denyCodes: ["BRIDGE_EXECUTION_DENIED"],
+              bridgeError: bridgeReason,
+              reason: bridgeReason,
               liveDispatched: false,
               proposal,
               bridgeResponse,

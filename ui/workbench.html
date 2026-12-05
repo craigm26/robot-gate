@@ -1142,6 +1142,55 @@
     gap: 8px;
   }
 
+  .canvas-pair[data-view="both"] .ortho-frame[data-plane="MESH"] {
+    display: none;
+  }
+
+  .canvas-pair[data-view="xy"] {
+    grid-template-columns: 1fr;
+  }
+  .canvas-pair[data-view="xy"] .ortho-frame[data-plane="XZ"],
+  .canvas-pair[data-view="xy"] .ortho-frame[data-plane="MESH"] {
+    display: none;
+  }
+
+  .canvas-pair[data-view="xz"] {
+    grid-template-columns: 1fr;
+  }
+  .canvas-pair[data-view="xz"] .ortho-frame[data-plane="XY"],
+  .canvas-pair[data-view="xz"] .ortho-frame[data-plane="MESH"] {
+    display: none;
+  }
+
+  .canvas-pair[data-view="mesh"] {
+    grid-template-columns: 1fr;
+  }
+  .canvas-pair[data-view="mesh"] .ortho-frame[data-plane="XY"],
+  .canvas-pair[data-view="mesh"] .ortho-frame[data-plane="XZ"] {
+    display: none;
+  }
+
+  #cellViewSwitch {
+    display: inline-flex;
+  }
+
+  .ws-cam-ctrl {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .ws-cam-alpha {
+    width: 58px;
+    height: 4px;
+    accent-color: var(--accent);
+    cursor: pointer;
+    display: none;
+  }
+  .ws-cam-alpha.active {
+    display: inline-block;
+  }
+
   .view-switch {
     display: none;
     align-items: center;
@@ -1462,17 +1511,11 @@
   }
 
   .world-mesh-canvas {
-    position: absolute;
-    inset: 0;
+    display: block;
     width: 100%;
-    height: 100%;
-    display: none;
-    z-index: 4;
+    height: 310px;
     cursor: grab;
     background: radial-gradient(circle at 50% 40%, rgba(18, 28, 42, 0.96), rgba(8, 12, 18, 0.99));
-  }
-  .world-mesh-canvas.active {
-    display: block;
   }
   .world-mesh-canvas:active {
     cursor: grabbing;
@@ -3472,12 +3515,16 @@
         <div class="card">
           <div class="card-head">
             <span class="card-title">Orthographic Workspace · 50 mm Grid</span>
-            <div style="display:flex;align-items:center;gap:8px">
-              <span class="workspace-hint mono" style="font-size:10.5px;color:var(--text-muted)">Click XY or XZ to preview · XY hides floor</span>
-              <div class="view-switch" id="cellViewSwitch" role="group" aria-label="Canvas plane view">
-                <button type="button" class="view-seg active" data-view="both">Both</button>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <div class="ws-cam-ctrl">
+                <button type="button" class="btn btn-sm" id="btnWsCamOverlay" aria-pressed="false" title="Blend live camera feed behind 2D Ortho and 3D Mesh views (0 PL/SIL visual reference)">Cam Overlay</button>
+                <input type="range" class="ws-cam-alpha" id="wsCamOpacity" min="15" max="85" value="42" aria-label="Workspace camera overlay opacity" title="Adjust live camera overlay opacity">
+              </div>
+              <div class="view-switch" id="cellViewSwitch" role="group" aria-label="Workspace view mode">
+                <button type="button" class="view-seg active" data-view="both">2D Ortho</button>
                 <button type="button" class="view-seg" data-view="xy">XY</button>
                 <button type="button" class="view-seg" data-view="xz">XZ</button>
+                <button type="button" class="view-seg" data-view="mesh">3D Mesh</button>
               </div>
             </div>
           </div>
@@ -3496,6 +3543,13 @@
                   <span class="ortho-cap-coord mono" id="coordHoverXZ">X: --  Z: --</span>
                 </div>
                 <canvas class="ortho-canvas" id="cellCanvasXZ"></canvas>
+              </div>
+              <div class="ortho-frame" data-plane="MESH">
+                <div class="ortho-cap">
+                  <span class="ortho-cap-title">3D Runtime World Mesh <span class="ortho-cap-unit">(Drag to orbit · Scroll zoom · 0 PL/SIL)</span></span>
+                  <span class="ortho-cap-coord mono" id="coordHoverMesh">OAK-D Depth + Bounds + 6-DoF</span>
+                </div>
+                <canvas class="world-mesh-canvas" id="worldMeshCanvas" aria-label="3D runtime world model and depth mesh (drag to orbit)"></canvas>
               </div>
             </div>
 
@@ -3664,8 +3718,7 @@
               <div class="cam-viewport" id="camViewport">
                 <img class="cam-img" id="camFeedImg" alt="Live camera frame" style="display:none">
                 <img class="cam-img cam-depth-img" id="camDepthImg" alt="" aria-hidden="true" style="display:none">
-                <canvas class="cam-mark-canvas" id="camMarkCanvas" aria-label="Scene marks over the camera image"></canvas>
-                <canvas class="world-mesh-canvas" id="worldMeshCanvas" aria-label="3D runtime world model and depth mesh (drag to orbit)"></canvas>
+                <canvas class="cam-mark-canvas" id="camMarkCanvas" aria-label="Scene marks and live workspace overlay over the camera image"></canvas>
                 <div class="cam-source-tag mono" id="camSourceTag" style="display:none"></div>
                 <div class="cam-frozen-tag mono" id="camFrozenTag" style="display:none">Frozen</div>
                 <div class="cam-meta mono" id="camMetaBadge" style="display:none"></div>
@@ -3679,8 +3732,8 @@
                 <button type="button" class="btn btn-sm" id="btnMarkFreeze" aria-pressed="false" title="Pause live updates while you mark">Freeze</button>
                 <button type="button" class="btn btn-sm btn-accent" id="btnDetectOverlay" aria-pressed="true" title="Show automatic object detections (3D stereo on OAK-D Lite, color/contrast/motion on USB webcam; information only, 0 PL/SIL)">Detect</button>
                 <button type="button" class="btn btn-sm btn-accent" id="btnHudOverlay" aria-pressed="true" title="Show optical reticle, range telemetry, lighting, and TCP HUD overlay">HUD</button>
+                <button type="button" class="btn btn-sm btn-accent" id="btnCamArOverlay" aria-pressed="true" title="Show live human-readable Workspace / Armed / Preview Target AR overlay directly on top of the live camera feed (0 PL/SIL)">Overlay</button>
                 <button type="button" class="btn btn-sm" id="btnDepthOverlay" aria-pressed="false" disabled title="Blend the OAK-D Lite depth picture over the camera image (blue near, red far, black = no depth)">Depth</button>
-                <button type="button" class="btn btn-sm" id="btnWorldMesh" aria-pressed="false" title="Interactive 3D Runtime World Model: depth mesh, workspace/keep-out bounds, robot skeleton, and 3D detected objects (drag to orbit; 0 PL/SIL estimates)">Mesh 3D</button>
                 <button type="button" class="btn btn-sm" id="btnMarkClear" title="Remove all marks and saved frames">Clear</button>
                 <span class="spacer"></span>
                 <button type="button" class="btn btn-sm btn-accent" id="btnMarkAsk" title="Send the marks to the chat and ask the model about them">Ask about marks</button>
@@ -5003,6 +5056,7 @@
       busy: false,
       showDepth: false,
       showMesh: false,
+      showArOverlay: true,
       showDetect: true,
       showHud: true,
       meshOrbit: { yaw: -0.62, pitch: 0.48, zoom: 1.0, dragging: false, lastX: 0, lastY: 0 },
@@ -5014,6 +5068,9 @@
       usbMetrics: null
     },
     overheadUnderlay: false,
+    workspaceView: "both",
+    workspaceCamOverlay: false,
+    workspaceCamAlpha: 0.42,
     cameraCalibration: null,
     camCalMode: false,
     camCalPoints: [],
@@ -5207,7 +5264,9 @@
   let camOverlayReady = false;
   camOverlayImg.onload = () => {
     camOverlayReady = true;
-    if (state.activeTab === "bounds" && state.overheadUnderlay) renderCanvases();
+    if ((state.activeTab === "bounds" && state.overheadUnderlay) || (state.activeTab === "cell" && (state.workspaceCamOverlay || state.workspaceView === "mesh"))) {
+      renderCanvases();
+    }
   };
   camOverlayImg.onerror = () => {
     camOverlayReady = false;
@@ -5416,7 +5475,7 @@
     const fk = computeArmFk6DoF(state.servos, state.gripperPct);
     state.tcp = fk.tcp.map((v) => Math.round(v * 10000) / 10000);
     const pv = evaluateMotionLocal(prevTcp, state.tcp, state);
-    state.preview = normalizePreview(pv, prevTcp, state.tcp);
+    state.preview = Object.assign(normalizePreview(pv, prevTcp, state.tcp), { fromLocal: true });
     // Update TCP + row angle label in-place so dragging the range slider never loses focus
     document.getElementById("tcpX").innerHTML = (state.tcp[0] * 1000).toFixed(1) + '<span class="pose-unit">mm</span>';
     document.getElementById("tcpY").innerHTML = (state.tcp[1] * 1000).toFixed(1) + '<span class="pose-unit">mm</span>';
@@ -6500,36 +6559,52 @@
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, vt.w, vt.h);
 
-    // Overhead Camera Underlay (30% opacity) behind XY grid in Bounds Editor (homography-aligned when calibrated)
-    if (opts && opts.editMode && plane === "XY" && state.overheadUnderlay) {
-      if (camOverlayReady && camOverlayImg.naturalWidth > 0 && camOverlayImg.naturalHeight > 0) {
-        const iw = camOverlayImg.naturalWidth;
-        const ih = camOverlayImg.naturalHeight;
+    // Overhead / Live Camera Underlay behind 2D Ortho Grid (Cell Cam Overlay OR Bounds Editor)
+    const showBoundsCam = Boolean(opts && opts.editMode && plane === "XY" && state.overheadUnderlay);
+    const showCellCam = Boolean(!(opts && opts.editMode) && state.workspaceCamOverlay);
+    if (showBoundsCam || showCellCam) {
+      const feedEl = document.getElementById("camFeedImg");
+      const srcImg = (camOverlayReady && camOverlayImg.naturalWidth > 0 && camOverlayImg.naturalHeight > 0)
+        ? camOverlayImg
+        : ((feedEl && feedEl.complete && feedEl.naturalWidth > 0 && feedEl.naturalHeight > 0) ? feedEl : null);
+      if (srcImg) {
+        const iw = srcImg.naturalWidth;
+        const ih = srcImg.naturalHeight;
         const scaleImg = Math.max(vt.w / iw, vt.h / ih);
         const dw = iw * scaleImg;
         const dh = ih * scaleImg;
         const dx = (vt.w - dw) * 0.5;
         const dy = (vt.h - dh) * 0.5;
-        state.lastCamDrawRect = { dx, dy, dw, dh };
+        if (showBoundsCam) state.lastCamDrawRect = { dx, dy, dw, dh };
 
         const cal = state.cameraCalibration;
-        const useCalWarp = Boolean(!state.camCalMode && cal && Array.isArray(cal.homography) && cal.homography.length === 9);
+        const useCalWarp = Boolean(plane === "XY" && !state.camCalMode && cal && Array.isArray(cal.homography) && cal.homography.length === 9);
         ctx.save();
-        ctx.globalAlpha = state.camCalMode ? 0.55 : 0.30;
+        ctx.globalAlpha = showBoundsCam ? (state.camCalMode ? 0.55 : 0.30) : (Number(state.workspaceCamAlpha) || 0.42);
         if (useCalWarp) {
-          drawImageHomography(ctx, camOverlayImg, cal.homography, vt, 4);
+          drawImageHomography(ctx, srcImg, cal.homography, vt, 4);
         } else {
-          ctx.drawImage(camOverlayImg, dx, dy, dw, dh);
+          ctx.drawImage(srcImg, dx, dy, dw, dh);
         }
         ctx.restore();
+        if (showCellCam) {
+          ctx.save();
+          ctx.fillStyle = "rgba(11, 14, 20, 0.72)";
+          ctx.fillRect(6, vt.h - 20, 166, 15);
+          ctx.fillStyle = "#38BDF8";
+          ctx.font = '600 9.5px "JetBrains Mono", ui-monospace, monospace';
+          ctx.textAlign = "left";
+          ctx.fillText("CAM OVERLAY · 0 PL/SIL", 11, vt.h - 9);
+          ctx.restore();
+        }
       } else {
-        state.lastCamDrawRect = { dx: 0, dy: 0, dw: vt.w, dh: vt.h };
+        if (showBoundsCam) state.lastCamDrawRect = { dx: 0, dy: 0, dw: vt.w, dh: vt.h };
         ctx.save();
         ctx.fillStyle = textMuted;
-        ctx.globalAlpha = 0.65;
+        ctx.globalAlpha = 0.72;
         ctx.font = '10px "JetBrains Mono", ui-monospace, monospace';
         ctx.textAlign = "left";
-        ctx.fillText("Overhead cam offline (capture in Cell tab)", 8, vt.h - 20);
+        ctx.fillText(showCellCam ? "Live camera offline (click Live Feed or Snapshot)" : "Overhead cam offline (capture in Cell tab)", 8, vt.h - 20);
         ctx.restore();
       }
     }
@@ -6962,10 +7037,11 @@
 
   function renderCanvases() {
     if (state.activeTab === "cell") {
-      vtCellXY = drawOrthoCanvas(document.getElementById("cellCanvasXY"), state.bounds, "XY", { editMode: false });
-      vtCellXZ = drawOrthoCanvas(document.getElementById("cellCanvasXZ"), state.bounds, "XZ", { editMode: false });
-      if (state.camera && state.camera.showMesh && typeof renderWorldMesh3D === "function") {
-        renderWorldMesh3D();
+      if (state.workspaceView === "mesh") {
+        if (typeof renderWorldMesh3D === "function") renderWorldMesh3D();
+      } else {
+        vtCellXY = drawOrthoCanvas(document.getElementById("cellCanvasXY"), state.bounds, "XY", { editMode: false });
+        vtCellXZ = drawOrthoCanvas(document.getElementById("cellCanvasXZ"), state.bounds, "XZ", { editMode: false });
       }
     } else if (state.activeTab === "bounds") {
       vtBoundsXY = drawOrthoCanvas(document.getElementById("boundsCanvasXY"), state.draftBounds, "XY", { editMode: true, selectedBoxId: state.selectedBoxId });
@@ -7313,10 +7389,10 @@
 
   function renderWorldMesh3D() {
     const cv = document.getElementById("worldMeshCanvas");
-    if (!cv || !state.camera.showMesh) return;
+    if (!cv || state.workspaceView !== "mesh") return;
     const rect = cv.getBoundingClientRect();
-    const W = Math.max(260, Math.round(rect.width || 420));
-    const H = Math.max(160, Math.round(rect.height || 236));
+    const W = Math.max(300, Math.round(rect.width || 560));
+    const H = Math.max(240, Math.round(rect.height || 310));
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
       cv.width = Math.round(W * dpr);
@@ -7326,7 +7402,26 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, W, H);
 
-    const ws = state.workspace || { min: [-0.35, -0.35, 0], max: [0.35, 0.35, 0.45] };
+    // Optional live camera backdrop behind the 3D metric wireframe & depth mesh
+    if (state.workspaceCamOverlay) {
+      const feedEl = document.getElementById("camFeedImg");
+      const srcImg = (camOverlayReady && camOverlayImg.naturalWidth > 0 && camOverlayImg.naturalHeight > 0)
+        ? camOverlayImg
+        : ((feedEl && feedEl.complete && feedEl.naturalWidth > 0 && feedEl.naturalHeight > 0) ? feedEl : null);
+      if (srcImg) {
+        const iw = srcImg.naturalWidth;
+        const ih = srcImg.naturalHeight;
+        const sImg = Math.max(W / iw, H / ih);
+        const dw = iw * sImg;
+        const dh = ih * sImg;
+        ctx.save();
+        ctx.globalAlpha = Number(state.workspaceCamAlpha) || 0.42;
+        ctx.drawImage(srcImg, (W - dw) * 0.5, (H - dh) * 0.5, dw, dh);
+        ctx.restore();
+      }
+    }
+
+    const ws = (state.bounds && state.bounds.workspace) || state.workspace || { min: [-0.35, -0.35, 0], max: [0.35, 0.35, 0.45] };
     const cx = (ws.min[0] + ws.max[0]) * 0.5;
     const cy = (ws.min[1] + ws.max[1]) * 0.5;
     const cz = (ws.min[2] + ws.max[2]) * 0.4;
@@ -7568,17 +7663,13 @@
     const depthUri = sceneShownDepthUri();
     const depthImg = document.getElementById("camDepthImg");
     const depthBtn = document.getElementById("btnDepthOverlay");
-    const meshBtn = document.getElementById("btnWorldMesh");
-    const meshCanvas = document.getElementById("worldMeshCanvas");
-    if (meshBtn) {
-      meshBtn.classList.toggle("btn-accent", Boolean(state.camera.showMesh));
-      meshBtn.setAttribute("aria-pressed", state.camera.showMesh ? "true" : "false");
+    const arBtn = document.getElementById("btnCamArOverlay");
+    if (arBtn) {
+      arBtn.classList.toggle("btn-accent", Boolean(state.camera.showArOverlay));
+      arBtn.setAttribute("aria-pressed", state.camera.showArOverlay ? "true" : "false");
     }
-    if (meshCanvas) {
-      meshCanvas.classList.toggle("active", Boolean(state.camera.showMesh));
-      if (state.camera.showMesh && typeof renderWorldMesh3D === "function") {
-        renderWorldMesh3D();
-      }
+    if (state.activeTab === "cell" && (state.workspaceCamOverlay || state.workspaceView === "mesh")) {
+      renderCanvases();
     }
     const camSel = document.getElementById("camDeviceSelect");
     if (camSel && Array.isArray(state.camera.availableCameras) && state.camera.availableCameras.length) {
@@ -7597,9 +7688,6 @@
       if ([...camSel.options].some((o) => o.value === wantVal)) {
         camSel.value = wantVal;
       }
-    }
-    if (camCard && state.camera.showMesh) {
-      camCard.classList.remove("is-offline");
     }
     if (depthBtn) {
       depthBtn.disabled = !depthUri;
@@ -7729,6 +7817,7 @@
   }
 
   function renderPreviewBanner() {
+    if (typeof renderSceneOverlay === "function") renderSceneOverlay();
     const bar = document.getElementById("cockpitVerdictBar");
     const badge = document.getElementById("cockpitVerdictBadge");
     const detail = document.getElementById("cockpitVerdictDetail");
@@ -9360,6 +9449,90 @@
     ctx.restore();
   }
 
+  function drawCameraArOverlay(ctx, rect) {
+    ctx.save();
+    const pad = 8;
+    const isLive = state.mode === "live_bridge" || Boolean(state.bridge && state.bridge.reachable);
+    const tierShort = String(state.trustTier || "L0_OBSERVE").slice(0, 2);
+    let badgeText = "SIM ONLY · " + tierShort;
+    let badgeBg = "rgba(15, 23, 42, 0.80)";
+    let badgeCol = "#38BDF8";
+    if (state.swHold) {
+      badgeText = "SW HOLD (0 PL/SIL)";
+      badgeBg = "rgba(127, 29, 29, 0.88)";
+      badgeCol = "#FCA5A5";
+    } else if (isLive && state.armed) {
+      badgeText = "LIVE · ARMED · " + tierShort;
+      badgeBg = "rgba(120, 53, 15, 0.86)";
+      badgeCol = "#FCD34D";
+    } else if (isLive) {
+      badgeText = "LIVE · DISARMED · " + tierShort;
+      badgeBg = "rgba(15, 23, 42, 0.82)";
+      badgeCol = "#5EEAD4";
+    }
+
+    // 1. Subtle perspective workspace reference trapezoid on table plane (0 PL/SIL visual guide)
+    const ws = (state.bounds && state.bounds.workspace) || { min: [-0.2, -0.34, 0], max: [0.34, 0.34, 0.25] };
+    const fx0 = rect.x + rect.w * 0.14;
+    const fx1 = rect.x + rect.w * 0.86;
+    const fyFar = rect.y + rect.h * 0.44;
+    const fyNear = rect.y + rect.h * 0.88;
+    const inset = rect.w * 0.10;
+    ctx.strokeStyle = state.armed ? "rgba(251, 191, 36, 0.34)" : "rgba(45, 212, 191, 0.34)";
+    ctx.lineWidth = 1.25;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    ctx.moveTo(fx0 + inset, fyFar);
+    ctx.lineTo(fx1 - inset, fyFar);
+    ctx.lineTo(fx1, fyNear);
+    ctx.lineTo(fx0, fyNear);
+    ctx.closePath();
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Workspace bounds pill along near edge
+    ctx.font = "600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.textBaseline = "top";
+    const spanTxt = "WS " + Math.round((ws.max[0] - ws.min[0]) * 1000) + "x" + Math.round((ws.max[1] - ws.min[1]) * 1000) + "mm · Z≤" + Math.round(ws.max[2] * 1000) + "mm · Grip " + Math.round(state.gripperPct) + "%";
+    const sw = ctx.measureText(spanTxt).width + 10;
+    const sx = rect.x + rect.w - pad - sw;
+    const sy = rect.y + rect.h - pad - 17;
+    ctx.fillStyle = "rgba(11, 14, 20, 0.78)";
+    ctx.fillRect(sx, sy, sw, 15);
+    ctx.fillStyle = "rgba(203, 213, 225, 0.9)";
+    ctx.fillText(spanTxt, sx + 5, sy + 2.5);
+
+    // 2. Top-left live armed / trust state badge
+    ctx.font = "700 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    const bw = ctx.measureText(badgeText).width + 12;
+    ctx.fillStyle = badgeBg;
+    ctx.fillRect(rect.x + pad + 2, rect.y + pad + 2, bw, 17);
+    ctx.strokeStyle = badgeCol;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(rect.x + pad + 2, rect.y + pad + 2, bw, 17);
+    ctx.fillStyle = badgeCol;
+    ctx.fillText(badgeText, rect.x + pad + 8, rect.y + pad + 5);
+
+    // 3. Active motion preview callout directly on live camera video
+    if (state.preview && Array.isArray(state.preview.target)) {
+      const pv = state.preview;
+      const allow = pv.verdict === "ALLOW";
+      const tgt = pv.target.map((n) => Math.round(Number(n) * 1000)).join(", ");
+      const clr = Number.isFinite(Number(pv.clearanceMm)) ? (" · +" + Number(pv.clearanceMm).toFixed(0) + "mm") : "";
+      const pText = (allow ? "PREVIEW ALLOW -> (" : "PREVIEW DENY -> (") + tgt + ") mm" + (allow ? clr : "");
+      const pw = Math.min(rect.w - 20, ctx.measureText(pText).width + 14);
+      const px = rect.x + (rect.w - pw) * 0.5;
+      const py = rect.y + pad + 23;
+      ctx.fillStyle = allow ? "rgba(6, 78, 59, 0.86)" : "rgba(127, 29, 29, 0.88)";
+      ctx.fillRect(px, py, pw, 17);
+      ctx.strokeStyle = allow ? "#34D399" : "#F87171";
+      ctx.strokeRect(px, py, pw, 17);
+      ctx.fillStyle = allow ? "#A7F3D0" : "#FECACA";
+      ctx.fillText(pText, px + 7, py + 3);
+    }
+    ctx.restore();
+  }
+
   function renderSceneOverlay() {
     const cv = document.getElementById("camMarkCanvas");
     const vp = document.getElementById("camViewport");
@@ -9383,6 +9556,9 @@
     const metrics = activeSceneMetrics();
     if (state.camera.showHud) {
       drawCameraHud(ctx, rect, metrics, dets.length);
+    }
+    if (state.camera.showArOverlay) {
+      drawCameraArOverlay(ctx, rect);
     }
     if (dets.length) {
       drawDetectionsOn(ctx, rect, dets, placed);
@@ -10060,11 +10236,45 @@
       state.camera.showDepth = !state.camera.showDepth;
       renderCameraFeed();
     });
-    const meshToggleBtn = document.getElementById("btnWorldMesh");
-    if (meshToggleBtn) {
-      meshToggleBtn.addEventListener("click", () => {
-        state.camera.showMesh = !state.camera.showMesh;
+    const arToggleBtn = document.getElementById("btnCamArOverlay");
+    if (arToggleBtn) {
+      arToggleBtn.addEventListener("click", () => {
+        state.camera.showArOverlay = !state.camera.showArOverlay;
         renderCameraFeed();
+        renderSceneOverlay();
+      });
+    }
+    document.querySelectorAll("#cellViewSwitch .view-seg").forEach((b) => {
+      b.addEventListener("click", () => {
+        const nextView = b.getAttribute("data-view") || "both";
+        state.workspaceView = nextView;
+        state.camera.showMesh = nextView === "mesh";
+        const pair = document.getElementById("cellCanvasPair");
+        if (pair) pair.setAttribute("data-view", nextView);
+        document.querySelectorAll("#cellViewSwitch .view-seg").forEach((el) => {
+          el.classList.toggle("active", el.getAttribute("data-view") === nextView);
+        });
+        renderCanvases();
+      });
+    });
+    const wsCamBtn = document.getElementById("btnWsCamOverlay");
+    const wsCamAlpha = document.getElementById("wsCamOpacity");
+    if (wsCamBtn) {
+      wsCamBtn.addEventListener("click", () => {
+        state.workspaceCamOverlay = !state.workspaceCamOverlay;
+        wsCamBtn.classList.toggle("btn-accent", state.workspaceCamOverlay);
+        wsCamBtn.setAttribute("aria-pressed", state.workspaceCamOverlay ? "true" : "false");
+        if (wsCamAlpha) wsCamAlpha.classList.toggle("active", state.workspaceCamOverlay);
+        if (state.workspaceCamOverlay && !camOverlayReady) {
+          fetchCameraFrame(false);
+        }
+        renderCanvases();
+      });
+    }
+    if (wsCamAlpha) {
+      wsCamAlpha.addEventListener("input", () => {
+        state.workspaceCamAlpha = Math.max(0.15, Math.min(0.85, Number(wsCamAlpha.value || 42) / 100));
+        renderCanvases();
       });
     }
     const camDevSel = document.getElementById("camDeviceSelect");
@@ -11006,7 +11216,7 @@
     setGripperPercent(wp.gripperPct);
     state.tcp = wp.tcp.slice();
     const ev = evaluateMotionLocal(prevTcp, state.tcp, state);
-    state.preview = normalizePreview(ev, prevTcp, state.tcp);
+    state.preview = Object.assign(normalizePreview(ev, prevTcp, state.tcp), { fromLocal: true });
     renderBobControls();
     renderTelemetry();
     renderPreviewBanner();
@@ -11436,22 +11646,66 @@
 
   async function executeCurrentPreview() {
     if (!state.preview || state.preview.verdict !== "ALLOW") return;
-    const pv = state.preview;
+    let pv = state.preview;
     const dryRun = state.trustTier === "L0_OBSERVE";
     const tgtStr = "(" + pv.target.map((n) => Math.round(n * 1000)).join(", ") + ") mm";
-    setCommandStatus("is-busy", "DISPATCHING...", "Sending verified move to " + tgtStr + "...", "");
-    const res = await bridge.callTool("app_execute_motion", withWorkspace({
+    setCommandStatus("is-busy", "DISPATCHING...", "Verifying & sending move to " + tgtStr + "...", "");
+
+    // Ensure server-side 5-stage deterministic pre-flight holds an exact matching planHash
+    // (slider drags, teach recalls, or cross-tab previews run app_preview_motion first; zero bypass).
+    async function ensureServerProposal() {
+      const pre = await bridge.callTool("app_preview_motion", withWorkspace({
+        goal: "Execute verified move to " + tgtStr,
+        target_m: pv.target.slice(),
+        velocity_mps: Math.min(0.15, state.maxSpeed),
+        force_n: Math.min(8, state.maxForce)
+      }));
+      const norm = normalizePreview(pre && pre.proposal ? pre.proposal : (pre || {}), state.tcp.slice(), pv.target.slice());
+      state.preview = norm;
+      pv = norm;
+      renderPreviewBanner();
+      renderCanvases();
+      renderSceneOverlay();
+      return norm;
+    }
+
+    if (pv.fromLocal || !pv.planHash) {
+      const checked = await ensureServerProposal();
+      if (!checked || checked.verdict !== "ALLOW") {
+        const denyCodes = (checked && Array.isArray(checked.denyCodes) && checked.denyCodes.length) ? checked.denyCodes.join(", ") : "DENY";
+        setCommandStatus("is-deny", "BLOCKED · " + denyCodes, (checked && checked.reason) || ("Server pre-flight denied move to " + tgtStr));
+        showToast("Server pre-flight denied (" + denyCodes + ")");
+        return;
+      }
+    }
+
+    let res = await bridge.callTool("app_execute_motion", withWorkspace({
       planHash: pv.planHash,
       dry_run: dryRun,
       humanConfirmed: true,
       estopVerified: true,
       hold_ms: 600
     }));
+    // If MCP server restarted or another conversation updated lastProposal, re-run deterministic
+    // server pre-flight once for the exact displayed target before executing.
+    if (res && res.executed === false && Array.isArray(res.denyCodes) && res.denyCodes.includes("PLAN_HASH_MISMATCH")) {
+      const rechecked = await ensureServerProposal();
+      if (rechecked && rechecked.verdict === "ALLOW" && rechecked.planHash) {
+        res = await bridge.callTool("app_execute_motion", withWorkspace({
+          planHash: rechecked.planHash,
+          dry_run: dryRun,
+          humanConfirmed: true,
+          estopVerified: true,
+          hold_ms: 600
+        }));
+      }
+    }
     if (res && res.executed === false) {
       const codes = Array.isArray(res.denyCodes) && res.denyCodes.length ? res.denyCodes.join(", ") : "DENY";
+      const bridgeDetail = (res.bridgeError || (res.execution && res.execution.bridgeError) || res.reason || "").trim();
       const hint = codes.includes("HARDWARE_DISARMED")
         ? "Motors are DISARMED. Verify physical ISO 13850 E-stop, then click 'Arm Motors' (top right) first."
-        : ("Pre-flight gate blocked execution: " + codes);
+        : (bridgeDetail ? bridgeDetail : ("Pre-flight gate blocked execution: " + codes));
       setCommandStatus("is-deny", "BLOCKED · " + codes, hint);
       showToast("Execution blocked (" + codes + ")");
       renderPreviewBanner();
@@ -11751,7 +12005,7 @@
         const denyCodes = (res.proposal && Array.isArray(res.proposal.denyCodes) && res.proposal.denyCodes)
           || (Array.isArray(res.denyCodes) && res.denyCodes)
           || [];
-        const errMsg = res.reason || res.error || (denyCodes.length ? denyCodes.join(", ") : "Pose blocked");
+        const errMsg = res.bridgeError || res.reason || res.error || (denyCodes.length ? denyCodes.join(", ") : "Pose blocked");
         setCommandStatus("is-deny", "BLOCKED · " + (denyCodes[0] || "DENY"), "Pose '" + pose + "' refused: " + errMsg);
         showErrorToast("Pose '" + pose + "' blocked", errMsg, denyCodes.length ? ("denyCodes: " + denyCodes.join(", ")) : "");
         if (nestedState && nestedState !== res) {

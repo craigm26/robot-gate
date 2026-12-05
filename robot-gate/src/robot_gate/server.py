@@ -3889,11 +3889,25 @@ class RobotGateRuntime:
             else min(requested_speed_pct, 30.0)
         )
         eff_vel_mps = round(emb.max_tcp_velocity_mps * (eff_speed_pct / 100.0), 4)
+        # Resolve the manifest's declared arm motion tool (supports both Graft 'arm.move_bounded'
+        # and OpenCastor / RCAN 3.0 'arm.move_to' / 'arm.home' manifests while remaining default-deny
+        # when a manifest explicitly lists only non-motion tools).
+        bob_tool_name = "arm.move_bounded"
+        if emb.allowed_tools:
+            candidates = (
+                ("arm.home", "arm.move_bounded", "arm.move_to", "arm.move", "arm.move_joints", "arm.set_pose")
+                if resolved_pose == "home"
+                else ("arm.move_bounded", "arm.move_to", "arm.move", "arm.move_joints", "arm.set_pose", "arm.home")
+            )
+            for cand in candidates:
+                if cand in emb.allowed_tools:
+                    bob_tool_name = cand
+                    break
         allowed, h_margin, eval_reason = emb.evaluate_point(
             resolved_xyz_tuple,
             force_n=req_force_n,
             velocity_mps=eff_vel_mps,
-            tool_name="arm.move_bounded",
+            tool_name=bob_tool_name,
         )
         margin_m = round(float(h_margin), 4) if math.isfinite(float(h_margin)) else -999.0
         if not allowed:
