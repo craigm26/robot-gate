@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * Graft Robotics Plugin — End-to-End QA & Integration Validation Suite
+ * Graft Robotics Plugin - End-to-End QA & Integration Validation Suite
  *
  * Verifies every manifest, static contract, UI <-> MCP tool/schema contract,
  * live stdio JSON-RPC 2.0 MCP server workflow (against fresh temp directories),
  * Ed25519 cryptography, SHA-256 audit hash-chain continuity, and hooks.json
  * subprocess behaviors.
  *
- * Zero external dependencies — Node.js >= 20 ESM only.
+ * Zero external dependencies - Node.js >= 20 ESM only.
  */
 
 import assert from "node:assert/strict";
@@ -20,7 +20,13 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
-import { canonicalizeJcs, sha256Hex } from "./geometry-kernel.mjs";
+import {
+  SO_ARM101_SAFE_LIMITS_DEG,
+  canonicalizeJcs,
+  computeArmLinks3D,
+  sha256Hex,
+  solveArmIK3D,
+} from "./geometry-kernel.mjs";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(SCRIPT_DIR, "..");
@@ -59,6 +65,7 @@ const VALID_AGENT_TOOLS = new Set([
 const EXPECTED_SKILLS = [
   "bench-record",
   "compliance-audit",
+  "operate-robot",
   "preflight-move",
   "robot-diagnose",
   "setup-robot-cell",
@@ -81,7 +88,7 @@ async function check(section, name, fn) {
   try {
     const detail = await fn();
     results.push({ section, name, ok: true, ms: Date.now() - start, detail: detail || "" });
-    process.stdout.write(`  [PASS] ${name}${detail ? ` — ${detail}` : ""}\n`);
+    process.stdout.write(`  [PASS] ${name}${detail ? ` - ${detail}` : ""}\n`);
   } catch (err) {
     results.push({ section, name, ok: false, ms: Date.now() - start, error: err?.message || String(err) });
     process.stdout.write(`  [FAIL] ${name}\n         ${err?.message || String(err)}\n`);
@@ -199,6 +206,10 @@ function extractUiCallToolInvocations(scriptText) {
     if (scriptText[idx] === ",") {
       idx++;
       while (idx < scriptText.length && /\s/.test(scriptText[idx])) idx++;
+      if (scriptText.slice(idx).startsWith("withWorkspace(")) {
+        idx += "withWorkspace(".length;
+        while (idx < scriptText.length && /\s/.test(scriptText[idx])) idx++;
+      }
       if (scriptText[idx] === "{") {
         hasObjectArg = true;
         const objBlock = readBalancedBlock(scriptText, idx, "{", "}");
@@ -331,7 +342,7 @@ function extractTopLevelObjectKeys(objLiteral) {
       .replace(/\/\*[\s\S]*?\*\//g, "")
       .replace(/\/\/[^\n]*/g, "")
       .trim();
-    if (!clean) continue;
+    if (!clean || clean.startsWith("...")) continue;
     const colonMatch = clean.match(/^(?:(['"])([^'"]+)\1|([A-Za-z_$][A-Za-z0-9_$]*))\s*:/);
     if (colonMatch) {
       keys.push(colonMatch[2] || colonMatch[3]);
@@ -625,7 +636,7 @@ async function main() {
       return `AGENTS.md clean, robot-manifest-guard.md trigger=${fm.trigger} globs="${fm.globs}"`;
     });
 
-    await check("static", "All 5 skills/*/SKILL.md frontmatter name matches parent directory", () => {
+    await check("static", "All 6 skills/*/SKILL.md frontmatter name matches parent directory", () => {
       const skillsDir = path.join(PLUGIN_ROOT, "skills");
       const dirs = fs.readdirSync(skillsDir).filter((d) => fs.statSync(path.join(skillsDir, d)).isDirectory()).sort();
       assert.deepEqual(dirs, EXPECTED_SKILLS, `Expected skills [${EXPECTED_SKILLS.join(", ")}], found [${dirs.join(", ")}]`);
@@ -687,7 +698,7 @@ async function main() {
       return `server=${init.serverInfo.name}@${init.serverInfo.version}, entrypoints=[${agUi.entrypoints.join(", ")}]`;
     });
 
-    await check("mcp", "tools/list: 13 model + 17 app-only tools, exact entrypoints & eager tool parity", async () => {
+    await check("mcp", "tools/list: 14 model + 19 app-only tools, exact entrypoints & eager tool parity", async () => {
       const listed = await mcp.request("tools/list", {});
       assert(Array.isArray(listed.tools), "tools/list must return tools array");
 
@@ -703,13 +714,13 @@ async function main() {
         }
       }
 
-      assert.equal(modelTools.length, 13, `Expected 13 model tools, got ${modelTools.length}: ${modelTools.join(", ")}`);
-      assert.equal(appOnlyTools.length, 17, `Expected 17 app-only tools, got ${appOnlyTools.length}: ${appOnlyTools.join(", ")}`);
-      for (const reqModel of ["run_compliance_check", "check_annex_m_contact", "export_compliance_bundle", "workbench_say", "get_scene_marks", "annotate_scene"]) {
-        assert(modelTools.includes(reqModel), `Missing expected compliance model tool: ${reqModel}`);
+      assert.equal(modelTools.length, 14, `Expected 14 model tools, got ${modelTools.length}: ${modelTools.join(", ")}`);
+      assert.equal(appOnlyTools.length, 19, `Expected 19 app-only tools, got ${appOnlyTools.length}: ${appOnlyTools.join(", ")}`);
+      for (const reqModel of ["run_compliance_check", "check_annex_m_contact", "export_compliance_bundle", "workbench_say", "get_scene_marks", "annotate_scene", "watch_space"]) {
+        assert(modelTools.includes(reqModel), `Missing expected compliance/scene/watch model tool: ${reqModel}`);
       }
-      for (const reqApp of ["app_get_camera_frame", "app_bob_move_pose", "app_command_gripper", "app_arm_hardware", "app_run_compliance", "app_chat", "app_scene_marks"]) {
-        assert(appOnlyTools.includes(reqApp), `Missing expected live-bridge/compliance app-only tool: ${reqApp}`);
+      for (const reqApp of ["app_get_camera_frame", "app_preview_joints", "app_export_sim_handoff", "app_bob_move_pose", "app_command_gripper", "app_arm_hardware", "app_run_compliance", "app_chat", "app_scene_marks"]) {
+        assert(appOnlyTools.includes(reqApp), `Missing expected live-bridge/compliance/kinematics app-only tool: ${reqApp}`);
       }
 
       // Verify exact entrypoints
@@ -747,8 +758,13 @@ async function main() {
       for (const name of ["execute_verified_motion", "app_execute_motion", "app_bob_move_pose", "app_command_gripper", "app_arm_hardware"]) {
         assert.equal(liveToolsByName.get(name)?.annotations?.destructiveHint, true, `${name} must be destructiveHint: true`);
       }
+      // Preview-only and handoff export tools must never be marked destructive.
+      assert.equal(liveToolsByName.get("app_preview_joints")?.annotations?.readOnlyHint, true, "app_preview_joints must be readOnlyHint: true");
+      assert.equal(liveToolsByName.get("app_preview_joints")?.annotations?.destructiveHint, false, "app_preview_joints must be destructiveHint: false");
+      assert.equal(liveToolsByName.get("app_export_sim_handoff")?.annotations?.destructiveHint, false, "app_export_sim_handoff must be destructiveHint: false");
+      assert.equal(liveToolsByName.get("watch_space")?.annotations?.destructiveHint, false, "watch_space must be destructiveHint: false");
 
-      return `13 model + 17 app-only = ${listed.tools.length} tools, all annotated; all ${eagerToolNames.length} eager tools verified`;
+      return `14 model + 19 app-only = ${listed.tools.length} tools, all annotated; all ${eagerToolNames.length} eager tools verified`;
     });
 
     await check("mcp", "resources/list & resources/read serve all 3 ui:// HTML apps with strict CSP", async () => {
@@ -1145,6 +1161,328 @@ async function main() {
       return `chest(100N)=ALLOW, chest(180N)=DENY, skull_forehead/neck_larynx(transient)=DENY, 0 PL/SIL`;
     });
 
+    await check("e2e", "Reality-accurate multi-link FK (armLinks3D) & bounded SO-ARM101 IK inside physical safe stops", () => {
+      const fkNeutral = computeArmLinks3D(
+        "so-arm101",
+        { shoulder_pan: 0, shoulder_lift: -25, elbow_flex: 30, wrist_flex: 0, wrist_roll: 0 },
+        { gripperPct: 50 },
+      );
+      assert.deepEqual(fkNeutral.linkLengths, { d1: 0.06, L1: 0.125, L2: 0.125, L3: 0.12 });
+      assert.deepEqual(
+        fkNeutral.jointPositions.map((j) => j.name),
+        ["base", "shoulder", "elbow", "wrist", "tcp"],
+      );
+      assert.equal(fkNeutral.segments.length, 4, "Expected 4 articulated link segments");
+      assert.equal(fkNeutral.allWithinSafeLimits, true, "Neutral SO-ARM101 pose must be within safe limits");
+
+      // Verify +Y downward pitch convention (increasing pitch angles lowers TCP Z)
+      const fkDown = computeArmLinks3D(
+        "so-arm101",
+        { shoulder_pan: 0, shoulder_lift: 10, elbow_flex: 30, wrist_flex: 10, wrist_roll: 0 },
+        { gripperPct: 50 },
+      );
+      assert(fkDown.tcp_m[2] < fkNeutral.tcp_m[2], "+Y pitch must lower TCP Z toward table");
+
+      // Verify gripper jaw opening scales monotonically with gripperPct & camera frustum is orthonormal
+      const fkClosed = computeArmLinks3D("so-arm101", fkNeutral.jointsDeg, { gripperPct: 0 });
+      const fkOpen = computeArmLinks3D("so-arm101", fkNeutral.jointsDeg, { gripperPct: 100 });
+      assert(fkOpen.gripperJaws.openingM > fkClosed.gripperJaws.openingM, "Gripper openingM must increase from 0% to 100%");
+      const fwdNorm = Math.hypot(...fkNeutral.cameraFrustum.forward_unit);
+      assert(Math.abs(fwdNorm - 1.0) < 0.01, `Camera frustum forward_unit must be unit length, got ${fwdNorm}`);
+      assert(fkNeutral.cameraFrustum.fovDeg > 0, "Camera frustum fovDeg must be positive");
+
+      // Verify bounded SO-ARM101 IK stays strictly inside SO_ARM101_SAFE_LIMITS_DEG for reachable, near-base & extreme targets
+      for (const tgt of [
+        [0.32, 0.0, 0.08],
+        [0.30, 0.12, 0.06],
+        [0.30, -0.12, 0.04],
+        [0.16, 0.0, 0.14],
+        [0.85, 0.45, -0.25],
+      ]) {
+        const sol = solveArmIK3D("so-arm101", tgt, { gripperPct: 60 });
+        assert.equal(sol.armLinks3D.allWithinSafeLimits, true, `IK for ${JSON.stringify(tgt)} must stay within physical safe limits`);
+        for (const [jName, lim] of Object.entries(SO_ARM101_SAFE_LIMITS_DEG)) {
+          if (jName === "gripper") continue;
+          const deg = sol.jointsDeg[jName];
+          assert(
+            deg >= lim.min - 1e-6 && deg <= lim.max + 1e-6,
+            `IK joint ${jName}=${deg} outside physical safe stop [${lim.min}, ${lim.max}]`,
+          );
+        }
+      }
+      const reachSol = solveArmIK3D("so-arm101", [0.32, 0.0, 0.08], { gripperPct: 60 });
+      assert(reachSol.positionError_m < 0.002, `Expected reachable SO-ARM101 IK positionError_m < 0.002, got ${reachSol.positionError_m} m`);
+      assert(reachSol.toolPitchDeg >= 25, `Expected downward pitch >= 25 deg on tabletop target, got ${reachSol.toolPitchDeg}`);
+      const leftSol = solveArmIK3D("so-arm101", [0.30, 0.12, 0.06], { gripperPct: 60 });
+      const rightSol = solveArmIK3D("so-arm101", [0.30, -0.12, 0.06], { gripperPct: 60 });
+      assert(leftSol.jointsDeg.shoulder_pan > 15 && rightSol.jointsDeg.shoulder_pan < -15, "Lateral Y targets must match shoulder_pan sign");
+
+      // Verify other arm presets also compute realistic multi-link geometry
+      for (const presetId of ["demo-arm", "ur5e", "franka-fr3"]) {
+        const links = computeArmLinks3D(presetId, null, { gripperPct: 40 });
+        assert.equal(links.points.length, 5, `${presetId} must return 5 joint points`);
+      }
+
+      return `SO-ARM101 FK/IK error=${reachSol.positionErrorMm}mm, pitch=${reachSol.toolPitchDeg}deg, wrist_flex<=${SO_ARM101_SAFE_LIMITS_DEG.wrist_flex.max}deg, 4 presets verified`;
+    });
+
+    await check("e2e", "CellState exposes kinematics, cameras & strictly read-only opt-in roboticsEcosystem", async () => {
+      const calPath = path.join(tmpWorkspace, ".robot_calibration.json");
+      fs.writeFileSync(calPath, JSON.stringify({ surface_z: 0.012, updated_at: new Date().toISOString() }, null, 2));
+      try {
+        const st = (await mcp.callTool("get_cell_status", { workspaceDir: tmpWorkspace })).structuredContent;
+        assert(st.kinematics && st.kinematics.armLinks3D?.points?.length === 5, "CellState missing kinematics.armLinks3D");
+        assert(st.kinematics.jointLimitsDeg && st.kinematics.jointHeadroom, "CellState missing kinematics joint limits/headroom");
+        assert(typeof st.kinematics.gripperPct === "number", "CellState missing kinematics.gripperPct");
+        assert(st.cameras && st.cameras.wrist && st.cameras.overhead, "CellState missing structured cameras object");
+
+        const eco = st.roboticsEcosystem;
+        assert(eco && typeof eco === "object", "CellState missing roboticsEcosystem");
+        assert.equal(eco.optIn, true, "roboticsEcosystem.optIn must be true");
+        assert.equal(eco.readOnly, true, "roboticsEcosystem.readOnly must be true");
+        assert(String(eco.singleBusOwner || "").includes("8785"), "roboticsEcosystem must name robot-gate (:8785) as singleBusOwner");
+        assert.equal(eco.workspaceCalibration?.present, true, "roboticsEcosystem must passively detect .robot_calibration.json");
+        assert.equal(eco.workspaceCalibration?.surfaceZ, 0.012, "roboticsEcosystem must parse surface_z");
+        return `armLinks3D=5pts, eco optIn=true readOnly=true, calibration surfaceZ=${eco.workspaceCalibration.surfaceZ}`;
+      } finally {
+        fs.rmSync(calPath, { force: true });
+      }
+    });
+
+    await check("e2e", "Beginner propose_motion modes (target_mark, relative_m, joints_deg, joint_deltas_deg, gripper_pct) & joint stop fail-closed", async () => {
+      const clearRes = await mcp.callTool("app_clear_software_hold", {
+        workspaceDir: tmpWorkspace,
+        humanConfirmed: true,
+        estopVerified: true,
+      });
+      assert(!clearRes.isError, "app_clear_software_hold with humanConfirmed+estopVerified failed");
+
+      // Seed a scene mark via annotate_scene
+      const markRes = await mcp.callTool("annotate_scene", {
+        workspaceDir: tmpWorkspace,
+        label: "red_block",
+        role: "object",
+        kind: "point",
+        x: 0.55,
+        y: 0.52,
+        note: "QA test block",
+      });
+      assert(!markRes.isError, "annotate_scene failed");
+
+      // 1. target_mark pick auto-builds safe hover/approach/grasp/retract waypoints with gripper flags
+      const pickRes = await mcp.callTool("propose_motion", {
+        workspaceDir: tmpWorkspace,
+        target_mark: "red_block",
+        action: "pick",
+        approach_m: 0.05,
+      });
+      assert(!pickRes.isError, "propose_motion(target_mark) returned isError");
+      const pickSc = pickRes.structuredContent;
+      assert.equal(pickSc.targetMark?.label, "red_block", "Expected targetMark.label === red_block");
+      assert.equal(pickSc.targetMark?.action, "pick", "Expected targetMark.action === pick");
+      assert(pickSc.startArmLinks3D?.points?.length === 5 && pickSc.targetArmLinks3D?.points?.length === 5, "Expected 5-point start/target armLinks3D");
+      assert(Array.isArray(pickSc.segments) && pickSc.segments.length >= 2, "Pick action must generate multi-step waypoints");
+      assert(
+        pickSc.segments.some((s) => s.gripper_open === true) && pickSc.segments.some((s) => s.gripper_close === true),
+        "Pick waypoints must include gripper_open and gripper_close flags",
+      );
+
+      // 2. relative_m nudge from current TCP
+      const relRes = await mcp.callTool("propose_motion", {
+        workspaceDir: tmpWorkspace,
+        relative_m: [0.02, 0.01, 0.01],
+      });
+      assert(!relRes.isError, "propose_motion(relative_m) returned isError");
+      assert.equal(
+        relRes.structuredContent.approved,
+        true,
+        `Safe relative_m nudge must be approved (got verdict=${relRes.structuredContent.verdict}, denyCodes=${JSON.stringify(relRes.structuredContent.denyCodes)}, stages=${JSON.stringify(relRes.structuredContent.stages?.filter((s) => !s.passed))})`,
+      );
+      assert(/^[0-9a-f]{64}$/.test(relRes.structuredContent.planHash), "relative_m must return 64-hex planHash");
+
+      // 3. joints_deg + gripper_pct inside safe physical stops -> ALLOW
+      const jAllowRes = await mcp.callTool("propose_motion", {
+        workspaceDir: tmpWorkspace,
+        joints_deg: { shoulder_pan: 10, shoulder_lift: -15, elbow_flex: 35, wrist_flex: -10, wrist_roll: 0 },
+        gripper_pct: 65,
+      });
+      assert(!jAllowRes.isError, "propose_motion(joints_deg) returned isError");
+      assert.equal(jAllowRes.structuredContent.approved, true, "Safe joints_deg must be approved");
+      assert.equal(jAllowRes.structuredContent.targetGripperPct, 65, "Expected targetGripperPct === 65");
+      assert.equal(jAllowRes.structuredContent.allWithinSafeLimits, true, "Expected allWithinSafeLimits === true");
+
+      // 4. joint_deltas_deg + gripper_pct
+      const jDeltaRes = await mcp.callTool("propose_motion", {
+        workspaceDir: tmpWorkspace,
+        joint_deltas_deg: { shoulder_pan: 5 },
+        gripper_pct: 70,
+      });
+      assert(!jDeltaRes.isError && jDeltaRes.structuredContent.approved === true, "Safe joint_deltas_deg must be approved");
+
+      // 5. gripper_pct standalone
+      const gripOnlyRes = await mcp.callTool("propose_motion", {
+        workspaceDir: tmpWorkspace,
+        gripper_pct: 80,
+      });
+      assert(!gripOnlyRes.isError && gripOnlyRes.structuredContent.approved === true, "gripper_pct standalone must be approved");
+      assert.equal(gripOnlyRes.structuredContent.targetGripperPct, 80, "Expected targetGripperPct === 80");
+
+      // 6. joints_deg breaching SO-ARM101 wrist_flex +23.5 deg physical stop MUST fail closed
+      const jDenyRes = await mcp.callTool("propose_motion", {
+        workspaceDir: tmpWorkspace,
+        joints_deg: { wrist_flex: 45 },
+      });
+      assert(!jDenyRes.isError, "propose_motion physical stop breach should return structured DENY");
+      assert.equal(jDenyRes.structuredContent.approved, false, "Out-of-stop wrist_flex MUST be denied");
+      assert.equal(jDenyRes.structuredContent.verdict, "DENY");
+      assert(
+        jDenyRes.structuredContent.denyCodes.includes("JOINT_LIMIT_VIOLATION"),
+        `Expected JOINT_LIMIT_VIOLATION, got [${jDenyRes.structuredContent.denyCodes.join(", ")}]`,
+      );
+
+      return `target_mark(pick=${pickSc.segments.length} steps), relative_m, joints_deg, joint_deltas_deg, gripper_pct & wrist_flex DENY verified`;
+    });
+
+    await check("e2e", "app_preview_joints (zero actuation) & app_export_sim_handoff (Real-to-Sim JSON, 0 private keys)", async () => {
+      // 1. Interactive 3D target drag IK + live_propose planHash on a reachable SO-ARM101 tabletop point
+      const prevDrag = (await mcp.callTool("app_preview_joints", {
+        workspaceDir: tmpWorkspace,
+        target_m: [0.32, 0.0, 0.08],
+        gripper_pct: 55,
+        live_propose: true,
+      })).structuredContent;
+      assert.equal(prevDrag.ok, true);
+      assert.equal(prevDrag.actuated, false, "app_preview_joints must ALWAYS report actuated === false");
+      assert(prevDrag.armLinks3D?.points?.length === 5, "Expected 5-point armLinks3D");
+      assert(prevDrag.ikSolution && prevDrag.ikSolution.positionError_m < 0.002, `Expected valid ikSolution, got ${JSON.stringify(prevDrag.ikSolution)}`);
+      assert(Number.isFinite(prevDrag.clearance_m), "Expected finite clearance_m");
+      assert(/^[0-9a-f]{64}$/.test(prevDrag.planHash), "Expected 64-hex planHash on live_propose=true");
+      assert.equal(prevDrag.proposed, true, "Expected proposed === true when live_propose=true");
+
+      // 2. Joint-stop violation inside app_preview_joints -> DENY
+      const prevBad = (await mcp.callTool("app_preview_joints", {
+        workspaceDir: tmpWorkspace,
+        joints_deg: { wrist_flex: 42 },
+      })).structuredContent;
+      assert.equal(prevBad.actuated, false);
+      assert.equal(prevBad.approved, false, "app_preview_joints must deny wrist_flex=42");
+      assert.equal(prevBad.allWithinSafeLimits, false);
+      assert(prevBad.denyCodes.includes("JOINT_LIMIT_VIOLATION"), "Expected JOINT_LIMIT_VIOLATION on bad wrist_flex");
+
+      // 3. Export Real-to-Sim handoff JSON
+      const expRes = await mcp.callTool("app_export_sim_handoff", {
+        workspaceDir: tmpWorkspace,
+        includeSceneMarks: true,
+      });
+      assert(!expRes.isError, "app_export_sim_handoff returned isError");
+      const exp = expRes.structuredContent;
+      assert.equal(exp.ok, true);
+      assert.equal(exp.schema, "graft.sim_handoff/0.1");
+      assert(fs.existsSync(exp.handoffPath), `Missing exported sim_handoff.json at ${exp.handoffPath}`);
+      const rawText = fs.readFileSync(exp.handoffPath, "utf8");
+      assert(!rawText.includes("BEGIN PRIVATE KEY"), "sim_handoff.json must NEVER leak private keys");
+      const doc = JSON.parse(rawText);
+      assert.equal(doc.safetyBoundary?.softwarePlSilCredit, 0, "Expected 0 PL/SIL in sim_handoff.json");
+      assert.equal(doc.safetyBoundary?.iso13850EstopRequired, true, "Expected ISO 13850 flag in sim_handoff.json");
+      assert(doc.envelope?.workspace && Array.isArray(doc.envelope?.keepOuts), "Expected signed envelope in sim_handoff.json");
+      assert(doc.currentPose?.armLinks3D?.points?.length === 5, "Expected armLinks3D in sim_handoff.json");
+      assert(doc.sceneMarks?.marks?.some((m) => m.label === "red_block"), "Expected red_block mark in sim_handoff.json");
+      assert.equal(exp.roboticsEcosystem?.simHandoff?.present, true, "Expected roboticsEcosystem.simHandoff.present === true");
+
+      return `app_preview_joints(actuated=false, ikErr=${prevDrag.ikSolution.positionErrorMm}mm), sim_handoff.json verified (0 private keys)`;
+    });
+
+    await check("e2e", "Standardized mount geometry (z_min < 0), surgical RCAN v=2 bounds patching & deny-code recovery registry", async () => {
+      const { deriveMountGeometry, resolveDenyRecovery, generateEd25519Keypair } = await import(
+        path.join(PLUGIN_ROOT, "scripts", "geometry-kernel.mjs")
+      );
+      const {
+        patchExistingRobotMdBounds,
+        signRobotMdContentV2,
+        verifyRobotMdSignature,
+        scaffoldCell,
+      } = await import(path.join(PLUGIN_ROOT, "scripts", "cell-scaffolder.mjs"));
+
+      // 1. Mount geometry derivation (flat tabletop vs elevated wheeled chassis)
+      const mFlat = deriveMountGeometry({ min_m: [-0.2, -0.3, 0], max_m: [0.34, 0.3, 0.25] }, []);
+      assert.equal(mFlat.elevated, false);
+      assert.equal(mFlat.floorZ_m, 0);
+
+      const mChassis = deriveMountGeometry({ min_m: [-0.2, -0.34, -0.25], max_m: [0.34, 0.34, 0.25] }, []);
+      assert.equal(mChassis.elevated, true);
+      assert.equal(mChassis.floorZ_m, -0.25);
+      assert.equal(mChassis.elevationMm, 250);
+      assert(mChassis.deckBox && mChassis.deckBox.min_m[2] === -0.25 && mChassis.deckBox.max_m[2] === 0, "Expected chassis deckBox from floorZ to 0");
+
+      // 2. Elevated scaffoldCell(mountHeightMm: 180, addChassisKeepOut: true)
+      const tmpElevated = path.join(tmpRoot, "elevated-cell");
+      scaffoldCell({
+        workspaceDir: tmpElevated,
+        preset: "so-arm101",
+        cellName: "elevated-qa",
+        mountHeightMm: 180,
+        addChassisKeepOut: true,
+      });
+      const elevEnv = JSON.parse(fs.readFileSync(path.join(tmpElevated, "envelope.json"), "utf8"));
+      assert.equal(elevEnv.workspace.min_m[2], -0.18, "Expected elevated scaffold z_min = -0.18");
+      assert(elevEnv.keep_outs.some((k) => k.id === "chassis_deck"), "Expected chassis_deck keep-out");
+
+      // 3. Surgical RCAN v=2 ROBOT.md bounds patch preserves custom fields & verifies Ed25519 v=2
+      const kp = generateEd25519Keypair();
+      const rcanBody = [
+        "---",
+        "rcan_version: '3.0'",
+        "physics:",
+        "  kinematics:",
+        "    - id: shoulder_pan",
+        "      zero_pose_steps: 1970",
+        "  workspace:",
+        "    bounds_mm:",
+        "      x:",
+        "        - -200",
+        "        - 340",
+        "      y:",
+        "        - -340",
+        "        - 340",
+        "      z:",
+        "        - 0",
+        "        - 250",
+        "---",
+        "# Custom RCAN Rig",
+        "Preserved camera intrinsics and prose.",
+      ].join("\n");
+      const rcanV2 = signRobotMdContentV2(rcanBody, kp.privateKeyPem, "qa-rcan-2026");
+      const vBefore = verifyRobotMdSignature(rcanV2, kp.publicKeyPem);
+      assert.equal(vBefore.valid, true, "Initial v=2 signature must verify");
+      assert.equal(vBefore.version, 2, "Expected v=2 signature version");
+
+      const patchedBody = patchExistingRobotMdBounds(rcanV2, {
+        min_m: [-0.2, -0.34, -0.25],
+        max_m: [0.34, 0.34, 0.25],
+      });
+      assert(patchedBody && patchedBody.includes("- -250") && patchedBody.includes("zero_pose_steps: 1970"), "Surgical patch must update z_min and preserve zero_pose_steps");
+      const rcanResigned = signRobotMdContentV2(patchedBody, kp.privateKeyPem, "qa-rcan-2026");
+      const vAfter = verifyRobotMdSignature(rcanResigned, kp.publicKeyPem);
+      assert.equal(vAfter.valid, true, "Re-signed v=2 RCAN manifest must verify");
+      assert.equal(vAfter.kid, "qa-rcan-2026");
+
+      // 4. Standardized deny-code recovery routing
+      const recHold = resolveDenyRecovery(["SOFTWARE_ESTOP_LATCHED"]);
+      assert.equal(recHold.code, "SOFTWARE_ESTOP_LATCHED");
+      assert.equal(recHold.primaryAction.id, "release_hold");
+      assert(!recHold.chatPrompt.toLowerCase().includes("workspace boundary"), "SW HOLD recovery must NEVER blame workspace boundary");
+
+      const recDrift = resolveDenyRecovery("actuator zero/pose drift 1.0 rad");
+      assert.equal(recDrift.code, "HARDWARE_DRIFT");
+      assert.equal(recDrift.primaryAction.id, "rebaseline_l0");
+
+      const recBounds = resolveDenyRecovery(["WORKSPACE_BOUNDS_VIOLATION"]);
+      assert.equal(recBounds.code, "WORKSPACE_BOUNDS_VIOLATION");
+      assert.equal(recBounds.primaryAction.id, "replan_bounds");
+
+      return `mount(z=-0.25m, deckBox OK), elevated scaffold(-180mm + chassis_deck), surgical v=2 RCAN re-sign & 3 deny recoveries verified`;
+    });
+
     /* ==================== 4. HOOKS SUBPROCESS TESTS ==================== */
     console.log("\n4. Hooks Subprocess Verification (session-preflight.mjs & safety-gate.mjs)");
 
@@ -1158,7 +1496,10 @@ async function main() {
       const msgCell = outCell.injectSteps[0]?.systemMessage?.systemMessage || "";
       assert(msgCell.includes("ROBOT.md") && msgCell.includes("signed"), `Expected signed ROBOT.md detection, got: ${msgCell}`);
       assert(msgCell.includes("gate.yaml") && msgCell.includes("envelope.json"), "Expected gate.yaml & envelope.json detection");
-      return `valid injectSteps JSON; detected signed ROBOT.md + gate.yaml + envelope.json`;
+      assert(msgCell.includes("sim_handoff.json"), "Expected passive detection of .robot-gate/sim_handoff.json");
+      assert(msgCell.includes("read-only, strictly opt-in"), "Expected passive read-only opt-in ecosystem notice");
+      assert(!msgCell.includes("\u2014"), "session-preflight output must contain zero em-dashes");
+      return `valid injectSteps JSON; detected signed ROBOT.md + gate.yaml + envelope.json + sim_handoff.json + opt-in ecosystem`;
     });
 
     await check("hooks", "safety-gate.mjs denies direct ROS actuation & unsigned ROBOT.md shell write", () => {
@@ -1293,17 +1634,18 @@ async function main() {
         });
       });
 
-      const cellSrv = http.createServer(async (req, res) => {
+        let highResistanceMode = false;
+        const cellSrv = http.createServer(async (req, res) => {
         const urlPath = (req.url || "").split("?")[0];
         hits.push(`cell:${req.method}:${urlPath}`);
         if (urlPath === "/v1/health") {
           res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ ok: true, version: "0.5.1", mode: "live", estop_latched: false }));
+          res.end(JSON.stringify({ ok: true, version: "0.5.3", mode: "live", estop_latched: false }));
           return;
         }
         if (urlPath === "/v1/bob/status") {
           res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ armed: false, gripper_pct: 50 }));
+          res.end(JSON.stringify({ armed: false, gripper_pct: highResistanceMode ? 22 : 50 }));
           return;
         }
         if (urlPath === "/v1/camera/status") {
@@ -1325,12 +1667,26 @@ async function main() {
           res.end(JSON.stringify({
             servos: [
               { id: 1, name: "shoulder_pan", deg: 3.5, temp_c: 39, voltage_v: 12.2, load_ratio: 0.08, online: true },
-              { id: 2, name: "shoulder_lift", deg: -22.0, temp_c: 44, voltage_v: 12.1, load_ratio: 0.14, online: true },
+              { id: 2, name: "shoulder_lift", deg: -22.0, temp_c: 44, voltage_v: 12.1, load_ratio: highResistanceMode ? 0.44 : 0.14, following_error_deg: highResistanceMode ? 9.5 : 0.4, online: true },
               { id: 3, name: "elbow_flex", deg: 34.0, temp_c: 41, voltage_v: 12.1, load_ratio: 0.11, online: true },
               { id: 4, name: "wrist_flex", deg: -8.0, temp_c: 36, voltage_v: 12.2, load_ratio: 0.06, online: true },
               { id: 5, name: "wrist_roll", deg: 1.0, temp_c: 34, voltage_v: 12.2, load_ratio: 0.04, online: true },
-              { id: 6, name: "gripper", deg: 50.0, temp_c: 35, voltage_v: 12.2, load_ratio: 0.05, online: true },
+              { id: 6, name: "gripper", deg: highResistanceMode ? 22.0 : 50.0, temp_c: 35, voltage_v: 12.2, load_ratio: highResistanceMode ? 0.28 : 0.05, online: true },
             ],
+            ...(highResistanceMode
+              ? {
+                  contact_resistance: {
+                    connected: true,
+                    max_load_pct: 44.0,
+                    max_load_joint: "shoulder_lift",
+                    resistance_detected: true,
+                    resistance_joints: ["shoulder_lift"],
+                    gripper_object_detected: true,
+                    is_hardware_estop: false,
+                    safety_notice: "0 PL/SIL software contact sensing only; never replaces hardwired ISO 13850 E-stop.",
+                  },
+                }
+              : {}),
           }));
           return;
         }
@@ -1346,10 +1702,32 @@ async function main() {
         res.end(JSON.stringify({ ok: true, service: "robot-md-gateway" }));
       });
 
+      const depthSrv = http.createServer((req, res) => {
+        const urlPath = (req.url || "").split("?")[0];
+        hits.push(`depth:${req.method}:${urlPath}`);
+        if (urlPath === "/health") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, device: "mock-overhead" }));
+          return;
+        }
+        if (urlPath === "/frame.jpg") {
+          res.writeHead(200, {
+            "Content-Type": "image/jpeg",
+            "X-Camera-Device": "Mock Overhead (:8787)",
+          });
+          res.end(fakeJpeg);
+          return;
+        }
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false }));
+      });
+
       await new Promise((r) => cellSrv.listen(0, "127.0.0.1", r));
       await new Promise((r) => gwSrv.listen(0, "127.0.0.1", r));
+      await new Promise((r) => depthSrv.listen(0, "127.0.0.1", r));
       const cellPort = cellSrv.address().port;
       const gwPort = gwSrv.address().port;
+      const depthPort = depthSrv.address().port;
 
       const liveMcp = new McpStdioClient({
         cwd: tmpWorkspace,
@@ -1358,8 +1736,7 @@ async function main() {
           GRAFT_WORKSPACE_DIR: tmpWorkspace,
           GRAFT_CELL_URL: `http://127.0.0.1:${cellPort}`,
           GRAFT_GATEWAY_URL: `http://127.0.0.1:${gwPort}`,
-          // Keep runs hermetic: never pick up a real OAK-D depth sidecar on :8787.
-          GRAFT_DEPTH_URL: "http://127.0.0.1:18787",
+          GRAFT_DEPTH_URL: `http://127.0.0.1:${depthPort}`,
         },
       });
 
@@ -1379,15 +1756,40 @@ async function main() {
         assert.equal(st.bridge.reachable, true, "bridge.reachable must be true");
         assert.equal(st.bridge.gatewayReachable, true, "bridge.gatewayReachable must be true");
         assert.equal(st.joints[0].tempC, 39, `Expected live servo tempC=39, got ${st.joints[0].tempC}`);
+        assert.equal(st.servoTelemetry?.connected, true, "Expected servoTelemetry.connected === true");
+        assert.equal(st.servoTelemetry?.maxLoadJoint, "shoulder_lift", "Expected shoulder_lift as maxLoadJoint");
+        assert.equal(st.servoTelemetry?.contactResistanceDetected, false, "Low-load baseline must report contactResistanceDetected === false");
+        assert(String(st.servoTelemetry?.safetyNotice || "").includes("0 PL/SIL"), "servoTelemetry.safetyNotice must state 0 PL/SIL");
+        assert(String(st.servoTelemetry?.safetyNotice || "").includes("ISO 13850"), "servoTelemetry.safetyNotice must state ISO 13850");
+        assert.equal(typeof st.joints[1].loadPct, "number", "state.joints[1] must expose numeric loadPct");
+        assert.equal(st.joints[1].resistanceDetected, false, "state.joints[1] baseline resistanceDetected must be false");
 
-        // Camera frame proxied as CSP-safe JPEG base64 data URI
-        const camRes = await liveMcp.callTool("app_get_camera_frame", {});
+        // Flip mock servos into elevated contact-resistance + gripper-object state and verify both get_cell_status and get_scene_marks
+        highResistanceMode = true;
+        const resistStatus = (await liveMcp.callTool("get_cell_status", { workspaceDir: tmpWorkspace })).structuredContent;
+        assert.equal(resistStatus.servoTelemetry?.contactResistanceDetected, true, "High load must flag servoTelemetry.contactResistanceDetected === true");
+        assert(resistStatus.servoTelemetry?.maxLoadPct >= 40, `Expected maxLoadPct >= 40, got ${resistStatus.servoTelemetry?.maxLoadPct}`);
+        assert(resistStatus.servoTelemetry?.contactResistanceJoints?.includes("shoulder_lift"), "Expected shoulder_lift in contactResistanceJoints");
+        assert.equal(resistStatus.servoTelemetry?.gripperObjectDetected, true, "Expected gripperObjectDetected === true on loaded closed gripper");
+        assert.equal(resistStatus.joints[1].resistanceDetected, true, "state.joints[1] must flag resistanceDetected === true under load");
+        const resistScene = (await liveMcp.callTool("get_scene_marks", { workspaceDir: tmpWorkspace, includeServos: true })).structuredContent;
+        assert.equal(resistScene.liveServos?.contactResistanceDetected, true, "get_scene_marks(includeServos=true) must surface contactResistanceDetected === true");
+        assert(String(resistScene.liveServos?.safetyNotice || "").includes("0 PL/SIL"), "get_scene_marks liveServos.safetyNotice must state 0 PL/SIL");
+        highResistanceMode = false;
+
+        // Camera frames proxied as CSP-safe JPEG base64 data URIs (wrist :8785 & overhead :8787)
+        const camRes = await liveMcp.callTool("app_get_camera_frame", { source: "wrist" });
         const cam = camRes.structuredContent;
-        assert.equal(cam.connected, true, "Camera must report connected=true");
-        assert.equal(cam.source, "live_camera", "Camera source must be live_camera");
-        assert(cam.dataUri.startsWith("data:image/jpeg;base64,"), "Camera dataUri must be JPEG base64");
+        assert.equal(cam.connected, true, "Wrist camera must report connected=true");
+        assert.equal(cam.source, "live_camera", "Wrist camera source must be live_camera");
+        assert(cam.dataUri.startsWith("data:image/jpeg;base64,"), "Wrist camera dataUri must be JPEG base64");
 
-        // Promote to L1 -> Arm -> Move Bob Pose -> Command Gripper -> Hold
+        const overRes = await liveMcp.callTool("app_get_camera_frame", { source: "overhead" });
+        const overCam = overRes.structuredContent;
+        assert.equal(overCam.connected, true, "Overhead camera must report connected=true");
+        assert(overCam.dataUri.startsWith("data:image/jpeg;base64,"), "Overhead camera dataUri must be JPEG base64");
+
+        // Promote to L1 -> Arm -> Verify app_preview_joints NEVER actuates even when ARMED -> Move Bob Pose -> Command Gripper -> Hold
         const pRes = await liveMcp.callTool("app_set_trust_tier", {
           workspaceDir: tmpWorkspace,
           level: 1,
@@ -1402,6 +1804,21 @@ async function main() {
           estopVerified: true,
         });
         assert(!armRes.isError && armRes.structuredContent.armed === true, "app_arm_hardware(true) failed");
+
+        const hitsBeforePreview = hits.length;
+        const armedPreview = await liveMcp.callTool("app_preview_joints", {
+          workspaceDir: tmpWorkspace,
+          joints_deg: { shoulder_pan: 10, shoulder_lift: -20, elbow_flex: 35, wrist_flex: -10, wrist_roll: 0 },
+          gripper_pct: 45,
+        });
+        assert(!armedPreview.isError && armedPreview.structuredContent.actuated === false, "app_preview_joints must return actuated=false");
+        const hitsDuringPreview = hits.slice(hitsBeforePreview);
+        for (const h of hitsDuringPreview) {
+          assert(
+            !h.includes("/v1/bob/move") && !h.includes("/v1/gripper/command") && !h.includes("/v1/plan/execute"),
+            `app_preview_joints MUST NEVER actuate live hardware, saw HTTP call: ${h}`,
+          );
+        }
 
         const poseRes = await liveMcp.callTool("app_bob_move_pose", {
           workspaceDir: tmpWorkspace,
@@ -1426,11 +1843,32 @@ async function main() {
         });
         assert(!holdRes.isError && holdRes.structuredContent.armed === false, "software_hold must disarm hardware");
 
+        // Zero-shell MCP vision + live servos capture via get_scene_marks
+        const visRes = await liveMcp.callTool("get_scene_marks", {
+          workspaceDir: tmpWorkspace,
+          captureCamera: "both",
+          includeServos: true,
+        });
+        assert(!visRes.isError, "get_scene_marks(captureCamera=both, includeServos=true) failed");
+        const imgBlocks = (visRes.content || []).filter((c) => c.type === "image");
+        assert(imgBlocks.length >= 2, `Expected >= 2 inline MCP image blocks (wrist + overhead), got ${imgBlocks.length}`);
+        assert.equal(visRes.structuredContent.liveServos?.connected, true, "Expected liveServos.connected === true");
+
+        // Denied proposal under SW HOLD must carry accurate SOFTWARE_ESTOP_LATCHED recovery (not workspace boundary)
+        const holdDenyProp = await liveMcp.callTool("propose_motion", {
+          workspaceDir: tmpWorkspace,
+          pose: "ready",
+        });
+        assert.equal(holdDenyProp.structuredContent.approved, false);
+        assert.equal(holdDenyProp.structuredContent.recovery?.code, "SOFTWARE_ESTOP_LATCHED");
+        assert.equal(holdDenyProp.structuredContent.recovery?.primaryAction?.id, "release_hold");
+
         for (const expectedHit of [
           "cell:GET:/v1/health",
           "gw:GET:/healthz",
           "cell:GET:/v1/servos/read",
           "cell:GET:/v1/camera/frame.jpg",
+          "depth:GET:/frame.jpg",
           "cell:POST:/v1/trust/promote",
           "cell:POST:/v1/arm",
           "cell:POST:/v1/bob/move",
@@ -1439,11 +1877,222 @@ async function main() {
         ]) {
           assert(hits.includes(expectedHit), `Expected live HTTP call '${expectedHit}', saw [${hits.join(", ")}]`);
         }
-        return `all 9 live HTTP endpoints verified (servos, JPEG->base64, /healthz, arm, bob/move, gripper, hold)`;
+        return `all 10 live HTTP endpoints + zero-shell dual MCP vision/servos + SW HOLD recovery verified`;
       } finally {
         await liveMcp.close();
         await new Promise((r) => cellSrv.close(r));
         await new Promise((r) => gwSrv.close(r));
+        await new Promise((r) => depthSrv.close(r));
+      }
+    });
+
+    await check("mcp", "watch_space: L0 Shadow Intuition fit, semantic blocklist, hand intrusion hold & swept planHash", async () => {
+      const cfg = await mcp.callTool("watch_space", {
+        workspaceDir: tmpWorkspace,
+        action: "configure",
+        enabled: true,
+        mode: "shadow_l0",
+        targetContainer: { label: "open_box", interiorMm: [120, 80, 60], clearanceMarginMm: 8 },
+        gripperMaxWidthMm: 42,
+        useLocalVlm: false,
+      });
+      assert(!cfg.isError && cfg.structuredContent?.ok === true, "watch_space configure failed");
+      assert.equal(cfg.structuredContent.watchSpace.mode, "shadow_l0");
+
+      const fitRes = await mcp.callTool("watch_space", {
+        workspaceDir: tmpWorkspace,
+        action: "simulate",
+        scenario: "fitting_brick",
+      });
+      assert(!fitRes.isError && fitRes.structuredContent?.ok === true, "watch_space simulate fitting_brick failed");
+      const fitWs = fitRes.structuredContent.watchSpace;
+      assert.equal(fitWs.status, "WOULD_ACT", `Expected WOULD_ACT, got ${fitWs.status}`);
+      assert.equal(fitWs.decisions[0]?.verdict, "SHADOW_WOULD_ACT");
+      assert.equal(fitWs.decisions[0]?.gateApproved, true);
+      assert(/^[0-9a-f]{64}$/.test(fitWs.lastPlan?.planHash || ""), "Expected 64-hex swept planHash on fitting_brick");
+      const rev1 = fitWs.sceneRevision;
+      assert(rev1 >= 1, `Expected sceneRevision >= 1, got ${rev1}`);
+
+      const bigRes = await mcp.callTool("watch_space", {
+        workspaceDir: tmpWorkspace,
+        action: "simulate",
+        scenario: "oversized_box",
+      });
+      const bigWs = bigRes.structuredContent.watchSpace;
+      assert.equal(bigWs.decisions[0]?.verdict, "SKIP_TOO_BIG_FOR_BOX");
+      assert.equal(bigWs.lastPlan, null, "Oversized item must not produce an actionable plan");
+      assert(bigWs.sceneRevision > rev1, "sceneRevision must increment when object changes");
+
+      const mugRes = await mcp.callTool("watch_space", {
+        workspaceDir: tmpWorkspace,
+        action: "simulate",
+        scenario: "blocked_mug",
+      });
+      assert.equal(mugRes.structuredContent.watchSpace.decisions[0]?.verdict, "SKIP_BLOCKED_CLASS");
+
+      const handRes = await mcp.callTool("watch_space", {
+        workspaceDir: tmpWorkspace,
+        action: "simulate",
+        scenario: "hand_intrusion",
+      });
+      const handWs = handRes.structuredContent.watchSpace;
+      assert.equal(handWs.status, "HOLD_HAND_INTRUSION");
+      assert.equal(handWs.handIntrusion, true);
+      assert.equal(handWs.lastPlan, null, "Hand intrusion must fail-closed clear lastPlan");
+
+      const clearRes = await mcp.callTool("watch_space", {
+        workspaceDir: tmpWorkspace,
+        action: "simulate",
+        scenario: "clear",
+      });
+      assert.equal(clearRes.structuredContent.watchSpace.status, "IDLE");
+      assert.equal(clearRes.structuredContent.watchSpace.trackedObjects.length, 0);
+
+      // Strict SIM vs LIVE isolation: a live tick must NOT bleed leftover sim_drop items
+      await mcp.callTool("watch_space", {
+        workspaceDir: tmpWorkspace,
+        action: "simulate",
+        scenario: "fitting_brick",
+      });
+      const liveIsoRes = await mcp.callTool("watch_space", {
+        workspaceDir: tmpWorkspace,
+        action: "tick",
+        useLiveCamera: true,
+      });
+      const liveItems = liveIsoRes.structuredContent.watchSpace.trackedObjects || [];
+      assert(!liveItems.some((o) => o.source === "sim_drop"), "Live tick must never leak sim_drop items into trackedObjects");
+
+      // Self-arm occlusion + far-field zone filtering on oakd_detect items
+      const st = await mcp.callTool("get_cell_status", { workspaceDir: tmpWorkspace });
+      assert(st.structuredContent?.watchSpace?.schema === "graft.watch_space/0.1", "get_cell_status must surface watchSpace state");
+      const tcpArm = st.structuredContent?.kinematics?.armLinks3D?.joints?.tcp || st.structuredContent?.tcp_m || [0.18, 0.1, 0.18];
+      const occRes = await mcp.callTool("watch_space", {
+        workspaceDir: tmpWorkspace,
+        action: "tick",
+        observedObjects: [
+          { id: "det-arm", label: "blue object", source: "oakd_detect", zone: "bench", xyz_m: tcpArm, size_m: [0.04, 0.03] },
+          { id: "det-far", label: "dark box", source: "oakd_detect", zone: "far", median_m: 0.92, xyz_m: [0.12, 0.0, 0.06], size_m: [0.05, 0.05] },
+        ],
+      });
+      const occVerdicts = (occRes.structuredContent.watchSpace.decisions || []).map((d) => d.verdict);
+      assert(occVerdicts.includes("SKIP_SELF_ARM_OCCLUSION"), `Expected SKIP_SELF_ARM_OCCLUSION, got [${occVerdicts.join(", ")}]`);
+      assert(occVerdicts.includes("SKIP_OUT_OF_BENCH_ZONE"), `Expected SKIP_OUT_OF_BENCH_ZONE, got [${occVerdicts.join(", ")}]`);
+
+      return `fitting_brick=SHADOW_WOULD_ACT (+${fitWs.decisions[0].minMarginMm}mm), oversized=SKIP_TOO_BIG_FOR_BOX, mug=SKIP_BLOCKED_CLASS, hand=HOLD_HAND_INTRUSION, SIM/LIVE isolated, self-arm+far filtered`;
+    });
+
+    await check("bridge", "iPhone Pro LiDAR Side Sensor Bridge (:8788): RGB-D ingest, depth PNG, 3D vertical gap & MCP capture", async () => {
+      const { createLidarSensorBridge } = await import(path.join(PLUGIN_ROOT, "scripts/lidar-sensor-bridge.mjs"));
+      const lidarToken = "qa-lidar-token-0123456789";
+      const lidarSrv = createLidarSensorBridge({ host: "127.0.0.1", port: 0, httpsPort: null, token: lidarToken });
+      const info = await lidarSrv.start();
+      const lidarBase = `http://127.0.0.1:${info.port}`;
+      const lidarMcp = new McpStdioClient({
+        cwd: tmpWorkspace,
+        env: {
+          GRAFT_DATA_DIR: path.join(tmpRoot, "lidar-data"),
+          GRAFT_WORKSPACE_DIR: tmpWorkspace,
+          GRAFT_LIDAR_URL: lidarBase,
+          GRAFT_CELL_URL: "http://127.0.0.1:19999",
+          GRAFT_GATEWAY_URL: "http://127.0.0.1:19998",
+          GRAFT_DEPTH_URL: "http://127.0.0.1:19997",
+        },
+      });
+      try {
+        await lidarMcp.request("initialize", {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "graft-lidar-qa", version: "1.0.0" },
+        });
+        const fakeJpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(128, 0x33), Buffer.from([0xff, 0xd9])]);
+        const dw = 64;
+        const dh = 48;
+        const dBuf = Buffer.alloc(dw * dh * 2);
+        for (let i = 0; i < dw * dh; i += 1) dBuf.writeUInt16LE(500, i * 2);
+
+        const ing = await fetch(`${lidarBase}/v1/ingest/rgbd`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Graft-Sensor-Token": lidarToken },
+          body: JSON.stringify({
+            rgbBase64: fakeJpg.toString("base64"),
+            rgbWidth: 640,
+            rgbHeight: 480,
+            depthMmBase64: dBuf.toString("base64"),
+            depthWidth: dw,
+            depthHeight: dh,
+            intrinsics: [500, 500, 320, 240],
+            cameraPose4x4: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+            deviceName: "iPhone Pro QA LiDAR",
+            hasLidar: true,
+          }),
+        }).then((r) => r.json());
+        assert.equal(ing.ok, true, "LiDAR RGB-D ingest failed");
+        assert.equal(ing.hasLidar, true, "Expected hasLidar === true");
+
+        const sideRes = await lidarMcp.callTool("get_scene_marks", {
+          workspaceDir: tmpWorkspace,
+          captureCamera: "side",
+          includeSideDepth: true,
+          measureSideGap: { a: [0.5, 0.48], b: [0.5, 0.52] },
+        });
+        assert(!sideRes.isError, "get_scene_marks(captureCamera=side) failed");
+        const imgs = (sideRes.content || []).filter((c) => c.type === "image");
+        assert.equal(imgs.length, 2, `Expected 2 inline images (side RGB + LiDAR depth PNG), got ${imgs.length}`);
+        const gap = sideRes.structuredContent?.sideGapMeasurement;
+        assert(gap?.ok && Math.abs(gap.vertical_gap_mm - 19.2) <= 0.5, `Expected vertical_gap_mm ~19.2, got ${JSON.stringify(gap)}`);
+
+        const pipRes = await lidarMcp.callTool("app_get_camera_frame", {
+          workspaceDir: tmpWorkspace,
+          source: "side",
+        });
+        assert(!pipRes.isError && pipRes.structuredContent?.connected === true && pipRes.structuredContent?.hasLidar === true, "app_get_camera_frame(source=side) failed");
+        assert.equal(pipRes.structuredContent?.sourceTag, "[LiDAR]", "Expected app_get_camera_frame(source=side) sourceTag === '[LiDAR]'");
+        assert(pipRes.structuredContent?.availableCameras?.some((c) => c.id === "side" && c.hasLidar === true), "availableCameras must list side iPhone LiDAR entry");
+        assert.equal(pipRes.structuredContent?.iphoneParticipant?.schema, "graft.lidar_sensor/0.1", "app_get_camera_frame must expose iphoneParticipant");
+
+        // Verify iPhone active participant across get_cell_status, app_get_state, watch_space, and app_scene_marks
+        const ipStatus = (await lidarMcp.callTool("get_cell_status", { workspaceDir: tmpWorkspace })).structuredContent;
+        const ipAppState = (await lidarMcp.callTool("app_get_state", { workspaceDir: tmpWorkspace })).structuredContent;
+        for (const [lbl, payload] of [["get_cell_status", ipStatus], ["app_get_state", ipAppState]]) {
+          const ip = payload?.iphoneParticipant;
+          assert(ip && ip.schema === "graft.lidar_sensor/0.1", `${lbl} missing iphoneParticipant schema`);
+          assert.equal(ip.active, true, `${lbl} iphoneParticipant.active must be true`);
+          assert.equal(ip.connected, true, `${lbl} iphoneParticipant.connected must be true`);
+          assert.equal(ip.hasLidar, true, `${lbl} iphoneParticipant.hasLidar must be true`);
+          assert.equal(ip.mode, "lidar", `${lbl} iphoneParticipant.mode must be 'lidar'`);
+          assert.equal(ip.sourceTag, "[LiDAR]", `${lbl} iphoneParticipant.sourceTag must be '[LiDAR]'`);
+          assert.equal(ip.standStable, true, `${lbl} iphoneParticipant.standStable must be true`);
+          assert(Number.isFinite(ip.centerDepthMm) && ip.centerDepthMm > 0, `${lbl} iphoneParticipant.centerDepthMm must be > 0`);
+          assert(String(ip.safetyNotice || "").includes("0 PL/SIL") && String(ip.safetyNotice || "").includes("ISO 13850"), `${lbl} iphoneParticipant.safetyNotice must include 0 PL/SIL and ISO 13850`);
+          assert.equal(payload?.cameras?.side?.active, true, `${lbl} cameras.side.active must mirror iphoneParticipant`);
+        }
+
+        const wsSide = (await lidarMcp.callTool("watch_space", { workspaceDir: tmpWorkspace, action: "status" })).structuredContent;
+        assert.equal(wsSide?.iphoneParticipant?.active, true, "watch_space top-level iphoneParticipant must be active");
+        assert.equal(wsSide?.watchSpace?.iphoneParticipant?.sourceTag, "[LiDAR]", "watchSpace.iphoneParticipant.sourceTag must be '[LiDAR]'");
+        assert(wsSide?.watchSpace?.activeParticipants?.includes("[LiDAR]"), "watchSpace.activeParticipants must include '[LiDAR]'");
+
+        const appGap = (await lidarMcp.callTool("app_scene_marks", {
+          workspaceDir: tmpWorkspace,
+          action: "measure_side_gap",
+          a: [0.5, 0.48],
+          b: [0.5, 0.52],
+        })).structuredContent;
+        assert(appGap?.ok === true && Math.abs(appGap.vertical_gap_mm - 19.2) <= 0.5, `app_scene_marks measure_side_gap failed: ${JSON.stringify(appGap)}`);
+        assert(String(appGap.safetyNotice || "").includes("0 PL/SIL"), "app_scene_marks measure_side_gap must include 0 PL/SIL safetyNotice");
+
+        const sideMark = (await lidarMcp.callTool("app_scene_marks", {
+          workspaceDir: tmpWorkspace,
+          action: "save",
+          frameSource: "iphone-lidar",
+          mark: { label: "qa_lidar_pt", role: "object", kind: "point", x: 0.5, y: 0.5 },
+        })).structuredContent;
+        assert(sideMark?.ok !== false && Array.isArray(sideMark?.marks) && sideMark.marks.some((m) => m.label === "qa_lidar_pt"), "app_scene_marks save with frameSource=iphone-lidar failed");
+
+        return `RGB-D ingest OK, active iphoneParticipant across status/state/watch_space, app_scene_marks gap=${appGap.vertical_gap_mm}mm & mark OK`;
+      } finally {
+        await lidarMcp.close();
+        await lidarSrv.close();
       }
     });
   } finally {

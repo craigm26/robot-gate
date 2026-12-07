@@ -5,7 +5,7 @@ Key properties:
   - Boots safely in `sim` mode; `POST /v1/arm` refuses (HTTP 412) unless a valid, fresh,
     cryptographically verified `gate_receipt.json` matches the LIVE workspace fingerprint.
   - Every `/v1/invoke` checks ROBOT.md bounds, force, velocity, tool allowlist, and
-    software gateway hold (`estop`) — recording every decision to the SHA-256 audit log
+    software gateway hold (`estop`), recording every decision to the SHA-256 audit log
     BEFORE dispatching.
 """
 
@@ -94,41 +94,53 @@ from .sensor_fabric import (
     SensorFabric,
     propose_robot_md_stanza,
 )
+from .sts3215 import (
+    BOB_JOINT_LIMITS_DEG,
+    BOB_STEP_GUARD,
+    BOB_STS3215_JOINTS,
+    GRIPPER_CLOSE_STEPS,
+    GRIPPER_DEFAULT_SPEED_STEPS_S,
+    GRIPPER_MAX_SPEED_PCT,
+    GRIPPER_MAX_SPEED_STEPS_S,
+    GRIPPER_OPEN_STEPS,
+    GRIPPER_SERVO_ID,
+    GRIPPER_TORQUE_CAP_PCT,
+    GRIPPER_TORQUE_LIMIT_RAW,
+)
 from .telemetry import ActuatorReading, HardwareSnapshot, StaticBaselineProvider
 from .trust import TRUST_POLICIES, TrustLadder, TrustLevel
 
 # ==============================================================================
-# Bob (SO-ARM101) Thread-Safe Feetech STS3215 Servo Bus & Gripper Constants
+# Bob (SO-ARM101) IK Safe Ranges, Named Poses, & Contact-Resistance Constants
+# (Single source of truth for BOB_STS3215_JOINTS / BOB_JOINT_LIMITS_DEG / GRIPPER_*
+#  is imported from .sts3215 above.)
 # ==============================================================================
-BOB_STS3215_JOINTS: tuple[tuple[int, str, int], ...] = (
-    (1, "shoulder_pan", 1970),
-    (2, "shoulder_lift", 2230),
-    (3, "elbow_flex", 2047),
-    (4, "wrist_flex", 2048),
-    (5, "wrist_roll", 2188),
-    (6, "gripper", 1539),
+BOB_JOINT_ZERO_STEPS: dict[str, int] = {jn: z for _, jn, z in BOB_STS3215_JOINTS}
+CONTACT_RESISTANCE_LOAD_THRESHOLD_PCT = 35.0
+CONTACT_RESISTANCE_FOLLOWING_ERR_DEG = 8.0
+GRIPPER_OBJECT_LOAD_THRESHOLD_PCT = 20.0
+GRIPPER_OBJECT_MIN_CLOSED_MARGIN_STEPS = 45
+GRIPPER_OBJECT_CMD_CLOSED_MAX_PCT = 20.0
+CONTACT_RESISTANCE_SAFETY_NOTICE = (
+    "0 PL/SIL software load sensing only; never replaces hardware torque limits, "
+    "mechanical stops, or a hardwired ISO 13850 E-stop."
 )
-GRIPPER_SERVO_ID = 6
-GRIPPER_CLOSE_STEPS = 1200  # 0% open (calibrated closed stop from Bob ROBOT.md)
-GRIPPER_OPEN_STEPS = 1700   # 100% open (calibrated open stop from Bob ROBOT.md)
-GRIPPER_MAX_SPEED_PCT = 30
-GRIPPER_DEFAULT_SPEED_STEPS_S = 300  # ~9% of 3400 steps/s max (strictly <= 30% cap)
-GRIPPER_MAX_SPEED_STEPS_S = 600      # hard ceiling <= 30% speed in L1
-GRIPPER_TORQUE_LIMIT_RAW = 400       # 40% torque cap (out of 1000) to avoid crushing
-GRIPPER_TORQUE_CAP_PCT = 40
 
-# Bob (SO-ARM101) conservative physical joint limits (degrees from calibrated zero_steps)
-BOB_JOINT_LIMITS_DEG: dict[str, tuple[float, float]] = {
-    "shoulder_pan": (-90.0, 90.0),
-    "shoulder_lift": (-75.0, 55.0),
-    "elbow_flex": (-65.0, 85.0),
-    "wrist_flex": (-75.0, 75.0),
-    "wrist_roll": (-170.0, 90.0),  # widened 2026-11-30 to match sts3215.BOB_JOINT_LIMITS_DEG
-    "gripper": (-30.0, 15.0),
+# Bob (SO-ARM101) measured physical IK safe ranges (calibrated on hardware;
+# keeps analytical IK clear of mechanical stops such as wrist_flex ~+26 deg).
+BOB_IK_SAFE_LIMITS_DEG: dict[str, tuple[float, float]] = {
+    "shoulder_pan": (-80.0, 80.0),
+    "shoulder_lift": (-51.0, 70.0),
+    "elbow_flex": (-10.0, 53.0),
+    "wrist_flex": (-53.0, 23.5),
+    "wrist_roll": (-110.0, 85.0),
 }
 
-# Encoder steps kept away from the 0/4095 wrap, per joint (default 512..3584).
-BOB_STEP_GUARD: dict[str, tuple[int, int]] = {"wrist_roll": (256, 3584)}
+# Bob (SO-ARM101) kinematic link lengths (m) from ROBOT.md (d1=60, a1=125, a2=125, a3+roll+tip=120).
+BOB_KIN_D1_M = 0.060
+BOB_KIN_L1_M = 0.125
+BOB_KIN_L2_M = 0.125
+BOB_KIN_L3_M = 0.120
 
 # Safe desk-verified named poses for Bob (SO-ARM101) strictly inside Envelope 0.2 keep-in
 # and well above table_surface_keepout (Z > 0.00 m).
@@ -161,12 +173,12 @@ BOB_NAMED_POSES: dict[str, dict[str, Any]] = {
     },
     "inspect_mat": {
         "label": "Inspect Mat (Camera Down)",
-        "description": "Pitches the USB gripper camera downward over the desk inspection mat.",
+        "description": "Pitches the USB gripper camera downward over the desk inspection mat (+40 deg total pitch within physical stops).",
         "joints_deg": {
             "shoulder_pan": 0.0,
-            "shoulder_lift": -5.0,
-            "elbow_flex": 50.0,
-            "wrist_flex": -45.0,
+            "shoulder_lift": -35.0,
+            "elbow_flex": 52.0,
+            "wrist_flex": 23.0,
             "wrist_roll": 0.0,
         },
         "gripper_pct": 50.0,
@@ -282,6 +294,26 @@ class FeetechSTS3215Bus:
             raise
         return fd
 
+    @staticmethod
+    def _offline_servo_row(sid: int, jname: str, status: str, *, error: str | None = None) -> dict[str, Any]:
+        row: dict[str, Any] = {
+            "id": sid,
+            "name": jname,
+            "online": False,
+            "status": status,
+            "position_steps": 0,
+            "position_rad": 0.0,
+            "voltage_v": 0.0,
+            "temp_c": 0.0,
+            "load_ratio": 0.0,
+            "load_pct": 0.0,
+            "measured_damping": 1.5,
+            "measured_frictionloss": 0.08,
+        }
+        if error is not None:
+            row["error"] = error
+        return row
+
     def _ping_and_read_one(self, fd: int, sid: int, jname: str, zero_steps: int) -> dict[str, Any]:
         assert termios is not None
         termios.tcflush(fd, termios.TCIOFLUSH)
@@ -296,20 +328,7 @@ class FeetechSTS3215Bus:
             and ping_resp[2] == sid
         )
         if not ping_ok:
-            return {
-                "id": sid,
-                "name": jname,
-                "online": False,
-                "status": "OFFLINE",
-                "position_steps": 0,
-                "position_rad": 0.0,
-                "voltage_v": 0.0,
-                "temp_c": 0.0,
-                "load_ratio": 0.0,
-                "load_pct": 0.0,
-                "measured_damping": 1.5,
-                "measured_frictionloss": 0.08,
-            }
+            return self._offline_servo_row(sid, jname, "OFFLINE")
 
         termios.tcflush(fd, termios.TCIOFLUSH)
         r_body = [sid, 0x04, 0x02, 0x38, 0x08]
@@ -340,21 +359,9 @@ class FeetechSTS3215Bus:
             }
 
         # Fail closed: responded to PING but READ_DATA timed out or returned a malformed frame
-        return {
-            "id": sid,
-            "name": jname,
-            "online": False,
-            "status": "FAULT",
-            "position_steps": 0,
-            "position_rad": 0.0,
-            "voltage_v": 0.0,
-            "temp_c": 0.0,
-            "load_ratio": 0.0,
-            "load_pct": 0.0,
-            "measured_damping": 1.5,
-            "measured_frictionloss": 0.08,
-            "error": "READ_DATA timeout or malformed frame after PING",
-        }
+        return self._offline_servo_row(
+            sid, jname, "FAULT", error="READ_DATA timeout or malformed frame after PING"
+        )
 
     def steps_to_gripper_pct(self, steps: int) -> float:
         span = max(1, self.open_steps - self.close_steps)
@@ -710,12 +717,12 @@ class FeetechDirectTelemetryProvider:
 class GripperCameraManager:
     """Single-owner background frame cache for Bob's USB gripper camera (`/dev/video*`).
 
-    - Multiple browser clients read cached JPEG bytes under a lock — NEVER fighting over `/dev/videoX`.
+    - Multiple browser clients read cached JPEG bytes under a lock, NEVER fighting over `/dev/videoX`.
     - Auto-detects connected USB/UVC capture devices on Raspberry Pi 5 (skipping `pispbe` ISP
       and `rpi-hevc-dec` codec nodes).
     - Uses zero-CPU `ffmpeg -c:v copy -f mjpeg pipe:1` (or `cv2.VideoCapture` fallback).
     - Lazy-starts on first request and auto-stops after idle timeout so no stale process lingers.
-    - Always returns a crisp Pillow Warm Workshop status JPEG (HTTP 200) if offline — NEVER 500.
+    - Always returns a crisp Pillow Warm Workshop status JPEG (HTTP 200) if offline, NEVER 500.
     """
 
     def __init__(
@@ -1000,7 +1007,7 @@ class GripperCameraManager:
             except Exception:
                 pass
 
-    def render_placeholder_jpeg(self, subtitle: str = "Gripper Camera Offline — Waiting for /dev/video*") -> bytes:
+    def render_placeholder_jpeg(self, subtitle: str = "Gripper Camera Offline - Waiting for /dev/video*") -> bytes:
         """Render a crisp Warm Workshop status JPEG using Pillow (always valid JPEG, never 500)."""
         from PIL import Image, ImageDraw
 
@@ -1015,7 +1022,7 @@ class GripperCameraManager:
         draw.text((38, 160), subtitle[:72], fill=(24, 23, 21))
         draw.text((38, 192), "Plug USB gripper camera into Pi 5 (/dev/video0) and click Refresh.", fill=(87, 82, 74))
         draw.text((38, 224), f"Timestamp (UTC): {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}", fill=(87, 82, 74))
-        draw.text((38, h - 54), "Deterministic L0 OBSERVE telemetry — zero actuator motion commanded.", fill=(31, 111, 74))
+        draw.text((38, h - 54), "Deterministic L0 OBSERVE telemetry - zero actuator motion commanded.", fill=(31, 111, 74))
         out = io.BytesIO()
         img.save(out, format="JPEG", quality=85)
         return out.getvalue()
@@ -1030,7 +1037,7 @@ class GripperCameraManager:
             connected = bool(self._connected and has_frame and age_s is not None and age_s < 5.0)
             return {
                 "connected": connected,
-                "device": self._device if connected else self._device,
+                "device": self._device,
                 "device_name": self._device_name,
                 "backend": self._backend if connected else "placeholder_pillow",
                 "resolution": [self._resolution[0], self._resolution[1]],
@@ -1530,6 +1537,8 @@ class RobotGateRuntime:
         self.simulated_arm_joints_deg: dict[str, float] = dict(BOB_NAMED_POSES["home"]["joints_deg"])
         self._last_bob_pose: tuple[float, float, float] | None = None
         self.last_arm_move: dict[str, Any] | None = None
+        self._last_commanded_joints_deg: dict[str, float] = {}
+        self._last_commanded_gripper_pct: float | None = None
         self.active_frozen_skill_hash: str | None = None
         self.active_frozen_skill_name: str | None = None
 
@@ -2601,58 +2610,49 @@ class RobotGateRuntime:
             op = operator.strip() or "shop_operator"
             estop_ok = bool(hardware_estop_verified or confirm_hardware_estop)
 
-            if self.estop_latched:
-                msg = (
-                    f"SOFTWARE_HOLD_LATCHED: release Software HOLD ({self.estop_reason or 'hold'}) "
-                    "before promoting Trust Ladder level."
-                )
+            def _deny(
+                http_code: int,
+                msg: str,
+                *,
+                audit_extra: dict[str, Any] | None = None,
+                resp_extra: dict[str, Any] | None = None,
+            ) -> tuple[bool, int, dict[str, Any]]:
                 rec = append_audit_record(
                     audit_path,
                     event="trust.promote",
                     decision="DENY",
-                    details={"robot_id": rid, "operator": op, "reason": msg},
+                    details={"robot_id": rid, "operator": op, **(audit_extra or {}), "reason": msg},
                 )
-                return False, 412, {"error": msg, "audit_hash": rec["hash"]}
+                return False, http_code, {"error": msg, **(resp_extra or {}), "audit_hash": rec["hash"]}
+
+            if self.estop_latched:
+                return _deny(
+                    412,
+                    f"SOFTWARE_HOLD_LATCHED: release Software HOLD ({self.estop_reason or 'hold'}) "
+                    "before promoting Trust Ladder level.",
+                )
 
             if not estop_ok:
-                msg = (
+                return _deny(
+                    412,
                     "HARDWARE_ESTOP_UNVERIFIED: operator must confirm physical hardwired 12V kill switch / "
                     "ISO 13850 shop E-stop reachability (`confirm_hardware_estop=true` or `hardware_estop_verified=true`) "
-                    "before promoting trust level."
+                    "before promoting trust level.",
                 )
-                rec = append_audit_record(
-                    audit_path,
-                    event="trust.promote",
-                    decision="DENY",
-                    details={"robot_id": rid, "operator": op, "reason": msg},
-                )
-                return False, 412, {"error": msg, "audit_hash": rec["hash"]}
 
             cur_rec = self.trust_ladder.get(rid)
             cur_lvl = int(cur_rec.level)
             if cur_lvl >= int(TrustLevel.L3_AUTONOMOUS_FROZEN):
-                msg = f"{rid} is already at max level L3_AUTONOMOUS_FROZEN"
-                rec = append_audit_record(
-                    audit_path,
-                    event="trust.promote",
-                    decision="DENY",
-                    details={"robot_id": rid, "operator": op, "reason": msg},
-                )
-                return False, 409, {"error": msg, "audit_hash": rec["hash"]}
+                return _deny(409, f"{rid} is already at max level L3_AUTONOMOUS_FROZEN")
 
             next_lvl = cur_lvl + 1
             if target_level is not None and int(target_level) != next_lvl:
-                msg = (
+                return _deny(
+                    412,
                     f"TRUST_STEP_REQUIRED: robot '{rid}' is at L{cur_lvl} ({cur_rec.level.name}); "
-                    f"promote step-by-step to L{next_lvl} ({TrustLevel(next_lvl).name}) first (requested L{int(target_level)})."
+                    f"promote step-by-step to L{next_lvl} ({TrustLevel(next_lvl).name}) first (requested L{int(target_level)}).",
+                    audit_extra={"requested_target": int(target_level)},
                 )
-                rec = append_audit_record(
-                    audit_path,
-                    event="trust.promote",
-                    decision="DENY",
-                    details={"robot_id": rid, "operator": op, "requested_target": int(target_level), "reason": msg},
-                )
-                return False, 412, {"error": msg, "audit_hash": rec["hash"]}
 
             # Live 6/6 STS3215 servo health pre-flight (>= 10.5 V, < 60.0 C) when requested or when bench/confirm flow is used
             should_check_servos = (
@@ -2672,35 +2672,23 @@ class RobotGateRuntime:
                     max_temp_c=BOB_LIVE_PREFLIGHT_MAX_TEMP_C,
                 )
                 self.latest_servo_telemetry = servo_preflight
-                if (
-                    not servo_preflight.get("connected")
-                    or int(servo_preflight.get("online_servos", 0)) < len(BOB_STS3215_JOINTS)
-                    or float(servo_preflight.get("min_voltage_v", 0.0)) < BOB_LIVE_PREFLIGHT_MIN_V
-                    or float(servo_preflight.get("max_temp_c", 999.0)) >= BOB_LIVE_PREFLIGHT_MAX_TEMP_C
-                ):
-                    msg = (
+                if self._servos_unhealthy(servo_preflight):
+                    return _deny(
+                        412,
                         f"SERVO_HEALTH_PREFLIGHT_FAILED: live 6/6 STS3215 health check failed for L{cur_lvl}->L{next_lvl} "
                         f"(online={servo_preflight.get('online_servos', 0)}/6, "
                         f"min_V={servo_preflight.get('min_voltage_v', 0.0)}V [req>={BOB_LIVE_PREFLIGHT_MIN_V}V], "
                         f"max_T={servo_preflight.get('max_temp_c', 0.0)}C [req<{BOB_LIVE_PREFLIGHT_MAX_TEMP_C}C], "
-                        f"error={servo_preflight.get('error')})."
-                    )
-                    rec = append_audit_record(
-                        audit_path,
-                        event="trust.promote",
-                        decision="DENY",
-                        details={
-                            "robot_id": rid,
-                            "operator": op,
+                        f"error={servo_preflight.get('error')}).",
+                        audit_extra={
                             "from": cur_rec.level.name,
                             "attempted_to": TrustLevel(next_lvl).name,
                             "online_servos": servo_preflight.get("online_servos", 0),
                             "min_voltage_v": servo_preflight.get("min_voltage_v", 0.0),
                             "max_temp_c": servo_preflight.get("max_temp_c", 0.0),
-                            "reason": msg,
                         },
+                        resp_extra={"servo_preflight": servo_preflight},
                     )
-                    return False, 412, {"error": msg, "servo_preflight": servo_preflight, "audit_hash": rec["hash"]}
 
             # Rung-specific evidence & sign-off rules:
             # L0 -> L1: clean run OR operator_override_for_bench_test (cleanly audited)
@@ -2720,58 +2708,36 @@ class RobotGateRuntime:
                 raw_req_hash = str(frozen_skill_hash or "").strip().lower()
                 norm_req_hash = raw_req_hash[7:] if raw_req_hash.startswith("sha256:") else raw_req_hash
                 if not skills:
-                    msg = (
+                    return _deny(
+                        412,
                         "FROZEN_SKILL_HASH_REQUIRED: L2 -> L3_AUTONOMOUS_FROZEN requires >= 5 clean verified runs "
-                        "and an actual frozen YAML skill file under skills/*.yaml on disk."
+                        "and an actual frozen YAML skill file under skills/*.yaml on disk.",
                     )
-                    rec = append_audit_record(
-                        audit_path,
-                        event="trust.promote",
-                        decision="DENY",
-                        details={"robot_id": rid, "operator": op, "reason": msg},
-                    )
-                    return False, 412, {"error": msg, "audit_hash": rec["hash"]}
                 if raw_req_hash:
                     if len(norm_req_hash) < 16 or not re.fullmatch(r"[0-9a-f]{16,64}", norm_req_hash):
-                        msg = (
+                        return _deny(
+                            412,
                             "FROZEN_SKILL_HASH_INVALID: L3_AUTONOMOUS_FROZEN requires a valid hex SHA-256 "
-                            "frozen_skill_hash matching an actual frozen YAML skill under skills/*.yaml."
+                            "frozen_skill_hash matching an actual frozen YAML skill under skills/*.yaml.",
                         )
-                        rec = append_audit_record(
-                            audit_path,
-                            event="trust.promote",
-                            decision="DENY",
-                            details={"robot_id": rid, "operator": op, "reason": msg},
-                        )
-                        return False, 412, {"error": msg, "audit_hash": rec["hash"]}
                     matched_skill = next(
                         (
                             s
                             for s in skills
                             if (
                                 s["sha256"].lower() == raw_req_hash
-                                or (
-                                    s["sha256"].lower()[7:]
-                                    if s["sha256"].lower().startswith("sha256:")
-                                    else s["sha256"].lower()
-                                )
-                                == norm_req_hash
+                                or s["sha256"].lower().removeprefix("sha256:") == norm_req_hash
                             )
                         ),
                         None,
                     )
                     if matched_skill is None:
-                        msg = (
+                        return _deny(
+                            412,
                             f"FROZEN_SKILL_HASH_UNVERIFIED: frozen_skill_hash '{raw_req_hash[:24]}...' does not match "
-                            "any actual skills/*.yaml file on disk."
+                            "any actual skills/*.yaml file on disk.",
+                            audit_extra={"requested_hash": raw_req_hash[:24]},
                         )
-                        rec = append_audit_record(
-                            audit_path,
-                            event="trust.promote",
-                            decision="DENY",
-                            details={"robot_id": rid, "operator": op, "requested_hash": raw_req_hash[:24], "reason": msg},
-                        )
-                        return False, 412, {"error": msg, "audit_hash": rec["hash"]}
                     resolved_skill_hash = matched_skill["sha256"]
                     resolved_skill_name = str(frozen_skill_name or matched_skill["name"]).strip() or matched_skill["name"]
                 else:
@@ -2782,16 +2748,10 @@ class RobotGateRuntime:
                             None,
                         )
                         if matched is None:
-                            msg = (
-                                f"FROZEN_SKILL_NOT_FOUND: skill '{frozen_skill_name}' not found under skills/*.yaml on disk."
+                            return _deny(
+                                412,
+                                f"FROZEN_SKILL_NOT_FOUND: skill '{frozen_skill_name}' not found under skills/*.yaml on disk.",
                             )
-                            rec = append_audit_record(
-                                audit_path,
-                                event="trust.promote",
-                                decision="DENY",
-                                details={"robot_id": rid, "operator": op, "reason": msg},
-                            )
-                            return False, 412, {"error": msg, "audit_hash": rec["hash"]}
                         chosen = matched
                     resolved_skill_hash = chosen["sha256"]
                     resolved_skill_name = chosen["name"]
@@ -2805,44 +2765,25 @@ class RobotGateRuntime:
                 receipt_exists = (self.root / self.config.receipt_path).exists()
                 if receipt_exists or self.mode == "armed":
                     latch_ok, latch_msg, _ = self.validate_latch(allow_sim_only=bool(sim_only))
-                    if not latch_ok:
-                        msg = f"HARD_RECEIPT_LATCH_INVALID: {latch_msg}"
-                        rec = append_audit_record(
-                            audit_path,
-                            event="trust.promote",
-                            decision="DENY",
-                            details={
-                                "robot_id": rid,
-                                "operator": op,
-                                "from": cur_rec.level.name,
-                                "attempted_to": TrustLevel(next_lvl).name,
-                                "sim_only": bool(sim_only),
-                                "latch_status": latch_msg,
-                                "reason": msg,
-                            },
-                        )
-                        return False, 412, {"error": msg, "latch_status": latch_msg, "audit_hash": rec["hash"]}
-                    latch_status = latch_msg
                 else:
-                    prov_ok, prov_msg = self._verify_manifest_and_envelope_provenance()
-                    if not prov_ok:
-                        msg = f"HARD_RECEIPT_LATCH_INVALID: {prov_msg}"
-                        rec = append_audit_record(
-                            audit_path,
-                            event="trust.promote",
-                            decision="DENY",
-                            details={
-                                "robot_id": rid,
-                                "operator": op,
-                                "from": cur_rec.level.name,
-                                "attempted_to": TrustLevel(next_lvl).name,
-                                "sim_only": bool(sim_only),
-                                "latch_status": prov_msg,
-                                "reason": msg,
-                            },
-                        )
-                        return False, 412, {"error": msg, "latch_status": prov_msg, "audit_hash": rec["hash"]}
-                    latch_status = "sim_only_bench_rehearsal" if sim_only else "manifest_provenance_verified"
+                    latch_ok, latch_msg = self._verify_manifest_and_envelope_provenance()
+                if not latch_ok:
+                    return _deny(
+                        412,
+                        f"HARD_RECEIPT_LATCH_INVALID: {latch_msg}",
+                        audit_extra={
+                            "from": cur_rec.level.name,
+                            "attempted_to": TrustLevel(next_lvl).name,
+                            "sim_only": bool(sim_only),
+                            "latch_status": latch_msg,
+                        },
+                        resp_extra={"latch_status": latch_msg},
+                    )
+                latch_status = (
+                    latch_msg
+                    if (receipt_exists or self.mode == "armed")
+                    else ("sim_only_bench_rehearsal" if sim_only else "manifest_provenance_verified")
+                )
 
             ok, res = self.trust_ladder.promote(rid, operator=op, force_demo=allow_override)
             if not ok:
@@ -3377,6 +3318,164 @@ class RobotGateRuntime:
             force_range_n=(1.5, 18.0),
         )
 
+    @staticmethod
+    def _servos_unhealthy(
+        telemetry: dict[str, Any],
+        *,
+        require_all_healthy: bool = False,
+    ) -> bool:
+        return (
+            not telemetry.get("connected")
+            or (require_all_healthy and not telemetry.get("all_healthy"))
+            or int(telemetry.get("online_servos", 0)) < len(BOB_STS3215_JOINTS)
+            or float(telemetry.get("min_voltage_v", 0.0)) < BOB_LIVE_PREFLIGHT_MIN_V
+            or float(telemetry.get("max_temp_c", 999.0)) >= BOB_LIVE_PREFLIGHT_MAX_TEMP_C
+        )
+
+    def _check_pre_parse_live_latch(
+        self,
+        *,
+        active_rid: str,
+        event_tag: str,
+    ) -> tuple[bool, str | None, dict[str, Any] | None]:
+        """Pre-parse Hard Receipt Latch verification when armed + live_hardware=True."""
+        with self._lock:
+            pre_armed = self.mode == "armed"
+        if not pre_armed:
+            return True, None, None
+        pre_latch_ok, pre_latch_msg, _ = self.validate_latch()
+        if pre_latch_ok:
+            return True, None, None
+        with self._lock:
+            self.mode = "sim"
+        auto_dem = self._autodemote_if_l3(active_rid, reason=f"{event_tag}:{pre_latch_msg}")
+        return False, f"HARD_RECEIPT_LATCH_INVALID (auto-disarmed): {pre_latch_msg}", auto_dem
+
+    def _build_contact_resistance_summary(
+        self,
+        telemetry: dict[str, Any] | None,
+    ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+        """Compute read-only 0 PL/SIL contact-resistance & gripper-object heuristics from STS3215 telemetry."""
+        with self._lock:
+            cmd_joints = dict(self._last_commanded_joints_deg)
+            cmd_grip_pct = self._last_commanded_gripper_pct
+
+        live_by_id: dict[int, dict[str, Any]] = {}
+        live_by_name: dict[str, dict[str, Any]] = {}
+        if isinstance(telemetry, dict) and isinstance(telemetry.get("servos"), list):
+            for row in telemetry["servos"]:
+                if isinstance(row, dict):
+                    if "id" in row:
+                        live_by_id[int(row["id"])] = row
+                    if "name" in row:
+                        live_by_name[str(row["name"])] = row
+
+        per_joint: dict[str, dict[str, Any]] = {}
+        max_load_pct = 0.0
+        max_load_joint: str | None = None
+        resistance_joints: list[str] = []
+        any_online = False
+
+        for sid, jname, zero_steps in BOB_STS3215_JOINTS:
+            row = live_by_id.get(sid) or live_by_name.get(jname)
+            if row and row.get("online"):
+                any_online = True
+                raw_lp = row.get("load_pct")
+                if _is_finite_float(raw_lp):
+                    load_pct = round(abs(float(raw_lp)), 1)
+                else:
+                    load_pct = round(abs(float(row.get("load_ratio", 0.0))) * 100.0, 1)
+
+                if load_pct > max_load_pct or max_load_joint is None:
+                    max_load_pct = load_pct
+                    max_load_joint = jname
+
+                if _is_finite_float(row.get("position_rad")):
+                    actual_deg = math.degrees(float(row["position_rad"]))
+                else:
+                    actual_deg = ((int(row.get("position_steps", zero_steps)) - zero_steps) / 4096.0) * 360.0
+
+                if jname in cmd_joints and _is_finite_float(cmd_joints[jname]):
+                    err_deg: float | None = round(abs(actual_deg - float(cmd_joints[jname])), 2)
+                else:
+                    err_deg = None
+
+                res_flag = bool(
+                    load_pct >= CONTACT_RESISTANCE_LOAD_THRESHOLD_PCT
+                    or (
+                        err_deg is not None
+                        and err_deg >= CONTACT_RESISTANCE_FOLLOWING_ERR_DEG
+                        and load_pct >= GRIPPER_OBJECT_LOAD_THRESHOLD_PCT
+                    )
+                )
+                if res_flag:
+                    resistance_joints.append(jname)
+                per_joint[jname] = {
+                    "load_pct": load_pct,
+                    "following_error_deg": err_deg,
+                    "resistance_detected": res_flag,
+                }
+            else:
+                per_joint[jname] = {
+                    "load_pct": 0.0,
+                    "following_error_deg": None,
+                    "resistance_detected": False,
+                }
+
+        connected = bool(isinstance(telemetry, dict) and telemetry.get("connected") and any_online)
+        empty_stop = self.servo_bus.close_steps
+        open_stop = self.servo_bus.open_steps
+        grip_row = live_by_id.get(GRIPPER_SERVO_ID) or live_by_name.get("gripper")
+        gripper_object_detected = False
+        gripper_load_pct: float | None = None
+        gripper_pos_steps: int | None = None
+
+        if connected and grip_row and grip_row.get("online"):
+            gripper_pos_steps = int(grip_row.get("position_steps", empty_stop))
+            gripper_load_pct = per_joint["gripper"]["load_pct"]
+            elevated_grip_load = gripper_load_pct >= GRIPPER_OBJECT_LOAD_THRESHOLD_PCT
+            above_empty_stop = gripper_pos_steps > (empty_stop + GRIPPER_OBJECT_MIN_CLOSED_MARGIN_STEPS)
+            if elevated_grip_load and above_empty_stop:
+                if cmd_grip_pct is not None:
+                    cmd_steps = self.servo_bus.pct_to_gripper_steps(cmd_grip_pct)
+                    closing_blocked = (
+                        cmd_grip_pct <= GRIPPER_OBJECT_CMD_CLOSED_MAX_PCT
+                        or (
+                            cmd_grip_pct <= 50.0
+                            and gripper_pos_steps > (cmd_steps + GRIPPER_OBJECT_MIN_CLOSED_MARGIN_STEPS)
+                        )
+                    )
+                    gripper_object_detected = bool(closing_blocked)
+                else:
+                    gripper_object_detected = gripper_pos_steps < (open_stop - GRIPPER_OBJECT_MIN_CLOSED_MARGIN_STEPS)
+
+            if gripper_object_detected:
+                per_joint["gripper"]["resistance_detected"] = True
+                if "gripper" not in resistance_joints:
+                    resistance_joints.append("gripper")
+
+        following_errors = {jn: per_joint[jn]["following_error_deg"] for _, jn, _ in BOB_STS3215_JOINTS}
+        finite_errs = [v for v in following_errors.values() if v is not None]
+
+        summary: dict[str, Any] = {
+            "connected": connected,
+            "max_load_pct": round(max_load_pct, 1) if connected else 0.0,
+            "max_load_joint": max_load_joint if connected else None,
+            "load_threshold_pct": CONTACT_RESISTANCE_LOAD_THRESHOLD_PCT,
+            "following_error_threshold_deg": CONTACT_RESISTANCE_FOLLOWING_ERR_DEG,
+            "resistance_detected": bool(connected and (resistance_joints or gripper_object_detected)),
+            "resistance_joints": resistance_joints if connected else [],
+            "max_following_error_deg": max(finite_errs) if (connected and finite_errs) else None,
+            "following_error_deg": following_errors,
+            "gripper_object_detected": gripper_object_detected,
+            "gripper_load_pct": gripper_load_pct,
+            "gripper_position_steps": gripper_pos_steps,
+            "gripper_empty_stop_steps": empty_stop,
+            "is_hardware_estop": False,
+            "safety_notice": CONTACT_RESISTANCE_SAFETY_NOTICE,
+        }
+        return summary, per_joint
+
     def read_live_servos(
         self,
         *,
@@ -3392,34 +3491,41 @@ class RobotGateRuntime:
             min_voltage_v=emb.min_bus_voltage_v,
             max_temp_c=emb.max_temp_c,
         )
+        contact_resistance, per_joint_cr = self._build_contact_resistance_summary(res)
+        enriched_servos: list[dict[str, Any]] = []
+        for s in res.get("servos") or []:
+            jinfo = per_joint_cr.get(str(s.get("name", "")), {})
+            enriched_servos.append(
+                {
+                    **s,
+                    "following_error_deg": jinfo.get("following_error_deg"),
+                    "resistance_detected": bool(jinfo.get("resistance_detected", False)),
+                }
+            )
+        res_out = {**res, "servos": enriched_servos, "contact_resistance": contact_resistance}
 
         snapshot_updated = False
         auto_dem: dict[str, Any] | None = None
         with self._lock:
-            self.latest_servo_telemetry = res
-            if res.get("gripper_position_pct") is not None:
-                self.simulated_gripper_pct = float(res["gripper_position_pct"])
+            self.latest_servo_telemetry = res_out
+            if res_out.get("gripper_position_pct") is not None:
+                self.simulated_gripper_pct = float(res_out["gripper_position_pct"])
             # Update simulated joint angles from live readback when online
-            if res.get("connected") and isinstance(res.get("servos"), list):
-                for s in res["servos"]:
+            if res_out.get("connected") and enriched_servos:
+                for s in enriched_servos:
                     if s.get("online") and s.get("name") in self.simulated_arm_joints_deg:
                         self.simulated_arm_joints_deg[s["name"]] = round(math.degrees(float(s.get("position_rad", 0.0))), 1)
             # Fail-closed L3 -> L1 auto-demotion on servo voltage sag, temp spike, or offline servo
-            if (
-                not res.get("connected")
-                or int(res.get("online_servos", 0)) < len(BOB_STS3215_JOINTS)
-                or float(res.get("min_voltage_v", 0.0)) < BOB_LIVE_PREFLIGHT_MIN_V
-                or float(res.get("max_temp_c", 0.0)) >= BOB_LIVE_PREFLIGHT_MAX_TEMP_C
-            ):
+            if self._servos_unhealthy(res_out):
                 auto_dem = self._autodemote_if_l3(
                     emb.name,
                     reason=(
-                        f"servo_health_fault: online={res.get('online_servos', 0)}/6, "
-                        f"min_V={res.get('min_voltage_v', 0.0)}V, max_T={res.get('max_temp_c', 0.0)}C"
+                        f"servo_health_fault: online={res_out.get('online_servos', 0)}/6, "
+                        f"min_V={res_out.get('min_voltage_v', 0.0)}V, max_T={res_out.get('max_temp_c', 0.0)}C"
                     ),
                 )
-            if save_baseline and res["connected"]:
-                snap = self.servo_bus.to_hardware_snapshot(emb.name, res)
+            if save_baseline and res_out["connected"]:
+                snap = self.servo_bus.to_hardware_snapshot(emb.name, res_out)
                 snap.save(self.root / self.config.hardware_profile_path)
                 snapshot_updated = True
                 append_audit_record(
@@ -3427,30 +3533,32 @@ class RobotGateRuntime:
                     event="servos.snapshot",
                     decision="ALLOW",
                     details={
-                        "port": res["port"],
-                        "online_servos": res["online_servos"],
-                        "min_voltage_v": res["min_voltage_v"],
-                        "max_temp_c": res["max_temp_c"],
+                        "port": res_out["port"],
+                        "online_servos": res_out["online_servos"],
+                        "min_voltage_v": res_out["min_voltage_v"],
+                        "max_temp_c": res_out["max_temp_c"],
                     },
                 )
             else:
                 append_audit_record(
                     self.root / self.config.audit_path,
                     event="servos.read",
-                    decision="ALLOW" if res["connected"] else "DENY",
+                    decision="ALLOW" if res_out["connected"] else "DENY",
                     details={
-                        "port": res["port"],
-                        "connected": res["connected"],
-                        "online_servos": res["online_servos"],
-                        "min_voltage_v": res["min_voltage_v"],
-                        "max_temp_c": res["max_temp_c"],
-                        "error": res.get("error"),
+                        "port": res_out["port"],
+                        "connected": res_out["connected"],
+                        "online_servos": res_out["online_servos"],
+                        "min_voltage_v": res_out["min_voltage_v"],
+                        "max_temp_c": res_out["max_temp_c"],
+                        "max_load_pct": contact_resistance["max_load_pct"],
+                        "resistance_detected": contact_resistance["resistance_detected"],
+                        "error": res_out.get("error"),
                         "auto_demoted": auto_dem is not None,
                     },
                 )
 
         return {
-            **res,
+            **res_out,
             "embodiment": emb.name,
             "snapshot_updated": snapshot_updated,
             "min_bus_voltage_limit_v": emb.min_bus_voltage_v,
@@ -3494,9 +3602,11 @@ class RobotGateRuntime:
             if self.latest_servo_telemetry and isinstance(self.latest_servo_telemetry.get("servos"), list):
                 for s in self.latest_servo_telemetry["servos"]:
                     live_map[int(s.get("id", 0))] = s
+            contact_resistance, per_joint_cr = self._build_contact_resistance_summary(self.latest_servo_telemetry)
             for sid, jname, zero_steps in BOB_STS3215_JOINTS:
                 live = live_map.get(sid)
                 lo_deg, hi_deg = BOB_JOINT_LIMITS_DEG[jname]
+                jcr = per_joint_cr.get(jname, {})
                 if live and live.get("online"):
                     pos_steps = int(live.get("position_steps", zero_steps))
                     pos_deg = round(math.degrees(float(live.get("position_rad", 0.0))), 1)
@@ -3526,12 +3636,16 @@ class RobotGateRuntime:
                         "limit_deg": [lo_deg, hi_deg],
                         "voltage_v": volt,
                         "temp_c": temp,
+                        "load_pct": jcr.get("load_pct", 0.0),
+                        "following_error_deg": jcr.get("following_error_deg"),
+                        "resistance_detected": bool(jcr.get("resistance_detected", False)),
                     }
                 )
             return {
                 "embodiment": rid,
                 "active_pose": self.simulated_arm_pose,
                 "joints": joints_view,
+                "contact_resistance": contact_resistance,
                 "named_poses": {
                     k: {
                         "name": k,
@@ -3558,38 +3672,111 @@ class RobotGateRuntime:
 
     @staticmethod
     def _bob_fk_xyz_m(joints_deg: dict[str, float]) -> tuple[float, float, float]:
-        """Lightweight conservative SO-ARM101 forward kinematics estimate for Envelope 0.2 check."""
+        """Exact SO-ARM101 forward kinematics matching ROBOT.md (+Y pitch pitches downward toward -Z)."""
         pan = math.radians(float(joints_deg.get("shoulder_pan", 0.0)))
-        lift = math.radians(float(joints_deg.get("shoulder_lift", -25.0)))
-        elbow = math.radians(float(joints_deg.get("elbow_flex", 30.0)))
-        l1 = 0.115
-        l2 = 0.135
-        # Conservative planar reach & elevation from shoulder pedestal (base z = 0.095 m)
-        r = max(0.03, l1 * math.sin(lift + 0.55) + l2 * math.sin(lift + elbow + 0.45))
-        x = round(r * math.cos(pan), 4)
-        y = round(r * math.sin(pan), 4)
-        z = round(0.095 + l1 * math.cos(lift + 0.35) - 0.06 * math.sin(elbow), 4)
-        return (x, y, z)
+        t1 = math.radians(float(joints_deg.get("shoulder_lift", 0.0)))
+        t12 = t1 + math.radians(float(joints_deg.get("elbow_flex", 0.0)))
+        t123 = t12 + math.radians(float(joints_deg.get("wrist_flex", 0.0)))
+        r = (
+            BOB_KIN_L1_M * math.cos(t1)
+            + BOB_KIN_L2_M * math.cos(t12)
+            + BOB_KIN_L3_M * math.cos(t123)
+        )
+        z = (
+            BOB_KIN_D1_M
+            - BOB_KIN_L1_M * math.sin(t1)
+            - BOB_KIN_L2_M * math.sin(t12)
+            - BOB_KIN_L3_M * math.sin(t123)
+        )
+        return (round(r * math.cos(pan), 4), round(r * math.sin(pan), 4), round(z, 4))
 
     @staticmethod
     def _bob_ik_joints_deg(xyz_m: tuple[float, float, float]) -> dict[str, float]:
-        """Conservative bounded SO-ARM101 inverse kinematics mapping in-bounds XYZ to safe joint angles."""
-        x, y, z = xyz_m
-        pan_deg = math.degrees(math.atan2(y, max(0.04, x))) if abs(x) + abs(y) > 1e-4 else 0.0
-        horiz = math.hypot(x, y)
-        # Map horizontal reach [0.04..0.28]m and height [0.03..0.24]m gently inside joint limits
-        lift_deg = -40.0 + (horiz / 0.26) * 45.0 - ((z - 0.12) * 80.0)
-        elbow_deg = 55.0 - (horiz / 0.26) * 25.0 - ((z - 0.12) * 60.0)
-        wrist_flex_deg = -15.0 - ((0.16 - z) * 110.0)
-        raw = {
-            "shoulder_pan": pan_deg,
-            "shoulder_lift": lift_deg,
-            "elbow_flex": elbow_deg,
-            "wrist_flex": wrist_flex_deg,
-            "wrist_roll": 0.0,
-        }
+        """Manifest-consistent analytical SO-ARM101 inverse kinematics.
+
+        Uses Bob's verified +Y-down pitch convention (positive shoulder_lift,
+        elbow_flex, and wrist_flex pitch the gripper downward toward the table)
+        and stays strictly within BOB_IK_SAFE_LIMITS_DEG (including the ~26 deg
+        physical wrist_flex ceiling) while favoring steep downward pitch for
+        tabletop inspection and grasping.
+        """
+        x, y, z = float(xyz_m[0]), float(xyz_m[1]), float(xyz_m[2])
+        pan_lo, pan_hi = BOB_IK_SAFE_LIMITS_DEG["shoulder_pan"]
+        lift_lo, lift_hi = BOB_IK_SAFE_LIMITS_DEG["shoulder_lift"]
+        elb_lo, elb_hi = BOB_IK_SAFE_LIMITS_DEG["elbow_flex"]
+        wrist_lo, wrist_hi = BOB_IK_SAFE_LIMITS_DEG["wrist_flex"]
+
+        pan_deg = math.degrees(math.atan2(y, x)) if (abs(x) + abs(y)) > 1e-6 else 0.0
+        pan_deg = max(pan_lo, min(pan_hi, pan_deg))
+        pan_rad = math.radians(pan_deg)
+        r_tgt = x * math.cos(pan_rad) + y * math.sin(pan_rad)
+
+        best_exact: tuple[tuple[int, int], dict[str, float]] | None = None
+        best_approx: tuple[tuple[float, int], dict[str, float]] | None = None
+
+        for phi_deg in range(75, -16, -1):
+            phi = math.radians(phi_deg)
+            r_w = r_tgt - BOB_KIN_L3_M * math.cos(phi)
+            z_w = z + BOB_KIN_L3_M * math.sin(phi)
+            dz_w = BOB_KIN_D1_M - z_w
+            d2 = r_w * r_w + dz_w * dz_w
+            if d2 < 1e-8:
+                continue
+            cos_e = (d2 - BOB_KIN_L1_M * BOB_KIN_L1_M - BOB_KIN_L2_M * BOB_KIN_L2_M) / (
+                2.0 * BOB_KIN_L1_M * BOB_KIN_L2_M
+            )
+            for sign in (1.0, -1.0):
+                t2 = sign * math.acos(max(-1.0, min(1.0, cos_e)))
+                t1 = math.atan2(dz_w, r_w) - math.atan2(
+                    BOB_KIN_L2_M * math.sin(t2),
+                    BOB_KIN_L1_M + BOB_KIN_L2_M * math.cos(t2),
+                )
+                t3 = phi - t1 - t2
+                d1_d = math.degrees(t1)
+                d2_d = math.degrees(t2)
+                d3_d = math.degrees(t3)
+                in_limits = (
+                    -1.0 <= cos_e <= 1.0
+                    and lift_lo <= d1_d <= lift_hi
+                    and elb_lo <= d2_d <= elb_hi
+                    and wrist_lo <= d3_d <= wrist_hi
+                )
+                if in_limits:
+                    cand = {
+                        "shoulder_pan": round(pan_deg, 2),
+                        "shoulder_lift": round(d1_d, 2),
+                        "elbow_flex": round(d2_d, 2),
+                        "wrist_flex": round(d3_d, 2),
+                        "wrist_roll": 0.0,
+                    }
+                    score = (1 if sign > 0 else 0, phi_deg)
+                    if best_exact is None or score > best_exact[0]:
+                        best_exact = (score, cand)
+                else:
+                    cand = {
+                        "shoulder_pan": round(pan_deg, 2),
+                        "shoulder_lift": round(max(lift_lo, min(lift_hi, d1_d)), 2),
+                        "elbow_flex": round(max(elb_lo, min(elb_hi, d2_d)), 2),
+                        "wrist_flex": round(max(wrist_lo, min(wrist_hi, d3_d)), 2),
+                        "wrist_roll": 0.0,
+                    }
+                    fx, fy, fz = RobotGateRuntime._bob_fk_xyz_m(cand)
+                    err = math.sqrt((fx - x) ** 2 + (fy - y) ** 2 + (fz - z) ** 2)
+                    approx_score = (round(err, 4), -phi_deg)
+                    if best_approx is None or approx_score < best_approx[0]:
+                        best_approx = (approx_score, cand)
+
+        chosen = (
+            best_exact[1]
+            if best_exact is not None
+            else (
+                best_approx[1]
+                if best_approx is not None
+                else dict(BOB_NAMED_POSES["inspect_mat"]["joints_deg"])
+            )
+        )
         clamped: dict[str, float] = {}
-        for jn, val in raw.items():
+        for jn, val in chosen.items():
             lo, hi = BOB_JOINT_LIMITS_DEG[jn]
             clamped[jn] = round(max(lo, min(hi, float(val))), 2)
         return clamped
@@ -3615,55 +3802,48 @@ class RobotGateRuntime:
         # Pre-parse Hard Receipt Latch verification when armed + live_hardware=True so even
         # YAML-corrupting ROBOT.md tampering cleanly auto-disarms and fails closed!
         if live_hardware:
-            with self._lock:
-                pre_armed = self.mode == "armed"
-            if pre_armed:
-                pre_latch_ok, pre_latch_msg, _ = self.validate_latch()
-                if not pre_latch_ok:
-                    with self._lock:
-                        self.mode = "sim"
-                    auto_dem = self._autodemote_if_l3(
-                        active_rid, reason=f"hard_latch_invalid_live_move:{pre_latch_msg}"
-                    )
-                    cur_trust = self.trust_ladder.get(active_rid)
-                    cur_caps = BOB_TRUST_CAPS.get(int(cur_trust.level), BOB_TRUST_CAPS[0])
-                    reason = f"HARD_RECEIPT_LATCH_INVALID (auto-disarmed): {pre_latch_msg}"
-                    rec = append_audit_record(
-                        audit_path,
-                        event="bob.move",
-                        decision="DENY",
-                        details={
-                            "pose": pose,
-                            "trust_level": cur_trust.level.name,
-                            "live_hardware": True,
-                            "auto_demoted": auto_dem is not None,
-                            "reason": reason[:240],
-                        },
-                    )
-                    return 200, {
-                        "detail": None,
-                        "decision": "DENY",
-                        "allowed": False,
-                        "mode": "blocked",
+            pre_ok, pre_reason, auto_dem = self._check_pre_parse_live_latch(
+                active_rid=active_rid, event_tag="hard_latch_invalid_live_move"
+            )
+            if not pre_ok and pre_reason is not None:
+                cur_trust = self.trust_ladder.get(active_rid)
+                cur_caps = BOB_TRUST_CAPS.get(int(cur_trust.level), BOB_TRUST_CAPS[0])
+                rec = append_audit_record(
+                    audit_path,
+                    event="bob.move",
+                    decision="DENY",
+                    details={
                         "pose": pose,
-                        "joints_deg": None,
-                        "target_xyz_m": None,
-                        "margin_m": None,
-                        "speed_cap_pct": cur_caps["speed_cap_pct"],
-                        "effective_speed_pct": 0.0,
-                        "torque_cap_pct": cur_caps["torque_cap_pct"],
-                        "trust_level": int(cur_trust.level),
-                        "trust_level_name": cur_trust.level.name,
-                        "executed_on_hardware": False,
-                        "readback": None,
+                        "trust_level": cur_trust.level.name,
+                        "live_hardware": True,
                         "auto_demoted": auto_dem is not None,
-                        "auto_demote": auto_dem,
-                        "reason": reason,
-                        "next_step_hint": "Workspace changed or gate receipt is missing/invalid/expired; re-run POST /v1/check then POST /v1/arm.",
-                        "audit_hash": rec["hash"],
-                        "is_hardware_estop": False,
-                        "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
-                    }
+                        "reason": pre_reason[:240],
+                    },
+                )
+                return 200, {
+                    "detail": None,
+                    "decision": "DENY",
+                    "allowed": False,
+                    "mode": "blocked",
+                    "pose": pose,
+                    "joints_deg": None,
+                    "target_xyz_m": None,
+                    "margin_m": None,
+                    "speed_cap_pct": cur_caps["speed_cap_pct"],
+                    "effective_speed_pct": 0.0,
+                    "torque_cap_pct": cur_caps["torque_cap_pct"],
+                    "trust_level": int(cur_trust.level),
+                    "trust_level_name": cur_trust.level.name,
+                    "executed_on_hardware": False,
+                    "readback": None,
+                    "auto_demoted": auto_dem is not None,
+                    "auto_demote": auto_dem,
+                    "reason": pre_reason,
+                    "next_step_hint": "Workspace changed or gate receipt is missing/invalid/expired; re-run POST /v1/check then POST /v1/arm.",
+                    "audit_hash": rec["hash"],
+                    "is_hardware_estop": False,
+                    "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
+                }
 
         manifest = load_manifest(self.root / self.config.manifest_path)
         emb = manifest.get_embodiment(self.config.embodiment)
@@ -3780,6 +3960,18 @@ class RobotGateRuntime:
                 resolved_gripper_pct = float(spec["gripper_pct"])
 
         if joints_deg is not None:
+            def _check_joint_bounds(jn: str, val: Any, *, err_label: str | None = None) -> tuple[int, dict[str, Any]] | None:
+                if not _is_finite_float(val):
+                    return _err_resp(422, reason=f"NON_FINITE_JOINT: {err_label or jn}={val!r}", hint="Pass finite degrees.")
+                lo, hi = BOB_JOINT_LIMITS_DEG[jn]
+                if float(val) < lo or float(val) > hi:
+                    return _err_resp(
+                        422,
+                        reason=f"JOINT_LIMIT_EXCEEDED: {jn}={val} deg outside physical bounds [{lo}, {hi}] deg",
+                        hint=f"Keep {jn} within [{lo}, {hi}] deg.",
+                    )
+                return None
+
             arm_names = [jn for sid, jn, _ in BOB_STS3215_JOINTS if sid != GRIPPER_SERVO_ID]
             if isinstance(joints_deg, list):
                 if len(joints_deg) not in (5, 6):
@@ -3789,20 +3981,13 @@ class RobotGateRuntime:
                         hint="Pass a dict of joint names or a 5/6-element list of finite angles in degrees.",
                     )
                 for idx, val in enumerate(joints_deg[:5]):
-                    if not _is_finite_float(val):
-                        return _err_resp(422, reason=f"NON_FINITE_JOINT: index {idx} is {val!r}", hint="Pass finite degrees.")
                     jn = arm_names[idx]
-                    lo, hi = BOB_JOINT_LIMITS_DEG[jn]
-                    if float(val) < lo or float(val) > hi:
-                        return _err_resp(
-                            422,
-                            reason=f"JOINT_LIMIT_EXCEEDED: {jn}={val} deg outside physical bounds [{lo}, {hi}] deg",
-                            hint=f"Keep {jn} within [{lo}, {hi}] deg.",
-                        )
+                    bad = _check_joint_bounds(jn, val, err_label=f"index {idx}")
+                    if bad is not None:
+                        return bad
                     resolved_joints[jn] = round(float(val), 2)
-                if len(joints_deg) == 6 and resolved_gripper_pct is None:
-                    if not _is_finite_float(joints_deg[5]):
-                        return _err_resp(422, reason="NON_FINITE_GRIPPER_ANGLE", hint="Pass finite gripper value.")
+                if len(joints_deg) == 6 and resolved_gripper_pct is None and not _is_finite_float(joints_deg[5]):
+                    return _err_resp(422, reason="NON_FINITE_GRIPPER_ANGLE", hint="Pass finite gripper value.")
             elif isinstance(joints_deg, dict):
                 for jn, val in joints_deg.items():
                     if jn == "gripper_pct":
@@ -3816,15 +4001,9 @@ class RobotGateRuntime:
                             reason=f"UNKNOWN_JOINT: '{jn}' is not a Bob SO-ARM101 joint",
                             hint=f"Valid joints: {list(BOB_JOINT_LIMITS_DEG.keys())}",
                         )
-                    if not _is_finite_float(val):
-                        return _err_resp(422, reason=f"NON_FINITE_JOINT: {jn}={val!r}", hint="Pass finite degrees.")
-                    lo, hi = BOB_JOINT_LIMITS_DEG[jn]
-                    if float(val) < lo or float(val) > hi:
-                        return _err_resp(
-                            422,
-                            reason=f"JOINT_LIMIT_EXCEEDED: {jn}={val} deg outside physical bounds [{lo}, {hi}] deg",
-                            hint=f"Keep {jn} within [{lo}, {hi}] deg.",
-                        )
+                    bad = _check_joint_bounds(jn, val)
+                    if bad is not None:
+                        return bad
                     if jn != "gripper":
                         resolved_joints[jn] = round(float(val), 2)
             else:
@@ -4127,12 +4306,7 @@ class RobotGateRuntime:
         with self._lock:
             self.latest_servo_telemetry = preflight
 
-        if (
-            not preflight.get("connected")
-            or int(preflight.get("online_servos", 0)) < len(BOB_STS3215_JOINTS)
-            or float(preflight.get("min_voltage_v", 0.0)) < BOB_LIVE_PREFLIGHT_MIN_V
-            or float(preflight.get("max_temp_c", 999.0)) >= BOB_LIVE_PREFLIGHT_MAX_TEMP_C
-        ):
+        if self._servos_unhealthy(preflight):
             auto_dem = self._autodemote_if_l3(
                 emb.name,
                 reason=(
@@ -4185,10 +4359,16 @@ class RobotGateRuntime:
 
         with self._lock:
             self.simulated_arm_joints_deg = dict(resolved_joints)
+            self._last_commanded_joints_deg.update({k: float(v) for k, v in resolved_joints.items()})
             self.simulated_arm_pose = resolved_pose or "custom"
             self._last_bob_pose = resolved_xyz_tuple
             if resolved_gripper_pct is not None:
                 self.simulated_gripper_pct = resolved_gripper_pct
+                self._last_commanded_gripper_pct = resolved_gripper_pct
+                g_steps = self.servo_bus.pct_to_gripper_steps(resolved_gripper_pct)
+                self._last_commanded_joints_deg["gripper"] = round(
+                    ((g_steps - BOB_JOINT_ZERO_STEPS["gripper"]) / 4096.0) * 360.0, 2
+                )
             if isinstance(hw_res.get("readback_servos"), list) and self.latest_servo_telemetry is not None:
                 self.latest_servo_telemetry["servos"] = hw_res["readback_servos"]
 
@@ -4275,59 +4455,94 @@ class RobotGateRuntime:
         audit_path = self.root / self.config.audit_path
         active_rid = self._active_robot_id()
 
+        def _grip_resp(
+            http_code: int,
+            *,
+            decision: str = "DENY",
+            allowed: bool = False,
+            act_val: str,
+            req_pct: Any = None,
+            pos_pct: float | None = None,
+            t_steps: int | None = None,
+            j_width: float | None = None,
+            mode_val: str = "blocked",
+            exec_hw: bool = False,
+            servo_id: int | None = None,
+            speed_cap: int = GRIPPER_MAX_SPEED_PCT,
+            trust_rec_override: Any = None,
+            hw_eligible: bool = False,
+            readback_val: Any = None,
+            hand_hal_val: Any = None,
+            reason: str,
+            hint: str,
+            audit_details: dict[str, Any],
+            include_auto_dem: bool = False,
+            auto_dem: dict[str, Any] | None = None,
+        ) -> tuple[int, dict[str, Any]]:
+            rec = append_audit_record(
+                audit_path,
+                event="gripper.command",
+                decision=decision,
+                details=audit_details,
+            )
+            tr = trust_rec_override if trust_rec_override is not None else self.trust_ladder.get(active_rid)
+            body: dict[str, Any] = {
+                "decision": decision,
+                "allowed": allowed,
+                "action": act_val,
+                "requested_position_pct": req_pct,
+                "position_pct": round(self.simulated_gripper_pct, 1) if pos_pct is None else pos_pct,
+                "target_steps": t_steps,
+                "jaw_width_mm": j_width,
+                "mode": mode_val,
+                "executed_on_hardware": exec_hw,
+                "servo_id": servo_id,
+                "speed_cap_pct": speed_cap,
+                "torque_cap_pct": GRIPPER_TORQUE_CAP_PCT,
+                "trust_level": int(tr.level),
+                "trust_level_name": tr.level.name,
+                "hardware_eligible": hw_eligible,
+                "readback": readback_val,
+                "hand_hal": hand_hal_val,
+                "reason": reason,
+                "next_step_hint": hint,
+                "audit_hash": rec["hash"],
+                "is_hardware_estop": False,
+                "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
+            }
+            if http_code >= 400:
+                body["detail"] = reason
+            if include_auto_dem:
+                body["auto_demoted"] = auto_dem is not None
+                body["auto_demote"] = auto_dem
+            return http_code, body
+
         # Pre-parse Hard Receipt Latch verification when armed + live_hardware=True so even
         # YAML-corrupting ROBOT.md tampering cleanly auto-disarms and fails closed!
         if live_hardware:
-            with self._lock:
-                pre_armed = self.mode == "armed"
-            if pre_armed:
-                pre_latch_ok, pre_latch_msg, _ = self.validate_latch()
-                if not pre_latch_ok:
-                    with self._lock:
-                        self.mode = "sim"
-                    auto_dem = self._autodemote_if_l3(
-                        active_rid, reason=f"hard_latch_invalid_live_gripper:{pre_latch_msg}"
-                    )
-                    cur_trust = self.trust_ladder.get(active_rid)
-                    reason = f"HARD_RECEIPT_LATCH_INVALID (auto-disarmed): {pre_latch_msg}"
-                    rec = append_audit_record(
-                        audit_path,
-                        event="gripper.command",
-                        decision="DENY",
-                        details={
-                            "mode": "blocked",
-                            "action": str(action or "set"),
-                            "trust_level": cur_trust.level.name,
-                            "auto_demoted": auto_dem is not None,
-                            "reason": reason,
-                        },
-                    )
-                    return 200, {
-                        "decision": "DENY",
-                        "allowed": False,
-                        "action": str(action or "set"),
-                        "requested_position_pct": position_pct,
-                        "position_pct": round(self.simulated_gripper_pct, 1),
-                        "target_steps": None,
-                        "jaw_width_mm": None,
+            pre_ok, pre_reason, auto_dem = self._check_pre_parse_live_latch(
+                active_rid=active_rid, event_tag="hard_latch_invalid_live_gripper"
+            )
+            if not pre_ok and pre_reason is not None:
+                cur_trust = self.trust_ladder.get(active_rid)
+                return _grip_resp(
+                    200,
+                    act_val=str(action or "set"),
+                    req_pct=position_pct,
+                    trust_rec_override=cur_trust,
+                    hw_eligible=int(cur_trust.level) >= int(TrustLevel.L1_ATOMIC_ASSIST),
+                    reason=pre_reason,
+                    hint="Workspace changed or gate receipt is missing/invalid/expired; re-run POST /v1/check then POST /v1/arm.",
+                    audit_details={
                         "mode": "blocked",
-                        "executed_on_hardware": False,
-                        "servo_id": None,
-                        "speed_cap_pct": GRIPPER_MAX_SPEED_PCT,
-                        "torque_cap_pct": GRIPPER_TORQUE_CAP_PCT,
-                        "trust_level": int(cur_trust.level),
-                        "trust_level_name": cur_trust.level.name,
-                        "hardware_eligible": int(cur_trust.level) >= int(TrustLevel.L1_ATOMIC_ASSIST),
-                        "readback": None,
-                        "hand_hal": None,
+                        "action": str(action or "set"),
+                        "trust_level": cur_trust.level.name,
                         "auto_demoted": auto_dem is not None,
-                        "auto_demote": auto_dem,
-                        "reason": reason,
-                        "next_step_hint": "Workspace changed or gate receipt is missing/invalid/expired; re-run POST /v1/check then POST /v1/arm.",
-                        "audit_hash": rec["hash"],
-                        "is_hardware_estop": False,
-                        "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
-                    }
+                        "reason": pre_reason,
+                    },
+                    include_auto_dem=True,
+                    auto_dem=auto_dem,
+                )
 
         manifest = load_manifest(self.root / self.config.manifest_path)
         emb = manifest.get_embodiment(self.config.embodiment)
@@ -4339,114 +4554,42 @@ class RobotGateRuntime:
         act = str(action or "").strip().lower()
         if act not in ("open", "close", "set"):
             reason = f"INVALID_GRIPPER_ACTION: action='{action}' must be 'open', 'close', or 'set'"
-            rec = append_audit_record(
-                audit_path,
-                event="gripper.command",
-                decision="DENY",
-                details={"action": str(action), "reason": reason},
+            return _grip_resp(
+                422,
+                act_val=act,
+                trust_rec_override=trust_rec,
+                reason=reason,
+                hint="Use action in {'open', 'close', 'set'} with finite position_pct in [0, 100].",
+                audit_details={"action": str(action), "reason": reason},
             )
-            return 422, {
-                "detail": reason,
-                "decision": "DENY",
-                "allowed": False,
-                "action": act,
-                "requested_position_pct": None,
-                "position_pct": round(self.simulated_gripper_pct, 1),
-                "target_steps": None,
-                "jaw_width_mm": None,
-                "mode": "blocked",
-                "executed_on_hardware": False,
-                "servo_id": None,
-                "speed_cap_pct": GRIPPER_MAX_SPEED_PCT,
-                "torque_cap_pct": GRIPPER_TORQUE_CAP_PCT,
-                "trust_level": trust_lvl,
-                "trust_level_name": trust_name,
-                "hardware_eligible": False,
-                "readback": None,
-                "hand_hal": None,
-                "reason": reason,
-                "next_step_hint": "Use action in {'open', 'close', 'set'} with finite position_pct in [0, 100].",
-                "audit_hash": rec["hash"],
-                "is_hardware_estop": False,
-                "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
-            }
 
         # Resolve target position_pct strictly (fail-closed on NaN/Inf/bool/out-of-range)
         raw_pct = position_pct
         if raw_pct is None:
-            if act == "open":
-                raw_pct = 100.0
-            elif act == "close":
-                raw_pct = 0.0
+            raw_pct = 100.0 if act == "open" else (0.0 if act == "close" else None)
 
-        # Reject strings like "NaN", booleans, NaN, Inf, None, or out-of-range
         if not _is_finite_float(raw_pct) or float(raw_pct) < 0.0 or float(raw_pct) > 100.0:
             reason = f"NON_FINITE_OR_OUT_OF_RANGE: position_pct={raw_pct!r} must be a finite number in [0, 100]"
-            rec = append_audit_record(
-                audit_path,
-                event="gripper.command",
-                decision="DENY",
-                details={"action": act, "position_pct": repr(raw_pct), "reason": reason},
+            return _grip_resp(
+                422,
+                act_val=act,
+                trust_rec_override=trust_rec,
+                reason=reason,
+                hint="Provide finite position_pct in [0, 100].",
+                audit_details={"action": act, "position_pct": repr(raw_pct), "reason": reason},
             )
-            return 422, {
-                "detail": reason,
-                "decision": "DENY",
-                "allowed": False,
-                "action": act,
-                "requested_position_pct": None,
-                "position_pct": round(self.simulated_gripper_pct, 1),
-                "target_steps": None,
-                "jaw_width_mm": None,
-                "mode": "blocked",
-                "executed_on_hardware": False,
-                "servo_id": None,
-                "speed_cap_pct": GRIPPER_MAX_SPEED_PCT,
-                "torque_cap_pct": GRIPPER_TORQUE_CAP_PCT,
-                "trust_level": trust_lvl,
-                "trust_level_name": trust_name,
-                "hardware_eligible": False,
-                "readback": None,
-                "hand_hal": None,
-                "reason": reason,
-                "next_step_hint": "Provide finite position_pct in [0, 100].",
-                "audit_hash": rec["hash"],
-                "is_hardware_estop": False,
-                "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
-            }
 
         if not _is_finite_float(force_n) or not _is_finite_float(mass_kg):
             reason = f"NON_FINITE_INPUT: force_n={force_n!r}, mass_kg={mass_kg!r} must be finite IEEE-754 numbers"
-            rec = append_audit_record(
-                audit_path,
-                event="gripper.command",
-                decision="DENY",
-                details={"action": act, "reason": reason},
+            return _grip_resp(
+                422,
+                act_val=act,
+                req_pct=round(float(raw_pct), 1),
+                trust_rec_override=trust_rec,
+                reason=reason,
+                hint="Provide finite force_n and mass_kg values.",
+                audit_details={"action": act, "reason": reason},
             )
-            return 422, {
-                "detail": reason,
-                "decision": "DENY",
-                "allowed": False,
-                "action": act,
-                "requested_position_pct": round(float(raw_pct), 1),
-                "position_pct": round(self.simulated_gripper_pct, 1),
-                "target_steps": None,
-                "jaw_width_mm": None,
-                "mode": "blocked",
-                "executed_on_hardware": False,
-                "servo_id": None,
-                "speed_cap_pct": GRIPPER_MAX_SPEED_PCT,
-                "torque_cap_pct": GRIPPER_TORQUE_CAP_PCT,
-                "trust_level": trust_lvl,
-                "trust_level_name": trust_name,
-                "hardware_eligible": False,
-                "readback": None,
-                "hand_hal": None,
-                "reason": reason,
-                "next_step_hint": "Provide finite force_n and mass_kg values.",
-                "audit_hash": rec["hash"],
-                "is_hardware_estop": False,
-                "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
-            }
 
         pct = round(float(raw_pct), 1)
         lo_s, hi_s = ee_cfg.stroke_mm
@@ -4459,36 +4602,17 @@ class RobotGateRuntime:
                 f"SOFTWARE_HOLD_LATCHED: gripper motion blocked while Software HOLD is engaged "
                 f"({self.estop_reason or 'hold'}); maintain_grasp active."
             )
-            rec = append_audit_record(
-                audit_path,
-                event="gripper.command",
-                decision="DENY",
-                details={"action": act, "position_pct": pct, "reason": reason},
+            return _grip_resp(
+                200,
+                act_val=act,
+                req_pct=pct,
+                t_steps=target_steps,
+                j_width=jaw_width_mm,
+                trust_rec_override=trust_rec,
+                reason=reason,
+                hint="Release Software HOLD (`POST /v1/release` with commission tier) before commanding gripper.",
+                audit_details={"action": act, "position_pct": pct, "reason": reason},
             )
-            return 200, {
-                "decision": "DENY",
-                "allowed": False,
-                "action": act,
-                "requested_position_pct": pct,
-                "position_pct": round(self.simulated_gripper_pct, 1),
-                "target_steps": target_steps,
-                "jaw_width_mm": jaw_width_mm,
-                "mode": "blocked",
-                "executed_on_hardware": False,
-                "servo_id": None,
-                "speed_cap_pct": GRIPPER_MAX_SPEED_PCT,
-                "torque_cap_pct": GRIPPER_TORQUE_CAP_PCT,
-                "trust_level": trust_lvl,
-                "trust_level_name": trust_name,
-                "hardware_eligible": False,
-                "readback": None,
-                "hand_hal": None,
-                "reason": reason,
-                "next_step_hint": "Release Software HOLD (`POST /v1/release` with commission tier) before commanding gripper.",
-                "audit_hash": rec["hash"],
-                "is_hardware_estop": False,
-                "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
-            }
 
         wd_blocked, wd_reason, _ = self._watchdog_blocks_motion()
         if wd_blocked:
@@ -4499,36 +4623,17 @@ class RobotGateRuntime:
                 f"{wd_reason}: gripper motion blocked while graft-watchdog is TRIPPED/unavailable; "
                 f"maintain_grasp active."
             )
-            rec = append_audit_record(
-                audit_path,
-                event="gripper.command",
-                decision="DENY",
-                details={"action": act, "position_pct": pct, "reason": reason},
+            return _grip_resp(
+                200,
+                act_val=act,
+                req_pct=pct,
+                t_steps=target_steps,
+                j_width=jaw_width_mm,
+                trust_rec_override=trust_rec,
+                reason=reason,
+                hint="Restore supervisor heartbeat and clear graft-watchdog (`POST /clear` / `POST /v1/release`) before commanding gripper.",
+                audit_details={"action": act, "position_pct": pct, "reason": reason},
             )
-            return 200, {
-                "decision": "DENY",
-                "allowed": False,
-                "action": act,
-                "requested_position_pct": pct,
-                "position_pct": round(self.simulated_gripper_pct, 1),
-                "target_steps": target_steps,
-                "jaw_width_mm": jaw_width_mm,
-                "mode": "blocked",
-                "executed_on_hardware": False,
-                "servo_id": None,
-                "speed_cap_pct": GRIPPER_MAX_SPEED_PCT,
-                "torque_cap_pct": GRIPPER_TORQUE_CAP_PCT,
-                "trust_level": trust_lvl,
-                "trust_level_name": trust_name,
-                "hardware_eligible": False,
-                "readback": None,
-                "hand_hal": None,
-                "reason": reason,
-                "next_step_hint": "Restore supervisor heartbeat and clear graft-watchdog (`POST /clear` / `POST /v1/release`) before commanding gripper.",
-                "audit_hash": rec["hash"],
-                "is_hardware_estop": False,
-                "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
-            }
 
         # 2) Evaluate mechanics.py parallel_2f Universal Hand HAL
         grasp_intent = GraspIntent(
@@ -4539,13 +4644,20 @@ class RobotGateRuntime:
             commanded_force_n=float(force_n),
         )
         hal_verdict = evaluate_grasp_intent(ee_cfg, grasp_intent)
+        hal_dict = hal_verdict.to_dict()
         if not hal_verdict.allowed:
             reason = f"HAND_HAL_DENY ({ee_cfg.family}): {'; '.join(hal_verdict.reasons)}"
-            rec = append_audit_record(
-                audit_path,
-                event="gripper.command",
-                decision="DENY",
-                details={
+            return _grip_resp(
+                200,
+                act_val=act,
+                req_pct=pct,
+                t_steps=target_steps,
+                j_width=jaw_width_mm,
+                trust_rec_override=trust_rec,
+                hand_hal_val=hal_dict,
+                reason=reason,
+                hint=hal_verdict.recovery_hint,
+                audit_details={
                     "action": act,
                     "position_pct": pct,
                     "jaw_width_mm": jaw_width_mm,
@@ -4554,30 +4666,6 @@ class RobotGateRuntime:
                     "reason": reason,
                 },
             )
-            return 200, {
-                "decision": "DENY",
-                "allowed": False,
-                "action": act,
-                "requested_position_pct": pct,
-                "position_pct": round(self.simulated_gripper_pct, 1),
-                "target_steps": target_steps,
-                "jaw_width_mm": jaw_width_mm,
-                "mode": "blocked",
-                "executed_on_hardware": False,
-                "servo_id": None,
-                "speed_cap_pct": GRIPPER_MAX_SPEED_PCT,
-                "torque_cap_pct": GRIPPER_TORQUE_CAP_PCT,
-                "trust_level": trust_lvl,
-                "trust_level_name": trust_name,
-                "hardware_eligible": False,
-                "readback": None,
-                "hand_hal": hal_verdict.to_dict(),
-                "reason": reason,
-                "next_step_hint": hal_verdict.recovery_hint,
-                "audit_hash": rec["hash"],
-                "is_hardware_estop": False,
-                "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
-            }
 
         # 3) Trust Ladder & Hardware E-Stop Gate
         want_live = bool(live_hardware)
@@ -4611,11 +4699,22 @@ class RobotGateRuntime:
                     "confirm_hardware_estop=true to command physical Servo ID 6."
                 )
 
-            rec = append_audit_record(
-                audit_path,
-                event="gripper.command",
+            code, payload = _grip_resp(
+                200,
                 decision=decision,
-                details={
+                allowed=allowed_flag,
+                act_val=act,
+                req_pct=pct,
+                pos_pct=pct,
+                t_steps=target_steps,
+                j_width=jaw_width_mm,
+                mode_val="sim",
+                trust_rec_override=trust_rec,
+                hw_eligible=trust_lvl >= int(TrustLevel.L1_ATOMIC_ASSIST),
+                hand_hal_val=hal_dict,
+                reason=reason,
+                hint=hint,
+                audit_details={
                     "mode": "sim",
                     "action": act,
                     "position_pct": pct,
@@ -4627,30 +4726,6 @@ class RobotGateRuntime:
                     "hand_hal_sha256": hal_verdict.verdict_sha256,
                 },
             )
-            payload = {
-                "decision": decision,
-                "allowed": allowed_flag,
-                "action": act,
-                "requested_position_pct": pct,
-                "position_pct": pct,
-                "target_steps": target_steps,
-                "jaw_width_mm": jaw_width_mm,
-                "mode": "sim",
-                "executed_on_hardware": False,
-                "servo_id": None,
-                "speed_cap_pct": GRIPPER_MAX_SPEED_PCT,
-                "torque_cap_pct": GRIPPER_TORQUE_CAP_PCT,
-                "trust_level": trust_lvl,
-                "trust_level_name": trust_name,
-                "hardware_eligible": trust_lvl >= int(TrustLevel.L1_ATOMIC_ASSIST),
-                "readback": None,
-                "hand_hal": hal_verdict.to_dict(),
-                "reason": reason,
-                "next_step_hint": hint,
-                "audit_hash": rec["hash"],
-                "is_hardware_estop": False,
-                "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
-            }
             with self._lock:
                 self.last_gripper_command = {
                     "ts_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -4658,11 +4733,11 @@ class RobotGateRuntime:
                     "action": act,
                     "position_pct": pct,
                     "executed_on_hardware": False,
-                    "audit_hash": rec["hash"],
+                    "audit_hash": payload["audit_hash"],
                 }
-            return 200, payload
+            return code, payload
 
-        # Case B0: HARD RECEIPT LATCH — live hardware actuation requires armed mode + valid live latch!
+        # Case B0: HARD RECEIPT LATCH - live hardware actuation requires armed mode + valid live latch!
         with self._lock:
             is_armed = self.mode == "armed"
             current_mode = self.mode
@@ -4672,11 +4747,19 @@ class RobotGateRuntime:
                 f"HARD_RECEIPT_LATCH_DISARMED: live Servo ID 6 actuation requires armed mode "
                 f"(current mode='{current_mode}'). Run POST /v1/check then POST /v1/arm first."
             )
-            rec = append_audit_record(
-                audit_path,
-                event="gripper.command",
-                decision="DENY",
-                details={
+            cur_trust = self.trust_ladder.get(emb.name)
+            return _grip_resp(
+                200,
+                act_val=act,
+                req_pct=pct,
+                t_steps=target_steps,
+                j_width=jaw_width_mm,
+                trust_rec_override=cur_trust,
+                hw_eligible=int(cur_trust.level) >= int(TrustLevel.L1_ATOMIC_ASSIST),
+                hand_hal_val=hal_dict,
+                reason=reason,
+                hint="Run POST /v1/check to emit a fresh signed gate_receipt.json, then POST /v1/arm before live gripper motion.",
+                audit_details={
                     "mode": "blocked",
                     "action": act,
                     "position_pct": pct,
@@ -4684,45 +4767,28 @@ class RobotGateRuntime:
                     "auto_demoted": auto_dem is not None,
                     "reason": reason,
                 },
+                include_auto_dem=True,
+                auto_dem=auto_dem,
             )
-            cur_trust = self.trust_ladder.get(emb.name)
-            return 200, {
-                "decision": "DENY",
-                "allowed": False,
-                "action": act,
-                "requested_position_pct": pct,
-                "position_pct": round(self.simulated_gripper_pct, 1),
-                "target_steps": target_steps,
-                "jaw_width_mm": jaw_width_mm,
-                "mode": "blocked",
-                "executed_on_hardware": False,
-                "servo_id": None,
-                "speed_cap_pct": GRIPPER_MAX_SPEED_PCT,
-                "torque_cap_pct": GRIPPER_TORQUE_CAP_PCT,
-                "trust_level": int(cur_trust.level),
-                "trust_level_name": cur_trust.level.name,
-                "hardware_eligible": int(cur_trust.level) >= int(TrustLevel.L1_ATOMIC_ASSIST),
-                "readback": None,
-                "hand_hal": hal_verdict.to_dict(),
-                "auto_demoted": auto_dem is not None,
-                "auto_demote": auto_dem,
-                "reason": reason,
-                "next_step_hint": "Run POST /v1/check to emit a fresh signed gate_receipt.json, then POST /v1/arm before live gripper motion.",
-                "audit_hash": rec["hash"],
-                "is_hardware_estop": False,
-                "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
-            }
         latch_ok, latch_msg, _ = self.validate_latch()
         if not latch_ok:
             with self._lock:
                 self.mode = "sim"
             auto_dem = self._autodemote_if_l3(emb.name, reason=f"hard_latch_invalid_live_gripper:{latch_msg}")
             reason = f"HARD_RECEIPT_LATCH_INVALID (auto-disarmed): {latch_msg}"
-            rec = append_audit_record(
-                audit_path,
-                event="gripper.command",
-                decision="DENY",
-                details={
+            cur_trust = self.trust_ladder.get(emb.name)
+            return _grip_resp(
+                200,
+                act_val=act,
+                req_pct=pct,
+                t_steps=target_steps,
+                j_width=jaw_width_mm,
+                trust_rec_override=cur_trust,
+                hw_eligible=int(cur_trust.level) >= int(TrustLevel.L1_ATOMIC_ASSIST),
+                hand_hal_val=hal_dict,
+                reason=reason,
+                hint="Workspace changed or gate receipt is missing/invalid/expired; re-run POST /v1/check then POST /v1/arm.",
+                audit_details={
                     "mode": "blocked",
                     "action": act,
                     "position_pct": pct,
@@ -4730,34 +4796,9 @@ class RobotGateRuntime:
                     "auto_demoted": auto_dem is not None,
                     "reason": reason,
                 },
+                include_auto_dem=True,
+                auto_dem=auto_dem,
             )
-            cur_trust = self.trust_ladder.get(emb.name)
-            return 200, {
-                "decision": "DENY",
-                "allowed": False,
-                "action": act,
-                "requested_position_pct": pct,
-                "position_pct": round(self.simulated_gripper_pct, 1),
-                "target_steps": target_steps,
-                "jaw_width_mm": jaw_width_mm,
-                "mode": "blocked",
-                "executed_on_hardware": False,
-                "servo_id": None,
-                "speed_cap_pct": GRIPPER_MAX_SPEED_PCT,
-                "torque_cap_pct": GRIPPER_TORQUE_CAP_PCT,
-                "trust_level": int(cur_trust.level),
-                "trust_level_name": cur_trust.level.name,
-                "hardware_eligible": int(cur_trust.level) >= int(TrustLevel.L1_ATOMIC_ASSIST),
-                "readback": None,
-                "hand_hal": hal_verdict.to_dict(),
-                "auto_demoted": auto_dem is not None,
-                "auto_demote": auto_dem,
-                "reason": reason,
-                "next_step_hint": "Workspace changed or gate receipt is missing/invalid/expired; re-run POST /v1/check then POST /v1/arm.",
-                "audit_hash": rec["hash"],
-                "is_hardware_estop": False,
-                "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
-            }
 
         # Case B: L1+ live hardware requested WITHOUT hardwired 12V kill-switch confirmation -> fail-closed DENY
         if not estop_confirmed:
@@ -4765,11 +4806,18 @@ class RobotGateRuntime:
                 "HARDWARE_ESTOP_UNCONFIRMED: live Servo ID 6 motion requires explicit operator confirmation "
                 "of physical hardwired 12V ISO 13850 kill switch (`confirm_hardware_estop=true`)."
             )
-            rec = append_audit_record(
-                audit_path,
-                event="gripper.command",
-                decision="DENY",
-                details={
+            return _grip_resp(
+                200,
+                act_val=act,
+                req_pct=pct,
+                t_steps=target_steps,
+                j_width=jaw_width_mm,
+                trust_rec_override=trust_rec,
+                hw_eligible=True,
+                hand_hal_val=hal_dict,
+                reason=reason,
+                hint="Verify physical hardwired 12V power cutoff / ISO 13850 E-stop is within reach and pass confirm_hardware_estop=true.",
+                audit_details={
                     "mode": "blocked",
                     "action": act,
                     "position_pct": pct,
@@ -4777,30 +4825,6 @@ class RobotGateRuntime:
                     "reason": reason,
                 },
             )
-            return 200, {
-                "decision": "DENY",
-                "allowed": False,
-                "action": act,
-                "requested_position_pct": pct,
-                "position_pct": round(self.simulated_gripper_pct, 1),
-                "target_steps": target_steps,
-                "jaw_width_mm": jaw_width_mm,
-                "mode": "blocked",
-                "executed_on_hardware": False,
-                "servo_id": None,
-                "speed_cap_pct": GRIPPER_MAX_SPEED_PCT,
-                "torque_cap_pct": GRIPPER_TORQUE_CAP_PCT,
-                "trust_level": trust_lvl,
-                "trust_level_name": trust_name,
-                "hardware_eligible": True,
-                "readback": None,
-                "hand_hal": hal_verdict.to_dict(),
-                "reason": reason,
-                "next_step_hint": "Verify physical hardwired 12V power cutoff / ISO 13850 E-stop is within reach and pass confirm_hardware_estop=true.",
-                "audit_hash": rec["hash"],
-                "is_hardware_estop": False,
-                "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
-            }
 
         # Case C: L1+ live hardware WITH confirm_hardware_estop=True -> Pre-flight ALL 6 servos first!
         preflight = self.servo_bus.read_all_servos(
@@ -4811,12 +4835,7 @@ class RobotGateRuntime:
         with self._lock:
             self.latest_servo_telemetry = preflight
 
-        if (
-            not preflight["connected"]
-            or not preflight["all_healthy"]
-            or float(preflight.get("min_voltage_v", 0.0)) < BOB_LIVE_PREFLIGHT_MIN_V
-            or float(preflight.get("max_temp_c", 999.0)) >= BOB_LIVE_PREFLIGHT_MAX_TEMP_C
-        ):
+        if self._servos_unhealthy(preflight, require_all_healthy=True):
             auto_dem = self._autodemote_if_l3(
                 emb.name,
                 reason=(
@@ -4829,11 +4848,21 @@ class RobotGateRuntime:
                 f"{preflight['expected_servos']}, min_V={preflight['min_voltage_v']}V [req>={BOB_LIVE_PREFLIGHT_MIN_V}V], "
                 f"max_T={preflight['max_temp_c']}C [req<{BOB_LIVE_PREFLIGHT_MAX_TEMP_C}C], error={preflight.get('error')})."
             )
-            rec = append_audit_record(
-                audit_path,
-                event="gripper.command",
-                decision="DENY",
-                details={
+            cur_trust = self.trust_ladder.get(emb.name)
+            return _grip_resp(
+                200,
+                act_val=act,
+                req_pct=pct,
+                t_steps=target_steps,
+                j_width=jaw_width_mm,
+                servo_id=GRIPPER_SERVO_ID,
+                speed_cap=BOB_TRUST_CAPS.get(int(cur_trust.level), BOB_TRUST_CAPS[1])["speed_cap_pct"] or GRIPPER_MAX_SPEED_PCT,
+                trust_rec_override=cur_trust,
+                hw_eligible=int(cur_trust.level) >= int(TrustLevel.L1_ATOMIC_ASSIST),
+                hand_hal_val=hal_dict,
+                reason=reason,
+                hint="Verify 12V servo power supply (>=10.5V), cool servos (<60C), and confirm all 6 STS3215 servos are online.",
+                audit_details={
                     "mode": "blocked",
                     "action": act,
                     "position_pct": pct,
@@ -4844,34 +4873,9 @@ class RobotGateRuntime:
                     "auto_demoted": auto_dem is not None,
                     "reason": reason,
                 },
+                include_auto_dem=True,
+                auto_dem=auto_dem,
             )
-            cur_trust = self.trust_ladder.get(emb.name)
-            return 200, {
-                "decision": "DENY",
-                "allowed": False,
-                "action": act,
-                "requested_position_pct": pct,
-                "position_pct": round(self.simulated_gripper_pct, 1),
-                "target_steps": target_steps,
-                "jaw_width_mm": jaw_width_mm,
-                "mode": "blocked",
-                "executed_on_hardware": False,
-                "servo_id": GRIPPER_SERVO_ID,
-                "speed_cap_pct": BOB_TRUST_CAPS.get(int(cur_trust.level), BOB_TRUST_CAPS[1])["speed_cap_pct"] or GRIPPER_MAX_SPEED_PCT,
-                "torque_cap_pct": GRIPPER_TORQUE_CAP_PCT,
-                "trust_level": int(cur_trust.level),
-                "trust_level_name": cur_trust.level.name,
-                "hardware_eligible": int(cur_trust.level) >= int(TrustLevel.L1_ATOMIC_ASSIST),
-                "readback": None,
-                "hand_hal": hal_verdict.to_dict(),
-                "auto_demoted": auto_dem is not None,
-                "auto_demote": auto_dem,
-                "reason": reason,
-                "next_step_hint": "Verify 12V servo power supply (>=10.5V), cool servos (<60C), and confirm all 6 STS3215 servos are online.",
-                "audit_hash": rec["hash"],
-                "is_hardware_estop": False,
-                "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
-            }
 
         # Execute slow, torque-capped, strictly clamped STS3215 write to ONLY Servo ID 6
         caps = BOB_TRUST_CAPS.get(trust_lvl, BOB_TRUST_CAPS[1])
@@ -4886,53 +4890,56 @@ class RobotGateRuntime:
             )
         except Exception as exc:
             reason = f"HARDWARE_WRITE_ERROR: {type(exc).__name__}: {exc}"
-            rec = append_audit_record(
-                audit_path,
-                event="gripper.command",
-                decision="DENY",
-                details={"action": act, "target_steps": target_steps, "reason": reason},
+            return _grip_resp(
+                503,
+                act_val=act,
+                req_pct=pct,
+                t_steps=target_steps,
+                j_width=jaw_width_mm,
+                servo_id=GRIPPER_SERVO_ID,
+                speed_cap=eff_grip_speed_cap,
+                trust_rec_override=trust_rec,
+                hw_eligible=True,
+                hand_hal_val=hal_dict,
+                reason=reason,
+                hint="Check /dev/ttyACM0 connection and retry.",
+                audit_details={"action": act, "target_steps": target_steps, "reason": reason},
             )
-            return 503, {
-                "detail": reason,
-                "decision": "DENY",
-                "allowed": False,
-                "action": act,
-                "requested_position_pct": pct,
-                "position_pct": round(self.simulated_gripper_pct, 1),
-                "target_steps": target_steps,
-                "jaw_width_mm": jaw_width_mm,
-                "mode": "blocked",
-                "executed_on_hardware": False,
-                "servo_id": GRIPPER_SERVO_ID,
-                "speed_cap_pct": eff_grip_speed_cap,
-                "torque_cap_pct": GRIPPER_TORQUE_CAP_PCT,
-                "trust_level": trust_lvl,
-                "trust_level_name": trust_name,
-                "hardware_eligible": True,
-                "readback": None,
-                "hand_hal": hal_verdict.to_dict(),
-                "reason": reason,
-                "next_step_hint": "Check /dev/ttyACM0 connection and retry.",
-                "audit_hash": rec["hash"],
-                "is_hardware_estop": False,
-                "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
-            }
 
         readback = hw_res["readback"]
         actual_pct = float(readback.get("position_pct", pct))
         with self._lock:
             self.simulated_gripper_pct = actual_pct
+            self._last_commanded_gripper_pct = pct
+            self._last_commanded_joints_deg["gripper"] = round(
+                ((int(hw_res["commanded_steps"]) - BOB_JOINT_ZERO_STEPS["gripper"]) / 4096.0) * 360.0, 2
+            )
 
         reason = (
             f"LIVE_HARDWARE_EXECUTED: Servo ID 6 (gripper) commanded to {hw_res['commanded_steps']} steps "
             f"(speed<={eff_grip_speed_cap}%, torque<=40%); readback={readback['position_steps']} steps ({actual_pct:.1f}%), "
             f"load={readback['load_pct']}%, V={readback['voltage_v']}V, T={readback['temp_c']}C."
         )
-        rec = append_audit_record(
-            audit_path,
-            event="gripper.command",
+        code, payload = _grip_resp(
+            200,
             decision="ALLOW",
-            details={
+            allowed=True,
+            act_val=act,
+            req_pct=pct,
+            pos_pct=actual_pct,
+            t_steps=hw_res["commanded_steps"],
+            j_width=jaw_width_mm,
+            mode_val="live_hardware",
+            exec_hw=True,
+            servo_id=GRIPPER_SERVO_ID,
+            speed_cap=eff_grip_speed_cap,
+            trust_rec_override=trust_rec,
+            hw_eligible=True,
+            readback_val=readback,
+            hand_hal_val=hal_dict,
+            reason=reason,
+            hint="Keep physical hardwired 12V ISO 13850 kill switch within reach during live motion.",
+            audit_details={
                 "mode": "live_hardware",
                 "servo_id": GRIPPER_SERVO_ID,
                 "action": act,
@@ -4958,33 +4965,9 @@ class RobotGateRuntime:
                 "position_pct": actual_pct,
                 "target_steps": hw_res["commanded_steps"],
                 "executed_on_hardware": True,
-                "audit_hash": rec["hash"],
+                "audit_hash": payload["audit_hash"],
             }
-
-        return 200, {
-            "decision": "ALLOW",
-            "allowed": True,
-            "action": act,
-            "requested_position_pct": pct,
-            "position_pct": actual_pct,
-            "target_steps": hw_res["commanded_steps"],
-            "jaw_width_mm": jaw_width_mm,
-            "mode": "live_hardware",
-            "executed_on_hardware": True,
-            "servo_id": GRIPPER_SERVO_ID,
-            "speed_cap_pct": eff_grip_speed_cap,
-            "torque_cap_pct": GRIPPER_TORQUE_CAP_PCT,
-            "trust_level": trust_lvl,
-            "trust_level_name": trust_name,
-            "hardware_eligible": True,
-            "readback": readback,
-            "hand_hal": hal_verdict.to_dict(),
-            "reason": reason,
-            "next_step_hint": "Keep physical hardwired 12V ISO 13850 kill switch within reach during live motion.",
-            "audit_hash": rec["hash"],
-            "is_hardware_estop": False,
-            "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
-        }
+        return code, payload
 
     def _select_ollama_model(self) -> str | None:
         try:
@@ -5279,7 +5262,7 @@ class RobotGateRuntime:
             reason = f"Software HOLD latch engaged ({hold_reason})."
             assistant_reply = (
                 "Software HOLD Latch is now ENGAGED (mode=sim, all motion blocked). "
-                "Remember: this is a software boundary — hardwired ISO 13850 E-stops remain required."
+                "Remember: this is a software boundary; hardwired ISO 13850 E-stops remain required."
             )
 
         elif intent == "read_servos":
@@ -5382,10 +5365,10 @@ class RobotGateRuntime:
                     reason = (
                         f"parallel_2f Hand HAL passed (width={g_res['jaw_width_mm']}mm, SF={g_res['hand_hal']['safety_factor']}); "
                         f"simulated jaw updated to {g_res['position_pct']:.1f}%. "
-                        f"Physical Servo ID 6 motion blocked at {trust_name} — promote to L1_ATOMIC_ASSIST + confirm 12V kill switch."
+                        f"Physical Servo ID 6 motion blocked at {trust_name}; promote to L1_ATOMIC_ASSIST + confirm 12V kill switch."
                     )
                     assistant_reply = (
-                        f"Simulated gripper set to {g_res['position_pct']:.1f}% ({g_res['jaw_width_mm']}mm) — Hand HAL passed! "
+                        f"Simulated gripper set to {g_res['position_pct']:.1f}% ({g_res['jaw_width_mm']}mm): Hand HAL passed! "
                         f"Bob is in {trust_name} (zero hardware motion). Promote to L1_ATOMIC_ASSIST and confirm the hardwired 12V kill switch to actuate Servo ID 6."
                     )
                 else:
@@ -6496,7 +6479,7 @@ def create_app(
         """Prove instant SHA-256 tamper detection on an in-memory temp copy (live log untouched)."""
         audit_path = workspace_root / config.audit_path
         if not audit_path.exists() or not audit_path.read_text(encoding="utf-8").strip():
-            return {"valid": False, "error": "no audit records yet — run a check or action first"}
+            return {"valid": False, "error": "no audit records yet; run a check or action first"}
         raw = audit_path.read_text(encoding="utf-8")
         mutated = raw.replace("ALLOW", "ALXOW", 1) if "ALLOW" in raw else raw.replace("PASS", "PXSS", 1)
         if mutated == raw:

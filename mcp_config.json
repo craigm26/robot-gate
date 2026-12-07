@@ -9,7 +9,8 @@
       "env": {
         "GRAFT_DATA_DIR": "${PLUGIN_DATA}",
         "GRAFT_CELL_URL": "http://127.0.0.1:8785",
-        "GRAFT_GATEWAY_URL": "http://127.0.0.1:8080"
+        "GRAFT_GATEWAY_URL": "http://127.0.0.1:8080",
+        "GRAFT_LIDAR_URL": "http://127.0.0.1:8788"
       },
       "tools": {
         "open_workbench": {

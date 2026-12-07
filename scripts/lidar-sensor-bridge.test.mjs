@@ -124,3 +124,24 @@ test("pickPhoneAddress prefers the home Wi-Fi over Tailscale and Docker", () => 
   assert.equal(pickPhoneAddress([{ iface: "tailscale0", address: "100.1.2.3" }]), "100.1.2.3");
   assert.equal(pickPhoneAddress([]), "127.0.0.1");
 });
+
+test("Safari GET / requires valid token and never embeds the server token in HTML", async () => {
+  const unauth = await fetch(base + "/");
+  assert.equal(unauth.status, 401);
+  assert.equal(unauth.headers.get("referrer-policy"), "no-referrer");
+  const unauthBody = await unauth.text();
+  assert.equal(unauthBody.includes(TOKEN), false);
+
+  const wrong = await fetch(base + "/?token=wrong-token-123456");
+  assert.equal(wrong.status, 401);
+  const wrongBody = await wrong.text();
+  assert.equal(wrongBody.includes(TOKEN), false);
+
+  const ok = await fetch(base + `/?token=${encodeURIComponent(TOKEN)}`);
+  assert.equal(ok.status, 200);
+  assert.equal(ok.headers.get("cache-control"), "no-store");
+  assert.equal(ok.headers.get("referrer-policy"), "no-referrer");
+  const okBody = await ok.text();
+  assert.equal(okBody.includes(TOKEN), false);
+  assert.equal(okBody.includes("history.replaceState"), true);
+});

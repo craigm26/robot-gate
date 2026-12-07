@@ -668,17 +668,36 @@ async function main() {
         }
       }
 
-      // 3. Always full-file scan key OSS docs, UI, Python stack, and site files
+      // 3. Always full-file scan key OSS docs, UI, skills, commands, rules, iOS, Python stack, and site files
       const mandatoryFullFiles = [
         path.join(PLUGIN_ROOT, "docs/OPEN_SOURCE_STACK.md"),
+        path.join(PLUGIN_ROOT, "docs/CLAUDE_DESKTOP.md"),
         path.join(PLUGIN_ROOT, "README.md"),
         path.join(PLUGIN_ROOT, "CLAUDE.md"),
+        path.join(PLUGIN_ROOT, "GEMINI.md"),
+        path.join(PLUGIN_ROOT, "rules/AGENTS.md"),
+        path.join(PLUGIN_ROOT, "rules/robot-manifest-guard.md"),
+        path.join(PLUGIN_ROOT, "agents/cell-auditor.md"),
+        path.join(PLUGIN_ROOT, "ui/workbench.html"),
+        path.join(PLUGIN_ROOT, "ui/motion-approval.html"),
         path.join(PLUGIN_ROOT, "ui/cell-scaffolder.html"),
         path.join(REPO_ROOT, "robot-gate/src/robot_gate/oss_stack.py"),
         path.join(SITE_REPO_ROOT, "site/public/connect/index.html"),
         path.join(SITE_REPO_ROOT, "site/public/verify/index.html"),
         path.join(SITE_REPO_ROOT, "site/public/compliance/eu-verifiers.js"),
       ];
+      for (const dirRel of ["skills", "commands", "ios/GraftEyeKit/Sources/GraftEyeKit", "ios/GraftEye/Sources"]) {
+        const dirAbs = path.join(PLUGIN_ROOT, dirRel);
+        if (!fs.existsSync(dirAbs)) continue;
+        const walk = (d) => {
+          for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
+            const p = path.join(d, ent.name);
+            if (ent.isDirectory()) walk(p);
+            else if (/\.(md|swift|yml)$/i.test(ent.name)) mandatoryFullFiles.push(p);
+          }
+        };
+        walk(dirAbs);
+      }
       for (const abs of mandatoryFullFiles) {
         if (!fs.existsSync(abs)) continue;
         scannedFullFiles++;

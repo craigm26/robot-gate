@@ -60,7 +60,7 @@ BOB_STS3215_JOINTS: tuple[tuple[int, str, int], ...] = (
 
 BOB_JOINT_LIMITS_DEG: dict[str, tuple[float, float]] = {
     "shoulder_pan": (-90.0, 90.0),
-    "shoulder_lift": (-75.0, 55.0),
+    "shoulder_lift": (-75.0, 70.0),  # widened to Bob's verified +70 deg hardware cap
     "elbow_flex": (-65.0, 85.0),
     "wrist_flex": (-75.0, 75.0),
     "wrist_roll": (-170.0, 90.0),  # widened 2026-11-30 (Craig) so the wrist camera can face the gripper side
