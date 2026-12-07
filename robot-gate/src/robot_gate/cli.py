@@ -590,7 +590,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
             status = _c("PRE-FLIGHT SIM OK", "33;1")
             print(
                 f"robot-gate check: {status} "
-                f"(Stage 2 hardware_drift: NOT_MEASURED — run with --live before arming physical actuators)"
+                f"(Stage 2 hardware_drift: NOT_MEASURED - run with --live before arming physical actuators)"
             )
             print(f"  (embodiment={receipt.embodiment}, fp={receipt.fingerprint[:12]}, {elapsed_ms}ms)")
         else:
@@ -606,7 +606,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
                 mark = _c("NOT_MEASURED", "33")
             else:
                 mark = _c("FAIL", "31")
-            print(f"  [{mark}] {s.name:20s} — {s.summary}")
+            print(f"  [{mark}] {s.name:20s} - {s.summary}")
             for fail in s.failures:
                 print(f"         -> {_c(fail, '31')}")
         print(f"Receipt ({receipt.signature_alg}): {root / cfg.receipt_path}")
@@ -864,7 +864,7 @@ def _cmd_why(args: argparse.Namespace) -> int:
         if recent_denies:
             print("Recent denied commands:")
             for ts, rc, reason in recent_denies[-5:]:
-                suffix = f" — {reason}" if reason else ""
+                suffix = f" - {reason}" if reason else ""
                 print(f"  [{ts}] {rc}{suffix} | Docs: {_docs_url_for_reason_code(rc)}")
 
     return 0 if receipt.passed else 1
@@ -1089,6 +1089,44 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _sign_cell_and_envelope(
+    root: Path,
+    manifest_path: Path,
+    emb_name: str,
+    *,
+    signing_kid: str,
+    label: str = "Generated",
+) -> tuple[GateConfig, Any, Path]:
+    """Generate Ed25519 keys, sign ROBOT.md, write gate.yaml + baseline snapshot + signed envelope.json."""
+    cfg = GateConfig(embodiment=emb_name, require_signed_manifest=True, signing_kid=signing_kid)
+    priv = root / str(cfg.private_key_path)
+    pub = root / str(cfg.public_key_path)
+    generate_ed25519_keypair(priv, pub)
+    sign_manifest(manifest_path, priv, cfg.signing_kid)
+    cfg.save(root / "gate.yaml")
+
+    manifest = load_manifest(manifest_path)
+    emb = manifest.get_embodiment(emb_name)
+    StaticBaselineProvider().read_snapshot(emb).save(root / cfg.hardware_profile_path)
+
+    env_doc = build_envelope_doc(
+        machine_id=emb.name,
+        workspace_min=emb.workspace.bmin,
+        workspace_max=emb.workspace.bmax,
+        exclusions=[(ex.name, ex.bmin, ex.bmax) for ex in emb.exclusions],
+        max_tcp_velocity_mps=emb.max_tcp_velocity_mps,
+        max_contact_force_n=emb.max_contact_force_n,
+        frame="base_link",
+    )
+    env_ok, env_note = validate_envelope_doc(env_doc)
+    if not env_ok:
+        raise RuntimeError(f"{label} Envelope 0.2 failed validation: {env_note}")
+    signed_env, _ = sign_envelope_doc(env_doc, priv)
+    envelope_path = root / "envelope.json"
+    envelope_path.write_text(json.dumps(signed_env, indent=2) + "\n", encoding="utf-8")
+    return cfg, emb, envelope_path
+
+
 def _run_ros2_zero_install_demo(args: argparse.Namespace) -> int:
     """<10s zero-ROS-install demo: signed UR5e -> 4-stage gate -> ROS 2 stream -> compliance pack."""
     t0 = time.perf_counter()
@@ -1148,36 +1186,7 @@ def _run_ros2_zero_install_demo(args: argparse.Namespace) -> int:
     }
     manifest_path = root / "ROBOT.md"
     manifest_path.write_text(yaml.safe_dump(manifest_doc, sort_keys=False), encoding="utf-8")
-
-    cfg = GateConfig(
-        embodiment=emb_name,
-        require_signed_manifest=True,
-        signing_kid=kid,
-    )
-    priv = root / str(cfg.private_key_path)
-    pub = root / str(cfg.public_key_path)
-    generate_ed25519_keypair(priv, pub)
-    sign_manifest(manifest_path, priv, cfg.signing_kid)
-    cfg.save(root / "gate.yaml")
-
-    manifest = load_manifest(manifest_path)
-    emb = manifest.get_embodiment(emb_name)
-    StaticBaselineProvider().read_snapshot(emb).save(root / cfg.hardware_profile_path)
-
-    env_doc = build_envelope_doc(
-        machine_id=emb.name,
-        workspace_min=emb.workspace.bmin,
-        workspace_max=emb.workspace.bmax,
-        exclusions=[(ex.name, ex.bmin, ex.bmax) for ex in emb.exclusions],
-        max_tcp_velocity_mps=emb.max_tcp_velocity_mps,
-        max_contact_force_n=emb.max_contact_force_n,
-        frame="base_link",
-    )
-    env_ok, env_note = validate_envelope_doc(env_doc)
-    if not env_ok:
-        raise RuntimeError(f"Demo Envelope 0.2 failed validation: {env_note}")
-    signed_env, _ = sign_envelope_doc(env_doc, priv)
-    (root / "envelope.json").write_text(json.dumps(signed_env, indent=2) + "\n", encoding="utf-8")
+    cfg, emb, _ = _sign_cell_and_envelope(root, manifest_path, emb_name, signing_kid=kid, label="Demo")
 
     # Scaffold minimal bounded YAML skill so ai_self_evolving_behavior_bounding is PASS (8/8 controls)
     skills_dir = root / "skills"
@@ -1411,7 +1420,7 @@ def _run_ros2_zero_install_demo(args: argparse.Namespace) -> int:
             else ("PRE-FLIGHT SIM OK (Stage 2 hardware_drift: NOT_MEASURED)" if receipt.sim_only_passed else "FAIL")
         )
         print("=" * 76)
-        print(f"  Graft Robotics — Zero-ROS-Install Demo (`robot-gate demo --ros2`): {status_lbl}")
+        print(f"  Graft Robotics - Zero-ROS-Install Demo (`robot-gate demo --ros2`): {status_lbl}")
         print(f"  Workspace  : {root}  (UR5e, 0 ROS 2 / 0 hardware required, {elapsed_ms} ms)")
         print("=" * 76)
         print(
@@ -1532,7 +1541,7 @@ def _cmd_devices_scan(args: argparse.Namespace) -> int:
         return 0
     print(f"Discovered {res['discovered_count']} helpful environment device(s): {res['by_modality']}")
     for d in res["devices"]:
-        print(f"  [{d['modality']:13s}] {d['device_id']:22s} ({d['endpoint']}) — {d['robot_benefit']}")
+        print(f"  [{d['modality']:13s}] {d['device_id']:22s} ({d['endpoint']}) - {d['robot_benefit']}")
     return 0
 
 
@@ -1741,7 +1750,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2))
     else:
         owned_desc = ", ".join([*baseline_machines, *catalog_acquired]) or "none (manual baseline)"
-        print(f"robot-gate plan — Shop Swarm & CapEx ROI Planner")
+        print("robot-gate plan - Shop Swarm & CapEx ROI Planner")
         print(
             f"  Owned:        {owned_desc}\n"
             f"  Parameters:   ${params.billing_rate_usd_hr:,.2f}/hr | "
@@ -1891,7 +1900,7 @@ def _cmd_ros2_bridge(args: argparse.Namespace) -> int:
                 print(json.dumps(payload, indent=2))
             else:
                 print(
-                    "robot-gate ros2-bridge [SHADOW MODE — L0_OBSERVE / ZERO PHYSICAL REPUBLISH]"
+                    "robot-gate ros2-bridge [SHADOW MODE - L0_OBSERVE / ZERO PHYSICAL REPUBLISH]"
                 )
                 print(
                     "  Notice: ROS 2 `rclpy` is not installed in this environment (no live ROS 2 DDS node started)."
@@ -2343,11 +2352,11 @@ def _cmd_spoc(args: argparse.Namespace) -> int:
     return 0 if res.allowed else 1
 
 
-def _cmd_eu_shadow_report(args: argparse.Namespace) -> int:
+def _run_eu_doc_cmd(args: argparse.Namespace, generator: Any, header: str, path_labels: tuple[tuple[str, str], ...]) -> int:
     root = Path(args.dir).resolve()
     out_dir = Path(args.out).expanduser().resolve() if getattr(args, "out", None) else None
     try:
-        res = generate_eu_shadow_report(
+        res = generator(
             root,
             output_dir=out_dir,
             lang=getattr(args, "lang", "en"),
@@ -2363,37 +2372,28 @@ def _cmd_eu_shadow_report(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps({"ok": True, **res.to_dict()}, indent=2))
     else:
-        print(f"Generated 48h L0 OBSERVE shadow-trial report ({res.lang.upper()}):")
-        print(f"  JSON: {res.json_path}")
-        print(f"  HTML: {res.html_path}")
-        print(f"  MD  : {res.md_path}")
+        print(f"{header} ({res.lang.upper()}):")
+        for lbl, attr in path_labels:
+            print(f"  {lbl}: {getattr(res, attr)}")
     return 0
+
+
+def _cmd_eu_shadow_report(args: argparse.Namespace) -> int:
+    return _run_eu_doc_cmd(
+        args,
+        generate_eu_shadow_report,
+        "Generated 48h L0 OBSERVE shadow-trial report",
+        (("JSON", "json_path"), ("HTML", "html_path"), ("MD  ", "md_path")),
+    )
 
 
 def _cmd_digital_instructions(args: argparse.Namespace) -> int:
-    root = Path(args.dir).resolve()
-    out_dir = Path(args.out).expanduser().resolve() if getattr(args, "out", None) else None
-    try:
-        res = generate_digital_instructions(
-            root,
-            output_dir=out_dir,
-            lang=getattr(args, "lang", "en"),
-            organization=getattr(args, "org", None),
-            embodiment=getattr(args, "embodiment", None),
-        )
-    except Exception as exc:  # noqa: BLE001
-        if args.json:
-            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
-        else:
-            print(f"error: {exc}", file=sys.stderr)
-        return 2
-    if args.json:
-        print(json.dumps({"ok": True, **res.to_dict()}, indent=2))
-    else:
-        print(f"Generated EU MR Art. 10(7) Digital Boundary Instructions ({res.lang.upper()}):")
-        print(f"  MD  : {res.md_path}")
-        print(f"  HTML: {res.html_path}")
-    return 0
+    return _run_eu_doc_cmd(
+        args,
+        generate_digital_instructions,
+        "Generated EU MR Art. 10(7) Digital Boundary Instructions",
+        (("MD  ", "md_path"), ("HTML", "html_path")),
+    )
 
 
 _CONNECT_CLOUD_CLIENTS: frozenset[str] = frozenset({"claude", "antigravity", "codex", "gemini", "cursor"})
@@ -2642,50 +2642,37 @@ def _render_connect_client_config(
         }
         return "cursor-mcp.json", json.dumps(doc, indent=2) + "\n"
 
+    # Local air-gapped LLM configs: mlx (Apple Silicon) or gemma4 (Ollama)
     if client == "mlx":
-        doc = {
-            "mode": "airgapped_lan" if airgapped else "local_lan",
-            "itar_ear_cloud_disabled": airgapped,
-            "vault_disabled": True if airgapped else (not vault_enabled),
-            "llm_backend": {
-                "provider": "apple_silicon_mlx",
-                "base_url": f"http://127.0.0.1:{DEFAULT_OLLAMA_PORT}/v1",
-                "model": "mlx-community/gemma-4-e4b-it-4bit",
-                "launch_command": (
-                    f"mlx_lm.server --model mlx-community/gemma-4-e4b-it-4bit "
-                    f"--host 127.0.0.1 --port {DEFAULT_OLLAMA_PORT}"
-                ),
-            },
-            "mcp_server": {
-                "command": "robot-gate",
-                "args": ["mcp", "--dir", ws_str],
-            },
-            "embodiment": embodiment,
-            "starting_trust_level": "L0_OBSERVE",
-            "safety_boundary": SAFETY_BOUNDARY_STATEMENT,
+        filename = "mlx-client-config.json"
+        llm_backend = {
+            "provider": "apple_silicon_mlx",
+            "base_url": f"http://127.0.0.1:{DEFAULT_OLLAMA_PORT}/v1",
+            "model": "mlx-community/gemma-4-e4b-it-4bit",
+            "launch_command": (
+                f"mlx_lm.server --model mlx-community/gemma-4-e4b-it-4bit "
+                f"--host 127.0.0.1 --port {DEFAULT_OLLAMA_PORT}"
+            ),
         }
-        return "mlx-client-config.json", json.dumps(doc, indent=2) + "\n"
-
-    # gemma4 (Ollama local air-gapped)
-    doc = {
-        "mode": "airgapped_lan" if airgapped else "local_lan",
-        "itar_ear_cloud_disabled": airgapped,
-        "vault_disabled": True if airgapped else (not vault_enabled),
-        "llm_backend": {
+    else:
+        filename = "gemma4-ollama-config.json"
+        llm_backend = {
             "provider": "ollama_gemma4",
             "base_url": f"http://127.0.0.1:{DEFAULT_OLLAMA_PORT}",
             "model": "gemma4:e4b-it-qat",
             "launch_command": "ollama run gemma4:e4b-it-qat",
-        },
-        "mcp_server": {
-            "command": "robot-gate",
-            "args": ["mcp", "--dir", ws_str],
-        },
+        }
+    doc = {
+        "mode": "airgapped_lan" if airgapped else "local_lan",
+        "itar_ear_cloud_disabled": airgapped,
+        "vault_disabled": True if airgapped else (not vault_enabled),
+        "llm_backend": llm_backend,
+        "mcp_server": {"command": "robot-gate", "args": ["mcp", "--dir", ws_str]},
         "embodiment": embodiment,
         "starting_trust_level": "L0_OBSERVE",
         "safety_boundary": SAFETY_BOUNDARY_STATEMENT,
     }
-    return "gemma4-ollama-config.json", json.dumps(doc, indent=2) + "\n"
+    return filename, json.dumps(doc, indent=2) + "\n"
 
 
 def _render_connect_script(
@@ -2712,7 +2699,7 @@ def _render_connect_script(
         "",
         f"# Graft Robotics 1-Command Connect Script ({client} -> {robot} / {env_key})",
         "# Starting Tier: L0_OBSERVE (0% physical motor actuation until verified & graduated)",
-        "# Mandatory Safety Boundary (ISO 13850 / ISO 13849-1): software pre-flight boundary only —",
+        "# Mandatory Safety Boundary (ISO 13850 / ISO 13849-1): software pre-flight boundary only;",
         "# claims zero PL/SIL safety credit and NEVER replaces a hardwired physical E-stop.",
         "",
         f"WORKSPACE_DIR={q_ws}",
@@ -2780,7 +2767,7 @@ def _render_connect_script(
                 'if [ -n "${GRAFT_VAULT_API_KEY:-}" ]; then',
                 '  robot-gate vault push --dir "$WORKSPACE_DIR"',
                 "else",
-                '  echo "[graft] GRAFT_VAULT_API_KEY unset — staying 100% offline (zero phone-home)."',
+                '  echo "[graft] GRAFT_VAULT_API_KEY unset - staying 100% offline (zero phone-home)."',
                 "fi",
                 "",
             ]
@@ -2829,7 +2816,7 @@ def _render_first_prompt(
         )
     )
     return (
-        f"# First Safe L0 OBSERVE Prompt — {client_label} -> {robot_label}\n\n"
+        f"# First Safe L0 OBSERVE Prompt: {client_label} -> {robot_label}\n\n"
         f"> **Environment:** {env_label} (`{embodiment}`)  \n"
         f"> **Mode:** {mode_note}  \n"
         f"> **Safety Boundary (ISO 13850 / ISO 13849-1):** {SAFETY_BOUNDARY_STATEMENT}\n\n"
@@ -2939,37 +2926,9 @@ def _cmd_connect(args: argparse.Namespace) -> int:
 
     manifest_path = root / "ROBOT.md"
     manifest_path.write_text(yaml.safe_dump(manifest_doc, sort_keys=False), encoding="utf-8")
-
-    cfg = GateConfig(
-        embodiment=emb_name,
-        require_signed_manifest=True,
-        signing_kid=f"connect-{robot}-1",
+    cfg, emb, envelope_path = _sign_cell_and_envelope(
+        root, manifest_path, emb_name, signing_kid=f"connect-{robot}-1", label="Generated"
     )
-    priv = root / str(cfg.private_key_path)
-    pub = root / str(cfg.public_key_path)
-    generate_ed25519_keypair(priv, pub)
-    sign_manifest(manifest_path, priv, cfg.signing_kid)
-    cfg.save(root / "gate.yaml")
-
-    manifest = load_manifest(manifest_path)
-    emb = manifest.get_embodiment(emb_name)
-    StaticBaselineProvider().read_snapshot(emb).save(root / cfg.hardware_profile_path)
-
-    env_doc = build_envelope_doc(
-        machine_id=emb.name,
-        workspace_min=emb.workspace.bmin,
-        workspace_max=emb.workspace.bmax,
-        exclusions=[(ex.name, ex.bmin, ex.bmax) for ex in emb.exclusions],
-        max_tcp_velocity_mps=emb.max_tcp_velocity_mps,
-        max_contact_force_n=emb.max_contact_force_n,
-        frame="base_link",
-    )
-    env_ok, env_note = validate_envelope_doc(env_doc)
-    if not env_ok:
-        raise RuntimeError(f"Generated Envelope 0.2 failed validation: {env_note}")
-    signed_env, _ = sign_envelope_doc(env_doc, priv)
-    envelope_path = root / "envelope.json"
-    envelope_path.write_text(json.dumps(signed_env, indent=2) + "\n", encoding="utf-8")
 
     # Initialize Trust Ladder explicitly in L0_OBSERVE
     TrustLadder(state_path=root / ".robot-gate" / "trust_ladder.json").get(emb_name)
@@ -3220,7 +3179,7 @@ def _cmd_interop_status(args: argparse.Namespace) -> int:
                 suffix = f" (last={rev})" if rev else ""
                 print(f"    - {zid}: KEEP-OUT (FAIL-CLOSED){suffix}")
     else:
-        print("    - (no shared zones declared — all shared zones default to KEEP-OUT (FAIL-CLOSED))")
+        print("    - (no shared zones declared; all shared zones default to KEEP-OUT (FAIL-CLOSED))")
 
     receipts = payload.get("recent_receipts") or []
     print(f"  Causal Receipts: {len(receipts)} recent")
@@ -3497,7 +3456,7 @@ def _cmd_sensors_status(args: argparse.Namespace) -> int:
                 f"ttl={s.get('freshness_ttl_ms')}ms frame={s.get('frame_id', 'base_link')} [{fresh_str}]"
             )
     else:
-        print("    - (none registered — use `robot-gate sensors propose --id <id> --modality <modality>`)")
+        print("    - (none registered; use `robot-gate sensors propose --id <id> --modality <modality>`)")
 
     violations = hg.get("violations") or []
     if violations:
@@ -3644,7 +3603,7 @@ def _cmd_registry_check(args: argparse.Namespace) -> int:
             mark = _c("ADVISORY_ONLY", "36")
         else:
             mark = _c("EXPOSED      ", "31;1")
-        print(f"  [{mark}] {f.advisory_id} ({f.severity.upper():8s}) {f.deny_code} — {f.reason}")
+        print(f"  [{mark}] {f.advisory_id} ({f.severity.upper():8s}) {f.deny_code} - {f.reason}")
         if f.status != "COVERED":
             print(f"                  remediation: {f.remediation_action}")
     print(f"  Safety Boundary : {result.iso_13850_boundary}")
@@ -4444,7 +4403,7 @@ def build_parser() -> argparse.ArgumentParser:
         "       robot-gate registry check --dir .             Offline-audit cell against Hazard Registry\n"
         "       robot-gate vault status                       Opt-in Fleet Vault (0 network without key)\n"
         "\n"
-        "Safety Boundary: Software pre-flight gate only — paired with hardwired ISO 13850 E-stops (0 PL/SIL credit)."
+        "Safety Boundary: Software pre-flight gate only; paired with hardwired ISO 13850 E-stops (0 PL/SIL credit)."
     )
     parser = argparse.ArgumentParser(
         prog="robot-gate",
@@ -4454,6 +4413,37 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("-v", "--version", action="version", version=f"robot-gate {__version__}")
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    def _add_doc_export_args(p: argparse.ArgumentParser, out_help: str, lang_help: str) -> None:
+        p.add_argument("--dir", default=".", help="Workspace directory")
+        p.add_argument("--out", default=None, help=out_help)
+        p.add_argument("--lang", default="en", choices=list(SUPPORTED_PACK_LANGUAGES), help=lang_help)
+        p.add_argument("--org", default=None, help="Organization legal name override")
+        p.add_argument("--embodiment", default=None, help="Embodiment name override")
+        p.add_argument("--json", action="store_true", help="Output structured JSON")
+
+    def _add_microduck_conn_override_args(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--dir", default=".", help="Workspace directory containing .robot-gate/microduck_pairing.json")
+        p.add_argument("--transport", choices=["tcp", "unix"], default=None, help="Override transport")
+        p.add_argument("--host", default=None, help="Override host")
+        p.add_argument("--port", type=int, default=None, help="Override TCP port")
+        p.add_argument("--socket", default=None, help="Override Unix socket path")
+        p.add_argument("--token", default=None, help="Override bridge token")
+        p.add_argument("--token-file", default=None, help="Override bridge token file")
+        p.add_argument("--timeout", type=float, default=2.0, help="RPC timeout seconds")
+        p.add_argument("--json", action="store_true", help="Output structured JSON")
+
+    def _add_passport_lineage_args(p: argparse.ArgumentParser, *, publish_help: str) -> None:
+        p.add_argument("--dir", default=".", help="Workspace directory for .robot-gate/passport_lineage.json lookup (with --with-lineage)")
+        p.add_argument("--lineage-file", default=None, help="Explicit path to passport_lineage.json (with --with-lineage)")
+        p.add_argument(
+            "--with-lineage",
+            action="store_true",
+            help="Walk .robot-gate/passport_lineage.json in ascending sequence order and log unlogged ancestors first (prevents HTTP 409)",
+        )
+        p.add_argument("--api", default=PASSPORT_LOG_API, help=argparse.SUPPRESS)
+        p.add_argument("--publish", action="store_true", help=publish_help)
+        p.add_argument("--passports-api", default=PASSPORTS_API, help=argparse.SUPPRESS)
 
     p_init = sub.add_parser("init", help="Initialize ROBOT.md, gate.yaml, keys, and baseline profile")
     p_init.add_argument("--dir", default=".", help="Target workspace directory")
@@ -5077,24 +5067,14 @@ def build_parser() -> argparse.ArgumentParser:
         "eu-shadow-report",
         help="Generate 48-hour zero-motion L0 OBSERVE shadow-trial report for BetrSichV & EU CE pre-audit",
     )
-    p_shd.add_argument("--dir", default=".", help="Workspace directory")
-    p_shd.add_argument("--out", default=None, help="Output directory (default: <dir>/.robot-gate/shadow_report)")
-    p_shd.add_argument("--lang", default="en", choices=list(SUPPORTED_PACK_LANGUAGES), help="Report language (en, de, fr)")
-    p_shd.add_argument("--org", default=None, help="Organization legal name override")
-    p_shd.add_argument("--embodiment", default=None, help="Embodiment name override")
-    p_shd.add_argument("--json", action="store_true", help="Output structured JSON")
+    _add_doc_export_args(p_shd, "Output directory (default: <dir>/.robot-gate/shadow_report)", "Report language (en, de, fr)")
     p_shd.set_defaults(func=_cmd_eu_shadow_report)
 
     p_di = sub.add_parser(
         "digital-instructions",
         help="Generate EU Machinery Regulation Art. 10(7) downloadable/printable digital boundary instructions (EN/DE/FR)",
     )
-    p_di.add_argument("--dir", default=".", help="Workspace directory")
-    p_di.add_argument("--out", default=None, help="Output directory (default: <dir>/.robot-gate/digital_instructions)")
-    p_di.add_argument("--lang", default="en", choices=list(SUPPORTED_PACK_LANGUAGES), help="Instructions language (en, de, fr)")
-    p_di.add_argument("--org", default=None, help="Organization legal name override")
-    p_di.add_argument("--embodiment", default=None, help="Embodiment name override")
-    p_di.add_argument("--json", action="store_true", help="Output structured JSON")
+    _add_doc_export_args(p_di, "Output directory (default: <dir>/.robot-gate/digital_instructions)", "Instructions language (en, de, fr)")
     p_di.set_defaults(func=_cmd_digital_instructions)
 
     p_interop = sub.add_parser(
@@ -5323,34 +5303,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_pl = pp_sub.add_parser("log", help="Add a signed passport's hash to the public log at graftrobotics.ai")
     p_pl.add_argument("passport", help="Path to GRAFT_CELL_PASSPORT.json")
     p_pl.add_argument("--key", required=True, help="Signer's public key: PEM file, JWK JSON or keyring JSON")
-    p_pl.add_argument("--dir", default=".", help="Workspace directory for .robot-gate/passport_lineage.json lookup (with --with-lineage)")
-    p_pl.add_argument("--lineage-file", default=None, help="Explicit path to passport_lineage.json (with --with-lineage)")
-    p_pl.add_argument(
-        "--with-lineage",
-        action="store_true",
-        help="Walk .robot-gate/passport_lineage.json in ascending sequence order and log unlogged ancestors first (prevents HTTP 409)",
-    )
     p_pl.add_argument("--out", default=None, help="Where to save the returned log entry (default: <passport>.log-entry.json)")
-    p_pl.add_argument("--api", default=PASSPORT_LOG_API, help=argparse.SUPPRESS)
-    p_pl.add_argument("--publish", action="store_true", help="Also publish the passport at graftrobotics.ai/p/<hash> so you can send a link (its contents become public)")
-    p_pl.add_argument("--passports-api", default=PASSPORTS_API, help=argparse.SUPPRESS)
+    _add_passport_lineage_args(
+        p_pl,
+        publish_help="Also publish the passport at graftrobotics.ai/p/<hash> so you can send a link (its contents become public)",
+    )
     p_pl.add_argument("--json", action="store_true", help="Output structured JSON")
     p_pl.set_defaults(func=_cmd_passport_log)
     p_ph = pp_sub.add_parser("handover", help="Build the folder you give your customer: pack, passport, public key, log entry and a plain note")
     p_ph.add_argument("--pack", required=True, help="graft-compliance-pack.zip from `robot-gate compliance-pack`")
     p_ph.add_argument("--key", required=True, help="Your PUBLIC signing key (PEM, JWK or keyring JSON)")
-    p_ph.add_argument("--dir", default=".", help="Workspace directory for .robot-gate/passport_lineage.json lookup (with --with-lineage)")
-    p_ph.add_argument("--lineage-file", default=None, help="Explicit path to passport_lineage.json (with --with-lineage)")
     p_ph.add_argument("--out", default=None, help="Output folder (default: ./handover-<passport id>); a .zip of it is written alongside")
     p_ph.add_argument("--log", action="store_true", help="Also add the passport to the public log and include the entry")
-    p_ph.add_argument(
-        "--with-lineage",
-        action="store_true",
-        help="Walk .robot-gate/passport_lineage.json in ascending sequence order and log unlogged ancestors first (prevents HTTP 409)",
+    _add_passport_lineage_args(
+        p_ph,
+        publish_help="Also publish the passport at graftrobotics.ai/p/<hash> and put the link in the customer's note (its contents become public)",
     )
-    p_ph.add_argument("--api", default=PASSPORT_LOG_API, help=argparse.SUPPRESS)
-    p_ph.add_argument("--publish", action="store_true", help="Also publish the passport at graftrobotics.ai/p/<hash> and put the link in the customer's note (its contents become public)")
-    p_ph.add_argument("--passports-api", default=PASSPORTS_API, help=argparse.SUPPRESS)
     p_ph.set_defaults(func=_cmd_passport_handover)
 
     p_md = sub.add_parser(
@@ -5382,27 +5350,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_mdpair.set_defaults(func=_cmd_microduck_pair)
 
     p_mdh = md_sub.add_parser("health", help="Read-only robot.health check against a paired MicroDuck")
-    p_mdh.add_argument("--dir", default=".", help="Workspace directory containing .robot-gate/microduck_pairing.json")
-    p_mdh.add_argument("--transport", choices=["tcp", "unix"], default=None, help="Override transport")
-    p_mdh.add_argument("--host", default=None, help="Override host")
-    p_mdh.add_argument("--port", type=int, default=None, help="Override TCP port")
-    p_mdh.add_argument("--socket", default=None, help="Override Unix socket path")
-    p_mdh.add_argument("--token", default=None, help="Override bridge token")
-    p_mdh.add_argument("--token-file", default=None, help="Override bridge token file")
-    p_mdh.add_argument("--timeout", type=float, default=2.0, help="RPC timeout seconds")
-    p_mdh.add_argument("--json", action="store_true", help="Output structured JSON")
+    _add_microduck_conn_override_args(p_mdh)
     p_mdh.set_defaults(func=_cmd_microduck_health)
 
     p_mds = md_sub.add_parser("stop", help="Send software STOP (zeroed robot.move + robot.stop) to a paired MicroDuck (0 PL/SIL)")
-    p_mds.add_argument("--dir", default=".", help="Workspace directory containing .robot-gate/microduck_pairing.json")
-    p_mds.add_argument("--transport", choices=["tcp", "unix"], default=None, help="Override transport")
-    p_mds.add_argument("--host", default=None, help="Override host")
-    p_mds.add_argument("--port", type=int, default=None, help="Override TCP port")
-    p_mds.add_argument("--socket", default=None, help="Override Unix socket path")
-    p_mds.add_argument("--token", default=None, help="Override bridge token")
-    p_mds.add_argument("--token-file", default=None, help="Override bridge token file")
-    p_mds.add_argument("--timeout", type=float, default=2.0, help="RPC timeout seconds")
-    p_mds.add_argument("--json", action="store_true", help="Output structured JSON")
+    _add_microduck_conn_override_args(p_mds)
     p_mds.set_defaults(func=_cmd_microduck_stop)
 
     p_mdi = md_sub.add_parser("import-castor", help="Import an OpenCastor `castor duck` ROBOT.md into an Ed25519-signed Graft cell")
@@ -5445,6 +5397,47 @@ def _cmd_microduck_probe(args: argparse.Namespace) -> int:
     return 0
 
 
+def _scaffold_microduck_workspace(root: Path, args: argparse.Namespace) -> int:
+    import contextlib
+    import io
+
+    init_ns = argparse.Namespace(
+        dir=str(root),
+        preset="microduck",
+        org=args.org,
+        kid=args.kid,
+        sign=True,
+        force=bool(args.force),
+        with_gateway=False,
+        with_robot_md=False,
+        with_rcan=False,
+        rrf_url=None,
+        with_hal=False,
+    )
+    if args.json:
+        with contextlib.redirect_stdout(io.StringIO()):
+            return _cmd_init(init_ns)
+    return _cmd_init(init_ns)
+
+
+def _resolve_microduck_conn(args: argparse.Namespace) -> tuple[str, str, int, str, str | None]:
+    from .microduck_bridge_client import (
+        DEFAULT_BRIDGE_PORT,
+        DEFAULT_ROBOTD_SOCKET,
+        load_pairing_metadata,
+        resolve_token,
+    )
+
+    root = Path(args.dir).resolve()
+    meta = load_pairing_metadata(root) or {}
+    transport = str(args.transport or meta.get("transport") or ("unix" if args.socket else "tcp"))
+    host = str(args.host or meta.get("host") or "microduck.local")
+    port = int(args.port or meta.get("port") or DEFAULT_BRIDGE_PORT)
+    sock_path = str(args.socket or meta.get("socket_path") or DEFAULT_ROBOTD_SOCKET)
+    token = resolve_token(args.token, args.token_file or meta.get("token_file")) if transport == "tcp" else None
+    return transport, host, port, sock_path, token
+
+
 def _cmd_microduck_pair(args: argparse.Namespace) -> int:
     from .microduck_bridge_client import (
         DEFAULT_BRIDGE_PORT,
@@ -5480,29 +5473,8 @@ def _cmd_microduck_pair(args: argparse.Namespace) -> int:
             print(f"error: MicroDuck pairing failed (fail-closed): {exc}", file=sys.stderr)
         return 1
 
-    # Scaffold and Ed25519-sign a Graft MicroDuck L0_OBSERVE workspace if not yet initialized
     if not (root / "ROBOT.md").is_file() or args.force:
-        import contextlib
-        import io
-
-        init_ns = argparse.Namespace(
-            dir=str(root),
-            preset="microduck",
-            org=args.org,
-            kid=args.kid,
-            sign=True,
-            force=bool(args.force),
-            with_gateway=False,
-            with_robot_md=False,
-            with_rcan=False,
-            rrf_url=None,
-            with_hal=False,
-        )
-        if args.json:
-            with contextlib.redirect_stdout(io.StringIO()):
-                rc = _cmd_init(init_ns)
-        else:
-            rc = _cmd_init(init_ns)
+        rc = _scaffold_microduck_workspace(root, args)
         if rc != 0:
             return rc
 
@@ -5545,31 +5517,12 @@ def _cmd_microduck_pair(args: argparse.Namespace) -> int:
 
 
 def _cmd_microduck_health(args: argparse.Namespace) -> int:
-    from .microduck_bridge_client import (
-        DEFAULT_BRIDGE_PORT,
-        DEFAULT_ROBOTD_SOCKET,
-        MicroDuckBridgeClient,
-        MicroDuckBridgeError,
-        load_pairing_metadata,
-        resolve_token,
-    )
+    from .microduck_bridge_client import MicroDuckBridgeClient, MicroDuckBridgeError
 
-    root = Path(args.dir).resolve()
-    meta = load_pairing_metadata(root) or {}
-    transport = str(args.transport or meta.get("transport") or ("unix" if args.socket else "tcp"))
-    host = str(args.host or meta.get("host") or "microduck.local")
-    port = int(args.port or meta.get("port") or DEFAULT_BRIDGE_PORT)
-    sock_path = str(args.socket or meta.get("socket_path") or DEFAULT_ROBOTD_SOCKET)
-    token = resolve_token(args.token, args.token_file or meta.get("token_file")) if transport == "tcp" else None
-
+    transport, host, port, sock_path, token = _resolve_microduck_conn(args)
     try:
         with MicroDuckBridgeClient(
-            transport=transport,
-            host=host,
-            port=port,
-            socket_path=sock_path,
-            token=token,
-            timeout_s=float(args.timeout),
+            transport=transport, host=host, port=port, socket_path=sock_path, token=token, timeout_s=float(args.timeout)
         ) as cli:
             health = cli.health()
             greeting = cli.greeting
@@ -5588,31 +5541,12 @@ def _cmd_microduck_health(args: argparse.Namespace) -> int:
 
 
 def _cmd_microduck_stop(args: argparse.Namespace) -> int:
-    from .microduck_bridge_client import (
-        DEFAULT_BRIDGE_PORT,
-        DEFAULT_ROBOTD_SOCKET,
-        MicroDuckBridgeClient,
-        MicroDuckBridgeError,
-        load_pairing_metadata,
-        resolve_token,
-    )
+    from .microduck_bridge_client import MicroDuckBridgeClient, MicroDuckBridgeError
 
-    root = Path(args.dir).resolve()
-    meta = load_pairing_metadata(root) or {}
-    transport = str(args.transport or meta.get("transport") or ("unix" if args.socket else "tcp"))
-    host = str(args.host or meta.get("host") or "microduck.local")
-    port = int(args.port or meta.get("port") or DEFAULT_BRIDGE_PORT)
-    sock_path = str(args.socket or meta.get("socket_path") or DEFAULT_ROBOTD_SOCKET)
-    token = resolve_token(args.token, args.token_file or meta.get("token_file")) if transport == "tcp" else None
-
+    transport, host, port, sock_path, token = _resolve_microduck_conn(args)
     try:
         with MicroDuckBridgeClient(
-            transport=transport,
-            host=host,
-            port=port,
-            socket_path=sock_path,
-            token=token,
-            timeout_s=float(args.timeout),
+            transport=transport, host=host, port=port, socket_path=sock_path, token=token, timeout_s=float(args.timeout)
         ) as cli:
             ack = cli.stop()
     except MicroDuckBridgeError as exc:
@@ -5631,8 +5565,6 @@ def _cmd_microduck_stop(args: argparse.Namespace) -> int:
 
 
 def _cmd_microduck_import_castor(args: argparse.Namespace) -> int:
-    import contextlib
-    import io
     from .manifest import _parse_yaml_body, _strip_sig_footer
     from .microduck_bridge_client import DEFAULT_BRIDGE_PORT, DEFAULT_ROBOTD_SOCKET, save_pairing_metadata
 
@@ -5652,24 +5584,7 @@ def _cmd_microduck_import_castor(args: argparse.Namespace) -> int:
     sock_path = str(md_block.get("socket") or DEFAULT_ROBOTD_SOCKET)
 
     root = Path(args.dir).resolve()
-    init_ns = argparse.Namespace(
-        dir=str(root),
-        preset="microduck",
-        org=args.org,
-        kid=args.kid,
-        sign=True,
-        force=bool(args.force),
-        with_gateway=False,
-        with_robot_md=False,
-        with_rcan=False,
-        rrf_url=None,
-        with_hal=False,
-    )
-    if args.json:
-        with contextlib.redirect_stdout(io.StringIO()):
-            rc = _cmd_init(init_ns)
-    else:
-        rc = _cmd_init(init_ns)
+    rc = _scaffold_microduck_workspace(root, args)
     if rc != 0:
         return rc
     pair_path = save_pairing_metadata(

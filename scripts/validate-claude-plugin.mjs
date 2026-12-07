@@ -37,6 +37,7 @@ const EXPECTED_COMMANDS = [
   "compliance.md",
   "diagnose.md",
   "hold.md",
+  "operate.md",
   "preflight.md",
   "setup-cell.md",
 ];

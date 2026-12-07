@@ -3,12 +3,12 @@
  * Graft Robotics Workbench MCP Server - Zero-Dependency Node.js ESM (>=20)
  *
  * Newline-delimited JSON-RPC 2.0 stdio MCP server exposing:
- * - 13 model-callable tools + 17 app-only tools (_meta.ui.visibility: ["app"]) = 30 total
+ * - 14 model-callable tools + 19 app-only tools (_meta.ui.visibility: ["app"]) = 33 total
  * - 3 ui:// MCP App HTML resources (strict CSP, text/html;profile=mcp-app) + graft://cell/state
- * - Real live HTTP bridging to `robot-gate serve` (:8785) and `robot-md-gateway` (:8080)
- *   with automatic sim/offline fallback, live STS3215 telemetry, camera frames, and Bob poses
- * - Exact Kay-Kajiya 5-stage swept-path evaluation, Ed25519 cell scaffolding,
- *   Tighten/Widen auto-demotion, and persistent state under GRAFT_DATA_DIR.
+ * - Live HTTP bridging to robot-gate (:8785), opt-in robot-md-gateway (:8080),
+ *   OAK-D Lite depth (:8787), and iPhone LiDAR Side Cam (:8788/:8789, graft.lidar_sensor/0.1)
+ * - Deterministic 5-stage Kay-Kajiya swept-path gate, Ed25519 signing, Tighten/Widen auto-demotion,
+ *   STS3215 load/contact-resistance telemetry, and Watch Space bounded intuition.
  *
  * Hardware Safety Boundary: 0 PL/SIL software pre-flight check only.
  * Never replaces hardwired ISO 13850 emergency stops or ISO 13849-1 safety relays.
@@ -23,8 +23,6 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-const execFileAsync = promisify(execFile);
-
 import {
   DEMO_MOVES,
   PRESET_LIST,
@@ -32,14 +30,19 @@ import {
   TRUST_ORDER,
   buildDemoMovesForEnvelope,
   computeAnalyticalJoints,
+  computeArmLinks3D,
+  deriveMountGeometry,
   evaluateSweptPlan,
   getPreset,
+  getPresetKinematics,
   getTrustTier,
   isValidBox,
   normalizePresetId,
   normalizeTrustLevel,
   probeLocalHardware,
+  resolveDenyRecovery,
   sha256Hex,
+  solveArmIK3D,
 } from "./geometry-kernel.mjs";
 
 import {
@@ -67,16 +70,33 @@ import {
 import {
   BOB_NAMED_POSES,
   DEFAULT_DEPTH_URL,
+  DEFAULT_LIDAR_HTTPS_URL,
+  DEFAULT_LIDAR_URL,
+  LIDAR_PARTICIPANT_SAFETY_NOTICE,
+  SERVO_LOAD_SAFETY_NOTICE,
   createDepthClient,
+  createLidarSensorClient,
   createLiveBridge,
+  normalizeIphoneParticipant,
+  summarizeServoTelemetry,
 } from "./live-bridge.mjs";
+
+import {
+  buildSimulatedScenarioObjects,
+  configureWatchSpace,
+  readWatchSpaceState,
+  runWatchSpaceTick,
+  saveWatchSpaceState,
+} from "./watch-space.mjs";
+
+const execFileAsync = promisify(execFile);
 
 const SERVER_NAME = "graft-robotics-workbench";
 const SERVER_VERSION = "0.6.1";
 const MCP_APP_MIME = "text/html;profile=mcp-app";
-
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.resolve(SCRIPT_DIR, "../ui");
+
 function resolveDefaultDataBaseDir() {
   if (process.env.GRAFT_DATA_DIR) return process.env.GRAFT_DATA_DIR;
   try {
@@ -88,58 +108,58 @@ function resolveDefaultDataBaseDir() {
   return os.tmpdir();
 }
 
-const STATE_DIR = getDefaultStateDir(
-  path.join(resolveDefaultDataBaseDir(), "graft-robotics-state"),
-);
+const STATE_DIR = getDefaultStateDir(path.join(resolveDefaultDataBaseDir(), "graft-robotics-state"));
 const ACTIVE_WORKSPACE_FILE = path.join(STATE_DIR, "active-workspace.json");
 
 const UI_CSP_META = Object.freeze({
   ui: {
-    csp: {
-      connectDomains: [],
-      resourceDomains: [],
-      frameDomains: [],
-      baseUriDomains: [],
-    },
+    csp: { connectDomains: [], resourceDomains: [], frameDomains: [], baseUriDomains: [] },
     prefersBorder: false,
   },
 });
+
+const SHORT_SAFETY_NOTE =
+  "Safety note: software checks provide 0 PL/SIL credit; keep a physical ISO 13850 E-stop within reach.";
 
 /* -------------------------------------------------------------------------- */
 /*  ISO 10218-2:2025 Annex M (29 Regions) & Compliance Engine (0 PL/SIL)      */
 /* -------------------------------------------------------------------------- */
 
-const ANNEX_M_29_REGIONS = Object.freeze({
-  skull_forehead: { id: "skull_forehead", area: "Skull and forehead", qsP: 130.0, qsF: 130.0, trP: null, trF: null },
-  face: { id: "face", area: "Face", qsP: 110.0, qsF: 65.0, trP: null, trF: null },
-  neck_muscles: { id: "neck_muscles", area: "Neck (sides and back)", qsP: 140.0, qsF: 150.0, trP: 280.0, trF: 300.0 },
-  neck_larynx: { id: "neck_larynx", area: "Neck (front / larynx)", qsP: 140.0, qsF: 35.0, trP: null, trF: null },
-  back_shoulders: { id: "back_shoulders", area: "Back and shoulders", qsP: 210.0, qsF: 210.0, trP: 420.0, trF: 420.0 },
-  chest: { id: "chest", area: "Chest", qsP: 120.0, qsF: 140.0, trP: 240.0, trF: 280.0 },
-  abdomen: { id: "abdomen", area: "Abdomen", qsP: 140.0, qsF: 110.0, trP: 280.0, trF: 220.0 },
-  pelvis: { id: "pelvis", area: "Pelvis", qsP: 210.0, qsF: 180.0, trP: 420.0, trF: 360.0 },
-  upper_arm_elbow: { id: "upper_arm_elbow", area: "Upper arm and elbow joint", qsP: 190.0, qsF: 150.0, trP: 380.0, trF: 300.0 },
-  lower_arm_wrist: { id: "lower_arm_wrist", area: "Lower arm and wrist joint", qsP: 180.0, qsF: 160.0, trP: 360.0, trF: 320.0 },
-  hand_back_dominant: { id: "hand_back_dominant", area: "Back of dominant hand", qsP: 200.0, qsF: 140.0, trP: 400.0, trF: 280.0 },
-  hand_back_non_dominant: { id: "hand_back_non_dominant", area: "Back of non-dominant hand", qsP: 190.0, qsF: 140.0, trP: 380.0, trF: 280.0 },
-  hand_palm_dominant: { id: "hand_palm_dominant", area: "Palm of dominant hand", qsP: 260.0, qsF: 140.0, trP: 520.0, trF: 280.0 },
-  hand_palm_non_dominant: { id: "hand_palm_non_dominant", area: "Palm of non-dominant hand", qsP: 260.0, qsF: 140.0, trP: 520.0, trF: 280.0 },
-  index_finger_pad_dominant: { id: "index_finger_pad_dominant", area: "Index finger pad (dominant)", qsP: 300.0, qsF: 140.0, trP: 600.0, trF: 280.0 },
-  index_finger_pad_non_dominant: { id: "index_finger_pad_non_dominant", area: "Index finger pad (non-dominant)", qsP: 270.0, qsF: 140.0, trP: 540.0, trF: 280.0 },
-  index_finger_end_dominant: { id: "index_finger_end_dominant", area: "Index finger end joint (dominant)", qsP: 280.0, qsF: 140.0, trP: 560.0, trF: 280.0 },
-  index_finger_end_non_dominant: { id: "index_finger_end_non_dominant", area: "Index finger end joint (non-dominant)", qsP: 220.0, qsF: 140.0, trP: 440.0, trF: 280.0 },
-  thenar_eminence: { id: "thenar_eminence", area: "Thenar eminence (thumb base)", qsP: 200.0, qsF: 140.0, trP: 400.0, trF: 280.0 },
-  hypothenar_eminence: { id: "hypothenar_eminence", area: "Hypothenar eminence (palm edge)", qsP: 200.0, qsF: 140.0, trP: 400.0, trF: 280.0 },
-  thumb_pad: { id: "thumb_pad", area: "Thumb pad", qsP: 260.0, qsF: 140.0, trP: 520.0, trF: 280.0 },
-  middle_finger_pad: { id: "middle_finger_pad", area: "Middle finger pad", qsP: 280.0, qsF: 140.0, trP: 560.0, trF: 280.0 },
-  ring_finger_pad: { id: "ring_finger_pad", area: "Ring finger pad", qsP: 260.0, qsF: 140.0, trP: 520.0, trF: 280.0 },
-  little_finger_pad: { id: "little_finger_pad", area: "Little finger pad", qsP: 220.0, qsF: 140.0, trP: 440.0, trF: 280.0 },
-  thigh_knee: { id: "thigh_knee", area: "Thigh and knee", qsP: 250.0, qsF: 220.0, trP: 500.0, trF: 440.0 },
-  lower_leg: { id: "lower_leg", area: "Lower leg (shin/calf)", qsP: 220.0, qsF: 130.0, trP: 440.0, trF: 260.0 },
-  ankle_joint: { id: "ankle_joint", area: "Ankle joint", qsP: 200.0, qsF: 130.0, trP: 400.0, trF: 260.0 },
-  foot_dorsum: { id: "foot_dorsum", area: "Top of foot", qsP: 180.0, qsF: 130.0, trP: 360.0, trF: 260.0 },
-  lumbar_spine: { id: "lumbar_spine", area: "Lumbar spine / lower back", qsP: 210.0, qsF: 210.0, trP: 420.0, trF: 420.0 },
-});
+const ANNEX_M_29_REGIONS = Object.freeze(
+  Object.fromEntries(
+    [
+      ["skull_forehead", "Skull and forehead", 130, 130],
+      ["face", "Face", 110, 65],
+      ["neck_muscles", "Neck (sides and back)", 140, 150, 280, 300],
+      ["neck_larynx", "Neck (front / larynx)", 140, 35],
+      ["back_shoulders", "Back and shoulders", 210, 210, 420, 420],
+      ["chest", "Chest", 120, 140, 240, 280],
+      ["abdomen", "Abdomen", 140, 110, 280, 220],
+      ["pelvis", "Pelvis", 210, 180, 420, 360],
+      ["upper_arm_elbow", "Upper arm and elbow joint", 190, 150, 380, 300],
+      ["lower_arm_wrist", "Lower arm and wrist joint", 180, 160, 360, 320],
+      ["hand_back_dominant", "Back of dominant hand", 200, 140, 400, 280],
+      ["hand_back_non_dominant", "Back of non-dominant hand", 190, 140, 380, 280],
+      ["hand_palm_dominant", "Palm of dominant hand", 260, 140, 520, 280],
+      ["hand_palm_non_dominant", "Palm of non-dominant hand", 260, 140, 520, 280],
+      ["index_finger_pad_dominant", "Index finger pad (dominant)", 300, 140, 600, 280],
+      ["index_finger_pad_non_dominant", "Index finger pad (non-dominant)", 270, 140, 540, 280],
+      ["index_finger_end_dominant", "Index finger end joint (dominant)", 280, 140, 560, 280],
+      ["index_finger_end_non_dominant", "Index finger end joint (non-dominant)", 220, 140, 440, 280],
+      ["thenar_eminence", "Thenar eminence (thumb base)", 200, 140, 400, 280],
+      ["hypothenar_eminence", "Hypothenar eminence (palm edge)", 200, 140, 400, 280],
+      ["thumb_pad", "Thumb pad", 260, 140, 520, 280],
+      ["middle_finger_pad", "Middle finger pad", 280, 140, 560, 280],
+      ["ring_finger_pad", "Ring finger pad", 260, 140, 520, 280],
+      ["little_finger_pad", "Little finger pad", 220, 140, 440, 280],
+      ["thigh_knee", "Thigh and knee", 250, 220, 500, 440],
+      ["lower_leg", "Lower leg (shin/calf)", 220, 130, 440, 260],
+      ["ankle_joint", "Ankle joint", 200, 130, 400, 260],
+      ["foot_dorsum", "Top of foot", 180, 130, 360, 260],
+      ["lumbar_spine", "Lumbar spine / lower back", 210, 210, 420, 420],
+    ].map(([id, area, qsP, qsF, trP = null, trF = null]) => [id, { id, area, qsP, qsF, trP, trF }]),
+  ),
+);
 
 function evaluateAnnexMContact(bodyRegion, forceN, pressureNCm2 = null, transient = false) {
   const regionKey = String(bodyRegion || "").trim().toLowerCase();
@@ -165,20 +185,13 @@ function evaluateAnnexMContact(bodyRegion, forceN, pressureNCm2 = null, transien
       standard: "ISO 10218-2:2025 Annex M (pre-flight software reference only)",
     };
   }
-  if (!Number.isFinite(f) || f < 0) {
-    reasons.push("INVALID_FORCE: force_n must be a finite non-negative number (fail-closed)");
-  }
-  if (p !== null && (!Number.isFinite(p) || p < 0)) {
-    reasons.push("INVALID_PRESSURE: pressure_n_cm2 must be a finite non-negative number (fail-closed)");
-  }
+  if (!Number.isFinite(f) || f < 0) reasons.push("INVALID_FORCE: force_n must be a finite non-negative number (fail-closed)");
+  if (p !== null && (!Number.isFinite(p) || p < 0)) reasons.push("INVALID_PRESSURE: pressure_n_cm2 must be a finite non-negative number (fail-closed)");
 
   const maxF = mode === "quasi_static" ? spec.qsF : spec.trF;
   const maxP = mode === "quasi_static" ? spec.qsP : spec.trP;
-
   if (mode === "transient" && (maxF === null || maxP === null)) {
-    reasons.push(
-      `TRANSIENT_CONTACT_PROHIBITED: ISO 10218-2:2025 Annex M does not permit elevated transient contact for '${spec.id}' (${spec.area})`,
-    );
+    reasons.push(`TRANSIENT_CONTACT_PROHIBITED: ISO 10218-2:2025 Annex M prohibits elevated transient contact for '${spec.id}' (${spec.area})`);
   } else {
     if (Number.isFinite(f) && maxF !== null && f > maxF) {
       reasons.push(`FORCE_LIMIT_EXCEEDED: ${f.toFixed(2)} N > ${maxF.toFixed(2)} N (${mode} limit for ${spec.id})`);
@@ -211,133 +224,105 @@ async function resolveComplianceCellDir(workspaceDir, explicitWorkspaceArg) {
     return workspaceDir;
   }
   const st = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: false });
-  if (st.liveCellDir && fs.existsSync(st.liveCellDir)) return st.liveCellDir;
-  return workspaceDir;
+  return st.liveCellDir && fs.existsSync(st.liveCellDir) ? st.liveCellDir : workspaceDir;
+}
+
+function parseJsonLoose(text) {
+  const t = String(text || "").trim();
+  if (!t) return null;
+  try {
+    return JSON.parse(t);
+  } catch {
+    const a = t.indexOf("{");
+    const b = t.lastIndexOf("}");
+    if (a >= 0 && b > a) {
+      try {
+        return JSON.parse(t.slice(a, b + 1));
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
 }
 
 async function runRobotGateCli(subArgs, timeoutMs = 15000) {
   const rgBin = await cmdExistsLocal("robot-gate");
   const bin = rgBin || "uvx";
   const finalArgs = rgBin ? subArgs : ["--from", "robot-gate>=0.5.1", "robot-gate", ...subArgs];
-  const parseJsonLoose = (text) => {
-    const t = String(text || "").trim();
-    if (!t) return null;
-    try {
-      return JSON.parse(t);
-    } catch {
-      const a = t.indexOf("{");
-      const b = t.lastIndexOf("}");
-      if (a >= 0 && b > a) {
-        try { return JSON.parse(t.slice(a, b + 1)); } catch { return null; }
-      }
-      return null;
-    }
-  };
   try {
-    const { stdout, stderr } = await execFileAsync(bin, finalArgs, {
-      timeout: timeoutMs,
-      maxBuffer: 2 * 1024 * 1024,
-    });
+    const { stdout, stderr } = await execFileAsync(bin, finalArgs, { timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 });
     return { ok: true, exitCode: 0, json: parseJsonLoose(stdout), stdout: String(stdout || "").trim(), stderr: String(stderr || "").trim() };
   } catch (err) {
     const stdout = String(err?.stdout || "").trim();
     const stderr = String(err?.stderr || err?.message || "").trim();
-    return {
-      ok: false,
-      exitCode: typeof err?.code === "number" ? err.code : 1,
-      json: parseJsonLoose(stdout),
-      stdout,
-      stderr,
-    };
+    return { ok: false, exitCode: typeof err?.code === "number" ? err.code : 1, json: parseJsonLoose(stdout), stdout, stderr };
   }
 }
+
+const COMPLIANCE_CHECK_CMDS = Object.freeze({
+  change_status: (d) => ["change", "status", "--dir", d, "--json"],
+  spoc_status: (d) => ["spoc", "status", "--dir", d, "--json"],
+  cra_hardening: (d) => ["cra", "hardening-check", "--dir", d, "--json"],
+  boundary: (d) => ["boundary", "check", "--dir", d, "--json"],
+  verify_audit: (d) => ["verify-audit", "--dir", d],
+  registry_check: (d) => ["registry", "check", "--dir", d, "--json"],
+  passport_verify: (d) => ["passport", "verify-chain", "--dir", d, "--json"],
+  sensor_fabric: (d) => ["sensors", "status", "--dir", d, "--json"],
+  interop_lease: (d) => ["interop", "status", "--dir", d, "--json"],
+});
 
 async function runSingleComplianceCheck(checkName, cellDir) {
   const name = String(checkName || "summary").trim().toLowerCase();
-  const cmdMap = {
-    change_status: ["change", "status", "--dir", cellDir, "--json"],
-    spoc_status: ["spoc", "status", "--dir", cellDir, "--json"],
-    cra_hardening: ["cra", "hardening-check", "--dir", cellDir, "--json"],
-    boundary: ["boundary", "check", "--dir", cellDir, "--json"],
-    verify_audit: ["verify-audit", "--dir", cellDir],
-    registry_check: ["registry", "check", "--dir", cellDir, "--json"],
-    passport_verify: ["passport", "verify-chain", "--dir", cellDir, "--json"],
-    sensor_fabric: ["sensors", "status", "--dir", cellDir, "--json"],
-    interop_lease: ["interop", "status", "--dir", cellDir, "--json"],
-  };
-  const args = cmdMap[name];
-  if (!args) {
-    return { check: name, status: "FAIL", ok: false, detail: `Unknown compliance check '${name}'`, data: null };
-  }
-  const res = await runRobotGateCli(args, 12000);
+  const buildArgs = COMPLIANCE_CHECK_CMDS[name];
+  if (!buildArgs) return { check: name, status: "FAIL", ok: false, detail: `Unknown compliance check '${name}'`, data: null };
+
+  const res = await runRobotGateCli(buildArgs(cellDir), 12000);
   const j = res.json;
   let status = res.ok ? "PASS" : "WARN";
   if (j && typeof j === "object") {
-    if (j.ok === false || j.valid === false || j.passed === false || j.can_run === false || j.status === "FAIL") {
-      status = "FAIL";
-    } else if (j.ok === true || j.valid === true || j.passed === true || j.can_run === true || j.status === "PASS" || j.status === "OK") {
-      status = "PASS";
-    }
+    if (j.ok === false || j.valid === false || j.passed === false || j.can_run === false || j.status === "FAIL") status = "FAIL";
+    else if (j.ok === true || j.valid === true || j.passed === true || j.can_run === true || j.status === "PASS" || j.status === "OK") status = "PASS";
   }
+
   let detail = "";
   if (j && typeof j === "object") {
-    if (name === "boundary" && j.present === false) {
-      detail = "hardware_safety_boundary.json missing (run `robot-gate boundary init`)";
-    } else if (name === "cra_hardening" && j.summary && typeof j.summary === "object") {
+    if (name === "boundary" && j.present === false) detail = "hardware_safety_boundary.json missing (run `robot-gate boundary init`)";
+    else if (name === "cra_hardening" && j.summary && typeof j.summary === "object") {
       detail = `CRA/ISO 5.1.16: ${j.summary.pass ?? 0} pass, ${j.summary.warn ?? 0} warn, ${j.summary.fail ?? 0} fail`;
     } else if (name === "registry_check" && typeof j.applicable_count === "number") {
       detail = `${j.covered_count ?? 0}/${j.applicable_count} advisories covered (${j.coverage_pct ?? 0}% · ${j.exposed_count ?? 0} exposed, ${j.critical_exposed_count ?? 0} critical)`;
-    } else if (Array.isArray(j.errors) && j.errors.length > 0) {
-      detail = String(j.errors[0]);
-    } else if (typeof j.summary === "string" && j.summary.trim()) {
-      detail = j.summary.trim();
-    } else if (typeof j.message === "string" && j.message.trim()) {
-      detail = j.message.trim();
-    } else if (typeof j.reason === "string" && j.reason.trim()) {
-      detail = j.reason.trim();
-    } else if (typeof j.status === "string" && j.status.trim()) {
-      detail = j.status.trim();
+    } else if (Array.isArray(j.errors) && j.errors.length > 0) detail = String(j.errors[0]);
+    else {
+      for (const k of ["summary", "message", "reason", "status"]) {
+        if (typeof j[k] === "string" && j[k].trim()) {
+          detail = j[k].trim();
+          break;
+        }
+      }
     }
   }
   if (!detail) {
-    const firstNonBrace = (res.stdout || res.stderr || "")
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .find((l) => l && l !== "{" && l !== "}" && l !== "[" && l !== "]");
-    detail = firstNonBrace || (res.ok ? "OK" : "Not configured in cell");
+    detail =
+      (res.stdout || res.stderr || "")
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find((l) => l && !/^[{}[\]]$/.test(l)) || (res.ok ? "OK" : "Not configured in cell");
   }
-  return {
-    check: name,
-    ok: res.ok && status === "PASS",
-    status,
-    detail: String(detail).slice(0, 220),
-    data: j || null,
-  };
+  return { check: name, ok: res.ok && status === "PASS", status, detail: String(detail).slice(0, 220), data: j || null };
 }
 
 async function runComplianceSummary(cellDir) {
-  const checks = [
-    "boundary",
-    "change_status",
-    "spoc_status",
-    "cra_hardening",
-    "verify_audit",
-    "registry_check",
-    "passport_verify",
-  ];
+  const checks = ["boundary", "change_status", "spoc_status", "cra_hardening", "verify_audit", "registry_check", "passport_verify"];
   const results = await Promise.all(checks.map((c) => runSingleComplianceCheck(c, cellDir)));
-  const byCheck = {};
-  for (const r of results) byCheck[r.check] = r;
-  const passCount = results.filter((r) => r.status === "PASS").length;
-  const failCount = results.filter((r) => r.status === "FAIL").length;
   return {
     cellDir,
     checkedAt: new Date().toISOString(),
-    passCount,
-    failCount,
+    passCount: results.filter((r) => r.status === "PASS").length,
+    failCount: results.filter((r) => r.status === "FAIL").length,
     totalChecks: results.length,
     checks: results,
-    byCheck,
+    byCheck: Object.fromEntries(results.map((r) => [r.check, r])),
     software_pl_sil_credit: 0,
     safety_note: "Software compliance artifacts provide 0 PL/SIL credit; pair with hardwired ISO 13850 E-stop and integrator risk assessment.",
   };
@@ -345,25 +330,21 @@ async function runComplianceSummary(cellDir) {
 
 async function exportComplianceBundleInternal(bundle, opts, cellDir) {
   const kind = String(bundle || "eu_compliance_pack").trim().toLowerCase();
-  const lang = ["en", "de", "fr"].includes(String(opts.lang || "").toLowerCase())
-    ? String(opts.lang).toLowerCase()
-    : "en";
+  const lang = ["en", "de", "fr"].includes(String(opts.lang || "").toLowerCase()) ? String(opts.lang).toLowerCase() : "en";
   const redact = Boolean(opts.redactSecrets ?? opts.redact_secrets ?? true);
-  let args = null;
-  if (kind === "eu_compliance_pack" || kind === "compliance_pack") {
-    args = ["compliance-pack", "--dir", cellDir, "--profile", "eu-2023-1230", "--lang", lang, "--json"];
-  } else if (kind === "pld_evidence" || kind === "pld_evidence_export") {
-    args = ["evidence-export", "--dir", cellDir, ...(redact ? ["--redact-secrets"] : []), "--json"];
-  } else if (kind === "eu_shadow_report") {
-    args = ["eu-shadow-report", "--dir", cellDir, "--lang", lang, "--json"];
-  } else if (kind === "digital_instructions") {
-    args = ["digital-instructions", "--dir", cellDir, "--lang", lang, "--json"];
-  } else if (kind === "cra_sbom") {
-    args = ["cra", "sbom", "--dir", cellDir, "--json"];
-  } else {
+  const bundleArgs = {
+    eu_compliance_pack: ["compliance-pack", "--dir", cellDir, "--profile", "eu-2023-1230", "--lang", lang, "--json"],
+    compliance_pack: ["compliance-pack", "--dir", cellDir, "--profile", "eu-2023-1230", "--lang", lang, "--json"],
+    pld_evidence: ["evidence-export", "--dir", cellDir, ...(redact ? ["--redact-secrets"] : []), "--json"],
+    pld_evidence_export: ["evidence-export", "--dir", cellDir, ...(redact ? ["--redact-secrets"] : []), "--json"],
+    eu_shadow_report: ["eu-shadow-report", "--dir", cellDir, "--lang", lang, "--json"],
+    digital_instructions: ["digital-instructions", "--dir", cellDir, "--lang", lang, "--json"],
+    cra_sbom: ["cra", "sbom", "--dir", cellDir, "--json"],
+  }[kind];
+  if (!bundleArgs) {
     return { ok: false, bundle: kind, error: `Unknown bundle '${kind}'. Expected eu_compliance_pack, pld_evidence, eu_shadow_report, digital_instructions, or cra_sbom.` };
   }
-  const res = await runRobotGateCli(args, 25000);
+  const res = await runRobotGateCli(bundleArgs, 25000);
   return {
     ok: res.ok,
     bundle: kind,
@@ -380,278 +361,47 @@ async function exportComplianceBundleInternal(bundle, opts, cellDir) {
 /*  Hardware-to-Driver Matcher (Local + Fleet SSH, Read-Only)                 */
 /* -------------------------------------------------------------------------- */
 
+const defDriver = (id, label, category, presetHint, patterns, packages, installCmd, checkKey, notes) =>
+  Object.freeze({ id, label, category, presetHint, patterns, packages, installCmd, checkKey, notes });
+
 const DRIVER_SIGNATURES = Object.freeze([
-  {
-    id: "so-arm101",
-    label: "SO-ARM101 / Feetech STS3215 Bus",
-    category: "arm",
-    presetHint: "so-arm101",
-    patterns: [/1a86:55d3/i, /1a86:7523/i, /1a86_usb_single_serial/i, /feetech/i, /sts3215/i, /ch343/i],
-    packages: ["robot-gate[server,so-arm101]", "so-arm101-actuator", "castor-hal"],
-    installCmd: 'uv tool install --force "robot-gate[server,so-arm101]"',
-    checkKey: "soArm101",
-    notes: "6-DoF serial bus servos; pair with L0_OBSERVE read-only telemetry before arming.",
-  },
-  {
-    id: "microduck",
-    label: "Pollen Robotics MicroDuck (14-DoF Biped)",
-    category: "biped",
-    presetHint: "microduck",
-    patterns: [/microduck/i, /pollen[-_ ]?robotics/i, /duckbench/i, /duck-studio/i, /robotd/i],
-    packages: ["opencastor>=3.1", "robot-gate[server]"],
-    installCmd: 'uv tool install "robot-gate[server]" && robot-gate microduck pair --host microduck.local --port 7788',
-    checkKey: "microduck",
-    notes: "RK3566 / Armbian robotd (50 Hz ONNX) + 15 Dynamixel v2 servos; pair via castor.microduck_bridge (:7788) or /run/robotd.sock.",
-  },
-  {
-    id: "asimov-1",
-    label: "Menlo.ai Asimov 1 (25-DoF Humanoid)",
-    category: "humanoid",
-    presetHint: "asimov-1",
-    patterns: [/asimov[-_ ]?1?/i, /menlo\.?ai/i, /robstride/i, /ethercat/i],
-    packages: ["castor-hal", "mujoco", "robot-gate[server]"],
-    installCmd: 'uv pip install castor-hal mujoco && uv tool install "robot-gate[server]"',
-    checkKey: "asimov",
-    notes: "25-DoF humanoid (48V bus / castor_hal.drivers.asimov1_mujoco + ROS 2 / SocketCAN bridge).",
-  },
-  {
-    id: "bittle-x",
-    label: "Petoi Bittle X (Quadruped Robot Dog · BiBoard)",
-    category: "quadruped",
-    presetHint: "bittle-x",
-    patterns: [/bittle/i, /petoi/i, /biboard/i, /opencat/i, /303a:1001/i, /esp32.*bittle/i],
-    packages: ["pyserial", "bleak", "castor-hal", "robot-gate[server]"],
-    installCmd: 'uv pip install pyserial bleak castor-hal && uv tool install "robot-gate[server]"',
-    checkKey: "bittleX",
-    notes: "OpenCat serial (115200 baud USB-C BiBoard) or BLE quadruped controller; starts in L0_OBSERVE.",
-  },
-  {
-    id: "dynamixel",
-    label: "Dynamixel / U2D2 / FTDI Servo Bus",
-    category: "arm",
-    presetHint: "so-arm101",
-    patterns: [/0403:6014/i, /0403:6001/i, /robotis/i, /u2d2/i, /ftdi_usb/i, /dynamixel/i],
-    packages: ["dynamixel-sdk", "castor-hal", "robot-gate[server]"],
-    installCmd: 'uv pip install dynamixel-sdk castor-hal && uv tool install "robot-gate[server]"',
-    checkKey: "dynamixel",
-    notes: "Robotis/FTDI TTL/RS-485 bus.",
-  },
-  {
-    id: "oak-d",
-    label: "Luxonis OAK-D / DepthAI (MyriadX)",
-    category: "depth-camera",
-    presetHint: null,
-    patterns: [/03e7:2485/i, /03e7:f63b/i, /movidius/i, /luxonis/i, /myriad/i],
-    packages: ["depthai", "opencv-python-headless"],
-    installCmd: "uv pip install depthai opencv-python-headless",
-    checkKey: "depthai",
-    notes: "Stereo depth + RGB camera.",
-  },
-  {
-    id: "realsense",
-    label: "Intel RealSense Depth Camera",
-    category: "depth-camera",
-    presetHint: null,
-    patterns: [/8086:0b[0-9a-f]{2}/i, /realsense/i],
-    packages: ["pyrealsense2"],
-    installCmd: "uv pip install pyrealsense2",
-    checkKey: "realsense",
-    notes: "Intel D4xx/L515 RGB-D sensor.",
-  },
-  {
-    id: "v4l2-camera",
-    label: "USB V4L2 Bench / Wrist Camera",
-    category: "camera",
-    presetHint: null,
-    patterns: [/\/dev\/video0\b/i, /usb2\.0_cam/i, /arc international camera/i, /webcam/i, /uvc/i],
-    packages: ["ffmpeg", "v4l-utils"],
-    installCmd: "sudo apt-get install -y ffmpeg v4l-utils",
-    checkKey: "ffmpeg",
-    notes: "Streams MJPEG frames into Workbench Live Feed & Overhead Underlay.",
-  },
-  {
-    id: "socketcan",
-    label: "CAN / J1939 Mobile Base / Actuator Bus",
-    category: "can-bus",
-    presetHint: null,
-    patterns: [/\bcan\d+\b/i, /1d50:606f/i, /0c72:000c/i, /gs_usb/i, /pcan/i, /canable/i],
-    packages: ["python-can", "castor-hal", "can-utils"],
-    installCmd: "uv pip install python-can castor-hal && sudo apt-get install -y can-utils",
-    checkKey: "canUtils",
-    notes: "SocketCAN / J1939 motor & chassis interface.",
-  },
-  {
-    id: "lidar",
-    label: "2D Serial LiDAR (RPLIDAR / YDLIDAR / CP210x)",
-    category: "lidar",
-    presetHint: null,
-    patterns: [/10c4:ea60/i, /slab_usb_to_uart/i, /rplidar/i, /ydlidar/i, /slamtec/i],
-    packages: ["rplidar-roboticia", "pyserial"],
-    installCmd: "uv pip install rplidar-roboticia pyserial",
-    checkKey: "pyserial",
-    notes: "2D planar LiDAR for keep-out / obstacle feeds.",
-  },
-  {
-    id: "esp32-mcu",
-    label: "ESP32 / Arduino Robot Controller",
-    category: "mcu",
-    presetHint: null,
-    patterns: [/303a:[0-9a-f]{4}/i, /2341:[0-9a-f]{4}/i, /espressif/i, /arduino/i],
-    packages: ["pyserial", "esptool", "castor-hal"],
-    installCmd: "uv pip install pyserial esptool castor-hal",
-    checkKey: "pyserial",
-    notes: "Microcontroller bridge (Pup/Carbot/custom GPIO).",
-  },
-  {
-    id: "usb-audio",
-    label: "USB Audio / Voice Speaker & Mic",
-    category: "audio",
-    presetHint: null,
-    patterns: [/1908:2070/i, /usb speaker/i, /usb audio/i, /microphone/i],
-    packages: ["alsa-utils"],
-    installCmd: "sudo apt-get install -y alsa-utils",
-    checkKey: "aplay",
-    notes: "Local voice prompts and bench audio alerts.",
-  },
-  {
-    id: "ur-rtde",
-    label: "Universal Robots UR5e / UR10e (RTDE)",
-    category: "cobot",
-    presetHint: "ur5e",
-    patterns: [/universal[-_ ]?robots/i, /\bur(?:3|5|10|16|20)e?\b/i, /ur[-_ ]?rtde/i],
-    packages: ["ur-rtde", "robot-gate[server]"],
-    installCmd: 'uv pip install ur-rtde && uv tool install "robot-gate[server]"',
-    checkKey: "urRtde",
-    notes: "Real-Time Data Exchange (TCP :30004) + ROS 2 Universal_Robots_ROS2_Driver.",
-  },
-  {
-    id: "franka-fci",
-    label: "Franka Robotics FR3 / Panda (FCI)",
-    category: "cobot",
-    presetHint: "franka-fr3",
-    patterns: [/franka/i, /panda[-_ ]?arm/i, /libfranka/i],
-    packages: ["franky-control", "robot-gate[server]"],
-    installCmd: 'uv pip install franky-control && uv tool install "robot-gate[server]"',
-    checkKey: "franka",
-    notes: "1 kHz Franka Control Interface (FCI) over real-time Ethernet.",
-  },
-  {
-    id: "kinova-kortex",
-    label: "Kinova Gen3 / Gen3 Lite (Kortex)",
-    category: "cobot",
-    presetHint: "kinova-gen3",
-    patterns: [/kinova/i, /kortex/i],
-    packages: ["kortex-api", "robot-gate[server]"],
-    installCmd: 'uv pip install kortex-api && uv tool install "robot-gate[server]"',
-    checkKey: "kinova",
-    notes: "Kinova Kortex gRPC/UDP interface + ros2_kortex.",
-  },
-  {
-    id: "industrial-cobot-opcua",
-    label: "Industrial Cobot (FANUC CRX / ABB GoFa / KUKA iiwa / Doosan)",
-    category: "cobot",
-    presetHint: "fanuc-crx10",
-    patterns: [/fanuc/i, /\bcrx\b/i, /abb[-_ ]?gofa/i, /iiwa/i, /kuka/i, /doosan/i],
-    packages: ["asyncua", "pymodbus", "robot-gate[server]"],
-    installCmd: 'uv pip install asyncua pymodbus && uv tool install "robot-gate[server]"',
-    checkKey: "asyncua",
-    notes: "OPC-UA / Modbus TCP / ROS 2 industrial cobot bridge.",
-  },
-  {
-    id: "unitree-dds",
-    label: "Unitree Go2 / G1 (CycloneDDS SDK2)",
-    category: "robot",
-    presetHint: "unitree-go2",
-    patterns: [/unitree/i, /\bgo2\b/i, /\bg1[-_ ]?humanoid\b/i, /cyclonedds/i],
-    packages: ["unitree-sdk2py", "cyclonedds", "robot-gate[server]"],
-    installCmd: 'uv pip install cyclonedds && uv tool install "robot-gate[server]"',
-    checkKey: "unitree",
-    notes: "Unitree DDS telemetry and locomotion interface over wired/Wi-Fi LAN.",
-  },
-  {
-    id: "bosdyn-spot",
-    label: "Boston Dynamics Spot (gRPC SDK)",
-    category: "robot",
-    presetHint: "boston-spot",
-    patterns: [/bosdyn/i, /boston[-_ ]?dynamics/i, /\bspot[-_ ]?robot\b/i],
-    packages: ["bosdyn-client", "bosdyn-mission", "robot-gate[server]"],
-    installCmd: 'uv pip install bosdyn-client bosdyn-mission && uv tool install "robot-gate[server]"',
-    checkKey: "bosdyn",
-    notes: "Spot gRPC E-stop + lease client (software lease gives 0 PL/SIL).",
-  },
-  {
-    id: "cnc-grbl-fluidnc",
-    label: "CNC Controller (GRBL / FluidNC / Shapeoko / Smoothie)",
-    category: "cnc",
-    presetHint: "cnc-grbl-mill",
-    patterns: [/grbl/i, /fluidnc/i, /shapeoko/i, /smoothie/i, /carbide/i, /cnc[-_ ]?mill/i],
-    packages: ["pyserial", "robot-gate[server]"],
-    installCmd: 'uv pip install pyserial && uv tool install "robot-gate[server]"',
-    checkKey: "pyserial",
-    notes: "USB serial G-code streaming with spindle & clamp keep-out gating.",
-  },
-  {
-    id: "cnc-mtconnect-linuxcnc",
-    label: "Industrial CNC (Haas / Tormach PathPilot / LinuxCNC / FANUC FOCAS)",
-    category: "cnc",
-    presetHint: "cnc-haas-vf2",
-    patterns: [/haas/i, /tormach/i, /pathpilot/i, /linuxcnc/i, /mtconnect/i, /robodrill/i, /focas/i],
-    packages: ["asyncua", "pymodbus", "httpx", "robot-gate[server]"],
-    installCmd: 'uv pip install asyncua pymodbus httpx && uv tool install "robot-gate[server]"',
-    checkKey: "cncIndustrial",
-    notes: "MTConnect / OPC-UA / PathPilot / Modbus spindle & work-envelope bridge.",
-  },
-  {
-    id: "ag-isobus-j1939",
-    label: "Agriculture ISOBUS (ISO 11783) / SAE J1939 CAN Bus",
-    category: "agriculture",
-    presetHint: "ag-isobus-tractor",
-    patterns: [/isobus/i, /j1939/i, /iso[-_ ]?11783/i, /kvaser/i, /0bfd:/i, /tractor/i, /orchard/i, /farmbot/i],
-    packages: ["python-can", "cantools", "castor-hal", "can-utils"],
-    installCmd: "uv pip install python-can cantools castor-hal && sudo apt-get install -y can-utils",
-    checkKey: "canUtils",
-    notes: "ISOBUS / J1939 tractor, implement & autonomous ag-rover CAN bridge (ISO 18497).",
-  },
-  {
-    id: "ag-rtk-gnss",
-    label: "RTK-GNSS Precision Receiver (u-blox ZED-F9P / Septentrio / Trimble)",
-    category: "agriculture",
-    presetHint: "ag-isobus-tractor",
-    patterns: [/1546:01a[789]/i, /u-?blox/i, /zed-?f9p/i, /septentrio/i, /trimble/i, /rtk[-_ ]?gnss/i],
-    packages: ["pyubx2", "pynmea2", "pyserial"],
-    installCmd: "uv pip install pyubx2 pynmea2 pyserial",
-    checkKey: "pyserial",
-    notes: "Centimeter-level RTK positioning for outdoor field bounds & headland keep-outs.",
-  },
+  defDriver("so-arm101", "SO-ARM101 / Feetech STS3215 Bus", "arm", "so-arm101", [/1a86:55d3/i, /1a86:7523/i, /1a86_usb_single_serial/i, /feetech/i, /sts3215/i, /ch343/i], ["robot-gate[server,so-arm101]", "so-arm101-actuator", "castor-hal"], 'uv tool install --force "robot-gate[server,so-arm101]"', "soArm101", "6-DoF serial bus servos; pair with L0_OBSERVE read-only telemetry before arming."),
+  defDriver("microduck", "Pollen Robotics MicroDuck (14-DoF Biped)", "biped", "microduck", [/microduck/i, /pollen[-_ ]?robotics/i, /duckbench/i, /duck-studio/i, /robotd/i], ["opencastor>=3.1", "robot-gate[server]"], 'uv tool install "robot-gate[server]" && robot-gate microduck pair --host microduck.local --port 7788', "microduck", "RK3566 / Armbian robotd (50 Hz ONNX) + 15 Dynamixel v2 servos; pair via castor.microduck_bridge (:7788) or /run/robotd.sock."),
+  defDriver("asimov-1", "Menlo.ai Asimov 1 (25-DoF Humanoid)", "humanoid", "asimov-1", [/asimov[-_ ]?1?/i, /menlo\.?ai/i, /robstride/i, /ethercat/i], ["castor-hal", "mujoco", "robot-gate[server]"], 'uv pip install castor-hal mujoco && uv tool install "robot-gate[server]"', "asimov", "25-DoF humanoid (48V bus / castor_hal.drivers.asimov1_mujoco + ROS 2 / SocketCAN bridge)."),
+  defDriver("bittle-x", "Petoi Bittle X (Quadruped Robot Dog · BiBoard)", "quadruped", "bittle-x", [/bittle/i, /petoi/i, /biboard/i, /opencat/i, /303a:1001/i, /esp32.*bittle/i], ["pyserial", "bleak", "castor-hal", "robot-gate[server]"], 'uv pip install pyserial bleak castor-hal && uv tool install "robot-gate[server]"', "bittleX", "OpenCat serial (115200 baud USB-C BiBoard) or BLE quadruped controller; starts in L0_OBSERVE."),
+  defDriver("dynamixel", "Dynamixel / U2D2 / FTDI Servo Bus", "arm", "so-arm101", [/0403:6014/i, /0403:6001/i, /robotis/i, /u2d2/i, /ftdi_usb/i, /dynamixel/i], ["dynamixel-sdk", "castor-hal", "robot-gate[server]"], 'uv pip install dynamixel-sdk castor-hal && uv tool install "robot-gate[server]"', "dynamixel", "Robotis/FTDI TTL/RS-485 bus."),
+  defDriver("oak-d", "Luxonis OAK-D / DepthAI (MyriadX)", "depth-camera", null, [/03e7:2485/i, /03e7:f63b/i, /movidius/i, /luxonis/i, /myriad/i], ["depthai", "opencv-python-headless"], "uv pip install depthai opencv-python-headless", "depthai", "Stereo depth + RGB camera."),
+  defDriver("realsense", "Intel RealSense Depth Camera", "depth-camera", null, [/8086:0b[0-9a-f]{2}/i, /realsense/i], ["pyrealsense2"], "uv pip install pyrealsense2", "realsense", "Intel D4xx/L515 RGB-D sensor."),
+  defDriver("v4l2-camera", "USB V4L2 Bench / Wrist Camera", "camera", null, [/\/dev\/video0\b/i, /usb2\.0_cam/i, /arc international camera/i, /webcam/i, /uvc/i], ["ffmpeg", "v4l-utils"], "sudo apt-get install -y ffmpeg v4l-utils", "ffmpeg", "Streams MJPEG frames into Workbench Live Feed & Overhead Underlay."),
+  defDriver("socketcan", "CAN / J1939 Mobile Base / Actuator Bus", "can-bus", null, [/\bcan\d+\b/i, /1d50:606f/i, /0c72:000c/i, /gs_usb/i, /pcan/i, /canable/i], ["python-can", "castor-hal", "can-utils"], "uv pip install python-can castor-hal && sudo apt-get install -y can-utils", "canUtils", "SocketCAN / J1939 motor & chassis interface."),
+  defDriver("lidar", "2D Serial LiDAR (RPLIDAR / YDLIDAR / CP210x)", "lidar", null, [/10c4:ea60/i, /slab_usb_to_uart/i, /rplidar/i, /ydlidar/i, /slamtec/i], ["rplidar-roboticia", "pyserial"], "uv pip install rplidar-roboticia pyserial", "pyserial", "2D planar LiDAR for keep-out / obstacle feeds."),
+  defDriver("esp32-mcu", "ESP32 / Arduino Robot Controller", "mcu", null, [/303a:[0-9a-f]{4}/i, /2341:[0-9a-f]{4}/i, /espressif/i, /arduino/i], ["pyserial", "esptool", "castor-hal"], "uv pip install pyserial esptool castor-hal", "pyserial", "Microcontroller bridge (Pup/Carbot/custom GPIO)."),
+  defDriver("usb-audio", "USB Audio / Voice Speaker & Mic", "audio", null, [/1908:2070/i, /usb speaker/i, /usb audio/i, /microphone/i], ["alsa-utils"], "sudo apt-get install -y alsa-utils", "aplay", "Local voice prompts and bench audio alerts."),
+  defDriver("ur-rtde", "Universal Robots UR5e / UR10e (RTDE)", "cobot", "ur5e", [/universal[-_ ]?robots/i, /\bur(?:3|5|10|16|20)e?\b/i, /ur[-_ ]?rtde/i], ["ur-rtde", "robot-gate[server]"], 'uv pip install ur-rtde && uv tool install "robot-gate[server]"', "urRtde", "Real-Time Data Exchange (TCP :30004) + ROS 2 Universal_Robots_ROS2_Driver."),
+  defDriver("franka-fci", "Franka Robotics FR3 / Panda (FCI)", "cobot", "franka-fr3", [/franka/i, /panda[-_ ]?arm/i, /libfranka/i], ["franky-control", "robot-gate[server]"], 'uv pip install franky-control && uv tool install "robot-gate[server]"', "franka", "1 kHz Franka Control Interface (FCI) over real-time Ethernet."),
+  defDriver("kinova-kortex", "Kinova Gen3 / Gen3 Lite (Kortex)", "cobot", "kinova-gen3", [/kinova/i, /kortex/i], ["kortex-api", "robot-gate[server]"], 'uv pip install kortex-api && uv tool install "robot-gate[server]"', "kinova", "Kinova Kortex gRPC/UDP interface + ros2_kortex."),
+  defDriver("industrial-cobot-opcua", "Industrial Cobot (FANUC CRX / ABB GoFa / KUKA iiwa / Doosan)", "cobot", "fanuc-crx10", [/fanuc/i, /\bcrx\b/i, /abb[-_ ]?gofa/i, /iiwa/i, /kuka/i, /doosan/i], ["asyncua", "pymodbus", "robot-gate[server]"], 'uv pip install asyncua pymodbus && uv tool install "robot-gate[server]"', "asyncua", "OPC-UA / Modbus TCP / ROS 2 industrial cobot bridge."),
+  defDriver("unitree-dds", "Unitree Go2 / G1 (CycloneDDS SDK2)", "robot", "unitree-go2", [/unitree/i, /\bgo2\b/i, /\bg1[-_ ]?humanoid\b/i, /cyclonedds/i], ["unitree-sdk2py", "cyclonedds", "robot-gate[server]"], 'uv pip install cyclonedds && uv tool install "robot-gate[server]"', "unitree", "Unitree DDS telemetry and locomotion interface over wired/Wi-Fi LAN."),
+  defDriver("bosdyn-spot", "Boston Dynamics Spot (gRPC SDK)", "robot", "boston-spot", [/bosdyn/i, /boston[-_ ]?dynamics/i, /\bspot[-_ ]?robot\b/i], ["bosdyn-client", "bosdyn-mission", "robot-gate[server]"], 'uv pip install bosdyn-client bosdyn-mission && uv tool install "robot-gate[server]"', "bosdyn", "Spot gRPC E-stop + lease client (software lease gives 0 PL/SIL)."),
+  defDriver("cnc-grbl-fluidnc", "CNC Controller (GRBL / FluidNC / Shapeoko / Smoothie)", "cnc", "cnc-grbl-mill", [/grbl/i, /fluidnc/i, /shapeoko/i, /smoothie/i, /carbide/i, /cnc[-_ ]?mill/i], ["pyserial", "robot-gate[server]"], 'uv pip install pyserial && uv tool install "robot-gate[server]"', "pyserial", "USB serial G-code streaming with spindle & clamp keep-out gating."),
+  defDriver("cnc-mtconnect-linuxcnc", "Industrial CNC (Haas / Tormach PathPilot / LinuxCNC / FANUC FOCAS)", "cnc", "cnc-haas-vf2", [/haas/i, /tormach/i, /pathpilot/i, /linuxcnc/i, /mtconnect/i, /robodrill/i, /focas/i], ["asyncua", "pymodbus", "httpx", "robot-gate[server]"], 'uv pip install asyncua pymodbus httpx && uv tool install "robot-gate[server]"', "cncIndustrial", "MTConnect / OPC-UA / PathPilot / Modbus spindle & work-envelope bridge."),
+  defDriver("ag-isobus-j1939", "Agriculture ISOBUS (ISO 11783) / SAE J1939 CAN Bus", "agriculture", "ag-isobus-tractor", [/isobus/i, /j1939/i, /iso[-_ ]?11783/i, /kvaser/i, /0bfd:/i, /tractor/i, /orchard/i, /farmbot/i], ["python-can", "cantools", "castor-hal", "can-utils"], "uv pip install python-can cantools castor-hal && sudo apt-get install -y can-utils", "canUtils", "ISOBUS / J1939 tractor, implement & autonomous ag-rover CAN bridge (ISO 18497)."),
+  defDriver("ag-rtk-gnss", "RTK-GNSS Precision Receiver (u-blox ZED-F9P / Septentrio / Trimble)", "agriculture", "ag-isobus-tractor", [/1546:01a[789]/i, /u-?blox/i, /zed-?f9p/i, /septentrio/i, /trimble/i, /rtk[-_ ]?gnss/i], ["pyubx2", "pynmea2", "pyserial"], "uv pip install pyubx2 pynmea2 pyserial", "pyserial", "Centimeter-level RTK positioning for outdoor field bounds & headland keep-outs."),
 ]);
 
 function matchHardwareDrivers({ usbLines = [], serialPorts = [], cameras = [], canIfaces = [], services = [], installed = {} } = {}) {
-  const haystack = [
-    ...usbLines,
-    ...serialPorts,
-    ...cameras,
-    ...canIfaces,
-    ...services,
-  ].filter(Boolean);
-
+  const haystack = [...usbLines, ...serialPorts, ...cameras, ...canIfaces, ...services].filter(Boolean);
   const matches = [];
   for (const sig of DRIVER_SIGNATURES) {
-    let matchedLine = null;
-    for (const line of haystack) {
-      if (sig.patterns.some((re) => re.test(line))) {
-        matchedLine = line.trim();
-        break;
-      }
-    }
+    const matchedLine = haystack.find((line) => sig.patterns.some((re) => re.test(line)))?.trim();
     if (!matchedLine) continue;
-    const isInstalled = typeof installed[sig.checkKey] === "boolean" ? installed[sig.checkKey] : null;
     matches.push({
       id: sig.id,
       label: sig.label,
       category: sig.category,
       matchedBy: matchedLine,
       packages: sig.packages,
-      installed: isInstalled,
+      installed: typeof installed[sig.checkKey] === "boolean" ? installed[sig.checkKey] : null,
       installCmd: sig.installCmd,
       presetHint: sig.presetHint,
       notes: sig.notes,
@@ -661,7 +411,8 @@ function matchHardwareDrivers({ usbLines = [], serialPorts = [], cameras = [], c
 }
 
 async function probeLocalDriverMatches(hwLocal = null) {
-  const [usbRes, canRes, svcRes, ffmpegBin, aplayBin, rgBin, canBin] = await Promise.all([
+  const splitLines = (s) => String(s || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const [usbRes, canRes, svcRes, ffmpegBin, aplayBin, , canBin] = await Promise.all([
     execFileAsync("lsusb", [], { timeout: 1000, maxBuffer: 256 * 1024 }).catch(() => ({ stdout: "" })),
     execFileAsync("ip", ["-o", "link", "show", "type", "can"], { timeout: 800 }).catch(() => ({ stdout: "" })),
     execFileAsync("systemctl", ["--user", "list-units", "--type=service", "--state=active", "--no-legend"], { timeout: 800 }).catch(() => ({ stdout: "" })),
@@ -671,44 +422,38 @@ async function probeLocalDriverMatches(hwLocal = null) {
     cmdExistsLocal("candump"),
   ]);
 
-  const usbLines = String(usbRes.stdout || "")
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  const canIfaces = String(canRes.stdout || "")
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  const services = [
-    os.hostname(),
-    ...String(svcRes.stdout || "")
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean),
-  ];
+  const usbLines = splitLines(usbRes.stdout);
+  const canIfaces = splitLines(canRes.stdout);
+  const services = [os.hostname(), ...splitLines(svcRes.stdout)];
 
-  // Check if so-arm101-actuator is installed alongside robot-gate uv tool or python3
   let hasSoArm101 = false;
-  if (rgBin) {
-    const toolSite = path.join(os.homedir(), ".local/share/uv/tools/robot-gate");
+  let hasDepthai = false;
+  const toolPy = path.join(os.homedir(), ".local/share/uv/tools/robot-gate/bin/python");
+  const probePy = fs.existsSync(toolPy) ? toolPy : "python3";
+  try {
+    const { stdout } = await execFileAsync(
+      probePy,
+      ["-c", "import importlib.util as u; print('so=' + ('1' if u.find_spec('so_arm101_actuator') else '0') + ',dai=' + ('1' if u.find_spec('depthai') else '0'))"],
+      { timeout: 1200 },
+    );
+    hasSoArm101 = stdout.includes("so=1");
+    hasDepthai = stdout.includes("dai=1");
+  } catch {
+    // leave false
+  }
+  if (!hasDepthai && probePy !== "python3") {
     try {
-      const { stdout } = await execFileAsync(
-        path.join(toolSite, "bin/python"),
-        ["-c", "import so_arm101_actuator; print('OK')"],
-        { timeout: 1200 },
-      );
-      hasSoArm101 = stdout.trim() === "OK";
+      const { stdout } = await execFileAsync("python3", ["-c", "import importlib.util as u; print('1' if u.find_spec('depthai') else '0')"], { timeout: 1200 });
+      hasDepthai = stdout.trim() === "1";
     } catch {
-      hasSoArm101 = false;
+      // leave false
     }
   }
 
-  let serialPorts = Array.isArray(hwLocal?.serialPorts) ? hwLocal.serialPorts.slice() : [];
+  const serialPorts = Array.isArray(hwLocal?.serialPorts) ? hwLocal.serialPorts.slice() : [];
   try {
     if (fs.existsSync("/dev/serial/by-id")) {
-      for (const f of fs.readdirSync("/dev/serial/by-id")) {
-        serialPorts.push(`/dev/serial/by-id/${f}`);
-      }
+      for (const f of fs.readdirSync("/dev/serial/by-id")) serialPorts.push(`/dev/serial/by-id/${f}`);
     }
   } catch {
     // ignore
@@ -718,29 +463,30 @@ async function probeLocalDriverMatches(hwLocal = null) {
   for (let i = 0; i < 2; i += 1) {
     try {
       const namePath = `/sys/class/video4linux/video${i}/name`;
-      if (fs.existsSync(namePath)) {
-        cameras.push(`/dev/video${i} ${fs.readFileSync(namePath, "utf8").trim()}`);
-      }
+      if (fs.existsSync(namePath)) cameras.push(`/dev/video${i} ${fs.readFileSync(namePath, "utf8").trim()}`);
     } catch {
       // ignore
     }
   }
 
-  const recommendedDrivers = matchHardwareDrivers({
+  return {
     usbLines,
-    serialPorts,
-    cameras,
     canIfaces,
-    services,
-    installed: {
-      soArm101: hasSoArm101,
-      ffmpeg: Boolean(ffmpegBin),
-      aplay: Boolean(aplayBin),
-      canUtils: Boolean(canBin),
-    },
-  });
-
-  return { usbLines, canIfaces, recommendedDrivers };
+    recommendedDrivers: matchHardwareDrivers({
+      usbLines,
+      serialPorts,
+      cameras,
+      canIfaces,
+      services,
+      installed: {
+        soArm101: hasSoArm101,
+        depthai: hasDepthai,
+        ffmpeg: Boolean(ffmpegBin),
+        aplay: Boolean(aplayBin),
+        canUtils: Boolean(canBin),
+      },
+    }),
+  };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -751,8 +497,7 @@ const SAFE_SSH_TARGET_RE = /^[a-zA-Z0-9][a-zA-Z0-9._@:-]{0,127}$/;
 
 function sanitizeSshTarget(raw) {
   const s = String(raw || "").trim();
-  if (!s || s.startsWith("-") || !SAFE_SSH_TARGET_RE.test(s)) return null;
-  if (s.includes("..") || /\s/.test(s)) return null;
+  if (!s || s.startsWith("-") || !SAFE_SSH_TARGET_RE.test(s) || s.includes("..") || /\s/.test(s)) return null;
   return s;
 }
 
@@ -760,9 +505,7 @@ function splitSshTargetPort(target) {
   const idx = target.lastIndexOf(":");
   if (idx > 0 && /^\d{1,5}$/.test(target.slice(idx + 1))) {
     const portNum = Number(target.slice(idx + 1));
-    if (portNum >= 1 && portNum <= 65535) {
-      return { hostSpec: target.slice(0, idx), port: portNum };
-    }
+    if (portNum >= 1 && portNum <= 65535) return { hostSpec: target.slice(0, idx), port: portNum };
   }
   return { hostSpec: target, port: null };
 }
@@ -777,19 +520,15 @@ const KNOWN_MAC_OUI_ROLES = [
   { prefix: "00:04:4b", role: "NVIDIA Jetson / Edge Robot" },
 ];
 
-function inferDeviceRole({ name = "", osName = "", mac = "", devices = [], isLaptop = false, hasCamera = false, hasActuatorBus = false } = {}) {
+function inferDeviceRole({ name = "", osName = "", mac = "", isLaptop = false, hasCamera = false, hasActuatorBus = false } = {}) {
   const n = String(name || "").toLowerCase();
   const o = String(osName || "").toLowerCase();
   const m = String(mac || "").toLowerCase();
   if (hasActuatorBus) return isLaptop ? "Laptop + Robot Bus" : "Actuated Robot Cell";
-  if (hasCamera && isLaptop) return "Laptop + Webcam (Agentic Robot)";
-  if (hasCamera) return "Vision / Webcam Robot Node";
-  for (const entry of KNOWN_MAC_OUI_ROLES) {
-    if (m.startsWith(entry.prefix)) return entry.role;
-  }
-  if (/\b(pi|raspi|jetson|orin|rover|bob|arm|bot|duck|bittle|spot|cobot)\b/.test(n)) {
-    return "Robot / Edge Node";
-  }
+  if (hasCamera) return isLaptop ? "Laptop + Webcam (Agentic Robot)" : "Vision / Webcam Robot Node";
+  const oui = KNOWN_MAC_OUI_ROLES.find((e) => m.startsWith(e.prefix));
+  if (oui) return oui.role;
+  if (/\b(pi|raspi|jetson|orin|rover|bob|arm|bot|duck|bittle|spot|cobot)\b/.test(n)) return "Robot / Edge Node";
   if (isLaptop || o === "darwin" || o === "macos" || o === "windows") {
     return o === "darwin" || o === "macos"
       ? "Mac / Laptop (Agentic Host)"
@@ -797,8 +536,7 @@ function inferDeviceRole({ name = "", osName = "", mac = "", devices = [], isLap
         ? "Windows PC / Laptop (Agentic Host)"
         : "Laptop (Agentic Robot Node)";
   }
-  if (o === "linux") return "Linux Host / Agentic Robot";
-  return "Agentic Device Candidate";
+  return o === "linux" ? "Linux Host / Agentic Robot" : "Agentic Device Candidate";
 }
 
 function buildHostCommands(target, displayName, { osName = null, optIn = {} } = {}) {
@@ -808,42 +546,30 @@ function buildHostCommands(target, displayName, { osName = null, optIn = {} } = 
   const isWin = String(osName || "").toLowerCase() === "windows";
   const normOptIn = normalizeOptInConfig(optIn);
 
-  // Core offline L0_OBSERVE install uses ONLY robot-gate[server] + Antigravity plugin.
-  // Opt-in extras (gateway, robot-md, rcan, rrf, hal) are NEVER included unless explicitly requested.
   const extras = ["server"];
-  if (normOptIn.robotMd) {
-    extras.push("robot-md");
-  } else if (normOptIn.robotMdGateway) {
-    extras.push("gateway");
-  }
+  if (normOptIn.robotMd) extras.push("robot-md");
+  else if (normOptIn.robotMdGateway) extras.push("gateway");
   if (normOptIn.rcan) extras.push("rcan");
   if (normOptIn.castorHal) extras.push("hal");
   const pkgSpec = `robot-gate[${extras.join(",")}]`;
 
-  const safeRrfUrl = normOptIn.rrfUrl
-    ? normOptIn.rrfUrl.replace(/[^a-zA-Z0-9:/._?=&%-]/g, "")
-    : null;
+  const safeRrfUrl = normOptIn.rrfUrl ? normOptIn.rrfUrl.replace(/[^a-zA-Z0-9:/._?=&%-]/g, "") : null;
   const initFlags = [];
-  if (normOptIn.robotMd) {
-    initFlags.push("--with-gateway", "--with-robot-md");
-  } else if (normOptIn.robotMdGateway) {
-    initFlags.push("--with-gateway");
-  }
+  if (normOptIn.robotMd) initFlags.push("--with-gateway", "--with-robot-md");
+  else if (normOptIn.robotMdGateway) initFlags.push("--with-gateway");
   if (normOptIn.rcan) initFlags.push("--with-rcan");
-  if (normOptIn.rrf) {
-    initFlags.push(safeRrfUrl ? `--rrf-url ${safeRrfUrl}` : "--rrf-url https://robotregistryfoundation.org");
-  }
+  if (normOptIn.rrf) initFlags.push(safeRrfUrl ? `--rrf-url ${safeRrfUrl}` : "--rrf-url https://robotregistryfoundation.org");
   if (normOptIn.castorHal) initFlags.push("--with-hal");
-  const initSuffixPosix = initFlags.length ? `; robot-gate init --preset so-arm101 ${initFlags.join(" ")}` : "";
-  const initSuffixWin = initFlags.length ? `; robot-gate init --preset so-arm101 ${initFlags.join(" ")}` : "";
+  const initSuffix = initFlags.length ? `; robot-gate init --preset so-arm101 ${initFlags.join(" ")}` : "";
 
   const bootstrapCmd = isWin
-    ? `ssh${pFlag} -t ${hostSpec} "powershell -NoProfile -Command \\"uv tool install '${pkgSpec}'${initSuffixWin}; agy plugin install https://github.com/craigm26/robot-gate; agy remote-control start --name '${safeName}'\\""`
-    : `ssh${pFlag} -t ${hostSpec} 'command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"; uv tool install "${pkgSpec}"${initSuffixPosix}; command -v agy >/dev/null 2>&1 && agy plugin install https://github.com/craigm26/robot-gate && agy remote-control start --name "${safeName}" || echo "Install Antigravity CLI (agy) then run: agy plugin install https://github.com/craigm26/robot-gate"'`;
+    ? `ssh${pFlag} -t ${hostSpec} "powershell -NoProfile -Command \\"uv tool install '${pkgSpec}'${initSuffix}; agy plugin install https://github.com/craigm26/robot-gate; agy remote-control start --name '${safeName}'\\""`
+    : `ssh${pFlag} -t ${hostSpec} 'command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"; uv tool install "${pkgSpec}"${initSuffix}; command -v agy >/dev/null 2>&1 && agy plugin install https://github.com/craigm26/robot-gate && agy remote-control start --name "${safeName}" || echo "Install Antigravity CLI (agy) then run: agy plugin install https://github.com/craigm26/robot-gate"'`;
 
-  const tunnelPorts = normOptIn.robotMdGateway || normOptIn.robotMd
-    ? "-L 8785:127.0.0.1:8785 -L 8080:127.0.0.1:8080"
-    : "-L 8785:127.0.0.1:8785";
+  const tunnelPorts =
+    normOptIn.robotMdGateway || normOptIn.robotMd
+      ? "-L 8785:127.0.0.1:8785 -L 8080:127.0.0.1:8080"
+      : "-L 8785:127.0.0.1:8785";
 
   return {
     sshCmd: `ssh${pFlag} -t ${hostSpec} 'agy || bash -l'`,
@@ -868,17 +594,13 @@ function parseSshConfigFile(filePath, seen = new Set()) {
   let current = null;
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.replace(/#.*$/, "").trim();
-    if (!line) continue;
     const m = line.match(/^(\S+)\s+(.+)$/);
     if (!m) continue;
     const key = m[1].toLowerCase();
     const val = m[2].trim().replace(/^["']|["']$/g, "");
     if (key === "include") {
       for (const inc of val.split(/\s+/)) {
-        const incPath = inc.startsWith("/") || inc.startsWith("~")
-          ? inc
-          : path.join(os.homedir(), ".ssh", inc);
-        hosts.push(...parseSshConfigFile(incPath, seen));
+        hosts.push(...parseSshConfigFile(inc.startsWith("/") || inc.startsWith("~") ? inc : path.join(os.homedir(), ".ssh", inc), seen));
       }
       continue;
     }
@@ -907,39 +629,18 @@ async function cmdExistsLocal(bin) {
 
 function buildOptInPackageList({ hasRobotMdGateway = false, hasRobotMd = false, hasRcan = false, hasCastorHal = false } = {}) {
   return [
-    {
-      id: "robot-md-gateway",
-      package: "robot-md-gateway",
-      extra: "gateway",
-      installed: Boolean(hasRobotMdGateway),
-      optIn: true,
-      installCmd: 'uv tool install "robot-gate[gateway]"',
-    },
-    {
-      id: "robot-md",
-      package: "robot-md",
-      extra: "robot-md",
-      installed: Boolean(hasRobotMd),
-      optIn: true,
-      installCmd: 'uv tool install "robot-gate[robot-md]"',
-    },
-    {
-      id: "rcan",
-      package: "rcan",
-      extra: "rcan",
-      installed: Boolean(hasRcan),
-      optIn: true,
-      installCmd: 'uv tool install "robot-gate[rcan]"',
-    },
-    {
-      id: "castor-hal",
-      package: "castor-hal",
-      extra: "hal",
-      installed: Boolean(hasCastorHal),
-      optIn: true,
-      installCmd: 'uv tool install "robot-gate[hal]"',
-    },
-  ];
+    ["robot-md-gateway", "gateway", hasRobotMdGateway],
+    ["robot-md", "robot-md", hasRobotMd],
+    ["rcan", "rcan", hasRcan],
+    ["castor-hal", "hal", hasCastorHal],
+  ].map(([pkg, extra, installed]) => ({
+    id: pkg,
+    package: pkg,
+    extra,
+    installed: Boolean(installed),
+    optIn: true,
+    installCmd: `uv tool install "robot-gate[${extra}]"`,
+  }));
 }
 
 async function discoverNetworkHosts({ optIn = {} } = {}) {
@@ -953,9 +654,7 @@ async function discoverNetworkHosts({ optIn = {} } = {}) {
       if (!existing.ip && entry.ip) existing.ip = entry.ip;
       if (entry.online && !existing.online) existing.online = true;
       if (entry.os && !existing.os) existing.os = entry.os;
-      if (entry.deviceRole && existing.deviceRole === "Agentic Device Candidate") {
-        existing.deviceRole = entry.deviceRole;
-      }
+      if (entry.deviceRole && existing.deviceRole === "Agentic Device Candidate") existing.deviceRole = entry.deviceRole;
       if (existing.source === "LAN" && entry.source !== "LAN") {
         existing.source = entry.source;
         existing.name = entry.name || existing.name;
@@ -964,15 +663,6 @@ async function discoverNetworkHosts({ optIn = {} } = {}) {
       return;
     }
     const cmds = buildHostCommands(entry.target, entry.name, { osName: entry.os, optIn: normOptIn });
-    const deviceRole = entry.deviceRole || inferDeviceRole({
-      name: entry.name,
-      osName: entry.os,
-      mac: entry.mac,
-      devices: entry.devices || [],
-      isLaptop: Boolean(entry.isLaptop),
-      hasCamera: Boolean(entry.hasCamera),
-      hasActuatorBus: Boolean(entry.hasActuatorBus),
-    });
     byKey.set(key, {
       id: key,
       name: entry.name,
@@ -981,7 +671,7 @@ async function discoverNetworkHosts({ optIn = {} } = {}) {
       source: entry.source,
       online: Boolean(entry.online),
       os: entry.os || null,
-      deviceRole,
+      deviceRole: entry.deviceRole || inferDeviceRole(entry),
       hasAgy: entry.hasAgy ?? null,
       hasRobotGate: entry.hasRobotGate ?? null,
       hasRobotMd: entry.hasRobotMd ?? null,
@@ -993,47 +683,30 @@ async function discoverNetworkHosts({ optIn = {} } = {}) {
     });
   };
 
-  // 1. Local host
   const localHostname = os.hostname();
   const localUser = os.userInfo().username || "robot";
   let localIp = "127.0.0.1";
   try {
-    const ifaces = os.networkInterfaces();
-    for (const list of Object.values(ifaces)) {
-      for (const addr of list || []) {
-        if (addr && addr.family === "IPv4" && !addr.internal) {
-          localIp = addr.address;
-          break;
-        }
+    for (const list of Object.values(os.networkInterfaces())) {
+      const addr = (list || []).find((a) => a && a.family === "IPv4" && !a.internal);
+      if (addr) {
+        localIp = addr.address;
+        break;
       }
-      if (localIp !== "127.0.0.1") break;
     }
   } catch {
     // ignore
   }
-  const [localAgy, localRg, localUv, localRmdGw, localRmdCli, localRcan, localCastor] = await Promise.all([
-    cmdExistsLocal("agy"),
-    cmdExistsLocal("robot-gate"),
-    cmdExistsLocal("uv"),
-    cmdExistsLocal("robot-md-gateway"),
-    cmdExistsLocal("robot-md"),
-    cmdExistsLocal("rcan"),
-    cmdExistsLocal("castor-hal"),
-  ]);
-  const localPluginInstalled = fs.existsSync(
-    path.join(os.homedir(), ".gemini", "config", "plugins", "graft-robotics", "plugin.json"),
+  const [localAgy, localRg, localUv, localRmdGw, localRmdCli, localRcan, localCastor] = await Promise.all(
+    ["agy", "robot-gate", "uv", "robot-md-gateway", "robot-md", "rcan", "castor-hal"].map(cmdExistsLocal),
   );
-  const localMissingCore = [];
-  if (!localUv) localMissingCore.push("uv");
-  if (!localRg) localMissingCore.push("robot-gate[server]");
-  if (!localAgy) localMissingCore.push("agy");
-  if (!localPluginInstalled) localMissingCore.push("graft-robotics");
-  const localOptInPackages = buildOptInPackageList({
-    hasRobotMdGateway: Boolean(localRmdGw),
-    hasRobotMd: Boolean(localRmdCli),
-    hasRcan: Boolean(localRcan),
-    hasCastorHal: Boolean(localCastor),
-  });
+  const localPluginInstalled = fs.existsSync(path.join(os.homedir(), ".gemini", "config", "plugins", "graft-robotics", "plugin.json"));
+  const localMissingCore = [
+    !localUv && "uv",
+    !localRg && "robot-gate[server]",
+    !localAgy && "agy",
+    !localPluginInstalled && "graft-robotics",
+  ].filter(Boolean);
   const localDev = scanLocalDevDevices();
   addHost({
     name: `${localHostname} (this host)`,
@@ -1047,19 +720,17 @@ async function discoverNetworkHosts({ optIn = {} } = {}) {
     hasRobotMd: Boolean(localRmdGw || localRmdCli),
     hasUv: Boolean(localUv),
     missingCore: localMissingCore,
-    optInPackages: localOptInPackages,
+    optInPackages: buildOptInPackageList({ hasRobotMdGateway: localRmdGw, hasRobotMd: localRmdCli, hasRcan: localRcan, hasCastorHal: localCastor }),
     hasCamera: localDev.cameras.length > 0,
     hasActuatorBus: localDev.serialPorts.length > 0,
     devices: [...localDev.serialPorts.slice(0, 2), ...localDev.cameras.slice(0, 2)],
   });
 
-  // 2. ~/.ssh/config (+ includes)
   for (const cfg of parseSshConfigFile(path.join(os.homedir(), ".ssh", "config"))) {
     for (const alias of cfg.aliases) {
-      const target = cfg.port ? `${alias}:${cfg.port}` : alias;
       addHost({
         name: alias,
-        target,
+        target: cfg.port ? `${alias}:${cfg.port}` : alias,
         ip: cfg.hostname && /^\d+\.\d+\.\d+\.\d+$/.test(cfg.hostname) ? cfg.hostname : null,
         source: "SSH CONFIG",
         online: true,
@@ -1068,8 +739,6 @@ async function discoverNetworkHosts({ optIn = {} } = {}) {
     }
   }
 
-  // 3. Parallel fast probes: Tailscale peers (any OS capable of agentic commands),
-  //    Avahi mDNS (SSH + workstations + VNC/Macs + robot-md), and LAN ARP neighbors
   const [tsRes, avahiSshRes, avahiWsRes, avahiRmdRes, neighRes] = await Promise.allSettled([
     execFileAsync("tailscale", ["status", "--json"], { timeout: 1400, maxBuffer: 1024 * 1024 }),
     execFileAsync("avahi-browse", ["-rt", "_ssh._tcp", "--parsable"], { timeout: 1200, maxBuffer: 512 * 1024 }),
@@ -1085,11 +754,8 @@ async function discoverNetworkHosts({ optIn = {} } = {}) {
         const ip = Array.isArray(peer.TailscaleIPs) ? peer.TailscaleIPs[0] : null;
         const dns = typeof peer.DNSName === "string" ? peer.DNSName.replace(/\.$/, "") : null;
         const shortName = peer.HostName || (dns ? dns.split(".")[0] : ip);
-        if (!shortName) continue;
         const osName = String(peer.OS || "").toLowerCase();
-        // Skip mobile phones from SSH target list (they pair via Phone Remote Control QR),
-        // but include ALL laptops, desktops, MacBooks, Windows PCs, Linux SBCs, and robots!
-        if (osName === "ios" || osName === "android") continue;
+        if (!shortName || osName === "ios" || osName === "android") continue;
         addHost({
           name: shortName,
           target: `${localUser}@${dns || ip || shortName}`,
@@ -1110,20 +776,15 @@ async function discoverNetworkHosts({ optIn = {} } = {}) {
     for (const line of res.value.stdout.split(/\r?\n/)) {
       if (!line.startsWith("=")) continue;
       const parts = line.split(";");
-      if (parts.length < 9) continue;
+      const ip = parts[7] || "";
+      if (parts.length < 9 || !ip || ip.includes(":")) continue;
       const svcName = (parts[3] || "").replace(/\s*\[[0-9a-f:]+\]\s*$/i, "").trim();
       const hostFqdn = parts[6] || "";
-      const ip = parts[7] || "";
       const port = Number(parts[8] || 22);
-      if (!ip || ip.includes(":")) continue;
       const hostTarget = hostFqdn || ip;
-      const target =
-        sourceLabel === "mDNS SSH" && port && port !== 22
-          ? `${localUser}@${hostTarget}:${port}`
-          : `${localUser}@${hostTarget}`;
       addHost({
         name: svcName || hostFqdn.replace(/\.local$/, "") || ip,
-        target,
+        target: sourceLabel === "mDNS SSH" && port && port !== 22 ? `${localUser}@${hostTarget}:${port}` : `${localUser}@${hostTarget}`,
         ip,
         source: sourceLabel,
         online: true,
@@ -1141,22 +802,11 @@ async function discoverNetworkHosts({ optIn = {} } = {}) {
     for (const line of neighRes.value.stdout.split(/\r?\n/)) {
       const m = line.match(/^(\d+\.\d+\.\d+\.\d+)\s+dev\s+\S+\s+lladdr\s+([0-9a-f:]+)\s+(\S+)/i);
       if (!m) continue;
-      const ip = m[1];
-      const mac = m[2].toLowerCase();
-      const st = m[3].toUpperCase();
-      if (st === "FAILED" || st === "INCOMPLETE" || ip.endsWith(".1")) continue;
-      if (byKey.has(ip)) continue;
-      if (lanCount >= 24) break;
-      lanCount += 1;
-      addHost({
-        name: ip,
-        target: `${localUser}@${ip}`,
-        ip,
-        mac,
-        source: "LAN",
-        online: st === "REACHABLE" || st === "DELAY",
-        os: null,
-      });
+      const [, ip, mac, stRaw] = m;
+      const st = stRaw.toUpperCase();
+      if (st === "FAILED" || st === "INCOMPLETE" || ip.endsWith(".1") || byKey.has(ip)) continue;
+      if (++lanCount > 24) break;
+      addHost({ name: ip, target: `${localUser}@${ip}`, ip, mac: mac.toLowerCase(), source: "LAN", online: st === "REACHABLE" || st === "DELAY", os: null });
     }
   }
 
@@ -1167,50 +817,28 @@ async function probeRemoteSshHost(rawTarget, { optIn = {} } = {}) {
   const normOptIn = normalizeOptInConfig(optIn);
   const target = sanitizeSshTarget(rawTarget);
   if (!target) {
-    return {
-      ok: false,
-      target: String(rawTarget || ""),
-      reachable: false,
-      error: "Invalid SSH target. Use format user@host, alias, or IP[:port].",
-    };
+    return { ok: false, target: String(rawTarget || ""), reachable: false, error: "Invalid SSH target. Use format user@host, alias, or IP[:port]." };
   }
   const { hostSpec, port } = splitSshTargetPort(target);
-  const sshArgs = [
-    "-o", "BatchMode=yes",
-    "-o", "ConnectTimeout=4",
-    "-o", "StrictHostKeyChecking=accept-new",
-  ];
+  const sshArgs = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "StrictHostKeyChecking=accept-new"];
   if (port) sshArgs.push("-p", String(port));
   const remoteCmd =
     'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ' +
-    'OS_NAME="$(uname -s 2>/dev/null || echo unknown)"; ' +
-    'LAPTOP="no"; ' +
+    'OS_NAME="$(uname -s 2>/dev/null || echo unknown)"; LAPTOP="no"; ' +
     'if [ "$OS_NAME" = "Darwin" ]; then system_profiler SPHardwareDataType 2>/dev/null | grep -qi "Book" && LAPTOP="yes"; ' +
     'elif [ -d /sys/class/power_supply/BAT0 ] || [ -d /sys/class/power_supply/BAT1 ]; then LAPTOP="yes"; fi; ' +
     'CAMS="$(ls /dev/video* 2>/dev/null | head -n 4 | tr \'\\n\' \',\')"; ' +
-    'if [ -z "$CAMS" ] && [ "$OS_NAME" = "Darwin" ]; then ' +
-    'CAMS="$(system_profiler SPCameraDataType 2>/dev/null | awk -F: \'/Model ID|Unique ID/{next} /^    [A-Za-z0-9]/{gsub(/^ +|:$/,"",$1); print "webcam:"$1}\' | head -n 2 | tr \'\\n\' \',\')"; fi; ' +
+    'if [ -z "$CAMS" ] && [ "$OS_NAME" = "Darwin" ]; then CAMS="$(system_profiler SPCameraDataType 2>/dev/null | awk -F: \'/Model ID|Unique ID/{next} /^    [A-Za-z0-9]/{gsub(/^ +|:$/,"",$1); print "webcam:"$1}\' | head -n 2 | tr \'\\n\' \',\')"; fi; ' +
     'SERIALS="$(ls /dev/serial/by-id/* /dev/ttyACM* /dev/ttyUSB* /dev/cu.usb* 2>/dev/null | head -n 6 | tr \'\\n\' \',\')"; ' +
     'RMD_FILE="$(ls "$HOME/ROBOT.md" "$HOME/bob/ROBOT.md" "$HOME/robot/ROBOT.md" 2>/dev/null | head -n 1)"; ' +
     'printf "HOST=%s\\nOS=%s\\nARCH=%s\\nLAPTOP=%s\\nAGY=%s\\nRG=%s\\nRMD_GW=%s\\nRMD_CLI=%s\\nRCAN=%s\\nCASTOR=%s\\nUV=%s\\nPLUGIN=%s\\nRMD_FILE=%s\\nFFMPEG=%s\\nDEV=%s\\nCAMS=%s\\nCAN=%s\\nUSB_START\\n" ' +
-    '"$(hostname 2>/dev/null || echo unknown)" ' +
-    '"$OS_NAME" ' +
-    '"$(uname -m 2>/dev/null || echo unknown)" ' +
-    '"$LAPTOP" ' +
-    '"$(command -v agy 2>/dev/null || echo MISSING)" ' +
-    '"$(command -v robot-gate 2>/dev/null || echo MISSING)" ' +
-    '"$(command -v robot-md-gateway 2>/dev/null || echo MISSING)" ' +
-    '"$(command -v robot-md 2>/dev/null || echo MISSING)" ' +
-    '"$(command -v rcan 2>/dev/null || echo MISSING)" ' +
-    '"$(command -v castor-hal 2>/dev/null || command -v castor 2>/dev/null || echo MISSING)" ' +
-    '"$(command -v uv 2>/dev/null || echo MISSING)" ' +
-    '"$(test -f "$HOME/.gemini/config/plugins/graft-robotics/plugin.json" && echo INSTALLED || echo MISSING)" ' +
-    '"${RMD_FILE:-NONE}" ' +
-    '"$(command -v ffmpeg 2>/dev/null || echo MISSING)" ' +
-    '"${SERIALS}${CAMS}" ' +
-    '"$CAMS" ' +
-    '"$(ip -o link show type can 2>/dev/null | awk -F: \'{print $2}\' | tr \'\\n\' \',\')"; ' +
-    'lsusb 2>/dev/null || true';
+    '"$(hostname 2>/dev/null || echo unknown)" "$OS_NAME" "$(uname -m 2>/dev/null || echo unknown)" "$LAPTOP" ' +
+    '"$(command -v agy 2>/dev/null || echo MISSING)" "$(command -v robot-gate 2>/dev/null || echo MISSING)" ' +
+    '"$(command -v robot-md-gateway 2>/dev/null || echo MISSING)" "$(command -v robot-md 2>/dev/null || echo MISSING)" ' +
+    '"$(command -v rcan 2>/dev/null || echo MISSING)" "$(command -v castor-hal 2>/dev/null || command -v castor 2>/dev/null || echo MISSING)" ' +
+    '"$(command -v uv 2>/dev/null || echo MISSING)" "$(test -f "$HOME/.gemini/config/plugins/graft-robotics/plugin.json" && echo INSTALLED || echo MISSING)" ' +
+    '"${RMD_FILE:-NONE}" "$(command -v ffmpeg 2>/dev/null || echo MISSING)" "${SERIALS}${CAMS}" "$CAMS" ' +
+    '"$(ip -o link show type can 2>/dev/null | awk -F: \'{print $2}\' | tr \'\\n\' \',\')"; lsusb 2>/dev/null || true';
   sshArgs.push(hostSpec, remoteCmd);
 
   const cmds = buildHostCommands(target, hostSpec.replace(/^.*@/, ""), { optIn: normOptIn });
@@ -1220,68 +848,43 @@ async function probeRemoteSshHost(rawTarget, { optIn = {} } = {}) {
     const usbLines = [];
     let inUsb = false;
     for (const line of stdout.split(/\r?\n/)) {
-      if (line.trim() === "USB_START") {
-        inUsb = true;
-        continue;
-      }
-      if (inUsb) {
-        if (line.trim()) usbLines.push(line.trim());
-        continue;
-      }
+      if (line.trim() === "USB_START") { inUsb = true; continue; }
+      if (inUsb) { if (line.trim()) usbLines.push(line.trim()); continue; }
       const idx = line.indexOf("=");
       if (idx > 0) kv[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
     }
-    const devices = (kv.DEV || "").split(",").map((s) => s.trim()).filter(Boolean);
-    const cameras = (kv.CAMS || "").split(",").map((s) => s.trim()).filter(Boolean);
+    const splitCsv = (v) => (v || "").split(",").map((s) => s.trim()).filter(Boolean);
+    const hasVal = (v) => Boolean(v && v !== "MISSING" && v !== "NONE");
+    const devices = splitCsv(kv.DEV);
+    const cameras = splitCsv(kv.CAMS);
     const serialPorts = devices.filter((d) => d.includes("tty") || d.includes("serial") || d.includes("cu.usb"));
-    const canIfaces = (kv.CAN || "").split(",").map((s) => s.trim()).filter(Boolean);
-    const hasAgy = Boolean(kv.AGY && kv.AGY !== "MISSING");
-    const hasRobotGate = Boolean(kv.RG && kv.RG !== "MISSING");
-    const hasRobotMdGateway = Boolean(kv.RMD_GW && kv.RMD_GW !== "MISSING");
-    const hasRobotMdCli = Boolean(kv.RMD_CLI && kv.RMD_CLI !== "MISSING");
-    const hasRobotMd = Boolean(hasRobotMdGateway || hasRobotMdCli);
-    const hasRcan = Boolean(kv.RCAN && kv.RCAN !== "MISSING");
-    const hasCastorHal = Boolean(kv.CASTOR && kv.CASTOR !== "MISSING");
-    const hasUv = Boolean(kv.UV && kv.UV !== "MISSING");
+    const canIfaces = splitCsv(kv.CAN);
+    const hasAgy = hasVal(kv.AGY);
+    const hasRobotGate = hasVal(kv.RG);
+    const hasRobotMdGateway = hasVal(kv.RMD_GW);
+    const hasRobotMdCli = hasVal(kv.RMD_CLI);
+    const hasRobotMd = hasRobotMdGateway || hasRobotMdCli;
+    const hasRcan = hasVal(kv.RCAN);
+    const hasCastorHal = hasVal(kv.CASTOR);
+    const hasUv = hasVal(kv.UV);
     const hasPlugin = kv.PLUGIN === "INSTALLED";
-    const hasRobotMdFile = Boolean(kv.RMD_FILE && kv.RMD_FILE !== "NONE");
-    const hasFfmpeg = Boolean(kv.FFMPEG && kv.FFMPEG !== "MISSING");
+    const hasRobotMdFile = hasVal(kv.RMD_FILE);
     const isLaptop = kv.LAPTOP === "yes";
     const hasCamera = cameras.length > 0 || devices.some((d) => d.includes("video") || d.startsWith("webcam:"));
     const hasActuatorBus = serialPorts.length > 0 || canIfaces.length > 0;
-    const deviceRole = inferDeviceRole({
-      name: kv.HOST || hostSpec,
-      osName: kv.OS || "",
-      devices,
-      isLaptop,
-      hasCamera,
-      hasActuatorBus,
-    });
+    const deviceRole = inferDeviceRole({ name: kv.HOST || hostSpec, osName: kv.OS || "", isLaptop, hasCamera, hasActuatorBus });
 
-    // Core packages ONLY (strictly offline L0_OBSERVE cell). Opt-in packages are tracked separately.
-    const missingCore = [];
-    if (!hasUv) missingCore.push("uv");
-    if (!hasRobotGate) missingCore.push("robot-gate[server]");
-    if (!hasAgy) missingCore.push("agy");
-    if (!hasPlugin) missingCore.push("graft-robotics");
-
-    const optInPackages = buildOptInPackageList({
-      hasRobotMdGateway,
-      hasRobotMd: hasRobotMdCli,
-      hasRcan,
-      hasCastorHal,
-    });
-
+    const missingCore = [!hasUv && "uv", !hasRobotGate && "robot-gate[server]", !hasAgy && "agy", !hasPlugin && "graft-robotics"].filter(Boolean);
+    const optInPackages = buildOptInPackageList({ hasRobotMdGateway, hasRobotMd: hasRobotMdCli, hasRcan, hasCastorHal });
     const recommendedDrivers = matchHardwareDrivers({
       usbLines,
       serialPorts,
       cameras: cameras.length ? cameras : devices.filter((d) => d.includes("video") || d.startsWith("webcam:")),
       canIfaces,
       services: [kv.HOST || hostSpec],
-      installed: { ffmpeg: hasFfmpeg },
+      installed: { ffmpeg: hasVal(kv.FFMPEG) },
     });
 
-    // Core offline L0_OBSERVE agent node: installs ONLY robot-gate[server] (never forces robot-md-gateway).
     if (!hasRobotGate) {
       recommendedDrivers.unshift({
         id: "graft-core-agent-node",
@@ -1289,15 +892,13 @@ async function probeRemoteSshHost(rawTarget, { optIn = {} } = {}) {
         category: "agent-node",
         matchedBy: `${deviceRole} (${kv.OS || "host"}${hasCamera ? ", webcam detected" : ""})`,
         packages: ["robot-gate[server]"],
-        installed: hasRobotGate,
+        installed: false,
         optIn: false,
         installCmd: 'uv tool install "robot-gate[server]"',
         presetHint: "demo-arm",
         notes: "Turns any laptop, desktop, or SBC with SSH access into an offline signed L0_OBSERVE ROBOT.md cell (0 PL/SIL).",
       });
     }
-
-    // Strictly opt-in gateway driver: only recommended when the operator explicitly opts in.
     if (normOptIn.robotMdGateway && !hasRobotMdGateway) {
       recommendedDrivers.push({
         id: "robot-md-gateway-opt-in",
@@ -1305,7 +906,7 @@ async function probeRemoteSshHost(rawTarget, { optIn = {} } = {}) {
         category: "opt-in-gateway",
         matchedBy: "Operator opted in to robot-md-gateway",
         packages: ["robot-md-gateway"],
-        installed: hasRobotMdGateway,
+        installed: false,
         optIn: true,
         installCmd: 'uv tool install "robot-gate[gateway]"',
         presetHint: null,
@@ -1313,10 +914,6 @@ async function probeRemoteSshHost(rawTarget, { optIn = {} } = {}) {
       });
     }
 
-    const osCmds = buildHostCommands(target, kv.HOST || hostSpec.replace(/^.*@/, ""), {
-      osName: kv.OS,
-      optIn: normOptIn,
-    });
     return {
       ok: true,
       target,
@@ -1333,7 +930,7 @@ async function probeRemoteSshHost(rawTarget, { optIn = {} } = {}) {
       robotGatePath: hasRobotGate ? kv.RG : null,
       hasRobotMd,
       hasRobotMdGateway,
-      robotMdPath: hasRobotMdGateway ? kv.RMD_GW : (hasRobotMdCli ? kv.RMD_CLI : null),
+      robotMdPath: hasRobotMdGateway ? kv.RMD_GW : hasRobotMdCli ? kv.RMD_CLI : null,
       hasRcan,
       hasCastorHal,
       hasUv,
@@ -1347,11 +944,10 @@ async function probeRemoteSshHost(rawTarget, { optIn = {} } = {}) {
       cameras,
       usbCount: usbLines.length,
       recommendedDrivers,
-      ...osCmds,
+      ...buildHostCommands(target, kv.HOST || hostSpec.replace(/^.*@/, ""), { osName: kv.OS, optIn: normOptIn }),
     };
   } catch (err) {
-    const stderr = String(err?.stderr || err?.message || "SSH probe failed").trim();
-    const firstLine = stderr.split(/\r?\n/)[0] || "SSH probe failed";
+    const firstLine = String(err?.stderr || err?.message || "SSH probe failed").trim().split(/\r?\n/)[0] || "SSH probe failed";
     return {
       ok: false,
       target,
@@ -1372,9 +968,7 @@ async function probeRemoteSshHost(rawTarget, { optIn = {} } = {}) {
 
 async function launchAntigravitySshWindow(rawTarget) {
   const target = sanitizeSshTarget(rawTarget);
-  if (!target) {
-    return { ok: false, launched: false, error: "Invalid SSH target." };
-  }
+  if (!target) return { ok: false, launched: false, error: "Invalid SSH target." };
   const { hostSpec } = splitSshTargetPort(target);
   const cmds = buildHostCommands(target, hostSpec.replace(/^.*@/, ""));
   const ideBin = (await cmdExistsLocal("antigravity")) || (await cmdExistsLocal("antigravity-ide"));
@@ -1391,40 +985,22 @@ async function launchAntigravitySshWindow(rawTarget) {
     };
   }
   try {
-    const child = spawn(ideBin, ["--new-window", "--remote", `ssh-remote+${hostSpec}`], {
-      detached: true,
-      stdio: "ignore",
-    });
+    const child = spawn(ideBin, ["--new-window", "--remote", `ssh-remote+${hostSpec}`], { detached: true, stdio: "ignore" });
     child.unref();
-    return {
-      ok: true,
-      launched: true,
-      target,
-      message: `Opened Antigravity IDE SSH window for ${hostSpec}`,
-      ...cmds,
-    };
+    return { ok: true, launched: true, target, message: `Opened Antigravity IDE SSH window for ${hostSpec}`, ...cmds };
   } catch (err) {
-    return {
-      ok: false,
-      launched: false,
-      target,
-      error: err instanceof Error ? err.message : String(err),
-      ...cmds,
-    };
+    return { ok: false, launched: false, target, error: err instanceof Error ? err.message : String(err), ...cmds };
   }
 }
 
 /* -------------------------------------------------------------------------- */
-/*  Workspace Resolution & State Persistence                                  */
+/*  Workspace Resolution, Receipts & Workbench Chat (Information Only)        */
 /* -------------------------------------------------------------------------- */
 
 function getActiveWorkspaceDir() {
   try {
-    const raw = fs.readFileSync(ACTIVE_WORKSPACE_FILE, "utf8");
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed.workspaceDir === "string" && parsed.workspaceDir.trim()) {
-      return path.resolve(parsed.workspaceDir);
-    }
+    const parsed = JSON.parse(fs.readFileSync(ACTIVE_WORKSPACE_FILE, "utf8"));
+    if (parsed && typeof parsed.workspaceDir === "string" && parsed.workspaceDir.trim()) return path.resolve(parsed.workspaceDir);
   } catch {
     // fallback below
   }
@@ -1436,11 +1012,7 @@ function setActiveWorkspaceDir(workspaceDir) {
   const abs = path.resolve(workspaceDir);
   try {
     fs.mkdirSync(STATE_DIR, { recursive: true });
-    fs.writeFileSync(
-      ACTIVE_WORKSPACE_FILE,
-      JSON.stringify({ workspaceDir: abs, updatedAt: new Date().toISOString() }, null, 2) + "\n",
-      { mode: 0o600 },
-    );
+    fs.writeFileSync(ACTIVE_WORKSPACE_FILE, JSON.stringify({ workspaceDir: abs, updatedAt: new Date().toISOString() }, null, 2) + "\n", { mode: 0o600 });
   } catch {
     // non-fatal
   }
@@ -1448,30 +1020,16 @@ function setActiveWorkspaceDir(workspaceDir) {
 }
 
 function resolveWorkspaceDir(args) {
-  const raw =
-    args?.workspaceDir ||
-    args?.workspace_dir ||
-    (args?.filePath ? path.dirname(path.resolve(args.filePath)) : null);
-  if (raw && typeof raw === "string" && raw.trim()) {
-    return setActiveWorkspaceDir(raw.trim());
-  }
-  return getActiveWorkspaceDir();
+  const raw = args?.workspaceDir || args?.workspace_dir || (args?.filePath ? path.dirname(path.resolve(args.filePath)) : null);
+  return raw && typeof raw === "string" && raw.trim() ? setActiveWorkspaceDir(raw.trim()) : getActiveWorkspaceDir();
 }
 
 function pushRuntimeReceipt(workspaceDir, receipt) {
-  const rt = readRuntimeState(workspaceDir, STATE_DIR);
-  const prev = Array.isArray(rt.receipts) ? rt.receipts : [];
-  const deduped = prev.filter(
-    (r) => (r.receiptId || r.planHash) !== (receipt.receiptId || receipt.planHash),
-  );
-  const next = [receipt, ...deduped].slice(0, 100);
+  const prev = Array.isArray(readRuntimeState(workspaceDir, STATE_DIR).receipts) ? readRuntimeState(workspaceDir, STATE_DIR).receipts : [];
+  const next = [receipt, ...prev.filter((r) => (r.receiptId || r.planHash) !== (receipt.receiptId || receipt.planHash))].slice(0, 100);
   patchRuntimeState(workspaceDir, STATE_DIR, { receipts: next });
   return next;
 }
-
-/* -------------------------------------------------------------------------- */
-/*  Workbench Chat Log & Scene Marks (information only, never motion)          */
-/* -------------------------------------------------------------------------- */
 
 const CHAT_LOG_MAX = 500;
 const CHAT_TEXT_MAX = 8000;
@@ -1480,21 +1038,18 @@ const SCENE_MARK_ROLES = Object.freeze(["object", "target", "keep-out", "tool", 
 const SCENE_MARKS_MAX = 64;
 const SCENE_IMAGE_MAX_BYTES = 6 * 1024 * 1024;
 const SCENE_INFO_NOTICE =
-  "Marks and chat are information only. They never command motion and never change the trust tier; every move still goes through propose_motion and the gate.";
+  "Marks and chat are information only (0 PL/SIL). They never command motion or change trust; every move goes through propose_motion and the gate.";
 
-/** Per-workspace folder next to the runtime state file (STATE_DIR/cell-<key>/). */
 function workspaceStateSubdir(workspaceDir) {
-  const key = sha256Hex(path.resolve(workspaceDir || process.cwd())).slice(0, 16);
-  const dir = path.join(STATE_DIR, `cell-${key}`);
+  const dir = path.join(STATE_DIR, `cell-${sha256Hex(path.resolve(workspaceDir || process.cwd())).slice(0, 16)}`);
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
 
 function readChatLog(workspaceDir) {
-  const file = path.join(workspaceStateSubdir(workspaceDir), "chat.jsonl");
   let raw = "";
   try {
-    raw = fs.readFileSync(file, "utf8");
+    raw = fs.readFileSync(path.join(workspaceStateSubdir(workspaceDir), "chat.jsonl"), "utf8");
   } catch {
     return [];
   }
@@ -1505,7 +1060,7 @@ function readChatLog(workspaceDir) {
       const msg = JSON.parse(line);
       if (msg && Number.isFinite(msg.id) && typeof msg.text === "string") out.push(msg);
     } catch {
-      // skip a torn line
+      // skip torn line
     }
   }
   return out;
@@ -1516,14 +1071,12 @@ function appendChatMessage(workspaceDir, { role, text, marks }) {
   if (!clean) return { ok: false, error: "text is required" };
   const file = path.join(workspaceStateSubdir(workspaceDir), "chat.jsonl");
   const log = readChatLog(workspaceDir);
-  const lastId = log.length ? log[log.length - 1].id : 0;
-  const msg = { id: lastId + 1, ts: new Date().toISOString(), role, text: clean };
+  const msg = { id: (log.length ? log[log.length - 1].id : 0) + 1, ts: new Date().toISOString(), role, text: clean };
   if (Array.isArray(marks) && marks.length) msg.marks = marks.map((m) => String(m).slice(0, 80)).slice(0, 32);
   log.push(msg);
   if (log.length > CHAT_LOG_MAX) {
-    const kept = log.slice(-CHAT_LOG_MAX);
     const tmp = `${file}.tmp-${process.pid}`;
-    fs.writeFileSync(tmp, kept.map((m) => JSON.stringify(m)).join("\n") + "\n", { mode: 0o600 });
+    fs.writeFileSync(tmp, log.slice(-CHAT_LOG_MAX).map((m) => JSON.stringify(m)).join("\n") + "\n", { mode: 0o600 });
     fs.renameSync(tmp, file);
   } else {
     fs.appendFileSync(file, JSON.stringify(msg) + "\n", { mode: 0o600 });
@@ -1534,167 +1087,95 @@ function appendChatMessage(workspaceDir, { role, text, marks }) {
 function listChatMessages(workspaceDir, since) {
   const log = readChatLog(workspaceDir);
   const cursor = Number.isFinite(Number(since)) ? Number(since) : 0;
-  const messages = log.filter((m) => m.id > cursor);
-  const lastId = log.length ? log[log.length - 1].id : 0;
-  return { ok: true, messages, cursor: Math.max(lastId, 0), total: log.length };
+  return { ok: true, messages: log.filter((m) => m.id > cursor), cursor: log.length ? log[log.length - 1].id : 0, total: log.length };
+}
+
+async function postJsonSafe(url, { headers = {}, body, timeoutMs = 18000 } = {}) {
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return null;
+    return await res.json().catch(() => ({}));
+  } catch {
+    return null;
+  }
 }
 
 async function dispatchChatToLoadedLlm(workspaceDir, text, fullPrompt) {
   const cleanText = String(text || "").trim();
   const state = loadCellState(workspaceDir, STATE_DIR);
   const history = readChatLog(workspaceDir).slice(-10);
-  const historyText = history
-    .map((m) => `${m.role === "assistant" ? "Assistant" : "Operator"}: ${m.text}`)
-    .join("\n");
   const promptBody = String(fullPrompt || cleanText).trim();
-  const multiTurnPrompt = history.length > 1
-    ? `Recent Workbench chat history:\n${historyText}\n\nLatest operator message:\n${promptBody}`
-    : promptBody;
+  const multiTurnPrompt =
+    history.length > 1
+      ? `Recent Workbench chat history:\n${history.map((m) => `${m.role === "assistant" ? "Assistant" : "Operator"}: ${m.text}`).join("\n")}\n\nLatest operator message:\n${promptBody}`
+      : promptBody;
 
-  // Tier 1: Antigravity ConversationService (loaded Antigravity LLM with full MCP tools)
   const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
   const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
   if (lsAddr && csrf) {
-    try {
-      const url = `http://${lsAddr.replace(/^https?:\/\//, "")}/product.v1.ConversationService/CreateConversation`;
-      const body = {
+    const data = await postJsonSafe(`http://${lsAddr.replace(/^https?:\/\//, "")}/product.v1.ConversationService/CreateConversation`, {
+      headers: { "Connect-Protocol-Version": "1", "x-antigravity-csrf-token": csrf },
+      body: {
         title: `Workbench: ${state.cellName || "robot-cell"}`,
         tags: ["graft-workbench"],
         prompt: [{ text: multiTurnPrompt }],
-      };
-      if (process.env.ANTIGRAVITY_PROJECT_ID) {
-        body.projectId = process.env.ANTIGRAVITY_PROJECT_ID;
-      }
-      const res = await fetch(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Connect-Protocol-Version": "1",
-          "x-antigravity-csrf-token": csrf,
-        },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(8000),
-      });
-      if (res.ok) {
-        const data = await res.json().catch(() => ({}));
-        const convId = data?.conversation?.id || null;
-        return {
-          ok: true,
-          dispatched: true,
-          async: true,
-          backend: "antigravity_llm",
-          conversationId: convId,
-        };
-      }
-    } catch {
-      // fall through to next tier
-    }
+        ...(process.env.ANTIGRAVITY_PROJECT_ID ? { projectId: process.env.ANTIGRAVITY_PROJECT_ID } : {}),
+      },
+      timeoutMs: 8000,
+    });
+    if (data) return { ok: true, dispatched: true, async: true, backend: "antigravity_llm", conversationId: data?.conversation?.id || null };
   }
 
-  // Tier 2: Direct configured LLM API (Gemini / Anthropic / OpenAI / local Ollama)
-  const systemPrompt = [
-    "You are the Graft Robotics Workbench assistant helping an operator inspect and plan safe robot actions.",
-    `Active cell: ${state.cellName || "robot-cell"} (${state.preset || "so-arm101"}), trust=${state.trust?.level || "L0_OBSERVE"}, armed=${Boolean(state.armed)}, swHold=${Boolean(state.estop?.softwareHold)}.`,
-    "Chat is information only: never claim motors moved from chat, never claim software provides PL/SIL credit (0 PL/SIL), and always remind operators that a physical ISO 13850 E-stop is required for powered motion.",
-    "Be concise and actionable (2-6 short lines).",
-  ].join(" ");
+  const systemPrompt =
+    `You are the Graft Robotics Workbench assistant. Active cell: ${state.cellName || "robot-cell"} (${state.preset || "so-arm101"}), ` +
+    `trust=${state.trust?.level || "L0_OBSERVE"}, armed=${Boolean(state.armed)}, swHold=${Boolean(state.estop?.softwareHold)}. ` +
+    "Chat is information only (0 PL/SIL): never claim motors moved from chat and note that a physical ISO 13850 E-stop is required for powered motion. Keep replies to 2-6 short lines.";
+
+  const saveReply = (backend, reply) => {
+    const clean = String(reply || "").trim();
+    if (!clean) return null;
+    const saved = appendChatMessage(workspaceDir, { role: "assistant", text: clean });
+    return { ok: true, dispatched: true, async: false, backend, message: saved.message };
+  };
 
   const geminiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
   if (geminiKey) {
-    try {
-      const model = process.env.GRAFT_GEMINI_MODEL || "gemini-2.5-flash";
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiKey)}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: systemPrompt }] },
-            contents: [{ role: "user", parts: [{ text: multiTurnPrompt }] }],
-          }),
-          signal: AbortSignal.timeout(18000),
-        },
-      );
-      if (res.ok) {
-        const data = await res.json();
-        const reply = data?.candidates?.[0]?.content?.parts?.map((p) => p?.text || "").join("").trim();
-        if (reply) {
-          const saved = appendChatMessage(workspaceDir, { role: "assistant", text: reply });
-          return { ok: true, dispatched: true, async: false, backend: `gemini:${model}`, message: saved.message };
-        }
-      }
-    } catch {
-      // fall through
-    }
+    const model = process.env.GRAFT_GEMINI_MODEL || "gemini-2.5-flash";
+    const data = await postJsonSafe(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiKey)}`,
+      { body: { systemInstruction: { parts: [{ text: systemPrompt }] }, contents: [{ role: "user", parts: [{ text: multiTurnPrompt }] }] } },
+    );
+    const out = saveReply(`gemini:${model}`, data?.candidates?.[0]?.content?.parts?.map((p) => p?.text || "").join(""));
+    if (out) return out;
   }
 
   const anthropicKey = process.env.ANTHROPIC_API_KEY;
   if (anthropicKey) {
-    try {
-      const model = process.env.GRAFT_ANTHROPIC_MODEL || "claude-sonnet-4-20250514";
-      const res = await fetch("https://api.anthropic.com/v1/messages", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-api-key": anthropicKey,
-          "anthropic-version": "2023-06-01",
-        },
-        body: JSON.stringify({
-          model,
-          max_tokens: 600,
-          system: systemPrompt,
-          messages: [{ role: "user", content: multiTurnPrompt }],
-        }),
-        signal: AbortSignal.timeout(18000),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const reply = Array.isArray(data?.content)
-          ? data.content.map((c) => (c?.type === "text" ? c.text : "")).join("").trim()
-          : "";
-        if (reply) {
-          const saved = appendChatMessage(workspaceDir, { role: "assistant", text: reply });
-          return { ok: true, dispatched: true, async: false, backend: `anthropic:${model}`, message: saved.message };
-        }
-      }
-    } catch {
-      // fall through
-    }
+    const model = process.env.GRAFT_ANTHROPIC_MODEL || "claude-sonnet-4-20250514";
+    const data = await postJsonSafe("https://api.anthropic.com/v1/messages", {
+      headers: { "x-api-key": anthropicKey, "anthropic-version": "2023-06-01" },
+      body: { model, max_tokens: 600, system: systemPrompt, messages: [{ role: "user", content: multiTurnPrompt }] },
+    });
+    const out = saveReply(`anthropic:${model}`, Array.isArray(data?.content) ? data.content.map((c) => (c?.type === "text" ? c.text : "")).join("") : "");
+    if (out) return out;
   }
 
   const openaiKey = process.env.OPENAI_API_KEY;
   if (openaiKey) {
-    try {
-      const model = process.env.GRAFT_OPENAI_MODEL || "gpt-4o-mini";
-      const res = await fetch("https://api.openai.com/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${openaiKey}`,
-        },
-        body: JSON.stringify({
-          model,
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: multiTurnPrompt },
-          ],
-        }),
-        signal: AbortSignal.timeout(18000),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const reply = data?.choices?.[0]?.message?.content?.trim();
-        if (reply) {
-          const saved = appendChatMessage(workspaceDir, { role: "assistant", text: reply });
-          return { ok: true, dispatched: true, async: false, backend: `openai:${model}`, message: saved.message };
-        }
-      }
-    } catch {
-      // fall through
-    }
+    const model = process.env.GRAFT_OPENAI_MODEL || "gpt-4o-mini";
+    const data = await postJsonSafe("https://api.openai.com/v1/chat/completions", {
+      headers: { Authorization: `Bearer ${openaiKey}` },
+      body: { model, messages: [{ role: "system", content: systemPrompt }, { role: "user", content: multiTurnPrompt }] },
+    });
+    const out = saveReply(`openai:${model}`, data?.choices?.[0]?.message?.content);
+    if (out) return out;
   }
 
-  // Local Ollama check (fast 1.2s probe; never blocks if offline)
   const ollamaBase = (process.env.OLLAMA_HOST || "http://127.0.0.1:11434").replace(/\/+$/, "");
   try {
     const tagsRes = await fetch(`${ollamaBase}/api/tags`, { signal: AbortSignal.timeout(800) });
@@ -1702,81 +1183,38 @@ async function dispatchChatToLoadedLlm(workspaceDir, text, fullPrompt) {
       const tags = await tagsRes.json();
       const firstModel = process.env.GRAFT_OLLAMA_MODEL || tags?.models?.[0]?.name;
       if (firstModel) {
-        const genRes = await fetch(`${ollamaBase}/api/chat`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            model: firstModel,
-            stream: false,
-            messages: [
-              { role: "system", content: systemPrompt },
-              { role: "user", content: multiTurnPrompt },
-            ],
-          }),
-          signal: AbortSignal.timeout(25000),
+        const gen = await postJsonSafe(`${ollamaBase}/api/chat`, {
+          body: { model: firstModel, stream: false, messages: [{ role: "system", content: systemPrompt }, { role: "user", content: multiTurnPrompt }] },
+          timeoutMs: 25000,
         });
-        if (genRes.ok) {
-          const gen = await genRes.json();
-          const reply = gen?.message?.content?.trim();
-          if (reply) {
-            const saved = appendChatMessage(workspaceDir, { role: "assistant", text: reply });
-            return { ok: true, dispatched: true, async: false, backend: `ollama:${firstModel}`, message: saved.message };
-          }
-        }
+        const out = saveReply(`ollama:${firstModel}`, gen?.message?.content);
+        if (out) return out;
       }
     }
   } catch {
     // ollama not running
   }
 
-  // Tier 3: Live robot-gate bridge (:8785) /v1/chat/command local planner fallback
   const cellUrl = (state.cellUrl || process.env.GRAFT_CELL_URL || "http://127.0.0.1:8785").replace(/\/+$/, "");
-  try {
-    const res = await fetch(`${cellUrl}/v1/chat/command`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        message: cleanText,
-        provider: "auto",
-        execute_if_approved: false,
-        confirm_hardware_estop: false,
-      }),
-      signal: AbortSignal.timeout(4000),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      const baseReply = String(data?.assistant_reply || data?.reason || "").trim();
-      const verdict = data?.gate_verdict ? ` [Gate: ${data.gate_verdict}]` : "";
-      const backend = data?.llm_backend || "bridge_planner";
-      const note = backend === "deterministic_local_parser"
-        ? "\n(Answered by local :8785 rule planner because this sidebar tab has no Antigravity conversation attached. For full LLM reasoning with camera/marks, open Workbench inside '+ New Conversation' via 'open workbench'.)"
-        : "";
-      if (baseReply) {
-        const saved = appendChatMessage(workspaceDir, {
-          role: "assistant",
-          text: `${baseReply}${verdict}${note}`,
-        });
-        return {
-          ok: true,
-          dispatched: true,
-          async: false,
-          backend,
-          message: saved.message,
-        };
-      }
-    }
-  } catch {
-    // bridge offline
+  const bridgeData = await postJsonSafe(`${cellUrl}/v1/chat/command`, {
+    body: { message: cleanText, provider: "auto", execute_if_approved: false, confirm_hardware_estop: false },
+    timeoutMs: 4000,
+  });
+  if (bridgeData) {
+    const baseReply = String(bridgeData.assistant_reply || bridgeData.reason || "").trim();
+    const backend = bridgeData.llm_backend || "bridge_planner";
+    const verdict = bridgeData.gate_verdict ? ` [Gate: ${bridgeData.gate_verdict}]` : "";
+    const note = backend === "deterministic_local_parser" ? "\n(Local :8785 rule planner; open Workbench inside a conversation for full LLM reasoning.)" : "";
+    const out = saveReply(backend, baseReply ? `${baseReply}${verdict}${note}` : "");
+    if (out) return out;
   }
 
-  return {
-    ok: false,
-    dispatched: false,
-    async: false,
-    backend: "none",
-    error: "No attached Antigravity conversation, configured LLM API, or reachable :8785 chat planner.",
-  };
+  return { ok: false, dispatched: false, async: false, backend: "none", error: "No attached Antigravity conversation, configured LLM API, or reachable :8785 chat planner." };
 }
+
+/* -------------------------------------------------------------------------- */
+/*  Scene Marks, Depth Measurement (OAK-D + iPhone LiDAR), & Cell Enrichment  */
+/* -------------------------------------------------------------------------- */
 
 function scenePaths(workspaceDir) {
   const dir = workspaceStateSubdir(workspaceDir);
@@ -1789,55 +1227,67 @@ function scenePaths(workspaceDir) {
   };
 }
 
-/* ---------- OAK-D Lite depth for scene marks (passive stereo, information only) ---------- */
-
 const DEPTH_NOTICE =
-  "Depth numbers are passive-stereo estimates from the OAK-D Lite, information only. They never become gate bounds or keep-out zones.";
+  "Depth numbers are software depth estimates (OAK-D stereo or iPhone LiDAR), 0 PL/SIL information only. They never become gate bounds or keep-out zones.";
 
-function depthClientFromEnv() {
-  return createDepthClient({ depthUrl: process.env.GRAFT_DEPTH_URL || DEFAULT_DEPTH_URL });
-}
+const depthClientFromEnv = () => createDepthClient({ depthUrl: process.env.GRAFT_DEPTH_URL || DEFAULT_DEPTH_URL });
+const lidarClientFromEnv = () => createLidarSensorClient({ lidarUrl: process.env.GRAFT_LIDAR_URL || DEFAULT_LIDAR_URL });
+const sanitizeSnapshotId = (v) => (typeof v === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(v) ? v : null);
+const round3 = (n) => (Number.isFinite(Number(n)) ? Math.round(Number(n) * 1000) / 1000 : null);
+const round4 = (n) => Math.round(Number(n) * 10000) / 10000;
 
-function sanitizeSnapshotId(v) {
-  return typeof v === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(v) ? v : null;
-}
-
-function round3(n) {
-  return Number.isFinite(Number(n)) ? Math.round(Number(n) * 1000) / 1000 : null;
-}
-
-/**
- * Measure a normalized mark against the depth that belongs to the marked frame.
- * frame = { source, snapshot, file } (the saved frame, or the one being saved).
- * Returns undefined when depth does not apply (the marks sit on a USB webcam frame),
- * otherwise a depth record; median_m is null with a reason when it cannot be measured.
- */
 async function measureMarkDepth(mark, frame) {
   const hasFrame = Boolean(frame && frame.file);
-  const isOak = Boolean(frame && frame.source === "oakd-lite");
-  if (hasFrame && !isOak) return undefined;
-  const client = depthClientFromEnv();
+  const src = frame?.source || null;
   const now = new Date().toISOString();
+
+  if (src === "iphone-lidar") {
+    const client = lidarClientFromEnv();
+    const isBox = mark.kind === "box";
+    const body = isBox
+      ? { x: mark.x + mark.w * 0.5, y: mark.y + mark.h * 0.5, w: mark.w, h: mark.h }
+      : { x: mark.x, y: mark.y, w: 0.04, h: 0.04 };
+    const res = await client.measure(body);
+    if (!res.ok) {
+      return {
+        median_m: null,
+        reason: `iPhone LiDAR depth unavailable (${res.error || "no valid pixels"})`,
+        measured_at: now,
+        source: "iphone-lidar",
+        snapshot: sanitizeSnapshotId(frame?.snapshot) || null,
+      };
+    }
+    return {
+      median_m: res.median_m ?? null,
+      valid_pct: res.valid_pct ?? null,
+      center_cam_m: Array.isArray(res.point_cam_m) ? res.point_cam_m.map(round3) : null,
+      size_m: Array.isArray(res.box_size_mm) ? res.box_size_mm.map((v) => round3(v / 1000)) : null,
+      spread_m: res.min_mm !== undefined && res.max_mm !== undefined ? [round3(res.min_mm / 1000), round3(res.max_mm / 1000)] : null,
+      measured_at: now,
+      source: "iphone-lidar",
+      snapshot: sanitizeSnapshotId(frame?.snapshot) || null,
+      basis: "live frame",
+    };
+  }
+
+  const isOak = src === "oakd-lite";
+  if (hasFrame && !isOak) return undefined;
+
+  const client = depthClientFromEnv();
   const snapshot = isOak ? sanitizeSnapshotId(frame.snapshot) : null;
   if (!snapshot) {
-    if (isOak) {
-      return { median_m: null, reason: "the saved OAK-D frame has no depth snapshot id", measured_at: now, source: "oakd-lite" };
-    }
-    // No saved frame yet: measure the live depth frame, if the sidecar is up.
+    if (isOak) return { median_m: null, reason: "saved OAK-D frame has no depth snapshot id", measured_at: now, source: "oakd-lite" };
     const h = await client.health();
     if (!h.ok) return undefined;
   }
-  const body = { kind: mark.kind, x: mark.x, y: mark.y };
-  if (mark.kind === "box") {
-    body.w = mark.w;
-    body.h = mark.h;
-  }
-  if (snapshot) body.snapshot = snapshot;
+
+  const body = { kind: mark.kind, x: mark.x, y: mark.y, ...(mark.kind === "box" ? { w: mark.w, h: mark.h } : {}), ...(snapshot ? { snapshot } : {}) };
   const res = await client.measure(body);
   if (!res.ok) {
-    const reason = res.status === 404
-      ? `the depth snapshot for this frame is gone (${res.error}); unfreeze, freeze and mark again`
-      : `depth sidecar unavailable (${res.error})`;
+    const reason =
+      res.status === 404
+        ? `depth snapshot for this frame expired (${res.error}); re-freeze and mark again`
+        : `depth sidecar unavailable (${res.error})`;
     return { median_m: null, reason, measured_at: now, source: "oakd-lite", snapshot: snapshot || null };
   }
   const depth = {
@@ -1859,74 +1309,52 @@ async function measureMarkDepth(mark, frame) {
 function formatMarkDepth(d) {
   if (!d) return "";
   if (d.median_m === null || d.median_m === undefined) return ` | no depth: ${d.reason || "unknown"}`;
-  let out = ` | depth ~${d.median_m} m (${d.valid_pct}% valid`;
-  if (Array.isArray(d.spread_m)) out += `, p10-p90 ${d.spread_m[0]}-${d.spread_m[1]} m`;
+  const tag = d.source === "iphone-lidar" ? " [LiDAR]" : "";
+  let out = ` |${tag} depth ~${d.median_m} m (${d.valid_pct}% valid`;
+  if (Array.isArray(d.spread_m)) out += `, range ${d.spread_m[0]}-${d.spread_m[1]} m`;
   out += ")";
-  if (Array.isArray(d.size_m)) out += `, size ~${Math.round(d.size_m[0] * 100)} x ${Math.round(d.size_m[1] * 100)} cm`;
-  if (Array.isArray(d.center_cam_m)) out += `, centre in camera frame [${d.center_cam_m.join(", ")}] m (x right, y down, z forward)`;
-  if (d.basis === "live frame") out += ", measured on the live depth frame";
+  if (Array.isArray(d.size_m)) out += `, size ~${Math.round(d.size_m[0] * 100)}x${Math.round(d.size_m[1] * 100)} cm`;
+  if (Array.isArray(d.center_cam_m)) out += `, cam [${d.center_cam_m.join(", ")}] m`;
+  if (d.basis === "live frame") out += " (live)";
   return out;
 }
 
 function readSceneMarks(workspaceDir) {
-  const p = scenePaths(workspaceDir);
-  let doc = null;
-  try {
-    doc = JSON.parse(fs.readFileSync(p.marks, "utf8"));
-  } catch {
-    doc = null;
-  }
   const base = { schema: SCENE_MARKS_SCHEMA, revision: 0, updatedAt: null, frame: null, marks: [] };
-  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return base;
-  return {
-    ...base,
-    ...doc,
-    marks: Array.isArray(doc.marks) ? doc.marks : [],
-  };
+  try {
+    const doc = JSON.parse(fs.readFileSync(scenePaths(workspaceDir).marks, "utf8"));
+    if (!doc || typeof doc !== "object" || Array.isArray(doc)) return base;
+    return { ...base, ...doc, marks: Array.isArray(doc.marks) ? doc.marks : [] };
+  } catch {
+    return base;
+  }
 }
 
-/** Write the marks doc. `bump` advances `revision` (marks changed); frame-only writes keep it. */
 function writeSceneMarks(workspaceDir, doc, { bump = false } = {}) {
   const p = scenePaths(workspaceDir);
   const prevRev = Number.isFinite(Number(doc.revision)) ? Number(doc.revision) : 0;
-  const next = {
-    ...doc,
-    schema: SCENE_MARKS_SCHEMA,
-    revision: bump ? prevRev + 1 : prevRev,
-    updatedAt: new Date().toISOString(),
-  };
+  const next = { ...doc, schema: SCENE_MARKS_SCHEMA, revision: bump ? prevRev + 1 : prevRev, updatedAt: new Date().toISOString() };
   const tmp = `${p.marks}.tmp-${process.pid}`;
   fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
   fs.renameSync(tmp, p.marks);
   return next;
 }
 
-function round4(n) {
-  return Math.round(Number(n) * 10000) / 10000;
-}
-
-/** Validate a mark. Coordinates are normalized 0..1 image coordinates (x right, y down). */
 function normalizeSceneMark(input, source) {
   const m = input && typeof input === "object" ? input : {};
   const label = String(m.label ?? "").trim().slice(0, 80);
   if (!label) return { error: "label is required" };
   const roleRaw = String(m.role ?? "unknown").trim().toLowerCase().replace(/[_\s]+/g, "-");
   const role = roleRaw === "keepout" ? "keep-out" : roleRaw === "ask" || roleRaw === "unknown/ask" ? "unknown" : roleRaw;
-  if (!SCENE_MARK_ROLES.includes(role)) {
-    return { error: `role must be one of: ${SCENE_MARK_ROLES.join(", ")}` };
-  }
+  if (!SCENE_MARK_ROLES.includes(role)) return { error: `role must be one of: ${SCENE_MARK_ROLES.join(", ")}` };
   const kind = String(m.kind ?? (m.w !== undefined || m.h !== undefined ? "box" : "point")).trim().toLowerCase();
   if (kind !== "box" && kind !== "point") return { error: "kind must be 'box' or 'point'" };
   const inUnit = (v) => Number.isFinite(Number(v)) && Number(v) >= 0 && Number(v) <= 1;
   if (!inUnit(m.x) || !inUnit(m.y)) return { error: "x and y must be numbers in 0..1 (normalized image coordinates)" };
   const out = { label, role, kind, x: round4(m.x), y: round4(m.y) };
   if (kind === "box") {
-    if (!inUnit(m.w) || !inUnit(m.h) || Number(m.w) <= 0 || Number(m.h) <= 0) {
-      return { error: "a box needs w and h in (0..1]" };
-    }
-    if (Number(m.x) + Number(m.w) > 1.0001 || Number(m.y) + Number(m.h) > 1.0001) {
-      return { error: "box must stay inside the image: x + w <= 1 and y + h <= 1" };
-    }
+    if (!inUnit(m.w) || !inUnit(m.h) || Number(m.w) <= 0 || Number(m.h) <= 0) return { error: "a box needs w and h in (0..1]" };
+    if (Number(m.x) + Number(m.w) > 1.0001 || Number(m.y) + Number(m.h) > 1.0001) return { error: "box must stay inside 0..1 image bounds" };
     out.w = round4(m.w);
     out.h = round4(m.h);
   }
@@ -1940,7 +1368,6 @@ function sameMarkGeometry(a, b) {
   return Boolean(a && b) && a.kind === b.kind && a.x === b.x && a.y === b.y && (a.w ?? null) === (b.w ?? null) && (a.h ?? null) === (b.h ?? null);
 }
 
-/** extra.depth: a depth record from measureMarkDepth, or undefined when depth does not apply. */
 function upsertSceneMark(workspaceDir, input, source, extra = {}) {
   const res = normalizeSceneMark(input, source);
   if (res.error) return { ok: false, error: res.error };
@@ -1950,25 +1377,17 @@ function upsertSceneMark(workspaceDir, input, source, extra = {}) {
   let idx = wantId ? doc.marks.findIndex((m) => m.id === wantId) : -1;
   if (wantId && idx < 0) return { ok: false, error: `no mark with id '${wantId}'` };
   if (idx < 0 && source === "model") {
-    // The model updating its own mark by label keeps the list tidy.
     idx = doc.marks.findIndex((m) => m.source === "model" && String(m.label).toLowerCase() === res.mark.label.toLowerCase());
   }
   let mark;
   if (idx >= 0) {
     const prev = doc.marks[idx];
     mark = { ...res.mark, id: prev.id, source: prev.source || res.mark.source, createdAt: prev.createdAt || now, updatedAt: now, lastEditedBy: source };
-    if (res.mark.kind === "point") {
-      delete mark.w;
-      delete mark.h;
-    }
-    // An update that leaves the note out keeps the earlier note.
+    if (res.mark.kind === "point") { delete mark.w; delete mark.h; }
     if (input?.note === undefined && prev.note && !mark.note) mark.note = prev.note;
     const measured = extra.depth && extra.depth.median_m !== null && extra.depth.median_m !== undefined;
-    if (measured || (extra.depth && !(sameMarkGeometry(prev, mark) && prev.depth?.median_m))) {
-      mark.depth = extra.depth;
-    } else if (sameMarkGeometry(prev, mark) && prev.depth) {
-      mark.depth = prev.depth; // same box, measurement unavailable now: keep the earlier one
-    }
+    if (measured || (extra.depth && !(sameMarkGeometry(prev, mark) && prev.depth?.median_m))) mark.depth = extra.depth;
+    else if (sameMarkGeometry(prev, mark) && prev.depth) mark.depth = prev.depth;
     doc.marks[idx] = mark;
   } else {
     if (doc.marks.length >= SCENE_MARKS_MAX) return { ok: false, error: `at most ${SCENE_MARKS_MAX} marks; delete some first` };
@@ -1976,8 +1395,7 @@ function upsertSceneMark(workspaceDir, input, source, extra = {}) {
     if (extra.depth) mark.depth = extra.depth;
     doc.marks.push(mark);
   }
-  const saved = writeSceneMarks(workspaceDir, doc, { bump: true });
-  return { ok: true, mark, doc: saved };
+  return { ok: true, mark, doc: writeSceneMarks(workspaceDir, doc, { bump: true }) };
 }
 
 function decodeJpegDataUri(dataUri) {
@@ -1985,25 +1403,23 @@ function decodeJpegDataUri(dataUri) {
   const m = dataUri.match(/^data:image\/jpeg;base64,([A-Za-z0-9+/=\s]+)$/);
   if (!m) return null;
   const buf = Buffer.from(m[1], "base64");
-  if (buf.length < 4 || buf.length > SCENE_IMAGE_MAX_BYTES) return null;
-  if (buf[0] !== 0xff || buf[1] !== 0xd8) return null; // JPEG SOI marker
+  if (buf.length < 4 || buf.length > SCENE_IMAGE_MAX_BYTES || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
   return buf;
 }
 
 function writeSceneImages(workspaceDir, args) {
   const p = scenePaths(workspaceDir);
   const written = {};
-  if (args.frameDataUri !== undefined) {
-    const buf = decodeJpegDataUri(args.frameDataUri);
-    if (!buf) return { ok: false, error: "frameDataUri must be a base64 JPEG data URI (data:image/jpeg;base64,...) under 6 MB" };
-    fs.writeFileSync(p.frame, buf, { mode: 0o600 });
-    written.frame = buf.length;
-  }
-  if (args.markedDataUri !== undefined) {
-    const buf = decodeJpegDataUri(args.markedDataUri);
-    if (!buf) return { ok: false, error: "markedDataUri must be a base64 JPEG data URI (data:image/jpeg;base64,...) under 6 MB" };
-    fs.writeFileSync(p.marked, buf, { mode: 0o600 });
-    written.marked = buf.length;
+  for (const [argKey, targetKey, filePath] of [
+    ["frameDataUri", "frame", p.frame],
+    ["markedDataUri", "marked", p.marked],
+  ]) {
+    if (args[argKey] !== undefined) {
+      const buf = decodeJpegDataUri(args[argKey]);
+      if (!buf) return { ok: false, error: `${argKey} must be a base64 JPEG data URI (data:image/jpeg;base64,...) under 6 MB` };
+      fs.writeFileSync(filePath, buf, { mode: 0o600 });
+      written[targetKey] = buf.length;
+    }
   }
   return { ok: true, written };
 }
@@ -2011,17 +1427,22 @@ function writeSceneImages(workspaceDir, args) {
 function formatSceneMarksText(doc) {
   const lines = [];
   if (!doc.marks.length) {
-    lines.push("No scene marks yet. The operator can mark objects on the Workbench camera card (Cell tab), or you can add one with annotate_scene.");
+    lines.push("No scene marks yet (mark objects on Workbench camera or call annotate_scene).");
   } else {
-    lines.push(`${doc.marks.length} scene mark(s) on the camera image (normalized 0..1 coordinates, x right, y down):`);
+    lines.push(`${doc.marks.length} scene mark(s) (normalized 0..1, x right, y down):`);
     for (const m of doc.marks) {
       const geom = m.kind === "box" ? `box x=${m.x} y=${m.y} w=${m.w} h=${m.h}` : `point x=${m.x} y=${m.y}`;
       lines.push(`- [${m.id}] "${m.label}" role=${m.role} ${geom} by ${m.source}${m.note ? ` note: ${m.note}` : ""}${formatMarkDepth(m.depth)}`);
     }
   }
   if (doc.frame) {
-    const src = doc.frame.source === "oakd-lite" ? "OAK-D Lite colour" : doc.frame.source === "usb-webcam" ? "USB webcam" : null;
-    lines.push(`Frame: captured ${doc.frame.capturedAt || "unknown time"} from ${doc.frame.device || "unknown camera"}${src ? ` (${src})` : ""}.`);
+    const srcLabel = {
+      "oakd-lite": "OAK-D Lite",
+      "usb-webcam": "USB webcam",
+      "iphone-lidar": "iPhone LiDAR [LiDAR]",
+      "iphone-rgb": "iPhone RGB [iPHONE]",
+    }[doc.frame.source];
+    lines.push(`Frame: ${doc.frame.capturedAt || "unknown time"} from ${doc.frame.device || "camera"}${srcLabel ? ` (${srcLabel})` : ""}.`);
   }
   if (doc.marks.some((m) => m.depth)) lines.push(DEPTH_NOTICE);
   lines.push(SCENE_INFO_NOTICE);
@@ -2034,27 +1455,19 @@ function toStageMap(stages) {
     const s = byId.get(id);
     return s ? { ok: Boolean(s.passed), passed: Boolean(s.passed), code: s.code, detail: s.detail } : { ok: true, passed: true, code: "OK", detail: "" };
   };
-  return {
-    charter: pick("charter"),
-    bounds: pick("workspace"),
-    keep_out: pick("keepout"),
-    vel_force: pick("limits"),
-    trust: pick("trust"),
-  };
+  return { charter: pick("charter"), bounds: pick("workspace"), keep_out: pick("keepout"), vel_force: pick("limits"), trust: pick("trust") };
 }
 
 function clampPct(value, fallback = 50) {
   const n = Number(value);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.round(Math.max(0, Math.min(100, n)) * 10) / 10;
+  return Number.isFinite(n) ? Math.round(Math.max(0, Math.min(100, n)) * 10) / 10 : fallback;
 }
 
 function readGatewayBearerToken(workspaceDir) {
   const envToken = process.env.GRAFT_GATEWAY_TOKEN || process.env.ROBOT_MD_GATEWAY_TOKEN;
   if (envToken && envToken.trim()) return envToken.trim();
   try {
-    const bearersPath = path.join(path.resolve(workspaceDir), "gateway", "bearers.yaml");
-    const raw = fs.readFileSync(bearersPath, "utf8");
+    const raw = fs.readFileSync(path.join(path.resolve(workspaceDir), "gateway", "bearers.yaml"), "utf8");
     const m = /^\s*token:\s*["']?([^"'\n#]+)["']?/m.exec(raw);
     return m ? m[1].trim() : null;
   } catch {
@@ -2065,9 +1478,7 @@ function readGatewayBearerToken(workspaceDir) {
 function isBridgeBoundToWorkspace(workspaceDir, stateLike) {
   if (!stateLike?.bridge?.reachable) return false;
   const liveDir = stateLike.liveCellDir || stateLike.bridge?.liveCellDir || null;
-  if (!liveDir || typeof liveDir !== "string" || !liveDir.trim()) {
-    return true;
-  }
+  if (!liveDir || typeof liveDir !== "string" || !liveDir.trim()) return true;
   try {
     return path.resolve(workspaceDir) === path.resolve(liveDir.trim());
   } catch {
@@ -2099,6 +1510,7 @@ function mergeJointsWithLiveAndGripper(baseJoints, { liveJoints = null, poseJoin
     return liveJoints.map((lj) => {
       const deg = Number(lj.deg ?? 0);
       const loadRatio = Number(lj.loadRatio ?? 0);
+      const loadPct = Number.isFinite(Number(lj.loadPct)) ? Number(lj.loadPct) : Number((Math.abs(loadRatio) * 100).toFixed(1));
       return {
         id: lj.id,
         servoId: lj.id,
@@ -2110,7 +1522,9 @@ function mergeJointsWithLiveAndGripper(baseJoints, { liveJoints = null, poseJoin
         tempC: lj.tempC ?? 31.5,
         voltageV: lj.voltageV ?? 12.0,
         loadRatio,
-        loadPct: Number((Math.abs(loadRatio) * 100).toFixed(1)),
+        loadPct,
+        followingErrorDeg: lj.followingErrorDeg ?? null,
+        resistanceDetected: Boolean(lj.resistanceDetected ?? false),
         online: Boolean(lj.online),
         model: "STS3215",
       };
@@ -2120,13 +1534,12 @@ function mergeJointsWithLiveAndGripper(baseJoints, { liveJoints = null, poseJoin
   return base.map((j, idx) => {
     const id = j.servoId ?? j.id ?? idx + 1;
     const nameKey = String(j.name || "").toLowerCase();
-    const lj = hasLive ? (liveById.get(Number(id)) || liveByName.get(nameKey)) : null;
+    const lj = hasLive ? liveById.get(Number(id)) || liveByName.get(nameKey) : null;
 
     if (lj) {
       const deg = Number.isFinite(lj.deg) ? Number(lj.deg) : Number(j.deg ?? 0);
-      const loadRatio = Number.isFinite(lj.loadRatio)
-        ? Number(lj.loadRatio)
-        : Number(((j.loadPct ?? 0) / 100).toFixed(3));
+      const loadRatio = Number.isFinite(lj.loadRatio) ? Number(lj.loadRatio) : Number(((j.loadPct ?? 0) / 100).toFixed(3));
+      const loadPct = Number.isFinite(Number(lj.loadPct)) ? Number(lj.loadPct) : Number((Math.abs(loadRatio) * 100).toFixed(1));
       return {
         ...j,
         id: lj.id ?? id,
@@ -2137,7 +1550,9 @@ function mergeJointsWithLiveAndGripper(baseJoints, { liveJoints = null, poseJoin
         tempC: lj.tempC !== null && lj.tempC !== undefined ? lj.tempC : j.tempC,
         voltageV: lj.voltageV !== null && lj.voltageV !== undefined ? lj.voltageV : j.voltageV,
         loadRatio,
-        loadPct: Number((Math.abs(loadRatio) * 100).toFixed(1)),
+        loadPct,
+        followingErrorDeg: lj.followingErrorDeg ?? null,
+        resistanceDetected: Boolean(lj.resistanceDetected ?? false),
         online: Boolean(lj.online),
         model: j.model || "STS3215",
       };
@@ -2149,10 +1564,8 @@ function mergeJointsWithLiveAndGripper(baseJoints, { liveJoints = null, poseJoin
     } else if (idx === 5 || nameKey === "gripper") {
       deg = clampPct(gripperPct, deg);
     }
-
-    const loadRatio = Number.isFinite(Number(j.loadRatio))
-      ? Number(j.loadRatio)
-      : Number(((Number(j.loadPct ?? 0)) / 100).toFixed(3));
+    const loadRatio = Number.isFinite(Number(j.loadRatio)) ? Number(j.loadRatio) : Number((Number(j.loadPct ?? 0) / 100).toFixed(3));
+    const loadPct = Number.isFinite(Number(j.loadPct)) ? Number(j.loadPct) : Number((Math.abs(loadRatio) * 100).toFixed(1));
 
     return {
       ...j,
@@ -2160,6 +1573,9 @@ function mergeJointsWithLiveAndGripper(baseJoints, { liveJoints = null, poseJoin
       deg: Number(deg.toFixed(2)),
       rad: Number(((deg * Math.PI) / 180).toFixed(4)),
       loadRatio,
+      loadPct,
+      followingErrorDeg: j.followingErrorDeg ?? null,
+      resistanceDetected: Boolean(j.resistanceDetected ?? false),
       online: Boolean(j.online ?? false),
     };
   });
@@ -2169,34 +1585,24 @@ function scanLocalDevDevices() {
   const serialSet = new Set();
   const cameraSet = new Set();
   try {
-    for (const entry of fs.readdirSync("/dev/serial/by-id")) {
-      serialSet.add(path.posix.join("/dev/serial/by-id", entry));
-    }
+    for (const entry of fs.readdirSync("/dev/serial/by-id")) serialSet.add(path.posix.join("/dev/serial/by-id", entry));
   } catch {
-    // ignore missing /dev/serial/by-id
+    // ignore
   }
   try {
     for (const entry of fs.readdirSync("/dev")) {
-      if (/^tty(?:ACM|USB)\d+$/.test(entry)) {
-        serialSet.add(path.posix.join("/dev", entry));
-      } else if (/^video\d+$/.test(entry)) {
-        cameraSet.add(path.posix.join("/dev", entry));
-      }
+      if (/^tty(?:ACM|USB)\d+$/.test(entry)) serialSet.add(path.posix.join("/dev", entry));
+      else if (/^video\d+$/.test(entry)) cameraSet.add(path.posix.join("/dev", entry));
     }
   } catch {
-    // ignore non-Linux or restricted /dev
+    // ignore
   }
-  return {
-    serialPorts: Array.from(serialSet).sort(),
-    cameras: Array.from(cameraSet).sort(),
-  };
+  return { serialPorts: Array.from(serialSet).sort(), cameras: Array.from(cameraSet).sort() };
 }
 
 function readGateEmbodiment(dirPath) {
   try {
-    const gatePath = path.join(dirPath, "gate.yaml");
-    if (!fs.existsSync(gatePath)) return null;
-    const raw = fs.readFileSync(gatePath, "utf8");
+    const raw = fs.readFileSync(path.join(dirPath, "gate.yaml"), "utf8");
     const m = /^\s*embodiment:\s*["']?([^"'\r\n#]+)["']?/m.exec(raw);
     return m ? m[1].trim() : null;
   } catch {
@@ -2227,51 +1633,31 @@ function isTempTestDir(dirPath) {
 }
 
 function canAutoBindToLiveCell(effectiveDir, baseState, liveCellDir, allowAutoBind, { forceOnLiveCheck = false } = {}) {
-  if (!liveCellDir) return false;
-  if (path.resolve(liveCellDir) === path.resolve(effectiveDir)) return false;
-  if (baseState?.initialized) return false;
-  if (hasCellCharterOnDisk(effectiveDir) || fs.existsSync(path.join(effectiveDir, "gate.yaml"))) {
-    return false;
-  }
-  // Never hijack isolated temp directories used by QA / automated tests unless explicitly running a live check
-  if (isTempTestDir(effectiveDir) && !forceOnLiveCheck) {
-    return false;
-  }
+  if (!liveCellDir || path.resolve(liveCellDir) === path.resolve(effectiveDir) || baseState?.initialized) return false;
+  if (hasCellCharterOnDisk(effectiveDir) || fs.existsSync(path.join(effectiveDir, "gate.yaml"))) return false;
+  if (isTempTestDir(effectiveDir) && !forceOnLiveCheck) return false;
   return Boolean(allowAutoBind || forceOnLiveCheck);
 }
 
 function resolveLiveCellDir(probeResult) {
   if (!probeResult?.bridgeReachable) return null;
-
   const reported = probeResult.activeCellDir;
   if (typeof reported === "string" && reported.trim()) {
     const abs = path.resolve(reported.trim());
     if (hasCellCharterOnDisk(abs)) return abs;
   }
-
-  const liveEmb =
-    typeof probeResult.activeEmbodiment === "string"
-      ? probeResult.activeEmbodiment.trim().toLowerCase()
-      : "";
+  const liveEmb = typeof probeResult.activeEmbodiment === "string" ? probeResult.activeEmbodiment.trim().toLowerCase() : "";
   if (!liveEmb) return null;
 
-  const candidates = [];
-  if (process.env.GRAFT_LIVE_CELL_DIR) candidates.push(process.env.GRAFT_LIVE_CELL_DIR);
-  candidates.push(path.join(os.homedir(), "bob"));
-  candidates.push(path.join(os.homedir(), "robot"));
-  candidates.push(path.join(os.homedir(), "cell"));
-
+  const candidates = [process.env.GRAFT_LIVE_CELL_DIR, path.join(os.homedir(), "bob"), path.join(os.homedir(), "robot"), path.join(os.homedir(), "cell")];
   const seen = new Set();
   for (const cand of candidates) {
     if (!cand) continue;
     const abs = path.resolve(cand);
-    if (seen.has(abs)) continue;
+    if (seen.has(abs) || !hasCellCharterOnDisk(abs)) continue;
     seen.add(abs);
-    if (!hasCellCharterOnDisk(abs)) continue;
     const gateEmb = readGateEmbodiment(abs);
-    if (gateEmb && gateEmb.toLowerCase() === liveEmb) {
-      return abs;
-    }
+    if (gateEmb && gateEmb.toLowerCase() === liveEmb) return abs;
   }
   return null;
 }
@@ -2280,8 +1666,7 @@ async function resolveRobotGateBin() {
   const fromPath = await cmdExistsLocal("robot-gate");
   if (fromPath) return fromPath;
   const localBin = path.join(os.homedir(), ".local", "bin", "robot-gate");
-  if (fs.existsSync(localBin)) return localBin;
-  return null;
+  return fs.existsSync(localBin) ? localBin : null;
 }
 
 async function runLiveHardwareCheck(cellDir, { rebaseline = false } = {}) {
@@ -2314,21 +1699,14 @@ async function runLiveHardwareCheck(cellDir, { rebaseline = false } = {}) {
     };
   }
 
-  // Strictly read-only L0_OBSERVE commands via execFile (no shell, never energizes motors).
-  // Capture a baseline hardware_profile.json automatically only if one does not exist yet, or when
-  // the operator explicitly requests rebaseline=true after visually confirming the arm's current pose.
-  const hwProfilePath = path.join(absDir, "hardware_profile.json");
-  const hadBaseline = fs.existsSync(hwProfilePath);
+  const hadBaseline = fs.existsSync(path.join(absDir, "hardware_profile.json"));
   let snapshotOut = "";
   let snapshotOk = hadBaseline;
   let snapshotRan = false;
   if (!hadBaseline || rebaseline === true) {
     snapshotRan = true;
     try {
-      const res = await execFileAsync(rgBin, ["snapshot", "--dir", absDir, "--live"], {
-        timeout: 20000,
-        maxBuffer: 1024 * 1024,
-      });
+      const res = await execFileAsync(rgBin, ["snapshot", "--dir", absDir, "--live"], { timeout: 20000, maxBuffer: 1024 * 1024 });
       snapshotOk = true;
       snapshotOut = [res.stdout, res.stderr].filter(Boolean).join("\n").trim();
     } catch (err) {
@@ -2341,32 +1719,19 @@ async function runLiveHardwareCheck(cellDir, { rebaseline = false } = {}) {
   let checkOk = false;
   let checkExitCode = 0;
   try {
-    const res = await execFileAsync(rgBin, ["check", "--dir", absDir, "--live"], {
-      timeout: 25000,
-      maxBuffer: 1024 * 1024,
-    });
+    const res = await execFileAsync(rgBin, ["check", "--dir", absDir, "--live"], { timeout: 25000, maxBuffer: 1024 * 1024 });
     checkOk = true;
     checkOut = [res.stdout, res.stderr].filter(Boolean).join("\n").trim();
   } catch (err) {
-    checkOk = false;
     checkExitCode = typeof err?.code === "number" ? err.code : 1;
     checkOut = [err?.stdout, err?.stderr, err?.message].filter(Boolean).join("\n").trim();
   }
 
   const receiptSummary = readGateReceiptSummary(absDir);
   const outputLines = [];
-  if (snapshotRan) {
-    outputLines.push(`$ robot-gate snapshot --dir ${absDir} --live (${snapshotOk ? "OK" : "ERROR"})`);
-    outputLines.push(snapshotOut || "(no output)");
-    outputLines.push("");
-  }
-  outputLines.push(`$ robot-gate check --dir ${absDir} --live (${checkOk ? "PASS" : `EXIT ${checkExitCode}`})`);
-  outputLines.push(checkOut || "(no output)");
-  const output = outputLines.join("\n");
+  if (snapshotRan) outputLines.push(`$ robot-gate snapshot --dir ${absDir} --live (${snapshotOk ? "OK" : "ERROR"})`, snapshotOut || "(no output)", "");
+  outputLines.push(`$ robot-gate check --dir ${absDir} --live (${checkOk ? "PASS" : `EXIT ${checkExitCode}`})`, checkOut || "(no output)");
   const passed = Boolean(checkOk && receiptSummary.passed && !receiptSummary.expired);
-  const errorMsg = passed
-    ? null
-    : (checkOut || snapshotOut || `Live hardware check exited with code ${checkExitCode}`).trim();
 
   return {
     ok: passed,
@@ -2380,136 +1745,301 @@ async function runLiveHardwareCheck(cellDir, { rebaseline = false } = {}) {
     stageMap: receiptSummary.stages,
     receiptSummary,
     hardware_drift: receiptSummary.hardware_drift,
-    error: errorMsg,
-    output,
+    error: passed ? null : (checkOut || snapshotOut || `Live hardware check exited with code ${checkExitCode}`).trim(),
+    output: outputLines.join("\n"),
     tsUtc,
+  };
+}
+
+function probeTcpOrUnix(target, timeoutMs = 250) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (!settled) {
+        settled = true;
+        resolve(ok);
+      }
+    };
+    const sock = net.createConnection(target);
+    sock.setTimeout(timeoutMs);
+    sock.once("connect", () => { sock.destroy(); finish(true); });
+    sock.once("timeout", () => { sock.destroy(); finish(false); });
+    sock.once("error", () => { sock.destroy(); finish(false); });
+  });
+}
+
+async function probeMicroduckEndpoints(workspaceDir) {
+  const found = [];
+  const pairing = safeReadJsonFile(path.join(workspaceDir, ".robot-gate", "microduck_pairing.json"));
+  const sockPath = process.env.GRAFT_MICRODUCK_SOCKET || pairing?.socket_path || "/run/robotd.sock";
+  if (fs.existsSync(sockPath)) {
+    found.push({
+      transport: "unix",
+      socketPath: sockPath,
+      reachable: await probeTcpOrUnix({ path: sockPath }, 250),
+      label: `Local robotd (${sockPath})`,
+      pairCmd: `robot-gate microduck pair --socket "${sockPath}" --dir .`,
+    });
+  }
+  const port = Number(process.env.GRAFT_MICRODUCK_PORT || pairing?.port || 7788);
+  const hosts = Array.from(new Set([pairing?.host, "127.0.0.1", "microduck.local", "duckling.local"].filter(Boolean)));
+  const checks = await Promise.all(hosts.map(async (host) => ({ host, ok: await probeTcpOrUnix({ host, port }, 250) })));
+  for (const c of checks) {
+    if (c.ok) {
+      found.push({
+        transport: "tcp",
+        host: c.host,
+        port,
+        reachable: true,
+        label: `microduck-bridge (${c.host}:${port})`,
+        pairCmd: `robot-gate microduck pair --host ${c.host} --port ${port} --dir .`,
+      });
+    }
+  }
+  return found;
+}
+
+function safeReadJsonFile(filePath) {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return null;
+    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function detectRoboticsEcosystem(workspaceDir) {
+  const pluginDir = process.env.GRAFT_ROBOTICS_PLUGIN_DIR || path.join(os.homedir(), ".gemini", "config", "plugins", "robotics");
+  const pluginManifest = safeReadJsonFile(path.join(pluginDir, "plugin.json"));
+  let pluginSkills = [];
+  try {
+    const skillsDir = path.join(pluginDir, "skills");
+    if (fs.existsSync(skillsDir)) {
+      pluginSkills = fs.readdirSync(skillsDir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort();
+    }
+  } catch {
+    pluginSkills = [];
+  }
+  const skillSet = new Set(pluginSkills);
+
+  const tmpBase = (process.env.TMPDIR || os.tmpdir() || "/tmp").replace(/\/+$/, "");
+  const uid = typeof process.getuid === "function" ? String(process.getuid()) : "0";
+  const sessionPath = path.join(tmpBase, `mujoco_studio_session_${uid}.json`);
+  let sessionFile = null;
+  let statusFile = null;
+  let studioWorkspace = null;
+  let controlPort = null;
+  let studioOk = null;
+  let studioActive = false;
+
+  const isRecentFile = (fp) => {
+    try {
+      return Date.now() - fs.statSync(fp).mtimeMs < 6 * 3600 * 1000;
+    } catch {
+      return false;
+    }
+  };
+  const isPidAlive = (pid) => {
+    const p = Number(pid);
+    if (!Number.isInteger(p) || p <= 1) return null;
+    try {
+      process.kill(p, 0);
+      return true;
+    } catch (err) {
+      return err?.code === "EPERM";
+    }
+  };
+
+  const sessionDoc = safeReadJsonFile(sessionPath);
+  if (sessionDoc && typeof sessionDoc === "object") {
+    sessionFile = sessionPath;
+    statusFile = typeof sessionDoc.status_file === "string" ? sessionDoc.status_file : null;
+    studioWorkspace = typeof sessionDoc.workspace_dir === "string" ? sessionDoc.workspace_dir : null;
+    controlPort = Number.isFinite(Number(sessionDoc.control_port)) ? Number(sessionDoc.control_port) : null;
+    const statusDoc = statusFile ? safeReadJsonFile(statusFile) : null;
+    if (statusDoc && typeof statusDoc === "object") studioOk = typeof statusDoc.ok === "boolean" ? statusDoc.ok : true;
+    const pidAlive = sessionDoc.pid !== undefined ? isPidAlive(sessionDoc.pid) : null;
+    studioActive = pidAlive === true || (pidAlive === null && Boolean(statusFile) && isRecentFile(statusFile));
+  } else {
+    try {
+      const entries = fs.readdirSync(tmpBase, { withFileTypes: true }).filter((d) => d.isDirectory() && d.name.startsWith("mujoco_studio_")).slice(0, 12);
+      for (const ent of entries) {
+        const dirPath = path.join(tmpBase, ent.name);
+        let foundStatus = fs.existsSync(path.join(dirPath, "status.json")) ? path.join(dirPath, "status.json") : null;
+        if (!foundStatus) {
+          try {
+            for (const sub of fs.readdirSync(dirPath, { withFileTypes: true }).filter((s) => s.isDirectory()).slice(0, 8)) {
+              const cand = path.join(dirPath, sub.name, "status.json");
+              if (fs.existsSync(cand)) { foundStatus = cand; break; }
+            }
+          } catch {
+            // ignore
+          }
+        }
+        const stDoc = foundStatus ? safeReadJsonFile(foundStatus) : null;
+        if (stDoc && typeof stDoc === "object") {
+          statusFile = foundStatus;
+          studioWorkspace = typeof stDoc.workspace_dir === "string" ? stDoc.workspace_dir : null;
+          controlPort = Number.isFinite(Number(stDoc.control_port)) ? Number(stDoc.control_port) : null;
+          studioOk = typeof stDoc.ok === "boolean" ? stDoc.ok : true;
+          studioActive = isRecentFile(foundStatus);
+          break;
+        }
+      }
+    } catch {
+      // ignore restricted TMPDIR
+    }
+  }
+
+  const calPath = workspaceDir ? path.join(workspaceDir, ".robot_calibration.json") : null;
+  let calPresent = false;
+  let calUpdatedAt = null;
+  let calAgeHours = null;
+  let calStale = null;
+  let calKeys = [];
+  let calSurfaceZ = null;
+  if (calPath && fs.existsSync(calPath)) {
+    calPresent = true;
+    const calDoc = safeReadJsonFile(calPath);
+    if (calDoc && typeof calDoc === "object" && !Array.isArray(calDoc)) {
+      calKeys = Object.keys(calDoc).sort();
+      const sz = Number(calDoc.surface_z ?? calDoc.surface_z_cmd);
+      if (Number.isFinite(sz)) calSurfaceZ = sz;
+      calUpdatedAt = typeof calDoc.updated_at === "string" ? calDoc.updated_at : typeof calDoc.updatedAt === "string" ? calDoc.updatedAt : null;
+      if (typeof calDoc.stale === "boolean") calStale = calDoc.stale;
+    }
+    try {
+      const mtimeMs = fs.statSync(calPath).mtimeMs;
+      if (!calUpdatedAt) calUpdatedAt = new Date(mtimeMs).toISOString();
+      calAgeHours = Number(((Date.now() - mtimeMs) / 3600000).toFixed(2));
+      if (calStale === null) calStale = calAgeHours > 24;
+    } catch {
+      // ignore
+    }
+  }
+
+  const handoffPath = workspaceDir ? path.join(workspaceDir, ".robot-gate", "sim_handoff.json") : null;
+  const handoffDoc = handoffPath ? safeReadJsonFile(handoffPath) : null;
+
+  return {
+    optIn: true,
+    readOnly: true,
+    singleBusOwner: "robot-gate (:8785)",
+    googleRoboticsPlugin: {
+      installed: Boolean(pluginManifest || pluginSkills.length > 0),
+      path: pluginDir,
+      version: pluginManifest?.version || null,
+      skills: pluginSkills,
+      hasMujocoStudio: skillSet.has("mujoco-studio-sidecar") || skillSet.has("studio"),
+      hasObjectLocalization: skillSet.has("rgb-object-localization"),
+      hasWorkspaceCalibration: skillSet.has("workspace-calibration"),
+      hasSim2RealGauntlet: skillSet.has("sim2real-gauntlet"),
+    },
+    mujocoStudio: { active: studioActive, sessionFile, statusFile, workspaceDir: studioWorkspace, controlPort, ok: studioOk, sidecarUrl: "sidecar://robotics/mujoco_studio/" },
+    workspaceCalibration: { present: calPresent, path: calPresent ? calPath : null, updatedAt: calUpdatedAt, ageHours: calAgeHours, stale: calStale, keys: calKeys, surfaceZ: calSurfaceZ },
+    simHandoff: { present: Boolean(handoffDoc), path: handoffDoc ? handoffPath : null, exportedAt: handoffDoc?.exportedAt || null },
+  };
+}
+
+function resolveBridgeArmed(probeResult, softwareHold) {
+  if (!probeResult?.bridgeReachable) return undefined;
+  let armed;
+  if (typeof probeResult.bobStatus?.armed === "boolean") armed = probeResult.bobStatus.armed;
+  else if (typeof probeResult.health?.armed === "boolean") armed = probeResult.health.armed;
+  else if (typeof probeResult.health?.mode === "string") armed = probeResult.health.mode.trim().toLowerCase() === "armed";
+  if (armed === undefined) return undefined;
+  return softwareHold ? false : armed;
+}
+
+function buildNextBridgePatch(baseState, probeResult, liveCellDir, overheadHealth = null, lidarHealth = null) {
+  const cachedLidar = lidarHealth ? normalizeIphoneParticipant(lidarHealth) : null;
+  return {
+    cellUrl: baseState.cellUrl,
+    gatewayUrl: baseState.gatewayUrl,
+    reachable: probeResult.bridgeReachable,
+    latencyMs: probeResult.bridgeLatencyMs,
+    version: probeResult.health?.version ?? probeResult.health?.robot_gate_version ?? null,
+    gatewayReachable: probeResult.gatewayReachable,
+    gatewayLatencyMs: probeResult.gatewayLatencyMs,
+    gatewayEndpoint: probeResult.gatewayEndpoint ?? null,
+    gatewayService: probeResult.gatewayService ?? null,
+    gatewayVersion: probeResult.gatewayVersion ?? null,
+    gatewayAttestationKid: probeResult.gatewayAttestationKid ?? null,
+    gatewayBearerTier: probeResult.gatewayBearerTier ?? null,
+    spocStatus: probeResult.spocStatus ?? null,
+    activeEmbodiment: probeResult.activeEmbodiment ?? null,
+    liveCellDir,
+    cameraConnected: Boolean(probeResult.cameraStatus?.connected ?? probeResult.health?.camera_connected ?? false),
+    cameraDevice: probeResult.cameraStatus?.device ?? probeResult.cameraStatus?.video_device ?? probeResult.health?.camera_device ?? null,
+    ...(overheadHealth !== null
+      ? {
+          overheadCameraConnected: Boolean(overheadHealth?.ok),
+          overheadCameraDevice: overheadHealth?.ok
+            ? overheadHealth.mxid
+              ? `OAK-D Lite (${String(overheadHealth.mxid).slice(-4)})`
+              : overheadHealth.device || "Overhead Camera (:8787)"
+            : null,
+          overheadHasDepth: Boolean(overheadHealth?.ok && (overheadHealth.mxid || overheadHealth.depth_valid_pct !== undefined)),
+        }
+      : {}),
+    ...(cachedLidar
+      ? {
+          sideCameraConnected: cachedLidar.connected,
+          sideHasLidar: cachedLidar.hasLidar,
+          lidarHealth: cachedLidar,
+        }
+      : {}),
   };
 }
 
 function enrichCellState(
   workspaceDir,
   baseState,
-  {
-    probeResult = null,
-    liveServos = null,
-    localDev = null,
-    liveCellDir = undefined,
-    autoBoundLiveCell = false,
-  } = {},
+  { probeResult = null, liveServos = null, localDev = null, overheadHealth = null, lidarHealth = null, liveCellDir = undefined, autoBoundLiveCell = false } = {},
 ) {
   const runtime = readRuntimeState(workspaceDir, STATE_DIR);
-  const bridgeReachable = probeResult
-    ? Boolean(probeResult.bridgeReachable)
-    : Boolean(runtime.bridge?.reachable ?? baseState.hardware?.bridgeReachable);
-  const gatewayReachable = probeResult
-    ? Boolean(probeResult.gatewayReachable)
-    : Boolean(runtime.bridge?.gatewayReachable ?? baseState.hardware?.gatewayReachable);
-
-  const resolvedLiveCellDir =
-    liveCellDir !== undefined
-      ? liveCellDir
-      : (probeResult ? resolveLiveCellDir(probeResult) : (runtime.bridge?.liveCellDir ?? null));
-  // Only bind live bridge mode, arming, gripper, and joint telemetry when the local bridge
-  // serves this exact workspace (or does not report a different liveCellDir). Otherwise
-  // another robot on :8785 (e.g. Bob SO-ARM101) would contaminate a simulated MicroDuck cell.
-  const bridgeMatchesWorkspace =
-    !resolvedLiveCellDir ||
-    path.resolve(resolvedLiveCellDir) === path.resolve(workspaceDir);
+  const bridgeReachable = probeResult ? Boolean(probeResult.bridgeReachable) : Boolean(runtime.bridge?.reachable ?? baseState.hardware?.bridgeReachable);
+  const gatewayReachable = probeResult ? Boolean(probeResult.gatewayReachable) : Boolean(runtime.bridge?.gatewayReachable ?? baseState.hardware?.gatewayReachable);
+  const resolvedLiveCellDir = liveCellDir !== undefined ? liveCellDir : probeResult ? resolveLiveCellDir(probeResult) : runtime.bridge?.liveCellDir ?? null;
+  const bridgeMatchesWorkspace = !resolvedLiveCellDir || path.resolve(resolvedLiveCellDir) === path.resolve(workspaceDir);
   const activeBridgeForCell = bridgeReachable && bridgeMatchesWorkspace;
-
   const mode = activeBridgeForCell ? "live_bridge" : "sim";
 
   let armed = Boolean(runtime.armed ?? false);
   if (activeBridgeForCell && probeResult?.bridgeReachable) {
-    if (typeof probeResult.bobStatus?.armed === "boolean") {
-      armed = probeResult.bobStatus.armed;
-    } else if (typeof probeResult.health?.armed === "boolean") {
-      armed = probeResult.health.armed;
-    } else if (typeof probeResult.health?.mode === "string") {
-      armed = probeResult.health.mode.trim().toLowerCase() === "armed";
-    }
+    const probedArmed = resolveBridgeArmed(probeResult, baseState.estop?.softwareHold);
+    if (probedArmed !== undefined) armed = probedArmed;
   } else if (!bridgeMatchesWorkspace) {
     armed = false;
   }
-  if (baseState.estop?.softwareHold) {
-    armed = false;
-  }
+  if (baseState.estop?.softwareHold) armed = false;
 
-  let gripperPct = Number.isFinite(Number(runtime.gripperPct))
-    ? clampPct(runtime.gripperPct, 50)
-    : 50;
-  if (
-    activeBridgeForCell &&
-    probeResult?.bridgeReachable &&
-    Number.isFinite(Number(probeResult.bobStatus?.gripper_pct))
-  ) {
+  let gripperPct = Number.isFinite(Number(runtime.gripperPct)) ? clampPct(runtime.gripperPct, 50) : 50;
+  if (activeBridgeForCell && probeResult?.bridgeReachable && Number.isFinite(Number(probeResult.bobStatus?.gripper_pct))) {
     gripperPct = clampPct(probeResult.bobStatus.gripper_pct, gripperPct);
   }
 
   const gatewayHints = readGatewayConfigHints(workspaceDir);
-  const gatewayAttestationKid =
-    probeResult?.gatewayAttestationKid ??
-    runtime.bridge?.gatewayAttestationKid ??
-    gatewayHints.attestationKid ??
-    null;
-  const gatewayBearerTier =
-    probeResult?.gatewayBearerTier ??
-    runtime.bridge?.gatewayBearerTier ??
-    null;
-  const spocStatus =
-    probeResult?.spocStatus ??
-    runtime.bridge?.spocStatus ??
-    gatewayHints.spocStatus ??
-    null;
-  const gatewayEndpoint =
-    probeResult?.gatewayEndpoint ??
-    runtime.bridge?.gatewayEndpoint ??
-    null;
-  const gatewayService =
-    probeResult?.gatewayService ??
-    runtime.bridge?.gatewayService ??
-    null;
-  const gatewayVersion =
-    probeResult?.gatewayVersion ??
-    runtime.bridge?.gatewayVersion ??
-    null;
-  const activeEmbodiment =
-    probeResult?.activeEmbodiment ??
-    runtime.bridge?.activeEmbodiment ??
-    null;
-
+  const pickBridge = (k, fallback = null) => probeResult?.[k] ?? runtime.bridge?.[k] ?? fallback;
   const bridge = {
     cellUrl: baseState.cellUrl,
     gatewayUrl: baseState.gatewayUrl,
     reachable: bridgeReachable,
     matchesWorkspace: bridgeMatchesWorkspace,
-    latencyMs: probeResult ? probeResult.bridgeLatencyMs : (runtime.bridge?.latencyMs ?? null),
-    version:
-      probeResult?.health?.version ??
-      probeResult?.health?.robot_gate_version ??
-      runtime.bridge?.version ??
-      null,
+    latencyMs: probeResult ? probeResult.bridgeLatencyMs : runtime.bridge?.latencyMs ?? null,
+    version: probeResult?.health?.version ?? probeResult?.health?.robot_gate_version ?? runtime.bridge?.version ?? null,
     gatewayReachable,
-    gatewayLatencyMs: probeResult ? probeResult.gatewayLatencyMs : (runtime.bridge?.gatewayLatencyMs ?? null),
-    gatewayEndpoint,
-    gatewayService,
-    gatewayVersion,
-    gatewayAttestationKid,
-    gatewayBearerTier,
-    spocStatus,
-    activeEmbodiment,
+    gatewayLatencyMs: probeResult ? probeResult.gatewayLatencyMs : runtime.bridge?.gatewayLatencyMs ?? null,
+    gatewayEndpoint: pickBridge("gatewayEndpoint"),
+    gatewayService: pickBridge("gatewayService"),
+    gatewayVersion: pickBridge("gatewayVersion"),
+    gatewayAttestationKid: pickBridge("gatewayAttestationKid", gatewayHints.attestationKid ?? null),
+    gatewayBearerTier: pickBridge("gatewayBearerTier"),
+    spocStatus: pickBridge("spocStatus", gatewayHints.spocStatus ?? null),
+    activeEmbodiment: pickBridge("activeEmbodiment"),
     liveCellDir: resolvedLiveCellDir,
-    cameraConnected: Boolean(
-      probeResult
-        ? (probeResult.cameraStatus?.connected ?? probeResult.health?.camera_connected ?? false)
-        : (runtime.bridge?.cameraConnected ?? false),
-    ),
-    cameraDevice:
-      probeResult?.cameraStatus?.device ??
-      probeResult?.cameraStatus?.video_device ??
-      probeResult?.health?.camera_device ??
-      runtime.bridge?.cameraDevice ??
-      null,
+    cameraConnected: Boolean(probeResult ? probeResult.cameraStatus?.connected ?? probeResult.health?.camera_connected ?? false : runtime.bridge?.cameraConnected ?? false),
+    cameraDevice: probeResult?.cameraStatus?.device ?? probeResult?.cameraStatus?.video_device ?? probeResult?.health?.camera_device ?? runtime.bridge?.cameraDevice ?? null,
   };
 
   const gatewayInfo = {
@@ -2519,12 +2049,12 @@ function enrichCellState(
     passive: true,
     status: gatewayReachable ? "active" : "opt_in_offline",
     latencyMs: bridge.gatewayLatencyMs,
-    endpoint: gatewayEndpoint,
-    service: gatewayService,
-    version: gatewayVersion,
-    attestationKid: gatewayAttestationKid,
-    bearerTier: gatewayBearerTier,
-    spocStatus,
+    endpoint: bridge.gatewayEndpoint,
+    service: bridge.gatewayService,
+    version: bridge.gatewayVersion,
+    attestationKid: bridge.gatewayAttestationKid,
+    bearerTier: bridge.gatewayBearerTier,
+    spocStatus: bridge.spocStatus,
     spocLease: gatewayHints.spocLease || null,
   };
 
@@ -2546,16 +2076,128 @@ function enrichCellState(
     gripperPct,
   });
 
-  const serialPorts = localDev
-    ? localDev.serialPorts
-    : Array.isArray(baseState.hardware?.serialPorts)
-      ? baseState.hardware.serialPorts
-      : [];
-  const cameras = localDev
-    ? localDev.cameras
-    : Array.isArray(baseState.hardware?.cameras)
-      ? baseState.hardware.cameras
-      : [];
+  const servoTelemetry = summarizeServoTelemetry(joints, {
+    raw: liveServos?.raw || probeResult?.bobStatus || null,
+    connected: Boolean(activeBridgeForCell && liveJoints),
+    gripperPct,
+    source: activeBridgeForCell && liveJoints ? "live_servos" : "sim",
+  });
+
+  const kinSpec = getPresetKinematics(baseState.preset);
+  const armLinks3D = computeArmLinks3D(baseState.preset, joints, { gripperPct });
+  const mount = deriveMountGeometry(baseState.workspace, baseState.keepOuts, workbenchContext?.mount || null);
+  const kinematics = {
+    presetId: kinSpec.presetId,
+    armLinks3D,
+    mount,
+    jointLimitsDeg: armLinks3D.jointLimitsDeg,
+    jointHeadroom: armLinks3D.jointHeadroom,
+    allWithinSafeLimits: armLinks3D.allWithinSafeLimits,
+    minJointHeadroomDeg: armLinks3D.minJointHeadroomDeg,
+    toolPitchDeg: armLinks3D.toolPitchDeg,
+    toolYawDeg: armLinks3D.toolYawDeg,
+    toolRollDeg: armLinks3D.toolRollDeg,
+    gripperPct: armLinks3D.gripperPct,
+    presetGeometry: { d1: kinSpec.d1, L1: kinSpec.L1, L2: kinSpec.L2, L3: kinSpec.L3, maxReachM: kinSpec.maxReachM, convention: kinSpec.convention, isArmPreset: kinSpec.isArmPreset },
+  };
+
+  const serialPorts = localDev ? localDev.serialPorts : Array.isArray(baseState.hardware?.serialPorts) ? baseState.hardware.serialPorts : [];
+  const cameras = localDev ? localDev.cameras : Array.isArray(baseState.hardware?.cameras) ? baseState.hardware.cameras : [];
+
+  const cellBaseUrl = String(baseState.cellUrl || "http://127.0.0.1:8785").replace(/\/+$/, "");
+  const depthBaseUrl = String(process.env.GRAFT_DEPTH_URL || DEFAULT_DEPTH_URL).replace(/\/+$/, "");
+  const wristConnected = Boolean(bridge.cameraConnected);
+  const overheadConnected = Boolean(overheadHealth ? overheadHealth.ok : runtime.bridge?.overheadCameraConnected ?? false);
+  const overheadDevice = overheadHealth?.ok
+    ? overheadHealth.mxid
+      ? `OAK-D Lite (${String(overheadHealth.mxid).slice(-4)})`
+      : overheadHealth.device || "Overhead Camera (:8787)"
+    : runtime.bridge?.overheadCameraDevice ?? null;
+  const overheadHasDepth = Boolean(overheadConnected && (overheadHealth ? Boolean(overheadHealth.mxid || overheadHealth.depth_valid_pct !== undefined) : Boolean(runtime.bridge?.overheadHasDepth)));
+
+  const effectiveLidarSource = lidarHealth || runtime.bridge?.lidarHealth || null;
+  const iphoneParticipant = normalizeIphoneParticipant(effectiveLidarSource, {
+    fallbackConnected: Boolean(runtime.bridge?.sideCameraConnected),
+    fallbackHasLidar: Boolean(runtime.bridge?.sideHasLidar),
+  });
+
+  const camerasStatus = {
+    wrist: {
+      id: "wrist",
+      label: "Wrist Camera (:8785)",
+      url: `${cellBaseUrl}/v1/camera/frame.jpg`,
+      connected: wristConnected,
+      device: bridge.cameraDevice || null,
+      source: wristConnected ? "robot-gate" : null,
+    },
+    overhead: {
+      id: "overhead",
+      label: "Overhead / Depth Camera (:8787)",
+      url: `${depthBaseUrl}/frame.jpg`,
+      connected: overheadConnected,
+      device: overheadDevice,
+      hasDepth: overheadHasDepth,
+      source: overheadConnected ? (overheadHasDepth ? "oakd-depth" : "overhead-http") : null,
+    },
+    side: {
+      id: "side",
+      schema: iphoneParticipant.schema,
+      label: iphoneParticipant.deviceName || "iPhone LiDAR Side Cam (:8788)",
+      url: iphoneParticipant.frameUrl,
+      depthVisUrl: iphoneParticipant.depthVisUrl,
+      active: iphoneParticipant.active,
+      connected: iphoneParticipant.connected,
+      hasLidar: iphoneParticipant.hasLidar,
+      mode: iphoneParticipant.mode,
+      sourceTag: iphoneParticipant.sourceTag,
+      fps: iphoneParticipant.fps,
+      snapshot: iphoneParticipant.snapshot,
+      ageMs: iphoneParticipant.ageMs,
+      centerDepthMm: iphoneParticipant.centerDepthMm,
+      standMovedMm: iphoneParticipant.standMovedMm,
+      standStable: iphoneParticipant.standStable,
+      rgbSize: iphoneParticipant.rgbSize,
+      depthSize: iphoneParticipant.depthSize,
+      cameraPose4x4: iphoneParticipant.cameraPose4x4,
+      source: iphoneParticipant.connected ? (iphoneParticipant.hasLidar ? "iphone-lidar" : "iphone-rgb") : null,
+    },
+    localDevices: cameras,
+    anyConnected: Boolean(wristConnected || overheadConnected || iphoneParticipant.connected || cameras.length > 0),
+  };
+
+  let bridgeService = null;
+  try {
+    const unitDir = path.join(os.homedir(), ".config", "systemd", "user");
+    if (fs.existsSync(unitDir)) {
+      const unit = fs.readdirSync(unitDir).filter((f) => /robot[-_]?gate.*\.service$/i.test(f)).sort()[0];
+      if (unit) {
+        bridgeService = {
+          manager: "systemd-user",
+          unit,
+          unitPath: path.join(unitDir, unit),
+          restartCmd: `systemctl --user restart ${unit}`,
+          statusCmd: `systemctl --user status ${unit} --no-pager`,
+          portInUseHint: `Port already owned by ${unit}. Restart with: systemctl --user restart ${unit}`,
+        };
+      }
+    }
+  } catch {
+    bridgeService = null;
+  }
+
+  const rawWatchSpace = readWatchSpaceState(workspaceDir, baseState.preset);
+  const activeParticipants = Array.from(
+    new Set([
+      ...(Array.isArray(rawWatchSpace.activeParticipants) ? rawWatchSpace.activeParticipants : []),
+      ...(overheadConnected ? ["[OAK-D]"] : []),
+      ...(iphoneParticipant.connected && iphoneParticipant.sourceTag ? [iphoneParticipant.sourceTag] : []),
+    ]),
+  );
+  const watchSpace = {
+    ...rawWatchSpace,
+    iphoneParticipant,
+    activeParticipants,
+  };
 
   return {
     ...baseState,
@@ -2563,6 +2205,15 @@ function enrichCellState(
     armed,
     gripperPct,
     namedPoses: BOB_NAMED_POSES,
+    mount,
+    cameraPrefs: workbenchContext?.cameraPrefs && typeof workbenchContext.cameraPrefs === "object" ? workbenchContext.cameraPrefs : {},
+    bridgeService,
+    watchSpace,
+    kinematics,
+    roboticsEcosystem: detectRoboticsEcosystem(workspaceDir),
+    cameras: camerasStatus,
+    iphoneParticipant,
+    servoTelemetry,
     bridge,
     gatewayInfo,
     ossStack,
@@ -2571,82 +2222,39 @@ function enrichCellState(
     gateReceiptStages,
     liveCellDir: resolvedLiveCellDir,
     autoBoundLiveCell: Boolean(autoBoundLiveCell),
-    hardware: {
-      ...baseState.hardware,
-      serialPorts,
-      cameras,
-      bridgeReachable,
-      gatewayReachable,
-    },
+    hardware: { ...baseState.hardware, serialPorts, cameras, bridgeReachable, gatewayReachable },
     joints,
   };
 }
 
-async function loadEnrichedCellState(
-  workspaceDir,
-  { probeLive = false, readServos = false, allowAutoBind = false } = {},
-) {
+async function loadEnrichedCellState(workspaceDir, { probeLive = false, readServos = false, allowAutoBind = false } = {}) {
   let effectiveDir = workspaceDir;
   let baseState = loadCellState(effectiveDir, STATE_DIR);
   const localDev = scanLocalDevDevices();
-  if (!probeLive) {
-    return enrichCellState(effectiveDir, baseState, { localDev });
-  }
+  if (!probeLive) return enrichCellState(effectiveDir, baseState, { localDev });
 
   let bridge = createBridgeForState(effectiveDir, baseState);
-  const probeResult = await bridge.probe();
+  const [probeResult, overheadHealth, lidarHealth] = await Promise.all([
+    bridge.probe(),
+    depthClientFromEnv().health().catch(() => ({ ok: false })),
+    lidarClientFromEnv().health().catch(() => ({ ok: false, connected: false })),
+  ]);
   const liveCellDir = resolveLiveCellDir(probeResult);
 
   let autoBoundLiveCell = false;
-  if (
-    canAutoBindToLiveCell(effectiveDir, baseState, liveCellDir, allowAutoBind)
-  ) {
+  if (canAutoBindToLiveCell(effectiveDir, baseState, liveCellDir, allowAutoBind)) {
     effectiveDir = setActiveWorkspaceDir(liveCellDir);
     baseState = loadCellState(effectiveDir, STATE_DIR);
     bridge = createBridgeForState(effectiveDir, baseState);
     autoBoundLiveCell = true;
   }
 
-  const bridgeMatchesEffectiveDir =
-    !liveCellDir || path.resolve(liveCellDir) === path.resolve(effectiveDir);
-
-  let liveServos = null;
-  if (probeResult.bridgeReachable && bridgeMatchesEffectiveDir && readServos) {
-    liveServos = await bridge.readLiveServos();
-  }
+  const bridgeMatchesEffectiveDir = !liveCellDir || path.resolve(liveCellDir) === path.resolve(effectiveDir);
+  const liveServos = probeResult.bridgeReachable && bridgeMatchesEffectiveDir && readServos ? await bridge.readLiveServos() : null;
 
   const rt = readRuntimeState(effectiveDir, STATE_DIR);
-  const nextBridge = {
-    cellUrl: baseState.cellUrl,
-    gatewayUrl: baseState.gatewayUrl,
-    reachable: probeResult.bridgeReachable,
-    latencyMs: probeResult.bridgeLatencyMs,
-    version:
-      probeResult.health?.version ??
-      probeResult.health?.robot_gate_version ??
-      null,
-    gatewayReachable: probeResult.gatewayReachable,
-    gatewayLatencyMs: probeResult.gatewayLatencyMs,
-    gatewayEndpoint: probeResult.gatewayEndpoint ?? null,
-    gatewayService: probeResult.gatewayService ?? null,
-    gatewayVersion: probeResult.gatewayVersion ?? null,
-    gatewayAttestationKid: probeResult.gatewayAttestationKid ?? null,
-    gatewayBearerTier: probeResult.gatewayBearerTier ?? null,
-    spocStatus: probeResult.spocStatus ?? null,
-    activeEmbodiment: probeResult.activeEmbodiment ?? null,
-    liveCellDir,
-    cameraConnected: Boolean(
-      probeResult.cameraStatus?.connected ?? probeResult.health?.camera_connected ?? false,
-    ),
-    cameraDevice:
-      probeResult.cameraStatus?.device ??
-      probeResult.cameraStatus?.video_device ??
-      probeResult.health?.camera_device ??
-      null,
-  };
-
   const patch = {
-    bridge: nextBridge,
+    bridge: buildNextBridgePatch(baseState, probeResult, liveCellDir, overheadHealth, lidarHealth),
     hardware: {
       ...(rt.hardware || baseState.hardware),
       serialPorts: localDev.serialPorts,
@@ -2657,27 +2265,18 @@ async function loadEnrichedCellState(
     },
   };
 
-  if (
-    bridgeMatchesEffectiveDir &&
-    liveServos?.ok &&
-    Array.isArray(liveServos.joints) &&
-    liveServos.joints.length > 0
-  ) {
+  if (bridgeMatchesEffectiveDir && liveServos?.ok && Array.isArray(liveServos.joints) && liveServos.joints.length > 0) {
     patch.liveJoints = liveServos.joints;
+    if (liveServos.gripperPositionPct !== null && liveServos.gripperPositionPct !== undefined) {
+      patch.gripperPct = clampPct(liveServos.gripperPositionPct, rt.gripperPct ?? 50);
+    }
   } else if (!probeResult.bridgeReachable || !bridgeMatchesEffectiveDir) {
     patch.liveJoints = null;
   }
 
   if (bridgeMatchesEffectiveDir && probeResult.bridgeReachable) {
-    if (typeof probeResult.bobStatus?.armed === "boolean") {
-      patch.armed = baseState.estop?.softwareHold ? false : probeResult.bobStatus.armed;
-    } else if (typeof probeResult.health?.armed === "boolean") {
-      patch.armed = baseState.estop?.softwareHold ? false : probeResult.health.armed;
-    } else if (typeof probeResult.health?.mode === "string") {
-      patch.armed = baseState.estop?.softwareHold
-        ? false
-        : probeResult.health.mode.trim().toLowerCase() === "armed";
-    }
+    const probedArmed = resolveBridgeArmed(probeResult, baseState.estop?.softwareHold);
+    if (probedArmed !== undefined) patch.armed = probedArmed;
     if (Number.isFinite(Number(probeResult.bobStatus?.gripper_pct))) {
       patch.gripperPct = clampPct(probeResult.bobStatus.gripper_pct, rt.gripperPct ?? 50);
     }
@@ -2688,6 +2287,8 @@ async function loadEnrichedCellState(
     probeResult,
     liveServos,
     localDev,
+    overheadHealth,
+    lidarHealth,
     liveCellDir,
     autoBoundLiveCell,
   });
@@ -2695,85 +2296,70 @@ async function loadEnrichedCellState(
 
 function formatTrustBrief(trust) {
   const level = trust?.level || "L0_OBSERVE";
-  const descriptions = {
+  const desc = {
     L0_OBSERVE: "Read-only Observe, motors locked",
     L1_ATOMIC: "Single-move confirm, 30% speed / 50% force",
     L2_SUPERVISED: "Supervised sequence, 60% speed / 75% force",
     L3_FROZEN: "Frozen skills only, 100% within signed limits",
   };
-  return `${level} · ${descriptions[level] || "Read-only Observe"}`;
+  return `${level} · ${desc[level] || desc.L0_OBSERVE}`;
+}
+
+function formatIphoneBrief(ip) {
+  if (!ip?.connected) return "offline";
+  const depthPart = ip.hasLidar && ip.centerDepthMm !== null ? ` center=${ip.centerDepthMm}mm` : "";
+  const driftPart = ip.standMovedMm ? ` drift=${ip.standMovedMm}mm${ip.standStable === false ? " UNSTABLE" : ""}` : "";
+  return `${ip.sourceTag || "[iPHONE]"} LIVE ${ip.fps}fps${depthPart}${driftPart}`;
+}
+
+function formatServoBrief(st) {
+  if (!st?.connected) return "sim";
+  const loadPart = st.maxLoadJoint ? `maxLoad=${st.maxLoadPct}% (${st.maxLoadJoint})` : `maxLoad=${st.maxLoadPct}%`;
+  const crPart = st.contactResistanceDetected
+    ? ` [CONTACT RESISTANCE 0 PL/SIL: ${st.contactResistanceJoints.join(",") || "gripper"}]`
+    : "";
+  return `${st.onlineCount}/${st.totalCount} online ${loadPart}${crPart}`;
 }
 
 function formatStateSummary(state, { compact = false } = {}) {
   const ws = state.envelope.workspace;
   const koNames = state.envelope.keepOuts.map((k) => k.id).join(", ") || "none";
   const tcp = state.tcp_m.map((v) => `${(v * 1000).toFixed(1)}mm`).join(", ");
-  const modeLabel = state.mode === "live_bridge"
-    ? `Live bridge (${state.armed ? "ARMED" : "disarmed"})`
-    : "Simulation";
+  const modeLabel = state.mode === "live_bridge" ? `Live (${state.armed ? "ARMED" : "disarmed"})` : "Sim";
   const serialCount = state.hardware?.serialPorts?.length || 0;
   const camCount = state.hardware?.cameras?.length || 0;
-  const holdSummary = state.estop.softwareHold
-    ? `Software HOLD latched (${state.estop.holdReason || "operator"})`
-    : "Software HOLD clear";
+  const holdSummary = state.estop.softwareHold ? `HOLD latched (${state.estop.holdReason || "operator"})` : "HOLD clear";
+  const ipBrief = formatIphoneBrief(state.iphoneParticipant);
+  const srvBrief = formatServoBrief(state.servoTelemetry);
 
   if (compact) {
     return [
-      `Cell: ${state.cellName} (${state.preset}, ${state.initialized ? "signed on disk" : "demo preview"}) · ${modeLabel}`,
+      `Cell: ${state.cellName} (${state.preset}, ${state.initialized ? "signed" : "demo"}) · ${modeLabel}`,
       `Trust: ${formatTrustBrief(state.trust)} · ${holdSummary}`,
-      `TCP: [${tcp}] · Keep-outs: ${koNames} · Local devices: ${serialCount} serial, ${camCount} camera`,
-      `Safety note: software checks give 0 PL/SIL credit; keep a physical ISO 13850 E-stop within reach.`,
+      `TCP: [${tcp}] · Keep-outs: ${koNames} · Servos: ${srvBrief} · iPhone: ${ipBrief}`,
+      SHORT_SAFETY_NOTE,
     ].join("\n");
   }
 
-  const bridgeSummary = state.bridge?.reachable
-    ? `LIVE (${state.bridge.latencyMs ?? "?"}ms${state.bridge.version ? `, v${state.bridge.version}` : ""})`
-    : "offline";
+  const bridgeSummary = state.bridge?.reachable ? `LIVE (${state.bridge.latencyMs ?? "?"}ms${state.bridge.version ? `, v${state.bridge.version}` : ""})` : "offline";
   const gwParts = [
-    state.bridge?.gatewayReachable
-      ? `LIVE (${state.bridge.gatewayLatencyMs ?? "?"}ms)`
-      : "offline",
-  ];
-  if (state.gatewayInfo?.attestationKid) gwParts.push(`kid=${state.gatewayInfo.attestationKid}`);
-  if (state.gatewayInfo?.bearerTier) gwParts.push(`tier=${state.gatewayInfo.bearerTier}`);
-  if (state.gatewayInfo?.spocStatus) gwParts.push(`SPOC=${state.gatewayInfo.spocStatus}`);
-  const gatewaySummary = gwParts.join(", ");
+    state.bridge?.gatewayReachable ? `LIVE (${state.bridge.gatewayLatencyMs ?? "?"}ms)` : "offline",
+    state.gatewayInfo?.attestationKid && `kid=${state.gatewayInfo.attestationKid}`,
+    state.gatewayInfo?.bearerTier && `tier=${state.gatewayInfo.bearerTier}`,
+    state.gatewayInfo?.spocStatus && `SPOC=${state.gatewayInfo.spocStatus}`,
+  ].filter(Boolean);
+  const wpCount = Array.isArray(state.workbenchContext?.teachWaypoints) ? state.workbenchContext.teachWaypoints.length : 0;
+  const camCalSummary = state.cameraCalibration?.calibrated ? "calibrated" : state.cameraCalibration ? "saved" : "uncalibrated";
+  const hwDrift = state.gateReceiptStages?.hardware_drift || "NOT_MEASURED";
 
-  const wpCount = Array.isArray(state.workbenchContext?.teachWaypoints)
-    ? state.workbenchContext.teachWaypoints.length
-    : 0;
-  const posed = state.workbenchContext?.posedJoints;
-  const posedKeys = posed && typeof posed === "object" && !Array.isArray(posed) ? Object.keys(posed) : [];
-  const camCalSummary = state.cameraCalibration?.calibrated
-    ? "calibrated (4-corner)"
-    : state.cameraCalibration
-      ? "saved"
-      : "uncalibrated";
-  const hwDriftStatus = state.gateReceiptStages?.hardware_drift || "NOT_MEASURED";
-  const gwCtxSummary = [
-    state.gatewayInfo?.attestationKid ? `kid=${state.gatewayInfo.attestationKid}` : null,
-    state.gatewayInfo?.spocStatus ? `SPOC=${state.gatewayInfo.spocStatus}` : null,
-  ].filter(Boolean).join(" ") || (state.bridge?.gatewayReachable ? "live" : "offline");
-  const workbenchContextLine =
-    `Workbench Context: teach=${wpCount} waypoint${wpCount === 1 ? "" : "s"} · ` +
-    `posedJoints=${posedKeys.length > 0 ? `modified (${posedKeys.length})` : "live/home"} · ` +
-    `camCal=${camCalSummary} · Stage 2 hardware_drift=${hwDriftStatus} · gateway=${gwCtxSummary}` +
-    (state.autoBoundLiveCell
-      ? ` · autoBound=${state.workspaceDir}`
-      : state.liveCellDir && state.liveCellDir !== state.workspaceDir
-        ? ` · liveCellDir=${state.liveCellDir}`
-        : "");
-
-  const serialSummary = serialCount > 0 ? state.hardware.serialPorts.join(", ") : "none";
-  const camSummary = camCount > 0 ? state.hardware.cameras.join(", ") : "none";
   return [
-    `Cell: ${state.cellName} (${state.preset}, ${state.initialized ? "signed on disk" : "zero-hardware demo"}) · ${modeLabel} · ${state.workspaceDir}`,
-    `Trust: ${formatTrustBrief(state.trust)} · ${holdSummary} · Gripper: ${state.gripperPct ?? 50}%`,
-    `Bridge (:8785): ${bridgeSummary} · Gateway (:8080): ${gatewaySummary} · Local /dev: serial=[${serialSummary}], cameras=[${camSummary}]`,
-    `Charter: ${state.charter.signed ? `Ed25519 verified (kid=${state.charter.kid})` : state.initialized ? "UNSIGNED / TAMPERED" : "preview (not yet scaffolded)"} · Audit chain: ${state.auditChainValid ? "VALID" : "BROKEN"} · Receipts: ${state.receipts.length}`,
-    workbenchContextLine,
-    `TCP: [${tcp}] · Workspace: [${ws.min_m.join(", ")}]..[${ws.max_m.join(", ")}] m · Keep-outs: ${koNames} · Limits: <= ${state.limits.maxVelocityMps} m/s, <= ${state.limits.maxForceN} N`,
-    `Safety note: software checks provide 0 PL/SIL credit and never replace a physical ISO 13850 E-stop.`,
+    `Cell: ${state.cellName} (${state.preset}, ${state.initialized ? "signed" : "zero-hw demo"}) · ${modeLabel} · ${state.workspaceDir}`,
+    `Trust: ${formatTrustBrief(state.trust)} · ${holdSummary} · Gripper: ${state.gripperPct ?? 50}% · Servos: ${srvBrief}`,
+    `Bridge (:8785): ${bridgeSummary} · Gateway (:8080): ${gwParts.join(", ")} · iPhone (:8788): ${ipBrief}`,
+    `Charter: ${state.charter.signed ? `Ed25519 verified (kid=${state.charter.kid})` : state.initialized ? "UNSIGNED/TAMPERED" : "preview"} · Audit: ${state.auditChainValid ? "VALID" : "BROKEN"} · Receipts: ${state.receipts.length} · Local /dev: ${serialCount} serial, ${camCount} cam`,
+    `Context: teach=${wpCount}wp · camCal=${camCalSummary} · hardware_drift=${hwDrift}${state.autoBoundLiveCell ? ` · autoBound=${state.workspaceDir}` : ""}`,
+    `TCP: [${tcp}] · Bounds: [${ws.min_m.join(",")}]..[${ws.max_m.join(",")}] m · Keep-outs: ${koNames} · Limits: <=${state.limits.maxVelocityMps}m/s, <=${state.limits.maxForceN}N`,
+    SHORT_SAFETY_NOTE,
   ].join("\n");
 }
 
@@ -2782,68 +2368,45 @@ function buildDenyRemediation(proposal, state) {
   const ws = state.envelope.workspace;
   const hitSeg = (proposal.segments || []).find((s) => s.hitBox || s.collidingLink);
   if (proposal.denyCodes.includes("KEEPOUT_VIOLATION")) {
-    const linkPrefix = proposal.collidingLink && proposal.collidingLink !== "TCP"
-      ? `${proposal.collisionType || "LINK_COLLISION"} on ${proposal.collidingLink}: `
-      : "";
+    const pfx = proposal.collidingLink && proposal.collidingLink !== "TCP" ? `${proposal.collisionType || "LINK_COLLISION"} on ${proposal.collidingLink}: ` : "";
     if (hitSeg?.hitBox?.safeZLiftM !== null && hitSeg?.hitBox?.safeZLiftM !== undefined) {
-      tips.push(
-        `${linkPrefix}Raise target Z to at least ${hitSeg.hitBox.safeZLiftM} m to clear '${hitSeg.hitBox.id}' by 50 mm, or route around it.`,
-      );
+      tips.push(`${pfx}Raise Z to >= ${hitSeg.hitBox.safeZLiftM} m to clear '${hitSeg.hitBox.id}' by 50 mm, or route around it.`);
     } else if (hitSeg?.hitBox) {
-      tips.push(`${linkPrefix}Route the path around keep-out '${hitSeg.hitBox.id}' outside its X/Y bounds.`);
+      tips.push(`${pfx}Route outside keep-out '${hitSeg.hitBox.id}'.`);
     } else {
-      tips.push(`${linkPrefix}Adjust waypoints to stay clear of all keep-out zones.`);
+      tips.push(`${pfx}Route clear of all keep-out zones.`);
     }
   }
   if (proposal.denyCodes.includes("WORKSPACE_VIOLATION")) {
-    tips.push(
-      `Keep targets inside workspace X [${ws.min_m[0]}..${ws.max_m[0]}] m, Y [${ws.min_m[1]}..${ws.max_m[1]}] m, Z [${ws.min_m[2]}..${ws.max_m[2]}] m.`,
-    );
+    tips.push(`Stay inside workspace X [${ws.min_m[0]}..${ws.max_m[0]}], Y [${ws.min_m[1]}..${ws.max_m[1]}], Z [${ws.min_m[2]}..${ws.max_m[2]}] m.`);
   }
-  if (
-    proposal.denyCodes.includes("VELOCITY_LIMIT_EXCEEDED") ||
-    proposal.denyCodes.includes("FORCE_LIMIT_EXCEEDED")
-  ) {
-    tips.push(
-      `Stay within signed limits (<= ${state.limits.maxVelocityMps} m/s, <= ${state.limits.maxForceN} N).`,
-    );
+  if (proposal.denyCodes.includes("VELOCITY_LIMIT_EXCEEDED") || proposal.denyCodes.includes("FORCE_LIMIT_EXCEEDED")) {
+    tips.push(`Stay within signed limits (<=${state.limits.maxVelocityMps} m/s, <=${state.limits.maxForceN} N).`);
   }
-  if (proposal.denyCodes.includes("ERR_INVALID_SIGNATURE")) {
-    tips.push('Re-sign ROBOT.md via open_workbench(tab="bounds") or run `robot-gate sign` before moving.');
-  }
-  if (proposal.denyCodes.includes("SOFTWARE_ESTOP_LATCHED")) {
-    tips.push("Clear Software HOLD in the Workbench after verifying physical clearance and E-stop.");
-  }
+  if (proposal.denyCodes.includes("ERR_INVALID_SIGNATURE")) tips.push('Re-sign ROBOT.md via open_workbench(tab="bounds") or `robot-gate sign`.');
+  if (proposal.denyCodes.includes("JOINT_LIMIT_VIOLATION")) tips.push("Keep joint angles inside physical safe limits.");
+  if (proposal.denyCodes.includes("SOFTWARE_ESTOP_LATCHED")) tips.push("Clear Software HOLD in Workbench after verifying physical clearance and E-stop.");
   return tips.join(" ");
 }
 
 function formatProposalSummary(proposal, state) {
   const verdict = proposal.approved ? "ALLOW" : "DENY";
-  const shortHash = proposal.planHash.slice(0, 12);
-  const modeLabel = state.mode === "live_bridge"
-    ? `Live (${state.armed ? "ARMED" : "disarmed"})`
-    : "Sim";
-  const stageLines = proposal.stages
-    .map((s) => `  - [${s.status}] ${s.name}: ${s.detail}`)
-    .join("\n");
-  const collisionPart = proposal.collisionType || proposal.collidingLink
-    ? ` · Collision: ${proposal.collisionType || "KEEPOUT_VIOLATION"} (${proposal.collidingLink || "TCP"})`
-    : "";
+  const modeLabel = state.mode === "live_bridge" ? `Live (${state.armed ? "ARMED" : "disarmed"})` : "Sim";
+  const stageLines = proposal.stages.map((s) => `  - [${s.status}] ${s.name}: ${s.detail}`).join("\n");
+  const collisionPart = proposal.collisionType || proposal.collidingLink ? ` · Collision: ${proposal.collisionType || "KEEPOUT_VIOLATION"} (${proposal.collidingLink || "TCP"})` : "";
   const lines = [
-    `Pre-Flight ${verdict} (${shortHash}…) · ${proposal.goal}${proposal.denyCodes.length ? ` [${proposal.denyCodes.join(", ")}]` : ""}`,
+    `Pre-Flight ${verdict} (${proposal.planHash.slice(0, 12)}…) · ${proposal.goal}${proposal.denyCodes.length ? ` [${proposal.denyCodes.join(", ")}]` : ""}`,
     `Margin: ${proposal.minMarginMm} mm${collisionPart} · Latency: ${proposal.checkLatencyUs} µs · Mode: ${modeLabel} · Trust: ${state.trust.level}`,
     `Plan Hash: ${proposal.planHash}`,
-    `Swept-Path Gate:\n${stageLines}`,
+    `Gate:\n${stageLines}`,
   ];
   if (!proposal.approved) {
     const fix = buildDenyRemediation(proposal, state);
-    if (fix) lines.push(`Suggested fix: ${fix}`);
+    if (fix) lines.push(`Fix: ${fix}`);
   } else if (state.trust.level === "L0_OBSERVE") {
-    lines.push(
-      'Preview passed in read-only Observe mode (L0_OBSERVE). Motors stay locked until you promote to L1_ATOMIC in the Workbench.',
-    );
+    lines.push("Preview passed in read-only Observe mode (L0_OBSERVE); motors stay locked until promoted to L1_ATOMIC.");
   }
-  lines.push("Safety note: software pre-flight checks carry 0 PL/SIL credit; keep a physical ISO 13850 E-stop within reach.");
+  lines.push(SHORT_SAFETY_NOTE);
   return lines.join("\n");
 }
 
@@ -2855,158 +2418,105 @@ const UI_RESOURCES = Object.freeze({
   "ui://graft-robotics/workbench.html": {
     filename: "workbench.html",
     name: "Graft Robotics Workbench",
-    description:
-      "Interactive swept-path safety cockpit, bounds editor, Ed25519 charter viewer, receipt ledger, and bench toolkit.",
+    description: "Interactive swept-path cockpit, bounds editor, signed charter viewer, receipt ledger, Watch Space, and bench toolkit.",
     mimeType: MCP_APP_MIME,
   },
   "ui://graft-robotics/motion-approval.html": {
     filename: "motion-approval.html",
     name: "Graft Motion Approval Card",
-    description:
-      "Inline chat card displaying 5-stage deterministic swept-path verdict and human-in-the-loop motion confirmation.",
+    description: "Inline card showing 5-stage swept-path verdict and human-in-the-loop motion confirmation.",
     mimeType: MCP_APP_MIME,
   },
   "ui://graft-robotics/cell-scaffolder.html": {
     filename: "cell-scaffolder.html",
     name: "Graft Cell Scaffolder Card",
-    description:
-      "Inline chat card for choosing a robot preset and scaffolding an Ed25519-signed L0_OBSERVE cell workspace.",
+    description: "Inline card for choosing a robot preset and scaffolding an Ed25519-signed L0_OBSERVE cell.",
     mimeType: MCP_APP_MIME,
   },
 });
 
 function buildFallbackHtml(title, uri, filename) {
-  return `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>${title}</title>
-  <style>
-    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; padding: 20px; }
-    .card { max-width: 680px; margin: 0 auto; background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 20px; }
-    h1 { font-size: 18px; margin: 0 0 8px; }
-    p { font-size: 13px; color: #94a3b8; line-height: 1.5; }
-    code { background: #0f172a; padding: 2px 6px; border-radius: 4px; color: #38bdf8; }
-    .warn { margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: #451a03; border: 1px solid #b45309; color: #fde68a; font-size: 12px; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <h1>${title}</h1>
-    <p>MCP App resource <code>${uri}</code> is served by <code>${SERVER_NAME} v${SERVER_VERSION}</code>. Asset <code>ui/${filename}</code> was not present on disk when read; reload once built or inspect state via <code>get_cell_status</code>.</p>
-    <div class="warn">${SAFETY_NOTICE}</div>
-  </div>
-</body>
-</html>
-`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>${title}</title><style>body{margin:0;font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;padding:20px}.card{max-width:680px;margin:0 auto;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:20px}h1{font-size:18px;margin:0 0 8px}p{font-size:13px;color:#94a3b8;line-height:1.5}code{background:#0f172a;padding:2px 6px;border-radius:4px;color:#38bdf8}.warn{margin-top:12px;padding:10px 12px;border-radius:8px;background:#451a03;border:1px solid #b45309;color:#fde68a;font-size:12px}</style></head><body><div class="card"><h1>${title}</h1><p>MCP App resource <code>${uri}</code> served by <code>${SERVER_NAME} v${SERVER_VERSION}</code>. Asset <code>ui/${filename}</code> missing; inspect via <code>get_cell_status</code>.</p><div class="warn">${SAFETY_NOTICE}</div></div></body></html>\n`;
 }
 
 function readUiHtml(uri) {
   const meta = UI_RESOURCES[uri];
   if (!meta) return null;
-  const fullPath = path.join(UI_DIR, meta.filename);
   try {
-    return fs.readFileSync(fullPath, "utf8");
+    return fs.readFileSync(path.join(UI_DIR, meta.filename), "utf8");
   } catch {
     return buildFallbackHtml(meta.name, uri, meta.filename);
   }
 }
 
 /* -------------------------------------------------------------------------- */
-/*  MCP Tool Definitions (EXACTLY 13 Model-Callable + 17 App-Only = 30 Tools) */
+/*  MCP Tool Definitions (EXACTLY 14 Model-Callable + 19 App-Only = 33 Tools) */
 /* -------------------------------------------------------------------------- */
 
 const APP_ONLY_META = Object.freeze({ ui: { visibility: ["app"] } });
 const WORKBENCH_APP_ONLY_META = Object.freeze({
-  ui: {
-    resourceUri: "ui://graft-robotics/workbench.html",
-    visibility: ["app"],
-  },
+  ui: { resourceUri: "ui://graft-robotics/workbench.html", visibility: ["app"] },
   "ui/resourceUri": "ui://graft-robotics/workbench.html",
 });
+const MODEL_AND_APP_META = Object.freeze({ ui: { visibility: ["model", "app"] } });
+const uiMeta = (uri, extra = {}) => ({
+  ui: { resourceUri: uri, visibility: ["model", "app"] },
+  "ui/resourceUri": uri,
+  ...extra,
+});
+const WS_PROP = { type: "string", description: "Optional robot cell workspace directory." };
+const XYZ_PROP = { type: "array", items: { type: "number" }, minItems: 3, maxItems: 3 };
+const PRESET_ENUM = [
+  "demo-arm", "so-arm101", "ur5e", "ur10e", "fairino-fr5", "xarm6",
+  "franka-fr3", "kinova-gen3", "fanuc-crx10", "kuka-iiwa14", "abb-gofa", "doosan-m1013", "aloha-bimanual",
+  "asimov-1", "microduck", "bittle-x", "unitree-go2", "unitree-g1", "boston-spot", "turtlebot4", "clearpath-husky",
+  "cnc-haas-vf2", "cnc-tormach-1100mx", "cnc-grbl-mill", "cnc-fanuc-robodrill",
+  "ag-isobus-tractor", "ag-orchard-rover", "ag-greenhouse-gantry",
+];
 
 const TOOL_DEFINITIONS = [
-  /* --- 13 Model-Callable Tools --- */
+  /* --- 14 Model-Callable Tools --- */
   {
     name: "open_workbench",
-    description:
-      "Open the interactive Graft Robotics Workbench UI (swept-path cockpit, bounds editor, signed charter viewer, receipt ledger, and bench hardware tools). Works immediately in zero-hardware simulation or with a live robot cell.",
+    description: "Open the Graft Robotics Workbench UI (swept-path cockpit, bounds, signed charter, receipts, bench tools). Works in sim or live mode.",
     inputSchema: {
       type: "object",
       properties: {
-        tab: {
-          type: "string",
-          enum: ["cell", "bounds", "charter", "receipts", "bench"],
-          description: "Initial tab to focus (cell, bounds, charter, receipts, bench).",
-        },
-        openTrust: {
-          type: "string",
-          description: "Optional Trust Ladder target hint (e.g. 'L1_ATOMIC') to focus promotion controls in the Workbench.",
-        },
-        workspaceDir: {
-          type: "string",
-          description: "Optional path to the robot cell workspace directory.",
-        },
+        tab: { type: "string", enum: ["cell", "bounds", "charter", "receipts", "bench"], description: "Initial tab to focus." },
+        openTrust: { type: "string", description: "Optional Trust Ladder target hint (e.g. 'L1_ATOMIC')." },
+        workspaceDir: WS_PROP,
       },
       additionalProperties: true,
     },
-    _meta: {
-      ui: {
-        resourceUri: "ui://graft-robotics/workbench.html",
-        visibility: ["model", "app"],
-      },
-      "ui/resourceUri": "ui://graft-robotics/workbench.html",
+    _meta: uiMeta("ui://graft-robotics/workbench.html", {
       "com.google.antigravity/ui": {
         entrypoints: [
           { type: "global", title: "Graft Robotics Workbench" },
           { type: "aux_pane", title: "Graft Robotics Workbench" },
         ],
       },
-    },
+    }),
   },
   {
     name: "propose_motion",
-    description:
-      "Run the deterministic 5-stage swept-path pre-flight check on a proposed move and render an inline Motion Approval card. Accepts a named pose (home, ready, inspect_mat, retract), single target_m [x, y, z], multi-step waypoints (steps), or a 1-turn demoMove. Does NOT actuate motors; always call this before execute_verified_motion.",
+    description: "Run the deterministic 5-stage swept-path pre-flight check and render an inline Motion Approval card. Accepts pose, target_mark+action, relative_m, joints_deg/joint_deltas_deg, gripper_pct, target_m, steps, or demoMove. Never actuates motors; call before execute_verified_motion.",
     inputSchema: {
       type: "object",
       properties: {
-        goal: {
-          type: "string",
-          description: "Short human-readable description of the motion goal (auto-filled when pose, target_m, or demoMove is provided).",
-        },
-        pose: {
-          type: "string",
-          enum: ["home", "ready", "inspect_mat", "retract"],
-          description: "Named pose shorthand (resolves from Bob named poses or preset home_m).",
-        },
-        target_m: {
-          type: "array",
-          items: { type: "number" },
-          minItems: 3,
-          maxItems: 3,
-          description: "Single-point target TCP [x, y, z] in metres.",
-        },
-        velocity_mps: {
-          type: "number",
-          default: 0.15,
-          description: "Optional speed in m/s when using target_m or pose shorthand.",
-        },
-        force_n: {
-          type: "number",
-          default: 5.0,
-          description: "Optional force cap in N when using target_m or pose shorthand.",
-        },
-        label: {
-          type: "string",
-          description: "Optional short step label when using target_m shorthand.",
-        },
-        demoMove: {
-          type: "string",
-          enum: ["safe_approach", "over_tray", "tray_collision", "workspace_breach", "home"],
-          description: "1-turn pre-flight demo move to test an ALLOW or DENY approval card.",
-        },
+        goal: { type: "string", description: "Short human-readable motion goal." },
+        pose: { type: "string", enum: ["home", "ready", "inspect_mat", "retract"], description: "Named pose shorthand." },
+        target_mark: { type: "string", description: "Scene mark label/id; builds safe hover/pick/place/inspect waypoints." },
+        action: { type: "string", enum: ["hover", "pick", "place", "inspect"], default: "hover" },
+        approach_m: { type: "number", default: 0.06, description: "Hover clearance above target_mark in metres." },
+        relative_m: { ...XYZ_PROP, description: "Relative TCP nudge [dx, dy, dz] in metres." },
+        joints_deg: { type: "object", description: "Absolute target joint angles in degrees." },
+        joint_deltas_deg: { type: "object", description: "Relative joint angle deltas in degrees." },
+        gripper_pct: { type: "number", minimum: 0, maximum: 100, description: "Gripper jaw opening % (0=closed, 100=open)." },
+        target_m: { ...XYZ_PROP, description: "Target TCP [x, y, z] in metres." },
+        velocity_mps: { type: "number", default: 0.15 },
+        force_n: { type: "number", default: 5.0 },
+        label: { type: "string" },
+        demoMove: { type: "string", enum: ["safe_approach", "over_tray", "tray_collision", "workspace_breach", "home"] },
         steps: {
           type: "array",
           minItems: 1,
@@ -3017,342 +2527,242 @@ const TOOL_DEFINITIONS = [
             properties: {
               label: { type: "string" },
               tool: { type: "string", default: "arm.move_bounded" },
-              target_m: {
-                type: "array",
-                items: { type: "number" },
-                minItems: 3,
-                maxItems: 3,
-                description: "Target TCP [x, y, z] in metres.",
-              },
+              target_m: XYZ_PROP,
               velocity_mps: { type: "number", default: 0.15 },
               force_n: { type: "number", default: 5.0 },
+              gripper_open: { type: "boolean" },
+              gripper_close: { type: "boolean" },
+              gripper_pct: { type: "number" },
+              joints_deg: { type: "object" },
             },
           },
         },
-        workspaceDir: {
-          type: "string",
-          description: "Optional robot cell workspace directory.",
-        },
+        workspaceDir: WS_PROP,
       },
       additionalProperties: true,
     },
-    _meta: {
-      ui: {
-        resourceUri: "ui://graft-robotics/motion-approval.html",
-        visibility: ["model", "app"],
-      },
-      "ui/resourceUri": "ui://graft-robotics/motion-approval.html",
-    },
+    _meta: uiMeta("ui://graft-robotics/motion-approval.html"),
   },
   {
     name: "execute_verified_motion",
-    description:
-      "Execute a previously proposed and ALLOW-verified motion plan identified by planHash. Fails closed unless humanConfirmed=true, estopVerified=true, softwareHold is clear, trust level is L1_ATOMIC or higher (L0_OBSERVE refuses actuation), and live bridge motors are armed.",
+    description: "Execute an ALLOW-verified proposal by exact planHash. Fails closed unless humanConfirmed=true, estopVerified=true, softwareHold is clear, trust >= L1_ATOMIC, and live bridge motors are armed.",
     inputSchema: {
       type: "object",
       required: ["planHash", "humanConfirmed", "estopVerified"],
       properties: {
-        planHash: {
-          type: "string",
-          description: "Exact SHA-256 planHash returned by propose_motion.",
-        },
-        humanConfirmed: {
-          type: "boolean",
-          description: "Must be true only after explicit human operator confirmation.",
-        },
-        estopVerified: {
-          type: "boolean",
-          description: "Must be true only after confirming a hardwired ISO 13850 E-stop is present and within reach.",
-        },
-        workspaceDir: {
-          type: "string",
-          description: "Optional robot cell workspace directory.",
-        },
+        planHash: { type: "string", description: "Exact SHA-256 planHash from propose_motion." },
+        humanConfirmed: { type: "boolean", description: "Explicit human operator confirmation." },
+        estopVerified: { type: "boolean", description: "Hardwired ISO 13850 E-stop confirmed within reach." },
+        workspaceDir: WS_PROP,
       },
       additionalProperties: true,
     },
   },
   {
     name: "scaffold_robot_cell",
-    description:
-      "Open the inline Cell Scaffolder card or immediately write an Ed25519-signed L0_OBSERVE robot cell (ROBOT.md v1.1, Envelope 0.2, gate.yaml, hardware_safety_boundary.json, loopback gateway scripts, trust ladder, and SHA-256 audit log).",
+    description: "Open the inline Cell Scaffolder card or immediately write and Ed25519-sign an L0_OBSERVE robot cell (ROBOT.md v1.1, Envelope 0.2, gate.yaml, safety boundary, audit log).",
     inputSchema: {
       type: "object",
       properties: {
-        preset: {
-          type: "string",
-          enum: [
-            "demo-arm", "so-arm101", "ur5e", "ur10e", "fairino-fr5", "xarm6",
-            "franka-fr3", "kinova-gen3", "fanuc-crx10", "kuka-iiwa14", "abb-gofa", "doosan-m1013", "aloha-bimanual",
-            "asimov-1", "microduck", "bittle-x", "unitree-go2", "unitree-g1", "boston-spot", "turtlebot4", "clearpath-husky",
-            "cnc-haas-vf2", "cnc-tormach-1100mx", "cnc-grbl-mill", "cnc-fanuc-robodrill",
-            "ag-isobus-tractor", "ag-orchard-rover", "ag-greenhouse-gantry",
-          ],
-          description: "Robot embodiment preset.",
-        },
-        cellName: {
-          type: "string",
-          description: "Human-readable name for the robot cell.",
-        },
-        organization: {
-          type: "string",
-          description: "Organization or lab name recorded in ROBOT.md.",
-        },
-        workspaceDir: {
-          type: "string",
-          description: "Directory where cell files will be written.",
-        },
-        writeNow: {
-          type: "boolean",
-          description: "If true, writes and Ed25519-signs all cell files immediately; if false/omitted, previews in the inline scaffolder card.",
-        },
-        optIn: {
-          type: "object",
-          description: "Optional opt-in ecosystem integrations (robotMdGateway, robotMd, rcan, rrf, rrfUrl, castorHal). All default to false.",
-        },
+        preset: { type: "string", enum: PRESET_ENUM, description: "Robot embodiment preset." },
+        cellName: { type: "string" },
+        organization: { type: "string" },
+        workspaceDir: WS_PROP,
+        writeNow: { type: "boolean", description: "Write & Ed25519-sign files immediately if true; preview card if omitted/false." },
+        mountHeightMm: { type: "number", description: "Base height above tabletop in mm (0=tabletop, >0=pedestal/chassis)." },
+        addChassisKeepOut: { type: "boolean", description: "Add protective chassis_deck keep-out under base when mountHeightMm > 0." },
+        optIn: { type: "object", description: "Optional opt-in extras (robotMdGateway, robotMd, rcan, rrf, rrfUrl, castorHal)." },
       },
       additionalProperties: true,
     },
-    _meta: {
-      ui: {
-        resourceUri: "ui://graft-robotics/cell-scaffolder.html",
-        visibility: ["model", "app"],
-      },
-      "ui/resourceUri": "ui://graft-robotics/cell-scaffolder.html",
-    },
+    _meta: uiMeta("ui://graft-robotics/cell-scaffolder.html"),
   },
   {
     name: "software_hold",
-    description:
-      "Immediately latch the software HOLD gate to block all subsequent software-dispatched motion commands and record an audit entry. Note: software HOLD claims 0 PL/SIL credit and NEVER replaces a hardwired ISO 13850 E-stop.",
+    description: "Latch the software HOLD gate to block software motion dispatch and append an audit entry. 0 PL/SIL; never replaces a hardwired ISO 13850 E-stop.",
     inputSchema: {
       type: "object",
-      properties: {
-        reason: {
-          type: "string",
-          description: "Reason for engaging software HOLD.",
-        },
-        workspaceDir: {
-          type: "string",
-          description: "Optional robot cell workspace directory.",
-        },
-      },
+      properties: { reason: { type: "string" }, workspaceDir: WS_PROP },
       additionalProperties: true,
     },
   },
   {
     name: "get_cell_status",
-    description:
-      "Read the complete Graft Robotics CellState including workspace bounds, keep-out zones, trust tier, Ed25519 charter signature verification, audit chain validity, TCP/joints, local USB/camera scan, bridge status, and recent receipts.",
+    description: "Read full CellState: bounds, keep-outs, trust tier, Ed25519 charter verification, audit chain, TCP/joints, STS3215 servo load/contact-resistance telemetry, live iPhone LiDAR participant (:8788), local devices, bridge status, and receipts.",
     inputSchema: {
       type: "object",
-      properties: {
-        workspaceDir: {
-          type: "string",
-          description: "Optional robot cell workspace directory.",
-        },
-      },
+      properties: { workspaceDir: WS_PROP },
       additionalProperties: true,
     },
   },
   {
     name: "open_charter_viewer",
-    description:
-      "Open the Graft Robotics Workbench directly on the signed ROBOT.md v1.1 Charter & Envelope 0.2 viewer for inspecting or opening .robotmd / .graftfork files.",
+    description: "Open the Workbench directly on the signed ROBOT.md v1.1 Charter & Envelope 0.2 viewer (.robotmd / .graftfork).",
     inputSchema: {
       type: "object",
-      properties: {
-        workspaceDir: { type: "string" },
-        filePath: { type: "string" },
-      },
+      properties: { workspaceDir: { type: "string" }, filePath: { type: "string" } },
       additionalProperties: true,
     },
-    _meta: {
-      ui: {
-        resourceUri: "ui://graft-robotics/workbench.html",
-        visibility: ["model", "app"],
-      },
-      "ui/resourceUri": "ui://graft-robotics/workbench.html",
+    _meta: uiMeta("ui://graft-robotics/workbench.html", {
       "com.google.antigravity/ui": {
-        entrypoints: [
-          {
-            type: "file",
-            title: "Robot-MD Charter",
-            extensions: [".robotmd", ".graftfork"],
-          },
-        ],
+        entrypoints: [{ type: "file", title: "Robot-MD Charter", extensions: [".robotmd", ".graftfork"] }],
       },
-    },
+    }),
   },
-
   {
     name: "run_compliance_check",
-    description:
-      "Run Graft Robotics offline compliance checks (summary, boundary, change_status, spoc_status, cra_hardening, verify_audit, registry_check, passport_verify, sensor_fabric, interop_lease) via robot-gate. Strictly 0 PL/SIL software records.",
+    description: "Run offline Graft compliance checks (summary, boundary, change_status, spoc_status, cra_hardening, verify_audit, registry_check, passport_verify, sensor_fabric, interop_lease). 0 PL/SIL software records.",
     inputSchema: {
       type: "object",
       properties: {
         check: {
           type: "string",
-          enum: [
-            "summary",
-            "boundary",
-            "change_status",
-            "spoc_status",
-            "cra_hardening",
-            "verify_audit",
-            "registry_check",
-            "passport_verify",
-            "sensor_fabric",
-            "interop_lease",
-          ],
+          enum: ["summary", "boundary", "change_status", "spoc_status", "cra_hardening", "verify_audit", "registry_check", "passport_verify", "sensor_fabric", "interop_lease"],
           default: "summary",
-          description: "Compliance check to run (default: summary runs all 7 core regulatory checks).",
         },
-        workspaceDir: { type: "string", description: "Optional robot cell workspace directory." },
+        workspaceDir: WS_PROP,
       },
       additionalProperties: true,
     },
   },
   {
     name: "check_annex_m_contact",
-    description:
-      "Check ISO 10218-2:2025 Annex M collaborative contact limits across all 29 human body regions for quasi-static or transient force (N) and pressure (N/cm2). Fails closed on unknown regions or prohibited transient regions (skull_forehead, face, neck_larynx). 0 PL/SIL software reference.",
+    description: "Check ISO 10218-2:2025 Annex M contact force/pressure limits across all 29 body regions (quasi-static or transient). Fails closed on unknown or prohibited transient regions. 0 PL/SIL software reference.",
     inputSchema: {
       type: "object",
       required: ["body_region", "force_n"],
       properties: {
-        body_region: {
-          type: "string",
-          enum: Object.keys(ANNEX_M_29_REGIONS),
-          description: "One of the 29 ISO 10218-2:2025 Annex M body region IDs (e.g. chest, skull_forehead, hand_palm_dominant).",
-        },
-        force_n: { type: "number", description: "Estimated or planned contact force in Newtons." },
-        pressure_n_cm2: { type: "number", description: "Optional contact pressure in N/cm2." },
-        transient: {
-          type: "boolean",
-          default: false,
-          description: "False for quasi-static clamping contact; true for transient impact contact (prohibited on skull_forehead, face, neck_larynx).",
-        },
+        body_region: { type: "string", enum: Object.keys(ANNEX_M_29_REGIONS) },
+        force_n: { type: "number" },
+        pressure_n_cm2: { type: "number" },
+        transient: { type: "boolean", default: false },
       },
       additionalProperties: true,
     },
   },
   {
     name: "export_compliance_bundle",
-    description:
-      "Export offline-verifiable Graft Robotics regulatory evidence bundles via robot-gate: eu_compliance_pack (ISO 10218:2025 & EU 2023/1230), pld_evidence (Directive EU 2024/2853 Art. 9(4) with optional trade-secret redaction), eu_shadow_report (EU AI Act 2026/1744 L0 shadow trial), digital_instructions (EU 2023/1230 Art. 10(7) EN/DE/FR), or cra_sbom (CRA 2024/2847 SBOM/OpenVEX).",
+    description: "Export offline regulatory evidence bundles via robot-gate (eu_compliance_pack, pld_evidence, eu_shadow_report, digital_instructions, cra_sbom). 0 PL/SIL software artifacts.",
     inputSchema: {
       type: "object",
       required: ["bundle"],
       properties: {
-        bundle: {
-          type: "string",
-          enum: [
-            "eu_compliance_pack",
-            "pld_evidence",
-            "eu_shadow_report",
-            "digital_instructions",
-            "cra_sbom",
-          ],
-          description: "Regulatory evidence bundle type to generate.",
-        },
-        lang: {
-          type: "string",
-          enum: ["en", "de", "fr"],
-          default: "en",
-          description: "Output language for EU compliance pack, shadow report, or Art. 10(7) digital instructions.",
-        },
-        redactSecrets: {
-          type: "boolean",
-          default: true,
-          description: "For pld_evidence: replace sensitive fields with Art. 9(4) SHA-256 redaction tombstones.",
-        },
-        workspaceDir: { type: "string", description: "Optional robot cell workspace directory." },
+        bundle: { type: "string", enum: ["eu_compliance_pack", "pld_evidence", "eu_shadow_report", "digital_instructions", "cra_sbom"] },
+        lang: { type: "string", enum: ["en", "de", "fr"], default: "en" },
+        redactSecrets: { type: "boolean", default: true },
+        workspaceDir: WS_PROP,
       },
       additionalProperties: true,
     },
   },
-
   {
     name: "workbench_say",
-    description:
-      "Post a reply into the chat panel inside the Graft Robotics Workbench. Use this when the operator wrote to you from the Workbench chat, so the answer shows up where they are looking. Optional 'marks' lists the labels of scene marks the reply refers to. Chat is information only: it never commands motion and never changes the trust tier. Every move still goes through get_cell_status, propose_motion and the gate.",
+    description: "Post a reply into the Workbench chat panel (optional 'marks' references). Information only (0 PL/SIL); never commands motion.",
     inputSchema: {
       type: "object",
       required: ["text"],
       properties: {
-        text: { type: "string", description: "The reply to show in the Workbench chat (plain text, up to 8000 characters)." },
-        marks: {
-          type: "array",
-          items: { type: "string" },
-          description: "Optional labels of scene marks this reply refers to.",
-        },
-        workspaceDir: { type: "string", description: "Optional robot cell workspace directory." },
+        text: { type: "string", description: "Reply text (up to 8000 chars)." },
+        marks: { type: "array", items: { type: "string" } },
+        workspaceDir: WS_PROP,
       },
       additionalProperties: false,
     },
-    _meta: { ui: { visibility: ["model", "app"] } },
+    _meta: MODEL_AND_APP_META,
   },
   {
     name: "get_scene_marks",
-    description:
-      "Read the scene marks the operator (or you) placed on the Workbench camera image: label, role (object, target, keep-out, tool, landmark, unknown), note, and a normalized 0..1 box or point for each. When the frame came from the OAK-D Lite, each mark also carries a depth estimate: median distance (m), valid-pixel %, centre in the camera frame (m) and approximate box size (m). Returns the marks as text plus the camera frame with the marks drawn on it as an image when one has been saved; includeDepth adds the depth colormap image. Use it to identify what the marked things are and what the operator wants done with them. Marks and depth are information only: depth is a passive-stereo estimate, marks never command motion, never change the trust tier, and a keep-out mark here is not a signed keep-out zone. Every move still goes through propose_motion and the gate.",
+    description: "Read camera scene marks (label, role, normalized 0..1 box/point, depth estimate), active iPhone LiDAR participant (:8788), optional live camera captures (wrist/overhead/side/both/all), side LiDAR 3D gap measurement, and live STS3215 servo load/contact-resistance telemetry. 0 PL/SIL information only.",
     inputSchema: {
       type: "object",
       properties: {
-        includeDepth: { type: "boolean", description: "Also return the depth visualisation (colormap, near = blue, far = red, black = no depth) for the marked frame." },
-        workspaceDir: { type: "string", description: "Optional robot cell workspace directory." },
+        includeDepth: { type: "boolean", description: "Attach OAK-D depth colormap image." },
+        captureCamera: { type: "string", enum: ["none", "wrist", "overhead", "side", "both", "all"], description: "Live camera snapshot capture mode." },
+        includeSideDepth: { type: "boolean", description: "Attach false-color iPhone LiDAR depth PNG when live." },
+        measureSideGap: {
+          type: "object",
+          description: "Metric 3D + vertical gap in mm between two normalized 0..1 side LiDAR points { a: [x1,y1], b: [x2,y2] }.",
+          properties: { a: { type: "array", items: { type: "number" } }, b: { type: "array", items: { type: "number" } } },
+        },
+        includeServos: { type: "boolean", description: "Include live read-only STS3215 servo angles, loadPct, and contact-resistance telemetry." },
+        workspaceDir: WS_PROP,
       },
       additionalProperties: false,
     },
-    _meta: { ui: { visibility: ["model", "app"] } },
+    _meta: MODEL_AND_APP_META,
   },
   {
     name: "annotate_scene",
-    description:
-      "Add or update a scene mark on the Workbench camera image so the operator sees what you identified (world building in both directions). Coordinates are normalized 0..1 image coordinates, x to the right and y down; a box needs w and h. Pass 'id' to update an existing mark; a mark you added before with the same label is updated in place. When the marked frame came from the OAK-D Lite, the mark is measured against that frame's depth (passive-stereo estimate, information only). The mark shows up on the camera card on the Workbench's next poll. Marks are information only: they never command motion, never change the trust tier, and never edit the signed envelope. Every move still goes through propose_motion and the gate.",
+    description: "Add or update a scene mark (normalized 0..1 box or point) on the Workbench camera image; auto-measures OAK-D or iPhone LiDAR depth when applicable. 0 PL/SIL information only.",
     inputSchema: {
       type: "object",
       required: ["label", "role", "kind", "x", "y"],
       properties: {
-        label: { type: "string", description: "Short name of the thing, e.g. 'red cup'." },
-        role: {
-          type: "string",
-          enum: ["object", "target", "keep-out", "tool", "landmark", "unknown"],
-          description: "What the thing is for in this cell.",
-        },
-        kind: { type: "string", enum: ["box", "point"], description: "Box (x, y, w, h) or point (x, y)." },
-        x: { type: "number", minimum: 0, maximum: 1, description: "Left edge (box) or point x, 0..1 of image width." },
-        y: { type: "number", minimum: 0, maximum: 1, description: "Top edge (box) or point y, 0..1 of image height." },
-        w: { type: "number", minimum: 0, maximum: 1, description: "Box width, 0..1 of image width." },
-        h: { type: "number", minimum: 0, maximum: 1, description: "Box height, 0..1 of image height." },
-        note: { type: "string", description: "Optional note, e.g. 'pick this up' or 'fragile, don't touch'." },
-        id: { type: "string", description: "Optional id of an existing mark to update." },
-        workspaceDir: { type: "string", description: "Optional robot cell workspace directory." },
+        label: { type: "string" },
+        role: { type: "string", enum: ["object", "target", "keep-out", "tool", "landmark", "unknown"] },
+        kind: { type: "string", enum: ["box", "point"] },
+        x: { type: "number", minimum: 0, maximum: 1 },
+        y: { type: "number", minimum: 0, maximum: 1 },
+        w: { type: "number", minimum: 0, maximum: 1 },
+        h: { type: "number", minimum: 0, maximum: 1 },
+        note: { type: "string" },
+        id: { type: "string" },
+        workspaceDir: WS_PROP,
       },
       additionalProperties: false,
     },
-    _meta: { ui: { visibility: ["model", "app"] } },
+    _meta: MODEL_AND_APP_META,
   },
-
-  /* --- 17 App-Only Tools (_meta.ui.visibility: ["app"]) --- */
   {
-    name: "app_get_state",
-    description: "App-only: retrieve current CellState (optionally switching uninitialized demo preset).",
+    name: "watch_space",
+    description: "Configure or tick Watch Space (Bounded Intuition) under a Standing Order: deterministic 3D jaw/container fit, semantic blocklists, active OAK-D + iPhone LiDAR participant metadata, optional loopback Ollama VLM, and 5-stage Envelope 0.2 gate. Starts in shadow_l0 (0 torque). 0 PL/SIL; never energizes motors directly.",
     inputSchema: {
       type: "object",
       properties: {
-        workspaceDir: { type: "string" },
-        preset: { type: "string" },
+        action: { type: "string", enum: ["status", "configure", "tick", "simulate"] },
+        enabled: { type: "boolean" },
+        mode: { type: "string", enum: ["shadow_l0", "assist_l1", "autonomous_l3"] },
+        goal: { type: "string" },
+        targetContainer: {
+          type: "object",
+          properties: {
+            label: { type: "string" },
+            interiorMm: { type: "array", items: { type: "number" } },
+            clearanceMarginMm: { type: "number" },
+            xyz_m: { type: "array", items: { type: "number" } },
+          },
+          additionalProperties: true,
+        },
+        gripperMaxWidthMm: { type: "number" },
+        allowedClasses: { type: "array", items: { type: "string" } },
+        blockedClasses: { type: "array", items: { type: "string" } },
+        settleTimeS: { type: "number" },
+        maxVelocityMps: { type: "number" },
+        maxForceN: { type: "number" },
+        useLocalVlm: { type: "boolean" },
+        localVlmModel: { type: "string" },
+        leaseExpiresAt: { type: "string" },
+        scenario: { type: "string", enum: ["fitting_brick", "oversized_box", "blocked_mug", "hand_intrusion", "clear"] },
+        observedObjects: { type: "array", items: { type: "object", additionalProperties: true } },
+        useLiveCamera: { type: "boolean" },
+        cameraSource: { type: "string", enum: ["overhead", "wrist", "side"], description: "Live camera source ('overhead' OAK-D, 'wrist' USB, or 'side' iPhone LiDAR)." },
+        workspaceDir: WS_PROP,
       },
-      additionalProperties: true,
+      additionalProperties: false,
     },
+    _meta: MODEL_AND_APP_META,
+  },
+
+  /* --- 19 App-Only Tools (_meta.ui.visibility: ["app"]) --- */
+  {
+    name: "app_get_state",
+    description: "App-only: retrieve current CellState (with optional demo preset switch).",
+    inputSchema: { type: "object", properties: { workspaceDir: { type: "string" }, preset: { type: "string" } }, additionalProperties: true },
     _meta: APP_ONLY_META,
   },
   {
     name: "app_probe_hardware",
-    description: "App-only: probe local serial buses, V4L2 cameras, cell bridge (:8785), enforcement gateway (:8080), LAN/Tailscale/SSH hosts, persist Workbench context/camera calibration, or run read-only L0 live hardware check.",
+    description: "App-only: probe local devices, :8785/:8080/:8787/:8788 services, LAN/SSH hosts, persist Workbench context/calibration, or run read-only L0 live hardware check.",
     inputSchema: {
       type: "object",
       properties: {
@@ -3360,26 +2770,11 @@ const TOOL_DEFINITIONS = [
         includeNetwork: { type: "boolean" },
         probeSshHost: { type: "string" },
         openSshHost: { type: "string" },
-        saveContext: {
-          type: "object",
-          description: "Persist shared Workbench context (posedJoints, teachWaypoints, lastSshProbes, etc.) to .robot-gate/workbench_context.json.",
-        },
-        cameraCalibration: {
-          type: "object",
-          description: "Persist 4-corner overhead camera calibration transform/points to .robot-gate/camera_cal.json (pass { reset: true } to clear).",
-        },
-        runLiveCheck: {
-          type: "boolean",
-          description: "Run read-only L0_OBSERVE live hardware verification (robot-gate check --live; auto-snapshots only if no baseline exists) without energizing motors.",
-        },
-        rebaseline: {
-          type: "boolean",
-          description: "With runLiveCheck=true: explicit operator-approved read-only L0_OBSERVE baseline re-snapshot (robot-gate snapshot --live) after visually confirming the physical arm's current pose, followed by robot-gate check --live.",
-        },
-        optIn: {
-          type: "object",
-          description: "Optional opt-in provisioning extras (robotMdGateway, robotMd, rcan, rrf, rrfUrl, castorHal). All default to false.",
-        },
+        saveContext: { type: "object" },
+        cameraCalibration: { type: "object" },
+        runLiveCheck: { type: "boolean" },
+        rebaseline: { type: "boolean" },
+        optIn: { type: "object" },
       },
       additionalProperties: true,
     },
@@ -3387,7 +2782,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_scaffold_cell",
-    description: "App-only: scaffold and Ed25519-sign a complete L0_OBSERVE robot cell workspace on disk.",
+    description: "App-only: scaffold and Ed25519-sign an L0_OBSERVE robot cell workspace on disk.",
     inputSchema: {
       type: "object",
       properties: {
@@ -3395,10 +2790,9 @@ const TOOL_DEFINITIONS = [
         preset: { type: "string" },
         cellName: { type: "string" },
         organization: { type: "string" },
-        optIn: {
-          type: "object",
-          description: "Optional opt-in ecosystem integrations (robotMdGateway, robotMd, rcan, rrf, rrfUrl, castorHal). All default to false.",
-        },
+        mountHeightMm: { type: "number" },
+        addChassisKeepOut: { type: "boolean" },
+        optIn: { type: "object" },
       },
       additionalProperties: true,
     },
@@ -3406,17 +2800,21 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_preview_motion",
-    description: "App-only: run 5-stage deterministic swept-path pre-flight preview (single target or multi-step steps array) without actuating motors.",
+    description: "App-only: run 5-stage deterministic swept-path pre-flight preview without actuating motors.",
     inputSchema: {
       type: "object",
       properties: {
         goal: { type: "string" },
         pose: { type: "string" },
+        target_mark: { type: "string" },
+        action: { type: "string", enum: ["hover", "pick", "place", "inspect"] },
+        approach_m: { type: "number" },
+        relative_m: XYZ_PROP,
+        joints_deg: { type: "object" },
+        joint_deltas_deg: { type: "object" },
+        gripper_pct: { type: "number" },
         demoMove: { type: "string" },
-        steps: {
-          type: "array",
-          description: "Ordered multi-step waypoints ([{ target_m, label, velocity_mps?, force_n? }]) verified sequentially in one call.",
-        },
+        steps: { type: "array" },
         start: { type: "array" },
         startTcp_m: { type: "array" },
         target: { type: "array" },
@@ -3433,7 +2831,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_execute_motion",
-    description: "App-only: execute verified motion plan (or L0 dry-run simulation when dry_run=true).",
+    description: "App-only: execute verified motion plan (or L0 dry-run when dry_run=true).",
     inputSchema: {
       type: "object",
       properties: {
@@ -3451,19 +2849,13 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_run_demo_sequence",
-    description: "App-only: run the exact 6-move demo-arm sequence (4 ALLOW + 2 DENY) and emit receipts.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        workspaceDir: { type: "string" },
-      },
-      additionalProperties: true,
-    },
+    description: "App-only: run the 6-move demo-arm sequence (4 ALLOW + 2 DENY) and emit receipts.",
+    inputSchema: { type: "object", properties: { workspaceDir: { type: "string" } }, additionalProperties: true },
     _meta: APP_ONLY_META,
   },
   {
     name: "app_update_bounds",
-    description: "App-only: update workspace and keep-out boxes, compute Tighten vs Widen diff, Ed25519 re-sign, and auto-demote to L0_OBSERVE on widen.",
+    description: "App-only: update workspace/keep-out boxes, compute Tighten vs Widen diff, Ed25519 re-sign, and auto-demote to L0_OBSERVE on widen.",
     inputSchema: {
       type: "object",
       properties: {
@@ -3487,14 +2879,8 @@ const TOOL_DEFINITIONS = [
         workspaceDir: { type: "string" },
         level: {
           oneOf: [
-            {
-              type: "string",
-              enum: ["L0_OBSERVE", "L1_ATOMIC", "L1_ATOMIC_ASSIST", "L2_SUPERVISED", "L2_SKILL", "L3_FROZEN"],
-            },
-            {
-              type: "integer",
-              enum: [0, 1, 2, 3],
-            },
+            { type: "string", enum: ["L0_OBSERVE", "L1_ATOMIC", "L1_ATOMIC_ASSIST", "L2_SUPERVISED", "L2_SKILL", "L3_FROZEN"] },
+            { type: "integer", enum: [0, 1, 2, 3] },
           ],
         },
         humanConfirmed: { type: "boolean" },
@@ -3510,14 +2896,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "app_software_hold",
     description: "App-only: engage software HOLD latch (0 PL/SIL).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        workspaceDir: { type: "string" },
-        reason: { type: "string" },
-      },
-      additionalProperties: true,
-    },
+    inputSchema: { type: "object", properties: { workspaceDir: { type: "string" }, reason: { type: "string" } }, additionalProperties: true },
     _meta: APP_ONLY_META,
   },
   {
@@ -3525,35 +2904,21 @@ const TOOL_DEFINITIONS = [
     description: "App-only: clear software HOLD latch (requires humanConfirmed + estopVerified).",
     inputSchema: {
       type: "object",
-      properties: {
-        workspaceDir: { type: "string" },
-        humanConfirmed: { type: "boolean" },
-        estopVerified: { type: "boolean" },
-        reason: { type: "string" },
-      },
+      properties: { workspaceDir: { type: "string" }, humanConfirmed: { type: "boolean" }, estopVerified: { type: "boolean" }, reason: { type: "string" } },
       additionalProperties: true,
     },
     _meta: APP_ONLY_META,
   },
   {
     name: "app_get_camera_frame",
-    description: "App-only: fetch the latest camera frame. source 'auto' (default) uses the OAK-D Lite depth sidecar (GRAFT_DEPTH_URL, :8787) when its /health answers within 500 ms and returns colour plus a depth visualisation and a snapshot id; otherwise the USB webcam via robot-gate (:8785) or a selected /dev/videoN device; otherwise an inline offline fallback SVG data URI. Reports which source was used and lists availableCameras.",
+    description: "App-only: fetch local camera snapshot (auto, oakd, overhead :8787, wrist/usb :8785, or side iPhone LiDAR :8788) as CSP-safe base64 data URI with availableCameras and iphoneParticipant.",
     inputSchema: {
       type: "object",
       properties: {
-        source: {
-          type: "string",
-          enum: ["auto", "oakd", "usb"],
-          description: "auto (default): OAK-D Lite if its sidecar is healthy, else the USB webcam. oakd or usb force one.",
-        },
-        device: {
-          type: "string",
-          description: "Optional specific V4L2 camera device path (e.g. /dev/video0) when source is 'usb'.",
-        },
-        detect: {
-          type: "boolean",
-          description: "When true (default for OAK-D), include 3D depth and colour object detections plus scene telemetry (information only; 0 PL/SIL).",
-        },
+        source: { type: "string", enum: ["auto", "oakd", "usb", "wrist", "overhead", "side"] },
+        device: { type: "string" },
+        detect: { type: "boolean" },
+        workspaceDir: WS_PROP,
       },
       additionalProperties: false,
     },
@@ -3561,36 +2926,17 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_bob_move_pose",
-    description: "App-only: evaluate swept path and move Bob to a named pose (home, ready, inspect_mat, retract) in sim or live hardware mode.",
+    description: "App-only: evaluate swept path and move Bob to a named pose (home, ready, inspect_mat, retract) in sim or live mode.",
     inputSchema: {
       type: "object",
       required: ["pose"],
       properties: {
-        pose: {
-          type: "string",
-          enum: ["home", "ready", "inspect_mat", "retract"],
-          description: "Target Bob named pose.",
-        },
-        liveHardware: {
-          type: "boolean",
-          description: "If true, dispatch live hardware actuation to :8785 (requires L1+ and estopVerified=true).",
-        },
-        estopVerified: {
-          type: "boolean",
-          description: "Must be true when liveHardware=true to confirm hardwired ISO 13850 E-stop.",
-        },
-        speedPct: {
-          type: "number",
-          description: "Speed percentage (1-100).",
-        },
-        gripperPct: {
-          type: "number",
-          description: "Gripper opening percentage (0-100).",
-        },
-        workspaceDir: {
-          type: "string",
-          description: "Optional robot cell workspace directory.",
-        },
+        pose: { type: "string", enum: ["home", "ready", "inspect_mat", "retract"] },
+        liveHardware: { type: "boolean" },
+        estopVerified: { type: "boolean" },
+        speedPct: { type: "number" },
+        gripperPct: { type: "number" },
+        workspaceDir: WS_PROP,
       },
       additionalProperties: false,
     },
@@ -3598,31 +2944,15 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_command_gripper",
-    description: "App-only: command Bob's STS3215 gripper (set, open, close) in simulation or live hardware mode.",
+    description: "App-only: command STS3215 gripper (set, open, close) in sim or live hardware mode.",
     inputSchema: {
       type: "object",
       properties: {
-        action: {
-          type: "string",
-          enum: ["set", "open", "close"],
-          description: "Gripper command action.",
-        },
-        positionPct: {
-          type: "number",
-          description: "Target gripper opening percentage [0..100] when action is set.",
-        },
-        liveHardware: {
-          type: "boolean",
-          description: "If true, dispatch live gripper command to :8785 (requires L1+ and estopVerified=true).",
-        },
-        estopVerified: {
-          type: "boolean",
-          description: "Must be true when liveHardware=true to confirm hardwired ISO 13850 E-stop.",
-        },
-        workspaceDir: {
-          type: "string",
-          description: "Optional robot cell workspace directory.",
-        },
+        action: { type: "string", enum: ["set", "open", "close"] },
+        positionPct: { type: "number" },
+        liveHardware: { type: "boolean" },
+        estopVerified: { type: "boolean" },
+        workspaceDir: WS_PROP,
       },
       additionalProperties: false,
     },
@@ -3630,23 +2960,20 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_arm_hardware",
-    description: "App-only: arm or disarm hardware actuators via robot-gate (:8785). Arming requires L1+, estopVerified=true, and clear softwareHold.",
+    description: "App-only: switch bench between SIM (disarmed) and LIVE (armed via :8785) with L1+ promotion, 4-stage live receipt check, and ISO 13850 E-stop confirmation.",
     inputSchema: {
       type: "object",
       required: ["armed"],
       properties: {
-        armed: {
-          type: "boolean",
-          description: "True to arm hardware actuators, false to disarm.",
-        },
-        estopVerified: {
-          type: "boolean",
-          description: "Must be true when armed=true to confirm hardwired ISO 13850 E-stop.",
-        },
-        workspaceDir: {
-          type: "string",
-          description: "Optional robot cell workspace directory.",
-        },
+        armed: { type: "boolean" },
+        estopVerified: { type: "boolean" },
+        autoCheck: { type: "boolean" },
+        rebaseline: { type: "boolean" },
+        promoteToL1: { type: "boolean" },
+        humanConfirmed: { type: "boolean" },
+        workspaceClear: { type: "boolean" },
+        leaseMinutes: { type: "number", minimum: 1, maximum: 240 },
+        workspaceDir: WS_PROP,
       },
       additionalProperties: false,
     },
@@ -3654,15 +2981,11 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_run_compliance",
-    description: "App-only: run compliance summary, single regulatory check, ISO 10218-2:2025 Annex M 29-region contact check, or export regulatory bundle from the Workbench UI.",
+    description: "App-only: run compliance summary, single check, Annex M contact check, or evidence bundle export.",
     inputSchema: {
       type: "object",
       properties: {
-        action: {
-          type: "string",
-          enum: ["summary", "check", "annex_m", "export"],
-          description: "Compliance action to execute.",
-        },
+        action: { type: "string", enum: ["summary", "check", "annex_m", "export"] },
         check: { type: "string" },
         bundle: { type: "string" },
         lang: { type: "string" },
@@ -3679,15 +3002,15 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_chat",
-    description: "App-only: append an operator message, list messages after a cursor, or dispatch to the loaded LLM / Antigravity ConversationService / local :8785 planner when opened outside a conversation. Information only; never commands motion.",
+    description: "App-only: append, list, or dispatch Workbench chat messages. Information only (0 PL/SIL).",
     inputSchema: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["append", "list", "dispatch"], description: "append an operator message, list messages, or dispatch to the loaded LLM." },
-        text: { type: "string", description: "Message text for append or dispatch." },
-        prompt: { type: "string", description: "Optional enriched prompt (with scene marks & context) for dispatch." },
-        since: { type: "number", description: "For list: return messages with id greater than this cursor." },
-        workspaceDir: { type: "string", description: "Optional robot cell workspace directory." },
+        action: { type: "string", enum: ["append", "list", "dispatch"] },
+        text: { type: "string" },
+        prompt: { type: "string" },
+        since: { type: "number" },
+        workspaceDir: WS_PROP,
       },
       additionalProperties: false,
     },
@@ -3695,21 +3018,58 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_scene_marks",
-    description: "App-only: list, save, delete or clear operator scene marks on the camera image, store the frozen frame and the marked composite as JPEG, and pin an OAK-D depth snapshot at freeze time so marks are measured against the frozen frame. Information only; never commands motion.",
+    description: "App-only: list, save, delete, clear, pin OAK-D snapshot, or measure_side_gap on iPhone LiDAR side frames. 0 PL/SIL information only.",
     inputSchema: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["list", "save", "delete", "clear", "pin"], description: "Operation to run. pin keeps an OAK-D depth snapshot (snapshot) for later measuring." },
-        snapshot: { type: "string", description: "OAK-D depth snapshot id of the frame (from app_get_camera_frame); for pin, or with frameDataUri on save." },
-        frameSource: { type: "string", enum: ["oakd-lite", "usb-webcam"], description: "Which camera frameDataUri came from." },
-        mark: { type: "object", description: "For save: the mark to add or update (id optional)." },
-        id: { type: "string", description: "For delete: mark id." },
-        frameDataUri: { type: "string", description: "Optional JPEG data URI of the frozen frame." },
-        markedDataUri: { type: "string", description: "Optional JPEG data URI of the frame with marks drawn." },
-        markedRevision: { type: "number", description: "Optional scene marks revision that markedDataUri was rendered from." },
-        frameCapturedAt: { type: "string", description: "Optional ISO time the frame was captured." },
-        device: { type: "string", description: "Optional camera device the frame came from." },
-        workspaceDir: { type: "string", description: "Optional robot cell workspace directory." },
+        action: { type: "string", enum: ["list", "save", "delete", "clear", "pin", "measure_side_gap"] },
+        snapshot: { type: "string" },
+        frameSource: { type: "string", enum: ["oakd-lite", "usb-webcam", "iphone-lidar", "iphone-rgb"] },
+        mark: { type: "object" },
+        id: { type: "string" },
+        a: { type: "array", items: { type: "number" } },
+        b: { type: "array", items: { type: "number" } },
+        frameDataUri: { type: "string" },
+        markedDataUri: { type: "string" },
+        markedRevision: { type: "number" },
+        frameCapturedAt: { type: "string" },
+        device: { type: "string" },
+        workspaceDir: WS_PROP,
+      },
+      additionalProperties: false,
+    },
+    _meta: WORKBENCH_APP_ONLY_META,
+  },
+  {
+    name: "app_preview_joints",
+    description: "App-only: deterministic 3D FK/IK + 5-stage Envelope 0.2 clearance and joint-limit preview (never actuates hardware).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        joints_deg: { type: "object" },
+        joint_deltas_deg: { type: "object" },
+        target_m: XYZ_PROP,
+        gripper_pct: { type: "number", minimum: 0, maximum: 100 },
+        preferredPitchDeg: { type: "number" },
+        velocity_mps: { type: "number" },
+        force_n: { type: "number" },
+        goal: { type: "string" },
+        live_propose: { type: "boolean" },
+        workspaceDir: WS_PROP,
+      },
+      additionalProperties: false,
+    },
+    _meta: WORKBENCH_APP_ONLY_META,
+  },
+  {
+    name: "app_export_sim_handoff",
+    description: "App-only: export Real-to-Sim handoff JSON (.robot-gate/sim_handoff.json) for MuJoCo Studio rehearsal (0 PL/SIL).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceDir: WS_PROP,
+        includeSceneMarks: { type: "boolean", default: true },
+        targetWorkspace: { type: "string" },
       },
       additionalProperties: false,
     },
@@ -3717,15 +3077,8 @@ const TOOL_DEFINITIONS = [
   },
 ];
 
-/** MCP protocol versions this server speaks, newest first. */
 const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze(["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]);
 
-/*
- * MCP tool annotations (spec 2025-03-26+): a title plus behaviour hints for every tool.
- * readOnlyHint: changes nothing. destructiveHint: can move hardware, loosen limits or
- * re-enable motion. openWorldHint: reaches past this machine (a robot arm, the LAN).
- * Hints guide the client's confirmation UI; they never replace the server's own checks.
- */
 const RO = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const RO_BRIDGE = { ...RO, openWorldHint: true };
 const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
@@ -3734,6 +3087,7 @@ const HOLD = { readOnlyHint: false, destructiveHint: false, idempotentHint: true
 const LIMITS = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
 const LIMITS_BRIDGE = { ...LIMITS, openWorldHint: true };
 const MOTION = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
+
 const TOOL_ANNOTATIONS = Object.freeze({
   open_workbench: { title: "Open the Workbench", ...RO_BRIDGE },
   propose_motion: { title: "Check a proposed move", ...WRITE },
@@ -3763,9 +3117,13 @@ const TOOL_ANNOTATIONS = Object.freeze({
   workbench_say: { title: "Reply in the Workbench chat", ...WRITE },
   get_scene_marks: { title: "Read camera scene marks", ...RO },
   annotate_scene: { title: "Mark something on the camera image", ...WRITE },
+  watch_space: { title: "Monitor space and evaluate standing orders", ...WRITE },
   app_chat: { title: "Workbench chat log", ...WRITE },
   app_scene_marks: { title: "Edit camera scene marks", ...WRITE },
+  app_preview_joints: { title: "Preview joint angles and clearances", ...RO },
+  app_export_sim_handoff: { title: "Export Real-to-Sim handoff JSON", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 });
+
 for (const tool of TOOL_DEFINITIONS) {
   const annotations = TOOL_ANNOTATIONS[tool.name];
   if (!annotations) throw new Error(`workbench-mcp: tool ${tool.name} has no annotations`);
@@ -3773,62 +3131,135 @@ for (const tool of TOOL_DEFINITIONS) {
   tool.annotations = { ...annotations };
 }
 for (const name of Object.keys(TOOL_ANNOTATIONS)) {
-  if (!TOOL_DEFINITIONS.some((tool) => tool.name === name)) {
-    throw new Error(`workbench-mcp: annotations for unknown tool ${name}`);
-  }
+  if (!TOOL_DEFINITIONS.some((tool) => tool.name === name)) throw new Error(`workbench-mcp: annotations for unknown tool ${name}`);
 }
 
 /* -------------------------------------------------------------------------- */
 /*  Shared Tool Logic Implementations                                         */
 /* -------------------------------------------------------------------------- */
 
-function normalizeTabName(tab) {
-  if (!tab || typeof tab !== "string") return "cell";
-  const t = tab.trim().toLowerCase();
-  const map = {
-    cell: "cell",
-    overview: "cell",
-    motion: "cell",
-    trust: "cell",
-    estop: "cell",
-    status: "cell",
-    bounds: "bounds",
-    envelope: "bounds",
-    keepouts: "bounds",
-    zones: "bounds",
-    obstacles: "bounds",
-    charter: "charter",
-    receipts: "receipts",
-    audit: "receipts",
-    logs: "receipts",
-    history: "receipts",
-    bench: "bench",
-    hardware: "bench",
-    camera: "bench",
-    servos: "bench",
-    probe: "bench",
-  };
-  return map[t] || "cell";
-}
-
-const DEMO_MOVE_INDEX_BY_KEY = Object.freeze({
-  safe_approach: 0,
-  over_tray: 1,
-  tray_collision: 2,
-  workspace_breach: 4,
-  home: 5,
+const TAB_ALIASES = Object.freeze({
+  cell: "cell", overview: "cell", motion: "cell", trust: "cell", estop: "cell", status: "cell",
+  bounds: "bounds", envelope: "bounds", keepouts: "bounds", zones: "bounds", obstacles: "bounds",
+  charter: "charter",
+  receipts: "receipts", audit: "receipts", logs: "receipts", history: "receipts",
+  bench: "bench", hardware: "bench", camera: "bench", servos: "bench", probe: "bench",
 });
+const normalizeTabName = (tab) => (typeof tab === "string" ? TAB_ALIASES[tab.trim().toLowerCase()] || "cell" : "cell");
+
+const DEMO_MOVE_INDEX_BY_KEY = Object.freeze({ safe_approach: 0, over_tray: 1, tray_collision: 2, workspace_breach: 4, home: 5 });
 
 function formatWorkspaceBoundsHint(state) {
   const ws = state?.envelope?.workspace;
-  if (!ws || !Array.isArray(ws.min_m) || !Array.isArray(ws.max_m)) return "unknown";
-  return `X [${ws.min_m[0]}..${ws.max_m[0]}] m, Y [${ws.min_m[1]}..${ws.max_m[1]}] m, Z [${ws.min_m[2]}..${ws.max_m[2]}] m`;
+  return ws && Array.isArray(ws.min_m) && Array.isArray(ws.max_m)
+    ? `X [${ws.min_m[0]}..${ws.max_m[0]}] m, Y [${ws.min_m[1]}..${ws.max_m[1]}] m, Z [${ws.min_m[2]}..${ws.max_m[2]}] m`
+    : "unknown";
 }
 
-function resolveMotionPlanInput(args, state) {
+function applyJointLimitCheckToProposal(proposal, armLinks3D) {
+  if (!proposal || !armLinks3D || armLinks3D.allWithinSafeLimits !== false) return proposal;
+  const violated = Array.isArray(armLinks3D.violatedJoints) ? armLinks3D.violatedJoints : [];
+  const hr = armLinks3D.jointHeadroom || {};
+  const detail = `Physical joint safe limit exceeded: ${violated.map((jn) => (hr[jn] ? `${jn}=${hr[jn].deg} deg (safe [${hr[jn].min}..${hr[jn].max}] deg)` : jn)).join(", ")}`;
+  const stages = (proposal.stages || []).map((st) =>
+    st.id !== "limits"
+      ? st
+      : { ...st, passed: false, status: "FAIL", code: st.code && st.code !== "OK" ? st.code : "JOINT_LIMIT_VIOLATION", detail: st.passed ? detail : `${st.detail}; ${detail}` },
+  );
+  const denyCodes = Array.from(new Set([...(proposal.denyCodes || []), "JOINT_LIMIT_VIOLATION"]));
+  return { ...proposal, approved: false, denyCodes, stages, receiptPreview: { ...(proposal.receiptPreview || {}), verdict: "DENY", denyCodes } };
+}
+
+const normalizeMarkKey = (str) => String(str || "").trim().toLowerCase().replace(/[\s_-]+/g, "_");
+
+function findSceneMarkByQuery(marks, query) {
+  const list = Array.isArray(marks) ? marks : [];
+  const qRaw = String(query || "").trim().toLowerCase();
+  if (!qRaw || !list.length) return null;
+  const qNorm = normalizeMarkKey(qRaw);
+  const exact = list.find((m) => String(m.id || "").toLowerCase() === qRaw || String(m.label || "").trim().toLowerCase() === qRaw);
+  if (exact) return exact;
+  const normHit = list.find((m) => normalizeMarkKey(m.label) === qNorm);
+  if (normHit) return normHit;
+  const partial = list.filter((m) => normalizeMarkKey(m.label).includes(qNorm));
+  return partial.length === 1 ? partial[0] : null;
+}
+
+function resolveSceneMarkTargetM(mark, state) {
+  const ws = state?.envelope?.workspace || { min_m: [-0.2, -0.2, 0.0], max_m: [0.3, 0.2, 0.25] };
+  const wsMin = ws.min_m || ws.min || [-0.2, -0.2, 0.0];
+  const wsMax = ws.max_m || ws.max || [0.3, 0.2, 0.25];
+  const clampAxis = (v, lo, hi, margin) => {
+    const safeLo = Math.min(hi, lo + margin);
+    return round4(Math.max(safeLo, Math.min(Math.max(safeLo, hi - margin), v)));
+  };
+
+  const explicit = mark?.world_xyz_m || mark?.xyz_m || mark?.target_m;
+  if (Array.isArray(explicit) && explicit.length === 3 && explicit.every((n) => Number.isFinite(Number(n)))) {
+    return { xyz_m: explicit.map((n) => round4(Number(n))), method: "mark_world_xyz", estimated: false };
+  }
+
+  const cx = mark.kind === "box" ? Number(mark.x) + Number(mark.w || 0) * 0.5 : Number(mark.x);
+  const cy = mark.kind === "box" ? Number(mark.y) + Number(mark.h || 0) * 0.5 : Number(mark.y);
+  const calSurfaceZ = state?.roboticsEcosystem?.workspaceCalibration?.surfaceZ;
+  const defaultSurfaceZ = Number.isFinite(Number(calSurfaceZ)) ? Number(calSurfaceZ) + 0.025 : Math.max(Number(wsMin[2]) + 0.035, 0.04);
+  const mz = clampAxis(defaultSurfaceZ, Number(wsMin[2]), Number(wsMax[2]), 0.02);
+
+  const spanX = Math.max(0.05, Number(wsMax[0]) - Number(wsMin[0]));
+  const spanY = Math.max(0.05, Number(wsMax[1]) - Number(wsMin[1]));
+  const xLow = Number(wsMin[0]) < 0 && Number(wsMax[0]) > 0.2 ? Math.max(Number(wsMin[0]) + spanX * 0.15, 0.06) : Number(wsMin[0]) + spanX * 0.15;
+  const xHigh = Math.max(xLow + 0.02, Number(wsMax[0]) - spanX * 0.12);
+  const yLow = Number(wsMin[1]) + spanY * 0.15;
+  const yHigh = Number(wsMax[1]) - spanY * 0.15;
+
+  return {
+    xyz_m: [
+      round4(xLow + (1 - Math.max(0, Math.min(1, cy))) * (xHigh - xLow)),
+      round4(yHigh - Math.max(0, Math.min(1, cx)) * (yHigh - yLow)),
+      mz,
+    ],
+    method:
+      mark?.depth?.median_m !== undefined && mark?.depth?.median_m !== null
+        ? "depth_assisted_table_projection"
+        : Number.isFinite(Number(calSurfaceZ))
+          ? "calibrated_table_projection"
+          : "workspace_table_projection",
+    estimated: true,
+  };
+}
+
+function applyJointEdits(baseJoints, startGripperPct, args, errPrefix = "") {
+  const mergedJoints = { ...baseJoints };
+  let targetGripperPct = startGripperPct;
+  const hasExplicitGrip = args?.gripper_pct !== undefined && args?.gripper_pct !== null && Number.isFinite(Number(args.gripper_pct));
+  if (hasExplicitGrip) targetGripperPct = clampPct(args.gripper_pct, targetGripperPct);
+
+  const applyMap = (obj, label, additive) => {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+    for (const [jk, jv] of Object.entries(obj)) {
+      const n = Number(jv);
+      if (!Number.isFinite(n)) return `${errPrefix}${label}.${jk} must be a finite number.`;
+      if (jk === "gripper") {
+        if (!hasExplicitGrip) targetGripperPct = clampPct(additive ? targetGripperPct + n : n, targetGripperPct);
+      } else {
+        mergedJoints[jk] = Number((additive ? Number(mergedJoints[jk] ?? 0) + n : n).toFixed(2));
+      }
+    }
+    return null;
+  };
+
+  const err1 = applyMap(args?.joints_deg, "joints_deg", false);
+  if (err1) return { error: err1 };
+  const err2 = applyMap(args?.joint_deltas_deg, "joint_deltas_deg", true);
+  if (err2) return { error: err2 };
+  return { mergedJoints, targetGripperPct };
+}
+
+function resolveMotionPlanInput(args, state, workspaceDir = null) {
+  const velDefault = Math.min(0.15, Number(state.limits?.maxVelocityMps || 0.3));
+  const forceDefault = Math.min(5.0, Number(state.limits?.maxForceN || 10.0));
+
   if (Array.isArray(args?.steps) && args.steps.length > 0) {
-    const velDefault = Math.min(0.15, Number(state.limits?.maxVelocityMps || 0.3));
-    const forceDefault = Math.min(5.0, Number(state.limits?.maxForceN || 10.0));
     const normalizedInputSteps = args.steps.map((s, idx) => {
       const rawTarget = s?.target_m || s?.target || s?.tcp_m || s?.xyz_m;
       return {
@@ -3841,6 +3272,7 @@ function resolveMotionPlanInput(args, state) {
       };
     });
     return {
+      motionKind: "steps",
       steps: normalizedInputSteps,
       goal:
         args?.goal ||
@@ -3854,22 +3286,136 @@ function resolveMotionPlanInput(args, state) {
   if (typeof rawDemoMove === "string" && rawDemoMove.trim()) {
     const key = rawDemoMove.trim().toLowerCase();
     if (!(key in DEMO_MOVE_INDEX_BY_KEY)) {
-      return {
-        code: "INVALID_DEMO_MOVE",
-        error: `Unknown demoMove '${rawDemoMove}'. Choose one of: ${Object.keys(DEMO_MOVE_INDEX_BY_KEY).join(", ")}.`,
-      };
+      return { code: "INVALID_DEMO_MOVE", error: `Unknown demoMove '${rawDemoMove}'. Choose one of: ${Object.keys(DEMO_MOVE_INDEX_BY_KEY).join(", ")}.` };
     }
     const presetObj = getPreset(state.preset);
-    const demoMoves = buildDemoMovesForEnvelope({
-      presetId: state.preset,
-      envelope: state.envelope,
-      limits: state.limits,
-      home_m: presetObj.home_m,
-    });
+    const demoMoves = buildDemoMovesForEnvelope({ presetId: state.preset, envelope: state.envelope, limits: state.limits, home_m: presetObj.home_m });
     const picked = demoMoves[DEMO_MOVE_INDEX_BY_KEY[key]] || demoMoves[0];
+    return { motionKind: "demoMove", steps: picked.steps.map((s) => ({ ...s, target_m: [...s.target_m] })), goal: args?.goal || picked.goal || picked.label };
+  }
+
+  const rawMark = args?.target_mark ?? args?.targetMark;
+  if (typeof rawMark === "string" && rawMark.trim()) {
+    const effectiveWsDir = workspaceDir || state?.workspaceDir;
+    const doc = effectiveWsDir ? readSceneMarks(effectiveWsDir) : { marks: [] };
+    const mark = findSceneMarkByQuery(doc.marks, rawMark);
+    if (!mark) {
+      const avail = doc.marks.map((m) => `"${m.label}" (${m.id})`).join(", ");
+      return {
+        code: "UNKNOWN_SCENE_MARK",
+        error: avail ? `Scene mark '${rawMark}' not found. Available: ${avail}.` : `Scene mark '${rawMark}' not found; annotate or mark an object first.`,
+      };
+    }
+    const actionRaw = String(args?.action || "hover").trim().toLowerCase();
+    const action = ["hover", "pick", "place", "inspect"].includes(actionRaw) ? actionRaw : "hover";
+    const ws = state?.envelope?.workspace || { min_m: [-0.2, -0.2, 0.0], max_m: [0.3, 0.2, 0.25] };
+    const wsMaxZ = Number((ws.max_m || ws.max || [0, 0, 0.25])[2]);
+    const approachM = Number.isFinite(Number(args?.approach_m ?? args?.approachM)) ? Math.max(0.02, Math.min(0.25, Number(args?.approach_m ?? args?.approachM))) : 0.06;
+    const resolvedMark = resolveSceneMarkTargetM(mark, state);
+    const [mx, my, mz] = resolvedMark.xyz_m;
+    const hoverPt = [mx, my, round4(Math.min(wsMaxZ - 0.015, Math.max(mz + 0.02, mz + approachM)))];
+    const workPt = [mx, my, mz];
+    const vel = Number(args?.velocity_mps ?? args?.speed_m_s ?? velDefault);
+    const slowVel = Math.min(vel, 0.1);
+    const force = Number(args?.force_n ?? forceDefault);
+    const explicitGrip = args?.gripper_pct !== undefined && args?.gripper_pct !== null && Number.isFinite(Number(args.gripper_pct)) ? clampPct(args.gripper_pct, 50) : null;
+
+    let steps = [];
+    let targetGripperPct = explicitGrip ?? (state.gripperPct ?? 50);
+    if (action === "pick") {
+      const closePct = explicitGrip ?? 15;
+      targetGripperPct = closePct;
+      steps = [
+        { label: `Hover above ${mark.label} (open jaws)`, tool: "arm.move_bounded", target_m: hoverPt, velocity_mps: vel, force_n: force, gripper_open: true, gripper_pct: 90 },
+        { label: `Descend to ${mark.label}`, tool: "arm.pick", target_m: workPt, velocity_mps: slowVel, force_n: force, gripper_open: true, gripper_pct: 90 },
+        { label: `Close gripper on ${mark.label}`, tool: "gripper.close", target_m: workPt, velocity_mps: slowVel, force_n: force, gripper_close: true, gripper_pct: closePct },
+        { label: `Lift ${mark.label} clear`, tool: "arm.move_bounded", target_m: hoverPt, velocity_mps: vel, force_n: force, gripper_close: true, gripper_pct: closePct },
+      ];
+    } else if (action === "place") {
+      const openPct = explicitGrip ?? 90;
+      targetGripperPct = openPct;
+      steps = [
+        { label: `Hover above ${mark.label}`, tool: "arm.move_bounded", target_m: hoverPt, velocity_mps: vel, force_n: force },
+        { label: `Lower to ${mark.label}`, tool: "arm.place", target_m: workPt, velocity_mps: slowVel, force_n: force },
+        { label: `Open gripper to release at ${mark.label}`, tool: "gripper.open", target_m: workPt, velocity_mps: slowVel, force_n: force, gripper_open: true, gripper_pct: openPct },
+        { label: `Retract clear above ${mark.label}`, tool: "arm.move_bounded", target_m: hoverPt, velocity_mps: vel, force_n: force, gripper_open: true, gripper_pct: openPct },
+      ];
+    } else {
+      steps = [
+        {
+          label: args?.label || (action === "inspect" ? `Inspect ${mark.label}` : `Hover above ${mark.label}`),
+          tool: action === "inspect" ? "vision.inspect" : "arm.move_bounded",
+          target_m: hoverPt,
+          velocity_mps: vel,
+          force_n: force,
+          ...(explicitGrip !== null ? { gripper_pct: explicitGrip } : {}),
+        },
+      ];
+    }
     return {
-      steps: picked.steps.map((s) => ({ ...s, target_m: [...s.target_m] })),
-      goal: args?.goal || picked.goal || picked.label,
+      motionKind: "target_mark",
+      steps,
+      goal: args?.goal || `${action[0].toUpperCase()}${action.slice(1)} scene mark '${mark.label}'`,
+      targetGripperPct,
+      targetMark: { id: mark.id, label: mark.label, role: mark.role, action, approach_m: approachM, resolved_xyz_m: workPt, hover_xyz_m: hoverPt, method: resolvedMark.method, estimated: resolvedMark.estimated },
+    };
+  }
+
+  const rel = args?.relative_m ?? args?.relativeM;
+  if (Array.isArray(rel) && rel.length === 3) {
+    const deltas = rel.map(Number);
+    if (!deltas.every(Number.isFinite)) return { code: "NON_FINITE_COMMAND", error: "relative_m must contain 3 finite numbers [dx, dy, dz] in metres." };
+    const baseTcp = Array.isArray(state.tcp_m) && state.tcp_m.length === 3 ? state.tcp_m.map(Number) : [0, 0, 0.15];
+    const coords = [round4(baseTcp[0] + deltas[0]), round4(baseTcp[1] + deltas[1]), round4(baseTcp[2] + deltas[2])];
+    const hasGrip = args?.gripper_pct !== undefined && args?.gripper_pct !== null && Number.isFinite(Number(args.gripper_pct));
+    const targetGripperPct = hasGrip ? clampPct(args.gripper_pct, state.gripperPct ?? 50) : (state.gripperPct ?? 50);
+    return {
+      motionKind: "relative_m",
+      targetGripperPct,
+      steps: [{
+        label: args?.label || `Relative nudge [${deltas.map((d) => `${d >= 0 ? "+" : ""}${Math.round(d * 1000)}mm`).join(", ")}]`,
+        tool: args?.tool || "arm.move_bounded",
+        target_m: coords,
+        velocity_mps: args?.velocity_mps ?? args?.speed_m_s ?? velDefault,
+        force_n: args?.force_n ?? forceDefault,
+        ...(hasGrip ? { gripper_pct: targetGripperPct } : {}),
+      }],
+      goal: args?.goal || `Nudge TCP by [${deltas.map((d) => `${d >= 0 ? "+" : ""}${(d * 1000).toFixed(0)}mm`).join(", ")}] to [${coords.map((n) => n.toFixed(3)).join(", ")}] m`,
+    };
+  }
+
+  const hasJointsDeg = args?.joints_deg && typeof args.joints_deg === "object" && !Array.isArray(args.joints_deg) && Object.keys(args.joints_deg).length > 0;
+  const hasJointDeltas = args?.joint_deltas_deg && typeof args.joint_deltas_deg === "object" && !Array.isArray(args.joint_deltas_deg) && Object.keys(args.joint_deltas_deg).length > 0;
+  const hasGripperOnly = args?.gripper_pct !== undefined && args?.gripper_pct !== null && Number.isFinite(Number(args.gripper_pct));
+
+  if (hasJointsDeg || hasJointDeltas || (hasGripperOnly && !args?.pose && !args?.target_m && !args?.target && !args?.target_xyz)) {
+    const currentFk = state?.kinematics?.armLinks3D || computeArmLinks3D(state.preset, state.joints, { gripperPct: state.gripperPct ?? 50 });
+    const edited = applyJointEdits(currentFk.jointsDeg, state.gripperPct ?? 50, args);
+    if (edited.error) return { code: "NON_FINITE_COMMAND", error: edited.error };
+
+    const targetArmLinks3D = computeArmLinks3D(state.preset, edited.mergedJoints, { gripperPct: edited.targetGripperPct });
+    const gripperOnlyMove = !hasJointsDeg && !hasJointDeltas;
+    const jd = targetArmLinks3D.jointsDeg;
+    return {
+      motionKind: gripperOnlyMove ? "gripper" : "joints",
+      targetJointsDeg: jd,
+      targetGripperPct: edited.targetGripperPct,
+      targetArmLinks3D,
+      jointLimitCheck: { allWithinSafeLimits: targetArmLinks3D.allWithinSafeLimits, violatedJoints: targetArmLinks3D.violatedJoints, jointHeadroom: targetArmLinks3D.jointHeadroom },
+      steps: [{
+        label: args?.label || (gripperOnlyMove ? `Set gripper to ${edited.targetGripperPct}%` : "Joint-space target move"),
+        tool: gripperOnlyMove ? (edited.targetGripperPct >= 50 ? "gripper.open" : "gripper.close") : (args?.tool || "arm.move_j"),
+        target_m: gripperOnlyMove ? [...state.tcp_m] : [...targetArmLinks3D.tcp_m],
+        velocity_mps: args?.velocity_mps ?? args?.speed_m_s ?? velDefault,
+        force_n: args?.force_n ?? forceDefault,
+        gripper_pct: edited.targetGripperPct,
+        ...(gripperOnlyMove ? (edited.targetGripperPct >= 50 ? { gripper_open: true } : { gripper_close: true }) : { joints_deg: jd }),
+      }],
+      goal:
+        args?.goal ||
+        (gripperOnlyMove
+          ? `Set gripper jaw opening to ${edited.targetGripperPct}%`
+          : `Move joints to pan ${jd.shoulder_pan}, lift ${jd.shoulder_lift}, elbow ${jd.elbow_flex}, wrist ${jd.wrist_flex} deg`),
     };
   }
 
@@ -3877,27 +3423,23 @@ function resolveMotionPlanInput(args, state) {
     const poseKey = args.pose.trim().toLowerCase();
     const poseSpec = BOB_NAMED_POSES[poseKey];
     if (!poseSpec) {
-      return {
-        code: "INVALID_POSE",
-        error: `Unknown pose '${args.pose}'. Available named poses: ${Object.keys(BOB_NAMED_POSES).join(", ")}. Active workspace bounds: ${formatWorkspaceBoundsHint(state)}.`,
-      };
+      return { code: "INVALID_POSE", error: `Unknown pose '${args.pose}'. Available: ${Object.keys(BOB_NAMED_POSES).join(", ")}. Bounds: ${formatWorkspaceBoundsHint(state)}.` };
     }
     const presetObj = getPreset(state.preset);
-    const target_m =
-      poseKey === "home" && Array.isArray(presetObj.home_m) && presetObj.home_m.length === 3
-        ? [...presetObj.home_m]
-        : [...poseSpec.tcp_xyz_m];
-    const velDefault = Math.min(0.15, Number(state.limits?.maxVelocityMps || 0.3));
+    const target_m = poseKey === "home" && Array.isArray(presetObj.home_m) && presetObj.home_m.length === 3 ? [...presetObj.home_m] : [...poseSpec.tcp_xyz_m];
+    const targetGripperPct = hasGripperOnly ? clampPct(args.gripper_pct, poseSpec.gripper_pct) : poseSpec.gripper_pct;
     return {
-      steps: [
-        {
-          label: args?.label || poseSpec.label,
-          tool: poseKey === "home" ? "arm.home" : args?.tool || "arm.move_bounded",
-          target_m,
-          velocity_mps: args?.velocity_mps ?? args?.speed_m_s ?? velDefault,
-          force_n: args?.force_n ?? 5.0,
-        },
-      ],
+      motionKind: "pose",
+      targetJointsDeg: state.preset === "so-arm101" ? { ...poseSpec.joints_deg } : null,
+      targetGripperPct,
+      steps: [{
+        label: args?.label || poseSpec.label,
+        tool: poseKey === "home" ? "arm.home" : args?.tool || "arm.move_bounded",
+        target_m,
+        velocity_mps: args?.velocity_mps ?? args?.speed_m_s ?? velDefault,
+        force_n: args?.force_n ?? forceDefault,
+        ...(hasGripperOnly ? { gripper_pct: targetGripperPct } : {}),
+      }],
       goal: args?.goal || `Move to ${poseKey} pose (${poseSpec.label})`,
     };
   }
@@ -3905,36 +3447,31 @@ function resolveMotionPlanInput(args, state) {
   const target = args?.target_m || args?.target || args?.target_xyz;
   if (Array.isArray(target) && target.length === 3) {
     const coords = target.map(Number);
+    const targetGripperPct = hasGripperOnly ? clampPct(args.gripper_pct, state.gripperPct ?? 50) : (state.gripperPct ?? 50);
     return {
-      steps: [
-        {
-          label: args?.label || "Target waypoint",
-          tool: args?.tool || "arm.move_bounded",
-          target_m: coords,
-          velocity_mps: args?.velocity_mps ?? args?.speed_m_s ?? 0.15,
-          force_n: args?.force_n ?? 5.0,
-        },
-      ],
-      goal:
-        args?.goal ||
-        `Move to [${coords.map((n) => (Number.isFinite(n) ? n.toFixed(3) : String(n))).join(", ")}] m`,
+      motionKind: "target_m",
+      targetGripperPct,
+      steps: [{
+        label: args?.label || "Target waypoint",
+        tool: args?.tool || "arm.move_bounded",
+        target_m: coords,
+        velocity_mps: args?.velocity_mps ?? args?.speed_m_s ?? 0.15,
+        force_n: args?.force_n ?? 5.0,
+        ...(hasGripperOnly ? { gripper_pct: targetGripperPct } : {}),
+      }],
+      goal: args?.goal || `Move to [${coords.map((n) => (Number.isFinite(n) ? n.toFixed(3) : String(n))).join(", ")}] m`,
     };
   }
 
   return {
     code: "MISSING_MOTION_TARGET",
-    error: [
-      "Provide a motion target using pose, target_m, steps, or demoMove.",
-      `Named poses: ${Object.keys(BOB_NAMED_POSES).join(", ")} (example: propose_motion({ pose: "ready" })).`,
-      `Demo moves: ${Object.keys(DEMO_MOVE_INDEX_BY_KEY).join(", ")} (example: propose_motion({ demoMove: "over_tray" })).`,
-      `Active workspace bounds: ${formatWorkspaceBoundsHint(state)}.`,
-    ].join("\n"),
+    error: `Provide pose, target_mark, relative_m, joints_deg, joint_deltas_deg, gripper_pct, target_m, steps, or demoMove. Poses: ${Object.keys(BOB_NAMED_POSES).join(", ")}. Bounds: ${formatWorkspaceBoundsHint(state)}.`,
   };
 }
 
 function runPreviewInternal(workspaceDir, args, isWorkbenchPointPreview = false) {
   const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
-  const resolved = resolveMotionPlanInput(args, state);
+  const resolved = resolveMotionPlanInput(args, state, workspaceDir);
   if (resolved.error) {
     return {
       isError: true,
@@ -3964,7 +3501,7 @@ function runPreviewInternal(workspaceDir, args, isWorkbenchPointPreview = false)
         ? args.start.map(Number)
         : state.tcp_m;
 
-  const proposal = evaluateSweptPlan({
+  let proposal = evaluateSweptPlan({
     goal,
     steps,
     startTcp_m: startTcp,
@@ -3977,29 +3514,40 @@ function runPreviewInternal(workspaceDir, args, isWorkbenchPointPreview = false)
     initialized: state.initialized,
     presetId: state.preset,
   });
+  if (resolved.targetArmLinks3D && resolved.jointLimitCheck) proposal = applyJointLimitCheckToProposal(proposal, resolved.targetArmLinks3D);
 
-  // Persist proposal + preview receipt
-  patchRuntimeState(workspaceDir, STATE_DIR, { lastProposal: proposal });
-  const receiptRecord = {
+  const lastStep = proposal.normalizedSteps[proposal.normalizedSteps.length - 1] || null;
+  const targetTcp = lastStep?.target_m || startTcp;
+  const targetGripperPct = Number.isFinite(Number(resolved.targetGripperPct)) ? clampPct(resolved.targetGripperPct, state.gripperPct ?? 50) : (state.gripperPct ?? 50);
+  const startArmLinks3D = state.kinematics?.armLinks3D || computeArmLinks3D(state.preset, state.joints, { gripperPct: state.gripperPct ?? 50 });
+  const targetArmLinks3D =
+    resolved.targetArmLinks3D ||
+    (resolved.targetJointsDeg
+      ? computeArmLinks3D(state.preset, resolved.targetJointsDeg, { gripperPct: targetGripperPct })
+      : solveArmIK3D(state.preset, targetTcp, { gripperPct: targetGripperPct, wristRollDeg: startArmLinks3D.jointsDeg?.wrist_roll ?? 0 }).armLinks3D);
+
+  const storedProposal = {
+    ...proposal,
+    motionKind: resolved.motionKind || "steps",
+    ...(resolved.targetJointsDeg ? { targetJointsDeg: resolved.targetJointsDeg } : {}),
+    targetGripperPct,
+    ...(resolved.targetMark ? { targetMark: resolved.targetMark } : {}),
+  };
+
+  patchRuntimeState(workspaceDir, STATE_DIR, { lastProposal: storedProposal });
+  pushRuntimeReceipt(workspaceDir, {
     ...proposal.receiptPreview,
     receiptId: `rcpt-${sha256Hex(proposal.planHash + proposal.tsUtc).slice(0, 12)}`,
     kind: "PREFLIGHT",
-  };
-  pushRuntimeReceipt(workspaceDir, receiptRecord);
+  });
 
   const updatedState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+  const sceneDoc = readSceneMarks(workspaceDir);
   const firstSeg = proposal.segments[0] || null;
   const hitSeg = proposal.segments.find((s) => s.hitBox || s.collidingLink) || firstSeg;
   const firstHitBox = hitSeg?.hitBox || null;
   const firstBreach = hitSeg?.breaches?.[0] || firstSeg?.breaches?.[0] || null;
-  const lastStep = proposal.normalizedSteps[proposal.normalizedSteps.length - 1] || null;
-  const verdict = proposal.approved ? "ALLOW" : "DENY";
   const failedStage = proposal.stages.find((s) => !s.passed);
-  const collidingLink = proposal.collidingLink ?? hitSeg?.collidingLink ?? null;
-  const collisionType = proposal.collisionType ?? hitSeg?.collisionType ?? null;
-  const linkClearancesMm =
-    proposal.linkClearancesMm ?? hitSeg?.linkClearancesMm ?? firstSeg?.linkClearancesMm ?? null;
-  const wholeArmChecked = Boolean(proposal.wholeArmChecked);
   const legVerdicts = (proposal.segments || []).map((seg, idx) => ({
     index: seg.index ?? idx,
     label: seg.label || `Leg ${idx + 1}`,
@@ -4016,52 +3564,104 @@ function runPreviewInternal(workspaceDir, args, isWorkbenchPointPreview = false)
     collisionType: seg.collisionType ?? null,
     linkClearancesMm: seg.linkClearancesMm ?? null,
     breaches: seg.breaches || [],
+    ...(seg.gripper_open === true ? { gripper_open: true } : {}),
+    ...(seg.gripper_close === true ? { gripper_close: true } : {}),
+    ...(seg.gripper_pct !== undefined ? { gripper_pct: seg.gripper_pct } : {}),
   }));
-
-  const structured = {
-    ...updatedState,
-    mode: updatedState.mode,
-    armed: updatedState.armed,
-    softwareHold: Boolean(updatedState.estop?.softwareHold),
-    proposal,
-    planHash: proposal.planHash,
-    goal: proposal.goal,
-    approved: proposal.approved,
-    verdict,
-    trustTier: updatedState.trust.level,
-    kid: updatedState.charter.kid || "unsigned-demo",
-    denyCodes: proposal.denyCodes,
-    minMarginMm: proposal.minMarginMm,
-    clearanceMm: proposal.minMarginMm,
-    breachMm: proposal.approved ? 0 : Math.abs(proposal.minMarginMm),
-    breachedBox: firstBreach?.boxId || firstHitBox?.id || null,
-    hitBox: firstHitBox,
-    collidingLink,
-    collisionType,
-    linkClearancesMm,
-    wholeArmChecked,
-    safeZLiftM: firstHitBox?.safeZLiftM ?? null,
-    entryPoint: firstBreach?.entryPoint || null,
-    exitPoint: firstBreach?.exitPoint || null,
-    reason: failedStage ? failedStage.detail : `Pre-flight cleared (${proposal.minMarginMm} mm margin)`,
-    start: startTcp,
-    target: lastStep?.target_m || startTcp,
-    checkLatencyUs: proposal.checkLatencyUs,
-    stages: isWorkbenchPointPreview ? toStageMap(proposal.stages) : proposal.stages,
-    stageList: proposal.stages,
-    stageMap: toStageMap(proposal.stages),
-    segments: proposal.segments,
-    legVerdicts,
-    stepCount: legVerdicts.length,
-    allLegsAllowed: Boolean(proposal.approved && legVerdicts.every((l) => l.approved)),
-    receiptPreview: proposal.receiptPreview,
-    tsUtc: proposal.tsUtc,
-  };
 
   return {
     content: [{ type: "text", text: formatProposalSummary(proposal, updatedState) }],
-    structuredContent: structured,
+    structuredContent: {
+      ...updatedState,
+      mode: updatedState.mode,
+      armed: updatedState.armed,
+      softwareHold: Boolean(updatedState.estop?.softwareHold),
+      proposal: storedProposal,
+      planHash: proposal.planHash,
+      goal: proposal.goal,
+      motionKind: resolved.motionKind || "steps",
+      targetMark: resolved.targetMark || null,
+      sceneMarks: sceneDoc.marks || [],
+      startArmLinks3D,
+      targetArmLinks3D,
+      targetJointsDeg: targetArmLinks3D.jointsDeg,
+      targetGripperPct,
+      jointHeadroom: targetArmLinks3D.jointHeadroom,
+      allWithinSafeLimits: targetArmLinks3D.allWithinSafeLimits,
+      approved: proposal.approved,
+      verdict: proposal.approved ? "ALLOW" : "DENY",
+      recovery: proposal.approved
+        ? null
+        : resolveDenyRecovery([...(proposal.denyCodes || []), proposal.reason].filter(Boolean), {
+            planHash: proposal.planHash,
+            targetMm: targetTcp ? targetTcp.map((v) => Math.round(Number(v) * 1000)) : null,
+          }),
+      trustTier: updatedState.trust.level,
+      kid: updatedState.charter.kid || "unsigned-demo",
+      denyCodes: proposal.denyCodes,
+      minMarginMm: proposal.minMarginMm,
+      clearanceMm: proposal.minMarginMm,
+      breachMm: proposal.approved ? 0 : Math.abs(proposal.minMarginMm),
+      breachedBox: firstBreach?.boxId || firstHitBox?.id || null,
+      hitBox: firstHitBox,
+      collidingLink: proposal.collidingLink ?? hitSeg?.collidingLink ?? null,
+      collisionType: proposal.collisionType ?? hitSeg?.collisionType ?? null,
+      linkClearancesMm: proposal.linkClearancesMm ?? hitSeg?.linkClearancesMm ?? firstSeg?.linkClearancesMm ?? null,
+      wholeArmChecked: Boolean(proposal.wholeArmChecked),
+      safeZLiftM: firstHitBox?.safeZLiftM ?? null,
+      entryPoint: firstBreach?.entryPoint || null,
+      exitPoint: firstBreach?.exitPoint || null,
+      reason: failedStage ? failedStage.detail : `Pre-flight cleared (${proposal.minMarginMm} mm margin)`,
+      start: startTcp,
+      target: targetTcp,
+      checkLatencyUs: proposal.checkLatencyUs,
+      stages: isWorkbenchPointPreview ? toStageMap(proposal.stages) : proposal.stages,
+      stageList: proposal.stages,
+      stageMap: toStageMap(proposal.stages),
+      segments: proposal.segments,
+      legVerdicts,
+      stepCount: legVerdicts.length,
+      allLegsAllowed: Boolean(proposal.approved && legVerdicts.every((l) => l.approved)),
+      receiptPreview: proposal.receiptPreview,
+      tsUtc: proposal.tsUtc,
+    },
   };
+}
+
+function persistDenyReceipt(workspaceDir, initialized, receipt) {
+  pushRuntimeReceipt(workspaceDir, receipt);
+  if (initialized) recordSignedReceiptOnDisk({ workspaceDir, receipt });
+}
+
+function extractBridgeError(res, fallback) {
+  const raw =
+    res?.error ||
+    (typeof res?.data?.detail === "string"
+      ? res.data.detail
+      : res?.data?.detail?.message || res?.data?.error || res?.data?.reason) ||
+    fallback;
+  return typeof raw === "string" ? raw : JSON.stringify(raw);
+}
+
+const isBridgeMotionRejected = (res) =>
+  !res || !res.ok || res.data?.ok === false || res.data?.allowed === false || res.data?.decision === "DENY";
+
+async function dispatchSegmentsViaBobMove(bridge, segs, state, proposal, resolveStepGripperPct) {
+  let res = null;
+  for (const seg of segs) {
+    const speedPct = clampPct(((seg?.velocity_mps ?? 0.15) / Math.max(0.01, state.limits.maxVelocityMps)) * 100, 30);
+    const segJoints = seg?.joints_deg || (segs.length === 1 && proposal.motionKind === "joints" ? proposal.targetJointsDeg : undefined);
+    res = await bridge.moveBob({
+      ...(segJoints ? { joints_deg: segJoints } : { xyz_m: seg.to_m }),
+      gripper_pct: resolveStepGripperPct(seg),
+      speed_pct: speedPct,
+      force_n: seg?.force_n ?? 5.0,
+      live_hardware: true,
+      confirm_hardware_estop: true,
+    });
+    if (isBridgeMotionRejected(res)) break;
+  }
+  return res;
 }
 
 async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
@@ -4069,17 +3669,10 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
   const planHash = String(args?.planHash || args?.plan_hash || "").trim();
   const dryRunRequested = Boolean(allowUiDryRun && args?.dry_run);
   const holdMs = Number(args?.hold_ms || 0);
-  const humanConfirmed = Boolean(
-    args?.humanConfirmed ?? args?.human_confirmed ?? (allowUiDryRun && holdMs >= 500),
-  );
-  const estopVerified = Boolean(
-    args?.estopVerified ??
-      args?.estop_verified ??
-      (allowUiDryRun && (dryRunRequested || state.estop.hardwareStatus === "VERIFIED_OPERATOR")),
-  );
+  const humanConfirmed = Boolean(args?.humanConfirmed ?? args?.human_confirmed ?? (allowUiDryRun && holdMs >= 500));
+  const estopVerified = Boolean(args?.estopVerified ?? args?.estop_verified ?? (allowUiDryRun && (dryRunRequested || state.estop.hardwareStatus === "VERIFIED_OPERATOR")));
 
-  // Locate matching proposal (must have been pre-evaluated and non-empty planHash, fail-closed!)
-  let proposal = state.lastProposal;
+  const proposal = state.lastProposal;
   if (!planHash || !proposal || proposal.planHash !== planHash) {
     const denyReceipt = {
       schema: "graft.gate_receipt/0.2",
@@ -4094,46 +3687,36 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
       tsUtc: new Date().toISOString(),
       safetyBoundary: SAFETY_NOTICE,
     };
-    pushRuntimeReceipt(workspaceDir, denyReceipt);
-    if (state.initialized) {
-      recordSignedReceiptOnDisk({ workspaceDir, receipt: denyReceipt });
-    }
+    persistDenyReceipt(workspaceDir, state.initialized, denyReceipt);
     const nextState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
     return {
       isError: true,
-      content: [
-        {
-          type: "text",
-          text: `DENY (PLAN_HASH_MISMATCH): planHash '${planHash || "(empty)"}' is missing or does not match the last evaluated proposal. Call propose_motion first and pass its exact planHash.`,
-        },
-      ],
+      content: [{ type: "text", text: `DENY (PLAN_HASH_MISMATCH): planHash '${planHash || "(empty)"}' does not match last proposal. Call propose_motion first.` }],
       structuredContent: {
         ...nextState,
         executed: false,
         verdict: "DENY",
         denyCodes: ["PLAN_HASH_MISMATCH"],
-        execution: {
-          executed: false,
-          verdict: "DENY",
-          denyCodes: ["PLAN_HASH_MISMATCH"],
-          receipt: denyReceipt,
-          forwardedToBridge: false,
-          forwardedToGateway: false,
-        },
+        execution: { executed: false, verdict: "DENY", denyCodes: ["PLAN_HASH_MISMATCH"], receipt: denyReceipt, forwardedToBridge: false, forwardedToGateway: false },
       },
     };
   }
 
-  // Re-evaluate deterministically against current state, bounds, charter signature & execute mode
-  const recheck = evaluateSweptPlan({
+  let recheck = evaluateSweptPlan({
     goal: proposal.goal,
-    steps: proposal.normalizedSteps || proposal.segments.map((s) => ({
-      label: s.label,
-      tool: s.tool,
-      target_m: s.to_m,
-      velocity_mps: s.velocity_mps,
-      force_n: s.force_n,
-    })),
+    steps:
+      proposal.normalizedSteps ||
+      proposal.segments.map((s) => ({
+        label: s.label,
+        tool: s.tool,
+        target_m: s.to_m,
+        velocity_mps: s.velocity_mps,
+        force_n: s.force_n,
+        ...(s.gripper_open === true ? { gripper_open: true } : {}),
+        ...(s.gripper_close === true ? { gripper_close: true } : {}),
+        ...(s.gripper_pct !== undefined ? { gripper_pct: s.gripper_pct } : {}),
+        ...(s.joints_deg ? { joints_deg: s.joints_deg } : {}),
+      })),
     startTcp_m: state.tcp_m,
     envelope: state.envelope,
     limits: state.limits,
@@ -4145,79 +3728,46 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
     presetId: state.preset,
   });
 
+  if (proposal.targetJointsDeg && typeof proposal.targetJointsDeg === "object") {
+    recheck = applyJointLimitCheckToProposal(recheck, computeArmLinks3D(state.preset, proposal.targetJointsDeg, { gripperPct: proposal.targetGripperPct ?? state.gripperPct ?? 50 }));
+  }
+
   const denyCodes = [...recheck.denyCodes];
   if (!dryRunRequested) {
-    if (!humanConfirmed && !denyCodes.includes("HITL_CONFIRMATION_REQUIRED")) {
-      denyCodes.push("HITL_CONFIRMATION_REQUIRED");
-    }
-    if (!estopVerified && !denyCodes.includes("ESTOP_VERIFICATION_REQUIRED")) {
-      denyCodes.push("ESTOP_VERIFICATION_REQUIRED");
-    }
-    if (state.mode === "live_bridge" && !state.armed && !denyCodes.includes("HARDWARE_DISARMED")) {
-      denyCodes.push("HARDWARE_DISARMED");
-    }
+    if (!humanConfirmed && !denyCodes.includes("HITL_CONFIRMATION_REQUIRED")) denyCodes.push("HITL_CONFIRMATION_REQUIRED");
+    if (!estopVerified && !denyCodes.includes("ESTOP_VERIFICATION_REQUIRED")) denyCodes.push("ESTOP_VERIFICATION_REQUIRED");
+    if (state.mode === "live_bridge" && !state.armed && !denyCodes.includes("HARDWARE_DISARMED")) denyCodes.push("HARDWARE_DISARMED");
   }
 
   if (!recheck.approved || denyCodes.length > 0) {
-    const denyReceipt = {
-      ...recheck.receiptPreview,
-      receiptId: `rcpt-${sha256Hex(recheck.planHash + Date.now()).slice(0, 12)}`,
-      verdict: "DENY",
-      denyCodes,
-      executed: false,
-    };
-    pushRuntimeReceipt(workspaceDir, denyReceipt);
-    if (state.initialized) {
-      recordSignedReceiptOnDisk({ workspaceDir, receipt: denyReceipt });
-    }
+    const denyReceipt = { ...recheck.receiptPreview, receiptId: `rcpt-${sha256Hex(recheck.planHash + Date.now()).slice(0, 12)}`, verdict: "DENY", denyCodes, executed: false };
+    persistDenyReceipt(workspaceDir, state.initialized, denyReceipt);
     const nextState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
-    let nextStep = "Action required: Resolve all failed gate stages before retrying.";
-    if (denyCodes.includes("L0_OBSERVE_SHADOW_DENY")) {
-      nextStep =
-        'Next step: Motors stay locked in read-only Observe mode (L0_OBSERVE). Open the Workbench Trust Ladder (open_workbench(tab="cell")), verify workspace clearance and your physical ISO 13850 E-stop, then promote to L1_ATOMIC.';
-    } else if (denyCodes.includes("HARDWARE_DISARMED")) {
-      nextStep =
-        "Next step: Motors are disarmed. Click 'Arm Motors' in the Workbench (after confirming physical E-stop) or run a dry-run preview.";
-    } else if (denyCodes.includes("SOFTWARE_ESTOP_LATCHED")) {
-      nextStep =
-        'Next step: Software HOLD is latched. Verify physical clearance and your ISO 13850 E-stop, then clear HOLD in open_workbench(tab="cell").';
-    }
+    const nextStep = denyCodes.includes("L0_OBSERVE_SHADOW_DENY")
+      ? 'Next: Motors are locked in L0_OBSERVE. Verify clearance + physical ISO 13850 E-stop and promote to L1_ATOMIC in open_workbench(tab="cell").'
+      : denyCodes.includes("HARDWARE_DISARMED")
+        ? "Next: Motors are disarmed. Click 'Arm Motors' in Workbench after confirming E-stop."
+        : denyCodes.includes("SOFTWARE_ESTOP_LATCHED")
+          ? 'Next: Software HOLD is latched. Clear HOLD in open_workbench(tab="cell") after checking physical clearance.'
+          : "Next: Resolve failed gate stages before retrying.";
     return {
       isError: true,
-      content: [
-        {
-          type: "text",
-          text: [
-            `EXECUTION DENIED (${denyCodes.join(", ")})`,
-            `Goal: ${recheck.goal}`,
-            `Plan Hash: ${proposal.planHash}`,
-            `Mode: ${state.mode} (${state.armed ? "ARMED" : "disarmed"}) | Trust: ${state.trust.level} | Software HOLD: ${state.estop.softwareHold ? "LATCHED" : "clear"}`,
-            `Human Confirmed: ${humanConfirmed} | ISO 13850 E-Stop Verified: ${estopVerified}`,
-            nextStep,
-          ].join("\n"),
-        },
-      ],
+      content: [{
+        type: "text",
+        text: `EXECUTION DENIED (${denyCodes.join(", ")}) · ${recheck.goal}\nPlan Hash: ${proposal.planHash} · Mode: ${state.mode} (${state.armed ? "ARMED" : "disarmed"}) · Trust: ${state.trust.level}\n${nextStep}`,
+      }],
       structuredContent: {
         ...nextState,
         executed: false,
         verdict: "DENY",
         denyCodes,
-        execution: {
-          executed: false,
-          verdict: "DENY",
-          denyCodes,
-          receipt: denyReceipt,
-          forwardedToBridge: false,
-          forwardedToGateway: false,
-        },
+        execution: { executed: false, verdict: "DENY", denyCodes, receipt: denyReceipt, forwardedToBridge: false, forwardedToGateway: false },
       },
     };
   }
 
   const finalSeg = recheck.segments[recheck.segments.length - 1];
   const nextTcp = finalSeg ? finalSeg.to_m : state.tcp_m;
-
-  // Verified ALLOW: forward to live robot-gate (:8785) and/or opt-in robot-md-gateway (:8080) if reachable
   const bridge = createBridgeForState(workspaceDir, state);
   let forwardedToBridge = false;
   let bridgeResponse = null;
@@ -4226,93 +3776,45 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
 
   const bridgeMatched = isBridgeBoundToWorkspace(workspaceDir, state);
   if (!dryRunRequested && bridgeMatched && state.armed === true) {
-    const normalizedPlanSteps = (recheck.normalizedSteps || []).map((s, idx) => ({
-      name: s.label || `step_${idx + 1}`,
-      label: s.label || `Leg ${idx + 1}`,
-      tool: s.tool || "arm.move_to",
-      target_xyz_m: s.target_m,
-      target_m: s.target_m,
-      velocity_mps: s.velocity_mps ?? 0.15,
-      force_n: s.force_n ?? 5.0,
-    }));
     const planPayload = {
       goal: proposal.goal,
       plan_hash: proposal.planHash,
       planHash: proposal.planHash,
-      steps: normalizedPlanSteps,
+      steps: (recheck.normalizedSteps || []).map((s, idx) => ({
+        name: s.label || `step_${idx + 1}`,
+        label: s.label || `Leg ${idx + 1}`,
+        tool: s.tool || "arm.move_to",
+        target_xyz_m: s.target_m,
+        target_m: s.target_m,
+        velocity_mps: s.velocity_mps ?? 0.15,
+        force_n: s.force_n ?? 5.0,
+      })),
       trust_level: state.trust.level,
       human_confirmed: true,
       confirm_hardware_estop: true,
       live_hardware: true,
     };
+    const segs = recheck.segments.length > 0 ? recheck.segments : [{ to_m: nextTcp, velocity_mps: 0.15, force_n: 5.0 }];
+    const resolveStepGripperPct = (seg) => {
+      if (seg?.gripper_pct !== undefined && seg?.gripper_pct !== null && Number.isFinite(Number(seg.gripper_pct))) return clampPct(seg.gripper_pct, state.gripperPct);
+      if (seg?.tool === "gripper.open" || seg?.tool === "gripper_open" || seg?.gripper_open === true) return 100;
+      if (seg?.tool === "gripper.close" || seg?.tool === "gripper_close" || seg?.gripper_close === true) return 0;
+      return Number.isFinite(Number(proposal.targetGripperPct)) ? clampPct(proposal.targetGripperPct, state.gripperPct) : state.gripperPct;
+    };
 
-    const segs =
-      recheck.segments.length > 0
-        ? recheck.segments
-        : [{ to_m: nextTcp, velocity_mps: 0.15, force_n: 5.0 }];
-
-    // For Bob / SO-ARM101 live bridges, /v1/bob/move is the real STS3215 servo actuation
-    // endpoint (with Rust Envelope 0.2 + swept-path + 6/6 servo health). Other bridges use
-    // /v1/plan/dry-run -> /v1/plan/execute with automatic fallback to /v1/bob/move on 404/422.
-    const preferBobMove = state.preset === "so-arm101";
-    let res = null;
-    if (preferBobMove) {
-      for (const seg of segs) {
-        const speedPct = clampPct(
-          ((seg?.velocity_mps ?? 0.15) / Math.max(0.01, state.limits.maxVelocityMps)) * 100,
-          30,
-        );
-        res = await bridge.moveBob({
-          xyz_m: seg.to_m,
-          gripper_pct: state.gripperPct,
-          speed_pct: speedPct,
-          force_n: seg?.force_n ?? 5.0,
-          live_hardware: true,
-          confirm_hardware_estop: true,
-        });
-        const segRejected =
-          !res.ok ||
-          res.data?.ok === false ||
-          res.data?.allowed === false ||
-          res.data?.decision === "DENY";
-        if (segRejected) break;
-      }
+    let res;
+    if (state.preset === "so-arm101") {
+      res = await dispatchSegmentsViaBobMove(bridge, segs, state, proposal, resolveStepGripperPct);
     } else {
       res = await bridge.executePlan(planPayload);
       if (!res.ok && (res.status === 404 || res.status === 422)) {
-        for (const seg of segs) {
-          const speedPct = clampPct(
-            ((seg?.velocity_mps ?? 0.15) / Math.max(0.01, state.limits.maxVelocityMps)) * 100,
-            30,
-          );
-          res = await bridge.moveBob({
-            xyz_m: seg.to_m,
-            gripper_pct: state.gripperPct,
-            speed_pct: speedPct,
-            force_n: seg?.force_n ?? 5.0,
-            live_hardware: true,
-            confirm_hardware_estop: true,
-          });
-          const segRejected =
-            !res.ok ||
-            res.data?.ok === false ||
-            res.data?.allowed === false ||
-            res.data?.decision === "DENY";
-          if (segRejected) break;
-        }
+        res = await dispatchSegmentsViaBobMove(bridge, segs, state, proposal, resolveStepGripperPct);
       }
     }
 
     bridgeResponse = res;
-    const bridgeRejected =
-      !res ||
-      !res.ok ||
-      res.data?.ok === false ||
-      res.data?.allowed === false ||
-      res.data?.decision === "DENY";
-    if (bridgeRejected) {
-      const bridgeReason =
-        res?.data?.reason || res?.data?.detail || res?.error || "bridge rejected motion";
+    if (isBridgeMotionRejected(res)) {
+      const bridgeReason = res?.data?.reason || res?.data?.detail || res?.error || "bridge rejected motion";
       const bridgeDenyCodes = ["BRIDGE_EXECUTION_DENIED"];
       const denyReceipt = {
         ...recheck.receiptPreview,
@@ -4322,22 +3824,12 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
         executed: false,
         bridgeError: bridgeReason,
       };
-      pushRuntimeReceipt(workspaceDir, denyReceipt);
-      if (state.initialized) {
-        recordSignedReceiptOnDisk({ workspaceDir, receipt: denyReceipt });
-      }
-      if (/HARD_RECEIPT_LATCH_DISARMED|HARD_RECEIPT_LATCH_INVALID/i.test(bridgeReason)) {
-        patchRuntimeState(workspaceDir, STATE_DIR, { armed: false });
-      }
+      persistDenyReceipt(workspaceDir, state.initialized, denyReceipt);
+      if (/HARD_RECEIPT_LATCH_DISARMED|HARD_RECEIPT_LATCH_INVALID/i.test(bridgeReason)) patchRuntimeState(workspaceDir, STATE_DIR, { armed: false });
       const nextState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
       return {
         isError: true,
-        content: [
-          {
-            type: "text",
-            text: `EXECUTION DENIED BY LIVE BRIDGE (${bridgeReason}).\nPlan Hash: ${proposal.planHash}`,
-          },
-        ],
+        content: [{ type: "text", text: `EXECUTION DENIED BY LIVE BRIDGE (${bridgeReason}).\nPlan Hash: ${proposal.planHash}` }],
         structuredContent: {
           ...nextState,
           executed: false,
@@ -4345,16 +3837,7 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
           denyCodes: bridgeDenyCodes,
           bridgeError: bridgeReason,
           reason: bridgeReason,
-          execution: {
-            executed: false,
-            verdict: "DENY",
-            denyCodes: bridgeDenyCodes,
-            bridgeError: bridgeReason,
-            receipt: denyReceipt,
-            forwardedToBridge: false,
-            bridgeResponse,
-            forwardedToGateway: false,
-          },
+          execution: { executed: false, verdict: "DENY", denyCodes: bridgeDenyCodes, bridgeError: bridgeReason, receipt: denyReceipt, forwardedToBridge: false, bridgeResponse, forwardedToGateway: false },
         },
       };
     }
@@ -4364,9 +3847,8 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
   if (dryRunRequested && bridgeMatched && typeof bridge.recordTrustRun === "function") {
     await bridge.recordTrustRun({ skill_name: "workbench_verified_dry_run" }).catch(() => {});
   }
-
   if (!dryRunRequested && state.bridge?.gatewayReachable) {
-    const gwRes = await bridge.dispatchGateway({
+    gatewayResponse = await bridge.dispatchGateway({
       planHash: proposal.planHash,
       plan_hash: proposal.planHash,
       goal: proposal.goal,
@@ -4376,38 +3858,29 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
       humanConfirmed: true,
       estopVerified: true,
     });
-    forwardedToGateway = gwRes.ok;
-    gatewayResponse = gwRes;
+    forwardedToGateway = gatewayResponse.ok;
   }
 
-  let liveServos = null;
-  if (forwardedToBridge) {
-    liveServos = await bridge.readLiveServos();
-  }
-
-  const nextJoints = computeAnalyticalJoints(state.preset, nextTcp, state.joints);
-  const nextCleanRuns = (state.trust.cleanRuns || 0) + (dryRunRequested ? 0 : 1);
+  const liveServos = forwardedToBridge ? await bridge.readLiveServos() : null;
+  const nextGripperPct = Number.isFinite(Number(finalSeg?.gripper_pct))
+    ? clampPct(finalSeg.gripper_pct, state.gripperPct ?? 50)
+    : Number.isFinite(Number(proposal.targetGripperPct))
+      ? clampPct(proposal.targetGripperPct, state.gripperPct ?? 50)
+      : (state.gripperPct ?? 50);
+  const nextJoints = proposal.targetJointsDeg
+    ? mergeJointsWithLiveAndGripper(state.joints, { poseJointsDeg: proposal.targetJointsDeg, gripperPct: nextGripperPct })
+    : mergeJointsWithLiveAndGripper(computeAnalyticalJoints(state.preset, nextTcp, state.joints), { gripperPct: nextGripperPct });
   const rt = readRuntimeState(workspaceDir, STATE_DIR);
   patchRuntimeState(workspaceDir, STATE_DIR, {
     tcp_m: nextTcp,
     joints: nextJoints,
-    poseJointsDeg: null,
+    gripperPct: nextGripperPct,
+    poseJointsDeg: proposal.targetJointsDeg || null,
     ...(liveServos?.ok && liveServos.joints.length > 0 ? { liveJoints: liveServos.joints } : {}),
-    estop: {
-      ...(rt.estop || {}),
-      hardwareStatus: estopVerified ? "VERIFIED_OPERATOR" : state.estop.hardwareStatus,
-      softwareHold: false,
-    },
-    trust: {
-      ...(rt.trust || {}),
-      level: state.trust.level,
-      cleanRuns: nextCleanRuns,
-    },
+    estop: { ...(rt.estop || {}), hardwareStatus: estopVerified ? "VERIFIED_OPERATOR" : state.estop.hardwareStatus, softwareHold: false },
+    trust: { ...(rt.trust || {}), level: state.trust.level, cleanRuns: (state.trust.cleanRuns || 0) + (dryRunRequested ? 0 : 1) },
   });
-
-  if (state.initialized && !dryRunRequested) {
-    incrementCleanRunsOnDisk(workspaceDir);
-  }
+  if (state.initialized && !dryRunRequested) incrementCleanRunsOnDisk(workspaceDir);
 
   let receipt = {
     ...recheck.receiptPreview,
@@ -4422,33 +3895,24 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
     humanConfirmed,
     estopVerified,
   };
-
-  if (state.initialized) {
-    receipt = recordSignedReceiptOnDisk({ workspaceDir, receipt });
-  }
+  if (state.initialized) receipt = recordSignedReceiptOnDisk({ workspaceDir, receipt });
   pushRuntimeReceipt(workspaceDir, receipt);
 
   const nextState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR), { liveServos });
   const dispatchLabel = forwardedToBridge
-    ? forwardedToGateway
-      ? "dispatched to robot-gate :8785 + robot-md-gateway :8080"
-      : "dispatched to robot-gate :8785"
-    : forwardedToGateway
-      ? "forwarded to robot-md-gateway :8080"
-      : "simulation kinematics";
-  const summary = [
-    dryRunRequested
-      ? `DRY-RUN PREVIEW COMPLETE (L0_OBSERVE, 0% physical actuation)`
-      : `VERIFIED MOTION EXECUTED (${dispatchLabel})`,
-    `Goal: ${proposal.goal} (${proposal.planHash.slice(0, 12)}…)`,
-    `Plan Hash: ${proposal.planHash}`,
-    `Final TCP: [${nextTcp.map((v) => `${(v * 1000).toFixed(1)}mm`).join(", ")}] · Min Margin: ${recheck.minMarginMm} mm · Latency: ${recheck.checkLatencyUs} µs`,
-    `Receipt: ${receipt.receiptId}${receipt.signature ? ` (Ed25519 signed, kid=${receipt.signature.kid})` : ""} · Clean Runs: ${nextState.trust.cleanRuns}`,
-    `Safety note: software checks provide 0 PL/SIL credit; keep a physical ISO 13850 E-stop within reach.`,
-  ].join("\n");
+    ? forwardedToGateway ? "robot-gate :8785 + gateway :8080" : "robot-gate :8785"
+    : forwardedToGateway ? "gateway :8080" : "simulation";
 
   return {
-    content: [{ type: "text", text: summary }],
+    content: [{
+      type: "text",
+      text: [
+        dryRunRequested ? "DRY-RUN PREVIEW COMPLETE (L0_OBSERVE, 0% actuation)" : `VERIFIED MOTION EXECUTED (${dispatchLabel})`,
+        `Goal: ${proposal.goal} · Plan Hash: ${proposal.planHash}`,
+        `TCP: [${nextTcp.map((v) => `${(v * 1000).toFixed(1)}mm`).join(", ")}] · Margin: ${recheck.minMarginMm} mm · Receipt: ${receipt.receiptId}${receipt.signature ? ` (kid=${receipt.signature.kid})` : ""} · Clean Runs: ${nextState.trust.cleanRuns}`,
+        SHORT_SAFETY_NOTE,
+      ].join("\n"),
+    }],
     structuredContent: {
       ...nextState,
       executed: true,
@@ -4458,18 +3922,7 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
       planHash: proposal.planHash,
       clearanceMm: recheck.minMarginMm,
       checkLatencyUs: recheck.checkLatencyUs,
-      execution: {
-        executed: true,
-        dryRun: dryRunRequested,
-        verdict: "ALLOW",
-        denyCodes: [],
-        finalTcp_m: nextTcp,
-        receipt,
-        forwardedToBridge,
-        bridgeResponse,
-        forwardedToGateway,
-        gatewayResponse,
-      },
+      execution: { executed: true, dryRun: dryRunRequested, verdict: "ALLOW", denyCodes: [], finalTcp_m: nextTcp, receipt, forwardedToBridge, bridgeResponse, forwardedToGateway, gatewayResponse },
     },
   };
 }
@@ -4480,17 +3933,9 @@ async function engageSoftwareHold(workspaceDir, reason) {
   const rt = readRuntimeState(workspaceDir, STATE_DIR);
   patchRuntimeState(workspaceDir, STATE_DIR, {
     armed: false,
-    estop: {
-      ...(rt.estop || {}),
-      hardwareStatus: state.estop.hardwareStatus,
-      softwareHold: true,
-      holdReason,
-    },
+    estop: { ...(rt.estop || {}), hardwareStatus: state.estop.hardwareStatus, softwareHold: true, holdReason },
   });
-
-  if (state.initialized) {
-    appendAuditEntry(workspaceDir, "SOFTWARE_HOLD_ENGAGED", { reason: holdReason }, "graft-workbench");
-  }
+  if (state.initialized) appendAuditEntry(workspaceDir, "SOFTWARE_HOLD_ENGAGED", { reason: holdReason }, "graft-workbench");
 
   const bridge = createBridgeForState(workspaceDir, state);
   let bridgeForwarded = false;
@@ -4499,36 +3944,127 @@ async function engageSoftwareHold(workspaceDir, reason) {
     bridgeResponse = await bridge.engageHold(holdReason);
     bridgeForwarded = Boolean(bridgeResponse.ok);
   }
-
-  // Best-effort loopback gateway stop notification
   if (state.bridge?.gatewayReachable) {
     await bridge.dispatchGateway({ action: "software_hold", reason: holdReason, source: "software_hold" });
   }
 
   const nextState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
   return {
-    content: [
-      {
-        type: "text",
-        text: `SOFTWARE HOLD LATCHED: ${holdReason}${bridgeForwarded ? " (forwarded to robot-gate :8785)" : ""}\nAll software motion dispatch is blocked until explicitly cleared.\nIMPORTANT: Software HOLD provides 0 PL/SIL credit and NEVER replaces pressing your hardwired physical ISO 13850 E-stop button.`,
-      },
-    ],
+    content: [{
+      type: "text",
+      text: `SOFTWARE HOLD LATCHED: ${holdReason}${bridgeForwarded ? " (forwarded to :8785)" : ""}\nSoftware motion dispatch blocked until cleared. 0 PL/SIL: never replaces a physical ISO 13850 E-stop.`,
+    }],
     structuredContent: {
       ...nextState,
-      holdAction: {
-        ok: true,
-        softwareHold: true,
-        reason: holdReason,
-        bridgeForwarded,
-        ...(bridgeResponse ? { bridgeResponse } : {}),
-      },
+      holdAction: { ok: true, softwareHold: true, reason: holdReason, bridgeForwarded, ...(bridgeResponse ? { bridgeResponse } : {}) },
     },
   };
+}
+
+function writeScaffoldedCellAndReset(workspaceDir, args) {
+  const presetId = normalizePresetId(args.preset || "demo-arm");
+  const presetObj = getPreset(presetId);
+  const cellName = (args.cellName || args.cell_name || `${presetId}-cell-01`).trim();
+  const organization = (args.organization || args.org || "Graft Robotics Lab").trim();
+  const result = scaffoldCell({
+    workspaceDir,
+    preset: presetId,
+    cellName,
+    organization,
+    optIn: args.optIn,
+    mountHeightMm: args.mountHeightMm,
+    addChassisKeepOut: Boolean(args.addChassisKeepOut),
+  });
+  patchRuntimeState(workspaceDir, STATE_DIR, {
+    preset: presetId,
+    cellName: result.cellName,
+    organization: result.organization,
+    tcp_m: presetObj.home_m,
+    joints: computeAnalyticalJoints(presetId, presetObj.home_m),
+    poseJointsDeg: null,
+    armed: false,
+    gripperPct: 50,
+    lastProposal: null,
+    trust: { level: "L0_OBSERVE", cleanRuns: 0, leaseExpiresAt: null },
+  });
+  pushRuntimeReceipt(workspaceDir, result.receipt);
+  return { presetId, result, state: enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR)) };
 }
 
 /* -------------------------------------------------------------------------- */
 /*  Tool Dispatcher                                                           */
 /* -------------------------------------------------------------------------- */
+
+function buildBoundsSummary(state) {
+  return {
+    workspace: { min: state.envelope.workspace.min_m, max: state.envelope.workspace.max_m },
+    keepOuts: state.envelope.keepOuts.map((k) => ({ id: k.id, label: k.id, min: k.min_m, max: k.max_m })),
+  };
+}
+
+function listAvailableCameras(oakdHealth, iphoneParticipant) {
+  const ip = iphoneParticipant || normalizeIphoneParticipant(null);
+  const cams = [
+    { id: "auto", source: "auto", device: null, label: oakdHealth?.ok ? "Auto (OAK-D Lite)" : ip.connected ? `Auto (${ip.deviceName})` : "Auto (Best Camera)" },
+    {
+      id: "oakd",
+      source: "overhead",
+      device: "oakd-lite",
+      label: oakdHealth?.ok ? `Overhead / OAK-D Lite${oakdHealth.mxid ? ` (${oakdHealth.mxid.slice(-4)})` : ""} · Depth` : "Overhead / OAK-D (:8787 offline)",
+      online: Boolean(oakdHealth?.ok),
+    },
+    { id: "wrist", source: "wrist", device: "/dev/video0", label: "Wrist Camera (:8785)", online: null },
+    {
+      id: "side",
+      source: "side",
+      device: "iphone-lidar",
+      label: ip.connected
+        ? `${ip.deviceName}${ip.hasLidar ? " · LiDAR" : " · RGB"} (${ip.fps}fps)`
+        : "iPhone LiDAR Side Cam (:8788 offline)",
+      online: ip.connected,
+      hasLidar: ip.hasLidar,
+      sourceTag: ip.sourceTag,
+    },
+  ];
+  const seenCards = new Set();
+  try {
+    const sysDir = "/sys/class/video4linux";
+    if (fs.existsSync(sysDir)) {
+      const entries = fs.readdirSync(sysDir).filter((n) => /^video\d+$/.test(n)).sort((a, b) => Number(a.slice(5)) - Number(b.slice(5)));
+      for (const ent of entries) {
+        const namePath = path.join(sysDir, ent, "name");
+        const rawName = fs.existsSync(namePath) ? fs.readFileSync(namePath, "utf8").trim() : ent;
+        if (/pispbe|rpi-hevc|bcm2835-isp|bcm2835-codec|rpivid/i.test(rawName)) continue;
+        let devReal = rawName;
+        try { devReal = fs.realpathSync(path.join(sysDir, ent, "device")); } catch { /* ignore */ }
+        const groupKey = `${rawName}::${devReal}`;
+        if (seenCards.has(groupKey)) continue;
+        seenCards.add(groupKey);
+        const devPath = `/dev/${ent}`;
+        cams.push({ id: `usb:${devPath}`, source: "usb", device: devPath, label: `${rawName.replace(/:.*$/, "").trim() || "USB Cam"} (${devPath})`, online: true });
+      }
+    }
+  } catch {
+    // ignore non-Linux / restricted sysfs
+  }
+  if (!cams.some((c) => c.source === "usb")) cams.push({ id: "usb", source: "usb", device: "/dev/video0", label: "USB Webcam (:8785)", online: null });
+  return cams;
+}
+
+function captureLocalV4l2Jpeg(devPath) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    const proc = spawn("ffmpeg", ["-hide_banner", "-loglevel", "error", "-f", "v4l2", "-video_size", "640x480", "-i", devPath, "-frames:v", "1", "-q:v", "6", "-f", "image2pipe", "-vcodec", "mjpeg", "-"]);
+    const timer = setTimeout(() => { try { proc.kill("SIGKILL"); } catch { /* ignore */ } resolve(null); }, 2200);
+    proc.stdout.on("data", (d) => chunks.push(d));
+    proc.on("error", () => { clearTimeout(timer); resolve(null); });
+    proc.on("close", (code) => {
+      clearTimeout(timer);
+      const buf = Buffer.concat(chunks);
+      resolve(code === 0 && buf.length > 256 ? { dataUri: `data:image/jpeg;base64,${buf.toString("base64")}`, bytes: buf.length } : null);
+    });
+  });
+}
 
 async function handleToolCall(name, rawArgs) {
   const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
@@ -4543,22 +4079,10 @@ async function handleToolCall(name, rawArgs) {
     /* -------------------- Model-Callable Tools -------------------- */
     case "open_workbench": {
       const tab = normalizeTabName(args.tab);
-      const openTrust =
-        typeof args.openTrust === "string" && args.openTrust.trim()
-          ? args.openTrust.trim()
-          : null;
-      const state = await loadEnrichedCellState(workspaceDir, {
-        probeLive: true,
-        readServos: true,
-        allowAutoBind: true,
-      });
+      const openTrust = typeof args.openTrust === "string" && args.openTrust.trim() ? args.openTrust.trim() : null;
+      const state = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: true, allowAutoBind: true });
       return {
-        content: [
-          {
-            type: "text",
-            text: `Opened Graft Robotics Workbench (tab: ${tab}).\n${formatStateSummary(state, { compact: true })}`,
-          },
-        ],
+        content: [{ type: "text", text: `Opened Graft Robotics Workbench (tab: ${tab}).\n${formatStateSummary(state, { compact: true })}` }],
         structuredContent: {
           ...state,
           tab,
@@ -4566,10 +4090,7 @@ async function handleToolCall(name, rawArgs) {
           openTrust,
           trustTier: state.trust.level,
           tcp: state.tcp_m,
-          bounds: {
-            workspace: { min: state.envelope.workspace.min_m, max: state.envelope.workspace.max_m },
-            keepOuts: state.envelope.keepOuts.map((k) => ({ id: k.id, label: k.id, min: k.min_m, max: k.max_m })),
-          },
+          bounds: buildBoundsSummary(state),
           presets: PRESET_LIST,
           demoMoves: DEMO_MOVES,
         },
@@ -4577,142 +4098,75 @@ async function handleToolCall(name, rawArgs) {
     }
 
     case "open_charter_viewer": {
-      const state = await loadEnrichedCellState(workspaceDir, {
-        probeLive: true,
-        readServos: true,
-        allowAutoBind: true,
-      });
+      const state = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: true, allowAutoBind: true });
       return {
-        content: [
-          {
-            type: "text",
-            text: `Opened ROBOT.md Charter v1.1 viewer.\n${formatStateSummary(state, { compact: true })}`,
-          },
-        ],
+        content: [{ type: "text", text: `Opened ROBOT.md Charter v1.1 viewer.\n${formatStateSummary(state, { compact: true })}` }],
         structuredContent: {
           ...state,
           tab: "charter",
           activeTab: "charter",
           trustTier: state.trust.level,
           tcp: state.tcp_m,
-          bounds: {
-            workspace: { min: state.envelope.workspace.min_m, max: state.envelope.workspace.max_m },
-            keepOuts: state.envelope.keepOuts.map((k) => ({ id: k.id, label: k.id, min: k.min_m, max: k.max_m })),
-          },
+          bounds: buildBoundsSummary(state),
         },
       };
     }
 
     case "get_cell_status": {
       const [state, driverScan] = await Promise.all([
-        loadEnrichedCellState(workspaceDir, {
-          probeLive: true,
-          readServos: true,
-          allowAutoBind: !hasExplicitWorkspace,
-        }),
+        loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: true, allowAutoBind: !hasExplicitWorkspace }),
         probeLocalDriverMatches(),
       ]);
       const driverSummary = driverScan.recommendedDrivers.length
-        ? `\nMatched Drivers: ${driverScan.recommendedDrivers.map((d) => `${d.label} [${d.packages[0]}${d.installed === true ? " OK" : d.installed === false ? " MISSING" : ""}]`).join(" · ")}`
+        ? `\nDrivers: ${driverScan.recommendedDrivers.map((d) => `${d.label} [${d.packages[0]}${d.installed === true ? " OK" : d.installed === false ? " MISSING" : ""}]`).join(" · ")}`
         : "";
       return {
         content: [{ type: "text", text: formatStateSummary(state) + driverSummary }],
-        structuredContent: {
-          ...state,
-          recommendedDrivers: driverScan.recommendedDrivers,
-        },
+        structuredContent: { ...state, recommendedDrivers: driverScan.recommendedDrivers },
       };
     }
 
-    case "propose_motion": {
+    case "propose_motion":
       return runPreviewInternal(workspaceDir, args, false);
-    }
 
-    case "execute_verified_motion": {
+    case "execute_verified_motion":
       return await runExecuteInternal(workspaceDir, args, false);
-    }
 
     case "scaffold_robot_cell": {
+      if (Boolean(args.writeNow ?? args.write_now)) {
+        const { presetId, result, state } = writeScaffoldedCellAndReset(workspaceDir, args);
+        return {
+          content: [{
+            type: "text",
+            text: `Scaffolded & Ed25519-signed '${result.cellName}' (${presetId}) in ${result.workspaceDir} at L0_OBSERVE (kid=${result.kid}, ${result.files.length} files).\n${SHORT_SAFETY_NOTE}`,
+          }],
+          structuredContent: { ...state, scaffoldResult: { written: true, ...result }, presets: PRESET_LIST },
+        };
+      }
       const presetId = normalizePresetId(args.preset || "demo-arm");
       const presetObj = getPreset(presetId);
       const cellName = (args.cellName || args.cell_name || `${presetId}-cell-01`).trim();
       const organization = (args.organization || args.org || "Graft Robotics Lab").trim();
-      const writeNow = Boolean(args.writeNow ?? args.write_now);
-
-      if (writeNow) {
-        const result = scaffoldCell({
-          workspaceDir,
-          preset: presetId,
-          cellName,
-          organization,
-          optIn: args.optIn,
-        });
-        patchRuntimeState(workspaceDir, STATE_DIR, {
-          preset: presetId,
-          cellName: result.cellName,
-          organization: result.organization,
-          tcp_m: presetObj.home_m,
-          joints: computeAnalyticalJoints(presetId, presetObj.home_m),
-          poseJointsDeg: null,
-          armed: false,
-          gripperPct: 50,
-          lastProposal: null,
-          trust: { level: "L0_OBSERVE", cleanRuns: 0, leaseExpiresAt: null },
-        });
-        pushRuntimeReceipt(workspaceDir, result.receipt);
-        const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
-        return {
-          content: [
-            {
-              type: "text",
-              text: [
-                `Scaffolded & Ed25519-signed robot cell '${result.cellName}' (${presetId}) in ${result.workspaceDir}`,
-                `Trust Tier: L0_OBSERVE (0% motion) | Key ID: ${result.kid}`,
-                `Files written (${result.files.length}): ${result.files.join(", ")}`,
-                `Safety Boundary: ${SAFETY_NOTICE}`,
-              ].join("\n"),
-            },
-          ],
-          structuredContent: {
-            ...state,
-            scaffoldResult: { written: true, ...result },
-            presets: PRESET_LIST,
-          },
-        };
-      }
-
       const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
       return {
-        content: [
-          {
-            type: "text",
-            text: [
-              `Cell Scaffolder ready for preset '${presetId}' (${presetObj.label}) -> ${workspaceDir}`,
-              `Proposed Cell Name: ${cellName} | Organization: ${organization}`,
-              `Workspace: [${presetObj.workspace.min_m.join(", ")}]..[${presetObj.workspace.max_m.join(", ")}] m`,
-              `Keep-Outs: ${presetObj.keepOuts.map((k) => k.id).join(", ")} | Limits: <= ${presetObj.v_max} m/s, <= ${presetObj.f_max} N`,
-              `Confirm in the inline card or call scaffold_robot_cell with writeNow=true to write & Ed25519-sign files in L0_OBSERVE.`,
-            ].join("\n"),
-          },
-        ],
+        content: [{
+          type: "text",
+          text: [
+            `Cell Scaffolder ready: '${cellName}' (${presetId}, ${presetObj.label}) -> ${workspaceDir}`,
+            `Bounds: [${presetObj.workspace.min_m.join(",")}]..[${presetObj.workspace.max_m.join(",")}] m · Keep-outs: ${presetObj.keepOuts.map((k) => k.id).join(", ")} · Limits: <=${presetObj.v_max}m/s, <=${presetObj.f_max}N`,
+            "Confirm in the card or call scaffold_robot_cell(writeNow=true) to write & Ed25519-sign in L0_OBSERVE.",
+          ].join("\n"),
+        }],
         structuredContent: {
           ...state,
-          scaffoldPreview: {
-            written: false,
-            preset: presetId,
-            cellName,
-            organization,
-            workspaceDir,
-            presetSpec: presetObj,
-          },
+          scaffoldPreview: { written: false, preset: presetId, cellName, organization, workspaceDir, presetSpec: presetObj },
           presets: PRESET_LIST,
         },
       };
     }
 
-    case "software_hold": {
+    case "software_hold":
       return await engageSoftwareHold(workspaceDir, args.reason);
-    }
 
     /* -------------------- App-Only Tools -------------------- */
     case "app_get_state": {
@@ -4734,21 +4188,12 @@ async function handleToolCall(name, rawArgs) {
         }
       }
       const [state, driverScan] = await Promise.all([
-        loadEnrichedCellState(workspaceDir, {
-          probeLive: true,
-          readServos: true,
-          allowAutoBind: !args.preset,
-        }),
+        loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: true, allowAutoBind: !args.preset }),
         probeLocalDriverMatches(),
       ]);
       return {
         content: [{ type: "text", text: formatStateSummary(state, { compact: true }) }],
-        structuredContent: {
-          ...state,
-          recommendedDrivers: driverScan.recommendedDrivers,
-          presets: PRESET_LIST,
-          demoMoves: DEMO_MOVES,
-        },
+        structuredContent: { ...state, recommendedDrivers: driverScan.recommendedDrivers, presets: PRESET_LIST, demoMoves: DEMO_MOVES },
       };
     }
 
@@ -4756,32 +4201,21 @@ async function handleToolCall(name, rawArgs) {
       const hasSaveContext = args.saveContext && typeof args.saveContext === "object" && !Array.isArray(args.saveContext);
       const hasCameraCalibration = args.cameraCalibration !== undefined;
       const runLiveCheckFlag = Boolean(args.runLiveCheck);
-      const saveOnly =
-        (hasSaveContext || hasCameraCalibration) &&
-        !runLiveCheckFlag &&
-        !args.includeNetwork &&
-        !args.probeSshHost &&
-        !args.openSshHost;
+      const saveOnly = (hasSaveContext || hasCameraCalibration) && !runLiveCheckFlag && !args.includeNetwork && !args.probeSshHost && !args.openSshHost;
 
       if (saveOnly) {
-        if (hasSaveContext) {
-          writeWorkbenchContext(workspaceDir, args.saveContext);
-        }
-        if (hasCameraCalibration) {
-          writeCameraCalibration(workspaceDir, args.cameraCalibration);
-        }
+        if (hasSaveContext) writeWorkbenchContext(workspaceDir, args.saveContext);
+        if (hasCameraCalibration) writeCameraCalibration(workspaceDir, args.cameraCalibration);
         const localDev = scanLocalDevDevices();
         const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR), { localDev });
         return {
-          content: [
-            {
-              type: "text",
-              text: [
-                hasSaveContext ? `Saved Workbench context to ${path.join(workspaceDir, ".robot-gate", "workbench_context.json")}.` : null,
-                hasCameraCalibration ? `Updated camera calibration in ${path.join(workspaceDir, ".robot-gate", "camera_cal.json")}.` : null,
-              ].filter(Boolean).join("\n"),
-            },
-          ],
+          content: [{
+            type: "text",
+            text: [
+              hasSaveContext && `Saved Workbench context to ${path.join(workspaceDir, ".robot-gate", "workbench_context.json")}.`,
+              hasCameraCalibration && `Updated camera calibration in ${path.join(workspaceDir, ".robot-gate", "camera_cal.json")}.`,
+            ].filter(Boolean).join("\n"),
+          }],
           structuredContent: {
             ...state,
             host: os.hostname(),
@@ -4798,188 +4232,48 @@ async function handleToolCall(name, rawArgs) {
       let effectiveDir = workspaceDir;
       let stateBefore = loadCellState(effectiveDir, STATE_DIR);
       let bridge = createBridgeForState(effectiveDir, stateBefore);
-      const [hwLocal, bridgeProbe] = await Promise.all([
-        probeLocalHardware({
-          cellUrl: stateBefore.cellUrl,
-          gatewayUrl: stateBefore.gatewayUrl,
-          timeoutMs: 350,
-        }),
+      const [hwLocal, bridgeProbe, overheadHealth, lidarHealth] = await Promise.all([
+        probeLocalHardware({ cellUrl: stateBefore.cellUrl, gatewayUrl: stateBefore.gatewayUrl, timeoutMs: 350 }),
         bridge.probe(),
+        depthClientFromEnv().health().catch(() => ({ ok: false })),
+        lidarClientFromEnv().health().catch(() => ({ ok: false, connected: false })),
       ]);
 
       const liveCellDir = resolveLiveCellDir(bridgeProbe);
       let autoBoundLiveCell = false;
-      if (
-        canAutoBindToLiveCell(effectiveDir, stateBefore, liveCellDir, true, {
-          forceOnLiveCheck: runLiveCheckFlag,
-        })
-      ) {
+      if (canAutoBindToLiveCell(effectiveDir, stateBefore, liveCellDir, true, { forceOnLiveCheck: runLiveCheckFlag })) {
         effectiveDir = setActiveWorkspaceDir(liveCellDir);
         stateBefore = loadCellState(effectiveDir, STATE_DIR);
         bridge = createBridgeForState(effectiveDir, stateBefore);
         autoBoundLiveCell = true;
       }
+      if (hasSaveContext) writeWorkbenchContext(effectiveDir, args.saveContext);
+      if (hasCameraCalibration) writeCameraCalibration(effectiveDir, args.cameraCalibration);
 
-      if (hasSaveContext) {
-        writeWorkbenchContext(effectiveDir, args.saveContext);
-      }
-      if (hasCameraCalibration) {
-        writeCameraCalibration(effectiveDir, args.cameraCalibration);
-      }
-
-function probeTcpOrUnix(target, timeoutMs = 250) {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (ok) => {
-      if (!settled) {
-        settled = true;
-        resolve(ok);
-      }
-    };
-    const sock = net.createConnection(target);
-    sock.setTimeout(timeoutMs);
-    sock.once("connect", () => {
-      sock.destroy();
-      finish(true);
-    });
-    sock.once("timeout", () => {
-      sock.destroy();
-      finish(false);
-    });
-    sock.once("error", () => {
-      sock.destroy();
-      finish(false);
-    });
-  });
-}
-
-async function probeMicroduckEndpoints(workspaceDir) {
-  const found = [];
-  let pairing = null;
-  try {
-    const p = path.join(workspaceDir, ".robot-gate", "microduck_pairing.json");
-    if (fs.existsSync(p)) pairing = JSON.parse(fs.readFileSync(p, "utf8"));
-  } catch {
-    pairing = null;
-  }
-
-  const sockPath = process.env.GRAFT_MICRODUCK_SOCKET || pairing?.socket_path || "/run/robotd.sock";
-  if (fs.existsSync(sockPath)) {
-    const ok = await probeTcpOrUnix({ path: sockPath }, 250);
-    found.push({
-      transport: "unix",
-      socketPath: sockPath,
-      reachable: ok,
-      label: `Local robotd (${sockPath})`,
-      pairCmd: `robot-gate microduck pair --socket "${sockPath}" --dir .`,
-    });
-  }
-
-  const port = Number(process.env.GRAFT_MICRODUCK_PORT || pairing?.port || 7788);
-  const hosts = [];
-  if (pairing?.host && !hosts.includes(pairing.host)) hosts.push(pairing.host);
-  for (const h of ["127.0.0.1", "microduck.local", "duckling.local"]) {
-    if (!hosts.includes(h)) hosts.push(h);
-  }
-  const checks = await Promise.all(
-    hosts.map(async (host) => ({
-      host,
-      ok: await probeTcpOrUnix({ host, port }, 250),
-    })),
-  );
-  for (const c of checks) {
-    if (c.ok) {
-      found.push({
-        transport: "tcp",
-        host: c.host,
-        port,
-        reachable: true,
-        label: `microduck-bridge (${c.host}:${port})`,
-        pairCmd: `robot-gate microduck pair --host ${c.host} --port ${port} --dir .`,
-      });
-    }
-  }
-  return found;
-}
-
-      const bridgeMatchesEffectiveDir =
-        !liveCellDir || path.resolve(liveCellDir) === path.resolve(effectiveDir);
-
-      let liveServos = null;
-      if (bridgeProbe.bridgeReachable && bridgeMatchesEffectiveDir) {
-        liveServos = await bridge.readLiveServos();
-      }
-
-      const mergedHw = {
-        ...hwLocal,
-        bridgeReachable: bridgeProbe.bridgeReachable,
-        gatewayReachable: bridgeProbe.gatewayReachable,
-        probedAt: bridgeProbe.probedAt,
-      };
-      const nextBridge = {
-        cellUrl: stateBefore.cellUrl,
-        gatewayUrl: stateBefore.gatewayUrl,
-        reachable: bridgeProbe.bridgeReachable,
-        latencyMs: bridgeProbe.bridgeLatencyMs,
-        version:
-          bridgeProbe.health?.version ??
-          bridgeProbe.health?.robot_gate_version ??
-          null,
-        gatewayReachable: bridgeProbe.gatewayReachable,
-        gatewayLatencyMs: bridgeProbe.gatewayLatencyMs,
-        gatewayEndpoint: bridgeProbe.gatewayEndpoint ?? null,
-        gatewayService: bridgeProbe.gatewayService ?? null,
-        gatewayVersion: bridgeProbe.gatewayVersion ?? null,
-        gatewayAttestationKid: bridgeProbe.gatewayAttestationKid ?? null,
-        gatewayBearerTier: bridgeProbe.gatewayBearerTier ?? null,
-        spocStatus: bridgeProbe.spocStatus ?? null,
-        activeEmbodiment: bridgeProbe.activeEmbodiment ?? null,
-        liveCellDir,
-        cameraConnected: Boolean(
-          bridgeProbe.cameraStatus?.connected ?? bridgeProbe.health?.camera_connected ?? false,
-        ),
-        cameraDevice:
-          bridgeProbe.cameraStatus?.device ??
-          bridgeProbe.cameraStatus?.video_device ??
-          bridgeProbe.health?.camera_device ??
-          null,
-      };
-
+      const bridgeMatchesEffectiveDir = !liveCellDir || path.resolve(liveCellDir) === path.resolve(effectiveDir);
+      const liveServos = bridgeProbe.bridgeReachable && bridgeMatchesEffectiveDir ? await bridge.readLiveServos() : null;
+      const mergedHw = { ...hwLocal, bridgeReachable: bridgeProbe.bridgeReachable, gatewayReachable: bridgeProbe.gatewayReachable, probedAt: bridgeProbe.probedAt };
       const rt = readRuntimeState(effectiveDir, STATE_DIR);
       const patch = {
         hardware: mergedHw,
-        bridge: nextBridge,
+        bridge: buildNextBridgePatch(stateBefore, bridgeProbe, liveCellDir, overheadHealth, lidarHealth),
         liveJoints: liveServos?.ok && liveServos.joints.length > 0 ? liveServos.joints : null,
       };
       if (bridgeProbe.bridgeReachable) {
-        if (typeof bridgeProbe.bobStatus?.armed === "boolean") {
-          patch.armed = stateBefore.estop?.softwareHold ? false : bridgeProbe.bobStatus.armed;
-        } else if (typeof bridgeProbe.health?.armed === "boolean") {
-          patch.armed = stateBefore.estop?.softwareHold ? false : bridgeProbe.health.armed;
-        } else if (typeof bridgeProbe.health?.mode === "string") {
-          patch.armed = stateBefore.estop?.softwareHold
-            ? false
-            : bridgeProbe.health.mode.trim().toLowerCase() === "armed";
-        }
-        if (Number.isFinite(Number(bridgeProbe.bobStatus?.gripper_pct))) {
-          patch.gripperPct = clampPct(bridgeProbe.bobStatus.gripper_pct, rt.gripperPct ?? 50);
-        }
+        const probedArmed = resolveBridgeArmed(bridgeProbe, stateBefore.estop?.softwareHold);
+        if (probedArmed !== undefined) patch.armed = probedArmed;
+        if (Number.isFinite(Number(bridgeProbe.bobStatus?.gripper_pct))) patch.gripperPct = clampPct(bridgeProbe.bobStatus.gripper_pct, rt.gripperPct ?? 50);
       }
       patchRuntimeState(effectiveDir, STATE_DIR, patch);
 
-      const liveCheckDir = hasCellCharterOnDisk(effectiveDir) || fs.existsSync(path.join(effectiveDir, "gate.yaml"))
-        ? effectiveDir
-        : (liveCellDir || effectiveDir);
-
+      const liveCheckDir = hasCellCharterOnDisk(effectiveDir) || fs.existsSync(path.join(effectiveDir, "gate.yaml")) ? effectiveDir : liveCellDir || effectiveDir;
       const [driverScan, microduckEndpoints, networkHosts, sshProbe, sshLaunch, liveCheckResult] = await Promise.all([
         probeLocalDriverMatches(mergedHw),
         probeMicroduckEndpoints(effectiveDir),
         args.includeNetwork ? discoverNetworkHosts({ optIn: args.optIn }) : Promise.resolve(null),
         args.probeSshHost ? probeRemoteSshHost(args.probeSshHost, { optIn: args.optIn }) : Promise.resolve(null),
         args.openSshHost ? launchAntigravitySshWindow(args.openSshHost) : Promise.resolve(null),
-        runLiveCheckFlag
-          ? runLiveHardwareCheck(liveCheckDir, { rebaseline: Boolean(args.rebaseline) })
-          : Promise.resolve(null),
+        runLiveCheckFlag ? runLiveHardwareCheck(liveCheckDir, { rebaseline: Boolean(args.rebaseline) }) : Promise.resolve(null),
       ]);
 
       if (microduckEndpoints.length > 0 && !driverScan.recommendedDrivers.some((d) => d.id === "microduck")) {
@@ -4998,8 +4292,7 @@ async function probeMicroduckEndpoints(workspaceDir) {
       }
 
       if (sshProbe && (stateBefore.initialized || hasCellCharterOnDisk(effectiveDir))) {
-        const prevCtx = readWorkbenchContext(effectiveDir);
-        const prevProbes = Array.isArray(prevCtx.lastSshProbes) ? prevCtx.lastSshProbes : [];
+        const prevProbes = Array.isArray(readWorkbenchContext(effectiveDir).lastSshProbes) ? readWorkbenchContext(effectiveDir).lastSshProbes : [];
         const compactProbe = {
           target: sshProbe.target,
           reachable: Boolean(sshProbe.reachable),
@@ -5008,55 +4301,40 @@ async function probeMicroduckEndpoints(workspaceDir) {
           hasRobotGate: sshProbe.hasRobotGate ?? null,
           probedAt: new Date().toISOString(),
         };
-        const mergedProbes = [
-          compactProbe,
-          ...prevProbes.filter((p) => p && p.target !== compactProbe.target),
-        ].slice(0, 10);
-        writeWorkbenchContext(effectiveDir, { lastSshProbes: mergedProbes });
+        writeWorkbenchContext(effectiveDir, { lastSshProbes: [compactProbe, ...prevProbes.filter((p) => p && p.target !== compactProbe.target)].slice(0, 10) });
       }
 
       if (liveCheckResult?.passed && bridgeProbe.bridgeReachable && typeof bridge.recordTrustRun === "function") {
         const recRun = await bridge.recordTrustRun({ skill_name: "workbench_l0_live_hardware_check" });
-        if (recRun.ok && recRun.data) {
-          liveCheckResult.recordedCleanRun = recRun.data;
-        }
+        if (recRun.ok && recRun.data) liveCheckResult.recordedCleanRun = recRun.data;
       }
 
       const state = enrichCellState(effectiveDir, loadCellState(effectiveDir, STATE_DIR), {
         probeResult: bridgeProbe,
         liveServos,
+        overheadHealth,
+        lidarHealth,
         liveCellDir,
         autoBoundLiveCell,
       });
-      if (liveCheckResult?.receiptSummary) {
-        state.gateReceiptStages = liveCheckResult.receiptSummary;
-      }
+      if (liveCheckResult?.receiptSummary) state.gateReceiptStages = liveCheckResult.receiptSummary;
 
       return {
-        content: [
-          {
-            type: "text",
-            text: [
-              `Hardware Probe (${os.hostname()}):`,
-              `  Serial ports: ${mergedHw.serialPorts.length ? mergedHw.serialPorts.join(", ") : "none detected"}`,
-              `  Cameras: ${mergedHw.cameras.length ? mergedHw.cameras.join(", ") : "none detected"}`,
-              `  Cell Bridge (${state.cellUrl}): ${bridgeProbe.bridgeReachable ? `REACHABLE (${bridgeProbe.bridgeLatencyMs}ms)` : "offline"}`,
-              `  Enforcement Gateway (${state.gatewayUrl}): ${bridgeProbe.gatewayReachable ? `REACHABLE (${bridgeProbe.gatewayLatencyMs}ms)` : "offline"}${state.gatewayInfo?.attestationKid ? ` [kid=${state.gatewayInfo.attestationKid}]` : ""}${state.gatewayInfo?.spocStatus ? ` [SPOC=${state.gatewayInfo.spocStatus}]` : ""}`,
-              `  Camera Feed: ${state.bridge.cameraConnected ? (state.bridge.cameraDevice || "connected") : "offline"}`,
-              `  Active Mode: ${state.mode}`,
-              driverScan.recommendedDrivers.length
-                ? `  Matched Drivers: ${driverScan.recommendedDrivers.map((d) => `${d.label} (${d.packages[0]}${d.installed === true ? " OK" : d.installed === false ? " MISSING" : ""})`).join("; ")}`
-                : null,
-              microduckEndpoints.length
-                ? `  MicroDuck Endpoints: ${microduckEndpoints.map((e) => `${e.label} [${e.reachable ? "REACHABLE" : "PRESENT"}]`).join("; ")}`
-                : null,
-              networkHosts ? `  Network Hosts: ${networkHosts.length} discovered` : null,
-              sshProbe ? `  SSH Probe (${sshProbe.target}): ${sshProbe.reachable ? `ONLINE (agy=${sshProbe.hasAgy ? "yes" : "needs install"}, robot-gate=${sshProbe.hasRobotGate ? "yes" : "needs install"}, drivers=${(sshProbe.recommendedDrivers || []).map((d) => d.id).join(",") || "none"})` : `UNREACHABLE (${sshProbe.error})`}` : null,
-              sshLaunch ? `  SSH Launch (${sshLaunch.target}): ${sshLaunch.launched ? "opened Antigravity SSH window" : (sshLaunch.reason || sshLaunch.error || "command ready")}` : null,
-              liveCheckResult ? `  Live Hardware Check (L0 read-only): ${liveCheckResult.passed ? "PASS" : "FAIL"} (Stage 2 hardware_drift=${state.gateReceiptStages?.hardware_drift || "NOT_MEASURED"})` : null,
-            ].filter(Boolean).join("\n"),
-          },
-        ],
+        content: [{
+          type: "text",
+          text: [
+            `Hardware Probe (${os.hostname()}, mode=${state.mode}):`,
+            `  Serial: ${mergedHw.serialPorts.join(", ") || "none"} · Cameras: ${mergedHw.cameras.join(", ") || "none"}`,
+            `  Bridge (:8785): ${bridgeProbe.bridgeReachable ? `REACHABLE (${bridgeProbe.bridgeLatencyMs}ms)` : "offline"} · Gateway (:8080): ${bridgeProbe.gatewayReachable ? `REACHABLE (${bridgeProbe.gatewayLatencyMs}ms)` : "offline"} · iPhone (:8788): ${formatIphoneBrief(state.iphoneParticipant)}`,
+            `  Servos: ${formatServoBrief(state.servoTelemetry)} · Wrist Cam: ${state.bridge.cameraConnected ? state.bridge.cameraDevice || "connected" : "offline"}`,
+            driverScan.recommendedDrivers.length && `  Drivers: ${driverScan.recommendedDrivers.map((d) => `${d.label} (${d.packages[0]}${d.installed === true ? " OK" : d.installed === false ? " MISSING" : ""})`).join("; ")}`,
+            microduckEndpoints.length && `  MicroDuck: ${microduckEndpoints.map((e) => `${e.label} [${e.reachable ? "REACHABLE" : "PRESENT"}]`).join("; ")}`,
+            networkHosts && `  Network Hosts: ${networkHosts.length} discovered`,
+            sshProbe && `  SSH (${sshProbe.target}): ${sshProbe.reachable ? `ONLINE (agy=${sshProbe.hasAgy ? "yes" : "missing"}, robot-gate=${sshProbe.hasRobotGate ? "yes" : "missing"})` : `UNREACHABLE (${sshProbe.error})`}`,
+            sshLaunch && `  SSH Launch (${sshLaunch.target}): ${sshLaunch.launched ? "opened window" : sshLaunch.reason || sshLaunch.error || "command ready"}`,
+            liveCheckResult && `  Live Check (L0): ${liveCheckResult.passed ? "PASS" : "FAIL"} (hardware_drift=${state.gateReceiptStages?.hardware_drift || "NOT_MEASURED"})`,
+          ].filter(Boolean).join("\n"),
+        }],
         structuredContent: {
           ...state,
           host: os.hostname(),
@@ -5077,78 +4355,31 @@ async function probeMicroduckEndpoints(workspaceDir) {
     }
 
     case "app_scaffold_cell": {
-      const presetId = normalizePresetId(args.preset || "demo-arm");
-      const presetObj = getPreset(presetId);
-      const cellName = (args.cellName || args.cell_name || `${presetId}-cell-01`).trim();
-      const organization = (args.organization || args.org || "Graft Robotics Lab").trim();
-      const result = scaffoldCell({
-        workspaceDir,
-        preset: presetId,
-        cellName,
-        organization,
-        optIn: args.optIn,
-      });
-      patchRuntimeState(workspaceDir, STATE_DIR, {
-        preset: presetId,
-        cellName: result.cellName,
-        organization: result.organization,
-        tcp_m: presetObj.home_m,
-        joints: computeAnalyticalJoints(presetId, presetObj.home_m),
-        poseJointsDeg: null,
-        armed: false,
-        gripperPct: 50,
-        lastProposal: null,
-        trust: { level: "L0_OBSERVE", cleanRuns: 0, leaseExpiresAt: null },
-      });
-      pushRuntimeReceipt(workspaceDir, result.receipt);
-      const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+      const { presetId, result, state } = writeScaffoldedCellAndReset(workspaceDir, args);
       return {
-        content: [
-          {
-            type: "text",
-            text: `Scaffolded & Ed25519-signed '${result.cellName}' (${presetId}) in ${result.workspaceDir} at L0_OBSERVE (kid=${result.kid}).`,
-          },
-        ],
-        structuredContent: {
-          ...state,
-          ok: true,
-          trustTier: "L0_OBSERVE",
-          sha256: result.robotMdSha256,
-          kid: result.kid,
-          scaffoldResult: { written: true, ...result },
-        },
+        content: [{ type: "text", text: `Scaffolded & Ed25519-signed '${result.cellName}' (${presetId}) in ${result.workspaceDir} at L0_OBSERVE (kid=${result.kid}).` }],
+        structuredContent: { ...state, ok: true, trustTier: "L0_OBSERVE", sha256: result.robotMdSha256, kid: result.kid, scaffoldResult: { written: true, ...result } },
       };
     }
 
-    case "app_preview_motion": {
-      const isPointPreview = !Array.isArray(args.steps) && Boolean(args.target || args.target_xyz);
-      return runPreviewInternal(workspaceDir, args, isPointPreview);
-    }
+    case "app_preview_motion":
+      return runPreviewInternal(workspaceDir, args, !Array.isArray(args.steps) && Boolean(args.target || args.target_xyz));
 
-    case "app_execute_motion": {
+    case "app_execute_motion":
       return await runExecuteInternal(workspaceDir, args, true);
-    }
 
     case "app_run_demo_sequence": {
       const state0 = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
       const useDemoEnvelope = state0.preset === "demo-arm" || !state0.initialized;
       const activePreset = getPreset(useDemoEnvelope ? "demo-arm" : state0.preset);
-      const evalEnvelope = useDemoEnvelope
-        ? { workspace: activePreset.workspace, keepOuts: activePreset.keepOuts }
-        : state0.envelope;
+      const evalEnvelope = useDemoEnvelope ? { workspace: activePreset.workspace, keepOuts: activePreset.keepOuts } : state0.envelope;
       const evalLimits = useDemoEnvelope ? activePreset.limits : state0.limits;
-      const demoMoves = buildDemoMovesForEnvelope({
-        presetId: activePreset.id,
-        envelope: evalEnvelope,
-        limits: evalLimits,
-        home_m: activePreset.home_m,
-      });
+      const demoMoves = buildDemoMovesForEnvelope({ presetId: activePreset.id, envelope: evalEnvelope, limits: evalLimits, home_m: activePreset.home_m });
 
       let simTcp = activePreset.home_m.slice();
       const results = [];
       let allowedCount = 0;
       let deniedCount = 0;
-
       for (const move of demoMoves) {
         const ev = evaluateSweptPlan({
           goal: move.goal,
@@ -5163,61 +4394,24 @@ async function probeMicroduckEndpoints(workspaceDir) {
           initialized: state0.initialized,
           presetId: activePreset.id,
         });
-
-        if (ev.approved) {
-          allowedCount += 1;
-          simTcp = ev.segments[ev.segments.length - 1].to_m.slice();
-        } else {
-          deniedCount += 1;
-        }
-
-        const rcpt = {
-          ...ev.receiptPreview,
-          receiptId: `rcpt-${sha256Hex(move.id + ev.planHash + ev.tsUtc).slice(0, 12)}`,
-          moveId: move.id,
-          label: move.label,
-        };
+        if (ev.approved) { allowedCount += 1; simTcp = ev.segments[ev.segments.length - 1].to_m.slice(); }
+        else deniedCount += 1;
+        const rcpt = { ...ev.receiptPreview, receiptId: `rcpt-${sha256Hex(move.id + ev.planHash + ev.tsUtc).slice(0, 12)}`, moveId: move.id, label: move.label };
         pushRuntimeReceipt(workspaceDir, rcpt);
-        results.push({
-          moveId: move.id,
-          label: move.label,
-          expectedVerdict: move.expectedVerdict,
-          verdict: ev.approved ? "ALLOW" : "DENY",
-          ...ev,
-          receipt: rcpt,
-        });
+        results.push({ moveId: move.id, label: move.label, expectedVerdict: move.expectedVerdict, verdict: ev.approved ? "ALLOW" : "DENY", ...ev, receipt: rcpt });
       }
 
-      const lastEv = results[results.length - 1];
       patchRuntimeState(workspaceDir, STATE_DIR, {
         tcp_m: simTcp,
         joints: computeAnalyticalJoints(state0.preset, simTcp, state0.joints),
         poseJointsDeg: null,
-        lastProposal: lastEv,
+        lastProposal: results[results.length - 1],
       });
-
       const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
-      const lines = results.map(
-        (r, i) =>
-          `  ${i + 1}. [${r.verdict}] ${r.label} - margin ${r.minMarginMm} mm (${r.checkLatencyUs} µs)${r.denyCodes.length ? ` [${r.denyCodes.join(", ")}]` : ""}`,
-      );
+      const lines = results.map((r, i) => `  ${i + 1}. [${r.verdict}] ${r.label} (${r.minMarginMm} mm, ${r.checkLatencyUs} µs)${r.denyCodes.length ? ` [${r.denyCodes.join(", ")}]` : ""}`);
       return {
-        content: [
-          {
-            type: "text",
-            text: `Demo Sequence Complete: ${allowedCount} ALLOW / ${deniedCount} DENY (6 moves total)\n${lines.join("\n")}`,
-          },
-        ],
-        structuredContent: {
-          ...state,
-          demoSummary: {
-            total: results.length,
-            allowed: allowedCount,
-            denied: deniedCount,
-            moves: results,
-          },
-          moves: results,
-        },
+        content: [{ type: "text", text: `Demo Sequence: ${allowedCount} ALLOW / ${deniedCount} DENY (6 moves)\n${lines.join("\n")}` }],
+        structuredContent: { ...state, demoSummary: { total: results.length, allowed: allowedCount, denied: deniedCount, moves: results }, moves: results },
       };
     }
 
@@ -5226,59 +4420,26 @@ async function probeMicroduckEndpoints(workspaceDir) {
       const rawWs = args.workspace || args.bounds?.workspace;
       const rawKeepOuts = args.keepOuts || args.keep_outs || args.bounds?.keepOuts || args.bounds?.keep_outs || [];
       const limits = args.limits || null;
-
       if (!rawWs || !isValidBox(rawWs)) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: "DENY (INVALID_ENVELOPE_BOX): workspace must have finite min < max on all 3 axes." }],
-          structuredContent: { ...stateBefore, ok: false, code: "INVALID_ENVELOPE_BOX" },
-        };
+        return { isError: true, content: [{ type: "text", text: "DENY (INVALID_ENVELOPE_BOX): workspace must have finite min < max on all 3 axes." }], structuredContent: { ...stateBefore, ok: false, code: "INVALID_ENVELOPE_BOX" } };
       }
-
-      const normalizedWs = {
-        min_m: (rawWs.min_m || rawWs.min).map(Number),
-        max_m: (rawWs.max_m || rawWs.max).map(Number),
-      };
-      const normalizedKeepOuts = rawKeepOuts.map((k, idx) => ({
-        id: String(k.id || k.name || `keepout_${idx + 1}`),
-        min_m: (k.min_m || k.min).map(Number),
-        max_m: (k.max_m || k.max).map(Number),
-      }));
-
+      const normalizedWs = { min_m: (rawWs.min_m || rawWs.min).map(Number), max_m: (rawWs.max_m || rawWs.max).map(Number) };
+      const normalizedKeepOuts = rawKeepOuts.map((k, idx) => ({ id: String(k.id || k.name || `keepout_${idx + 1}`), min_m: (k.min_m || k.min).map(Number), max_m: (k.max_m || k.max).map(Number) }));
       for (const ko of normalizedKeepOuts) {
         if (!isValidBox(ko)) {
-          return {
-            isError: true,
-            content: [{ type: "text", text: `DENY (INVALID_ENVELOPE_BOX): keep-out '${ko.id}' has invalid bounds.` }],
-            structuredContent: { ...stateBefore, ok: false, code: "INVALID_ENVELOPE_BOX" },
-          };
+          return { isError: true, content: [{ type: "text", text: `DENY (INVALID_ENVELOPE_BOX): keep-out '${ko.id}' has invalid bounds.` }], structuredContent: { ...stateBefore, ok: false, code: "INVALID_ENVELOPE_BOX" } };
         }
       }
 
       if (stateBefore.initialized) {
-        const res = updateBoundsAndResign({
-          workspaceDir,
-          workspace: normalizedWs,
-          keepOuts: normalizedKeepOuts,
-          limits,
-        });
-        if (!res.ok) {
-          return {
-            isError: true,
-            content: [{ type: "text", text: `Bounds update failed (${res.code}): ${res.error}` }],
-            structuredContent: { ...stateBefore, ...res },
-          };
-        }
+        const res = updateBoundsAndResign({ workspaceDir, workspace: normalizedWs, keepOuts: normalizedKeepOuts, limits });
+        if (!res.ok) return { isError: true, content: [{ type: "text", text: `Bounds update failed (${res.code}): ${res.error}` }], structuredContent: { ...stateBefore, ...res } };
         if (res.receipt) pushRuntimeReceipt(workspaceDir, res.receipt);
         if (res.demotedToL0) {
           const rt = readRuntimeState(workspaceDir, STATE_DIR);
-          patchRuntimeState(workspaceDir, STATE_DIR, {
-            armed: false,
-            trust: { ...(rt.trust || {}), level: "L0_OBSERVE", leaseExpiresAt: null, cleanRuns: 0 },
-          });
+          patchRuntimeState(workspaceDir, STATE_DIR, { armed: false, trust: { ...(rt.trust || {}), level: "L0_OBSERVE", leaseExpiresAt: null, cleanRuns: 0 } });
           const bridge = createBridgeForState(workspaceDir, stateBefore);
-          const probe = await bridge.probe();
-          if (probe.bridgeReachable) {
+          if ((await bridge.probe()).bridgeReachable) {
             await Promise.all([
               bridge.demoteTrust({ target_level: "L0_OBSERVE", reason: "bounds_widened_auto_demote", operator: "graft-workbench" }),
               bridge.disarm(),
@@ -5287,144 +4448,60 @@ async function probeMicroduckEndpoints(workspaceDir) {
         }
         const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
         return {
-          content: [
-            {
-              type: "text",
-              text: [
-                `Bounds ${res.classification} & Ed25519 Re-Signed (kid=${res.kid})`,
-                res.demotedToL0
-                  ? `AUTO-DEMOTED to L0_OBSERVE because bounds were widened or a keep-out was shrunk/removed.`
-                  : `Trust tier preserved (${state.trust.level}).`,
-                `Changes (${res.changes.length}): ${res.changes.map((c) => `${c.target} (${c.direction})`).join(", ") || "none"}`,
-              ].join("\n"),
-            },
-          ],
-          structuredContent: {
-            ...state,
-            ok: true,
-            widened: res.widened,
-            classification: res.classification,
-            demotedToL0: res.demotedToL0,
-            trustTier: state.trust.level,
-            sha256: res.robotMdSha256,
-            boundsDiff: res,
-          },
+          content: [{
+            type: "text",
+            text: `Bounds ${res.classification} & Ed25519 Re-Signed (kid=${res.kid}). ${res.demotedToL0 ? "AUTO-DEMOTED to L0_OBSERVE on widen." : `Trust preserved (${state.trust.level}).`} Changes: ${res.changes.map((c) => `${c.target}(${c.direction})`).join(", ") || "none"}.`,
+          }],
+          structuredContent: { ...state, ok: true, widened: res.widened, classification: res.classification, demotedToL0: res.demotedToL0, trustTier: state.trust.level, sha256: res.robotMdSha256, boundsDiff: res },
         };
       }
 
-      // Uninitialized demo mode: compute exact Tighten vs Widen diff and auto-demote to L0 on widen
-      const diff = computeBoundsDiff(
-        stateBefore.envelope,
-        { workspace: normalizedWs, keepOuts: normalizedKeepOuts },
-        stateBefore.limits,
-        limits || stateBefore.limits,
-      );
-      const demotedToL0 = diff.widened;
+      const diff = computeBoundsDiff(stateBefore.envelope, { workspace: normalizedWs, keepOuts: normalizedKeepOuts }, stateBefore.limits, limits || stateBefore.limits);
       const rt = readRuntimeState(workspaceDir, STATE_DIR);
       patchRuntimeState(workspaceDir, STATE_DIR, {
         envelope: { workspace: normalizedWs, keepOuts: normalizedKeepOuts },
         ...(limits ? { limits: { ...stateBefore.limits, ...limits } } : {}),
-        ...(demotedToL0
-          ? { armed: false, trust: { ...(rt.trust || {}), level: "L0_OBSERVE", leaseExpiresAt: null, cleanRuns: 0 } }
-          : {}),
+        ...(diff.widened ? { armed: false, trust: { ...(rt.trust || {}), level: "L0_OBSERVE", leaseExpiresAt: null, cleanRuns: 0 } } : {}),
       });
       const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
       return {
-        content: [
-          {
-            type: "text",
-            text: `Demo Bounds ${diff.classification}.${demotedToL0 ? " Trust auto-demoted to L0_OBSERVE." : ""} Scaffold the cell to Ed25519-sign on disk.`,
-          },
-        ],
-        structuredContent: {
-          ...state,
-          ok: true,
-          widened: diff.widened,
-          classification: diff.classification,
-          demotedToL0,
-          trustTier: state.trust.level,
-          sha256: state.charter.sha256,
-          boundsDiff: { ...diff, demotedToL0 },
-        },
+        content: [{ type: "text", text: `Demo Bounds ${diff.classification}.${diff.widened ? " Auto-demoted to L0_OBSERVE." : ""} Scaffold to Ed25519-sign on disk.` }],
+        structuredContent: { ...state, ok: true, widened: diff.widened, classification: diff.classification, demotedToL0: diff.widened, trustTier: state.trust.level, sha256: state.charter.sha256, boundsDiff: { ...diff, demotedToL0: diff.widened } },
       };
     }
 
     case "app_set_trust_tier": {
-      const stateBefore = await loadEnrichedCellState(workspaceDir, {
-        probeLive: true,
-        readServos: false,
-        allowAutoBind: true,
-      });
+      const stateBefore = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: false, allowAutoBind: true });
       const effectiveDir = stateBefore.workspaceDir || workspaceDir;
-      const rawTarget = args.level ?? args.tier ?? args.targetLevel;
-      const targetLevel = normalizeTrustLevel(rawTarget);
+      const targetLevel = normalizeTrustLevel(args.level ?? args.tier ?? args.targetLevel);
       if (!targetLevel || !TRUST_ORDER.includes(targetLevel)) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: `Invalid trust level '${String(rawTarget ?? "")}'. Expected one of: ${TRUST_ORDER.join(", ")} (or 0-3).` }],
-          structuredContent: { ...stateBefore, trustChange: { ok: false, error: "Invalid trust level" } },
-        };
+        return { isError: true, content: [{ type: "text", text: `Invalid trust level '${String(args.level ?? "")}'. Expected: ${TRUST_ORDER.join(", ")} (0-3).` }], structuredContent: { ...stateBefore, trustChange: { ok: false, error: "Invalid trust level" } } };
       }
 
-      const curIdx = TRUST_ORDER.indexOf(stateBefore.trust.level);
-      const nextIdx = TRUST_ORDER.indexOf(targetLevel);
-      const isPromotion = nextIdx > curIdx;
-      const isDemotion = nextIdx < curIdx;
-      const humanConfirmed = Boolean(
-        args.humanConfirmed ??
-          args.human_confirmed ??
-          args.confirmed ??
-          args.workspaceClear ??
-          args.workspace_clear,
-      );
+      const isPromotion = TRUST_ORDER.indexOf(targetLevel) > TRUST_ORDER.indexOf(stateBefore.trust.level);
+      const isDemotion = TRUST_ORDER.indexOf(targetLevel) < TRUST_ORDER.indexOf(stateBefore.trust.level);
+      const humanConfirmed = Boolean(args.humanConfirmed ?? args.human_confirmed ?? args.confirmed ?? args.workspaceClear ?? args.workspace_clear);
       const estopVerified = Boolean(args.estopVerified ?? args.estop_verified ?? args.estopConfirmed);
       const reason = String(args.reason || (isPromotion ? "operator_promotion" : "operator_demotion"));
       const operator = String(args.operator || "graft-workbench");
 
+      const denyTrust = (msg, error) => ({
+        isError: true,
+        content: [{ type: "text", text: msg }],
+        structuredContent: { ...stateBefore, trustChange: { ok: false, from: stateBefore.trust.level, to: targetLevel, error } },
+      });
+
       if (isPromotion) {
-        if (stateBefore.estop.softwareHold) {
-          return {
-            isError: true,
-            content: [{ type: "text", text: "DENY (SOFTWARE_ESTOP_LATCHED): Cannot promote trust tier while software HOLD is active." }],
-            structuredContent: {
-              ...stateBefore,
-              trustChange: { ok: false, from: stateBefore.trust.level, to: targetLevel, error: "SOFTWARE_ESTOP_LATCHED" },
-            },
-          };
-        }
-        if (stateBefore.initialized && !stateBefore.charter.signed) {
-          return {
-            isError: true,
-            content: [{ type: "text", text: "DENY (ERR_INVALID_SIGNATURE): Cannot promote trust tier while ROBOT.md/envelope.json signature is invalid." }],
-            structuredContent: {
-              ...stateBefore,
-              trustChange: { ok: false, from: stateBefore.trust.level, to: targetLevel, error: "ERR_INVALID_SIGNATURE" },
-            },
-          };
-        }
+        if (stateBefore.estop.softwareHold) return denyTrust("DENY (SOFTWARE_ESTOP_LATCHED): Cannot promote while software HOLD is active.", "SOFTWARE_ESTOP_LATCHED");
+        if (stateBefore.initialized && !stateBefore.charter.signed) return denyTrust("DENY (ERR_INVALID_SIGNATURE): Cannot promote while charter signature is invalid.", "ERR_INVALID_SIGNATURE");
         if (!humanConfirmed || !estopVerified) {
-          return {
-            isError: true,
-            content: [
-              {
-                type: "text",
-                text: `DENY: Promoting from ${stateBefore.trust.level} to ${targetLevel} requires humanConfirmed/workspaceClear=true AND estopVerified=true (physical ISO 13850 E-stop confirmed).`,
-              },
-            ],
-            structuredContent: {
-              ...stateBefore,
-              trustChange: {
-                ok: false,
-                from: stateBefore.trust.level,
-                to: targetLevel,
-                error: "Requires humanConfirmed/workspaceClear=true and estopVerified=true",
-              },
-            },
-          };
+          return denyTrust(
+            `DENY: Promoting ${stateBefore.trust.level} -> ${targetLevel} requires humanConfirmed/workspaceClear=true AND estopVerified=true (ISO 13850 E-stop).`,
+            "Requires humanConfirmed/workspaceClear=true and estopVerified=true",
+          );
         }
       }
 
-      // Forward to live robot-gate (:8785) only when bound to this workspace
       let bridgeForwarded = false;
       let bridgeResponse = null;
       if (isBridgeBoundToWorkspace(effectiveDir, stateBefore)) {
@@ -5439,105 +4516,44 @@ async function probeMicroduckEndpoints(workspaceDir) {
             sim_only: Boolean(args.simOnly ?? args.sim_only ?? false),
           });
           if (!bridgeResponse.ok || bridgeResponse.data?.ok === false) {
-            const rawErr =
-              bridgeResponse.error ||
-              (typeof bridgeResponse.data?.detail === "string"
-                ? bridgeResponse.data.detail
-                : bridgeResponse.data?.detail?.message || bridgeResponse.data?.error || bridgeResponse.data?.reason) ||
-              "Live bridge rejected trust promotion";
-            const errStr = typeof rawErr === "string" ? rawErr : JSON.stringify(rawErr);
+            const errStr = extractBridgeError(bridgeResponse, "Live bridge rejected trust promotion");
             return {
               isError: true,
-              content: [
-                {
-                  type: "text",
-                  text: `DENY BY LIVE BRIDGE: Trust promotion to ${targetLevel} rejected (${errStr}).`,
-                },
-              ],
-              structuredContent: {
-                ...stateBefore,
-                trustChange: {
-                  ok: false,
-                  from: stateBefore.trust.level,
-                  to: targetLevel,
-                  error: errStr,
-                  bridgeForwarded: false,
-                  bridgeResponse,
-                },
-              },
+              content: [{ type: "text", text: `DENY BY LIVE BRIDGE: Trust promotion to ${targetLevel} rejected (${errStr}).` }],
+              structuredContent: { ...stateBefore, trustChange: { ok: false, from: stateBefore.trust.level, to: targetLevel, error: errStr, bridgeForwarded: false, bridgeResponse } },
             };
           }
           bridgeForwarded = true;
         } else if (isDemotion) {
-          bridgeResponse = await bridge.demoteTrust({
-            target_level: targetLevel,
-            reason,
-            operator,
-          });
+          bridgeResponse = await bridge.demoteTrust({ target_level: targetLevel, reason, operator });
           bridgeForwarded = Boolean(bridgeResponse.ok);
         }
       }
 
       const leaseMinutes = Number(args.leaseMinutes ?? args.ttlMinutes ?? 30);
-      const leaseExpiresAt =
-        targetLevel === "L0_OBSERVE"
-          ? null
-          : new Date(Date.now() + Math.max(1, Math.min(240, leaseMinutes)) * 60_000).toISOString();
-
+      const leaseExpiresAt = targetLevel === "L0_OBSERVE" ? null : new Date(Date.now() + Math.max(1, Math.min(240, leaseMinutes)) * 60_000).toISOString();
       const rt = readRuntimeState(effectiveDir, STATE_DIR);
       patchRuntimeState(effectiveDir, STATE_DIR, {
         ...(targetLevel === "L0_OBSERVE" ? { armed: false } : {}),
-        trust: {
-          ...(rt.trust || {}),
-          level: targetLevel,
-          leaseExpiresAt,
-          cleanRuns: stateBefore.trust.cleanRuns,
-        },
-        estop: {
-          ...(rt.estop || {}),
-          hardwareStatus: estopVerified ? "VERIFIED_OPERATOR" : stateBefore.estop.hardwareStatus,
-          softwareHold: stateBefore.estop.softwareHold,
-          holdReason: stateBefore.estop.holdReason,
-        },
+        trust: { ...(rt.trust || {}), level: targetLevel, leaseExpiresAt, cleanRuns: stateBefore.trust.cleanRuns },
+        estop: { ...(rt.estop || {}), hardwareStatus: estopVerified ? "VERIFIED_OPERATOR" : stateBefore.estop.hardwareStatus, softwareHold: stateBefore.estop.softwareHold, holdReason: stateBefore.estop.holdReason },
       });
-
-      if (stateBefore.initialized) {
-        setTrustTierOnDisk({
-          workspaceDir: effectiveDir,
-          level: targetLevel,
-          reason,
-          leaseExpiresAt,
-        });
-      }
+      if (stateBefore.initialized) setTrustTierOnDisk({ workspaceDir: effectiveDir, level: targetLevel, reason, leaseExpiresAt });
 
       const state = enrichCellState(effectiveDir, loadCellState(effectiveDir, STATE_DIR));
       const tier = getTrustTier(targetLevel);
       return {
-        content: [
-          {
-            type: "text",
-            text: `Trust Tier updated: ${stateBefore.trust.level} -> ${tier.level} (${tier.label})${leaseExpiresAt ? ` | Lease expires: ${leaseExpiresAt}` : ""}${bridgeForwarded ? " | Synced with robot-gate :8785" : ""}`,
-          },
-        ],
+        content: [{ type: "text", text: `Trust Tier: ${stateBefore.trust.level} -> ${tier.level} (${tier.label})${leaseExpiresAt ? ` · Lease until ${leaseExpiresAt}` : ""}${bridgeForwarded ? " · Synced :8785" : ""}` }],
         structuredContent: {
           ...state,
           trustTier: state.trust.level,
-          trustChange: {
-            ok: true,
-            from: stateBefore.trust.level,
-            to: targetLevel,
-            reason,
-            leaseExpiresAt,
-            bridgeForwarded,
-            ...(bridgeResponse ? { bridgeResponse } : {}),
-          },
+          trustChange: { ok: true, from: stateBefore.trust.level, to: targetLevel, reason, leaseExpiresAt, bridgeForwarded, ...(bridgeResponse ? { bridgeResponse } : {}) },
         },
       };
     }
 
-    case "app_software_hold": {
+    case "app_software_hold":
       return await engageSoftwareHold(workspaceDir, args.reason);
-    }
 
     case "app_clear_software_hold": {
       const stateBefore = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: false });
@@ -5549,20 +4565,8 @@ async function probeMicroduckEndpoints(workspaceDir) {
       if (!humanConfirmed || !estopVerified) {
         return {
           isError: true,
-          content: [
-            {
-              type: "text",
-              text: "DENY: Clearing software HOLD requires humanConfirmed=true AND estopVerified=true (confirm physical cell & ISO 13850 E-stop loop first).",
-            },
-          ],
-          structuredContent: {
-            ...stateBefore,
-            holdAction: {
-              ok: false,
-              softwareHold: stateBefore.estop.softwareHold,
-              error: "Requires humanConfirmed=true and estopVerified=true",
-            },
-          },
+          content: [{ type: "text", text: "DENY: Clearing software HOLD requires humanConfirmed=true AND estopVerified=true (ISO 13850 E-stop)." }],
+          structuredContent: { ...stateBefore, holdAction: { ok: false, softwareHold: stateBefore.estop.softwareHold, error: "Requires humanConfirmed=true and estopVerified=true" } },
         };
       }
 
@@ -5570,178 +4574,103 @@ async function probeMicroduckEndpoints(workspaceDir) {
       let bridgeResponse = null;
       if (isBridgeBoundToWorkspace(workspaceDir, stateBefore)) {
         const bridge = createBridgeForState(workspaceDir, stateBefore);
-        bridgeResponse = await bridge.releaseHold({
-          operator,
-          physical_estop_verified: true,
-        });
+        bridgeResponse = await bridge.releaseHold({ operator, physical_estop_verified: true });
         if (!bridgeResponse.ok || bridgeResponse.data?.ok === false) {
           return {
             isError: true,
-            content: [
-              {
-                type: "text",
-                text: `DENY BY LIVE BRIDGE: Could not release software HOLD (${bridgeResponse.error || "bridge refused release"}).`,
-              },
-            ],
-            structuredContent: {
-              ...stateBefore,
-              holdAction: {
-                ok: false,
-                softwareHold: stateBefore.estop.softwareHold,
-                error: bridgeResponse.error || "Live bridge refused hold release",
-                bridgeForwarded: false,
-                bridgeResponse,
-              },
-            },
+            content: [{ type: "text", text: `DENY BY LIVE BRIDGE: Could not release software HOLD (${bridgeResponse.error || "refused"}).` }],
+            structuredContent: { ...stateBefore, holdAction: { ok: false, softwareHold: stateBefore.estop.softwareHold, error: bridgeResponse.error || "Live bridge refused hold release", bridgeForwarded: false, bridgeResponse } },
           };
         }
         bridgeForwarded = true;
       }
 
       const rt = readRuntimeState(workspaceDir, STATE_DIR);
-      patchRuntimeState(workspaceDir, STATE_DIR, {
-        estop: {
-          ...(rt.estop || {}),
-          hardwareStatus: "VERIFIED_OPERATOR",
-          softwareHold: false,
-          holdReason: null,
-        },
-      });
-
-      if (stateBefore.initialized) {
-        appendAuditEntry(workspaceDir, "SOFTWARE_HOLD_CLEARED", { reason, humanConfirmed, estopVerified, bridgeForwarded }, "graft-workbench");
-      }
-
+      patchRuntimeState(workspaceDir, STATE_DIR, { estop: { ...(rt.estop || {}), hardwareStatus: "VERIFIED_OPERATOR", softwareHold: false, holdReason: null } });
+      if (stateBefore.initialized) appendAuditEntry(workspaceDir, "SOFTWARE_HOLD_CLEARED", { reason, humanConfirmed, estopVerified, bridgeForwarded }, "graft-workbench");
       const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
       return {
-        content: [
-          {
-            type: "text",
-            text: `Software HOLD cleared (${reason})${bridgeForwarded ? " | Released on robot-gate :8785" : ""}. Active trust tier: ${state.trust.level}.`,
-          },
-        ],
-        structuredContent: {
-          ...state,
-          holdAction: {
-            ok: true,
-            softwareHold: false,
-            reason,
-            bridgeForwarded,
-            ...(bridgeResponse ? { bridgeResponse } : {}),
-          },
-        },
+        content: [{ type: "text", text: `Software HOLD cleared (${reason})${bridgeForwarded ? " · Released on :8785" : ""}. Active trust: ${state.trust.level}.` }],
+        structuredContent: { ...state, holdAction: { ok: true, softwareHold: false, reason, bridgeForwarded, ...(bridgeResponse ? { bridgeResponse } : {}) } },
       };
     }
 
     case "app_get_camera_frame": {
-      const want = ["oakd", "usb"].includes(String(args.source || "").toLowerCase()) ? String(args.source).toLowerCase() : "auto";
+      const rawSrc = String(args.source || "").trim().toLowerCase();
+      const want = ["oakd", "usb", "wrist", "overhead", "side"].includes(rawSrc) ? rawSrc : "auto";
       const requestedDevice = typeof args.device === "string" && /^\/dev\/video\d+$/.test(args.device.trim()) ? args.device.trim() : null;
       const wantDetect = args.detect !== false;
-
-      const listRealCameras = (oakdHealth) => {
-        const cams = [
-          { id: "auto", source: "auto", device: null, label: oakdHealth?.ok ? "Auto (OAK-D Lite)" : "Auto (Best Camera)" },
-          {
-            id: "oakd",
-            source: "oakd",
-            device: "oakd-lite",
-            label: oakdHealth?.ok ? `OAK-D Lite${oakdHealth.mxid ? ` (${oakdHealth.mxid.slice(-4)})` : ""} · Depth` : "OAK-D Lite (offline)",
-            online: Boolean(oakdHealth?.ok),
-          },
-        ];
-        const seenCards = new Set();
-        try {
-          const sysDir = "/sys/class/video4linux";
-          if (fs.existsSync(sysDir)) {
-            const entries = fs
-              .readdirSync(sysDir)
-              .filter((n) => /^video\d+$/.test(n))
-              .sort((a, b) => Number(a.slice(5)) - Number(b.slice(5)));
-            for (const ent of entries) {
-              const namePath = path.join(sysDir, ent, "name");
-              const rawName = fs.existsSync(namePath) ? fs.readFileSync(namePath, "utf8").trim() : ent;
-              if (/pispbe|rpi-hevc|bcm2835-isp|bcm2835-codec|rpivid/i.test(rawName)) continue;
-              let devReal = ent;
-              try {
-                devReal = fs.realpathSync(path.join(sysDir, ent, "device"));
-              } catch {
-                devReal = rawName;
-              }
-              const groupKey = `${rawName}::${devReal}`;
-              if (seenCards.has(groupKey)) continue;
-              seenCards.add(groupKey);
-              const devPath = `/dev/${ent}`;
-              cams.push({
-                id: `usb:${devPath}`,
-                source: "usb",
-                device: devPath,
-                label: `${rawName.replace(/:.*$/, "").trim() || "USB Cam"} (${devPath})`,
-                online: true,
-              });
-            }
-          }
-        } catch {
-          // ignore non-Linux / restricted sysfs
-        }
-        if (!cams.some((c) => c.source === "usb")) {
-          cams.push({ id: "usb", source: "usb", device: "/dev/video0", label: "USB Webcam (:8785)", online: null });
-        }
-        return cams;
-      };
-
-      const captureLocalV4l2Jpeg = (devPath) =>
-        new Promise((resolve) => {
-          const chunks = [];
-          const proc = spawn("ffmpeg", [
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "v4l2",
-            "-video_size",
-            "640x480",
-            "-i",
-            devPath,
-            "-frames:v",
-            "1",
-            "-q:v",
-            "6",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "mjpeg",
-            "-",
-          ]);
-          const timer = setTimeout(() => {
-            try {
-              proc.kill("SIGKILL");
-            } catch {
-              // ignore
-            }
-            resolve(null);
-          }, 2200);
-          proc.stdout.on("data", (d) => chunks.push(d));
-          proc.on("error", () => {
-            clearTimeout(timer);
-            resolve(null);
-          });
-          proc.on("close", (code) => {
-            clearTimeout(timer);
-            const buf = Buffer.concat(chunks);
-            if (code === 0 && buf.length > 256) {
-              resolve({ dataUri: `data:image/jpeg;base64,${buf.toString("base64")}`, bytes: buf.length });
-            } else {
-              resolve(null);
-            }
-          });
-        });
+      const wantOverheadOnly = want === "oakd" || want === "overhead";
+      const wantWristOnly = want === "usb" || want === "wrist";
 
       const depth = depthClientFromEnv();
-      const h = await depth.health({ fresh: want === "oakd" });
-      const availableCameras = listRealCameras(h);
+      const lc = lidarClientFromEnv();
+      const [h, lidarH] = await Promise.all([
+        depth.health({ fresh: wantOverheadOnly }).catch(() => ({ ok: false })),
+        lc.health({ fresh: want === "side" }).catch(() => ({ ok: false, connected: false })),
+      ]);
+      const baseIphone = normalizeIphoneParticipant(lidarH);
+      const availableCameras = listAvailableCameras(h, baseIphone);
+
+      if (want === "side") {
+        const lPair = await lc.pair();
+        const ip = normalizeIphoneParticipant(lPair?.ok ? lPair : lidarH);
+        const camsWithSide = listAvailableCameras(h, ip);
+        if (lPair?.ok && lPair.rgb_data_uri) {
+          const payload = {
+            connected: true,
+            device: ip.deviceName || "iPhone LiDAR Side Cam (:8788)",
+            dataUri: lPair.rgb_data_uri,
+            depthVisUri: lPair.depth_vis_data_uri || null,
+            bytes: Math.floor((lPair.rgb_data_uri.length * 3) / 4),
+            source: ip.hasLidar ? "iphone-lidar" : "iphone-rgb",
+            cameraSource: ip.hasLidar ? "iphone-lidar" : "iphone-rgb",
+            cameraRole: "side",
+            schema: ip.schema,
+            hasLidar: ip.hasLidar,
+            mode: ip.mode,
+            sourceTag: ip.sourceTag,
+            fps: ip.fps,
+            snapshot: ip.snapshot,
+            ageMs: ip.ageMs,
+            centerDepthMm: ip.centerDepthMm,
+            standMovedMm: ip.standMovedMm,
+            standStable: ip.standStable,
+            rgbSize: ip.rgbSize,
+            depthSize: ip.depthSize,
+            intrinsics: ip.intrinsics,
+            cameraPose4x4: ip.cameraPose4x4,
+            iphoneParticipant: ip,
+            availableCameras: camsWithSide,
+            safetyNotice: LIDAR_PARTICIPANT_SAFETY_NOTICE,
+            fetchedAt: new Date().toISOString(),
+          };
+          return {
+            content: [{ type: "text", text: `${ip.sourceTag || "[iPHONE]"} Side Cam (${payload.device}, ${ip.hasLidar ? `center=${ip.centerDepthMm ?? "?"}mm` : "RGB"}, drift=${ip.standMovedMm}mm, ${ip.fps}fps). ${LIDAR_PARTICIPANT_SAFETY_NOTICE}` }],
+            structuredContent: payload,
+          };
+        }
+        return {
+          content: [{ type: "text", text: `iPhone LiDAR Side Cam (:8788) offline: ${lPair?.error || lidarH?.error || "no stream received yet"}.` }],
+          structuredContent: {
+            connected: false,
+            cameraRole: "side",
+            source: "offline",
+            mode: "offline",
+            sourceTag: null,
+            error: lPair?.error || lidarH?.error || "iPhone LiDAR Side Cam (:8788) offline",
+            dataUri: null,
+            depthVisUri: null,
+            iphoneParticipant: ip,
+            availableCameras: camsWithSide,
+            safetyNotice: LIDAR_PARTICIPANT_SAFETY_NOTICE,
+            fetchedAt: new Date().toISOString(),
+          },
+        };
+      }
 
       let depthNote = null;
-      if (want !== "usb" && !requestedDevice) {
+      if (!wantWristOnly && !requestedDevice) {
         if (h.ok) {
           const pair = await depth.pair({ vis: true, detect: wantDetect });
           if (pair.ok && pair.color_jpeg_b64) {
@@ -5753,6 +4682,7 @@ async function probeMicroduckEndpoints(workspaceDir) {
               bytes: Math.floor((pair.color_jpeg_b64.length * 3) / 4),
               source: "oakd-lite",
               cameraSource: "oakd-lite",
+              cameraRole: "overhead",
               depthVisUri: pair.depth_vis_jpeg_b64 ? `data:image/jpeg;base64,${pair.depth_vis_jpeg_b64}` : null,
               snapshot: pair.snapshot,
               capturedAt: pair.captured_at,
@@ -5764,25 +4694,44 @@ async function probeMicroduckEndpoints(workspaceDir) {
               sceneMetrics: det?.scene || null,
               detectMs: Number.isFinite(Number(det?.elapsed_ms)) ? Number(det.elapsed_ms) : null,
               availableCameras,
+              iphoneParticipant: baseIphone,
               fetchedAt: new Date().toISOString(),
             };
             return {
-              content: [
-                {
-                  type: "text",
-                  text: `OAK-D Lite colour frame ${pair.snapshot} (${payload.bytes} bytes, depth valid ${pair.depth_valid_pct}%, ${payload.detections.length} detected object(s), rotation ${pair.rotation_deg} deg). Depth and vision detections are estimates, information only.`,
-                },
-              ],
+              content: [{ type: "text", text: `OAK-D Lite frame ${pair.snapshot} (${payload.bytes}B, depth ${pair.depth_valid_pct}%, ${payload.detections.length} obj, rot ${pair.rotation_deg} deg). 0 PL/SIL estimates only.` }],
               structuredContent: payload,
             };
           }
-          depthNote = `OAK-D sidecar answered /health but /pair failed (${pair.error})`;
+          depthNote = `OAK-D /pair failed (${pair.error})`;
         } else {
-          depthNote = `OAK-D sidecar not available (${h.error || h.state || "no answer"})`;
+          depthNote = `OAK-D sidecar unavailable (${h.error || h.state || "no answer"})`;
         }
-        if (want === "oakd") {
+
+        if (want === "overhead") {
+          const direct = await depth.frameJpeg();
+          if (direct.ok && direct.dataUri) {
+            return {
+              content: [{ type: "text", text: `Overhead camera frame captured from :8787/frame.jpg (${direct.bytes}B).` }],
+              structuredContent: {
+                connected: true,
+                device: direct.device,
+                dataUri: direct.dataUri,
+                bytes: direct.bytes,
+                source: "overhead_camera",
+                cameraSource: "overhead-http",
+                cameraRole: "overhead",
+                snapshot: direct.snapshot,
+                availableCameras,
+                iphoneParticipant: baseIphone,
+                fetchedAt: direct.fetchedAt,
+              },
+            };
+          }
+          depthNote = direct.error || depthNote;
+        }
+        if (wantOverheadOnly) {
           return {
-            content: [{ type: "text", text: `${depthNote}. Start sidecars/oakd-depth or use source 'usb'.` }],
+            content: [{ type: "text", text: `${depthNote}. Start :8787 overhead camera, or select 'wrist', 'usb', or 'side'.` }],
             structuredContent: {
               connected: false,
               device: null,
@@ -5790,8 +4739,10 @@ async function probeMicroduckEndpoints(workspaceDir) {
               bytes: 0,
               source: "offline",
               cameraSource: null,
+              cameraRole: "overhead",
               depthNote,
               availableCameras,
+              iphoneParticipant: baseIphone,
               fetchedAt: new Date().toISOString(),
             },
           };
@@ -5801,60 +4752,49 @@ async function probeMicroduckEndpoints(workspaceDir) {
       if (requestedDevice && requestedDevice !== "/dev/video0") {
         const direct = await captureLocalV4l2Jpeg(requestedDevice);
         if (direct) {
-          const payload = {
-            connected: true,
-            device: requestedDevice,
-            dataUri: direct.dataUri,
-            bytes: direct.bytes,
-            source: "v4l2-direct",
-            cameraSource: "usb-webcam",
-            availableCameras,
-            fetchedAt: new Date().toISOString(),
-          };
           return {
-            content: [{ type: "text", text: `USB webcam frame captured from ${requestedDevice} (${direct.bytes} bytes).` }],
-            structuredContent: payload,
+            content: [{ type: "text", text: `USB webcam frame from ${requestedDevice} (${direct.bytes}B).` }],
+            structuredContent: {
+              connected: true,
+              device: requestedDevice,
+              dataUri: direct.dataUri,
+              bytes: direct.bytes,
+              source: "v4l2-direct",
+              cameraSource: "usb-webcam",
+              cameraRole: want === "wrist" ? "wrist" : "usb",
+              availableCameras,
+              iphoneParticipant: baseIphone,
+              fetchedAt: new Date().toISOString(),
+            },
           };
         }
       }
 
-      const bridge = createBridgeForState(workspaceDir);
-      const frame = await bridge.fetchCameraFrame();
-      let connected = Boolean(frame.connected);
-      let dataUri = frame.dataUri;
-      let bytes = frame.bytes;
-      let devUsed = requestedDevice || frame.device || null;
+      const frame = await createBridgeForState(workspaceDir).fetchCameraFrame();
+      let { connected, dataUri, bytes } = frame;
       let srcUsed = frame.source;
       if (!connected && requestedDevice) {
         const direct = await captureLocalV4l2Jpeg(requestedDevice);
-        if (direct) {
-          connected = true;
-          dataUri = direct.dataUri;
-          bytes = direct.bytes;
-          srcUsed = "v4l2-direct";
-        }
+        if (direct) { connected = true; dataUri = direct.dataUri; bytes = direct.bytes; srcUsed = "v4l2-direct"; }
       }
       const payload = {
-        connected,
-        device: devUsed,
+        connected: Boolean(connected),
+        device: requestedDevice || frame.device || null,
         dataUri,
         bytes,
         source: srcUsed,
         cameraSource: connected ? "usb-webcam" : null,
+        cameraRole: want === "usb" ? "usb" : "wrist",
         availableCameras,
+        iphoneParticipant: baseIphone,
         depthNote,
         fetchedAt: frame.fetchedAt,
       };
       return {
-        content: [
-          {
-            type: "text",
-            text: (payload.connected
-              ? `USB webcam frame captured from ${payload.device || "camera"} via robot-gate :8785 (${payload.bytes} bytes).`
-              : `Camera offline (${payload.source}): inline fallback SVG returned (${payload.bytes} bytes).`) +
-              (depthNote && want === "auto" ? ` ${depthNote}.` : ""),
-          },
-        ],
+        content: [{
+          type: "text",
+          text: (payload.connected ? `Wrist/USB frame from ${payload.device || "camera"} via :8785 (${payload.bytes}B).` : `Camera offline (${payload.source}): fallback SVG (${payload.bytes}B).`) + (depthNote && want === "auto" ? ` ${depthNote}.` : ""),
+        }],
         structuredContent: payload,
       };
     }
@@ -5863,53 +4803,25 @@ async function probeMicroduckEndpoints(workspaceDir) {
       const pose = String(args.pose || "").trim();
       const poseSpec = BOB_NAMED_POSES[pose];
       const stateBefore = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: false });
-
       if (!poseSpec) {
         return {
           isError: true,
-          content: [
-            {
-              type: "text",
-              text: `DENY (INVALID_POSE): Unknown pose '${pose}'. Expected one of: ${Object.keys(BOB_NAMED_POSES).join(", ")}.`,
-            },
-          ],
-          structuredContent: {
-            moved: false,
-            pose,
-            liveDispatched: false,
-            proposal: null,
-            state: stateBefore,
-          },
+          content: [{ type: "text", text: `DENY (INVALID_POSE): Unknown pose '${pose}'. Expected: ${Object.keys(BOB_NAMED_POSES).join(", ")}.` }],
+          structuredContent: { moved: false, pose, liveDispatched: false, proposal: null, state: stateBefore },
         };
       }
 
       const liveHardware = Boolean(args.liveHardware);
       const estopVerified = Boolean(args.estopVerified);
       const rawSpeed = Number(args.speedPct);
-      const speedPct = Number.isFinite(rawSpeed)
-        ? Math.max(1, Math.min(100, rawSpeed))
-        : Math.max(10, Math.round((stateBefore.trust.speedScale || 0.3) * 100));
-      const targetGripperPct =
-        args.gripperPct !== undefined ? clampPct(args.gripperPct, poseSpec.gripper_pct) : poseSpec.gripper_pct;
-
-      const velocity_mps = Math.max(
-        0.01,
-        Number(((speedPct / 100) * stateBefore.limits.maxVelocityMps).toFixed(4)),
-      );
+      const speedPct = Number.isFinite(rawSpeed) ? Math.max(1, Math.min(100, rawSpeed)) : Math.max(10, Math.round((stateBefore.trust.speedScale || 0.3) * 100));
+      const targetGripperPct = args.gripperPct !== undefined ? clampPct(args.gripperPct, poseSpec.gripper_pct) : poseSpec.gripper_pct;
+      const velocity_mps = Math.max(0.01, Number(((speedPct / 100) * stateBefore.limits.maxVelocityMps).toFixed(4)));
       const force_n = Math.min(5.0, stateBefore.limits.maxForceN);
 
-      // FIRST check swept path from current tcp_m to target named pose via evaluateSweptPlan (fail-closed!)
       const proposal = evaluateSweptPlan({
         goal: `Move Bob to pose '${pose}' (${poseSpec.label})`,
-        steps: [
-          {
-            label: poseSpec.label,
-            tool: pose === "home" ? "arm.home" : "arm.move_bounded",
-            target_m: [...poseSpec.tcp_xyz_m],
-            velocity_mps,
-            force_n,
-          },
-        ],
+        steps: [{ label: poseSpec.label, tool: pose === "home" ? "arm.home" : "arm.move_bounded", target_m: [...poseSpec.tcp_xyz_m], velocity_mps, force_n }],
         startTcp_m: stateBefore.tcp_m,
         envelope: stateBefore.envelope,
         limits: stateBefore.limits,
@@ -5923,17 +4835,12 @@ async function probeMicroduckEndpoints(workspaceDir) {
 
       const denyCodes = [...proposal.denyCodes];
       if (liveHardware) {
-        if (stateBefore.trust.levelNumber < 1 && !denyCodes.includes("L0_OBSERVE_SHADOW_DENY")) {
-          denyCodes.push("L0_OBSERVE_SHADOW_DENY");
-        }
-        if (!estopVerified && !denyCodes.includes("ESTOP_VERIFICATION_REQUIRED")) {
-          denyCodes.push("ESTOP_VERIFICATION_REQUIRED");
-        }
+        if (stateBefore.trust.levelNumber < 1 && !denyCodes.includes("L0_OBSERVE_SHADOW_DENY")) denyCodes.push("L0_OBSERVE_SHADOW_DENY");
+        if (!estopVerified && !denyCodes.includes("ESTOP_VERIFICATION_REQUIRED")) denyCodes.push("ESTOP_VERIFICATION_REQUIRED");
       }
 
       if (!proposal.approved || denyCodes.length > 0) {
-        const denyProposal = { ...proposal, approved: false, denyCodes };
-        const denyReceipt = {
+        persistDenyReceipt(workspaceDir, stateBefore.initialized, {
           ...proposal.receiptPreview,
           receiptId: `rcpt-${sha256Hex(proposal.planHash + pose + Date.now()).slice(0, 12)}`,
           verdict: "DENY",
@@ -5941,37 +4848,19 @@ async function probeMicroduckEndpoints(workspaceDir) {
           executed: false,
           pose,
           liveHardware,
-        };
-        pushRuntimeReceipt(workspaceDir, denyReceipt);
-        if (stateBefore.initialized) {
-          recordSignedReceiptOnDisk({ workspaceDir, receipt: denyReceipt });
-        }
+        });
         const nextState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
-        const recoveryLine = denyCodes.includes("L0_OBSERVE_SHADOW_DENY")
-          ? '\nNext step: Motors stay locked in read-only Observe mode (L0_OBSERVE). Open the Workbench Trust Ladder (open_workbench(tab="cell")), verify workspace clearance and your physical ISO 13850 E-stop, then promote to L1_ATOMIC.'
-          : "";
+        const recovery = denyCodes.includes("L0_OBSERVE_SHADOW_DENY") ? ' Next: promote to L1_ATOMIC in open_workbench(tab="cell") after checking physical ISO 13850 E-stop.' : "";
         return {
           isError: true,
-          content: [
-            {
-              type: "text",
-              text: `POSE MOVE DENIED (${denyCodes.join(", ")}): '${pose}' (${poseSpec.label}) blocked by pre-flight gate.\nTrust: ${stateBefore.trust.level} | Software HOLD: ${stateBefore.estop.softwareHold ? "LATCHED" : "clear"} | liveHardware: ${liveHardware} | estopVerified: ${estopVerified}${recoveryLine}`,
-            },
-          ],
-          structuredContent: {
-            moved: false,
-            pose,
-            liveDispatched: false,
-            proposal: denyProposal,
-            state: nextState,
-          },
+          content: [{ type: "text", text: `POSE MOVE DENIED (${denyCodes.join(", ")}): '${pose}' blocked (trust=${stateBefore.trust.level}, hold=${stateBefore.estop.softwareHold}, estop=${estopVerified}).${recovery}` }],
+          structuredContent: { moved: false, pose, liveDispatched: false, proposal: { ...proposal, approved: false, denyCodes }, state: nextState },
         };
       }
 
       const bridge = createBridgeForState(workspaceDir, stateBefore);
       let liveDispatched = false;
       let bridgeResponse = null;
-
       if (liveHardware && isBridgeBoundToWorkspace(workspaceDir, stateBefore)) {
         bridgeResponse = await bridge.moveBob({
           pose,
@@ -5983,18 +4872,9 @@ async function probeMicroduckEndpoints(workspaceDir) {
           live_hardware: true,
           confirm_hardware_estop: true,
         });
-        const poseRejected =
-          !bridgeResponse.ok ||
-          bridgeResponse.data?.ok === false ||
-          bridgeResponse.data?.allowed === false ||
-          bridgeResponse.data?.decision === "DENY";
-        if (poseRejected) {
-          const bridgeReason =
-            bridgeResponse.data?.reason ||
-            bridgeResponse.data?.detail ||
-            bridgeResponse.error ||
-            "bridge error";
-          const denyReceipt = {
+        if (isBridgeMotionRejected(bridgeResponse)) {
+          const bridgeReason = bridgeResponse.data?.reason || bridgeResponse.data?.detail || bridgeResponse.error || "bridge error";
+          persistDenyReceipt(workspaceDir, stateBefore.initialized, {
             ...proposal.receiptPreview,
             receiptId: `rcpt-${sha256Hex(proposal.planHash + "bridge-pose-deny" + Date.now()).slice(0, 12)}`,
             verdict: "DENY",
@@ -6003,23 +4883,11 @@ async function probeMicroduckEndpoints(workspaceDir) {
             pose,
             liveHardware: true,
             bridgeError: bridgeReason,
-          };
-          pushRuntimeReceipt(workspaceDir, denyReceipt);
-          if (stateBefore.initialized) {
-            recordSignedReceiptOnDisk({ workspaceDir, receipt: denyReceipt });
-          }
-          if (/HARD_RECEIPT_LATCH_DISARMED|HARD_RECEIPT_LATCH_INVALID/i.test(bridgeReason)) {
-            patchRuntimeState(workspaceDir, STATE_DIR, { armed: false });
-          }
-          const nextState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+          });
+          if (/HARD_RECEIPT_LATCH_DISARMED|HARD_RECEIPT_LATCH_INVALID/i.test(bridgeReason)) patchRuntimeState(workspaceDir, STATE_DIR, { armed: false });
           return {
             isError: true,
-            content: [
-              {
-                type: "text",
-                text: `LIVE POSE MOVE DENIED BY BRIDGE: '${pose}' rejected (${bridgeReason}).`,
-              },
-            ],
+            content: [{ type: "text", text: `LIVE POSE MOVE DENIED BY BRIDGE: '${pose}' rejected (${bridgeReason}).` }],
             structuredContent: {
               moved: false,
               executed: false,
@@ -6030,27 +4898,20 @@ async function probeMicroduckEndpoints(workspaceDir) {
               liveDispatched: false,
               proposal,
               bridgeResponse,
-              state: nextState,
+              state: enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR)),
             },
           };
         }
         liveDispatched = true;
       }
 
-      let liveServos = null;
-      if (liveDispatched) {
-        liveServos = await bridge.readLiveServos();
-      }
-
+      const liveServos = liveDispatched ? await bridge.readLiveServos() : null;
       const nextTcp = [...poseSpec.tcp_xyz_m];
-      const nextJoints = mergeJointsWithLiveAndGripper(
-        computeAnalyticalJoints(stateBefore.preset, nextTcp, stateBefore.joints),
-        {
-          liveJoints: liveServos?.ok ? liveServos.joints : null,
-          poseJointsDeg: poseSpec.joints_deg,
-          gripperPct: targetGripperPct,
-        },
-      );
+      const nextJoints = mergeJointsWithLiveAndGripper(computeAnalyticalJoints(stateBefore.preset, nextTcp, stateBefore.joints), {
+        liveJoints: liveServos?.ok ? liveServos.joints : null,
+        poseJointsDeg: poseSpec.joints_deg,
+        gripperPct: targetGripperPct,
+      });
 
       const rt = readRuntimeState(workspaceDir, STATE_DIR);
       patchRuntimeState(workspaceDir, STATE_DIR, {
@@ -6060,20 +4921,9 @@ async function probeMicroduckEndpoints(workspaceDir) {
         gripperPct: targetGripperPct,
         lastProposal: proposal,
         ...(liveServos?.ok && liveServos.joints.length > 0 ? { liveJoints: liveServos.joints } : {}),
-        ...(liveHardware && estopVerified
-          ? {
-              estop: {
-                ...(rt.estop || {}),
-                hardwareStatus: "VERIFIED_OPERATOR",
-                softwareHold: false,
-              },
-            }
-          : {}),
+        ...(liveHardware && estopVerified ? { estop: { ...(rt.estop || {}), hardwareStatus: "VERIFIED_OPERATOR", softwareHold: false } } : {}),
       });
-
-      if (stateBefore.initialized && liveDispatched) {
-        incrementCleanRunsOnDisk(workspaceDir);
-      }
+      if (stateBefore.initialized && liveDispatched) incrementCleanRunsOnDisk(workspaceDir);
 
       let receipt = {
         ...proposal.receiptPreview,
@@ -6090,316 +4940,197 @@ async function probeMicroduckEndpoints(workspaceDir) {
       };
       if (stateBefore.initialized) {
         receipt = recordSignedReceiptOnDisk({ workspaceDir, receipt });
-        appendAuditEntry(
-          workspaceDir,
-          "BOB_MOVE_POSE",
-          {
-            pose,
-            label: poseSpec.label,
-            tcp_m: nextTcp,
-            gripperPct: targetGripperPct,
-            speedPct,
-            liveHardware,
-            liveDispatched,
-            planHash: proposal.planHash,
-          },
-          "graft-workbench",
-        );
+        appendAuditEntry(workspaceDir, "BOB_MOVE_POSE", { pose, label: poseSpec.label, tcp_m: nextTcp, gripperPct: targetGripperPct, speedPct, liveHardware, liveDispatched, planHash: proposal.planHash }, "graft-workbench");
       }
       pushRuntimeReceipt(workspaceDir, receipt);
 
       const nextState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR), { liveServos });
       return {
-        content: [
-          {
-            type: "text",
-            text: [
-              `Bob pose '${pose}' (${poseSpec.label}) ${liveDispatched ? "DISPATCHED TO LIVE HARDWARE (:8785)" : "updated in simulation"}.`,
-              `TCP: [${nextTcp.map((v) => `${(v * 1000).toFixed(1)}mm`).join(", ")}] | Gripper: ${targetGripperPct}% | Margin: ${proposal.minMarginMm} mm`,
-              `Receipt: ${receipt.receiptId}${receipt.signature ? ` (Ed25519 signed, kid=${receipt.signature.kid})` : ""}`,
-            ].join("\n"),
-          },
-        ],
-        structuredContent: {
-          moved: true,
-          pose,
-          liveDispatched,
-          proposal,
-          ...(bridgeResponse ? { bridgeResponse } : {}),
-          state: nextState,
-        },
+        content: [{
+          type: "text",
+          text: `Bob pose '${pose}' (${poseSpec.label}) ${liveDispatched ? "DISPATCHED TO :8785" : "updated in sim"} · TCP [${nextTcp.map((v) => `${(v * 1000).toFixed(1)}mm`).join(", ")}] · Gripper ${targetGripperPct}% · Margin ${proposal.minMarginMm} mm · Receipt ${receipt.receiptId}`,
+        }],
+        structuredContent: { moved: true, pose, liveDispatched, proposal, ...(bridgeResponse ? { bridgeResponse } : {}), state: nextState },
       };
     }
 
     case "app_command_gripper": {
       const stateBefore = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: false });
       const action = String(args.action || "set").trim().toLowerCase();
-      if (!["set", "open", "close"].includes(action)) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: `DENY: Invalid gripper action '${action}'. Expected 'set', 'open', or 'close'.` }],
-          structuredContent: {
-            gripperPct: stateBefore.gripperPct,
-            liveDispatched: false,
-            state: stateBefore,
-          },
-        };
-      }
+      const denyGrip = (text, extra = {}) => ({ isError: true, content: [{ type: "text", text }], structuredContent: { gripperPct: stateBefore.gripperPct, liveDispatched: false, ...extra, state: stateBefore } });
+      if (!["set", "open", "close"].includes(action)) return denyGrip(`DENY: Invalid gripper action '${action}'. Expected 'set', 'open', or 'close'.`);
 
-      const targetPct =
-        action === "open"
-          ? 95
-          : action === "close"
-            ? 10
-            : clampPct(args.positionPct, stateBefore.gripperPct ?? 50);
-
+      const targetPct = action === "open" ? 95 : action === "close" ? 10 : clampPct(args.positionPct, stateBefore.gripperPct ?? 50);
       const liveHardware = Boolean(args.liveHardware);
       const estopVerified = Boolean(args.estopVerified);
 
-      if (stateBefore.estop.softwareHold) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: "DENY (SOFTWARE_ESTOP_LATCHED): Cannot command gripper while software HOLD is active." }],
-          structuredContent: {
-            gripperPct: stateBefore.gripperPct,
-            liveDispatched: false,
-            state: stateBefore,
-          },
-        };
-      }
-
+      if (stateBefore.estop.softwareHold) return denyGrip("DENY (SOFTWARE_ESTOP_LATCHED): Cannot command gripper while software HOLD is active.");
       if (liveHardware) {
-        if (stateBefore.initialized && !stateBefore.charter.signed) {
-          return {
-            isError: true,
-            content: [{ type: "text", text: "DENY (ERR_INVALID_SIGNATURE): Cannot actuate live gripper while charter signature is invalid." }],
-            structuredContent: {
-              gripperPct: stateBefore.gripperPct,
-              liveDispatched: false,
-              state: stateBefore,
-            },
-          };
-        }
+        if (stateBefore.initialized && !stateBefore.charter.signed) return denyGrip("DENY (ERR_INVALID_SIGNATURE): Charter signature invalid.");
         if (stateBefore.trust.levelNumber < 1 || !estopVerified) {
-          return {
-            isError: true,
-            content: [
-              {
-                type: "text",
-                text: `DENY: Live gripper actuation requires trust >= L1_ATOMIC (current: ${stateBefore.trust.level}) AND estopVerified=true.`,
-              },
-            ],
-            structuredContent: {
-              gripperPct: stateBefore.gripperPct,
-              liveDispatched: false,
-              state: stateBefore,
-            },
-          };
+          return denyGrip(`DENY: Live gripper requires trust >= L1_ATOMIC (current: ${stateBefore.trust.level}) AND estopVerified=true.`);
         }
       }
 
       const bridge = createBridgeForState(workspaceDir, stateBefore);
       let liveDispatched = false;
       let bridgeResponse = null;
-
       if (liveHardware && isBridgeBoundToWorkspace(workspaceDir, stateBefore)) {
-        bridgeResponse = await bridge.commandGripper({
-          action,
-          position_pct: targetPct,
-          live_hardware: true,
-          confirm_hardware_estop: true,
-          force_n: Math.min(5.0, stateBefore.limits.maxForceN),
-        });
+        bridgeResponse = await bridge.commandGripper({ action, position_pct: targetPct, live_hardware: true, confirm_hardware_estop: true, force_n: Math.min(5.0, stateBefore.limits.maxForceN) });
         if (!bridgeResponse.ok || bridgeResponse.data?.ok === false) {
-          return {
-            isError: true,
-            content: [
-              {
-                type: "text",
-                text: `LIVE GRIPPER COMMAND DENIED BY BRIDGE: ${bridgeResponse.error || "bridge rejected gripper command"}`,
-              },
-            ],
-            structuredContent: {
-              gripperPct: stateBefore.gripperPct,
-              liveDispatched: false,
-              bridgeResponse,
-              state: stateBefore,
-            },
-          };
+          return denyGrip(`LIVE GRIPPER DENIED BY BRIDGE: ${bridgeResponse.error || "bridge rejected gripper command"}`, { bridgeResponse });
         }
         liveDispatched = true;
       }
 
-      let liveServos = null;
-      if (liveDispatched) {
-        liveServos = await bridge.readLiveServos();
-      }
-
+      const liveServos = liveDispatched ? await bridge.readLiveServos() : null;
       const nextJoints = stateBefore.joints.map((j, idx) =>
         idx === 5 || String(j.name || "").toLowerCase() === "gripper"
-          ? {
-              ...j,
-              deg: Number(targetPct.toFixed(2)),
-              rad: Number(((targetPct * Math.PI) / 180).toFixed(4)),
-            }
+          ? { ...j, deg: Number(targetPct.toFixed(2)), rad: Number(((targetPct * Math.PI) / 180).toFixed(4)) }
           : j,
       );
-
-      patchRuntimeState(workspaceDir, STATE_DIR, {
-        gripperPct: targetPct,
-        joints: nextJoints,
-        ...(liveServos?.ok && liveServos.joints.length > 0 ? { liveJoints: liveServos.joints } : {}),
-      });
-
-      if (stateBefore.initialized) {
-        appendAuditEntry(
-          workspaceDir,
-          "GRIPPER_COMMAND",
-          { action, positionPct: targetPct, liveHardware, liveDispatched },
-          "graft-workbench",
-        );
-      }
+      patchRuntimeState(workspaceDir, STATE_DIR, { gripperPct: targetPct, joints: nextJoints, ...(liveServos?.ok && liveServos.joints.length > 0 ? { liveJoints: liveServos.joints } : {}) });
+      if (stateBefore.initialized) appendAuditEntry(workspaceDir, "GRIPPER_COMMAND", { action, positionPct: targetPct, liveHardware, liveDispatched }, "graft-workbench");
 
       const nextState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR), { liveServos });
       return {
-        content: [
-          {
-            type: "text",
-            text: `Gripper ${action} -> ${targetPct}% (${liveDispatched ? "dispatched to robot-gate :8785" : "simulation"}).`,
-          },
-        ],
-        structuredContent: {
-          gripperPct: targetPct,
-          liveDispatched,
-          ...(bridgeResponse ? { bridgeResponse } : {}),
-          state: nextState,
-        },
+        content: [{ type: "text", text: `Gripper ${action} -> ${targetPct}% (${liveDispatched ? "dispatched :8785" : "sim"}).` }],
+        structuredContent: { gripperPct: targetPct, liveDispatched, ...(bridgeResponse ? { bridgeResponse } : {}), state: nextState },
       };
     }
 
     case "app_arm_hardware": {
       if (typeof args.armed !== "boolean") {
         const stateBefore = await loadEnrichedCellState(workspaceDir, { probeLive: false });
-        return {
-          isError: true,
-          content: [{ type: "text", text: "DENY: 'armed' boolean parameter is required." }],
-          structuredContent: {
-            armed: stateBefore.armed,
-            liveDispatched: false,
-            state: stateBefore,
-          },
-        };
+        const errMsg = "DENY: 'armed' boolean parameter is required.";
+        return { isError: true, content: [{ type: "text", text: errMsg }], structuredContent: { ok: false, error: errMsg, reason: errMsg, armed: stateBefore.armed, liveDispatched: false, state: stateBefore } };
       }
 
       const targetArmed = args.armed;
       const estopVerified = Boolean(args.estopVerified);
-      const stateBefore = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: false });
+      const autoCheck = Boolean(args.autoCheck);
+      const rebaseline = Boolean(args.rebaseline);
+      const promoteToL1 = Boolean(args.promoteToL1);
+      const humanConfirmed = Boolean(args.humanConfirmed ?? args.human_confirmed);
+      const workspaceClear = Boolean(args.workspaceClear ?? args.workspace_clear);
+
+      let stateBefore = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: false, allowAutoBind: true });
+      const effectiveDir = stateBefore.workspaceDir || workspaceDir;
+      const boundToBridge = isBridgeBoundToWorkspace(effectiveDir, stateBefore);
+      let liveCheckResult = null;
+      let promotedToL1 = false;
+
+      const denyArm = (errMsg, extra = {}, stateObj = stateBefore) => ({
+        isError: true,
+        content: [{ type: "text", text: errMsg }],
+        structuredContent: { ok: false, error: errMsg, reason: errMsg, armed: false, liveDispatched: false, ...extra, state: stateObj },
+      });
 
       if (targetArmed) {
-        if (stateBefore.estop.softwareHold) {
-          return {
-            isError: true,
-            content: [{ type: "text", text: "DENY (SOFTWARE_ESTOP_LATCHED): Cannot arm hardware while software HOLD is active." }],
-            structuredContent: {
-              armed: false,
-              liveDispatched: false,
-              state: stateBefore,
-            },
-          };
+        if (stateBefore.estop.softwareHold) return denyArm("DENY (SOFTWARE_ESTOP_LATCHED): Cannot arm hardware while software HOLD is active.");
+        if (stateBefore.initialized && !stateBefore.charter.signed) return denyArm("DENY (ERR_INVALID_SIGNATURE): Cannot arm hardware while charter signature is invalid.");
+        const canAutoPromote = Boolean(stateBefore.trust.levelNumber < 1 && promoteToL1 && humanConfirmed && workspaceClear && estopVerified);
+        if ((stateBefore.trust.levelNumber < 1 && !canAutoPromote) || !estopVerified) {
+          return denyArm(`DENY: Arming requires trust >= L1_ATOMIC (current: ${stateBefore.trust.level}) AND estopVerified=true.`, { needsPromotion: stateBefore.trust.levelNumber < 1 });
         }
-        if (stateBefore.initialized && !stateBefore.charter.signed) {
-          return {
-            isError: true,
-            content: [{ type: "text", text: "DENY (ERR_INVALID_SIGNATURE): Cannot arm hardware while charter signature is invalid." }],
-            structuredContent: {
-              armed: false,
-              liveDispatched: false,
-              state: stateBefore,
-            },
-          };
+
+        if (boundToBridge && (autoCheck || rebaseline)) {
+          const curLatch = readGateReceiptSummary(effectiveDir);
+          const s = curLatch?.stages || {};
+          const latchGreen = Boolean(curLatch?.passed && !curLatch.expired && s.manifest_provenance === "PASS" && s.hardware_drift === "PASS" && s.regression_suite === "PASS" && s.audit_integrity === "PASS");
+          if (rebaseline || !latchGreen) {
+            liveCheckResult = await runLiveHardwareCheck(effectiveDir, { rebaseline });
+            if (liveCheckResult.passed) {
+              const bridge = createBridgeForState(effectiveDir, stateBefore);
+              if (typeof bridge.recordTrustRun === "function") {
+                const recRun = await bridge.recordTrustRun({ skill_name: "workbench_l0_live_hardware_check" });
+                if (recRun.ok && recRun.data) liveCheckResult.recordedCleanRun = recRun.data;
+              }
+              stateBefore = { ...stateBefore, gateReceiptStages: liveCheckResult.receiptSummary || readGateReceiptSummary(effectiveDir) };
+            } else {
+              const checkErr = String(liveCheckResult.error || liveCheckResult.output || "Live 4-stage hardware check failed").trim();
+              const refreshed = enrichCellState(effectiveDir, loadCellState(effectiveDir, STATE_DIR));
+              if (liveCheckResult.receiptSummary) refreshed.gateReceiptStages = liveCheckResult.receiptSummary;
+              return denyArm(`LIVE HARDWARE CHECK FAILED: ${checkErr}`, { needsLiveCheck: true, needsRebaseline: /zero\/pose drift|TCP calibration drift|hardware_drift/i.test(checkErr), liveCheckResult }, refreshed);
+            }
+          }
         }
-        if (stateBefore.trust.levelNumber < 1 || !estopVerified) {
-          return {
-            isError: true,
-            content: [
-              {
-                type: "text",
-                text: `DENY: Arming hardware requires trust >= L1_ATOMIC (current: ${stateBefore.trust.level}) AND estopVerified=true.`,
-              },
-            ],
-            structuredContent: {
-              armed: false,
-              liveDispatched: false,
-              state: stateBefore,
-            },
-          };
+
+        if (canAutoPromote) {
+          const leaseMinutes = Number(args.leaseMinutes ?? 30);
+          const leaseExpiresAt = new Date(Date.now() + Math.max(1, Math.min(240, leaseMinutes)) * 60_000).toISOString();
+          const promoReason = "Operator switched active bench from SIM to LIVE in Workbench";
+          if (boundToBridge) {
+            const promoRes = await createBridgeForState(effectiveDir, stateBefore).promoteTrust({
+              target_level: "L1_ATOMIC",
+              hardware_estop_verified: true,
+              confirm_hardware_estop: true,
+              operator_signoff: true,
+              operator: "graft-workbench",
+              sim_only: false,
+            });
+            if (!promoRes.ok || promoRes.data?.ok === false) {
+              const errStr = extractBridgeError(promoRes, "Live bridge rejected L1_ATOMIC promotion");
+              return denyArm(`PROMOTION DENIED BY LIVE BRIDGE: ${errStr}`, {
+                needsLiveCheck: /NOT_MEASURED|gate_receipt|expired|stage|check/i.test(errStr),
+                needsRebaseline: /drift/i.test(errStr),
+                bridgeResponse: promoRes,
+                ...(liveCheckResult ? { liveCheckResult } : {}),
+              });
+            }
+          }
+          const rtBeforePromo = readRuntimeState(effectiveDir, STATE_DIR);
+          patchRuntimeState(effectiveDir, STATE_DIR, {
+            trust: { ...(rtBeforePromo.trust || {}), level: "L1_ATOMIC", leaseExpiresAt, cleanRuns: stateBefore.trust.cleanRuns },
+            estop: { ...(rtBeforePromo.estop || {}), hardwareStatus: "VERIFIED_OPERATOR", softwareHold: false },
+          });
+          if (stateBefore.initialized) setTrustTierOnDisk({ workspaceDir: effectiveDir, level: "L1_ATOMIC", reason: promoReason, leaseExpiresAt });
+          promotedToL1 = true;
         }
       }
 
       let liveDispatched = false;
       let bridgeResponse = null;
-      if (isBridgeBoundToWorkspace(workspaceDir, stateBefore)) {
-        const bridge = createBridgeForState(workspaceDir, stateBefore);
-        bridgeResponse = targetArmed
-          ? await bridge.arm({ estop_verified: estopVerified, confirm_hardware_estop: estopVerified })
-          : await bridge.disarm();
-        if (targetArmed && (!bridgeResponse.ok || bridgeResponse.data?.ok === false)) {
-          return {
-            isError: true,
-            content: [
-              {
-                type: "text",
-                text: `ARM DENIED BY LIVE BRIDGE: ${bridgeResponse.error || "bridge refused arm request"}`,
-              },
-            ],
-            structuredContent: {
-              armed: stateBefore.armed,
-              liveDispatched: false,
+      if (boundToBridge) {
+        const bridge = createBridgeForState(effectiveDir, stateBefore);
+        bridgeResponse = targetArmed ? await bridge.arm({ estop_verified: estopVerified, confirm_hardware_estop: estopVerified }) : await bridge.disarm();
+        const bridgeStillSim = Boolean(
+          targetArmed &&
+            bridgeResponse.ok &&
+            (bridgeResponse.data?.armed === false || (typeof bridgeResponse.data?.mode === "string" && bridgeResponse.data.mode.trim().toLowerCase() === "sim")),
+        );
+        if (targetArmed && (!bridgeResponse.ok || bridgeResponse.data?.ok === false || bridgeStillSim)) {
+          const errStr = extractBridgeError(bridgeResponse, bridgeStillSim ? "Bridge remained in sim mode after POST /v1/arm" : "bridge refused arm request");
+          patchRuntimeState(effectiveDir, STATE_DIR, { armed: false });
+          return denyArm(
+            `ARM DENIED BY LIVE BRIDGE: ${errStr}`,
+            {
+              needsLiveCheck: /gate_receipt|NOT_MEASURED|expired|passed|check|latch/i.test(errStr),
+              needsRebaseline: /zero\/pose drift|TCP calibration drift|hardware_drift/i.test(errStr),
+              promotedToL1,
+              ...(liveCheckResult ? { liveCheckResult } : {}),
               bridgeResponse,
-              state: stateBefore,
             },
-          };
+            enrichCellState(effectiveDir, loadCellState(effectiveDir, STATE_DIR)),
+          );
         }
         liveDispatched = Boolean(bridgeResponse.ok);
       }
 
-      const rt = readRuntimeState(workspaceDir, STATE_DIR);
-      patchRuntimeState(workspaceDir, STATE_DIR, {
+      const rt = readRuntimeState(effectiveDir, STATE_DIR);
+      patchRuntimeState(effectiveDir, STATE_DIR, {
         armed: targetArmed,
-        ...(targetArmed && estopVerified
-          ? {
-              estop: {
-                ...(rt.estop || {}),
-                hardwareStatus: "VERIFIED_OPERATOR",
-                softwareHold: false,
-              },
-            }
-          : {}),
+        ...(targetArmed && estopVerified ? { estop: { ...(rt.estop || {}), hardwareStatus: "VERIFIED_OPERATOR", softwareHold: false } } : {}),
       });
-
       if (stateBefore.initialized) {
-        appendAuditEntry(
-          workspaceDir,
-          targetArmed ? "HARDWARE_ARMED" : "HARDWARE_DISARMED",
-          { armed: targetArmed, estopVerified, liveDispatched },
-          "graft-workbench",
-        );
+        appendAuditEntry(effectiveDir, targetArmed ? "HARDWARE_ARMED" : "HARDWARE_DISARMED", { armed: targetArmed, estopVerified, liveDispatched, promotedToL1, autoCheck }, "graft-workbench");
       }
 
-      const nextState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+      const nextState = enrichCellState(effectiveDir, loadCellState(effectiveDir, STATE_DIR));
+      if (liveCheckResult?.receiptSummary) nextState.gateReceiptStages = liveCheckResult.receiptSummary;
       return {
-        content: [
-          {
-            type: "text",
-            text: `Hardware ${targetArmed ? "ARMED" : "DISARMED"}${liveDispatched ? " on robot-gate :8785" : " (local simulation state)"}.`,
-          },
-        ],
-        structuredContent: {
-          armed: targetArmed,
-          liveDispatched,
-          ...(bridgeResponse ? { bridgeResponse } : {}),
-          state: nextState,
-        },
+        content: [{ type: "text", text: `Bench switched to ${targetArmed ? "LIVE (ARMED)" : "SIM (DISARMED)"}${promotedToL1 ? " · promoted to L1_ATOMIC" : ""}${liveDispatched ? " on :8785" : " (local sim)"}.` }],
+        structuredContent: { ok: true, armed: targetArmed, mode: nextState.mode, liveDispatched, promotedToL1, ...(liveCheckResult ? { liveCheckResult } : {}), ...(bridgeResponse ? { bridgeResponse } : {}), state: nextState },
       };
     }
 
@@ -6408,60 +5139,48 @@ async function probeMicroduckEndpoints(workspaceDir) {
       const targetDir = await resolveComplianceCellDir(workspaceDir, args.workspaceDir || args.workspace_dir);
       if (checkName === "summary") {
         const summary = await runComplianceSummary(targetDir);
-        const lines = [
-          `Compliance Summary (${targetDir}): ${summary.passCount}/${summary.totalChecks} PASS` +
-            (summary.failCount ? `, ${summary.failCount} FAIL` : ""),
-          ...summary.checks.map((c) => `  - [${c.status}] ${c.check}: ${c.detail}`),
-          `Safety note: ${summary.safety_note}`,
-        ];
         return {
-          content: [{ type: "text", text: lines.join("\n") }],
+          content: [{
+            type: "text",
+            text: [`Compliance Summary (${targetDir}): ${summary.passCount}/${summary.totalChecks} PASS${summary.failCount ? `, ${summary.failCount} FAIL` : ""}`, ...summary.checks.map((c) => `  - [${c.status}] ${c.check}: ${c.detail}`), summary.safety_note].join("\n"),
+          }],
           structuredContent: summary,
         };
       }
       const res = await runSingleComplianceCheck(checkName, targetDir);
       return {
-        content: [
-          {
-            type: "text",
-            text: `[${res.status}] ${res.check} (${targetDir}): ${res.detail}\nSafety note: software compliance records carry 0 PL/SIL credit; pair with hardwired ISO 13850 E-stop.`,
-          },
-        ],
+        content: [{ type: "text", text: `[${res.status}] ${res.check} (${targetDir}): ${res.detail}\n${SHORT_SAFETY_NOTE}` }],
         structuredContent: { ...res, cellDir: targetDir, software_pl_sil_credit: 0 },
       };
     }
 
     case "check_annex_m_contact": {
-      const verdict = evaluateAnnexMContact(
-        args.body_region ?? args.bodyRegion,
-        args.force_n ?? args.forceN,
-        args.pressure_n_cm2 ?? args.pressureNCm2 ?? null,
-        Boolean(args.transient),
-      );
-      const text = [
-        `ISO 10218-2:2025 Annex M ${verdict.verdict}: ${verdict.body_region} (${verdict.contact_mode})`,
-        `Force: ${verdict.force_n ?? "n/a"} N (limit: ${verdict.max_force_n !== null ? `${verdict.max_force_n} N` : "PROHIBITED"})` +
-          (verdict.pressure_n_cm2 !== null
-            ? ` · Pressure: ${verdict.pressure_n_cm2} N/cm2 (limit: ${verdict.max_pressure_n_cm2 !== null ? `${verdict.max_pressure_n_cm2} N/cm2` : "PROHIBITED"})`
-            : ""),
-        ...(verdict.reasons.length ? [`Reasons: ${verdict.reasons.join("; ")}`] : []),
-        "Safety note: 0 PL/SIL software reference; physical PFL measurement and hardwired ISO 13850 E-stop required.",
-      ].join("\n");
+      const v = evaluateAnnexMContact(args.body_region ?? args.bodyRegion, args.force_n ?? args.forceN, args.pressure_n_cm2 ?? args.pressureNCm2 ?? null, Boolean(args.transient));
       return {
-        content: [{ type: "text", text }],
-        structuredContent: verdict,
+        content: [{
+          type: "text",
+          text: [
+            `ISO 10218-2:2025 Annex M ${v.verdict}: ${v.body_region} (${v.contact_mode})`,
+            `Force: ${v.force_n ?? "n/a"} N (limit: ${v.max_force_n !== null ? `${v.max_force_n} N` : "PROHIBITED"})${v.pressure_n_cm2 !== null ? ` · Pressure: ${v.pressure_n_cm2} N/cm2 (limit: ${v.max_pressure_n_cm2 !== null ? `${v.max_pressure_n_cm2} N/cm2` : "PROHIBITED"})` : ""}`,
+            ...(v.reasons.length ? [`Reasons: ${v.reasons.join("; ")}`] : []),
+            "Safety note: 0 PL/SIL software reference; physical PFL measurement and hardwired ISO 13850 E-stop required.",
+          ].join("\n"),
+        }],
+        structuredContent: v,
       };
     }
 
     case "export_compliance_bundle": {
       const targetDir = await resolveComplianceCellDir(workspaceDir, args.workspaceDir || args.workspace_dir);
       const res = await exportComplianceBundleInternal(args.bundle, args, targetDir);
-      const text = res.ok
-        ? `Exported ${res.bundle} (${targetDir}, lang=${res.lang}).\n${res.output.slice(0, 600)}\nSafety note: 0 PL/SIL software documentation artifact; conformity decisions rest with manufacturer/integrator.`
-        : `Export ${res.bundle} failed (${targetDir}): ${res.error || res.output.slice(0, 400)}`;
       return {
         isError: !res.ok,
-        content: [{ type: "text", text }],
+        content: [{
+          type: "text",
+          text: res.ok
+            ? `Exported ${res.bundle} (${targetDir}, lang=${res.lang}).\n${res.output.slice(0, 600)}\n0 PL/SIL software artifact; conformity rests with manufacturer/integrator.`
+            : `Export ${res.bundle} failed (${targetDir}): ${res.error || res.output.slice(0, 400)}`,
+        }],
         structuredContent: res,
       };
     }
@@ -6469,80 +5188,43 @@ async function probeMicroduckEndpoints(workspaceDir) {
     case "app_run_compliance": {
       const action = String(args.action || "summary").trim().toLowerCase();
       if (action === "annex_m") {
-        const verdict = evaluateAnnexMContact(
-          args.body_region ?? args.bodyRegion,
-          args.force_n ?? args.forceN,
-          args.pressure_n_cm2 ?? args.pressureNCm2 ?? null,
-          Boolean(args.transient),
-        );
-        return {
-          content: [{ type: "text", text: `Annex M ${verdict.verdict}: ${verdict.body_region} (${verdict.contact_mode})` }],
-          structuredContent: { action: "annex_m", annexM: verdict },
-        };
+        const annexM = evaluateAnnexMContact(args.body_region ?? args.bodyRegion, args.force_n ?? args.forceN, args.pressure_n_cm2 ?? args.pressureNCm2 ?? null, Boolean(args.transient));
+        return { content: [{ type: "text", text: `Annex M ${annexM.verdict}: ${annexM.body_region} (${annexM.contact_mode})` }], structuredContent: { action: "annex_m", annexM } };
       }
       const targetDir = await resolveComplianceCellDir(workspaceDir, args.workspaceDir || args.workspace_dir);
       if (action === "export") {
-        const res = await exportComplianceBundleInternal(args.bundle, args, targetDir);
-        return {
-          content: [{ type: "text", text: res.ok ? `Exported ${res.bundle}` : `Export failed: ${res.error || res.output}` }],
-          structuredContent: { action: "export", exportResult: res },
-        };
+        const exportResult = await exportComplianceBundleInternal(args.bundle, args, targetDir);
+        return { content: [{ type: "text", text: exportResult.ok ? `Exported ${exportResult.bundle}` : `Export failed: ${exportResult.error || exportResult.output}` }], structuredContent: { action: "export", exportResult } };
       }
       if (action === "check" && args.check) {
-        const res = await runSingleComplianceCheck(args.check, targetDir);
-        return {
-          content: [{ type: "text", text: `[${res.status}] ${res.check}: ${res.detail}` }],
-          structuredContent: { action: "check", checkResult: res },
-        };
+        const checkResult = await runSingleComplianceCheck(args.check, targetDir);
+        return { content: [{ type: "text", text: `[${checkResult.status}] ${checkResult.check}: ${checkResult.detail}` }], structuredContent: { action: "check", checkResult } };
       }
       const summary = await runComplianceSummary(targetDir);
-      return {
-        content: [{ type: "text", text: `Compliance Summary: ${summary.passCount}/${summary.totalChecks} PASS` }],
-        structuredContent: { action: "summary", summary },
-      };
+      return { content: [{ type: "text", text: `Compliance Summary: ${summary.passCount}/${summary.totalChecks} PASS` }], structuredContent: { action: "summary", summary } };
     }
 
     /* ---------- Workbench chat + scene marks (information only) ---------- */
     case "workbench_say": {
-      const res = appendChatMessage(workspaceDir, {
-        role: "assistant",
-        text: args.text,
-        marks: Array.isArray(args.marks) ? args.marks : undefined,
-      });
-      if (!res.ok) {
-        return { isError: true, content: [{ type: "text", text: `workbench_say: ${res.error}` }], structuredContent: res };
-      }
-      return {
-        content: [{ type: "text", text: `ok: posted to the Workbench chat (message ${res.message.id}).` }],
-        structuredContent: { ok: true, id: res.message.id },
-      };
+      const res = appendChatMessage(workspaceDir, { role: "assistant", text: args.text, marks: Array.isArray(args.marks) ? args.marks : undefined });
+      if (!res.ok) return { isError: true, content: [{ type: "text", text: `workbench_say: ${res.error}` }], structuredContent: res };
+      return { content: [{ type: "text", text: `Posted to Workbench chat (message ${res.message.id}).` }], structuredContent: { ok: true, id: res.message.id } };
     }
 
     case "app_chat": {
       const action = String(args.action || "list").trim().toLowerCase();
       if (action === "append") {
         const res = appendChatMessage(workspaceDir, { role: "operator", text: args.text });
-        if (!res.ok) {
-          return { isError: true, content: [{ type: "text", text: `app_chat: ${res.error}` }], structuredContent: res };
-        }
-        return {
-          content: [{ type: "text", text: `Chat message ${res.message.id} saved.` }],
-          structuredContent: { ok: true, message: res.message, cursor: res.message.id },
-        };
+        if (!res.ok) return { isError: true, content: [{ type: "text", text: `app_chat: ${res.error}` }], structuredContent: res };
+        return { content: [{ type: "text", text: `Chat message ${res.message.id} saved.` }], structuredContent: { ok: true, message: res.message, cursor: res.message.id } };
       }
       if (action === "list") {
         const res = listChatMessages(workspaceDir, args.since);
-        return {
-          content: [{ type: "text", text: `${res.messages.length} new chat message(s); cursor ${res.cursor}.` }],
-          structuredContent: res,
-        };
+        return { content: [{ type: "text", text: `${res.messages.length} new chat message(s); cursor ${res.cursor}.` }], structuredContent: res };
       }
       if (action === "dispatch") {
         const disp = await dispatchChatToLoadedLlm(workspaceDir, args.text, args.prompt);
-        return {
-          content: [{ type: "text", text: disp.ok ? `Dispatched chat via ${disp.backend}.` : (disp.error || "Dispatch unavailable.") }],
-          structuredContent: disp,
-        };
+        return { content: [{ type: "text", text: disp.ok ? `Dispatched chat via ${disp.backend}.` : disp.error || "Dispatch unavailable." }], structuredContent: disp };
       }
       return { isError: true, content: [{ type: "text", text: `app_chat: unknown action '${action}' (append, list, or dispatch).` }] };
     }
@@ -6550,94 +5232,449 @@ async function probeMicroduckEndpoints(workspaceDir) {
     case "get_scene_marks": {
       const doc = readSceneMarks(workspaceDir);
       const p = scenePaths(workspaceDir);
+      const wbCtx = readWorkbenchContext(workspaceDir);
       const content = [{ type: "text", text: formatSceneMarksText(doc) }];
       let imageKind = null;
-      for (const [kind, file] of [["marked", p.marked], ["frame", p.frame]]) {
-        try {
-          const buf = fs.readFileSync(file);
-          content.push({ type: "image", data: buf.toString("base64"), mimeType: "image/jpeg" });
-          imageKind = kind;
-          break;
-        } catch {
-          // try the next image
+      const captureMode = String(args.captureCamera || "none").trim().toLowerCase();
+      const capturedCameras = [];
+      const lc = lidarClientFromEnv();
+      let lidarHealth = null;
+
+      if (captureMode === "none" || !["wrist", "overhead", "side", "both", "all"].includes(captureMode)) {
+        lidarHealth = await lc.health().catch(() => ({ ok: false, connected: false }));
+        for (const [kind, file] of [["marked", p.marked], ["frame", p.frame]]) {
+          try {
+            content.push({ type: "image", data: fs.readFileSync(file).toString("base64"), mimeType: "image/jpeg" });
+            imageKind = kind;
+            break;
+          } catch {
+            // try next
+          }
+        }
+        if (imageKind === "marked" && doc.frame?.markedRevision !== doc.revision) content[0].text += "\nAttached image predates latest mark edits.";
+        else if (imageKind === "frame") content[0].text += "\nAttached saved frame (unmarked).";
+        else if (!imageKind) content[0].text += "\nNo saved camera frame yet.";
+      } else {
+        const baseState = loadCellState(workspaceDir, STATE_DIR);
+        const bridge = createBridgeForState(workspaceDir, baseState);
+        const depthClient = depthClientFromEnv();
+        const framesDir = path.join(workspaceDir, ".robot-gate", "frames");
+        const saveFrameBuf = (camName, b64) => {
+          try {
+            if (fs.existsSync(path.join(workspaceDir, ".robot-gate"))) {
+              fs.mkdirSync(framesDir, { recursive: true });
+              const fp = path.join(framesDir, `${camName}_latest.jpg`);
+              fs.writeFileSync(fp, Buffer.from(b64, "base64"));
+              return fp;
+            }
+          } catch {
+            // non-writable workspace
+          }
+          return null;
+        };
+        const extractJpegB64 = (uri) => (typeof uri === "string" && uri.startsWith("data:image/jpeg;base64,") ? uri.slice(23) : null);
+
+        if (captureMode === "wrist" || captureMode === "both" || captureMode === "all") {
+          const wRes = await bridge.fetchCameraFrame();
+          const b64 = wRes?.connected ? extractJpegB64(wRes.dataUri) : null;
+          if (b64) {
+            content.push({ type: "image", data: b64, mimeType: "image/jpeg" });
+            capturedCameras.push({ role: "wrist", connected: true, device: wRes.device || "wrist", bytes: wRes.bytes || null, savedPath: saveFrameBuf("wrist", b64), prefs: wbCtx?.cameraPrefs?.wrist || null });
+          } else {
+            capturedCameras.push({ role: "wrist", connected: false, error: wRes?.error || "Wrist camera unreachable" });
+          }
+        }
+        if (captureMode === "overhead" || captureMode === "both" || captureMode === "all") {
+          const oRes = await depthClient.frameJpeg();
+          const b64 = oRes?.ok ? extractJpegB64(oRes.dataUri) : null;
+          if (b64) {
+            content.push({ type: "image", data: b64, mimeType: "image/jpeg" });
+            capturedCameras.push({ role: "overhead", connected: true, device: "oakd-lite", bytes: oRes.bytes || null, savedPath: saveFrameBuf("overhead", b64), prefs: wbCtx?.cameraPrefs?.overhead || null });
+          } else {
+            capturedCameras.push({ role: "overhead", connected: false, error: oRes?.error || "Overhead camera unreachable" });
+          }
+        }
+        if (captureMode === "side" || captureMode === "all") {
+          const [lh, sRes] = await Promise.all([lc.health({ fresh: true }).catch(() => ({ ok: false, connected: false })), lc.frameJpeg()]);
+          lidarHealth = lh;
+          const ipSide = normalizeIphoneParticipant(lh);
+          const b64 = sRes?.ok ? extractJpegB64(sRes.dataUri) : null;
+          if (b64) {
+            content.push({ type: "image", data: b64, mimeType: "image/jpeg" });
+            capturedCameras.push({
+              role: "side",
+              connected: true,
+              schema: ipSide.schema,
+              mode: ipSide.mode,
+              sourceTag: ipSide.sourceTag,
+              device: ipSide.deviceName || "iphone-lidar",
+              hasLidar: Boolean(ipSide.hasLidar || sRes.hasLidar),
+              fps: ipSide.fps,
+              snapshot: ipSide.snapshot || sRes.snapshot || null,
+              centerDepthMm: ipSide.centerDepthMm,
+              standMovedMm: ipSide.standMovedMm,
+              standStable: ipSide.standStable,
+              bytes: sRes.bytes || null,
+              savedPath: saveFrameBuf("side", b64),
+              prefs: wbCtx?.cameraPrefs?.side || null,
+            });
+            if (args.includeSideDepth && (ipSide.hasLidar || sRes.hasLidar)) {
+              const dVis = await lc.depthVisPng();
+              if (dVis?.ok && dVis.buffer) content.push({ type: "image", data: dVis.buffer.toString("base64"), mimeType: "image/png" });
+            }
+          } else {
+            capturedCameras.push({ role: "side", connected: false, error: sRes?.error || lh?.error || "iPhone LiDAR side camera (:8788) unreachable" });
+          }
+        } else {
+          lidarHealth = await lc.health().catch(() => ({ ok: false, connected: false }));
+        }
+        imageKind = `live:${captureMode}`;
+        const camSummary = capturedCameras
+          .map((c) => `${c.role}=${c.connected ? `LIVE(${c.sourceTag || c.device || "cam"}${c.prefs?.rotationDeg ? `, rot=${c.prefs.rotationDeg}deg` : ""})` : `offline(${c.error})`}`)
+          .join(" · ");
+        content[0].text += `\nLive capture (${captureMode}): ${camSummary}. 0 PL/SIL info only.`;
+      }
+
+      const iphoneParticipant = normalizeIphoneParticipant(lidarHealth);
+      if (iphoneParticipant.connected && captureMode === "none") {
+        content[0].text += `\nActive iPhone participant: ${formatIphoneBrief(iphoneParticipant)}.`;
+      }
+
+      let sideGapMeasurement = null;
+      if (args.measureSideGap && Array.isArray(args.measureSideGap.a) && Array.isArray(args.measureSideGap.b)) {
+        const gm = await lc.measure({ a: args.measureSideGap.a, b: args.measureSideGap.b });
+        if (gm?.ok) {
+          sideGapMeasurement = { ...gm, safetyNotice: gm.safetyNotice || LIDAR_PARTICIPANT_SAFETY_NOTICE };
+          content[0].text += `\nSide [LiDAR] gap (0 PL/SIL): vertical=${gm.vertical_gap_mm}mm, horizontal=${gm.horizontal_gap_mm}mm, depth=${gm.depth_gap_mm}mm, 3D=${gm.distance_3d_mm}mm.`;
+        } else {
+          sideGapMeasurement = { ok: false, error: gm?.error || "Side LiDAR measurement unavailable", safetyNotice: LIDAR_PARTICIPANT_SAFETY_NOTICE };
+          content[0].text += `\nSide LiDAR gap unavailable: ${sideGapMeasurement.error}.`;
         }
       }
-      if (imageKind === "marked" && doc.frame?.markedRevision !== doc.revision) {
-        content[0].text += "\nThe attached picture was drawn before the latest mark change, so it may not show every mark listed above.";
-      } else if (imageKind === "frame") {
-        content[0].text += "\nThe attached picture is the saved frame without marks drawn on it.";
-      } else if (!imageKind) {
-        content[0].text += "\nNo camera frame has been saved with the marks yet.";
+
+      let liveServos = null;
+      if (args.includeServos) {
+        const baseState = loadCellState(workspaceDir, STATE_DIR);
+        const srv = await createBridgeForState(workspaceDir, baseState).readLiveServos();
+        if (srv?.ok) {
+          const tel =
+            srv.servoTelemetry ||
+            summarizeServoTelemetry(srv.joints || [], { raw: srv.raw, connected: true, gripperPct: srv.gripperPositionPct, source: "live_servos" });
+          liveServos = {
+            connected: true,
+            source: tel.source,
+            onlineCount: tel.onlineCount,
+            totalCount: tel.totalCount,
+            gripperPct: tel.gripperPct,
+            maxLoadPct: tel.maxLoadPct,
+            maxLoadJoint: tel.maxLoadJoint,
+            maxTempC: tel.maxTempC,
+            minVoltageV: tel.minVoltageV,
+            contactResistanceDetected: tel.contactResistanceDetected,
+            contactResistanceThresholdPct: tel.contactResistanceThresholdPct,
+            contactResistanceJoints: tel.contactResistanceJoints,
+            gripperObjectDetected: tel.gripperObjectDetected,
+            safetyNotice: SERVO_LOAD_SAFETY_NOTICE,
+            joints: (srv.joints || []).map((j) => ({
+              id: j.id,
+              name: j.name,
+              deg: j.deg ?? null,
+              rad: j.rad ?? null,
+              loadPct: j.loadPct ?? Number((Math.abs(j.loadRatio ?? 0) * 100).toFixed(1)),
+              loadRatio: j.loadRatio ?? 0,
+              followingErrorDeg: j.followingErrorDeg ?? null,
+              resistanceDetected: Boolean(j.resistanceDetected ?? false),
+              voltageV: j.voltageV ?? null,
+              tempC: j.tempC ?? null,
+              online: Boolean(j.online),
+            })),
+          };
+          const jLine = liveServos.joints.map((j) => `${j.name}=${j.deg !== null ? `${Number(j.deg).toFixed(1)}deg` : "?"}(${j.loadPct}%)`).join(", ");
+          const crTag = liveServos.contactResistanceDetected ? ` [CONTACT RESISTANCE 0 PL/SIL: ${liveServos.contactResistanceJoints.join(",") || "gripper"}]` : "";
+          content[0].text += `\nLive servos (${liveServos.onlineCount}/${liveServos.totalCount} online, gripper=${liveServos.gripperPct ?? "?"}%, maxLoad=${liveServos.maxLoadPct}%${crTag}): ${jLine}.`;
+        } else {
+          liveServos = { connected: false, error: srv?.error || "Bridge servo bus unreachable", safetyNotice: SERVO_LOAD_SAFETY_NOTICE };
+          content[0].text += `\nLive servos: offline (${liveServos.error}).`;
+        }
       }
+
       let depthImage = null;
       if (args.includeDepth) {
         let buf = null;
         if (doc.frame?.source === "oakd-lite") {
-          try {
-            buf = fs.readFileSync(p.depthVis);
-            depthImage = "marked frame";
-          } catch {
-            buf = null;
-          }
+          try { buf = fs.readFileSync(p.depthVis); depthImage = "marked frame"; } catch { buf = null; }
         }
         if (!buf && !(doc.frame?.file && doc.frame?.source !== "oakd-lite")) {
           const client = depthClientFromEnv();
           const snap = sanitizeSnapshotId(doc.frame?.snapshot);
           let res = snap ? await client.depthVisJpeg(snap) : { ok: false };
           if (res.ok) depthImage = "marked frame";
-          else {
-            res = await client.depthVisJpeg(null);
-            if (res.ok) depthImage = "live frame";
-          }
+          else { res = await client.depthVisJpeg(null); if (res.ok) depthImage = "live frame"; }
           if (res.ok) buf = res.buffer;
         }
         if (buf) {
           content.push({ type: "image", data: buf.toString("base64"), mimeType: "image/jpeg" });
-          content[0].text += `\nThe last picture is the OAK-D depth colormap of the ${depthImage} (blue near, red far at about 3 m, black = no stereo depth). ${DEPTH_NOTICE}`;
+          content[0].text += `\nLast image: OAK-D depth colormap (${depthImage}; blue=near, red=far). ${DEPTH_NOTICE}`;
         } else {
           content[0].text += doc.frame?.file && doc.frame?.source !== "oakd-lite"
-            ? "\nNo depth picture: the marks sit on a USB webcam frame, and depth only comes with OAK-D Lite frames."
-            : "\nNo depth picture: the OAK-D depth sidecar is not reachable.";
+            ? "\nNo OAK-D depth colormap: saved marks sit on a non-OAK-D frame."
+            : "\nNo OAK-D depth colormap: sidecar unreachable.";
         }
       }
+
       return {
         content,
-        structuredContent: { ...doc, image: imageKind, depthImage, notice: SCENE_INFO_NOTICE },
+        structuredContent: {
+          ...doc,
+          image: imageKind,
+          depthImage,
+          capturedCameras,
+          sideGapMeasurement,
+          liveServos,
+          iphoneParticipant,
+          cameraPrefs: wbCtx?.cameraPrefs || {},
+          notice: SCENE_INFO_NOTICE,
+        },
       };
     }
 
     case "annotate_scene": {
       const pre = normalizeSceneMark(args, "model");
-      if (pre.error) {
-        return { isError: true, content: [{ type: "text", text: `annotate_scene: ${pre.error}` }], structuredContent: { ok: false, error: pre.error } };
-      }
+      if (pre.error) return { isError: true, content: [{ type: "text", text: `annotate_scene: ${pre.error}` }], structuredContent: { ok: false, error: pre.error } };
       const depth = await measureMarkDepth(pre.mark, readSceneMarks(workspaceDir).frame);
       const res = upsertSceneMark(workspaceDir, args, "model", { depth });
-      if (!res.ok) {
-        return { isError: true, content: [{ type: "text", text: `annotate_scene: ${res.error}` }], structuredContent: res };
-      }
+      if (!res.ok) return { isError: true, content: [{ type: "text", text: `annotate_scene: ${res.error}` }], structuredContent: res };
       const m = res.mark;
       return {
-        content: [
-          {
-            type: "text",
-            text: `ok: mark ${m.id} "${m.label}" (${m.role}, ${m.kind}) saved${formatMarkDepth(m.depth)}; it shows on the Workbench camera card on the next poll. ${m.depth ? `${DEPTH_NOTICE} ` : ""}${SCENE_INFO_NOTICE}`,
-          },
-        ],
+        content: [{ type: "text", text: `Saved mark ${m.id} "${m.label}" (${m.role}, ${m.kind})${formatMarkDepth(m.depth)}. ${m.depth ? `${DEPTH_NOTICE} ` : ""}${SCENE_INFO_NOTICE}` }],
         structuredContent: { ok: true, mark: m, count: res.doc.marks.length },
       };
+    }
+
+    case "watch_space": {
+      const action = String(args.action || "status").trim().toLowerCase();
+      const [cellState, lidarH] = await Promise.all([
+        loadEnrichedCellState(workspaceDir, { probeLive: false }),
+        lidarClientFromEnv().health().catch(() => ({ ok: false, connected: false })),
+      ]);
+      const iphoneParticipant = normalizeIphoneParticipant(lidarH);
+      const ipTag = iphoneParticipant.connected ? iphoneParticipant.sourceTag : null;
+      const mergeParticipant = (wsObj, extraParticipants = []) => ({
+        ...wsObj,
+        iphoneParticipant,
+        activeParticipants: Array.from(
+          new Set([
+            ...(Array.isArray(wsObj.activeParticipants) ? wsObj.activeParticipants : []),
+            ...extraParticipants,
+            ...(ipTag ? [ipTag] : []),
+          ]),
+        ),
+      });
+
+      if (action === "status") {
+        const ws = mergeParticipant(readWatchSpaceState(workspaceDir, cellState.preset));
+        const topDec = ws.decisions?.[0];
+        return {
+          content: [{
+            type: "text",
+            text: `Watch Space (${ws.mode}, ${ws.enabled ? "ACTIVE" : "PAUSED"}, rev #${ws.sceneRevision}, ${ws.status}${ipTag ? `, ${ipTag}` : ""}): ${ws.trackedObjects?.length || 0} tracked${topDec ? `; top ${topDec.verdict} "${topDec.label}"` : ""}. 0 PL/SIL; physical ISO 13850 E-stop required.`,
+          }],
+          structuredContent: { ok: true, action, iphoneParticipant, watchSpace: ws },
+        };
+      }
+
+      if (action === "configure") {
+        const updated = mergeParticipant(configureWatchSpace(workspaceDir, args, cellState.preset));
+        saveWatchSpaceState(workspaceDir, updated);
+        if (cellState.initialized) {
+          try {
+            appendAuditEntry(workspaceDir, {
+              event: "WATCH_SPACE_CONFIGURED",
+              mode: updated.mode,
+              enabled: updated.enabled,
+              targetContainer: updated.standingOrder?.targetContainer?.label || "open_box",
+              useLocalVlm: Boolean(updated.standingOrder?.useLocalVlm),
+              iphoneActive: iphoneParticipant.connected,
+            });
+          } catch { /* non-fatal */ }
+        }
+        return {
+          content: [{
+            type: "text",
+            text: `Watch Space ${updated.enabled ? "ENABLED" : "PAUSED"} (${updated.mode}${ipTag ? `, ${ipTag}` : ""}, box ${updated.standingOrder.targetContainer.interiorMm.join("x")}mm, jaw ${updated.standingOrder.gripperMaxWidthMm}mm, VLM ${updated.standingOrder.useLocalVlm ? "ON" : "OFF"}). 0 PL/SIL; ISO 13850 E-stop required.`,
+          }],
+          structuredContent: { ok: true, action, iphoneParticipant, watchSpace: updated },
+        };
+      }
+
+      if (action === "simulate") {
+        const scenario = String(args.scenario || "fitting_brick").trim().toLowerCase();
+        const simObjects = buildSimulatedScenarioObjects(scenario, cellState.envelope?.workspace, cellState.envelope?.keepOuts);
+        const configured = configureWatchSpace(workspaceDir, { ...args, enabled: scenario !== "clear" }, cellState.preset);
+        saveWatchSpaceState(workspaceDir, { ...configured, simulatedObjects: simObjects });
+        const ws = await runWatchSpaceTick({
+          workspaceDir,
+          cellState,
+          sceneMarks: [],
+          liveDetections: [],
+          liveMode: false,
+          iphoneParticipant,
+        });
+        if (cellState.initialized) {
+          try {
+            appendAuditEntry(workspaceDir, { event: "WATCH_SPACE_SIMULATE", scenario, status: ws.status, sceneRevision: ws.sceneRevision, planHash: ws.lastPlan?.planHash || null });
+          } catch { /* non-fatal */ }
+        }
+        const top = ws.decisions?.[0];
+        return {
+          content: [{
+            type: "text",
+            text: top
+              ? `Watch Space sim '${scenario}' (rev #${ws.sceneRevision}, ${ws.mode}${ipTag ? `, ${ipTag}` : ""}): ${top.verdict} "${top.label}" - ${top.reason} (0 PL/SIL; ISO 13850 E-stop required).`
+              : `Watch Space sim '${scenario}' (rev #${ws.sceneRevision}): cleared (status=${ws.status}).`,
+          }],
+          structuredContent: { ok: true, action, scenario, iphoneParticipant, watchSpace: ws },
+        };
+      }
+
+      if (action === "tick") {
+        if (args.useLocalVlm !== undefined || args.localVlmModel !== undefined) configureWatchSpace(workspaceDir, args, cellState.preset);
+        const curWs = readWatchSpaceState(workspaceDir, cellState.preset);
+        const wantLive = args.useLiveCamera !== false;
+        const wantVlm = Boolean(curWs.standingOrder?.useLocalVlm);
+        const camSrc = ["overhead", "wrist", "side"].includes(String(args.cameraSource || "").trim().toLowerCase())
+          ? String(args.cameraSource).trim().toLowerCase()
+          : "overhead";
+        let liveDetections = [];
+        let liveFrameBase64 = null;
+        let liveFrameSource = null;
+        let liveSource = wantLive ? "scene_marks" : "sim_drop";
+        const activeParticipants = [];
+        if (ipTag) activeParticipants.push(ipTag);
+
+        if (wantLive && !Array.isArray(args.observedObjects)) {
+          try {
+            const dc = depthClientFromEnv();
+            const h = await dc.health();
+            if (h?.ok) {
+              activeParticipants.unshift("[OAK-D]");
+              const det = await dc.detect({ maxObjects: 8 });
+              if (det?.ok && Array.isArray(det.objects)) {
+                liveDetections = det.objects;
+                liveSource = "oakd_detect";
+              }
+              if (wantVlm && camSrc === "overhead") {
+                const fr = await dc.frameJpeg();
+                if (fr?.ok && fr.dataUri) { liveFrameBase64 = fr.dataUri; liveFrameSource = "overhead"; }
+              }
+            }
+          } catch { /* offline fallback */ }
+
+          if (wantVlm && camSrc === "side" && iphoneParticipant.connected) {
+            try {
+              const sf = await lidarClientFromEnv().frameJpeg();
+              if (sf?.ok && sf.dataUri) { liveFrameBase64 = sf.dataUri; liveFrameSource = "side"; }
+            } catch { /* ignore */ }
+          }
+          if (wantVlm && (!liveFrameBase64 || camSrc === "wrist") && camSrc !== "side") {
+            try {
+              const wf = await createBridgeForState(workspaceDir, cellState).fetchCameraFrame();
+              if (wf?.ok && wf.dataUri) { liveFrameBase64 = wf.dataUri; liveFrameSource = "wrist"; }
+            } catch { /* ignore */ }
+          }
+          if (wantVlm && !liveFrameBase64 && iphoneParticipant.connected) {
+            try {
+              const sf = await lidarClientFromEnv().frameJpeg();
+              if (sf?.ok && sf.dataUri) { liveFrameBase64 = sf.dataUri; liveFrameSource = "side"; }
+            } catch { /* ignore */ }
+          }
+        }
+
+        const ws = await runWatchSpaceTick({
+          workspaceDir,
+          cellState,
+          sceneMarks: readSceneMarks(workspaceDir).marks || [],
+          liveDetections,
+          observedObjects: Array.isArray(args.observedObjects) ? args.observedObjects : null,
+          liveFrameBase64,
+          liveFrameSource,
+          liveMode: wantLive,
+          iphoneParticipant,
+          activeParticipants,
+        });
+        if (ws.lastSource) liveSource = ws.lastSource;
+        if (cellState.initialized && (ws.decisions.length > 0 || ws.handIntrusion)) {
+          try {
+            appendAuditEntry(workspaceDir, {
+              event: "WATCH_SPACE_TICK",
+              source: liveSource,
+              sourceTag: ipTag,
+              status: ws.status,
+              sceneRevision: ws.sceneRevision,
+              handIntrusion: Boolean(ws.handIntrusion),
+              planHash: ws.lastPlan?.planHash || null,
+            });
+          } catch { /* non-fatal */ }
+        }
+        const top = ws.decisions?.[0];
+        const tagSuffix = ipTag ? ` ${ipTag}` : "";
+        return {
+          content: [{
+            type: "text",
+            text: top
+              ? `Watch Space tick [${liveSource}]${tagSuffix} (rev #${ws.sceneRevision}, ${ws.mode}, ${ws.status}): ${top.verdict} "${top.label}" - ${top.reason} (0 PL/SIL; ISO 13850 E-stop required).`
+              : `Watch Space tick [${liveSource}]${tagSuffix} (rev #${ws.sceneRevision}, ${ws.status}): ${ws.trackedObjects?.length || 0} tracked, no pending action. (0 PL/SIL)`,
+          }],
+          structuredContent: { ok: true, action, source: liveSource, iphoneParticipant, watchSpace: ws },
+        };
+      }
+
+      return { isError: true, content: [{ type: "text", text: `watch_space: unknown action '${action}' (status, configure, tick, or simulate).` }], structuredContent: { ok: false, error: `Unknown action '${action}'` } };
     }
 
     case "app_scene_marks": {
       const action = String(args.action || "list").trim().toLowerCase();
       const p = scenePaths(workspaceDir);
+
       if (action === "list") {
         const doc = readSceneMarks(workspaceDir);
+        return { content: [{ type: "text", text: `${doc.marks.length} scene mark(s).` }], structuredContent: { ok: true, ...doc } };
+      }
+
+      if (action === "measure_side_gap") {
+        if (!Array.isArray(args.a) || args.a.length < 2 || !Array.isArray(args.b) || args.b.length < 2) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: "app_scene_marks: measure_side_gap requires a: [x1, y1] and b: [x2, y2] in normalized 0..1 coordinates." }],
+            structuredContent: { ok: false, error: "a and b normalized [x, y] arrays required", safetyNotice: LIDAR_PARTICIPANT_SAFETY_NOTICE },
+          };
+        }
+        const gm = await lidarClientFromEnv().measure({ a: args.a, b: args.b });
+        if (!gm?.ok) {
+          const err = gm?.error || "Side LiDAR gap measurement unavailable";
+          return {
+            isError: true,
+            content: [{ type: "text", text: `Side LiDAR gap measurement failed: ${err}` }],
+            structuredContent: { ok: false, error: err, a: args.a, b: args.b, safetyNotice: LIDAR_PARTICIPANT_SAFETY_NOTICE },
+          };
+        }
+        const payload = {
+          ok: true,
+          vertical_gap_mm: gm.vertical_gap_mm,
+          horizontal_gap_mm: gm.horizontal_gap_mm,
+          depth_gap_mm: gm.depth_gap_mm,
+          distance_3d_mm: gm.distance_3d_mm,
+          delta_cam_mm: gm.delta_cam_mm ?? null,
+          a: gm.a ?? args.a,
+          b: gm.b ?? args.b,
+          safetyNotice: gm.safetyNotice || LIDAR_PARTICIPANT_SAFETY_NOTICE,
+        };
         return {
-          content: [{ type: "text", text: `${doc.marks.length} scene mark(s).` }],
-          structuredContent: { ok: true, ...doc },
+          content: [{ type: "text", text: `[LiDAR] Gap (0 PL/SIL): vertical=${payload.vertical_gap_mm}mm, horizontal=${payload.horizontal_gap_mm}mm, depth=${payload.depth_gap_mm}mm, 3D=${payload.distance_3d_mm}mm.` }],
+          structuredContent: payload,
         };
       }
+
       if (action === "save") {
         const hasMarkedRev = args.markedRevision !== undefined && args.markedRevision !== null;
         const requestedMarkedRev = hasMarkedRev ? Number(args.markedRevision) : null;
@@ -6646,33 +5683,23 @@ async function probeMicroduckEndpoints(workspaceDir) {
         }
         const hasMark = Boolean(args.mark && typeof args.mark === "object");
         const preDoc = readSceneMarks(workspaceDir);
-        const compositeStale = Boolean(
-          args.markedDataUri !== undefined && !hasMark && hasMarkedRev && requestedMarkedRev !== preDoc.revision,
-        );
+        const compositeStale = Boolean(args.markedDataUri !== undefined && !hasMark && hasMarkedRev && requestedMarkedRev !== preDoc.revision);
         if (hasMark) {
           const pre = normalizeSceneMark(args.mark, "operator");
-          if (pre.error) {
-            return { isError: true, content: [{ type: "text", text: `app_scene_marks: ${pre.error}` }], structuredContent: { ok: false, error: pre.error } };
-          }
+          if (pre.error) return { isError: true, content: [{ type: "text", text: `app_scene_marks: ${pre.error}` }], structuredContent: { ok: false, error: pre.error } };
         }
-        const imgArgs = compositeStale ? { frameDataUri: args.frameDataUri } : args;
-        const img = writeSceneImages(workspaceDir, imgArgs);
-        if (!img.ok) {
-          return { isError: true, content: [{ type: "text", text: `app_scene_marks: ${img.error}` }], structuredContent: img };
-        }
-        // The frame this save belongs to: the one written now, else the saved one.
-        const newFrameSource = args.frameSource === "oakd-lite" || args.frameSource === "usb-webcam" ? args.frameSource : null;
+        const img = writeSceneImages(workspaceDir, compositeStale ? { frameDataUri: args.frameDataUri } : args);
+        if (!img.ok) return { isError: true, content: [{ type: "text", text: `app_scene_marks: ${img.error}` }], structuredContent: img };
+
+        const validSources = ["oakd-lite", "usb-webcam", "iphone-lidar", "iphone-rgb"];
+        const newFrameSource = validSources.includes(args.frameSource) ? args.frameSource : null;
         const newSnapshot = sanitizeSnapshotId(args.snapshot);
         const frameForDepth = img.written.frame
           ? { file: "scene_frame.jpg", source: newFrameSource || (newSnapshot ? "oakd-lite" : "usb-webcam"), snapshot: newSnapshot }
           : preDoc.frame;
+
         if (img.written.frame) {
-          // Keep the depth that matches the saved frame: pin the snapshot and store its colormap.
-          try {
-            fs.unlinkSync(p.depthVis);
-          } catch {
-            // none saved
-          }
+          try { fs.unlinkSync(p.depthVis); } catch { /* ignore */ }
           if (frameForDepth.source === "oakd-lite" && newSnapshot) {
             const client = depthClientFromEnv();
             await client.pin(newSnapshot);
@@ -6680,16 +5707,16 @@ async function probeMicroduckEndpoints(workspaceDir) {
             if (vis.ok) fs.writeFileSync(p.depthVis, vis.buffer, { mode: 0o600 });
           }
         }
+
         let mark = null;
         if (hasMark) {
           const pre = normalizeSceneMark(args.mark, "operator");
           const depth = await measureMarkDepth(pre.mark, frameForDepth);
           const res = upsertSceneMark(workspaceDir, args.mark, "operator", { depth });
-          if (!res.ok) {
-            return { isError: true, content: [{ type: "text", text: `app_scene_marks: ${res.error}` }], structuredContent: res };
-          }
+          if (!res.ok) return { isError: true, content: [{ type: "text", text: `app_scene_marks: ${res.error}` }], structuredContent: res };
           mark = res.mark;
         }
+
         let doc = readSceneMarks(workspaceDir);
         if (img.written.frame || img.written.marked) {
           const frame = { ...(doc.frame || {}) };
@@ -6708,17 +5735,16 @@ async function probeMicroduckEndpoints(workspaceDir) {
           doc = writeSceneMarks(workspaceDir, { ...doc, frame });
         }
         return {
-          content: [
-            {
-              type: "text",
-              text: compositeStale
-                ? `Skipped stale composite (rendered rev ${requestedMarkedRev}, current rev ${doc.revision}).`
-                : (mark ? `Saved mark ${mark.id} "${mark.label}"${formatMarkDepth(mark.depth)}.` : "Saved scene images."),
-            },
-          ],
+          content: [{
+            type: "text",
+            text: compositeStale
+              ? `Skipped stale composite (rev ${requestedMarkedRev} vs ${doc.revision}).`
+              : mark ? `Saved mark ${mark.id} "${mark.label}"${formatMarkDepth(mark.depth)}.` : "Saved scene images.",
+          }],
           structuredContent: { ok: true, stale: compositeStale, mark, ...doc },
         };
       }
+
       if (action === "delete") {
         const id = String(args.id || "").trim();
         const hasMarkedRev = args.markedRevision !== undefined && args.markedRevision !== null;
@@ -6730,49 +5756,187 @@ async function probeMicroduckEndpoints(workspaceDir) {
         const preRev = doc.revision;
         const before = doc.marks.length;
         doc.marks = doc.marks.filter((m) => m.id !== id);
-        if (doc.marks.length === before) {
-          return { isError: true, content: [{ type: "text", text: `app_scene_marks: no mark with id '${id}'.` }] };
-        }
+        if (doc.marks.length === before) return { isError: true, content: [{ type: "text", text: `app_scene_marks: no mark with id '${id}'.` }] };
         let saved = writeSceneMarks(workspaceDir, doc, { bump: true });
         const compositeStale = Boolean(args.markedDataUri !== undefined && hasMarkedRev && requestedMarkedRev !== preRev);
-        if (args.markedDataUri !== undefined && !compositeStale) {
-          const img = writeSceneImages(workspaceDir, { markedDataUri: args.markedDataUri });
-          if (img.ok) {
-            saved = writeSceneMarks(workspaceDir, {
-              ...saved,
-              frame: { ...(saved.frame || {}), markedFile: "scene_marked.jpg", markedRevision: saved.revision },
-            });
-          }
+        if (args.markedDataUri !== undefined && !compositeStale && writeSceneImages(workspaceDir, { markedDataUri: args.markedDataUri }).ok) {
+          saved = writeSceneMarks(workspaceDir, { ...saved, frame: { ...(saved.frame || {}), markedFile: "scene_marked.jpg", markedRevision: saved.revision } });
         }
-        return {
-          content: [{ type: "text", text: `Deleted mark ${id}.` }],
-          structuredContent: { ok: true, stale: compositeStale, ...saved },
-        };
+        return { content: [{ type: "text", text: `Deleted mark ${id}.` }], structuredContent: { ok: true, stale: compositeStale, ...saved } };
       }
+
       if (action === "pin") {
         const snap = sanitizeSnapshotId(args.snapshot);
         if (!snap) return { isError: true, content: [{ type: "text", text: "app_scene_marks: pin needs a snapshot id." }] };
         const res = await depthClientFromEnv().pin(snap);
-        return {
-          content: [{ type: "text", text: res.ok ? `Pinned depth snapshot ${snap}.` : `Could not pin ${snap}: ${res.error}` }],
-          structuredContent: res,
-        };
+        return { content: [{ type: "text", text: res.ok ? `Pinned depth snapshot ${snap}.` : `Could not pin ${snap}: ${res.error}` }], structuredContent: res };
       }
+
       if (action === "clear") {
-        for (const f of [p.frame, p.marked, p.depthVis]) {
-          try {
-            fs.unlinkSync(f);
-          } catch {
-            // already gone
-          }
-        }
+        for (const f of [p.frame, p.marked, p.depthVis]) { try { fs.unlinkSync(f); } catch { /* ignore */ } }
         const saved = writeSceneMarks(workspaceDir, { ...readSceneMarks(workspaceDir), marks: [], frame: null }, { bump: true });
-        return {
-          content: [{ type: "text", text: "Cleared all scene marks and saved frames." }],
-          structuredContent: { ok: true, ...saved },
-        };
+        return { content: [{ type: "text", text: "Cleared all scene marks and saved frames." }], structuredContent: { ok: true, ...saved } };
       }
+
       return { isError: true, content: [{ type: "text", text: `app_scene_marks: unknown action '${action}'.` }] };
+    }
+
+    case "app_preview_joints": {
+      const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+      const currentArmLinks3D = state.kinematics?.armLinks3D || computeArmLinks3D(state.preset, state.joints, { gripperPct: state.gripperPct ?? 50 });
+      let baseGrip = state.gripperPct ?? 50;
+      if (args.gripper_pct !== undefined && args.gripper_pct !== null && Number.isFinite(Number(args.gripper_pct))) baseGrip = clampPct(args.gripper_pct, baseGrip);
+
+      let ikSolution = null;
+      let startJoints = { ...currentArmLinks3D.jointsDeg };
+      if (Array.isArray(args.target_m) && args.target_m.length === 3 && args.target_m.every((v) => Number.isFinite(Number(v)))) {
+        ikSolution = solveArmIK3D(state.preset, args.target_m.map(Number), {
+          gripperPct: baseGrip,
+          wristRollDeg: currentArmLinks3D.jointsDeg?.wrist_roll ?? 0,
+          preferredPitchDeg: Number.isFinite(Number(args.preferredPitchDeg)) ? Number(args.preferredPitchDeg) : undefined,
+        });
+        startJoints = { ...ikSolution.jointsDeg };
+      }
+
+      const edited = applyJointEdits(startJoints, baseGrip, args, "app_preview_joints: ");
+      if (edited.error) return { isError: true, content: [{ type: "text", text: edited.error }] };
+
+      const armLinks3D = computeArmLinks3D(state.preset, edited.mergedJoints, { gripperPct: edited.targetGripperPct });
+      const stepVel = Number.isFinite(Number(args.velocity_mps)) ? Number(args.velocity_mps) : Math.min(0.15, Number(state.limits?.maxVelocityMps || 0.3));
+      const stepForce = Number.isFinite(Number(args.force_n)) ? Number(args.force_n) : Math.min(5.0, Number(state.limits?.maxForceN || 10.0));
+      const jd = armLinks3D.jointsDeg;
+      const goalText =
+        typeof args.goal === "string" && args.goal.trim()
+          ? args.goal.trim()
+          : ikSolution
+            ? `Drag target [${ikSolution.target_m.map((v) => v.toFixed(3)).join(", ")}] m`
+            : `Joint preview (pan ${jd.shoulder_pan}, lift ${jd.shoulder_lift}, elbow ${jd.elbow_flex}, wrist ${jd.wrist_flex} deg)`;
+
+      let proposal = applyJointLimitCheckToProposal(
+        evaluateSweptPlan({
+          goal: goalText,
+          steps: [{ label: ikSolution ? "3D drag target" : "Interactive joint target", tool: "arm.move_j", target_m: [...armLinks3D.tcp_m], velocity_mps: stepVel, force_n: stepForce, gripper_pct: edited.targetGripperPct, joints_deg: jd }],
+          startTcp_m: state.tcp_m,
+          envelope: state.envelope,
+          limits: state.limits,
+          trustLevel: state.trust.level,
+          signatureValid: state.initialized ? state.charter.signed : true,
+          softwareHold: state.estop.softwareHold,
+          mode: "preview",
+          initialized: state.initialized,
+          presetId: state.preset,
+        }),
+        armLinks3D,
+      );
+
+      const livePropose = Boolean(args.live_propose);
+      if (livePropose) {
+        patchRuntimeState(workspaceDir, STATE_DIR, { lastProposal: { ...proposal, motionKind: "joints", targetJointsDeg: jd, targetGripperPct: edited.targetGripperPct } });
+        pushRuntimeReceipt(workspaceDir, { ...proposal.receiptPreview, receiptId: `rcpt-${sha256Hex(proposal.planHash + proposal.tsUtc).slice(0, 12)}`, kind: "PREFLIGHT" });
+      }
+
+      const verdict = proposal.approved ? "ALLOW" : "DENY";
+      const failedStage = proposal.stages.find((s) => !s.passed);
+      return {
+        content: [{
+          type: "text",
+          text: `Joint preview ${verdict} (0 actuation): TCP [${armLinks3D.tcp_m.map((v) => v.toFixed(3)).join(", ")}] m, margin ${proposal.minMarginMm}mm, pitch ${armLinks3D.toolPitchDeg}deg, jaw ${edited.targetGripperPct}%.${livePropose ? ` Plan ${proposal.planHash.slice(0, 12)} stored.` : ""}`,
+        }],
+        structuredContent: {
+          ok: true,
+          actuated: false,
+          preset: state.preset,
+          mode: state.mode,
+          trustTier: state.trust.level,
+          armLinks3D,
+          currentArmLinks3D,
+          ikSolution,
+          jointsDeg: jd,
+          gripperPct: edited.targetGripperPct,
+          tcp_m: armLinks3D.tcp_m,
+          clearance_m: Number.isFinite(proposal.minMarginMm) ? round4(proposal.minMarginMm / 1000) : -0.001,
+          minMarginMm: proposal.minMarginMm,
+          verdict,
+          approved: proposal.approved,
+          denyCodes: proposal.denyCodes,
+          jointLimitsDeg: armLinks3D.jointLimitsDeg,
+          jointHeadroom: armLinks3D.jointHeadroom,
+          allWithinSafeLimits: armLinks3D.allWithinSafeLimits,
+          minJointHeadroomDeg: armLinks3D.minJointHeadroomDeg,
+          violatedJoints: armLinks3D.violatedJoints,
+          toolPitchDeg: armLinks3D.toolPitchDeg,
+          toolYawDeg: armLinks3D.toolYawDeg,
+          stages: proposal.stages,
+          stageMap: toStageMap(proposal.stages),
+          segments: proposal.segments,
+          planHash: proposal.planHash,
+          proposed: livePropose,
+          reason: failedStage ? failedStage.detail : `Preview clear (${proposal.minMarginMm} mm margin, min headroom ${armLinks3D.minJointHeadroomDeg} deg)`,
+          safetyNotice: SAFETY_NOTICE,
+        },
+      };
+    }
+
+    case "app_export_sim_handoff": {
+      const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+      const sceneDoc = args.includeSceneMarks !== false ? readSceneMarks(workspaceDir) : { marks: [], frame: null, revision: 0 };
+      const exportedAt = new Date().toISOString();
+      const handoffDir = path.join(workspaceDir, ".robot-gate");
+      const handoffPath = path.join(handoffDir, "sim_handoff.json");
+
+      const handoff = {
+        schema: "graft.sim_handoff/0.1",
+        exportedAt,
+        safetyBoundary: { softwarePlSilCredit: 0, iso13850EstopRequired: true, singleBusOwner: "robot-gate (:8785)", notice: SAFETY_NOTICE },
+        cell: {
+          workspaceDir,
+          cellName: state.cellName,
+          preset: state.preset,
+          embodiment: state.embodiment || state.preset,
+          initialized: Boolean(state.initialized),
+          trustLevel: state.trust.level,
+          charterSigned: Boolean(state.charter?.signed),
+          charterKid: state.charter?.kid || null,
+        },
+        envelope: { workspace: state.envelope.workspace, keepOuts: state.envelope.keepOuts },
+        limits: state.limits,
+        currentPose: {
+          tcp_m: state.tcp_m,
+          gripperPct: state.gripperPct ?? 50,
+          joints: state.joints,
+          jointsDeg: state.kinematics?.armLinks3D?.jointsDeg || null,
+          armLinks3D: state.kinematics?.armLinks3D || null,
+        },
+        sceneMarks: { revision: sceneDoc.revision || 0, frame: sceneDoc.frame || null, marks: Array.isArray(sceneDoc.marks) ? sceneDoc.marks : [] },
+        roboticsEcosystem: state.roboticsEcosystem,
+        mujocoRehearsalHints: {
+          sidecarUrl: "sidecar://robotics/mujoco_studio/",
+          targetWorkspace: typeof args.targetWorkspace === "string" && args.targetWorkspace.trim() ? args.targetWorkspace.trim() : state.roboticsEcosystem?.mujocoStudio?.workspaceDir || workspaceDir,
+          recommendedSkills: ["mujoco-studio-sidecar", "mujoco-playground", "motion-planning", "sim2real-gauntlet", "workspace-calibration"],
+          launchHint: state.roboticsEcosystem?.googleRoboticsPlugin?.installed
+            ? "Google robotics plugin detected: rehearse in MuJoCo Studio, then return to Graft propose_motion -> execute_verified_motion."
+            : "Install optional Google robotics plugin for MuJoCo Studio, or rehearse directly in Graft SIM mode.",
+          simToRealGateSteps: [
+            "1. Rehearse trajectories in MuJoCo Studio against exported workspace and keepOuts.",
+            "2. Keep robot-gate (:8785) as sole servo bus owner.",
+            "3. Verify Envelope 0.2 via propose_motion to get planHash.",
+            "4. Confirm clearance + ISO 13850 E-stop, promote to L1_ATOMIC, and execute via execute_verified_motion.",
+          ],
+        },
+      };
+
+      fs.mkdirSync(handoffDir, { recursive: true });
+      const tmpPath = `${handoffPath}.tmp-${process.pid}-${Date.now()}`;
+      fs.writeFileSync(tmpPath, `${JSON.stringify(handoff, null, 2)}\n`, { mode: 0o600 });
+      fs.renameSync(tmpPath, handoffPath);
+
+      return {
+        content: [{
+          type: "text",
+          text: `Exported Real-to-Sim handoff to ${handoffPath} (${state.preset}, ${handoff.envelope.keepOuts.length} keep-out(s), ${handoff.sceneMarks.marks.length} mark(s)). Rehearse in [MuJoCo Studio](sidecar://robotics/mujoco_studio/), then run propose_motion -> execute_verified_motion.`,
+        }],
+        structuredContent: { ok: true, handoffPath, schema: handoff.schema, exportedAt, handoff, roboticsEcosystem: detectRoboticsEcosystem(workspaceDir), safetyNotice: SAFETY_NOTICE },
+      };
     }
 
     default:
@@ -6784,141 +5948,51 @@ async function probeMicroduckEndpoints(workspaceDir) {
 /*  JSON-RPC 2.0 Stdio Protocol Engine                                        */
 /* -------------------------------------------------------------------------- */
 
-function writeMessage(msg) {
-  process.stdout.write(`${JSON.stringify(msg)}\n`);
-}
-
-function writeResult(id, result) {
-  writeMessage({ jsonrpc: "2.0", id, result });
-}
-
-function writeError(id, code, message, data = undefined) {
-  const err = { code, message };
-  if (data !== undefined) err.data = data;
-  writeMessage({ jsonrpc: "2.0", id, error: err });
-}
+const writeMessage = (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`);
+const writeResult = (id, result) => writeMessage({ jsonrpc: "2.0", id, result });
+const writeError = (id, code, message, data = undefined) =>
+  writeMessage({ jsonrpc: "2.0", id, error: data !== undefined ? { code, message, data } : { code, message } });
 
 const MCP_PROMPTS = Object.freeze([
   {
     name: "setup-robot-cell",
-    description:
-      "Scan connected arms or cameras and open the visual Cell Scaffolder to create a signed read-only (L0_OBSERVE) robot cell.",
-    arguments: [
-      {
-        name: "preset",
-        description:
-          "Optional robot preset (demo-arm, so-arm101, ur5e, fairino-fr5, xarm6, asimov-1).",
-        required: false,
-      },
-    ],
+    description: "Scan arms/cameras and open Cell Scaffolder to create a signed L0_OBSERVE robot cell.",
+    arguments: [{ name: "preset", description: "Optional preset (demo-arm, so-arm101, ur5e, microduck, etc.).", required: false }],
   },
   {
     name: "preview-safe-move",
-    description:
-      "Run a swept-path collision preview to a named pose or target point in the inline Motion Approval card before energizing motors.",
-    arguments: [
-      {
-        name: "pose",
-        description: "Optional named pose (home, ready, inspect_mat, retract).",
-        required: false,
-      },
-    ],
+    description: "Run a swept-path collision preview to a named pose or target in the Motion Approval card.",
+    arguments: [{ name: "pose", description: "Optional named pose (home, ready, inspect_mat, retract).", required: false }],
   },
   {
     name: "check-cell-health",
-    description:
-      "Run a read-only check of USB serial arms, cameras, bridge health, ROBOT.md signature, and active fault logs.",
+    description: "Read-only L0 check of serial arms, cameras, iPhone LiDAR, bridge/gateway health, signature, and faults.",
     arguments: [],
   },
   {
     name: "record-phone-bench",
-    description:
-      "Open the Workbench Bench tab and start a read-only bench observation and signed receipt recording session (with optional LAN phone viewing).",
-    arguments: [
-      {
-        name: "lan",
-        description: "Set to 'true' to include LAN phone viewing commands on a trusted bench network.",
-        required: false,
-      },
-    ],
+    description: "Open Bench tab for read-only observation, iPhone LiDAR/camera stream, and signed receipts.",
+    arguments: [{ name: "lan", description: "Set 'true' to include LAN bench commands.", required: false }],
   },
 ]);
 
 function buildPromptMessages(name, args = {}) {
   const a = args && typeof args === "object" ? args : {};
+  const wrap = (idx, text) => ({ description: MCP_PROMPTS[idx].description, messages: [{ role: "user", content: { type: "text", text } }] });
   switch (name) {
     case "setup-robot-cell": {
-      const presetHint = typeof a.preset === "string" && a.preset.trim()
-        ? ` using preset "${a.preset.trim()}"`
-        : "";
-      return {
-        description: MCP_PROMPTS[0].description,
-        messages: [
-          {
-            role: "user",
-            content: {
-              type: "text",
-              text:
-                `Call get_cell_status first to check existing files and scan local USB arms and cameras. ` +
-                `If no cell is initialized yet, immediately open scaffold_robot_cell (writeNow: false)${presetHint} ` +
-                `so I can review and sign a new read-only L0_OBSERVE cell visually. Keep your reply to 2-4 plain-English lines.`,
-            },
-          },
-        ],
-      };
+      const hint = typeof a.preset === "string" && a.preset.trim() ? ` using preset "${a.preset.trim()}"` : "";
+      return wrap(0, `Call get_cell_status first. If uninitialized, open scaffold_robot_cell(writeNow: false)${hint} to sign a read-only L0_OBSERVE cell visually. Reply in 2-4 plain-English lines.`);
     }
     case "preview-safe-move": {
       const pose = typeof a.pose === "string" && a.pose.trim() ? a.pose.trim() : "ready";
-      return {
-        description: MCP_PROMPTS[1].description,
-        messages: [
-          {
-            role: "user",
-            content: {
-              type: "text",
-              text:
-                `Call propose_motion({ pose: "${pose}" }) to preview a swept-path collision check to the ${pose} pose ` +
-                `in the inline Motion Approval card without energizing motors. Summarize the verdict, clearance margin, and whether ` +
-                `motors are locked in read-only Observe mode (L0_OBSERVE) in 2-4 plain-English lines.`,
-            },
-          },
-        ],
-      };
+      return wrap(1, `Call propose_motion({ pose: "${pose}" }) to preview swept-path clearance without energizing motors. Summarize verdict, margin, and L0_OBSERVE lock state in 2-4 lines.`);
     }
-    case "check-cell-health": {
-      return {
-        description: MCP_PROMPTS[2].description,
-        messages: [
-          {
-            role: "user",
-            content: {
-              type: "text",
-              text:
-                `Run read-only diagnostics in L0_OBSERVE: call get_cell_status and open_workbench(tab="bench") to inspect ` +
-                `connected USB serial devices, V4L2 cameras, local bridge (:8785) / gateway (:8080) reachability, ROBOT.md ` +
-                `Ed25519 signature status, and any .robot-gate/fault.json file. Summarize actionable findings concisely without actuating motors.`,
-            },
-          },
-        ],
-      };
-    }
+    case "check-cell-health":
+      return wrap(2, 'Run read-only L0 diagnostics: call get_cell_status and open_workbench(tab="bench") to inspect serial buses, cameras, iPhone LiDAR (:8788), bridge (:8785), servo load, ROBOT.md signature, and fault logs.');
     case "record-phone-bench": {
       const wantLan = String(a.lan || "").toLowerCase() === "true";
-      return {
-        description: MCP_PROMPTS[3].description,
-        messages: [
-          {
-            role: "user",
-            content: {
-              type: "text",
-              text:
-                `Call get_cell_status and open_workbench(tab="bench") to check live camera and servo telemetry in read-only Observe mode, ` +
-                `then provide the ${wantLan ? "LAN bench (--open --lan) and agy remote-control" : "local bench (--open)"} commands ` +
-                `with uvx fallback and confirm receipts append to .robot-gate/gate_receipt.json and .robot-gate/audit_log.jsonl.`,
-            },
-          },
-        ],
-      };
+      return wrap(3, `Call get_cell_status and open_workbench(tab="bench") in read-only L0 mode, then share ${wantLan ? "LAN bench (--open --lan) and agy remote-control" : "local bench (--open)"} commands and confirm signed receipts.`);
     }
     default:
       return null;
@@ -6932,33 +6006,8 @@ async function handleRequest(req) {
   try {
     switch (method) {
       case "initialize": {
-        // Answer with the client's version when we support it, otherwise our latest (MCP lifecycle spec).
-        const requestedVersion =
-          typeof params?.protocolVersion === "string" ? params.protocolVersion.trim() : "";
-        const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)
-          ? requestedVersion
-          : SUPPORTED_PROTOCOL_VERSIONS[0];
-        const clientExtensions =
-          params?.capabilities?.extensions && typeof params.capabilities.extensions === "object"
-            ? params.capabilities.extensions
-            : null;
-        const clientMcpUi =
-          clientExtensions?.["io.modelcontextprotocol/ui"] &&
-          typeof clientExtensions["io.modelcontextprotocol/ui"] === "object"
-            ? clientExtensions["io.modelcontextprotocol/ui"]
-            : null;
-        const negotiatedMimeTypes =
-          Array.isArray(clientMcpUi?.mimeTypes) && clientMcpUi.mimeTypes.includes(MCP_APP_MIME)
-            ? [MCP_APP_MIME]
-            : [MCP_APP_MIME];
-        const extensions = {
-          "io.modelcontextprotocol/ui": {
-            mimeTypes: negotiatedMimeTypes,
-          },
-          "com.google.antigravity/ui": {
-            entrypoints: ["aux_pane", "global", "file"],
-          },
-        };
+        const requestedVersion = typeof params?.protocolVersion === "string" ? params.protocolVersion.trim() : "";
+        const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion) ? requestedVersion : SUPPORTED_PROTOCOL_VERSIONS[0];
         if (!isNotification) {
           writeResult(id, {
             protocolVersion,
@@ -6966,14 +6015,14 @@ async function handleRequest(req) {
               tools: {},
               resources: {},
               prompts: {},
-              extensions,
+              extensions: {
+                "io.modelcontextprotocol/ui": { mimeTypes: [MCP_APP_MIME] },
+                "com.google.antigravity/ui": { entrypoints: ["aux_pane", "global", "file"] },
+              },
             },
-            serverInfo: {
-              name: SERVER_NAME,
-              version: SERVER_VERSION,
-            },
+            serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
             instructions:
-              "Graft Robotics Workbench MCP server (0 PL/SIL software boundary; never replaces a physical ISO 13850 E-stop). Prefer opening inline visual cards (open_workbench, scaffold_robot_cell preview, propose_motion) instead of dumping raw JSON or joint arrays into chat. When a visual card renders, keep your chat response to 2-4 concise plain-English lines. Explain L0_OBSERVE as read-only Observe mode for newcomers so they know motors stay locked until they verify workspace clearance and E-stop and promote to L1_ATOMIC. Always call propose_motion before execute_verified_motion, and never claim software_hold replaces a physical E-stop.",
+              "Graft Robotics Workbench MCP server (0 PL/SIL software boundary; never replaces a physical ISO 13850 E-stop). Prefer inline visual cards (open_workbench, scaffold_robot_cell preview, propose_motion) over raw JSON dumps and reply in 2-4 concise plain-English lines. Explain L0_OBSERVE as read-only Observe mode (motors locked until promoted to L1_ATOMIC). Always call propose_motion before execute_verified_motion.",
           });
         }
         return;
@@ -6986,52 +6035,35 @@ async function handleRequest(req) {
       case "$/cancelRequest":
         return;
 
-      case "ping": {
+      case "ping":
         if (!isNotification) writeResult(id, {});
         return;
-      }
 
-      case "tools/list": {
-        if (!isNotification) {
-          writeResult(id, { tools: TOOL_DEFINITIONS });
-        }
+      case "tools/list":
+        if (!isNotification) writeResult(id, { tools: TOOL_DEFINITIONS });
         return;
-      }
 
       case "tools/call": {
         const toolName = params?.name;
-        const toolArgs = params?.arguments || {};
         if (!toolName || typeof toolName !== "string") {
           if (!isNotification) writeError(id, -32602, "Invalid params: missing tool name");
           return;
         }
-        const result = await handleToolCall(toolName, toolArgs);
+        const result = await handleToolCall(toolName, params?.arguments || {});
         if (!isNotification) writeResult(id, result);
         return;
       }
 
-      case "resources/list": {
+      case "resources/list":
         if (!isNotification) {
-          const resources = [
-            ...Object.entries(UI_RESOURCES).map(([uri, meta]) => ({
-              uri,
-              name: meta.name,
-              description: meta.description,
-              mimeType: meta.mimeType,
-              _meta: UI_CSP_META,
-            })),
-            {
-              uri: "graft://cell/state",
-              name: "Graft Cell State",
-              description:
-                "Current robot cell envelope, trust ladder tier, Ed25519 charter status, hardware probe, and receipts (JSON).",
-              mimeType: "application/json",
-            },
-          ];
-          writeResult(id, { resources });
+          writeResult(id, {
+            resources: [
+              ...Object.entries(UI_RESOURCES).map(([uri, meta]) => ({ uri, name: meta.name, description: meta.description, mimeType: meta.mimeType, _meta: UI_CSP_META })),
+              { uri: "graft://cell/state", name: "Graft Cell State", description: "Current cell envelope, trust tier, charter verification, servo telemetry, iPhone LiDAR participant, and receipts (JSON).", mimeType: "application/json" },
+            ],
+          });
         }
         return;
-      }
 
       case "resources/read": {
         const uri = params?.uri;
@@ -7040,97 +6072,50 @@ async function handleRequest(req) {
           return;
         }
         if (uri in UI_RESOURCES) {
-          const html = readUiHtml(uri);
-          if (!isNotification) {
-            writeResult(id, {
-              contents: [
-                {
-                  uri,
-                  mimeType: MCP_APP_MIME,
-                  text: html,
-                  _meta: UI_CSP_META,
-                },
-              ],
-            });
-          }
+          if (!isNotification) writeResult(id, { contents: [{ uri, mimeType: MCP_APP_MIME, text: readUiHtml(uri), _meta: UI_CSP_META }] });
           return;
         }
         if (uri === "graft://cell/state") {
-          const state = await loadEnrichedCellState(getActiveWorkspaceDir(), {
-            probeLive: true,
-            readServos: true,
-            allowAutoBind: true,
-          });
-          if (!isNotification) {
-            writeResult(id, {
-              contents: [
-                {
-                  uri,
-                  mimeType: "application/json",
-                  text: JSON.stringify(state, null, 2),
-                },
-              ],
-            });
-          }
+          const state = await loadEnrichedCellState(getActiveWorkspaceDir(), { probeLive: true, readServos: true, allowAutoBind: true });
+          if (!isNotification) writeResult(id, { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(state, null, 2) }] });
           return;
         }
-        if (!isNotification) {
-          writeError(id, -32002, `Resource not found: ${uri}`);
-        }
+        if (!isNotification) writeError(id, -32002, `Resource not found: ${uri}`);
         return;
       }
 
-      case "resources/templates/list": {
+      case "resources/templates/list":
         if (!isNotification) writeResult(id, { resourceTemplates: [] });
         return;
-      }
 
-      case "prompts/list": {
+      case "prompts/list":
         if (!isNotification) writeResult(id, { prompts: MCP_PROMPTS });
         return;
-      }
 
       case "prompts/get": {
-        const promptName = params?.name;
-        const promptResult = typeof promptName === "string" ? buildPromptMessages(promptName, params?.arguments) : null;
+        const promptResult = typeof params?.name === "string" ? buildPromptMessages(params.name, params?.arguments) : null;
         if (!promptResult) {
-          if (!isNotification) writeError(id, -32602, `Unknown prompt: ${String(promptName || "")}`);
+          if (!isNotification) writeError(id, -32602, `Unknown prompt: ${String(params?.name || "")}`);
           return;
         }
         if (!isNotification) writeResult(id, promptResult);
         return;
       }
 
-      default: {
-        if (!isNotification) {
-          writeError(id, -32601, `Method not found: ${method}`);
-        }
-      }
+      default:
+        if (!isNotification) writeError(id, -32601, `Method not found: ${method}`);
     }
   } catch (err) {
-    if (!isNotification) {
-      const code = typeof err?.jsonRpcCode === "number" ? err.jsonRpcCode : -32603;
-      writeError(id, code, err?.message || "Internal server error");
-    }
+    if (!isNotification) writeError(id, typeof err?.jsonRpcCode === "number" ? err.jsonRpcCode : -32603, err?.message || "Internal server error");
   }
 }
 
-/* -------------------------------------------------------------------------- */
-/*  Main Stdio Loop                                                           */
-/* -------------------------------------------------------------------------- */
-
-const rl = readline.createInterface({
-  input: process.stdin,
-  crlfDelay: Infinity,
-});
-
-// Serialize message handling so stateful tool calls never race
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 let queue = Promise.resolve();
 
 rl.on("line", (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
-
   let msg;
   try {
     msg = JSON.parse(trimmed);
@@ -7138,14 +6123,10 @@ rl.on("line", (line) => {
     writeError(null, -32700, `Parse error: ${err.message}`);
     return;
   }
-
   if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
-    if (msg && msg.id !== undefined) {
-      writeError(msg.id, -32600, "Invalid JSON-RPC 2.0 request");
-    }
+    if (msg && msg.id !== undefined) writeError(msg.id, -32600, "Invalid JSON-RPC 2.0 request");
     return;
   }
-
   queue = queue.then(() => handleRequest(msg)).catch((err) => {
     process.stderr.write(`[graft-mcp] unhandled error: ${err?.stack || err}\n`);
   });

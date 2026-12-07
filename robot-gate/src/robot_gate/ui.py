@@ -12,7 +12,7 @@ MISSION_CONTROL_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>GRAFT ROBOTICS — Graft Cell Console</title>
+<title>GRAFT ROBOTICS - Graft Cell Console</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect width='128' height='128' rx='28' fill='%23181715'/%3E%3Cpath d='M 97 41 A 41 41 0 1 0 105 64 H 70' fill='none' stroke='%23FFFDF9' stroke-width='17' stroke-linecap='butt' stroke-linejoin='miter'/%3E%3Cpath d='M 64 23 A 41 41 0 0 1 93 35' fill='none' stroke='%233FB27F' stroke-width='17' stroke-linecap='butt'/%3E%3Cline x1='59' y1='12' x2='68' y2='39' stroke='%23181715' stroke-width='5.5'/%3E%3Ccircle cx='64' cy='64' r='11' fill='%23E85D2A'/%3E%3C/svg%3E"/>
 <style>
   :root {
@@ -1185,7 +1185,7 @@ MISSION_CONTROL_HTML = r"""<!DOCTYPE html>
               <img id="camImg" class="cam-img" src="/v1/camera/frame.jpg" alt="Bob live gripper camera view"/>
             </div>
             <div id="camOfflineBanner" class="cam-offline-banner">
-              <span>Camera offline — showing local Warm Workshop placeholder JPEG (zero-crash fallback).</span>
+              <span>Camera offline - showing local Warm Workshop placeholder JPEG (zero-crash fallback).</span>
               <button type="button" class="subtle" style="min-height:28px;padding:3px 10px;font-size:11px" onclick="refreshCameraNow()">Retry Camera</button>
             </div>
             <div class="cam-meta-bar">
@@ -1230,7 +1230,7 @@ MISSION_CONTROL_HTML = r"""<!DOCTYPE html>
                   <span><strong>Bob Cell Assistant</strong> · deterministic gate ready</span>
                   <span class="badge ALLOW">SAFE L0_OBSERVE</span>
                 </div>
-                <div class="chat-reply-text">Hello <span id="chatGreetingName">Operator</span> — ask me to read Bob's 6 live Feetech STS3215 servos, look through the gripper camera, move to a safe named pose (<code>home</code>, <code>ready</code>, <code>inspect_mat</code>, <code>retract</code>), move the gripper jaw, or test an Envelope 0.2 boundary. Physical actuation stays blocked until promoted to <code>L1+</code> with Hardwired 12 V Kill Switch confirmed.</div>
+                <div class="chat-reply-text">Hello <span id="chatGreetingName">Operator</span>, ask me to read Bob's 6 live Feetech STS3215 servos, look through the gripper camera, move to a safe named pose (<code>home</code>, <code>ready</code>, <code>inspect_mat</code>, <code>retract</code>), move the gripper jaw, or test an Envelope 0.2 boundary. Physical actuation stays blocked until promoted to <code>L1+</code> with Hardwired 12 V Kill Switch confirmed.</div>
               </div>
             </div>
             <form class="chat-composer" onsubmit="event.preventDefault(); submitBobChatInput();">
@@ -1298,7 +1298,7 @@ MISSION_CONTROL_HTML = r"""<!DOCTYPE html>
               </div>
               <label class="chk-label">
                 <input id="armKillSwitchChk" type="checkbox" onchange="onKillSwitchToggle(this.checked)"/>
-                <span><strong>Hardwired 12 V Kill Switch Confirmed</strong> — physical power cutoff / ISO 13850 shop E-stop is within reach (Software HOLD never replaces hardwired power cut)</span>
+                <span><strong>Hardwired 12 V Kill Switch Confirmed</strong> - physical power cutoff / ISO 13850 shop E-stop is within reach (Software HOLD never replaces hardwired power cut)</span>
               </label>
               <div class="grip-lock-note" id="armLockNote">Booted safely in L0_OBSERVE (motion_allowed=false). Confirm Hardwired 12 V Kill Switch and click Promote to L1 (30%) to unlock live arm control.</div>
             </div>
@@ -1359,7 +1359,7 @@ MISSION_CONTROL_HTML = r"""<!DOCTYPE html>
                 <input id="gripKillSwitchChk" type="checkbox" onchange="onKillSwitchToggle(this.checked)"/>
                 <span>Hardwired 12V kill switch / ISO 13850 stop confirmed within reach (Software HOLD is paired with, never a replacement for, hardwired power cut)</span>
               </label>
-              <div class="grip-lock-note" id="gripLockNote">Locked to L0 Sim Only — promote Trust Ladder to L1_ATOMIC_ASSIST and confirm hardwired 12V kill switch to unlock live ID-6 actuation.</div>
+              <div class="grip-lock-note" id="gripLockNote">Locked to L0 Sim Only - promote Trust Ladder to L1_ATOMIC_ASSIST and confirm hardwired 12V kill switch to unlock live ID-6 actuation.</div>
             </div>
             <div id="gripperOut" class="invoke-out">Ready (L0 Sim Only). Click Open, Half, Close, or drag the 0–100% slider to test bounded Hand HAL gripper commands.</div>
           </section>
@@ -1680,7 +1680,7 @@ const HELP_COPY = {
     cat: 'SAFETY BOUNDARY',
     safety: true,
     title: 'Software HOLD Latch vs. Hardwired ISO 13850 E-Stop',
-    body: 'Clicking SOFTWARE HOLD LATCH immediately disarms the software harness, blocks every command in microseconds, and notifies the local graft-watchdog stop-lane. It is a deterministic software boundary — NOT a safety-rated emergency stop (ISO 13850).',
+    body: 'Clicking SOFTWARE HOLD LATCH immediately disarms the software harness, blocks every command in microseconds, and notifies the local graft-watchdog stop-lane. It is a deterministic software boundary (0 PL/SIL), NOT a hardwired emergency stop (ISO 13850).',
     tip: '<strong>Hardware Rule:</strong> Always keep a physical red mushroom ISO 13850 E-stop, light curtain, or ISO 13849-1 safety relay wired to cut servo power independently of software.'
   },
   iso_13850: {
@@ -1712,7 +1712,7 @@ const HELP_COPY = {
     cat: 'ENVELOPE 0.2',
     safety: true,
     title: 'Keep-Out Exclusion Zones',
-    body: 'Solid vermilion boxes represent hard physical obstacles inside or bordering the workspace — like the workbench table surface, a CNC spindle head, or an operator front zone. Even if a coordinate is inside the outer reach box, penetrating a keep-out zone triggers an immediate DENY.',
+    body: 'Solid vermilion boxes represent hard physical obstacles inside or bordering the workspace, like the workbench table surface, a CNC spindle head, or an operator front zone. Even if a coordinate is inside the outer reach box, penetrating a keep-out zone triggers an immediate DENY.',
     tip: '<strong>Table Protection:</strong> On Bob (SO-ARM101), table_surface_keepout (Z <= 0.00m) prevents the gripper from driving into the workbench.'
   },
   lidar_overlay: {
@@ -1730,7 +1730,7 @@ const HELP_COPY = {
   semantic_ratchet: {
     cat: 'SEMANTIC RATCHET',
     title: 'Semantic Ratchet Inbox & 1-Click Crystallize',
-    body: 'When a vision-language critic (VLM) or provenance check flags a subtle shop-floor hazard — like pouring unlabeled bleach into an ammonia basin, or gripping a cracked bottle — it lands here for human review.',
+    body: 'When a vision-language critic (VLM) or provenance check flags a subtle shop-floor hazard (like pouring unlabeled bleach into an ammonia basin, or gripping a cracked bottle), it lands here for human review.',
     tip: '<strong>Why "Ratchet":</strong> Clicking Crystallize converts a slow AI warning into a permanent microsecond deterministic rule in the local world model so the robot never needs to guess again.'
   },
   crystallized_rules: {
@@ -1780,7 +1780,7 @@ const HELP_COPY = {
     safety: true,
     title: 'Manual Gripper Control (ID 6) & L1 Live Hardware Guard',
     body: 'Commands only Bob\'s parallel_2f gripper jaw (Servo ID 6) through the deterministic Hand HAL with clamped steps (1200–1700), <=30% speed cap, and <=40% torque cap. Defaults strictly to L0 Sim Only with zero motor power.',
-    tip: '<strong>ISO 13850 Rule:</strong> Live ID-6 actuation unlocks ONLY when Trust Ladder is promoted to L1_ATOMIC_ASSIST AND you confirm Bob\'s hardwired 12V kill switch / ISO 13850 stop is within reach. Software HOLD is paired with—never a replacement for—hardwired power cutoff.'
+    tip: '<strong>ISO 13850 Rule:</strong> Live ID-6 actuation unlocks ONLY when Trust Ladder is promoted to L1_ATOMIC_ASSIST AND you confirm Bob\'s hardwired 12V kill switch / ISO 13850 stop is within reach. Software HOLD is paired with (never a replacement for) hardwired power cutoff.'
   },
   ask_bob_chat: {
     cat: 'BOUNDED LLM BRIDGE',
@@ -1830,7 +1830,7 @@ const HELP_COPY = {
   sensor_fabric: {
     cat: 'ENVELOPE 0.3 SENSORS',
     title: 'Universal Dual-Projection Sensor Fabric',
-    body: 'Projects every registered sensor simultaneously into two planes: (1) Deterministic Hard-Gate Plane (fail-closed TTLs, proximity, force/vacuum, thermal, CNC spindle interlocks) and (2) Bounded AI Context Plane (graft://sensors/context, strictly <= 4,096 B JSON — never raw point clouds or video frames).',
+    body: 'Projects every registered sensor simultaneously into two planes: (1) Deterministic Hard-Gate Plane (fail-closed TTLs, proximity, force/vacuum, thermal, CNC spindle interlocks) and (2) Bounded AI Context Plane (graft://sensors/context, strictly <= 4,096 B JSON; never raw point clouds or video frames).',
     tip: '<strong>EU 2023/1230 Art. 3(16):</strong> Any sensor swap or calibration change alters manifest_sha256 so operators know to re-sign ROBOT.md before arming.'
   }
 };
@@ -1993,7 +1993,7 @@ async function runHowtoAllow() {
     setHowtoOut('allow', `STEP 1 PASS (L0 OBSERVE, zero motion): Safe point ${JSON.stringify(pt)} -> ALLOW · margin h(x)=${d.cbf_margin_h_m}m · receipt=${(d.audit_hash || '').slice(0, 14)}`);
   } else {
     setStepBadge('testAllowBadge', 'DENY', d ? d.decision : 'ERR');
-    setHowtoOut('deny', `STEP 1 RESULT: ${d ? d.decision + ' — ' + d.reason : 'request failed'} (if HOLD is latched, release Software HOLD first).`);
+    setHowtoOut('deny', `STEP 1 RESULT: ${d ? d.decision + ' - ' + d.reason : 'request failed'} (if HOLD is latched, release Software HOLD first).`);
   }
 }
 
@@ -2123,7 +2123,7 @@ function getSessionClearToken(forcePrompt = false) {
   }
   if (!token || forcePrompt) {
     const entered = window.prompt(
-      'Enter Graft Clear Token (GRAFT_CLEAR_TOKEN / server boot token — stored only in sessionStorage):',
+      'Enter Graft Clear Token (GRAFT_CLEAR_TOKEN / server boot token; stored only in sessionStorage):',
       ''
     );
     if (!entered || !entered.trim()) return '';
@@ -2182,33 +2182,6 @@ async function releaseHold(opts = {}) {
       r.ok
         ? 'Software HOLD released (mode stays SIM SAFE until armed)'
         : 'Release refused (' + r.status + '): ' + (r.data.detail || r.status),
-      4500
-    );
-  }
-  return r;
-}
-
-async function clearEstop(opts = {}) {
-  const attestation = collectCommissioningAttestation();
-  if (!attestation) return { ok: false, status: 0, data: { detail: 'commissioning attestation cancelled' } };
-  const token = getSessionClearToken(Boolean(opts.forcePrompt));
-  if (!token) {
-    toast('E-Stop clear cancelled: X-Graft-Clear-Token is required.', 4200);
-    return { ok: false, status: 401, data: { detail: 'clear token not provided' } };
-  }
-  const r = await api('/v1/estop/clear', {
-    method: 'POST',
-    headers: { 'X-Graft-Clear-Token': token },
-    body: JSON.stringify(attestation),
-  });
-  if (r.status === 401) {
-    try { sessionStorage.removeItem('graft_clear_token'); } catch (_) {}
-  }
-  if (!opts.quietToast) {
-    toast(
-      r.ok
-        ? 'Software E-Stop cleared (mode stays SIM SAFE until armed)'
-        : 'E-Stop clear refused (' + r.status + '): ' + (r.data.detail || r.status),
       4500
     );
   }
@@ -2614,8 +2587,8 @@ function renderPolicyDiffCard(st) {
 
   if (titleEl) {
     titleEl.textContent = latchInvalid
-      ? 'Policy Drift / Substantial Modification Alert — Hard Receipt Latch Invalid'
-      : 'Recent Policy Modification Logged — EU 2023/1230 Art. 3(16) Review';
+      ? 'Policy Drift / Substantial Modification Alert - Hard Receipt Latch Invalid'
+      : 'Recent Policy Modification Logged - EU 2023/1230 Art. 3(16) Review';
   }
   if (reasonEl) {
     const statusText = (st && st.latch_status) ? String(st.latch_status) : 'Workspace fingerprint changed since last signed receipt.';
@@ -2909,7 +2882,7 @@ function renderRatchet(sr) {
 
   const list = document.getElementById('ratchetInboxList');
   if (!pending.length) {
-    list.innerHTML = '<div class="muted" style="padding:10px;border:1px dashed var(--border);border-radius:10px">Inbox clear — all flagged semantic hazards have been reviewed.</div>';
+    list.innerHTML = '<div class="muted" style="padding:10px;border:1px dashed var(--border);border-radius:10px">Inbox clear: all flagged semantic hazards have been reviewed.</div>';
   } else {
     list.innerHTML = pending.map(item => {
       const tagsHtml = Object.entries(item.suggested_tags || {}).map(([oid, tlist]) =>
@@ -3046,25 +3019,33 @@ function renderActuators(st) {
   const pMeta = document.getElementById('profileMeta');
   const aGrid = document.getElementById('actuatorsGrid');
 
+  const actCard = (id, name, status, fillCls, vPct, volt, temp, loadPct, footerHtml) => `
+    <div class="act">
+      <div class="act-head">
+        <span><span class="act-id-tag">ID ${escHtml(id)}</span> ${escHtml(name)}</span>
+        <span class="badge ${escHtml(status)}">${escHtml(status)}</span>
+      </div>
+      <div>${Number(volt).toFixed(1)}V · ${Number(temp).toFixed(1)}°C · load ${loadPct.toFixed(1)}%</div>
+      <div class="bar-bg"><div class="bar-fill ${fillCls}" style="width:${vPct}%"></div></div>
+      <div style="color:var(--muted)">${footerHtml}</div>
+    </div>`;
+
   if (live && Array.isArray(live.servos) && live.servos.length) {
     const minLim = live.min_bus_voltage_limit_v ?? e.min_bus_voltage_v;
     const maxLim = live.max_temp_limit_c ?? e.max_temp_c;
-    pMeta.textContent = `${live.online_servos}/${live.expected_servos} ONLINE · port=${live.port} · min=${Number(live.min_voltage_v || 0).toFixed(1)}V (lim ${minLim}V) · max=${Number(live.max_temp_c || 0).toFixed(1)}°C (lim ${maxLim}°C) · ${live.source}`;
+    const cr = live.contact_resistance || null;
+    const crTxt = cr && cr.connected
+      ? ` · max_load=${Number(cr.max_load_pct || 0).toFixed(1)}%${cr.resistance_detected ? ' [RESISTANCE 0 PL/SIL]' : ''}${cr.gripper_object_detected ? ' [OBJ GRASP]' : ''}`
+      : '';
+    pMeta.textContent = `${live.online_servos}/${live.expected_servos} ONLINE · port=${live.port} · min=${Number(live.min_voltage_v || 0).toFixed(1)}V (lim ${minLim}V) · max=${Number(live.max_temp_c || 0).toFixed(1)}°C (lim ${maxLim}°C)${crTxt} · ${live.source}`;
     aGrid.innerHTML = live.servos.map(s => {
       const vPct = s.online ? Math.min(100, Math.max(10, (Number(s.voltage_v) / (minLim * 1.3)) * 100)) : 0;
       const status = String(s.status || (s.online ? 'OK' : 'OFFLINE')).toUpperCase();
-      const fillCls = (status === 'FAULT' || status === 'OFFLINE' || !s.online) ? 'bad' : (status === 'WARN' ? 'warn' : '');
+      const fillCls = (status === 'FAULT' || status === 'OFFLINE' || !s.online) ? 'bad' : (status === 'WARN' || s.resistance_detected ? 'warn' : '');
       const loadPct = s.load_pct !== undefined && s.load_pct !== null ? Number(s.load_pct) : Number(s.load_ratio || 0) * 100;
-      return `
-        <div class="act">
-          <div class="act-head">
-            <span><span class="act-id-tag">ID ${escHtml(s.id)}</span> ${escHtml(s.name)}</span>
-            <span class="badge ${escHtml(status)}">${escHtml(status)}</span>
-          </div>
-          <div>${Number(s.voltage_v).toFixed(1)}V · ${Number(s.temp_c).toFixed(1)}°C · load ${loadPct.toFixed(1)}%</div>
-          <div class="bar-bg"><div class="bar-fill ${fillCls}" style="width:${vPct}%"></div></div>
-          <div style="color:var(--muted)">pos: ${escHtml(s.position_steps)} steps (${Number(s.position_rad).toFixed(3)} rad)</div>
-        </div>`;
+      const errTxt = s.following_error_deg !== null && s.following_error_deg !== undefined ? ` · err ${Number(s.following_error_deg).toFixed(1)}°` : '';
+      return actCard(s.id, s.name, status, fillCls, vPct, s.voltage_v, s.temp_c, loadPct,
+        `pos: ${escHtml(s.position_steps)} steps (${Number(s.position_rad).toFixed(3)} rad)${errTxt}`);
     }).join('');
     return;
   }
@@ -3080,21 +3061,12 @@ function renderActuators(st) {
     const status = (!a.online || a.voltage_v < e.min_bus_voltage_v || a.temp_c > e.max_temp_c) ? (a.online ? 'FAULT' : 'OFFLINE')
       : (a.voltage_v < e.min_bus_voltage_v + 0.6 || a.temp_c > e.max_temp_c - 10 ? 'WARN' : 'OK');
     const fillCls = (status === 'FAULT' || status === 'OFFLINE') ? 'bad' : (status === 'WARN' ? 'warn' : '');
-    const loadPct = Number(a.load_ratio || 0) * 100;
-    return `
-      <div class="act">
-        <div class="act-head">
-          <span><span class="act-id-tag">ID ${idx + 1}</span> ${escHtml(a.name)}</span>
-          <span class="badge ${status}">${status}</span>
-        </div>
-        <div>${Number(a.voltage_v).toFixed(1)}V · ${Number(a.temp_c).toFixed(1)}°C · load ${loadPct.toFixed(1)}%</div>
-        <div class="bar-bg"><div class="bar-fill ${fillCls}" style="width:${vPct}%"></div></div>
-        <div style="color:var(--muted)">pos: ${Number(a.position_rad).toFixed(3)} rad · damp=${a.measured_damping} fric=${a.measured_frictionloss}</div>
-      </div>`;
+    return actCard(idx + 1, a.name, status, fillCls, vPct, a.voltage_v, a.temp_c, Number(a.load_ratio || 0) * 100,
+      `pos: ${Number(a.position_rad).toFixed(3)} rad · damp=${a.measured_damping} fric=${a.measured_frictionloss}`);
   }).join('');
 }
 
-/* --- Live Servo Bus Read (GET /v1/servos/read — read-only, preserves Hard Receipt Latch) --- */
+/* --- Live Servo Bus Read (GET /v1/servos/read: read-only, preserves Hard Receipt Latch) --- */
 async function readLiveServoBus(silent = false) {
   const btn = document.getElementById('readLiveBusBtn');
   if (btn) btn.disabled = true;
@@ -3321,13 +3293,13 @@ function syncLiveSafetyUI() {
       pill.className = 'pill blue';
       pill.innerHTML = '<span class="dot"></span>L0 SIM ONLY';
       if (holdLatched) {
-        note.textContent = 'Locked to L0 Sim Only — Software HOLD is latched. Release HOLD first.';
+        note.textContent = 'Locked to L0 Sim Only: Software HOLD is latched. Release HOLD first.';
       } else if (level < 1) {
-        note.textContent = 'Locked to L0 Sim Only — promote Trust Ladder to L1_ATOMIC_ASSIST and confirm hardwired 12V kill switch to unlock live ID-6 actuation.';
+        note.textContent = 'Locked to L0 Sim Only: promote Trust Ladder to L1_ATOMIC_ASSIST and confirm hardwired 12V kill switch to unlock live ID-6 actuation.';
       } else if (!confirmed) {
-        note.textContent = `Trust Ladder is at L${level} — check Hardwired 12V Kill Switch Confirmed above to unlock live ID-6 actuation.`;
+        note.textContent = `Trust Ladder is at L${level}: check Hardwired 12V Kill Switch Confirmed above to unlock live ID-6 actuation.`;
       } else {
-        note.textContent = `L${level} Live Gripper is unlocked (${speedCap}% speed cap) — select "L1 Live Gripper" above when ready to energize Servo ID 6.`;
+        note.textContent = `L${level} Live Gripper is unlocked (${speedCap}% speed cap): select "L1 Live Gripper" above when ready to energize Servo ID 6.`;
       }
     }
   }
@@ -3360,13 +3332,13 @@ function syncLiveSafetyUI() {
       armPill.className = 'pill blue';
       armPill.innerHTML = '<span class="dot"></span>L0 SIM ONLY';
       if (holdLatched) {
-        armNote.textContent = 'Motion blocked — Software HOLD is latched. Release HOLD first.';
+        armNote.textContent = 'Motion blocked: Software HOLD is latched. Release HOLD first.';
       } else if (level < 1) {
         armNote.textContent = 'Booted safely in L0_OBSERVE (motion_allowed=false). Confirm Hardwired 12 V Kill Switch and click Promote to L1 (30%) to unlock live arm control.';
       } else if (!confirmed) {
-        armNote.textContent = `Bob is at L${level} (${speedCap}% cap) — check Hardwired 12 V Kill Switch Confirmed to unlock live arm execution.`;
+        armNote.textContent = `Bob is at L${level} (${speedCap}% cap): check Hardwired 12 V Kill Switch Confirmed to unlock live arm execution.`;
       } else {
-        armNote.textContent = `L${level} Live Arm is unlocked (${speedCap}% speed cap) — select "L1+ Live Arm" above to send bounded STS3215 commands to Bob.`;
+        armNote.textContent = `L${level} Live Arm is unlocked (${speedCap}% speed cap): select "L1+ Live Arm" above to send bounded STS3215 commands to Bob.`;
       }
     }
   }
@@ -3673,7 +3645,7 @@ function renderChatResponse(originalMsg, d) {
     const cs = d.camera_status || {};
     const camCap = cs.connected
       ? `Live gripper frame · ${cs.device_name || cs.device} (${cs.width || 640}×${cs.height || 480})`
-      : 'Camera offline — local Warm Workshop placeholder JPEG';
+      : 'Camera offline - local Warm Workshop placeholder JPEG';
     richHtml += `
       <div>
         <img class="chat-inline-cam" src="${escHtml(d.camera_frame_url)}?chat=${Date.now()}" alt="Bob gripper camera snapshot"/>
@@ -4119,9 +4091,9 @@ function renderInteropCard(data, offlineErr = null) {
     pill.className = 'pill amber';
     pill.innerHTML = '<span class="dot"></span>OFFLINE FALLBACK';
     peersMeta.textContent = `Trusted Peers: offline (${offlineErr || 'console endpoint unavailable'})`;
-    peersList.innerHTML = '<span class="muted" style="font-size:12px">Server offline — peer ring unavailable.</span>';
+    peersList.innerHTML = '<span class="muted" style="font-size:12px">Server offline: peer ring unavailable.</span>';
     leasesEl.innerHTML = '<span class="zone-lease-pill keepout"><span class="dot"></span>KEEP-OUT (FAIL-CLOSED) · offline</span>';
-    receiptsEl.innerHTML = '<div class="muted" style="font-size:12px">Offline fallback active — no live causal receipts fetched.</div>';
+    receiptsEl.innerHTML = '<div class="muted" style="font-size:12px">Offline fallback active: no live causal receipts fetched.</div>';
     return;
   }
 
@@ -4203,7 +4175,7 @@ function renderSensorFabricCard(data, offlineErr = null) {
     pill.className = 'pill amber';
     pill.innerHTML = '<span class="dot"></span>OFFLINE FALLBACK';
     summaryEl.textContent = `Hard Gate Status: offline (${offlineErr || 'sensor fabric endpoint unavailable'})`;
-    listEl.innerHTML = '<div class="muted" style="font-size:12px">Offline fallback active — no live fabric telemetry.</div>';
+    listEl.innerHTML = '<div class="muted" style="font-size:12px">Offline fallback active: no live fabric telemetry.</div>';
     bytesPill.className = 'badge PENDING';
     bytesPill.textContent = '0 B / 4,096 B';
     previewEl.textContent = '{}';
@@ -4421,23 +4393,15 @@ async function runCheck(live = false) {
     renderStages(r.data);
     toast(
       r.data.passed
-        ? 'All 4 checks passed — receipt signed'
+        ? 'All 4 checks passed - receipt signed'
         : (r.data.sim_only_passed
-            ? 'Sim-only check OK — Stage 2 hardware_drift is NOT_MEASURED (run live check before arming)'
-            : 'Check failed — see blocking stage'),
+            ? 'Sim-only check OK - Stage 2 hardware_drift is NOT_MEASURED (run live check before arming)'
+            : 'Check failed - see blocking stage'),
       4500
     );
   } else {
     toast('Check error: ' + (r.data.detail || r.status), 4500);
   }
-  await refreshAll();
-}
-
-async function captureSnapshot(live = true) {
-  toast(live ? 'Reading live bus telemetry (read-only)...' : 'Capturing offline baseline...');
-  const r = await api('/v1/snapshot', { method: 'POST', body: JSON.stringify({ live }) });
-  if (r.ok) toast(`Snapshot saved (${r.data.source}) — run check to sign new fingerprint`, 4200);
-  else toast('Snapshot unavailable: ' + (r.data.detail || r.status), 5000);
   await refreshAll();
 }
 
@@ -4448,7 +4412,7 @@ async function toggleArm() {
     toast('Disarmed back to SIM SAFE');
   } else {
     const r = await api('/v1/arm', { method: 'POST' });
-    if (r.ok) toast('ARMED — fresh receipt verified');
+    if (r.ok) toast('ARMED - fresh receipt verified');
     else toast('ARM REFUSED (HTTP ' + r.status + '): ' + (r.data.detail || 'check needed'), 5000);
   }
   await refreshAll();

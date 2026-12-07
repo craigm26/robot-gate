@@ -1,7 +1,7 @@
 {
   "name": "graft-robotics",
   "version": "0.6.1",
-  "description": "Visual robot workbench, deterministic swept-path pre-flight collision checks, Ed25519-signed ROBOT.md cells, and offline compliance tooling starting in read-only L0_OBSERVE mode (0 PL/SIL; pair with a hardwired ISO 13850 E-stop).",
+  "description": "2D/3D robot workbench (33 MCP tools), zero-IK pre-flight checks, Watch Space, iPhone LiDAR sensing, Ed25519-signed ROBOT.md cells, and offline compliance starting in L0_OBSERVE (0 PL/SIL; hardwired ISO 13850 E-stop required).",
   "author": {
     "name": "Graft Robotics",
     "url": "https://graftrobotics.ai"
@@ -16,6 +16,7 @@
     "pre-flight-check",
     "claude-code",
     "pre-flight",
+    "sim2real",
     "iso-10218",
     "compliance"
   ],

@@ -5,16 +5,8 @@ argument-hint: "[optional reason for engaging software HOLD]"
 
 # Immediate Software HOLD
 
-Latch the software HOLD gate immediately to block all subsequent software-dispatched motion commands.
+Reason: `$ARGUMENTS`
 
-Reason provided by operator: `$ARGUMENTS`
-
-## Steps
-
-1. **Engage software HOLD immediately**:
-   - Call `software_hold` right away, passing `$ARGUMENTS` as `reason` (or `"Operator requested immediate software HOLD via /graft-robotics:hold"` if no reason was provided).
-2. **Confirm latch & check status (read-only)**:
-   - Confirm the HOLD latch is active and recorded in `.robot-gate/audit_log.jsonl`.
-   - Do not attempt to clear HOLD, re-arm hardware, or dispatch any recovery motion until the operator has physically inspected the workspace and explicitly clears the condition.
-3. **Critical safety reminder**:
-   - State prominently in your reply that software HOLD provides **0 PL/SIL** functional-safety credit and is **NOT** an emergency stop. If there is any physical hazard, unintended movement, or collision risk, hit the hardwired **ISO 13850** Emergency Stop immediately.
+1. **Latch HOLD immediately:** Call `software_hold` right away with `reason` set to `$ARGUMENTS` (or `"Operator requested immediate software HOLD via /graft-robotics:hold"` if empty).
+2. **Confirm audit latch (read-only):** Verify `softwareHold` is active and appended to `.robot-gate/audit_log.jsonl`. Do not clear HOLD, re-arm hardware, or dispatch recovery motion until the operator physically inspects the workspace and explicitly approves clearing it.
+3. **Safety boundary:** State clearly that software HOLD provides **0 PL/SIL** functional-safety credit and is **NOT** an emergency stop; hit the hardwired **ISO 13850** E-stop immediately for any physical hazard.

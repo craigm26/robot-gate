@@ -1,45 +1,50 @@
-# robot-gate, graft-core and graft-verify
+# robot-gate, graft-core, and graft-verify
 
-Open-source tools from [Graft Robotics](https://graftrobotics.ai) for robots driven by AI models.
+Open-source pre-flight boundaries, cryptographic receipts, and visual workbench tools from [Graft Robotics](https://graftrobotics.ai) for AI-driven robots.
 
-| Folder | What it is | Install |
+| Folder | Role | Install / Entry |
 | --- | --- | --- |
-| [`robot-gate/`](robot-gate/) | Pre-flight check for a robot cell. Tests the limits in `ROBOT.md` before motion is allowed, signs a receipt for each check, and builds an evidence pack (cell passport, receipts, hazard list). | `uvx robot-gate bench --open` |
-| [`graft-core/`](graft-core/) | Optional Rust version of the path check and a record verifier, used by robot-gate when installed. | `uvx --with graft-core robot-gate ...` |
-| [`graft-verify/`](graft-verify/) | Rust checks for cell passports, the public log and RCAN signer key files. | Rust crate |
+| [`robot-gate/`](robot-gate/) | Deterministic pre-flight gate, FastAPI cell bridge (`:8785`), Graft Bench recorder, and compliance pack generator. | `uvx robot-gate bench --open` |
+| [`graft-core/`](graft-core/) | Optional Rust PyO3 swept-path collision kernel and record verifier (pure-Python parity fallback when absent). | `uvx --with graft-core robot-gate ...` |
+| [`graft-verify/`](graft-verify/) | Offline Rust verifier for cell passports, SHA-256 audit chains, and optional RCAN signer keys. | Rust crate |
+| [`ios/GraftEyeKit/`](ios/GraftEyeKit/) | Zero-dependency iOS 17+ SwiftPM ARKit LiDAR + QR pairing library wrapped by [`ios/GraftEye/`](ios/GraftEye/) (`:8788`/`:8789`). | SwiftPM / Xcode |
 
-Setting up an SO-ARM101 from scratch, including optional registration with the Robot Registry Foundation: <https://graftrobotics.ai/start/>.
+SO-ARM101 bring-up guide: <https://graftrobotics.ai/start/>. Interactive agent setup: <https://graftrobotics.ai/connect/>.
 
-## Open-Source Stack (Core Specs + Strictly Opt-In Layers)
+## Workbench MCP Apps (v0.6.1+)
 
-Graft Robotics builds on an offline-first open-source core (**`bounded-embodiment`** Envelope 0.2 + RFC 8785 JCS + Ed25519, **`ROBOT.md/1.1`**, **`graft-core`**, and **`graft-verify`**) with local keys by default and zero forced network calls. Higher-level ecosystem layers (**`robot-md-gateway`**, **`robot-md`**, **`RCAN`**, **`RRF`**, and **`castor-hal`**) are **strictly opt-in** (`enabled: false` by default in `gate.yaml`).
+`scripts/workbench-mcp.mjs` exposes **33 MCP tools** (**14 model + 19 app-only**, including `watch_space`) and 3 strict-CSP interactive HTML views (`io.modelcontextprotocol/ui`):
+
+- **3 Progressive Modes + 2D/3D Viewports:** Switch between **Guided** (plain-English beginner goals), **Operator** (focused swept-path cockpit + compact drawers), and **Engineer** (bounds editor, Ed25519 charter, SHA-256 receipts, compliance, full servo telemetry) across **2D Ortho** and **3D World Mesh**.
+- **Active iPhone Pro LiDAR & Side Cam (`:8788`/`:8789`, `graft.lidar_sensor/0.1`):** Streams RGB + ToF depth + 6-DoF ARKit stand pose via `GraftEyeKit` / Safari for side-profile marks, 2-point metric gap measurement, and `[iPHONE]`/`[LiDAR]` Watch Space participation (`0 PL/SIL` visual/depth reference only).
+- **Live STS3215 Servo Load & Contact-Resistance Sensing:** Surfaces per-servo load %, following error, and contact/grasp resistance heuristics in Workbench and MCP telemetry (**0 PL/SIL** software sensing; never replaces hardware torque limits or a physical E-stop).
+- **Single-Bus-Owner Composition (Strictly Opt-In):** `robot-gate` (`:8785`) always owns physical servo actuation. When Google's `robotics` plugin or MuJoCo Studio is present, Graft reuses it strictly for perception, calibration, planning, and simulation rehearsal via `.robot-gate/sim_handoff.json`.
+
+## Open-Source Stack (Offline Core + Strictly Opt-In Layers)
+
+Every cell starts offline in read-only **`L0_OBSERVE`** mode on the open-source core (**`bounded-embodiment`** Envelope 0.2 + RFC 8785 JCS + Ed25519, **`ROBOT.md/1.1`**, **`graft-core`**, **`graft-verify`**) with local keys and zero forced network calls. Higher-level layers (**`robot-md-gateway`**, **`robot-md`**, **`RCAN`**, **`RRF`**, **`castor-hal`**) default to `enabled: false` in `gate.yaml` and are strictly opt-in.
 
 ```bash
-# Inspect active core specs and opt-in layer status offline
-robot-gate stack --dir .
-
-# Optional extras (only install what you explicitly choose)
-uv tool install "robot-gate[gateway]"   # robot-md-gateway (:8080)
-uv tool install "robot-gate[rcan]"      # RCAN signer key-set support
-uv tool install "robot-gate[hal]"       # castor-hal (Serial / CAN / ROS 2)
-uv tool install "robot-gate[stack]"     # server + robot-md + rcan bundle
+robot-gate stack --dir .                 # Inspect active core + opt-in status offline
+uv tool install "robot-gate[gateway]"    # Optional: robot-md-gateway (:8080)
+uv tool install "robot-gate[rcan]"       # Optional: RCAN signer key-set support
+uv tool install "robot-gate[hal]"        # Optional: castor-hal (Serial / CAN / ROS 2)
+uv tool install "robot-gate[stack]"      # Optional: server + robot-md + rcan bundle
 ```
 
-See [docs/OPEN_SOURCE_STACK.md](docs/OPEN_SOURCE_STACK.md) for the full two-layer architecture, `gate.yaml` `integrations:` schema, and `robot-gate init` / `robot-gate stack` CLI reference.
+Full two-layer architecture and `gate.yaml` schema: [docs/OPEN_SOURCE_STACK.md](docs/OPEN_SOURCE_STACK.md).
 
-## Try it: Graft Bench
+## Try It: Graft Bench
 
 ```bash
 uvx robot-gate bench --open
 ```
 
-A web page that runs a robot, films it from every camera you connect, and signs one record of what happened. The demo needs no robot: a simulated desk arm makes six planned moves, each one goes through robot-gate's path check before it runs, and the two that leave the workspace or cross a keep-out zone are denied and never run.
+Runs a zero-hardware 6-move desk-arm demo (4 allowed, 2 denied for workspace/keep-out breaches), records connected cameras, and signs one Ed25519 `bench-record.json` verifiable offline via `robot-gate bench --verify <folder>`.
 
 ![Graft Bench running the demo: four moves allowed, two denied, an iPhone recording](docs/graft-bench.png)
 
-- **Any camera.** Your laptop webcam works on localhost. Add `--lan` and open the link on a phone to film from there too; each device uploads its recording when the run ends. `--camera /dev/video0` records a camera plugged into the machine running the bench.
-- **One signed record.** `bench-record.json` lists every move and verdict, every camera recording and every file the run wrote, each with its SHA-256, signed with Ed25519 over RFC 8785 canonical JSON. Check it offline with `robot-gate bench --verify <folder>`. Change one byte of a video and the check fails.
-- **Your own robot.** `--check` and `--run` wrap your hardware scripts. When your script asks for a typed confirmation, the page shows the question and passes on exactly what the person types; the bench never answers for them. Run it at the robot, with the hardwired stop in reach.
+Wrap your own robot scripts locally (add `--lan` for trusted-LAN phone filming; keep a hardwired **ISO 13850** E-stop in reach):
 
 ```bash
 robot-gate bench --lan --camera /dev/video0 \
@@ -47,64 +52,24 @@ robot-gate bench --lan --camera /dev/video0 \
   --run   "python scripts/my_run.py --out {out}/run"
 ```
 
-## Claude Code & Claude Desktop (Anthropic)
+## Connect an AI Client
 
-Connect Anthropic Claude Code or Claude Desktop to the Graft Robotics Workbench MCP Apps server (`io.modelcontextprotocol/ui`) for interactive swept-path collision previews, Ed25519-signed `ROBOT.md` cells, and offline compliance checks. Every session starts in read-only **`L0_OBSERVE`** mode (**0 PL/SIL** credit; keep a hardwired **ISO 13850** E-stop within reach whenever hardware has power).
+- **Claude Code Plugin:** `/plugin marketplace add craigm26/robot-gate` then `/plugin install graft-robotics@graft-robotics` (registers `.mcp.json`, `hooks/claude-hooks.json`, 6 skills, `cell-auditor`, and 6 slash commands: `/graft-robotics:setup-cell`, `operate`, `preflight`, `diagnose`, `compliance`, `hold`).
+- **Claude Desktop:** `node scripts/install-claude-desktop.mjs` (`--write` to merge with backup). Full Claude guide: [docs/CLAUDE_DESKTOP.md](docs/CLAUDE_DESKTOP.md).
+- **Antigravity Plugin:** [`.antigravity-plugin/plugin.json`](.antigravity-plugin/plugin.json), [`mcp_config.json`](mcp_config.json), [`hooks.json`](hooks.json).
+- **Gemini CLI Extension:** [`gemini-extension.json`](gemini-extension.json) and [`GEMINI.md`](GEMINI.md).
 
-**Claude Code Plugin (recommended):**
+## Safety Boundary (What This Is Not)
 
-```text
-/plugin marketplace add craigm26/robot-gate
-/plugin install graft-robotics@graft-robotics
-```
+Software only, claiming **0 PL/SIL** functional-safety credit. It does not make a robot safe, approved, or compliant. Keep a hardwired **ISO 13850** emergency stop within reach whenever hardware has power, and complete your own hardware safety and ISO 12100 risk assessment. Records state verifiable facts; manufacturers and integrators make all conformity determinations.
 
-This installs the `graft-robotics` MCP server (`.mcp.json`), SessionStart and PreToolUse safety hooks (`hooks/claude-hooks.json`), skills, `cell-auditor` agent, and slash commands (`/graft-robotics:setup-cell`, `/graft-robotics:preflight`, `/graft-robotics:diagnose`, `/graft-robotics:compliance`, `/graft-robotics:hold`).
-
-**Claude Code CLI (`claude mcp add`):**
+## Tests & Licence
 
 ```bash
-claude mcp add graft-robotics \
-  -e GRAFT_CELL_URL=http://127.0.0.1:8785 \
-  -e GRAFT_GATEWAY_URL=http://127.0.0.1:8080 \
-  -- node /path/to/robot-gate/scripts/workbench-mcp.mjs
-```
-
-**Claude Desktop (`claude_desktop_config.json`):**
-
-```bash
-# Preview the config snippet for macOS, Linux, or Windows (no files modified)
-node scripts/install-claude-desktop.mjs
-
-# Merge graft-robotics into claude_desktop_config.json with backup
-node scripts/install-claude-desktop.mjs --write
-```
-
-See [docs/CLAUDE_DESKTOP.md](docs/CLAUDE_DESKTOP.md) for OS-specific config paths, manual JSON snippets, and MCP Apps UI details.
-
-## Antigravity & Gemini CLI
-
-- **Antigravity Plugin:** Configured via [`.antigravity-plugin/plugin.json`](.antigravity-plugin/plugin.json), [`mcp_config.json`](mcp_config.json), and [`hooks.json`](hooks.json).
-- **Gemini CLI Extension:** Configured via [`gemini-extension.json`](gemini-extension.json) and [`GEMINI.md`](GEMINI.md).
-- **Interactive Setup Guides:** <https://graftrobotics.ai/connect/>
-
-## What it is not
-
-Software only, with no PL or SIL rating (0 PL/SIL). It does not make a robot compliant, approved, or safe. Keep a hardwired ISO 13850 emergency stop within reach whenever a robot has power, and do your own risk assessment.
-
-Our goal is full compliance for AI-driven robots. Today these tools cover pre-flight checks and the evidence records; the rest of a technical file is still your work.
-
-## Tests
-
-```
 cd robot-gate && uv run --all-extras --with graft-core pytest -q
 cd graft-core && cargo test
 cd graft-verify && cargo test
+node scripts/validate-plugin.mjs && node scripts/validate-claude-plugin.mjs && node scripts/validate-oss-parity.mjs
 ```
 
-## Licence
-
-Apache-2.0. See [LICENSE](LICENSE).
-
-## Contact
-
-support@graftrobotics.ai
+Apache-2.0 ([LICENSE](LICENSE)) · Contact: support@graftrobotics.ai

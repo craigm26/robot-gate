@@ -1,30 +1,24 @@
 ---
 name: bench-record
-description: Start a live robot bench observation and signed recording session with camera feeds, Workbench telemetry, and optional LAN phone viewing.
+description: Start a live robot bench observation and signed recording session with wrist, overhead OAK-D, and iPhone Pro LiDAR cameras, STS3215 load telemetry, scene marks, Real-to-Sim comparison, and optional LAN phone viewing.
 ---
 
 # Bench Record & Live Observation
 
-Use this skill to start a live bench monitoring or recording session with camera feeds, Workbench visualization, and tamper-evident receipt logging, locally or from a phone on the LAN.
+Start a live bench monitoring and signed recording session (`bench-record.json`) locally or over trusted LAN.
 
 ## Workflow
 
-1. **Check Cell Status & Open the Bench Tab**:
-   - Call `get_cell_status` and deep-link `open_workbench(tab="bench")` so live camera frames, USB serial ports, servo temperatures/voltages, and hardware probes are immediately visible.
-   - Verify the cell contains valid signed `ROBOT.md`, `envelope.json`, and `gate.yaml`, and confirm active trust tier (`L0_OBSERVE` read-only Observe mode for observation/teleop recording, or an explicitly approved tier for verified moves).
-
-2. **Start the Bench Dashboard & Optional Phone Remote Viewing**:
-   - For local bench monitoring:
-     - `robot-gate bench --open`
-     - Fallback if `robot-gate` is not on `PATH`: `uvx --from "robot-gate>=0.5.1" robot-gate bench --open`
-   - For LAN bench monitoring + phone oversight (trusted private bench network only, when explicitly requested by the operator):
-     1. Start Antigravity remote control on the robot host: `agy remote-control start --name "robot"`
-     2. Launch the LAN bench server: `robot-gate bench --open --lan` (or `uvx --from "robot-gate>=0.5.1" robot-gate bench --open --lan`)
-
-3. **Keep Receipts & Audit Trail Verifiable**:
-   - Confirm session events and approved motions update `.robot-gate/gate_receipt.json` and append cleanly to `.robot-gate/audit_log.jsonl` with unbroken SHA-256 hash links (viewable in `open_workbench(tab="receipts")`).
-   - Keep `software_hold` immediately accessible throughout the session.
-
-4. **Supervision & Safety Reminder**:
-   - Keep your summary to 2-4 plain-English lines alongside the Workbench card.
-   - Explicitly remind the operator that remote phone control and LAN bench streaming are for human-in-the-loop observation only (**0 PL/SIL** safety credit) and **never** replace direct physical line-of-sight supervision or an immediately reachable **ISO 13850 E-stop**.
+1. **Inspect Cell, Cameras & Open Bench Tab:**
+   - Call `get_cell_status` and `open_workbench(tab="bench")` to surface USB serial ports, `cameras` (`wrist` `:8785`, `overhead` OAK-D `:8787`, `side` iPhone Pro LiDAR `:8788`/`:8789` / `graft.lidar_sensor/0.1` via `GraftEyeKit`), `iphoneParticipant` (`fps`, `centerDepthMm`, `standMovedMm`), `servoTelemetry` (STS3215 temps, voltages, load %, contact resistance), and `kinematics.jointHeadroom`.
+   - Confirm signed `ROBOT.md` / `envelope.json` and active trust tier (`L0_OBSERVE` default for observation/teleop recording).
+2. **Capture Visual Context & Real-to-Sim Comparison (`0 PL/SIL`):**
+   - Call `get_scene_marks(captureCamera: "both" | "all", includeDepth: true, includeSideDepth: true, includeServos: true)` before and after checkpoints; use `measureSideGap` on side LiDAR views for mm-level vertical gap checks and `annotate_scene` to mark targets (information only, never signed gate bounds).
+   - Export `.robot-gate/sim_handoff.json` from the Workbench Real <-> Sim <-> Live bridge to compare bench runs against MuJoCo Studio (`operate-robot` + optional Google `iteration` clip review).
+3. **Launch Bench Recorder & Optional LAN Phone Viewing:**
+   - Local signed recording: `robot-gate bench --open` (fallback: `uvx --from "robot-gate>=0.5.3" robot-gate bench --open`).
+   - Trusted-LAN phone oversight (only when requested): `agy remote-control start --name "robot"`, then `robot-gate bench --open --lan` (or `uvx --from "robot-gate>=0.5.3" robot-gate bench --open --lan`).
+   - Optional iPhone Pro LiDAR side bridge: `node scripts/lidar-sensor-bridge.mjs --host 0.0.0.0 --port 8788 --https-port 8789`.
+4. **Evidence & Safety Boundary:**
+   - Verify receipts in `open_workbench(tab="receipts")` (`.robot-gate/gate_receipt.json`, SHA-256 `.robot-gate/audit_log.jsonl`) and keep `software_hold` ready.
+   - Keep chat to 2-4 plain-English lines and remind the operator that cameras, LiDAR, servo loads, and LAN viewing provide **0 PL/SIL** credit and never replace physical line-of-sight presence or a hardwired **ISO 13850 E-stop**.

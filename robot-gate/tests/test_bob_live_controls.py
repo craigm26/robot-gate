@@ -18,11 +18,14 @@ from robot_gate.manifest import (
     sign_manifest,
 )
 from robot_gate.server import (
+    BOB_IK_SAFE_LIMITS_DEG,
+    BOB_NAMED_POSES,
     BOB_STS3215_JOINTS,
     GRIPPER_CLOSE_STEPS,
     GRIPPER_OPEN_STEPS,
     GRIPPER_SERVO_ID,
     FeetechSTS3215Bus,
+    RobotGateRuntime,
     create_app,
 )
 from robot_gate.telemetry import HardwareSnapshot, StaticBaselineProvider
@@ -921,3 +924,257 @@ def test_bob_l0_to_l3_progression_live_arm_speed_caps_and_autodemote(tmp_path: P
     ver = client.get("/v1/audit/verify").json()
     assert ver["valid"] is True
     assert ver["record_count"] >= 20
+
+
+def test_bob_so_arm101_analytical_ik_and_inspect_mat_downward_pitch() -> None:
+    # 1. inspect_mat must pitch the gripper camera downward (+Y pitch) inside physical stops
+    inspect_joints = BOB_NAMED_POSES["inspect_mat"]["joints_deg"]
+    for jn, (lo, hi) in BOB_IK_SAFE_LIMITS_DEG.items():
+        assert lo <= float(inspect_joints[jn]) <= hi, f"inspect_mat {jn}={inspect_joints[jn]} outside [{lo}, {hi}]"
+    inspect_pitch = (
+        float(inspect_joints["shoulder_lift"])
+        + float(inspect_joints["elbow_flex"])
+        + float(inspect_joints["wrist_flex"])
+    )
+    assert float(inspect_joints["wrist_flex"]) > 0.0
+    assert inspect_pitch >= 35.0
+
+    # 2. Reachable tabletop targets solve accurately with downward pitch and respect physical stops
+    for target in (
+        (0.33, 0.0, 0.02),
+        (0.32, 0.0, 0.08),
+        (0.30, 0.12, 0.06),
+        (0.30, -0.12, 0.04),
+    ):
+        sol = RobotGateRuntime._bob_ik_joints_deg(target)
+        for jn, (lo, hi) in BOB_IK_SAFE_LIMITS_DEG.items():
+            assert lo <= sol[jn] <= hi, f"{target}: {jn}={sol[jn]} outside [{lo}, {hi}]"
+        fx, fy, fz = RobotGateRuntime._bob_fk_xyz_m(sol)
+        err_m = math.sqrt((fx - target[0]) ** 2 + (fy - target[1]) ** 2 + (fz - target[2]) ** 2)
+        assert err_m < 0.002, f"{target}: FK error {err_m:.4f} m too large (got {(fx, fy, fz)})"
+        total_pitch = sol["shoulder_lift"] + sol["elbow_flex"] + sol["wrist_flex"]
+        assert total_pitch >= 25.0, f"{target}: expected downward pitch >= 25 deg, got {total_pitch:.2f} deg"
+
+    # 3. Lateral Y targets match shoulder_pan sign
+    sol_left = RobotGateRuntime._bob_ik_joints_deg((0.30, 0.12, 0.06))
+    sol_right = RobotGateRuntime._bob_ik_joints_deg((0.30, -0.12, 0.06))
+    assert sol_left["shoulder_pan"] > 15.0
+    assert sol_right["shoulder_pan"] < -15.0
+
+    # 4. Near-base targets remain strictly inside physical safe limits with downward pitch
+    for near_target in ((0.28, 0.12, 0.06), (0.18, 0.0, 0.11), (0.22, 0.0, 0.05)):
+        sol = RobotGateRuntime._bob_ik_joints_deg(near_target)
+        for jn, (lo, hi) in BOB_IK_SAFE_LIMITS_DEG.items():
+            assert lo <= sol[jn] <= hi
+        total_pitch = sol["shoulder_lift"] + sol["elbow_flex"] + sol["wrist_flex"]
+        assert total_pitch >= 10.0
+
+
+def test_contact_resistance_and_gripper_object_heuristics(tmp_path: Path, monkeypatch) -> None:
+    """Verify read-only 0 PL/SIL contact_resistance & gripper_object_detected telemetry on /v1/servos/read and /v1/bob/status."""
+    from robot_gate import server as server_mod
+    from robot_gate import sts3215 as sts3215_mod
+
+    # Bob's +70 deg shoulder_lift cap stays intact and synced across server.py & sts3215.py
+    assert server_mod.BOB_JOINT_LIMITS_DEG["shoulder_lift"] == (-75.0, 70.0)
+    assert sts3215_mod.BOB_JOINT_LIMITS_DEG["shoulder_lift"] == (-75.0, 70.0)
+    assert BOB_IK_SAFE_LIMITS_DEG["shoulder_lift"] == (-51.0, 70.0)
+
+    monkeypatch.setenv("BOB_CAMERA_DISABLED", "1")
+    cfg = _make_bob_workspace(tmp_path)
+    app = create_app(tmp_path, cfg)
+    runtime = app.state.runtime
+    client = TestClient(app)
+
+    state: dict[str, Any] = {
+        "connected": True,
+        "gripper_steps": 1539,
+        "loads_pct": {},
+        "angles_deg": {},
+    }
+
+    def fake_read_all(*, port=None, min_voltage_v=10.5, max_temp_c=65.0):
+        payload = _fake_servos_payload(
+            voltage_v=11.9,
+            temp_c=29.0,
+            gripper_steps=state["gripper_steps"],
+            connected=state["connected"],
+            online_count=6 if state["connected"] else 0,
+        )
+        for s in payload["servos"]:
+            jn = s["name"]
+            if s["online"] and jn in state["loads_pct"]:
+                lp = float(state["loads_pct"][jn])
+                s["load_pct"] = lp
+                s["load_ratio"] = round(lp / 100.0, 4)
+            if s["online"] and jn in state["angles_deg"]:
+                deg = float(state["angles_deg"][jn])
+                s["position_rad"] = round(math.radians(deg), 4)
+            elif s["online"] and s["id"] == GRIPPER_SERVO_ID:
+                g_zero = next(z for sid, _, z in BOB_STS3215_JOINTS if sid == GRIPPER_SERVO_ID)
+                s["position_rad"] = round(((int(s["position_steps"]) - g_zero) / 4096.0) * (2.0 * math.pi), 4)
+        return payload
+
+    def spy_write_arm(
+        *,
+        joints_deg,
+        gripper_pct=None,
+        speed_cap_pct=30,
+        torque_cap_pct=45,
+        speed_steps_s=None,
+        torque_limit_raw=None,
+        port=None,
+    ):
+        return {
+            "port": port or "/dev/ttyACM0",
+            "commanded_joints": [
+                {"id": sid, "name": jn, "commanded_deg": joints_deg.get(jn, 0.0)}
+                for sid, jn, _ in BOB_STS3215_JOINTS
+                if jn in joints_deg
+            ],
+            "speed_steps_s": speed_steps_s or 300,
+            "speed_cap_pct": speed_cap_pct,
+            "torque_limit_raw": torque_limit_raw or 450,
+            "torque_cap_pct": torque_cap_pct,
+            "readback_servos": fake_read_all()["servos"],
+        }
+
+    def spy_write_gripper(*, target_steps, port=None, speed_steps_s=300, torque_limit=400):
+        return {
+            "servo_id": GRIPPER_SERVO_ID,
+            "port": port or "/dev/ttyACM0",
+            "commanded_steps": target_steps,
+            "speed_steps_s": speed_steps_s,
+            "speed_cap_pct": 30,
+            "torque_limit_raw": torque_limit,
+            "torque_cap_pct": 40,
+            "readback": {
+                "id": GRIPPER_SERVO_ID,
+                "name": "gripper",
+                "online": True,
+                "status": "OK",
+                "position_steps": state["gripper_steps"],
+                "position_pct": runtime.servo_bus.steps_to_gripper_pct(state["gripper_steps"]),
+                "voltage_v": 11.9,
+                "temp_c": 29.0,
+                "load_ratio": 0.28,
+                "load_pct": 28.0,
+            },
+        }
+
+    monkeypatch.setattr(runtime.servo_bus, "read_all_servos", fake_read_all)
+    monkeypatch.setattr(runtime.servo_bus, "write_arm_goal_positions", spy_write_arm)
+    monkeypatch.setattr(runtime.servo_bus, "write_gripper_goal_position", spy_write_gripper)
+
+    # 1. Nominal idle read in L0_OBSERVE: low load, no resistance, no following error yet, 0 PL/SIL notice present
+    r_idle = client.get("/v1/servos/read").json()
+    cr_idle = r_idle["contact_resistance"]
+    assert cr_idle["connected"] is True
+    assert cr_idle["max_load_pct"] == 5.0
+    assert cr_idle["resistance_detected"] is False
+    assert cr_idle["gripper_object_detected"] is False
+    assert cr_idle["max_following_error_deg"] is None
+    assert all(v is None for v in cr_idle["following_error_deg"].values())
+    assert cr_idle["is_hardware_estop"] is False
+    assert "0 PL/SIL" in cr_idle["safety_notice"]
+    assert "ISO 13850" in cr_idle["safety_notice"]
+
+    b_idle = client.get("/v1/bob/status").json()
+    assert b_idle["contact_resistance"]["resistance_detected"] is False
+    assert b_idle["contact_resistance"]["max_load_pct"] == 5.0
+    assert "0 PL/SIL" in b_idle["contact_resistance"]["safety_notice"]
+
+    # 2. High load threshold heuristic on shoulder_lift (>= 35%) flags resistance on both endpoints
+    state["loads_pct"] = {"shoulder_lift": 42.5}
+    r_high = client.get("/v1/servos/read").json()
+    cr_high = r_high["contact_resistance"]
+    assert cr_high["max_load_pct"] == 42.5
+    assert cr_high["max_load_joint"] == "shoulder_lift"
+    assert cr_high["resistance_detected"] is True
+    assert "shoulder_lift" in cr_high["resistance_joints"]
+    assert cr_high["gripper_object_detected"] is False
+    sl_row = next(s for s in r_high["servos"] if s["name"] == "shoulder_lift")
+    assert sl_row["resistance_detected"] is True
+
+    b_high = client.get("/v1/bob/status").json()
+    assert b_high["contact_resistance"]["resistance_detected"] is True
+    assert b_high["contact_resistance"]["max_load_pct"] == 42.5
+    sl_joint = next(j for j in b_high["joints"] if j["name"] == "shoulder_lift")
+    assert sl_joint["load_pct"] == 42.5
+    assert sl_joint["resistance_detected"] is True
+
+    # 3. Following error vs last commanded joint target (arm promoted to L1, checked + armed, live move to ready)
+    state["loads_pct"] = {}
+    assert client.post(
+        "/v1/trust/promote",
+        json={"operator": "tester", "confirm_hardware_estop": True, "operator_override_for_bench_test": True},
+    ).status_code == 200
+    assert client.post("/v1/check", json={"live": True}).json()["passed"] is True
+    assert client.post("/v1/arm").json()["mode"] == "armed"
+
+    mv = client.post(
+        "/v1/bob/move",
+        json={"pose": "ready", "live_hardware": True, "confirm_hardware_estop": True},
+    ).json()
+    assert mv["decision"] == "ALLOW" and mv["executed_on_hardware"] is True
+
+    # Ready pose commands elbow_flex=40.0 deg; simulate physical stall at 28.0 deg (12 deg error) + 24% load
+    state["angles_deg"] = {
+        "shoulder_pan": 0.0,
+        "shoulder_lift": -10.0,
+        "elbow_flex": 28.0,
+        "wrist_flex": -20.0,
+        "wrist_roll": 0.0,
+    }
+    state["loads_pct"] = {"elbow_flex": 24.0}
+    r_err = client.get("/v1/servos/read").json()
+    cr_err = r_err["contact_resistance"]
+    assert cr_err["following_error_deg"]["elbow_flex"] == 12.0
+    assert cr_err["following_error_deg"]["shoulder_lift"] == 0.0
+    assert cr_err["max_following_error_deg"] >= 12.0
+    assert cr_err["resistance_detected"] is True
+    assert "elbow_flex" in cr_err["resistance_joints"]
+
+    b_err = client.get("/v1/bob/status").json()
+    assert b_err["contact_resistance"]["following_error_deg"]["elbow_flex"] == 12.0
+    elb_j = next(j for j in b_err["joints"] if j["name"] == "elbow_flex")
+    assert elb_j["following_error_deg"] == 12.0
+    assert elb_j["resistance_detected"] is True
+
+    # 4. Gripper object detection heuristic: close command stopped above empty stop + elevated load
+    state["angles_deg"] = dict(BOB_NAMED_POSES["ready"]["joints_deg"])
+    state["gripper_steps"] = 1380  # > GRIPPER_CLOSE_STEPS (1200) + 45
+    state["loads_pct"] = {"gripper": 28.0}
+    g_close = client.post(
+        "/v1/gripper/command",
+        json={"action": "close", "position_pct": 0.0, "live_hardware": True, "confirm_hardware_estop": True},
+    ).json()
+    assert g_close["decision"] == "ALLOW" and g_close["executed_on_hardware"] is True
+
+    r_obj = client.get("/v1/servos/read").json()
+    cr_obj = r_obj["contact_resistance"]
+    assert cr_obj["gripper_object_detected"] is True
+    assert cr_obj["resistance_detected"] is True
+    assert cr_obj["gripper_position_steps"] == 1380
+    assert cr_obj["gripper_empty_stop_steps"] == GRIPPER_CLOSE_STEPS
+    assert "gripper" in cr_obj["resistance_joints"]
+
+    b_obj = client.get("/v1/bob/status").json()
+    assert b_obj["contact_resistance"]["gripper_object_detected"] is True
+
+    # 5. Empty closed stop (<= empty_stop + 45) with elevated load must NOT falsely report an object
+    state["gripper_steps"] = GRIPPER_CLOSE_STEPS + 10
+    state["loads_pct"] = {"gripper": 28.0}
+    r_empty = client.get("/v1/servos/read").json()
+    assert r_empty["contact_resistance"]["gripper_object_detected"] is False
+    assert r_empty["contact_resistance"]["resistance_detected"] is False
+
+    # 6. Offline bus degrades cleanly with 0 PL/SIL notice intact
+    state["connected"] = False
+    r_off = client.get("/v1/servos/read").json()
+    cr_off = r_off["contact_resistance"]
+    assert cr_off["connected"] is False
+    assert cr_off["max_load_pct"] == 0.0
+    assert cr_off["resistance_detected"] is False
+    assert cr_off["gripper_object_detected"] is False
+    assert "0 PL/SIL" in cr_off["safety_notice"]

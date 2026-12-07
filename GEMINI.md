@@ -1,82 +1,36 @@
-# Graft Robotics Workbench & robot-gate Context Playbook
+# Graft Robotics - Gemini CLI Context Playbook
 
-You are operating with two local MCP servers configured by this extension:
-- **`graft-workbench` (primary interactive server)** (`scripts/workbench-mcp.mjs`): visual Workbench UI, inline Motion Approval and Cell Scaffolder cards, fast local `/dev` hardware scanning, swept-path pre-flight verification, and software hold (`open_workbench`, `get_cell_status`, `scaffold_robot_cell`, `propose_motion`, `execute_verified_motion`, `software_hold`, `open_charter_viewer`), plus the Workbench chat and camera scene marks (`workbench_say`, `get_scene_marks`, `annotate_scene`), which are information only and never command motion.
-- **`robot-gate` (secondary CLI/Python bridge)** (`uvx --from robot-gate>=0.5.1 robot-gate mcp --dir "${workspacePath}"`): headless cell scaffolding, dry-run planning, and verified execution bridge (`robot_scaffold_cell`, `robot_dry_run_plan`, `robot_execute_plan`).
+This extension configures two local MCP servers:
 
-**Important pairing rule**: Use `graft-workbench` by default for interactive workflows. **Never cross-pair plan hashes across servers**:
-- Pair `propose_motion` ONLY with `execute_verified_motion` (`graft-workbench`).
-- Pair `robot_dry_run_plan` ONLY with `robot_execute_plan` (`robot-gate`).
+- **`graft-workbench` (primary, `scripts/workbench-mcp.mjs`)**: 33 MCP tools (**14 model + 19 app-only**) serving the 3-mode Workbench (**Guided** / **Operator** / **Engineer**) with **2D Ortho** & **3D World Mesh**, inline Motion Approval & Cell Scaffolder cards, `watch_space`, active iPhone Pro LiDAR side sensing, live STS3215 servo load telemetry, and offline compliance tooling (`open_workbench`, `get_cell_status`, `scaffold_robot_cell`, `open_charter_viewer`, `propose_motion`, `execute_verified_motion`, `software_hold`, `watch_space`, `workbench_say`, `get_scene_marks`, `annotate_scene`, `run_compliance_check`, `check_annex_m_contact`, `export_compliance_bundle`).
+- **`robot-gate` (secondary Python CLI bridge)**: headless tools (`robot_scaffold_cell`, `robot_dry_run_plan`, `robot_execute_plan`) via `uvx --from "robot-gate>=0.5.3" robot-gate mcp --dir "${workspacePath}"`.
 
-## 1. Hard Safety Boundary (0 PL / 0 SIL)
+**Strict hash-pairing rule**: never cross-pair plan hashes across servers (`propose_motion` pairs only with `execute_verified_motion`; `robot_dry_run_plan` pairs only with `robot_execute_plan`).
 
-- Every software check in this extension (swept-path collision checks, Ed25519 signatures on `ROBOT.md`, `gate.yaml` bounds, gateway bearer tokens, and `software_hold`) provides **0 PL / 0 SIL** functional-safety credit.
-- Software gating never replaces a dedicated hardware safety controller or a hardwired, immediately reachable **ISO 13850 Emergency Stop (E-stop)**.
-- Every workspace and session starts in read-only **`L0_OBSERVE`** mode (Observe mode, where motors stay locked). Explain `L0_OBSERVE` in plain English to newcomers, and never energize actuators, escalate trust tiers, or execute motion without explicit human approval and verified physical E-stop readiness.
-- Prefer visual inline cards (`open_workbench`, `scaffold_robot_cell` preview, `propose_motion`) and keep accompanying chat replies to 2-4 plain-English lines.
+## 1. Hard Safety Boundary (`0 PL/SIL`) & `L0_OBSERVE` Default
 
-## 2. Bootstrapping & Editing a Robot Cell
+- Every software check (swept-path/whole-arm collision, physical joint stop checks, Ed25519 `ROBOT.md` & `envelope.json` signatures, `gate.yaml` rules, scene marks, OAK-D/iPhone LiDAR depth, STS3215 load/contact-resistance sensing, simulation rollouts, and `software_hold`) provides **0 PL/SIL** functional-safety credit.
+- Software gating never replaces a dedicated hardware safety controller, physical guarding, risk assessment, or a hardwired, immediately reachable **ISO 13850** Emergency Stop (E-stop).
+- Every workspace starts strictly in read-only **`L0_OBSERVE`** mode (motors locked). Explain `L0_OBSERVE` plainly to newcomers, keep replies to 2-4 concise lines alongside visual cards, and never energize actuators or escalate trust tiers without explicit human confirmation, clear physical workspace line-of-sight, and verified **ISO 13850** E-stop reach.
 
-1. Call `get_cell_status` first to inspect existing cell files (`ROBOT.md`, `envelope.json`, `gate.yaml`, `.robot-gate/trust_ladder.json`, `.robot-gate/fault.json`) and scan local USB serial buses and cameras. Do not silently overwrite an existing signed cell.
-2. In an empty folder, call `scaffold_robot_cell` (`writeNow: false` for the visual preview card, or `writeNow: true` once confirmed) to write an Ed25519-signed `L0_OBSERVE` cell:
-   - `ROBOT.md` (v1.1 charter with `<!-- ROBOT-MD-SIG kid=... sig=... -->` footer)
-   - `envelope.json` and `.robot-gate/envelope.json` (workspace bounds and keep-out obstacles)
-   - `gate.yaml` (deterministic pre-flight gate configuration)
-   - `foreseen_changes.yaml` (change-management declarations)
-   - `hardware_safety_boundary.json` (explicit hardware safety and ISO 13850 E-stop boundary)
-   - `gateway/bearers.yaml` (`0600` loopback-only L0 bearer config) and `gateway/start-gateway.sh` (`0755`)
-   - `.robot-gate/keys/robot_gate.key.pem` (`0600`) and `.robot-gate/keys/robot_gate.pub.pem`
-   - `.robot-gate/trust_ladder.json` (initialized strictly to `L0_OBSERVE`)
-   - `.robot-gate/gate_receipt.json` (signed receipt) and `.robot-gate/audit_log.jsonl` (SHA-256 hash-chained audit ledger)
-3. To edit workspace bounds or keep-out zones on an existing cell, open `open_workbench(tab="bounds")` (which computes Tighten vs Widen diffs, auto-demotes to `L0_OBSERVE` on widen, and re-signs automatically) instead of overwriting with `scaffold_robot_cell`. After any approved CLI edit to `ROBOT.md`, immediately run `uvx --from "robot-gate>=0.5.1" robot-gate sign`.
+## 2. Bootstrapping & Editing a Signed Cell
 
-## 3. Presets & Named Poses Cheat Sheet
+1. Call `get_cell_status` first to inspect existing manifests, USB serial ports, cameras (`wrist`, `overhead`, `side`), `iphoneParticipant`, `servoTelemetry`, `kinematics`, and passive `roboticsEcosystem`. Do not overwrite an existing signed cell.
+2. In an empty folder, call `scaffold_robot_cell` (`writeNow: false` for preview across 28 presets such as `demo-arm`, `so-arm101`, `ur5e`, `fairino-fr5`, `xarm6`, `asimov-1`, with optional `mountHeightMm` and `addChassisKeepOut`; `writeNow: true` once confirmed) to write an Ed25519-signed `L0_OBSERVE` cell (`ROBOT.md` v1.1, `envelope.json`, `gate.yaml` with opt-in integrations OFF, `foreseen_changes.yaml`, `hardware_safety_boundary.json`, loopback gateway files, `.robot-gate/trust_ladder.json`, signed `.robot-gate/gate_receipt.json`, and SHA-256 hash-chained `.robot-gate/audit_log.jsonl`).
+3. Edit bounds via `open_workbench(tab="bounds")` (Tighten vs Widen diff, auto-demotes to `L0_OBSERVE` on widen, auto-re-signs). After any approved CLI edit to `ROBOT.md`, immediately run `uvx --from "robot-gate>=0.5.3" robot-gate sign`.
 
-### Robot Cell Presets (`scaffold_robot_cell`)
+## 3. Verified Motion, Watch Space & Active Sensors
 
-| Preset ID | Platform | Workspace `[min]..[max]` (m) | Home Pose (m) | Speed / Force Caps |
-| :--- | :--- | :--- | :--- | :--- |
-| `demo-arm` | Demo 6-DoF Arm (Zero-Hardware Sim) | `[-0.25, -0.25, 0.0]..[0.25, 0.25, 0.35]` | `[0.0, -0.12, 0.20]` | `0.30 m/s` / `25 N` |
-| `so-arm101` | SO-ARM101 (6x Feetech STS3215) | `[-0.20, -0.34, 0.0]..[0.34, 0.34, 0.25]` | `[0.08, 0.0, 0.16]` | `0.35 m/s` / `25 N` |
-| `ur5e` | Universal Robots UR5e | `[-0.75, -0.65, 0.05]..[0.75, 0.65, 0.95]` | `[0.0, -0.35, 0.45]` | `0.50 m/s` / `65 N` |
-| `fairino-fr5` | FAIRINO FR5 (CNC Tending Cobot) | `[-0.80, -0.70, 0.05]..[0.80, 0.70, 0.95]` | `[0.0, -0.35, 0.45]` | `0.50 m/s` / `60 N` |
-| `xarm6` | uFactory xArm 6 | `[-0.62, -0.60, 0.04]..[0.62, 0.60, 0.80]` | `[0.18, 0.0, 0.35]` | `0.45 m/s` / `50 N` |
-| `asimov-1` | Menlo.ai Asimov 1 (25-DoF Humanoid) | `[-0.45, -0.55, 0.55]..[0.65, 0.55, 1.45]` | `[0.28, -0.22, 0.95]` | `0.35 m/s` / `30 N` |
+1. **Inspect & mark:** Call `get_cell_status` and `get_scene_marks` (`captureCamera: "both" | "all"`, `includeDepth`, `includeSideDepth`, `measureSideGap`, `includeServos`); mark targets with `annotate_scene` (information only, `0 PL/SIL`).
+2. **Pre-flight preview (`propose_motion`, zero actuation):** Use the highest-level zero-IK input: `target_mark` + `action` (`hover` | `pick` | `place` | `inspect`, optional `approach_m`/`gripper_pct`), `relative_m: [dx, dy, dz]`, `pose` (`home` | `ready` | `inspect_mat` | `retract`), `joints_deg` / `joint_deltas_deg` / `gripper_pct` (3D FK + 5-stage Envelope 0.2 + physical joint stops such as SO-ARM101 `wrist_flex <= +23.5 deg`), `target_m`, `steps`, or `demoMove` (`safe_approach`, `over_tray`, `tray_collision`, `workspace_breach`, `home`).
+3. **Gate & execute:** Report verdict, clearance (mm), and `safeZLiftM` in 2-4 lines. On `DENY`, stop and revise. Execute an `ALLOW` plan in `L1+` (motors armed) only via `execute_verified_motion(planHash, humanConfirmed: true, estopVerified: true)`. Verify post-move with `get_scene_marks` and `servoTelemetry` (STS3215 load / contact-resistance sensing, `0 PL/SIL`).
+4. **Watch Space (`watch_space`):** Configure standing orders starting in `shadow_l0` (zero torque), test via `action: "simulate"`, or poll live OAK-D / scene marks / active iPhone LiDAR (`[iPHONE]`/`[LiDAR]`). Hand intrusion fails closed (`HOLD_HAND_INTRUSION`).
+5. **Single-Bus-Owner & Opt-In Composition:** `robot-gate` (`:8785`) owns physical servo actuation. Never bypass via shell (`ros2 topic pub /joint_trajectory` or `/cmd_vel`, raw Feetech/STS3215 writes, or safety-skip flags). When Google's `robotics` plugin or MuJoCo Studio is present, use it strictly for perception, calibration, planning, and simulation rehearsal via `.robot-gate/sim_handoff.json`. Call `software_hold` on any anomaly (`0 PL/SIL`, not an **ISO 13850** E-stop).
 
-### Named Poses & Quick Demo Moves (`propose_motion`)
+## 4. Local Hardware & Sensor Bridges
 
-- **Named poses (`pose`)**: `home` (`[0.08, 0.0, 0.16]` on `so-arm101`, or active preset `home_m`), `ready` (`[0.16, 0.0, 0.14]`), `inspect_mat` (`[0.18, 0.0, 0.11]`), `retract` (`[0.04, 0.0, 0.18]`).
-- **Single-point shorthand (`target_m`)**: pass `target_m: [x, y, z]` plus optional `velocity_mps`, `force_n`, `label`.
-- **1-turn test scenarios (`demoMove`)**: `safe_approach` (ALLOW), `over_tray` (ALLOW), `tray_collision` (DENY keep-out), `workspace_breach` (DENY bounds), `home` (ALLOW).
-
-## 4. Mandatory Pre-Flight Motion Workflow
-
-Follow this exact order on every motion request:
-
-1. **Read status**: Call `get_cell_status` to confirm active trust tier, `ROBOT.md` signature validity, workspace bounds, and whether `software_hold` or `.robot-gate/fault.json` is active.
-2. **Pre-flight preview**: Call `propose_motion` (using `pose`, `target_m`, `steps`, or `demoMove`) to run the deterministic 5-stage swept-path check and render the inline Motion Approval card.
-3. **Report clearance concisely**: Summarize the verdict, minimum clearance (mm), and any suggested Z-lift (`safeZLiftM`) in 2-4 plain-English lines. If any check fails or clearance is non-positive, stop and propose a clear revised path; never bypass the gate.
-4. **Human + physical E-stop gate before `L1+`**: Motors remain locked in `L0_OBSERVE` (and live hardware requires motors armed via the Workbench). Before calling `execute_verified_motion` with the exact `planHash`, require:
-   - explicit operator confirmation of the verified target and clearances,
-   - clear physical workspace with direct line-of-sight supervision, and
-   - immediate physical reach to a hardwired **ISO 13850 E-stop**.
-5. **No actuation bypasses**: Never bypass `robot-gate` through shell commands (no direct `ros2 topic pub` to `/joint_trajectory` or `/cmd_vel`, no direct Feetech/STS3215 serial motor writes, no safety-skip flags). On any anomaly or operator concern, call `software_hold` immediately (software stop only; not an E-stop).
-
-## 5. Switching to Live Hardware & Bench Evidence
-
-When ready to bridge a verified local cell to live hardware on the robot host:
-
-1. **Start the local `robot-gate` server on loopback `:8785`**:
-   ```bash
-   uvx --from "robot-gate>=0.5.1" robot-gate serve --host 127.0.0.1 --port 8785
-   ```
-2. **Start the bearer-authenticated gateway on `:8080`** from the scaffolded cell directory:
-   ```bash
-   ./gateway/start-gateway.sh
-   ```
-3. **Optional LAN bench viewer for phone camera supervision & signed evidence pack** (trusted LAN only; human supervision is 0 PL/SIL and never replaces line-of-sight presence or a physical ISO 13850 E-stop):
-   ```bash
-   uvx --from "robot-gate>=0.5.1" robot-gate bench --open --lan
-   ```
-
-Both MCP servers automatically target `GRAFT_CELL_URL=http://127.0.0.1:8785` and `GRAFT_GATEWAY_URL=http://127.0.0.1:8080` when these local services are running. Open `open_workbench(tab="bench")` to monitor live cameras, servos, and local hardware devices.
+- Cell bridge (`:8785`, `GRAFT_CELL_URL`): `uvx --from "robot-gate>=0.5.3" robot-gate serve --host 127.0.0.1 --port 8785`
+- Optional OAK-D Lite depth (`:8787`, `GRAFT_DEPTH_URL`): `python sidecars/oakd-depth/oakd_depth.py`
+- Optional iPhone Pro LiDAR / Side Cam (`:8788`/`:8789`, `GRAFT_LIDAR_URL`, `graft.lidar_sensor/0.1`, `ios/GraftEyeKit`): `node scripts/lidar-sensor-bridge.mjs --host 0.0.0.0 --port 8788 --https-port 8789`
+- Strictly opt-in bearer gateway (`:8080`, `GRAFT_GATEWAY_URL`): `./gateway/start-gateway.sh`
+- Optional LAN bench viewer (`0 PL/SIL` observation only): `uvx --from "robot-gate>=0.5.3" robot-gate bench --open --lan`

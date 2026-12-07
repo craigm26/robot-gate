@@ -3,12 +3,12 @@
   "name": "graft-robotics",
   "displayName": "Graft Robotics",
   "version": "0.6.1",
-  "description": "Visual robot workbench and pre-flight collision checks for arms and benches. Preview every move safely in read-only mode before energizing motors.",
+  "description": "2D/3D robot workbench, zero-IK pre-flight checks, Watch Space, iPhone LiDAR sensing, Real-to-Sim handoff, and Ed25519-signed ROBOT.md cells starting in L0_OBSERVE.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Open the Graft Robotics Workbench and scan for connected arms or cameras",
+    "Open the Graft Robotics Workbench and scan for connected arms, cameras, iPhone LiDAR, or MuJoCo sim",
     "Set up a safe robot workspace for my arm (starts in read-only Observe mode)",
-    "Preview a safe move to the Ready pose and check for obstacle collisions"
+    "Look at the table, mark objects, and preview a safe move before touching hardware"
   ],
   "author": {
     "name": "Graft Robotics",
@@ -22,6 +22,7 @@
     "robot-md",
     "mcp-apps",
     "safety-gate",
-    "pre-flight"
+    "pre-flight",
+    "sim2real"
   ]
 }

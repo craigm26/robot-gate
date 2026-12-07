@@ -1,38 +1,23 @@
 ---
 name: robot-diagnose
-description: Run safe read-only diagnostics on connected robot arms, USB serial ports, cameras, local bridge health, signed manifests, and fault logs without moving motors.
+description: Run read-only L0_OBSERVE diagnostics on robot arms, USB serial ports, cameras, iPhone Pro LiDAR side bridge, STS3215 servo loads and joint headroom, local bridges, calibration, signed manifests, and fault logs without moving motors.
 ---
 
-# Robot Hardware & Cell Diagnostics
+# Robot Hardware & Cell Diagnostics (`L0_OBSERVE`)
 
-Use this skill to troubleshoot missing USB serial ports, camera feeds, `robot-gate` bridge errors, invalid `ROBOT.md` signatures, or active fault files while remaining strictly read-only.
+Troubleshoot serial ports, cameras, LiDAR, servo load/joint-stop blocks, bridges, signatures, calibration, or faults strictly read-only.
 
 ## Strict Diagnostic Invariant
 
-- Stay strictly in **`L0_OBSERVE`** (read-only Observe mode) throughout diagnostics.
-- **Never** send torque-enable packets, goal-position writes, or raw `ros2 topic pub` actuation commands while debugging.
+Stay in **`L0_OBSERVE`** throughout. Never send torque-enable packets, goal positions, raw Feetech/STS3215 writes, direct `DeviceLayer` writes, or `ros2 topic pub` actuation commands.
 
 ## Workflow
 
-1. **Snapshot Status & Open the Bench Tab**:
-   - Call `get_cell_status` and deep-link `open_workbench(tab="bench")` so the operator sees live local USB serial devices, V4L2 cameras, bridge/gateway reachability, and STS3215 telemetry visually.
-
-2. **Check Local / `SSH: robot` Hardware Nodes (Read-Only)**:
-   - Inspect `/dev/ttyACM*`, `/dev/ttyUSB*`, `/dev/serial/by-id/*`, and `/dev/video*` read-only.
-   - Verify group permissions (`id` -> `dialout`, `video`) and confirm no stale lock or conflicting process holds the serial port.
-
-3. **Check Local Bridge & Gateway Services**:
-   - Verify `GRAFT_CELL_URL` (`http://127.0.0.1:8785/v1/health`) and `GRAFT_GATEWAY_URL` (`http://127.0.0.1:8080/healthz`) read-only.
-   - If the bridge is offline and the operator wants to start it, provide the exact command with `uvx` fallback:
-     - `robot-gate serve --host 127.0.0.1 --port 8785` (or `uvx --from "robot-gate>=0.5.1" robot-gate serve --host 127.0.0.1 --port 8785`).
-     - For CLI diagnostics when `robot-gate` is not directly on `PATH`: `uvx --from "robot-gate>=0.5.1" robot-gate verify`.
-
-4. **Check Faults, Trust Tier & Signed Evidence**:
-   - Inspect `.robot-gate/trust_ladder.json`, `.robot-gate/fault.json` (if present), `.robot-gate/gate_receipt.json`, and the tail of `.robot-gate/audit_log.jsonl`.
-   - If `.robot-gate/fault.json` exists, call `software_hold` and instruct the operator to physically inspect the robot and hardwired ISO 13850 E-stop before clearing any fault.
-
-5. **Audit Tampered or Mismatched Manifests**:
-   - If `ROBOT.md`, `envelope.json`, `.robot-gate/gate_receipt.json`, or `.robot-gate/audit_log.jsonl` look inconsistent or tampered, delegate a full read-only audit to the `cell-auditor` subagent.
-
-6. **Report Actionable Findings**:
-   - Return a concise, plain-English root-cause checklist with exact safe next steps, and remind the operator that software diagnostics provide **0 PL/SIL** credit and never replace a physical **ISO 13850 E-stop**.
+1. **Snapshot Status & Open Bench:** Call `get_cell_status` and `open_workbench(tab="bench")` to inspect USB devices (`/dev/ttyACM*`, `/dev/ttyUSB*`), `cameras` (`wrist` `:8785`, `overhead` OAK-D `:8787`, `side` iPhone Pro LiDAR `:8788`/`:8789`), `iphoneParticipant` (`connected`, `hasLidar`, `fps`, `centerDepthMm`, `standMovedMm`, `standStable`), `servoTelemetry` (STS3215 `maxLoadPct`, per-servo `loadPct`/`followingErrorDeg`, `tempC`, `voltageV`, `contactResistanceDetected` - `0 PL/SIL`), `kinematics.jointHeadroom`, and passive `roboticsEcosystem`.
+2. **Check Local Hardware Nodes & Single-Bus-Owner Locks (Read-Only):** Inspect `/dev/ttyACM*`, `/dev/ttyUSB*`, `/dev/serial/by-id/*`, `/dev/video*`, and `dialout`/`video` group access. Confirm no competing script (LeRobot, Feetech, `mujoco-playground`) holds the serial port while `robot-gate` (`:8785`) owns the bus. Spot joints against physical stops (e.g. SO-ARM101 `wrist_flex <= +23.5 deg`).
+3. **Check Bridges & Optional Sensors (Read-Only):**
+   - Core bridge (`GRAFT_CELL_URL`, `http://127.0.0.1:8785/v1/health`) - start command: `robot-gate serve --host 127.0.0.1 --port 8785` (or `uvx --from "robot-gate>=0.5.3" robot-gate serve --host 127.0.0.1 --port 8785`).
+   - Optional OAK-D (`GRAFT_DEPTH_URL`, `:8787`), iPhone Pro LiDAR (`GRAFT_LIDAR_URL`, `:8788`/`:8789`, `graft.lidar_sensor/0.1`, check `standMovedMm` drift), and strictly opt-in gateway (`GRAFT_GATEWAY_URL`, `:8080/healthz`).
+   - Check `roboticsEcosystem` read-only (Google `robotics` plugin, MuJoCo Studio status, `.robot_calibration.json` staleness).
+4. **Check Faults, Signatures & Audit Chain:** Inspect `.robot-gate/trust_ladder.json`, `.robot-gate/fault.json`, `.robot-gate/gate_receipt.json`, `.robot-gate/sim_handoff.json`, and `.robot-gate/audit_log.jsonl`. If `.robot-gate/fault.json` exists, call `software_hold` immediately and require physical inspection before clearing. Delegate tampered/mismatched manifests to `cell-auditor` or run `uvx --from "robot-gate>=0.5.3" robot-gate verify`.
+5. **Report Root Causes:** Return a concise plain-English checklist with safe next commands and remind the operator that software diagnostics carry **0 PL/SIL** credit and never replace a hardwired **ISO 13850 E-stop**.
