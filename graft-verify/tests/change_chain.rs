@@ -32,6 +32,7 @@ fn full_opts(f: &Value) -> ChangeVerifyOptions {
         foreseen_bytes: Some(f["foreseen_yaml"].as_str().unwrap().as_bytes().to_vec()),
         foreseen_pubkeys,
         require_approver_keys: true,
+        require_pq: false,
     }
 }
 
@@ -108,6 +109,7 @@ fn valid_python_signed_chain_verifies_byte_for_byte_with_pem_and_jwk() {
         foreseen_bytes: None,
         foreseen_pubkeys: vec![],
         require_approver_keys: true,
+        require_pq: false,
     };
     let checked_jwk = verify_change_chain(records, &jwk_opts).unwrap();
     assert_eq!(checked_jwk.head_sha256, checked.head_sha256);

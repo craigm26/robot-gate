@@ -12,6 +12,11 @@
 //!      7 signer_file {doc, domain}           8 version {}
 //!      9 verify_change_record {record, ...} 10 verify_change_chain {records, ...}
 //!     11 verify_compliance_pack {...}       12 verify_pld_bundle {bundle, ...}
+//!     13 verify_doc_signature {doc, kid?, x, pqc_public_key?, require_pq?}
+//!
+//! Op 4 stays Ed25519-only for old callers. Op 13 applies the pqc-hybrid-v1 policy: a hybrid
+//! entry needs both halves; an Ed25519 entry is rejected when the key has an ML-DSA-65 half or
+//! `require_pq` is set. Ops 1, 9, 10, 11 and 12 accept `require_pq` too.
 
 use crate::*;
 use serde_json::{json, Value};
@@ -121,6 +126,7 @@ pub fn checked_change_record_to_json(c: &CheckedChangeRecord) -> Value {
         "approver_signature_present": c.approver_signature_present,
         "approver_signature_verified": c.approver_signature_verified,
         "decision": c.decision.as_ref().map(approver_decision_to_json),
+        "signature_profile": c.signature_profile,
     })
 }
 
@@ -164,6 +170,7 @@ pub fn checked_change_chain_to_json(c: &CheckedChangeChain) -> Value {
         "foreseen_file_signature_valid": c.foreseen_file_signature_valid,
         "approver_decisions": c.approver_decisions.iter().map(approver_decision_to_json).collect::<Vec<_>>(),
         "records": c.records.iter().map(checked_change_record_to_json).collect::<Vec<_>>(),
+        "signature_profile": c.signature_profile,
         "statement": CHANGE_VERIFICATION_STATEMENT,
     })
 }
@@ -218,6 +225,9 @@ fn parse_change_options(req: &Value) -> Result<ChangeVerifyOptions, String> {
     if let Some(b) = req.get("require_approver_keys").and_then(Value::as_bool) {
         opts.require_approver_keys = b;
     }
+    if let Some(b) = req.get("require_pq").and_then(Value::as_bool) {
+        opts.require_pq = b;
+    }
     Ok(opts)
 }
 
@@ -225,10 +235,11 @@ pub fn dispatch(op: u32, req: &Value) -> Value {
     let null = Value::Null;
     let f = |k: &str| req.get(k).unwrap_or(&null);
     match op {
-        1 => match check_passport(f("passport"), f("jwk")) {
+        1 => match check_passport_opts(f("passport"), f("jwk"), f("require_pq").as_bool().unwrap_or(false)) {
             Ok(c) => json!({"ok": true, "value": {
                 "passport_sha256": c.passport_sha256, "kid": c.kid, "sequence_number": c.sequence_number,
-                "supersedes_passport_sha256": c.supersedes_passport_sha256, "chain_root_sha256": c.chain_root_sha256}}),
+                "supersedes_passport_sha256": c.supersedes_passport_sha256, "chain_root_sha256": c.chain_root_sha256,
+                "profile": c.profile, "pq_kid": c.pq_kid}}),
             Err(errors) => json!({"ok": false, "errors": errors}),
         },
         2 => canonicalize(f("value")).map_or_else(err, |c| json!({"ok": true, "canonical": c})),
@@ -262,10 +273,12 @@ pub fn dispatch(op: u32, req: &Value) -> Value {
         },
         7 => match parse_signer_file(f("doc"), f("domain").as_str().unwrap_or("")) {
             Ok(keys) => json!({"ok": true, "keys": keys.iter().map(|k| json!({
-                "thumb": k.thumb, "x": k.x, "iat": k.iat, "exp": k.exp, "revoked_at": k.revoked_at})).collect::<Vec<_>>()}),
+                "thumb": k.thumb, "x": k.x, "iat": k.iat, "exp": k.exp, "revoked_at": k.revoked_at,
+                "pq_kid": k.pq_kid(), "profile": k.profile})).collect::<Vec<_>>()}),
             Err(e) => err(e),
         },
-        8 => json!({"ok": true, "version": env!("CARGO_PKG_VERSION")}),
+        8 => json!({"ok": true, "version": env!("CARGO_PKG_VERSION"), "profiles": [crate::pq::PROFILE_HYBRID, crate::pq::PROFILE_ED25519]}),
+        13 => verify_doc_signature(req),
         9 => {
             let opts = match parse_change_options(req) {
                 Ok(o) => o,
@@ -333,6 +346,7 @@ pub fn checked_compliance_pack_to_json(c: &CheckedCompliancePack) -> Value {
         "passport_verified": c.passport_verified,
         "passport_sha256": c.passport_sha256,
         "passport_signed": c.passport_signed,
+        "passport_profile": c.passport_profile,
         "change_chain": c.change_chain.as_ref().map(checked_change_chain_to_json),
         "change_state_files_verified": c.change_state_files_verified,
         "hardware_safety_boundary": c.hardware_safety_boundary.as_ref().map(|h| json!({
@@ -469,6 +483,7 @@ fn dispatch_compliance_pack(req: &Value) -> Value {
         approver_pubkeys: ch_opts.approver_pubkeys,
         foreseen_pubkeys: ch_opts.foreseen_pubkeys,
         require_approver_keys: ch_opts.require_approver_keys,
+        require_pq: ch_opts.require_pq,
     };
     match verify_compliance_pack(&input, &opts) {
         Ok(c) => checked_compliance_pack_to_json(&c),
@@ -539,6 +554,9 @@ fn dispatch_pld_bundle(req: &Value) -> Value {
         if let Some(b) = req.get("require_witness_match").and_then(Value::as_bool) {
             opts.require_witness_match = b;
         }
+        if let Some(b) = req.get("require_pq").and_then(Value::as_bool) {
+            opts.require_pq = b;
+        }
     }
 
     match verify_pld_bundle(bundle_val, &opts) {
@@ -548,4 +566,54 @@ fn dispatch_pld_bundle(req: &Value) -> Value {
             json!({"ok": false, "bundle_valid": false, "error": first, "errors": errors})
         }
     }
+}
+
+
+/// Op 13: verify a `{alg, kid, sig}` signature-list entry on a whole JSON document (passport,
+/// Envelope 0.2) with the pqc-hybrid-v1 policy. Every entry by the key must verify.
+fn verify_doc_signature(req: &Value) -> Value {
+    let null = Value::Null;
+    let f = |k: &str| req.get(k).unwrap_or(&null);
+    let x = f("x").as_str().unwrap_or("");
+    let Some(o) = f("doc").as_object() else { return err("doc must be a JSON object") };
+    let kid = f("kid").as_str().map(str::to_string).unwrap_or_else(|| thumbprint(x));
+    if kid != thumbprint(x) {
+        return json!({"ok": false, "kid": kid, "error": "kid does not match the RFC 7638 thumbprint of x"});
+    }
+    let ml = match f("pqc_public_key").as_str() {
+        None => None,
+        Some(s) => match crate::pq::ml_pub_from_json(&json!({"pqc_public_key": s})) {
+            Ok(m) => m,
+            Err(e) => return json!({"ok": false, "kid": kid, "error": e}),
+        },
+    };
+    let key = crate::pq::key_string(x, ml.as_deref());
+    let require_pq = f("require_pq").as_bool().unwrap_or(false);
+    let entries: Vec<&Value> = o
+        .get("signature")
+        .and_then(Value::as_array)
+        .map(|s| s.iter().filter(|e| e.get("kid").and_then(Value::as_str) == Some(kid.as_str())).collect())
+        .unwrap_or_default();
+    if entries.is_empty() {
+        return json!({"ok": false, "kid": kid, "error": format!("no signature by key {kid}")});
+    }
+    let body: serde_json::Map<String, Value> =
+        o.iter().filter(|(k, _)| k.as_str() != "signature").map(|(k, v)| (k.clone(), v.clone())).collect();
+    let canon = match canonicalize(&Value::Object(body)) {
+        Ok(c) => c,
+        Err(e) => return err(e),
+    };
+    let mut profile = crate::pq::PROFILE_HYBRID;
+    for e in entries {
+        let Some(sig) = e.get("sig").and_then(Value::as_str) else {
+            return json!({"ok": false, "kid": kid, "error": "signature entry has no sig"});
+        };
+        let alg = e.get("alg").and_then(Value::as_str);
+        let pq_kid = e.get("pq_kid").and_then(Value::as_str);
+        match crate::pq::verify_sig(&key, sig, alg, pq_kid, canon.as_bytes(), require_pq) {
+            Ok(p) => profile = crate::pq::weaker(profile, p),
+            Err(e) => return json!({"ok": false, "kid": kid, "error": e}),
+        }
+    }
+    json!({"ok": true, "kid": kid, "profile": profile})
 }

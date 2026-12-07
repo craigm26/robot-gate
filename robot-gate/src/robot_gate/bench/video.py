@@ -593,7 +593,7 @@ def card(f: Fonts, size: tuple[int, int], kind: str, meta: dict[str, Any]) -> An
         y += 30 * s
         for line in _wrap(
             d,
-            f"{meta['files']} files and {meta['cameras']} camera recordings, each with its SHA-256, signed with Ed25519.",
+            f"{meta['files']} files and {meta['cameras']} camera recordings, each with its SHA-256, signed with ML-DSA-65 and Ed25519.",
             f.get(int(36 * s), 600),
             W * 0.84,
         ):

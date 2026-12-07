@@ -85,7 +85,7 @@ function inspectRobotMd(filePath) {
     const idMatch =
       content.slice(0, 2048).match(/^\s*(?:robot_id|cell_id)\s*:\s*["']?([^"'\r\n]+)["']?/m) ||
       content.slice(0, 600).match(/^\s*name\s*:\s*["']?([^"'\r\n]+)["']?/m);
-    const signed = /<!--\s*ROBOT-MD-SIG\s+(?:v=\d+\s+)?kid=[^\s]+\s+sig=[^\s]+\s*-->/.test(content);
+    const signed = /<!--\s*ROBOT-MD-SIG\s+(?:v=\d+\s+)?kid=[^\s]+\s+(?:pq_kid=[0-9a-f]{8}\s+)?sig=[^\s]+\s*-->/.test(content);
     return { present: true, id: idMatch ? idMatch[1].trim() : null, signed };
   } catch {
     return { present: false, id: null, signed: false };

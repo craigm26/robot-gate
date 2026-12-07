@@ -1,5 +1,44 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- **Every signature robot-gate writes is now `pqc-hybrid-v1`: ML-DSA-65 (FIPS 204, pure mode,
+  empty context) and Ed25519 over the same bytes; both must verify.** Existing slots keep their
+  signing input; the alg becomes `pqc-hybrid-v1`, the value becomes
+  `pqc-hybrid-v1.<ed25519 b64url>.<ml_dsa b64url>`, and `pq_kid` (first 8 hex of SHA-256 of the
+  raw ML-DSA-65 public key) sits next to `kid`. Covers ROBOT.md footers, gate receipts, envelopes,
+  passports (and signer-file `domain_proof`), change records and approver signatures, foreseen
+  footers, hazard advisories, interop proposals and causal receipts, PLD evidence, bench records
+  and the compliance pack. Envelope 0.2 documents carry the two halves as bounded-embodiment's own
+  `Ed25519` + `ML-DSA-65` entries, because the 0.2 schema allows only `{alg, kid, sig}`.
+- **ROBOT.md footer is robot-md's v=3, byte for byte.** `robot-gate sign` writes
+  `<!-- ROBOT-MD-SIG v=3 kid=<kid> pq_kid=<8 hex> sig=pqc-hybrid-v1.<ed>.<ml> -->` over
+  `robot-md/manifest-signature/v2\n` + the body (content up to the newline before the footer),
+  the same footer and pre-image as `robot-md sign-manifest` and robot-md-gateway's verifier. v=3
+  verifies as hybrid; v=2 (Ed25519 only, same pre-image) and the older unversioned robot-gate
+  footer (Ed25519 over the bare body) verify as classical signature only, and are rejected from a
+  key with an ML-DSA-65 half or under `--require-pq`. robot-md-gateway refuses the unversioned
+  footer, so re-sign old cells.
+- **Key files.** New keys are `.robot-gate/keys/robot_gate.key.json` / `robot_gate.pub.json`:
+  `{"ed25519": {"pub", "sec"}, "ml_dsa": {"pub", "seed"}, "pq_kid"}` (robot-md's `ml_dsa.sec`
+  is also read; signing with it needs `dilithium-py`). Legacy `.pem` keys still verify; signing with
+  a PEM-only key stops with a pointer to `robot-gate keys upgrade`.
+- **Verification policy (no downgrade).** Hybrid: both halves must verify. Ed25519-only records
+  still verify and are reported as profile `ed25519`, "classical signature only". `--require-pq`
+  (verify, change, bench, evidence, interop verify-chain, passport verify / verify-chain,
+  compliance-pack) rejects them. An Ed25519-only signature from a key that has an ML-DSA-65 half
+  is rejected.
+- `cryptography>=50` (OpenSSL ML-DSA-65). Hashes stay SHA-256.
+
+### Added
+
+- `robot-gate keys new | upgrade | show`. `upgrade` keeps the Ed25519 half (same `kid`) and adds
+  an ML-DSA-65 half.
+- Cross-implementation vectors in `graft-verify/tests/data/pq/` (Python-signed and JS-signed),
+  checked by the Python, Rust and JS test suites.
+
 ## [0.5.1] - 2026-12-01
 
 ### Added

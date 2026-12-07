@@ -616,7 +616,7 @@ def _scaffold_robot_cell(
     include_gateway: bool = True,
     overwrite: bool = False,
 ) -> dict[str, Any]:
-    """Create a complete Ed25519-signed robot cell starting at L0_OBSERVE (0 PL/SIL credit)."""
+    """Create a complete signed robot cell (ML-DSA-65 + Ed25519) starting at L0_OBSERVE (0 PL/SIL credit)."""
     raw_robot_name = str(robot_name or "").strip()
     if not raw_robot_name:
         raise ValueError("robot_name must be a non-empty string")
@@ -691,12 +691,12 @@ def _scaffold_robot_cell(
 
     root.mkdir(parents=True, exist_ok=True)
 
-    # 1. Generate cell Ed25519 keypair (cell.key mode 0600, never returned in output)
+    # 1. Generate the cell's pqc-hybrid-v1 key (Ed25519 + ML-DSA-65; cell.key mode 0600, never returned)
     generate_ed25519_keypair(priv_path, pub_path)
     priv_path.chmod(0o600)
     signing_kid = f"cell-{safe_robot_id}-1"
 
-    # 2. Write and Ed25519-sign ROBOT.md v1.1
+    # 2. Write and sign ROBOT.md v1.1 (pqc-hybrid-v1)
     ee_persona = "benchtop" if preset_key == "so-arm101" else "ros2"
     ee_dict = build_end_effector_dict("parallel_2f", persona=ee_persona)
     ee_dict["max_payload_kg"] = round(payload_kg, 4)
@@ -754,7 +754,7 @@ def _scaffold_robot_cell(
     manifest = load_manifest(manifest_path)
     emb = manifest.get_embodiment(embodiment_key)
 
-    # 3. Write and Ed25519-sign Envelope 0.2 envelope.json matching ROBOT.md
+    # 3. Write and sign Envelope 0.2 envelope.json matching ROBOT.md
     env_doc = build_envelope_doc(
         machine_id=emb.name,
         workspace_min=emb.workspace.bmin,
@@ -773,7 +773,7 @@ def _scaffold_robot_cell(
     if not env_sig_ok:
         raise RuntimeError(f"Scaffolded envelope.json signature check failed: {env_sig_note}")
 
-    # 4. Write gate.yaml pointing to ROBOT.md, envelope.json, and cell Ed25519 keys
+    # 4. Write gate.yaml pointing to ROBOT.md, envelope.json, and the cell's hybrid key files
     cfg = GateConfig(
         manifest_path="ROBOT.md",
         envelope_path="envelope.json",
@@ -797,7 +797,7 @@ def _scaffold_robot_cell(
     # Save initial offline hardware baseline so robot_run_gate_check(sim_only=True) works right away
     StaticBaselineProvider().read_snapshot(emb).save(hardware_profile_path)
 
-    # 5. Write and Ed25519-sign foreseen_changes.yaml using foreseen.template + foreseen.sign
+    # 5. Write and sign foreseen_changes.yaml using foreseen.template + foreseen.sign
     cell_state = _capture_change_state(root, cfg)
     raw_foreseen = _foreseen.template(cell_state)
     head_lines = [ln for ln in raw_foreseen.splitlines() if ln.startswith("#")]
@@ -910,7 +910,7 @@ def _scaffold_robot_cell(
         "supporting_files": [p.relative_to(root).as_posix() for p in extra_paths],
         "file_hashes_sha256": file_hashes,
         "signatures": {
-            "ROBOT.md": {"valid": bool(md_sig.valid), "kid": md_sig.kid},
+            "ROBOT.md": {"valid": bool(md_sig.valid), "kid": md_sig.kid, "profile": md_sig.profile},
             "envelope.json": {"valid": bool(env_sig_ok), "kid": env_kid},
             "foreseen_changes.yaml": {
                 "valid": bool(foreseen_check.usable),
@@ -944,7 +944,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "robot_scaffold_cell",
         "description": (
             "Scaffold a new robot cell starting strictly at L0_OBSERVE (0 PL/SIL credit): "
-            "generates an Ed25519 cell keypair (.robot-gate/keys/cell.key mode 0600 + cell.pub, "
+            "generates a cell signing key, ML-DSA-65 + Ed25519 (.robot-gate/keys/cell.key mode 0600 + cell.pub, "
             "never returning private key material), writes and signs ROBOT.md v1.1, Envelope 0.2 "
             "envelope.json, gate.yaml, foreseen_changes.yaml, hardware_safety_boundary.json, and "
             "optional loopback gateway/bearers.yaml + gateway/start-gateway.sh."
@@ -1302,14 +1302,22 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "public_key_path": {
                     "type": "string",
                     "description": (
-                        "Optional path to Ed25519 public verification key (PEM, JWK JSON, or keyring JSON). "
-                        "Defaults to workspace's configured public key when present."
+                        "Optional path to the public verification key (pqc-hybrid-v1 key file JSON, Ed25519 PEM, "
+                        "JWK JSON, or keyring JSON). Defaults to workspace's configured public key when present."
                     ),
                 },
                 "require_signature": {
                     "type": "boolean",
                     "default": True,
-                    "description": "Require valid Ed25519 signature verification (default: true, fail-closed).",
+                    "description": "Require a valid signature (default: true, fail-closed).",
+                },
+                "require_pq": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Reject Ed25519-only (classical signature only) passports; accept only pqc-hybrid-v1 "
+                        "(ML-DSA-65 + Ed25519, both must verify)."
+                    ),
                 },
             },
             "additionalProperties": False,
@@ -1515,7 +1523,7 @@ PROMPT_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "setup-robot-cell",
         "description": (
-            "Scaffold a new robot cell with Ed25519-signed ROBOT.md v1.1, Envelope 0.2 "
+            "Scaffold a new robot cell with signed ROBOT.md v1.1 (ML-DSA-65 + Ed25519), Envelope 0.2 "
             "envelope.json, gate.yaml, foreseen_changes.yaml, hardware_safety_boundary.json, "
             "and loopback gateway config starting at L0_OBSERVE (0 PL/SIL credit)."
         ),
@@ -1536,7 +1544,7 @@ PROMPT_DEFINITIONS: list[dict[str, Any]] = [
         "name": "author-robot-md",
         "description": (
             "Author or update ROBOT.md v1.1 workspace bounds, keep-out boxes, velocity/payload "
-            "limits, L0_OBSERVE posture, and Ed25519 re-signing workflow."
+            "limits, L0_OBSERVE posture, and re-signing workflow."
         ),
         "arguments": [
             {
@@ -1586,7 +1594,7 @@ def _render_prompt(name: str, arguments: dict[str, Any]) -> dict[str, Any] | Non
             "`max_speed_mps=0.25`, `max_payload_kg=0.5`, and `include_gateway=True`.\n"
             "2. Confirm that `ROBOT.md`, `envelope.json`, `gate.yaml`, `foreseen_changes.yaml`, "
             "`hardware_safety_boundary.json`, `gateway/bearers.yaml`, and `gateway/start-gateway.sh` were created "
-            "and that Ed25519 signatures verified cleanly with zero private key material printed.\n"
+            "and that signatures (ML-DSA-65 + Ed25519) verified cleanly with zero private key material printed.\n"
             "3. Remind the integrator to fill in `hardware_safety_boundary.json` with their hardwired "
             "ISO 13850 emergency stop circuit ID, ISO 13849-1 safety relays or safety PLC, and formal "
             "ISO 12100 risk assessment reference. Graft Robotics software claims 0 PL and 0 SIL credit "
@@ -1982,6 +1990,7 @@ class RobotGateMCPServer:
                         else []
                     ),
                     self.root / ".robot-gate" / "keys" / "cell.pub",
+                    self.root / ".robot-gate" / "keys" / "robot_gate.pub.json",
                     self.root / ".robot-gate" / "keys" / "robot_gate.pub.pem",
                     self.root / ".robot-gate" / "keys" / "ed25519_public.pem",
                 ]
@@ -2050,12 +2059,13 @@ class RobotGateMCPServer:
                         "valid": False,
                         "mode": "chain",
                         "target_path": str(target_path),
-                        "errors": ["No Ed25519 public verification key found or supplied (pass public_key_path)"],
+                        "errors": ["No public verification key found or supplied (pass public_key_path)"],
                     }
                 ver_res = verify_passport_lineage(
                     passports_list,
                     key_path if key_path is not None else {},
                     require_signatures=require_sig,
+                    require_pq=bool(args.get("require_pq", False)),
                 )
                 return {
                     **base_boundary,
@@ -2076,7 +2086,9 @@ class RobotGateMCPServer:
                     "target_path": str(target_path),
                     "errors": ["Passport file must contain a JSON object"],
                 }
-            ver_res = verify_cell_passport(doc, key_path, require_signature=require_sig)
+            ver_res = verify_cell_passport(
+                doc, key_path, require_signature=require_sig, require_pq=bool(args.get("require_pq", False))
+            )
             return {
                 **base_boundary,
                 "ok": bool(ver_res.get("valid")),

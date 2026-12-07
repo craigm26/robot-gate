@@ -125,7 +125,7 @@ function checkProtectedManifestEdit(args) {
   for (const rawPath of extractEditedFilePaths(args)) {
     const base = path.posix.basename(rawPath.replace(/\\/g, "/"));
     if (PROTECTED_MANIFESTS.has(base.toLowerCase())) {
-      return `Confirm direct edit to ${base} (${rawPath}). Direct edits invalidate its Ed25519 signature and lock out motion until re-signed via open_workbench(tab="bounds") or robot-gate sign (0 PL/SIL; physical ISO 13850 E-stop required).`;
+      return `Confirm direct edit to ${base} (${rawPath}). Direct edits invalidate its signature (ML-DSA-65 + Ed25519) and lock out motion until re-signed via open_workbench(tab="bounds") or robot-gate sign (0 PL/SIL; physical ISO 13850 E-stop required).`;
     }
   }
   return null;
@@ -166,7 +166,7 @@ function checkRunCommandViolation(cmd) {
     if (rule.re.test(cmd)) return rule.reason;
   }
   if (MODIFIES_ROBOT_MD_RE.test(cmd) && !INCLUDES_RESIGN_RE.test(cmd)) {
-    return 'Paused: editing ROBOT.md directly without re-signing breaks its Ed25519 signature. Update via open_workbench(tab="bounds") or run `robot-gate sign` immediately after.';
+    return 'Paused: editing ROBOT.md directly without re-signing breaks its signature (ML-DSA-65 + Ed25519). Update via open_workbench(tab="bounds") or run `robot-gate sign` immediately after.';
   }
   return null;
 }

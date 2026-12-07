@@ -1,10 +1,20 @@
-"""ROBOT.md manifest parsing, workspace/exclusion geometry, and Ed25519 provenance signing.
+"""ROBOT.md manifest parsing, workspace/exclusion geometry, and provenance signing.
 
-Signature footer format matches `robot_md_gateway.manifest_provenance`:
+The signature footer is the one robot-md (`robot_md.manifest_sig`) writes and robot-md-gateway
+(`robot_md_gateway.manifest_provenance`) verifies, byte for byte:
 
-    <!-- ROBOT-MD-SIG kid=<kid> sig=<base64> -->
+    <!-- ROBOT-MD-SIG v=3 kid=<kid> pq_kid=<8 hex> sig=pqc-hybrid-v1.<ed25519>.<ml_dsa> -->
+    <!-- ROBOT-MD-SIG v=2 kid=<kid> sig=<base64> -->
 
-The signed bytes are everything before the newline immediately preceding the footer.
+v=3 is pqc-hybrid-v1: Ed25519 and ML-DSA-65 (FIPS 204) over the same bytes, both base64url
+without padding; both must verify. v=2 is Ed25519 only (classical signature only); it is
+rejected when the signer's key has an ML-DSA-65 half (no downgrade) or `require_pq` is set.
+Both sign ``MANIFEST_SIG_CONTEXT`` + the body, where the body is the file content up to (not
+including) the newline immediately before the footer. robot-gate always writes v=3.
+
+The older unversioned footer (``ROBOT-MD-SIG kid=.. sig=..``, Ed25519 over the bare body, which
+robot-gate wrote before) still verifies here as legacy, classical signature only, under the same
+no-downgrade and `require_pq` rules. robot-md-gateway refuses it; re-sign to v=3.
 """
 
 from __future__ import annotations
@@ -17,14 +27,8 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-    Ed25519PrivateKey,
-    Ed25519PublicKey,
-)
 
-from . import SAFETY_BOUNDARY_STATEMENT
+from . import SAFETY_BOUNDARY_STATEMENT, pqsig
 from .bounded_bridge import (
     box_signed_distance_inside,
     build_envelope_doc,
@@ -32,10 +36,25 @@ from .bounded_bridge import (
 )
 from .mechanics import EndEffectorConfig, parse_end_effectors_block
 
-MANIFEST_SIG_V2_CONTEXT = b"robot-md/manifest-signature/v2\n"
+#: Domain-separation prefix of the manifest signature pre-image (v=2 and v=3). Must match
+#: robot_md.manifest_sig.MANIFEST_SIG_CONTEXT and robot_md_gateway's byte for byte.
+MANIFEST_SIG_CONTEXT = b"robot-md/manifest-signature/v2\n"
+MANIFEST_SIG_V2_CONTEXT = MANIFEST_SIG_CONTEXT
+MANIFEST_SIG_VERSION_HYBRID = "3"
+MANIFEST_SIG_VERSION_CLASSICAL = "2"
+
+# Must match robot_md.manifest_sig._SIG_RE / robot_md_gateway.manifest_provenance._SIG_RE byte for
+# byte. The optional ``v=`` group also matches the legacy unversioned footer.
 SIG_RE = re.compile(
-    r"\n<!--\s*ROBOT-MD-SIG\s+(?:v=(?P<v>\d+)\s+)?kid=(?P<kid>\S+)\s+sig=(?P<sig>[A-Za-z0-9+/=_-]+)\s*-->\s*\Z"
+    r"\n<!--\s*ROBOT-MD-SIG\s+(?:v=(?P<v>\d+)\s+)?kid=(?P<kid>\S+)"
+    r"(?:\s+pq_kid=(?P<pq_kid>[0-9a-f]{8}))?"
+    r"\s+sig=(?P<sig>[A-Za-z0-9+/=._-]+)\s*-->\s*\Z",
 )
+
+
+def manifest_preimage(body: str) -> bytes:
+    """The exact bytes a v=2 or v=3 footer signs: ``MANIFEST_SIG_CONTEXT`` + the body."""
+    return MANIFEST_SIG_CONTEXT + body.encode("utf-8")
 _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", re.S)
 
 
@@ -183,7 +202,10 @@ class SignatureCheckResult:
     valid: bool
     kid: str | None
     reason: str
-    verified_via: str = "robot_gate.ed25519"
+    verified_via: str = "robot_gate.pqsig"
+    profile: str | None = None
+    #: "3", "2", or "legacy" (unversioned footer) when a footer was found.
+    footer_version: str | None = None
 
 
 def _strip_sig_footer(text: str) -> tuple[str, str | None, str | None]:
@@ -373,40 +395,91 @@ def load_manifest(path: Path) -> RobotManifest:
     )
 
 
-def generate_ed25519_keypair(private_key_path: Path, public_key_path: Path) -> tuple[bytes, bytes]:
-    priv = Ed25519PrivateKey.generate()
-    pub = priv.public_key()
-    priv_pem = priv.private_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.PKCS8,
-        encryption_algorithm=serialization.NoEncryption(),
-    )
-    pub_pem = pub.public_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo,
-    )
-    private_key_path.parent.mkdir(parents=True, exist_ok=True)
-    public_key_path.parent.mkdir(parents=True, exist_ok=True)
-    private_key_path.write_bytes(priv_pem)
-    private_key_path.chmod(0o600)
-    public_key_path.write_bytes(pub_pem)
-    return priv_pem, pub_pem
+def generate_signing_keypair(private_key_path: Path, public_key_path: Path) -> tuple[bytes, bytes]:
+    """Mint a pqc-hybrid-v1 key (Ed25519 + ML-DSA-65) and write the JSON key files.
+
+    Returns the (private, public) file bytes. The private file is mode 0600.
+    """
+    pqsig.generate_keypair_files(private_key_path, public_key_path)
+    return private_key_path.read_bytes(), public_key_path.read_bytes()
+
+
+# Kept for callers of the old name: it now mints a hybrid key too.
+generate_ed25519_keypair = generate_signing_keypair
 
 
 def sign_manifest(manifest_path: Path, private_key_path: Path, kid: str) -> str:
-    """Sign a ROBOT.md in-place using the canonical ROBOT-MD-SIG footer format."""
+    """Sign a ROBOT.md in place with a v=3 (pqc-hybrid-v1) footer, exactly as `robot-md
+    sign-manifest` does. Returns the signature value."""
     raw = manifest_path.read_text(encoding="utf-8")
     body, _, _ = _strip_sig_footer(raw)
-    # Canonicalize body so trailing newline sits immediately before footer comment
     body = body.rstrip("\n")
-    priv = serialization.load_pem_private_key(private_key_path.read_bytes(), password=None)
-    if not isinstance(priv, Ed25519PrivateKey):
-        raise ValueError("Private key must be Ed25519")
-    sig_bytes = priv.sign(body.encode("utf-8"))
-    sig_b64 = base64.b64encode(sig_bytes).decode("ascii")
-    signed_text = f"{body}\n<!-- ROBOT-MD-SIG kid={kid} sig={sig_b64} -->\n"
+    key = pqsig.load_signing_key(private_key_path)
+    sig_value = key.sign(manifest_preimage(body))
+    signed_text = f"{body}\n<!-- ROBOT-MD-SIG v=3 kid={kid} pq_kid={key.pq_kid} sig={sig_value} -->\n"
     manifest_path.write_text(signed_text, encoding="utf-8")
-    return sig_b64
+    return sig_value
+
+
+def verify_manifest_text(
+    text: str,
+    pub: pqsig.PublicKeys,
+    *,
+    expected_kid: str | None = None,
+    require_pq: bool = False,
+) -> SignatureCheckResult:
+    """Verify a ROBOT.md footer (v=3, v=2 or legacy unversioned) against ``pub``.
+
+    v=3: both halves over ``MANIFEST_SIG_CONTEXT`` + body, ``pq_kid`` must match the key.
+    v=2 and legacy: Ed25519 only (profile "ed25519", classical signature only); rejected when the
+    key has an ML-DSA-65 half or ``require_pq`` is set.
+    """
+    match = SIG_RE.search(text)
+    if match is None:
+        return SignatureCheckResult(valid=False, kid=None, reason="no ROBOT-MD-SIG footer (signature absent)")
+    kid = match.group("kid")
+    version = match.group("v")
+    fv = version if version is not None else "legacy"
+
+    def fail(reason: str, profile: str | None = None) -> SignatureCheckResult:
+        return SignatureCheckResult(valid=False, kid=kid, reason=reason, profile=profile, footer_version=fv)
+
+    if expected_kid is not None and kid != expected_kid:
+        return fail(f"signing kid '{kid}' does not match expected '{expected_kid}'")
+    sig = match.group("sig").strip()
+    pq_kid = match.group("pq_kid")
+    body = text[: match.start()]
+    if version == MANIFEST_SIG_VERSION_HYBRID:
+        if pq_kid is None:
+            return fail("v=3 footer carries no pq_kid")
+        res = pqsig.verify(pub, manifest_preimage(body), sig, alg=pqsig.PROFILE_HYBRID,
+                           require_pq=require_pq, pq_kid=pq_kid)
+    elif version == MANIFEST_SIG_VERSION_CLASSICAL:
+        if pq_kid is not None or pqsig.is_hybrid_value(sig):
+            return fail("v=2 footer carries a hybrid signature")
+        res = pqsig.verify(pub, manifest_preimage(body), sig, alg="ed25519", require_pq=require_pq)
+    elif version is None:
+        if pq_kid is not None or pqsig.is_hybrid_value(sig):
+            return fail("unversioned footer carries a hybrid signature; re-sign (robot-gate sign writes v=3)")
+        # Legacy robot-gate footer: Ed25519 over the bare body (with or without the newline
+        # before the footer).
+        res = pqsig.verify_any(
+            pub,
+            [body.encode("utf-8"), text[: match.start() + 1].encode("utf-8")],
+            sig,
+            alg="ed25519",
+            require_pq=require_pq,
+        )
+        if res.ok:
+            return SignatureCheckResult(
+                valid=True, kid=kid, profile=res.profile, footer_version=fv,
+                reason=f"{res.reason}; legacy unversioned footer (robot-md-gateway refuses it; re-sign to v=3)",
+            )
+    else:
+        return fail(f"unknown ROBOT-MD-SIG footer version v={version}")
+    if res.ok:
+        return SignatureCheckResult(valid=True, kid=kid, reason=res.reason, profile=res.profile, footer_version=fv)
+    return fail(res.reason, res.profile)
 
 
 def verify_manifest_signature(
@@ -414,103 +487,26 @@ def verify_manifest_signature(
     public_key_path: Path | None = None,
     *,
     expected_kid: str | None = None,
+    require_pq: bool = False,
 ) -> SignatureCheckResult:
-    """Verify ROBOT.md signature; delegates to robot_md_gateway when installed."""
+    """Verify the ROBOT.md footer at ``manifest_path`` with the key at ``public_key_path``.
+
+    See `verify_manifest_text` for the v=3 / v=2 / legacy rules (no downgrade).
+    """
     if public_key_path is None or not public_key_path.exists():
         return SignatureCheckResult(
             valid=False,
             kid=None,
             reason=f"public key not found: {public_key_path}",
         )
-    pub_pem = public_key_path.read_bytes()
-
-    # Prefer robot-md-gateway's official verifier when installed
-    gw_failure: SignatureCheckResult | None = None
-    try:
-        from robot_md_gateway.manifest_provenance import verify_manifest as gw_verify
-
-        class _StaticResolver:
-            def resolve_public_key_pem(self, kid: str) -> bytes | None:
-                if expected_kid is not None and kid != expected_kid:
-                    return None
-                return pub_pem
-
-        res = gw_verify(manifest_path, resolver=_StaticResolver())
-        if res.accepted:
-            return SignatureCheckResult(
-                valid=True,
-                kid=res.kid,
-                reason=res.reason,
-                verified_via="robot_md_gateway.manifest_provenance",
-            )
-        gw_failure = SignatureCheckResult(
-            valid=False,
-            kid=res.kid,
-            reason=res.reason,
-            verified_via="robot_md_gateway.manifest_provenance",
-        )
-    except ImportError:
-        pass
-
+    pub, problem = pqsig.try_load_public_keys(public_key_path)
+    if pub is None:
+        return SignatureCheckResult(valid=False, kid=None, reason=problem or "public key unreadable")
     try:
         text = manifest_path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         return SignatureCheckResult(valid=False, kid=None, reason=f"manifest unreadable: {exc}")
-
-    match = SIG_RE.search(text)
-    if match is None:
-        if gw_failure is not None:
-            return gw_failure
-        return SignatureCheckResult(
-            valid=False, kid=None, reason="no ROBOT-MD-SIG footer (signature absent)"
-        )
-    kid = match.group("kid")
-    if expected_kid is not None and kid != expected_kid:
-        return SignatureCheckResult(
-            valid=False,
-            kid=kid,
-            reason=f"signing kid '{kid}' does not match expected '{expected_kid}'",
-        )
-    raw_sig = match.group("sig").strip()
-    try:
-        if "-" in raw_sig or "_" in raw_sig:
-            pad = "=" * (-len(raw_sig) % 4)
-            sig = base64.urlsafe_b64decode(raw_sig + pad)
-        else:
-            pad = "=" * (-len(raw_sig) % 4)
-            sig = base64.b64decode(raw_sig + pad)
-    except Exception:
-        return SignatureCheckResult(valid=False, kid=kid, reason="signature base64 malformed")
-    pub = serialization.load_pem_public_key(pub_pem)
-    if not isinstance(pub, Ed25519PublicKey):
-        return SignatureCheckResult(valid=False, kid=kid, reason="public key is not Ed25519")
-
-    sig_version = match.group("v") or "1"
-    body_without_nl = text[: match.start()].encode("utf-8")
-    if sig_version == "2":
-        # Domain-separated v=2 manifest signature (matches robot-md-gateway manifest_provenance.py)
-        candidates: tuple[bytes, ...] = (MANIFEST_SIG_V2_CONTEXT + body_without_nl,)
-    elif sig_version == "1":
-        # Legacy v=1: verify against canonical body (without the single newline immediately before
-        # the footer) as well as the body including that single newline (used by JS cell-scaffolder).
-        body_with_nl = text[: match.start() + 1].encode("utf-8")
-        candidates = (body_without_nl, body_with_nl)
-    else:
-        return SignatureCheckResult(
-            valid=False, kid=kid, reason=f"unsupported ROBOT-MD-SIG version v={sig_version}"
-        )
-
-    for candidate in candidates:
-        try:
-            pub.verify(sig, candidate)
-            return SignatureCheckResult(valid=True, kid=kid, reason="ok")
-        except InvalidSignature:
-            continue
-    if gw_failure is not None:
-        return gw_failure
-    return SignatureCheckResult(
-        valid=False, kid=kid, reason="signature did not verify against the body"
-    )
+    return verify_manifest_text(text, pub, expected_kid=expected_kid, require_pq=require_pq)
 
 
 PRESET_EMBODIMENTS: dict[str, dict[str, Any]] = {

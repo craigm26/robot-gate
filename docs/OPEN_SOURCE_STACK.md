@@ -2,16 +2,16 @@
 
 Graft Robotics uses a two-layer open-source architecture: an **offline-first Open-Source Spec Core** (zero forced dependencies or outbound network calls) paired with **Strictly Opt-In Ecosystem Layers** (`enabled: false` by default).
 
-> **Safety Boundary (`0 PL/SIL`):** Every software check across this stack (swept-path/whole-arm checks, Ed25519 `ROBOT.md` & `envelope.json` signatures, `gate.yaml` rules, audit chains, LiDAR depth, servo load sensing, and optional gateways) provides **0 PL/SIL** functional-safety credit and never replaces a hardware safety controller, physical guarding, risk assessment, or a hardwired **ISO 13850** Emergency Stop (E-stop).
+> **Safety Boundary (`0 PL/SIL`):** Every software check across this stack (swept-path/whole-arm checks, ML-DSA-65 + Ed25519 `ROBOT.md` & `envelope.json` signatures, `gate.yaml` rules, audit chains, LiDAR depth, servo load sensing, and optional gateways) provides **0 PL/SIL** functional-safety credit and never replaces a hardware safety controller, physical guarding, risk assessment, or a hardwired **ISO 13850** Emergency Stop (E-stop).
 
 ## Layer 1: Open-Source Spec Core (Active Offline by Default)
 
-Every `robot-gate` install and Workbench-scaffolded cell runs offline with local Ed25519 keys starting in read-only **`L0_OBSERVE`** mode:
+Every `robot-gate` install and Workbench-scaffolded cell runs offline with local hybrid keys (ML-DSA-65 + Ed25519) starting in read-only **`L0_OBSERVE`** mode:
 
 | Component | Spec / Role | Behavior |
 | --- | --- | --- |
-| **`bounded-embodiment`** | Envelope 0.2 (`graft.envelope/0.2`) + RFC 8785 JCS + Ed25519 | Canonical JSON workspace bounds, keep-outs, and local Ed25519 verification |
-| **`ROBOT.md/1.1`** | Signed machine-readable cell charter | Frontmatter limits, trust policy, `0 PL/SIL` boundary, Ed25519 footer signature |
+| **`bounded-embodiment`** | Envelope 0.2 (`graft.envelope/0.2`) + RFC 8785 JCS + `pqc-hybrid-v1` (ML-DSA-65 + Ed25519) | Canonical JSON workspace bounds, keep-outs, and local hybrid verification (both halves must verify) |
+| **`ROBOT.md/1.1`** | Signed machine-readable cell charter | Frontmatter limits, trust policy, `0 PL/SIL` boundary, `pqc-hybrid-v1` footer signature (ML-DSA-65 + Ed25519) |
 | **`graft-core`** | Deterministic swept-path & whole-arm collision kernel | Rust PyO3 wheel where available, with pure-Python parity fallback |
 | **`graft-verify`** | Offline Rust verifier crate | Independent verification of passports, SHA-256 audit chains, and optional RCAN keys |
 

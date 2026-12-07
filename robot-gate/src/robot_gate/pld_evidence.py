@@ -24,11 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
-
-from . import SAFETY_BOUNDARY_STATEMENT
+from . import SAFETY_BOUNDARY_STATEMENT, pqsig
 from .bounded_bridge import canonical_json_bytes, public_pem_to_jwk
 from .changes import GENESIS, list_records
 from .gate import GateConfig, _resolve_signing_key_path
@@ -107,10 +103,8 @@ def _redact_obj(
 def _sign_object(body_without_sig: dict[str, Any], priv_key_path: Path | None, kid: str) -> list[dict[str, str]]:
     msg = canonical_json_bytes(body_without_sig)
     if priv_key_path is not None and priv_key_path.is_file():
-        priv = serialization.load_pem_private_key(priv_key_path.read_bytes(), password=None)
-        if not isinstance(priv, Ed25519PrivateKey):
-            raise ValueError("PLD evidence signing key must be Ed25519")
-        return [{"alg": "ed25519", "kid": kid, "sig": base64.b64encode(priv.sign(msg)).decode("ascii")}]
+        key = pqsig.load_signing_key(priv_key_path)
+        return [{"alg": pqsig.PROFILE_HYBRID, "kid": kid, "pq_kid": key.pq_kid or "", "sig": key.sign(msg)}]
     return [{"alg": "sha256", "kid": "none", "sig": base64.b64encode(hashlib.sha256(msg).digest()).decode("ascii")}]
 
 
@@ -244,7 +238,9 @@ def export_pld_evidence_bundle(
     cfg = config if config is not None else (GateConfig.load(gate_yaml) if gate_yaml.is_file() else GateConfig())
 
     priv_key_path, _ = _resolve_signing_key_path(root, cfg.private_key_path)
-    pub_key_path = (root / cfg.public_key_path) if cfg.public_key_path else None
+    from .gate import resolve_key_file
+
+    pub_key_path = resolve_key_file(root / cfg.public_key_path) if cfg.public_key_path else None
     pub_jwk: dict[str, str] | None = None
     if pub_key_path is not None and pub_key_path.is_file():
         try:
@@ -374,16 +370,20 @@ class PldVerifyResult:
         }
 
 
-def _ed25519_pub_from_jwk_or_pem(pub_jwk: Any, pub_pem_path: Path | None) -> Ed25519PublicKey | None:
+def _pub_from_jwk_or_pem(pub_jwk: Any, pub_pem_path: Path | None) -> pqsig.PublicKeys | None:
+    """The verifying key: the given key file if any, else the bundle's embedded JWK.
+
+    Pass ``public_key_path`` for an independent check; the embedded JWK only shows the bundle is
+    self-consistent."""
     if pub_pem_path is not None and pub_pem_path.is_file():
-        loaded = serialization.load_pem_public_key(pub_pem_path.read_bytes())
-        if isinstance(loaded, Ed25519PublicKey):
-            return loaded
+        pub, _problem = pqsig.try_load_public_keys(pub_pem_path)
+        if pub is not None:
+            return pub
     if isinstance(pub_jwk, dict) and pub_jwk.get("kty") == "OKP" and pub_jwk.get("crv") == "Ed25519":
-        x = pub_jwk.get("x")
-        if isinstance(x, str) and x:
-            padded = x + "=" * (-len(x) % 4)
-            return Ed25519PublicKey.from_public_bytes(base64.urlsafe_b64decode(padded.encode("ascii")))
+        try:
+            return pqsig.load_public_keys(pub_jwk)
+        except ValueError:
+            return None
     return None
 
 
@@ -416,6 +416,7 @@ def verify_pld_evidence_bundle(
     *,
     public_key_path: Path | str | None = None,
     disclosed_values: dict[str, Any] | None = None,
+    require_pq: bool = False,
 ) -> PldVerifyResult:
     """Offline fail-closed verification of a PLD (EU) 2024/2853 redacted evidence bundle."""
     if isinstance(bundle_or_path, dict):
@@ -428,7 +429,7 @@ def verify_pld_evidence_bundle(
         return PldVerifyResult(False, 0, 0, None, ["PLD bundle contains no entries"])
 
     pub_path = Path(public_key_path).expanduser().resolve() if public_key_path else None
-    pub = _ed25519_pub_from_jwk_or_pem(doc.get("pubkey"), pub_path)
+    pub = _pub_from_jwk_or_pem(doc.get("pubkey"), pub_path)
 
     def _verify_sigs(obj: dict[str, Any], label: str) -> None:
         sigs = obj.get("signature") or []
@@ -436,24 +437,35 @@ def verify_pld_evidence_bundle(
             return
         msg = canonical_json_bytes({k: v for k, v in obj.items() if k != "signature"})
         for s in sigs:
-            alg = str(s.get("alg", "")).lower()
-            try:
-                raw = base64.b64decode(s.get("sig", ""), validate=True)
-            except (binascii.Error, ValueError):
-                errors.append(f"{label}: invalid base64 signature")
-                return
-            if alg == "ed25519":
+            raw_alg = str(s.get("alg", ""))
+            alg = raw_alg.lower()
+            if raw_alg == pqsig.PROFILE_HYBRID or alg == "ed25519":
                 if pub is None:
-                    errors.append(f"{label}: Ed25519 public key missing")
+                    errors.append(f"{label}: public key missing")
                     return
-                try:
-                    pub.verify(raw, msg)
-                except InvalidSignature:
-                    errors.append(f"{label}: Ed25519 signature invalid")
+                pq_kid = s.get("pq_kid")
+                res = pqsig.verify(
+                    pub,
+                    msg,
+                    s.get("sig") if isinstance(s.get("sig"), str) else None,
+                    alg=raw_alg,
+                    require_pq=require_pq,
+                    pq_kid=pq_kid if isinstance(pq_kid, str) and pq_kid else None,
+                )
+                if not res.ok:
+                    errors.append(f"{label}: signature rejected: {res.reason}")
                     return
             elif alg == "sha256":
                 if pub is not None:
                     errors.append(f"{label}: sha256 downgrade rejected")
+                    return
+                if require_pq:
+                    errors.append(f"{label}: digest only; --require-pq needs pqc-hybrid-v1")
+                    return
+                try:
+                    raw = base64.b64decode(s.get("sig", ""), validate=True)
+                except (binascii.Error, ValueError):
+                    errors.append(f"{label}: invalid base64 signature")
                     return
                 if raw != hashlib.sha256(msg).digest():
                     errors.append(f"{label}: sha256 digest mismatch")

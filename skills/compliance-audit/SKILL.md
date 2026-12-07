@@ -14,7 +14,7 @@ Run offline-verifiable compliance checks and export signed technical documentati
 
 ## Workflow
 
-1. **Inspect Cell First:** Call `get_cell_status` to confirm cell path, Ed25519 `ROBOT.md` signature validity, SHA-256 audit chain integrity, Stage 1-4 receipt latch, and SPOC state.
+1. **Inspect Cell First:** Call `get_cell_status` to confirm cell path, `ROBOT.md` signature validity (`pqc-hybrid-v1`: ML-DSA-65 + Ed25519), SHA-256 audit chain integrity, Stage 1-4 receipt latch, and SPOC state.
 2. **Run Regulatory Checks (`run_compliance_check`):**
    - Start with `run_compliance_check(check="summary")` across `boundary` (`hardware_safety_boundary.json`), `change_status` (`foreseen_changes.yaml`), `spoc_status` (ISO 10218-2:2025 Single Point of Control), `cra_hardening` (CRA 2024/2847 + ISO 10218 Cl. 5.1.16/5.2.16), `verify_audit` (SHA-256 chain), `registry_check` (Hazard Registry), and `passport_verify` (10-year EU 2023/1230 Annex IV chain).
    - Use `sensor_fabric` and `interop_lease` for network/multi-robot coordination; always confirm `spoc_status` + `interop_lease` before multi-agent work. Treat perception, LiDAR, servo load sensing, and MuJoCo sim strictly as `0 PL/SIL` inputs.

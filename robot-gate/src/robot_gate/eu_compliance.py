@@ -887,10 +887,10 @@ def build_iso12100_risk_register(
             "frequency_f": "F1",
             "avoidance_p": "P2",
             "initial_risk_level": "MEDIUM",
-            "risk_reduction_layer": "Hardware access control (keyed safety PLC) + cryptographic Ed25519 manifest & change-chain verification",
+            "risk_reduction_layer": "Hardware access control (keyed safety PLC) + signed manifest & change-chain verification (ML-DSA-65 + Ed25519)",
             "hardware_safety_function_pl_sil": "Physical/keyed lock and password-protected checksum on certified safety PLC",
             "software_preflight_control": (
-                f"Ed25519 signed ROBOT.md, hard receipt latch, hash-chained audit_log.jsonl, and "
+                f"signed ROBOT.md (ML-DSA-65 + Ed25519), hard receipt latch, hash-chained audit_log.jsonl, and "
                 f"signed Change Check records ({change_history.get('record_count', 0)} record(s), "
                 f"chain_valid={change_history.get('chain_valid')})"
             ),

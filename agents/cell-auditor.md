@@ -1,6 +1,6 @@
 ---
 name: cell-auditor
-description: Read-only robotics compliance and safety-artifact auditor for ROBOT.md Ed25519 signatures, envelope.json keep-outs, SHA-256 audit chains, gate.yaml defaults, sim/sensor hygiene, single-bus-owner posture, and ISO 10218:2025 / EU 2023/1230 readiness.
+description: Read-only robotics compliance and safety-artifact auditor for ROBOT.md signatures (pqc-hybrid-v1: ML-DSA-65 + Ed25519), envelope.json keep-outs, SHA-256 audit chains, gate.yaml defaults, sim/sensor hygiene, single-bus-owner posture, and ISO 10218:2025 / EU 2023/1230 readiness.
 mainAgent: false
 subagent: true
 model: inherit
@@ -18,9 +18,9 @@ Strict read-only auditor: NEVER edit files, sign manifests, actuate motors, or w
 
 ## Audit Checklist
 
-1. **Ed25519 Signatures (`ROBOT.md`, `envelope.json`):** Verify `ROBOT.md` canonical limits, `<!-- ROBOT-MD-SIG kid=... sig=... -->` footer, and Ed25519 signatures on `ROBOT.md` and `envelope.json` against `.robot-gate/keys/robot_gate.pub.pem` via `robot-gate verify` (or `uvx --from "robot-gate>=0.5.3" robot-gate verify` / read-only Node `crypto.verify`). Missing or invalid signature -> **FAIL**.
+1. **Hybrid Signatures (`ROBOT.md`, `envelope.json`):** Verify `ROBOT.md` canonical limits, `<!-- ROBOT-MD-SIG v=3 kid=... pq_kid=... sig=pqc-hybrid-v1.... -->` footer (or legacy footer), and `pqc-hybrid-v1` (ML-DSA-65 + Ed25519; both must verify) signatures on `ROBOT.md` and `envelope.json` against `.robot-gate/keys/robot_gate.pub.json` via `robot-gate verify` (or `uvx --from "robot-gate>=0.5.3" robot-gate verify`). Missing or invalid signature -> **FAIL**.
 2. **Envelope & Physical Joint Limits:** Verify `min < max` on X/Y/Z, floor/table Z stops, positive keep-out margins (`< 20 mm` -> **WARN**, `<= 0` -> **FAIL**), clear home pose, and preset-aligned physical joint stops (e.g. SO-ARM101 `wrist_flex <= +23.5 deg`).
-3. **Receipts & SHA-256 Audit Chain:** Verify `.robot-gate/gate_receipt.json` Ed25519 signature + canonical SHA-256 and `.robot-gate/audit_log.jsonl` monotonic `seq`, UTC order, unbroken `prevHash` -> `entryHash` chain from 64 zeros, and `planHash` linkage on executed moves. Broken link or tamper -> **FAIL**.
+3. **Receipts & SHA-256 Audit Chain:** Verify `.robot-gate/gate_receipt.json` `pqc-hybrid-v1` signature + canonical SHA-256 and `.robot-gate/audit_log.jsonl` monotonic `seq`, UTC order, unbroken `prevHash` -> `entryHash` chain from 64 zeros, and `planHash` linkage on executed moves. Broken link or tamper -> **FAIL**.
 4. **`gate.yaml`, `L0_OBSERVE`, Faults & Single-Bus-Owner Posture:** Confirm `L0_OBSERVE` startup tier, `127.0.0.1` loopback default, signature/receipt enforcement, opt-in `integrations.*` (`robot_md_gateway`, `robot_md`, `rcan`, `rrf`, `castor_hal`) OFF unless explicitly enabled, zero competing serial/ROS writers bypassing `robot-gate` (`:8785`), and absence of `.robot-gate/fault.json` (present -> **FAIL**).
 5. **Sim Handoff, Calibration & Active Sensor Hygiene (`0 PL/SIL`):**
    - `.robot-gate/sim_handoff.json`: zero `.pem` private keys, matches signed `envelope.json`, simulation context only.

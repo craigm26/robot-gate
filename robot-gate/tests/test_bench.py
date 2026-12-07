@@ -12,9 +12,8 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from robot_gate import pqsig
 from robot_gate.bench import server as bench_server
 from robot_gate.bench.record import RECORD_NAME, verify_dir, write_record
 from robot_gate.bench.server import Bench, BenchConfig, make_handler
@@ -73,29 +72,11 @@ def test_record_detects_tampering(tmp_path, tamper):
 
 def test_record_with_provided_key_and_trusted_key(tmp_path):
     d = _run_dir(tmp_path)
-    key = Ed25519PrivateKey.generate()
-    kp = tmp_path / "k.pem"
-    kp.write_bytes(
-        key.private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.PKCS8,
-            serialization.NoEncryption(),
-        )
-    )
-    pub = tmp_path / "k.pub"
-    pub.write_bytes(
-        key.public_key().public_bytes(
-            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
-        )
-    )
-    other = tmp_path / "o.pub"
-    other.write_bytes(
-        Ed25519PrivateKey.generate()
-        .public_key()
-        .public_bytes(
-            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
-        )
-    )
+    kp = tmp_path / "k.key.json"
+    pub = tmp_path / "k.pub.json"
+    pqsig.generate_keypair_files(kp, pub)
+    other = tmp_path / "o.pub.json"
+    pqsig.generate_keypair_files(tmp_path / "o.key.json", other)
     write_record(d, {"mode": "command"}, key_path=kp)
     assert verify_dir(d, pub)[0]
     ok, findings, _ = verify_dir(d, other)

@@ -31,10 +31,8 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from . import SAFETY_BOUNDARY_STATEMENT, __version__
+from . import SAFETY_BOUNDARY_STATEMENT, __version__, pqsig
 from .audit import sha256_canonical, verify_audit_chain
 from .bounded_bridge import (
     bounded_embodiment_version,
@@ -104,7 +102,7 @@ _PRIVATE_KEY_MARKERS: tuple[bytes, ...] = (
 )
 
 _PRIVATE_KEY_NAME_RE = re.compile(
-    r"(?:^|[._/-])(private|privkey|secret)(?:[._/-]|$)|\.(?:key|key\.pem|p12|pfx|jks)$|^id_(?:ed25519|rsa|ecdsa)$",
+    r"(?:^|[._/-])(private|privkey|secret)(?:[._/-]|$)|\.(?:key|key\.pem|key\.json|p12|pfx|jks)$|^id_(?:ed25519|rsa|ecdsa)$",
     re.IGNORECASE,
 )
 
@@ -188,14 +186,17 @@ def _contains_private_key_material(raw: bytes) -> bool:
     for marker in _PRIVATE_KEY_MARKERS:
         if marker in raw:
             return True
-    # Detect Ed25519 / OKP JWK containing private scalar "d"
-    if b'"crv"' in raw and b'"Ed25519"' in raw and b'"d"' in raw:
+    # Detect an OKP JWK with private scalar "d", or a hybrid key file (ed25519.sec / ml_dsa.seed)
+    if (b'"crv"' in raw and b'"Ed25519"' in raw and b'"d"' in raw) or (
+        b'"sec"' in raw or b'"seed"' in raw or pqsig.KEY_KIND_PRIVATE.encode() in raw
+    ):
         try:
             parsed = json.loads(raw.decode("utf-8"))
-            if isinstance(parsed, dict) and parsed.get("kty") == "OKP" and parsed.get("d"):
-                return True
         except Exception:
-            pass
+            # Unparseable JSON that names private key members is treated as private (fail closed).
+            return pqsig.KEY_KIND_PRIVATE.encode() in raw
+        if pqsig.looks_like_private_key_json(parsed):
+            return True
     return False
 
 
@@ -216,6 +217,7 @@ def _find_public_key(root: Path, cfg: GateConfig) -> Path | None:
         candidates.append(root / cfg.public_key_path)
     candidates.extend(
         [
+            root / ".robot-gate" / "keys" / "robot_gate.pub.json",
             root / ".robot-gate" / "keys" / "robot_gate.pub.pem",
             root / ".robot-gate" / "keys" / "ed25519_public.pem",
             root / "keys" / "ed25519_public.pem",
@@ -238,7 +240,8 @@ def _find_private_key(
     cfg: GateConfig,
     expected_pub_jwk: dict[str, str] | None = None,
 ) -> Path | None:
-    """Locate a valid Ed25519 private key for signing GRAFT_CELL_PASSPORT.json (never bundled!)."""
+    """Locate the cell's signing key (pqc-hybrid-v1 JSON or legacy PEM) for GRAFT_CELL_PASSPORT.json
+    (never bundled!)."""
     from .bounded_bridge import private_pem_to_jwk
 
     candidates: list[Path] = []
@@ -249,6 +252,7 @@ def _find_private_key(
         candidates.append(root / cfg.private_key_path)
     candidates.extend(
         [
+            root / ".robot-gate" / "keys" / "robot_gate.key.json",
             root / ".robot-gate" / "keys" / "robot_gate.key.pem",
             root / ".robot-gate" / "keys" / "ed25519_private.pem",
             root / "keys" / "ed25519_private.pem",
@@ -597,7 +601,7 @@ def explain_incomplete_controls(manifest: dict[str, Any]) -> list[tuple[str, str
             _add(
                 "ed25519_manifest_signature",
                 sig,
-                f"ROBOT.md Ed25519 signature not verified ({sig.get('reason', 'unsigned')}) — run 'robot-gate init --sign'",
+                f"ROBOT.md signature not verified ({sig.get('reason', 'unsigned')}); run 'robot-gate init --sign'",
             )
 
     sbom = iso_ctrl.get("software_sbom_sha256_inventory") or {}
@@ -645,7 +649,7 @@ def explain_incomplete_controls(manifest: dict[str, Any]) -> list[tuple[str, str
         elif not env_c.get("schema_valid"):
             _add("envelope_provenance", env_c, f"envelope.json failed schema validation ({env_c.get('note', '')})")
         else:
-            _add("envelope_provenance", env_c, "envelope.json is unsigned — configure Ed25519 key and re-run 'robot-gate check'")
+            _add("envelope_provenance", env_c, "envelope.json is unsigned; configure a signing key and re-run 'robot-gate check'")
 
     annex = eu_ctrl.get("annex_iii_software_traceability") or {}
     if str(annex.get("status", "")).upper() in {"PARTIAL", "FAIL"}:
@@ -1156,7 +1160,7 @@ def _render_compliance_dossier_html(manifest: dict[str, Any]) -> str:
     </h2>
     <div class="meta-grid">
       <div class="kv">
-        <div class="k">Ed25519 Manifest Signature</div>
+        <div class="k">Manifest Signature (ML-DSA-65 + Ed25519)</div>
         <div class="v"><span class="badge {_badge_class(str(sig['status']))}">{e(str(sig['status']))}</span> · kid=<code>{e(str(sig.get('kid') or 'none'))}</code></div>
         <div class="muted" style="font-size:12px;margin-top:4px;">{e(str(sig.get('reason', '')))}</div>
       </div>
@@ -1301,7 +1305,7 @@ def _render_compliance_dossier_html(manifest: dict[str, Any]) -> str:
       <span class="badge badge-warn">SCOPE &amp; CUSTODY</span>
     </h2>
     <p>
-      <strong>What local Ed25519 + SHA-256 chain detects:</strong> Local Ed25519 signatures on
+      <strong>What local signatures + SHA-256 chain detect:</strong> Local signatures (ML-DSA-65 + Ed25519) on
       <code>ROBOT.md</code>, <code>envelope.json</code>, and <code>gate_receipt.json</code>, together with the
       RFC 8785 JCS SHA-256 hash-chained <code>audit_log.jsonl</code> and bundle <code>manifest_sha256</code>,
       detect post-export tampering, accidental file corruption, and unverified workspace edits offline.
@@ -1394,7 +1398,7 @@ def generate_compliance_pack(
     if stale_hb.is_file():
         stale_hb.unlink()
 
-    # 1. Inspect manifest (ROBOT.md) and Ed25519 signature
+    # 1. Inspect manifest (ROBOT.md) and its signature
     manifest_path = root / cfg.manifest_path
     pub_key_path = _find_public_key(root, cfg)
     pub_key_sha256: str | None = None
@@ -1417,6 +1421,7 @@ def generate_compliance_pack(
     sig_kid: str | None = None
     sig_reason = "ROBOT.md not found"
     sig_verified_via = "none"
+    sig_profile: str | None = None
 
     if manifest_path.is_file():
         robot_md_sha256 = sha256_file(manifest_path)
@@ -1449,6 +1454,7 @@ def generate_compliance_pack(
             sig_kid = sig_res.kid or loaded_manifest.signature_kid
             sig_reason = sig_res.reason
             sig_verified_via = sig_res.verified_via
+            sig_profile = sig_res.profile
         except Exception as exc:
             manifest_error = str(exc)
             sig_reason = f"failed to parse ROBOT.md: {exc}"
@@ -1726,6 +1732,7 @@ def generate_compliance_pack(
                         "kid": sig_kid,
                         "verified_via": sig_verified_via,
                         "reason": sig_reason,
+                        "signature_profile": sig_profile,
                         "public_key_sha256": pub_key_sha256,
                         "public_key_jwk": pub_key_jwk,
                     },
@@ -1824,7 +1831,7 @@ def generate_compliance_pack(
         },
         "cryptographic_threat_model": {
             "local_guarantees": (
-                "Local Ed25519 signatures and RFC 8785 JCS SHA-256 hash chains detect post-export "
+                "Local signatures (ML-DSA-65 + Ed25519) and RFC 8785 JCS SHA-256 hash chains detect post-export "
                 "tampering, file corruption, and unverified workspace edits offline."
             ),
             "compromised_host_mitigations": [
@@ -1939,7 +1946,7 @@ def generate_compliance_pack(
             from .bounded_bridge import private_pem_to_jwk
 
             derived = private_pem_to_jwk(priv_key_path)
-            pub_key_jwk = {"kty": "OKP", "crv": "Ed25519", "x": derived["x"]}
+            pub_key_jwk = {k: v for k, v in derived.items() if k != "d"}
             manifest_body["clauses"]["iso_10218_2025_cybersecurity"]["controls"][
                 "ed25519_manifest_signature"
             ]["public_key_jwk"] = pub_key_jwk
@@ -2298,7 +2305,7 @@ def generate_compliance_pack(
     )
 
 
-def verify_compliance_pack(zip_or_dir: Path | str) -> ComplianceVerifyResult:
+def verify_compliance_pack(zip_or_dir: Path | str, *, require_pq: bool = False) -> ComplianceVerifyResult:
     """Offline fail-closed verification of a compliance pack ZIP or directory.
 
     Verifies:
@@ -2461,6 +2468,7 @@ def verify_compliance_pack(zip_or_dir: Path | str) -> ComplianceVerifyResult:
                 passport_doc,
                 public_keys_by_kid=pub_jwk,
                 require_signature=require_sig,
+                require_pq=require_pq,
             )
             passport_sha256 = p_ver.get("passport_sha256")
             if p_ver.get("warnings"):
@@ -2500,15 +2508,12 @@ def verify_compliance_pack(zip_or_dir: Path | str) -> ComplianceVerifyResult:
             .get("ed25519_manifest_signature", {})
             .get("public_key_jwk")
         )
-        cell_pub: Ed25519PublicKey | None = None
+        cell_pub: pqsig.PublicKeys | None = None
         if isinstance(pub_jwk_for_ch, dict) and pub_jwk_for_ch.get("kty") == "OKP" and pub_jwk_for_ch.get("crv") == "Ed25519":
-            raw_x = pub_jwk_for_ch.get("x")
-            if isinstance(raw_x, str) and raw_x:
-                try:
-                    padded = raw_x + "=" * (-len(raw_x) % 4)
-                    cell_pub = Ed25519PublicKey.from_public_bytes(base64.urlsafe_b64decode(padded.encode("ascii")))
-                except Exception:
-                    cell_pub = None
+            try:
+                cell_pub = pqsig.load_public_keys(pub_jwk_for_ch)
+            except Exception:
+                cell_pub = None
         ch_errors_before = len(errors)
         prev_sha = GENESIS
         for idx, rel in enumerate(bundled_change_rec_paths, start=1):
@@ -2534,21 +2539,28 @@ def verify_compliance_pack(zip_or_dir: Path | str) -> ComplianceVerifyResult:
             msg = canonical_json_bytes(body_no_sig)
             cell_sigs = [s for s in sigs if isinstance(s, dict) and s.get("role") != "approver"]
             for s in cell_sigs:
-                try:
-                    raw_sig = base64.b64decode(s.get("sig", ""), validate=True)
-                except (binascii.Error, ValueError):
-                    errors.append(f"change chain {rel}: malformed base64 signature")
-                    break
-                if s.get("alg") == "ed25519":
+                if s.get("alg") in {pqsig.PROFILE_HYBRID, *pqsig.LEGACY_ALGS}:
                     if cell_pub is not None:
-                        try:
-                            cell_pub.verify(raw_sig, msg)
-                        except InvalidSignature:
-                            errors.append(f"change chain {rel}: Ed25519 signature invalid")
+                        pq_kid = s.get("pq_kid")
+                        res = pqsig.verify(
+                            cell_pub,
+                            msg,
+                            s.get("sig") if isinstance(s.get("sig"), str) else None,
+                            alg=str(s.get("alg")),
+                            require_pq=require_pq,
+                            pq_kid=pq_kid if isinstance(pq_kid, str) and pq_kid else None,
+                        )
+                        if not res.ok:
+                            errors.append(f"change chain {rel}: signature rejected: {res.reason}")
                             break
                 elif s.get("alg") == "sha256":
                     if cell_pub is not None:
                         errors.append(f"change chain {rel}: unsigned sha256 downgrade in signed cell")
+                        break
+                    try:
+                        raw_sig = base64.b64decode(s.get("sig", ""), validate=True)
+                    except (binascii.Error, ValueError):
+                        errors.append(f"change chain {rel}: malformed base64 signature")
                         break
                     if raw_sig != hashlib.sha256(msg).digest():
                         errors.append(f"change chain {rel}: sha256 digest mismatch")

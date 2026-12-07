@@ -5,13 +5,13 @@
 //! - `compliance_manifest.json` RFC 8785 JCS canonical `manifest_sha256`
 //! - Every `bundle_files` entry SHA-256 and byte size (failing closed on missing or unlisted files)
 //! - Private-key contamination scan across manifest, paths, raw files, and JSON artifacts
-//! - `GRAFT_CELL_PASSPORT.json` Ed25519 signature and RFC 8785 digest (if present)
+//! - `GRAFT_CELL_PASSPORT.json` signature (pqc-hybrid-v1 or Ed25519) and RFC 8785 digest (if present)
 //! - Bundled Change Check chain + `foreseen_changes.yaml` + companion `.state.json` (if present)
 //! - `hardware_safety_boundary.json` 0-PL/SIL demarcation and ISO 13850 E-stop checks (if present)
 //! - CycloneDX or SPDX SBOM JSON SHA-256 and top-level structure (if present)
 
 use crate::{
-    canonicalize, check_passport, has_private_key, has_private_key_str, normalize_sha256_hex,
+    canonicalize, check_passport_opts, has_private_key, has_private_key_str, normalize_sha256_hex,
     parse_public_keys_value, passport_hash, sha256_hex, verify_change_chain, without,
     ChangeVerifyOptions, CheckedChangeChain,
 };
@@ -58,6 +58,8 @@ pub struct CompliancePackOptions {
     pub approver_pubkeys: Vec<(Option<String>, String)>,
     pub foreseen_pubkeys: Vec<String>,
     pub require_approver_keys: bool,
+    /// Reject Ed25519-only (classical) signatures on the passport, change records and foreseen file.
+    pub require_pq: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -133,6 +135,8 @@ pub struct CheckedCompliancePack {
     pub passport_verified: Option<bool>,
     pub passport_sha256: Option<String>,
     pub passport_signed: Option<bool>,
+    /// `pqc-hybrid-v1` or `ed25519` (classical signature only) when the passport signature verified.
+    pub passport_profile: Option<String>,
     pub change_chain: Option<CheckedChangeChain>,
     pub change_state_files_verified: u64,
     pub hardware_safety_boundary: Option<HardwareBoundarySummary>,
@@ -699,6 +703,7 @@ pub fn verify_compliance_pack(
     let mut passport_verified: Option<bool> = None;
     let mut passport_sha256: Option<String> = None;
     let mut passport_signed: Option<bool> = None;
+    let mut passport_profile: Option<String> = None;
     if let Some(passport) = &input.passport {
         let has_sig = passport
             .get("signature")
@@ -722,9 +727,14 @@ pub fn verify_compliance_pack(
             } else {
                 let mut ok_res = None;
                 let mut last_errs = Vec::new();
-                for x in &cell_pubkeys {
-                    let jwk = json!({"kty": "OKP", "crv": "Ed25519", "x": x});
-                    match check_passport(passport, &jwk) {
+                for key in &cell_pubkeys {
+                    let mut jwk = json!({"kty": "OKP", "crv": "Ed25519", "x": crate::pq::key_x(key)});
+                    if let Some(ml) = crate::pq::split_key(key).1 {
+                        use base64::Engine;
+                        jwk["pqc_public_key"] =
+                            Value::String(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ml));
+                    }
+                    match check_passport_opts(passport, &jwk, opts.require_pq) {
                         Ok(c) => {
                             ok_res = Some(c);
                             break;
@@ -735,6 +745,7 @@ pub fn verify_compliance_pack(
                 match ok_res {
                     Some(c) => {
                         passport_sha256 = Some(c.passport_sha256.clone());
+                        passport_profile = Some(c.profile.clone());
                         let expected_p = manifest_obj
                             .get("cell_passport")
                             .and_then(|cp| cp.get("passport_sha256"))
@@ -805,6 +816,7 @@ pub fn verify_compliance_pack(
             foreseen_bytes: input.foreseen_bytes.clone(),
             foreseen_pubkeys: opts.foreseen_pubkeys.clone(),
             require_approver_keys: opts.require_approver_keys,
+            require_pq: opts.require_pq,
         };
         match verify_change_chain(&input.change_records, &ch_opts) {
             Ok(ch) => {
@@ -887,6 +899,7 @@ pub fn verify_compliance_pack(
         passport_verified,
         passport_sha256,
         passport_signed,
+        passport_profile,
         change_chain,
         change_state_files_verified,
         hardware_safety_boundary,

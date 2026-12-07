@@ -4,7 +4,7 @@
 Executes end-to-end physical bench verification for Bob (SO-ARM101 / Feetech STS3215)
 with fail-closed packet validation, Stage 2 MEASURED hardware drift checking,
 Envelope 0.3 `SensorFabric` dual-projection verification, bounded L1 actuation &
-hostile 0-delta proof, and Ed25519-signed evidence + ISO/EU compliance bundle export.
+hostile 0-delta proof, and pqc-hybrid-v1 signed (ML-DSA-65 + Ed25519) evidence + ISO/EU compliance bundle export.
 
 Steps:
   1. Preflight & Git Cleanliness Check:
@@ -29,7 +29,7 @@ Steps:
        with `0` encoder delta during every denied command), then returns smoothly to
        neutral home.
   4. Signed Evidence & Compliance Bundle Output:
-     - Ed25519-signed `<out>/bob-ev03-hardware-receipt.json` (`live_hardware_verified: true`
+     - pqc-hybrid-v1 signed (ML-DSA-65 + Ed25519) `<out>/bob-ev03-hardware-receipt.json` (`live_hardware_verified: true`
        ONLY under verified `--mode live-bounded` with a real non-mock serial port).
      - Public `<out>/bob-ev03-keyring.json` (0 private keys).
      - Verified `<out>/graft-compliance-pack.zip` (0 private keys).
@@ -79,18 +79,17 @@ import yaml
 from bounded_embodiment.generator import STRATEGIES, hostile_stream
 from bounded_embodiment.signing import (
     key_entry,
-    sign as be_sign,
     thumbprint as be_thumbprint,
 )
 
 from robot_gate import SAFETY_BOUNDARY_STATEMENT
+from robot_gate import pqsig
 from robot_gate.bench import events as bench_events
 from robot_gate.bench.labels import label_for as bench_label
 from robot_gate.bounded_bridge import (
     bounded_embodiment_version,
     build_cartesian_command_space,
     graft_core_version,
-    private_pem_to_jwk,
     public_pem_to_jwk,
     rust_kernel_active,
     sha256_canonical,
@@ -426,8 +425,8 @@ def _setup_workspace_and_run_measured_gate(
         embodiment="so_arm101",
         require_signed_manifest=True,
         signing_kid="bob-so-arm101-ev03",
-        private_key_path="keys/ed25519_private.pem",
-        public_key_path="keys/ed25519_public.pem",
+        private_key_path="keys/robot_gate.key.json",
+        public_key_path="keys/robot_gate.pub.json",
     )
     priv = workspace_dir / cfg.private_key_path  # type: ignore[operator]
     pub = workspace_dir / cfg.public_key_path  # type: ignore[operator]
@@ -1256,7 +1255,7 @@ def run_bob_real_test_suite(
         "receipt_sha256": digest if digest.startswith("sha256:") else f"sha256:{digest}",
     }
 
-    priv_jwk = private_pem_to_jwk(priv_path)
+    signing_key = pqsig.load_signing_key(priv_path)
     pub_jwk = public_pem_to_jwk(pub_path)
     kid = be_thumbprint(pub_jwk)
     receipt_to_sign = {
@@ -1266,11 +1265,11 @@ def run_bob_real_test_suite(
             "kid": kid,
         },
     }
-    signed_receipt = be_sign(receipt_to_sign, priv_jwk)
+    signed_receipt, _ = pqsig.sign_doc(receipt_to_sign, signing_key)  # pqc-hybrid-v1: ML-DSA-65 + Ed25519
 
     verify_ok, verify_note = verify_envelope_signature(signed_receipt, pub_path)
     if not verify_ok:
-        print(f"ERROR [FAIL-CLOSED]: Ed25519 signature self-verification failed: {verify_note}", file=sys.stderr)
+        print(f"ERROR [FAIL-CLOSED]: receipt signature self-verification failed: {verify_note}", file=sys.stderr)
         return 5, None
 
     receipt_path = out_dir / "bob-ev03-hardware-receipt.json"
@@ -1290,6 +1289,10 @@ def run_bob_real_test_suite(
     }
     keyring_path = out_dir / "bob-ev03-keyring.json"
     keyring_path.write_text(json.dumps(keyring_doc, indent=2) + "\n", encoding="utf-8")
+    # key-0.1 entries hold Ed25519 only; the full pqc-hybrid-v1 public key (ML-DSA-65 + Ed25519)
+    # that verifies the receipt goes next to it. Verify with: robot-gate keys show <file>.
+    signer_pub_path = out_dir / "bob-ev03-signer.pub.json"
+    signer_pub_path.write_text(json.dumps(signing_key.public.to_json(), indent=2) + "\n", encoding="utf-8")
 
     # Build & offline-verify ISO 10218:2025 & EU 2023/1230 compliance pack
     comp_dir = out_dir / "compliance_pack"
@@ -1349,7 +1352,7 @@ def run_bob_real_test_suite(
         print("-" * 84)
         print(f"[4/4] Signed Evidence & Compliance Bundle Ready:")
         print(f"  live_hardware_verified : {live_hw_verified}")
-        print(f"  Receipt (Ed25519)      : {receipt_path} (kid={kid})")
+        print(f"  Receipt (pqc-hybrid-v1)      : {receipt_path} (kid={kid})")
         print(f"  Keyring (public only)  : {keyring_path} (0 private keys)")
         print(f"  Compliance Pack ZIP    : {zip_path} (verified={pack_verify.valid}, files={pack_verify.files_verified})")
         print("  Next-Step Publish Commands:")

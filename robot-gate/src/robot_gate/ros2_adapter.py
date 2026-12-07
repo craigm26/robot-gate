@@ -17,7 +17,7 @@ Dual-mode architecture:
 Safety invariants enforced on every command (default-deny / fail-closed):
   - Signed `ROBOT.md` + Envelope 0.2 workspace bounds & keep-outs via Rust `graft-core`
     (`check_swept_path_fast`), failing closed on NaN/Inf/inverted boxes.
-  - Hard Receipt Latch (`gate_receipt.json` Ed25519 signature, PASS status, TTL, and
+  - Hard Receipt Latch (`gate_receipt.json` signature, PASS status, TTL, and
     live workspace SHA-256 fingerprint re-verification on every command).
   - Progressive Trust Ladder speed scaling (`L0_OBSERVE` = 0% shadow-only deny,
     `L1` = 30%, `L2` = 60%, `L3` = 100%).
@@ -427,7 +427,7 @@ class ROS2BoundaryGate:
     Evaluates `PoseStamped`, `JointTrajectory`, `Twist`, and MoveIt 2 Cartesian
     waypoint commands against:
       - Signed `ROBOT.md` & Envelope 0.2 workspace + keep-outs via Rust `graft-core`
-      - Hard Receipt Latch (`gate_receipt.json` Ed25519 + live workspace fingerprint)
+      - Hard Receipt Latch (signed `gate_receipt.json` + live workspace fingerprint)
       - Progressive Trust Ladder (`L0_OBSERVE` 0% shadow deny -> `L3` 100%)
       - Linear, angular, and joint velocity limits + Trust Ladder clamping/time-scaling
       - RFC 8785 / SHA-256 hash-chained audit logging on every ALLOW/DENY verdict
@@ -1008,7 +1008,7 @@ class ROS2BoundaryGate:
             if not msig.valid:
                 return (
                     False,
-                    f"MANIFEST_SIGNATURE_INVALID: ROBOT.md Ed25519 signature failed ({msig.reason})",
+                    f"MANIFEST_SIGNATURE_INVALID: ROBOT.md signature failed ({msig.reason})",
                     receipt,
                 )
 
@@ -3146,7 +3146,7 @@ AI / VLA Planner
           ▼
   ┌──────────────────────────────────────────────────────────┐
   │  Graft ROS2GateNode (Deterministic Pre-Flight Boundary)  │
-  │   1. Ed25519 Signed ROBOT.md + Envelope 0.2              │
+  │   1. Signed ROBOT.md + Envelope 0.2 (hybrid)             │
   │   2. Hard Receipt Latch (gate_receipt.json + live hash)  │
   │   3. Rust `graft-core` Swept-Path + Keep-Out Geometry    │
   │   4. Trust Ladder Speed Scaling (L0=0% .. L3=100%)       │
