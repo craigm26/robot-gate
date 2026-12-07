@@ -1208,7 +1208,11 @@ def test_rust_cross_check_agrees_on_a_good_passport(tmp_path: Path) -> None:
     signed, pub = _signed_for_cross_check(tmp_path)
     result = verify_cell_passport(signed, pub)
     assert result["valid"] is True, result["errors"]
-    assert result["rust_cross_check"] == "agreed"
+    probe = json.loads(rp._gv_verify_json(13, "{}"))
+    if "unknown op" in str(probe.get("error", "")):
+        assert result["rust_cross_check"] == "agreed (hash only; installed graft-core predates pqc-hybrid-v1)"
+    else:
+        assert result["rust_cross_check"] == "agreed"
 
 
 def test_rust_cross_check_disagreement_fails_closed(tmp_path: Path, monkeypatch) -> None:
