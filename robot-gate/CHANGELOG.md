@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.7.0] - 2026-12-07
+
+### Added
+
+- **4-Tier Latency Cascade & Signed Cell Swap Memory (`.graftmem.json`, `graft.cell_memory/0.1`):**
+  Signed with `pqc-hybrid-v1` (ML-DSA-65 + Ed25519) and verified offline across Python
+  (`robot-gate memory verify --require-pq`), JS (`cell-memory.mjs`), and Rust (`graft-verify memory`).
+  Strictly opt-in (`cell_memory`, `local_vlm`, `micro_head` default `enabled: false` in `gate.yaml`);
+  memory entries and weight adapters provide 0 PL/SIL credit and can never widen `ROBOT.md` / Envelope 0.2
+  bounds or override a deterministic `DENY`.
+- **SHA-256 Pinned Adjustable Weights & Colab CLI Trainer:** `robot-gate model register | verify`
+  for `<5 MB` int8/ONNX T1 Micro-Heads and T2 loopback local VLM / LoRA adapters (`ollama`, `vllm`,
+  `llama_cpp`), plus `trainer/` dataset builder (with camera frame ingest), GGUF Q4 export, and
+  benchmark/eval suite.
+- **`graft-core >= 0.3.0` Rust hot-path parity:** Prebuilt multi-platform `abi3` wheels with
+  `pqc-hybrid-v1` op 13 passport cross-checking and ISO 10218-2:2025 Annex M 29-region + SPOC PyO3 bindings.
+
 ## [0.6.0] - 2026-12-07
 
 ### Changed
