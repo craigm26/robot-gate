@@ -62,6 +62,16 @@ MODEL_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 GPU_PROFILES: dict[str, dict[str, Any]] = {
+    "CPU": {
+        "vram_gb": 0,
+        "gpu_note": "CPU high-RAM runtime for merge-only GGUF quantization",
+        "quantization": "cpu-merge",
+        "dtype": "bfloat16",
+        "per_device_batch_size": 1,
+        "grad_accum_steps": 1,
+        "lora_r": 16,
+        "lora_alpha": 32,
+    },
     "T4": {
         "vram_gb": 16,
         "quantization": "4bit-nf4-qlora",
@@ -195,6 +205,48 @@ def convert_lora_to_gguf(
     return gguf_out
 
 
+def _ensure_peft_loadable_adapter_config(adapter_dir: Path) -> None:
+    """Sanitize adapter_config.json so PeftModel.from_pretrained loads cleanly.
+
+    Strips non-PEFT metadata keys (e.g. legacy graft_metadata) and, when
+    adapter_model.safetensors is present with leaf-only target_modules, restores
+    the exact module paths recorded inside the safetensors tensor header.
+    """
+    import struct
+
+    cfg_path = adapter_dir / "adapter_config.json"
+    if not cfg_path.is_file():
+        return
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    changed = False
+    if "graft_metadata" in cfg:
+        cfg.pop("graft_metadata", None)
+        changed = True
+    st_path = adapter_dir / "adapter_model.safetensors"
+    if st_path.is_file():
+        with st_path.open("rb") as f:
+            hdr_len = struct.unpack("<Q", f.read(8))[0]
+            hdr = json.loads(f.read(hdr_len))
+        exact_mods = sorted(
+            {
+                k.replace("base_model.model.", "")
+                .replace(".lora_A.weight", "")
+                .replace(".lora_B.weight", "")
+                for k in hdr
+                if k != "__metadata__" and (".lora_A." in k or ".lora_B." in k)
+            }
+        )
+        cur_targets = cfg.get("target_modules")
+        if exact_mods and (
+            not isinstance(cur_targets, list)
+            or not any("." in str(t) for t in cur_targets)
+        ):
+            cfg["target_modules"] = exact_mods
+            changed = True
+    if changed:
+        cfg_path.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
 def export_merged_gguf_q4(
     *,
     adapter_dir: Path,
@@ -242,10 +294,12 @@ def export_merged_gguf_q4(
         except TypeError:
             base_model = AutoModelForCausalLM.from_pretrained(base_model_hf_repo, torch_dtype=torch.bfloat16, device_map="cpu")
 
+    _ensure_peft_loadable_adapter_config(adapter_dir)
     peft_model = PeftModel.from_pretrained(base_model, str(adapter_dir))
     merged = peft_model.merge_and_unload()
     merged.save_pretrained(str(merged_hf_dir), safe_serialization=True)
-    tokenizer = AutoTokenizer.from_pretrained(str(adapter_dir))
+    tok_src = str(adapter_dir) if (adapter_dir / "tokenizer.json").is_file() else base_model_hf_repo
+    tokenizer = AutoTokenizer.from_pretrained(tok_src)
     tokenizer.save_pretrained(str(merged_hf_dir))
     # Copy processor/preprocessor config if present in base repo cache so HF->GGUF converter has full metadata
     try:
@@ -393,7 +447,8 @@ def write_export_artifacts(
         },
     }
     peft_path = out_dir / "adapter_config.json"
-    peft_path.write_text(json.dumps(peft_config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if dry_run or not peft_path.is_file():
+        peft_path.write_text(json.dumps(peft_config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
     # Ollama Modelfile + llama.cpp GGUF conversion recipe
     has_gguf = bool(gguf_lora_path and gguf_lora_path.is_file())
@@ -819,6 +874,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--eval-samples", type=int, default=40, help="Validation rows to generate live GPU predictions for")
     p.add_argument("--export-gguf", action="store_true", help="Convert trained PEFT LoRA to Ollama/llama.cpp f16 GGUF")
     p.add_argument("--export-merged-q4", action="store_true", help="Merge LoRA into base model and quantize standalone Q4_K_M GGUF for mmapped Pi 5 Ollama")
+    p.add_argument("--merge-only-adapter", type=Path, default=None, help="Skip GPU training; merge an existing trained PEFT adapter dir into standalone Q4_K_M GGUF (works on CPU high-RAM)")
     p.add_argument("--quant-type", default="Q4_K_M", help="llama-quantize type for --export-merged-q4 (default: Q4_K_M)")
     p.add_argument("--dry-run", action="store_true", help="Validate dataset & emit PEFT/Ollama/LiteRT specs + manifest without GPU")
     p.add_argument("--json", action="store_true", help="Print adapter manifest JSON to stdout")
@@ -834,29 +890,51 @@ def main(argv: list[str] | None = None) -> int:
     merged_quant: str | None = None
     if not args.dry_run:
         try:
-            trained_weights = run_gpu_lora_training(
-                model_preset_key=args.model,
-                gpu_profile_key=args.gpu,
-                dataset_path=args.dataset,
-                out_dir=args.out_dir,
-                epochs=args.epochs,
-                learning_rate=args.lr,
-                eval_samples=args.eval_samples,
-            )
-            if args.export_gguf:
-                gguf_lora = convert_lora_to_gguf(
-                    adapter_dir=args.out_dir,
-                    base_model_hf_repo=MODEL_PRESETS[args.model]["hf_repo"],
-                    adapter_id=args.adapter_id,
-                    outtype="f16",
-                )
-            if args.export_merged_q4:
+            if args.merge_only_adapter is not None:
+                import shutil
+
+                src_dir = args.merge_only_adapter
+                args.out_dir.mkdir(parents=True, exist_ok=True)
+                if src_dir.resolve() != args.out_dir.resolve():
+                    for item in src_dir.iterdir():
+                        if item.is_file():
+                            shutil.copy2(item, args.out_dir / item.name)
+                st_path = args.out_dir / "adapter_model.safetensors"
+                bin_path = args.out_dir / "adapter_model.bin"
+                trained_weights = st_path if st_path.is_file() else (bin_path if bin_path.is_file() else None)
+                existing_gguf = args.out_dir / f"{args.adapter_id}.gguf"
+                if existing_gguf.is_file():
+                    gguf_lora = existing_gguf
                 merged_gguf, merged_quant = export_merged_gguf_q4(
                     adapter_dir=args.out_dir,
                     base_model_hf_repo=MODEL_PRESETS[args.model]["hf_repo"],
                     adapter_id=args.adapter_id,
                     quant_type=args.quant_type,
                 )
+            else:
+                trained_weights = run_gpu_lora_training(
+                    model_preset_key=args.model,
+                    gpu_profile_key=args.gpu,
+                    dataset_path=args.dataset,
+                    out_dir=args.out_dir,
+                    epochs=args.epochs,
+                    learning_rate=args.lr,
+                    eval_samples=args.eval_samples,
+                )
+                if args.export_gguf:
+                    gguf_lora = convert_lora_to_gguf(
+                        adapter_dir=args.out_dir,
+                        base_model_hf_repo=MODEL_PRESETS[args.model]["hf_repo"],
+                        adapter_id=args.adapter_id,
+                        outtype="f16",
+                    )
+                if args.export_merged_q4:
+                    merged_gguf, merged_quant = export_merged_gguf_q4(
+                        adapter_dir=args.out_dir,
+                        base_model_hf_repo=MODEL_PRESETS[args.model]["hf_repo"],
+                        adapter_id=args.adapter_id,
+                        quant_type=args.quant_type,
+                    )
         except Exception as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
