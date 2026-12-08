@@ -19,6 +19,13 @@ MODE="all"
 MODEL="gemma-4-e2b"
 WORKSPACE="."
 OUT_DIR=""
+BENCH_DIR=""
+MUJOCO_DIR=""
+SYNTHETIC_VLM_COUNT="120"
+SYNTHETIC_MICRO_COUNT="480"
+EPOCHS="3"
+EVAL_SAMPLES="40"
+EXPORT_GGUF=0
 SYNC="none"
 HF_REPO=""
 DRIVE_DIR="/content/drive/MyDrive/graft-cell-adapters"
@@ -33,10 +40,17 @@ Graft Robotics Google Colab CLI Sleep-Time Consolidation
 
 Options:
   --gpu L4|A100|H100|G4            Target Colab GPU runtime (G4 = 96 GB Blackwell) [default: L4]
-  --mode vlm-lora|micro-head|smolvla|all   Consolidation mode [default: all]
+  --mode vlm-lora|micro-head|vlm+micro|smolvla|all   Consolidation mode [default: all]
   --model gemma-4-e2b|gemma-4-e4b|qwen3.5-2b  Base VLM preset [default: gemma-4-e2b]
   --auth oauth2|adc                Colab CLI auth strategy [default: oauth2]
   --workspace <dir>                Robot cell workspace containing .robot-gate/ [default: .]
+  --bench-dir <dir>                Optional bench-record.json directory to ingest
+  --mujoco-dir <dir>               Optional directory of MuJoCo .xml scenes to ingest
+  --synthetic-vlm-count <int>      Synthetic VLM SFT sample count [default: 120]
+  --synthetic-micro-count <int>    Synthetic T1 micro-head sample count [default: 480]
+  --epochs <int>                   VLM LoRA training epochs [default: 3]
+  --eval-samples <int>             Validation rows to evaluate live on Colab GPU [default: 40]
+  --export-gguf                    Convert trained PEFT LoRA to Ollama/llama.cpp f16 GGUF on Colab
   --out-dir <dir>                  Output directory for datasets, adapters, eval gate
   --sync none|hf|drive             Checkpoint sync target [default: none]
   --hf-repo <org/repo>             Hugging Face Hub repo ID when --sync hf
@@ -55,6 +69,13 @@ while [[ $# -gt 0 ]]; do
     --model) MODEL="${2:-}"; shift 2 ;;
     --auth) COLAB_AUTH="${2:-}"; shift 2 ;;
     --workspace) WORKSPACE="${2:-}"; shift 2 ;;
+    --bench-dir) BENCH_DIR="${2:-}"; shift 2 ;;
+    --mujoco-dir) MUJOCO_DIR="${2:-}"; shift 2 ;;
+    --synthetic-vlm-count) SYNTHETIC_VLM_COUNT="${2:-}"; shift 2 ;;
+    --synthetic-micro-count) SYNTHETIC_MICRO_COUNT="${2:-}"; shift 2 ;;
+    --epochs) EPOCHS="${2:-}"; shift 2 ;;
+    --eval-samples) EVAL_SAMPLES="${2:-}"; shift 2 ;;
+    --export-gguf) EXPORT_GGUF=1; shift ;;
     --out-dir) OUT_DIR="${2:-}"; shift 2 ;;
     --sync) SYNC="${2:-}"; shift 2 ;;
     --hf-repo) HF_REPO="${2:-}"; shift 2 ;;
@@ -71,8 +92,8 @@ case "$GPU" in
 esac
 
 case "$MODE" in
-  vlm-lora|micro-head|smolvla|all) ;;
-  *) echo "Invalid --mode '$MODE' (expected vlm-lora|micro-head|smolvla|all)" >&2; exit 2 ;;
+  vlm-lora|micro-head|vlm+micro|smolvla|all) ;;
+  *) echo "Invalid --mode '$MODE' (expected vlm-lora|micro-head|vlm+micro|smolvla|all)" >&2; exit 2 ;;
 esac
 
 case "$SYNC" in
@@ -125,13 +146,23 @@ echo "  notice: 0 PL/SIL software tooling only; never replaces hardwired ISO 138
 
 # Step 1: Build local offline SFT + Micro-Head datasets from .robot-gate artifacts
 DATASET_DIR="${OUT_DIR}/dataset"
-python3 "${SCRIPT_DIR}/dataset_builder.py" \
-  --workspace "$WORKSPACE" \
+DS_ARGS=(
+  --workspace "$WORKSPACE"
   --out-dir "$DATASET_DIR"
+  --synthetic-vlm-count "$SYNTHETIC_VLM_COUNT"
+  --synthetic-micro-count "$SYNTHETIC_MICRO_COUNT"
+)
+if [[ -n "$BENCH_DIR" ]]; then
+  DS_ARGS+=(--bench-dir "$BENCH_DIR")
+fi
+if [[ -n "$MUJOCO_DIR" ]]; then
+  DS_ARGS+=(--mujoco-dir "$MUJOCO_DIR")
+fi
+python3 "${SCRIPT_DIR}/dataset_builder.py" "${DS_ARGS[@]}"
 
 # Step 2: Train T1 Micro-Head locally on CPU (<2s on Pi 5, <50 KB artifact)
 MICRO_DIR="${OUT_DIR}/micro_head"
-if [[ "$MODE" == "micro-head" || "$MODE" == "all" ]]; then
+if [[ "$MODE" == "micro-head" || "$MODE" == "vlm+micro" || "$MODE" == "all" ]]; then
   python3 "${SCRIPT_DIR}/train_micro_head.py" \
     --dataset "${DATASET_DIR}/micro_head_dataset.jsonl" \
     --out-dir "$MICRO_DIR"
@@ -143,12 +174,13 @@ SMOLVLA_DIR="${OUT_DIR}/smolvla"
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[dry-run] Validating Colab GPU recipes offline (0 compute units consumed)."
-  if [[ "$MODE" == "vlm-lora" || "$MODE" == "all" ]]; then
+  if [[ "$MODE" == "vlm-lora" || "$MODE" == "vlm+micro" || "$MODE" == "all" ]]; then
     python3 "${SCRIPT_DIR}/train_vlm_lora.py" \
       --dataset "${DATASET_DIR}/vlm_sft.jsonl" \
       --out-dir "$LORA_DIR" \
       --model "$MODEL" \
       --gpu "$GPU" \
+      --epochs "$EPOCHS" \
       --dry-run
   fi
   if [[ "$MODE" == "smolvla" || "$MODE" == "all" ]]; then
@@ -163,7 +195,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "  colab --auth ${COLAB_AUTH} exec -s graft-consolidate-${TIMESTAMP} --timeout 0 <train_runner.py>"
   echo "  colab --auth ${COLAB_AUTH} download -s graft-consolidate-${TIMESTAMP} /content/graft_out.tar.gz ${OUT_DIR}/graft_out.tar.gz"
   echo "  colab --auth ${COLAB_AUTH} stop -s graft-consolidate-${TIMESTAMP}  # always enforced by EXIT/INT/TERM trap"
-else
+elif [[ "$MODE" != "micro-head" ]]; then
   echo "[colab] Provisioning Colab runtime (--gpu ${GPU}, --auth ${COLAB_AUTH})..."
   COLAB_SESSION_ID="graft-consolidate-${TIMESTAMP}"
   colab_cmd new -s "$COLAB_SESSION_ID" --gpu "$GPU"
@@ -179,6 +211,9 @@ else
     --env "GRAFT_MODE=${MODE}"
     --env "GRAFT_MODEL=${MODEL}"
     --env "GRAFT_GPU=${GPU}"
+    --env "GRAFT_EPOCHS=${EPOCHS}"
+    --env "GRAFT_EVAL_SAMPLES=${EVAL_SAMPLES}"
+    --env "GRAFT_EXPORT_GGUF=${EXPORT_GGUF}"
     --env "GRAFT_SYNC=${SYNC}"
     --env "GRAFT_DRIVE_DIR=${DRIVE_DIR}/${TIMESTAMP}"
   )
@@ -219,26 +254,34 @@ with tarfile.open("/content/graft_bundle.tar.gz", "r:gz") as tf:
 mode = os.environ["GRAFT_MODE"]
 model = os.environ["GRAFT_MODEL"]
 gpu = os.environ["GRAFT_GPU"]
+epochs = os.environ.get("GRAFT_EPOCHS", "3")
+eval_samples = os.environ.get("GRAFT_EVAL_SAMPLES", "40")
+export_gguf = os.environ.get("GRAFT_EXPORT_GGUF", "0") == "1"
 
-if mode in ("vlm-lora", "all"):
+if mode in ("vlm-lora", "vlm+micro", "all"):
     print("[colab] Installing/upgrading transformers, peft, trl, datasets, accelerate, bitsandbytes, sentencepiece...", flush=True)
     run_stream(
         [sys.executable, "-m", "pip", "install", "-q", "-U", "transformers", "peft", "trl", "datasets", "accelerate", "bitsandbytes", "sentencepiece"]
     )
-    run_stream(
-        [
-            sys.executable,
-            str(work / "trainer" / "train_vlm_lora.py"),
-            "--dataset",
-            str(work / "dataset" / "vlm_sft.jsonl"),
-            "--out-dir",
-            str(out / "vlm_lora"),
-            "--model",
-            model,
-            "--gpu",
-            gpu,
-        ]
-    )
+    vlm_cmd = [
+        sys.executable,
+        str(work / "trainer" / "train_vlm_lora.py"),
+        "--dataset",
+        str(work / "dataset" / "vlm_sft.jsonl"),
+        "--out-dir",
+        str(out / "vlm_lora"),
+        "--model",
+        model,
+        "--gpu",
+        gpu,
+        "--epochs",
+        epochs,
+        "--eval-samples",
+        eval_samples,
+    ]
+    if export_gguf:
+        vlm_cmd.append("--export-gguf")
+    run_stream(vlm_cmd)
 
 if mode in ("smolvla", "all"):
     print("[colab] Installing lerobot for SmolVLA skill recipe...", flush=True)
@@ -254,8 +297,15 @@ if mode in ("smolvla", "all"):
         ]
     )
 
+def _pack_filter(tarinfo):
+    # Skip large tokenizer.json / checkpoints in download tarball to keep transfer lean
+    base = pathlib.Path(tarinfo.name).name
+    if base in ("tokenizer.json", "checkpoints"):
+        return None
+    return tarinfo
+
 with tarfile.open("/content/graft_out.tar.gz", "w:gz") as tf:
-    tf.add(out, arcname=".")
+    tf.add(out, arcname=".", filter=_pack_filter)
 print("REMOTE_OUT_TAR=/content/graft_out.tar.gz", flush=True)
 PYEOF
 

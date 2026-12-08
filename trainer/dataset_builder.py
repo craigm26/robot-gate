@@ -55,7 +55,8 @@ WATCH_SPACE_SCENE_SYSTEM = (
     "its black servo motors, cables, and aluminum rails. Reply ONLY valid JSON matching: "
     '{"hand_present":false,"summary":"short scene summary","objects":[{"label":"red_lego_brick",'
     '"role":"object","size_mm":[16,32,10],"x":0.5,"y":0.5,"fits_box":true,"reason":"small brick"}]}. '
-    'Rules: role must be "object", "target", or "intrusion". Never list the robot arm itself.'
+    'Rules: role must be "object", "target", or "intrusion". Every item in objects (including target '
+    "and intrusion) MUST include positive [w,d,h] size_mm and boolean fits_box. Never list the robot arm itself."
 )
 
 WATCH_SPACE_FIT_SYSTEM = (
@@ -504,17 +505,25 @@ def ingest_mujoco_scenes(mujoco_dir: Path | None) -> tuple[list[dict[str, Any]],
         scene_count += 1
         objects: list[dict[str, Any]] = []
         hand_present = False
+        prompt_items: list[str] = []
         for body in root.iter("body"):
             name = (body.attrib.get("name") or "").strip()
             low = name.lower()
-            if not name or any(arm_kw in low for arm_kw in ("robot", "arm", "link", "servo", "rail", "base", "gripper")):
+            if not name or any(arm_kw in low for arm_kw in ("robot", "arm", "link", "servo", "rail", "base", "gripper", "duck", "leg", "foot", "head", "neck", "hip", "knee", "ankle", "torso", "trunk", "chassis", "wheel")):
                 continue
             geom = body.find("geom")
-            size_attr = (geom.attrib.get("size") if geom is not None else "0.015 0.015 0.01").split()
-            dims_mm = [round(max(8.0, float(s) * 2000.0), 1) for s in (size_attr + ["0.01", "0.01"])[:3]]
+            raw_size = geom.attrib.get("size") if geom is not None else None
+            size_attr = (raw_size if raw_size else "0.015 0.015 0.01").split()
+            try:
+                dims_mm = [round(max(8.0, abs(float(s)) * 2000.0), 1) for s in (size_attr + ["0.01", "0.01"])[:3]]
+            except ValueError:
+                dims_mm = [30.0, 30.0, 20.0]
             pos_attr = (body.attrib.get("pos") or "0.1 0.0 0.05").split()
-            px = float(pos_attr[0]) if len(pos_attr) >= 1 else 0.1
-            py = float(pos_attr[1]) if len(pos_attr) >= 2 else 0.0
+            try:
+                px = float(pos_attr[0]) if len(pos_attr) >= 1 else 0.1
+                py = float(pos_attr[1]) if len(pos_attr) >= 2 else 0.0
+            except ValueError:
+                px, py = 0.1, 0.0
             nx = round(max(0.05, min(0.95, 0.5 - py * 1.2)), 3)
             ny = round(max(0.05, min(0.95, 0.75 - px * 1.4)), 3)
             is_hand = any(k in low for k in ("hand", "human", "person", "finger"))
@@ -523,6 +532,8 @@ def ingest_mujoco_scenes(mujoco_dir: Path | None) -> tuple[list[dict[str, Any]],
                 hand_present = True
             role = "intrusion" if is_hand else ("target" if is_target else "object")
             fits = role == "object" and min(dims_mm[0], dims_mm[1]) <= 38.0 and max(dims_mm[0], dims_mm[1]) <= 112.0
+            if len(objects) >= 5:
+                continue
             objects.append(
                 {
                     "label": name,
@@ -534,11 +545,13 @@ def ingest_mujoco_scenes(mujoco_dir: Path | None) -> tuple[list[dict[str, Any]],
                     "reason": f"MuJoCo scene body {name}",
                 }
             )
+            prompt_items.append(f"{name}({role},size_mm={dims_mm}) at ({nx},{ny})")
         resp = {
             "hand_present": hand_present,
             "summary": f"MuJoCo tabletop scene {xml_path.stem} with {len(objects)} item(s); robot arm excluded.",
             "objects": objects,
         }
+        items_desc = "; ".join(prompt_items) if prompt_items else "empty tabletop"
         rows.append(
             {
                 "id": f"mujoco-{xml_path.stem}",
@@ -546,7 +559,14 @@ def ingest_mujoco_scenes(mujoco_dir: Path | None) -> tuple[list[dict[str, Any]],
                 "source": xml_path.name,
                 "messages": [
                     {"role": "system", "content": WATCH_SPACE_SCENE_SYSTEM},
-                    {"role": "user", "content": f"MuJoCo scene={xml_path.name} target_container=open_box(120x80x60mm)"},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"MuJoCo scene={xml_path.name} target_container=open_box(120x80x60mm): "
+                            f"robot arm visible; tabletop items: {items_desc}; "
+                            f"{'human hand present.' if hand_present else 'no human hands.'}"
+                        ),
+                    },
                     {"role": "assistant", "content": json.dumps(resp, separators=(",", ":"))},
                 ],
                 "ground_truth": {

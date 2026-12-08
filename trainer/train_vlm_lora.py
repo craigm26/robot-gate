@@ -141,6 +141,51 @@ def load_and_validate_sft_jsonl(dataset_path: Path) -> tuple[list[dict[str, Any]
     return rows, task_counts
 
 
+def convert_lora_to_gguf(
+    *,
+    adapter_dir: Path,
+    base_model_hf_repo: str,
+    adapter_id: str,
+    outtype: str = "f16",
+) -> Path:
+    """Convert a trained PEFT LoRA directory to an Ollama/llama.cpp GGUF adapter file."""
+    import os
+    import subprocess
+
+    gguf_out = adapter_dir / f"{adapter_id}.gguf"
+    llama_cpp_dir = Path(os.environ.get("LLAMA_CPP_DIR", "/tmp/llama.cpp"))
+    converter = llama_cpp_dir / "convert_lora_to_gguf.py"
+    if not converter.is_file():
+        print(f"[train_vlm_lora] Cloning llama.cpp (shallow) into {llama_cpp_dir} for GGUF conversion...", flush=True)
+        subprocess.run(
+            ["git", "clone", "--depth", "1", "https://github.com/ggml-org/llama.cpp.git", str(llama_cpp_dir)],
+            check=True,
+        )
+    print("[train_vlm_lora] Ensuring gguf Python package is installed...", flush=True)
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "gguf"], check=True)
+    cmd = [
+        sys.executable,
+        str(converter),
+        str(adapter_dir),
+        "--base-model-id",
+        base_model_hf_repo,
+        "--outfile",
+        str(gguf_out),
+        "--outtype",
+        outtype,
+    ]
+    print(f"[train_vlm_lora] Running GGUF LoRA conversion -> {gguf_out.name}", flush=True)
+    subprocess.run(cmd, check=True)
+    if not gguf_out.is_file():
+        raise RuntimeError(f"GGUF conversion completed without creating {gguf_out}")
+    print(
+        f"[train_vlm_lora] Exported Ollama GGUF LoRA: {gguf_out.name} "
+        f"({gguf_out.stat().st_size / (1024 * 1024):.2f} MB)",
+        flush=True,
+    )
+    return gguf_out
+
+
 def write_export_artifacts(
     *,
     out_dir: Path,
@@ -154,6 +199,7 @@ def write_export_artifacts(
     task_counts: dict[str, int],
     dry_run: bool,
     trained_weights_path: Path | None = None,
+    gguf_lora_path: Path | None = None,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     preset = MODEL_PRESETS[model_preset_key]
@@ -182,19 +228,32 @@ def write_export_artifacts(
     peft_path.write_text(json.dumps(peft_config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
     # Ollama Modelfile + llama.cpp GGUF conversion recipe
+    has_gguf = bool(gguf_lora_path and gguf_lora_path.is_file())
+    adapter_line = (
+        f"ADAPTER ./{gguf_lora_path.name}"
+        if has_gguf and gguf_lora_path is not None
+        else f"# ADAPTER ./{adapter_id}.gguf"
+    )
     modelfile_text = "\n".join(
         [
             f"# Graft Robotics Cell Adapter Modelfile ({adapter_id})",
             "# 0 PL/SIL software perception adapter only; never replaces ISO 13850 hardware E-stop.",
             f"FROM {preset['ollama_base']}",
-            f"# After converting PEFT LoRA via llama.cpp convert_lora_to_gguf.py:",
-            f"#   python3 convert_lora_to_gguf.py {out_dir} --outfile {out_dir / (adapter_id + '.gguf')}",
-            f"# ADAPTER ./{adapter_id}.gguf",
+            *(
+                []
+                if has_gguf
+                else [
+                    "# After converting PEFT LoRA via llama.cpp convert_lora_to_gguf.py:",
+                    f"#   python3 convert_lora_to_gguf.py {out_dir} --base-model-id {preset['hf_repo']} --outfile {out_dir / (adapter_id + '.gguf')} --outtype f16",
+                ]
+            ),
+            adapter_line,
             "PARAMETER temperature 0",
             "PARAMETER top_p 0.9",
             "PARAMETER num_predict 360",
             'SYSTEM """You are a strict-JSON robotics perception and safety critic. '
-            'Ignore the robot arm links and servos. Never override deterministic DENY verdicts."""',
+            'Ignore the robot arm links and servos. Every object in watch_space_scene MUST include positive size_mm and boolean fits_box. '
+            'Never override deterministic DENY verdicts."""',
             "",
         ]
     )
@@ -284,6 +343,12 @@ def write_export_artifacts(
         manifest["artifacts"]["weights"] = {
             "path": str(trained_weights_path),
             "sha256": sha256_file(trained_weights_path),
+        }
+    if gguf_lora_path and gguf_lora_path.is_file():
+        manifest["artifacts"]["gguf_lora"] = {
+            "path": str(gguf_lora_path),
+            "sha256": sha256_file(gguf_lora_path),
+            "size_mb": round(gguf_lora_path.stat().st_size / (1024 * 1024), 6),
         }
 
     manifest_path = out_dir / "adapter_manifest.json"
@@ -543,6 +608,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--adapter-id", default="cell-vlm-lora-v1", help="Adapter identifier for vLLM/Ollama registration")
     p.add_argument("--epochs", type=int, default=3, help="Number of SFT epochs")
     p.add_argument("--lr", type=float, default=2e-4, help="Peak learning rate")
+    p.add_argument("--eval-samples", type=int, default=40, help="Validation rows to generate live GPU predictions for")
+    p.add_argument("--export-gguf", action="store_true", help="Convert trained PEFT LoRA to Ollama/llama.cpp f16 GGUF")
     p.add_argument("--dry-run", action="store_true", help="Validate dataset & emit PEFT/Ollama/LiteRT specs + manifest without GPU")
     p.add_argument("--json", action="store_true", help="Print adapter manifest JSON to stdout")
     return p.parse_args(argv)
@@ -552,6 +619,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     rows, task_counts = load_and_validate_sft_jsonl(args.dataset)
     trained_weights: Path | None = None
+    gguf_lora: Path | None = None
     if not args.dry_run:
         try:
             trained_weights = run_gpu_lora_training(
@@ -561,8 +629,16 @@ def main(argv: list[str] | None = None) -> int:
                 out_dir=args.out_dir,
                 epochs=args.epochs,
                 learning_rate=args.lr,
+                eval_samples=args.eval_samples,
             )
-        except RuntimeError as exc:
+            if args.export_gguf:
+                gguf_lora = convert_lora_to_gguf(
+                    adapter_dir=args.out_dir,
+                    base_model_hf_repo=MODEL_PRESETS[args.model]["hf_repo"],
+                    adapter_id=args.adapter_id,
+                    outtype="f16",
+                )
+        except Exception as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
 
@@ -578,6 +654,7 @@ def main(argv: list[str] | None = None) -> int:
         task_counts=task_counts,
         dry_run=args.dry_run,
         trained_weights_path=trained_weights,
+        gguf_lora_path=gguf_lora,
     )
     if args.json:
         print(json.dumps(manifest, indent=2, sort_keys=True))
