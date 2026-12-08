@@ -52,7 +52,7 @@ MODEL_PRESETS: dict[str, dict[str, Any]] = {
         "max_seq_len": 2048,
     },
     "qwen3.5-2b": {
-        "hf_repo": "Qwen/Qwen3.5-2B-Instruct",
+        "hf_repo": "Qwen/Qwen3.5-2B",
         "ollama_base": "qwen3.5:2b",
         "vllm_served_name": "qwen3.5-2b",
         "litert_family": "qwen3.5-2b-int4",
@@ -291,6 +291,47 @@ def write_export_artifacts(
     return manifest
 
 
+def _format_chat_for_sft(tokenizer: Any, messages: list[dict[str, Any]], *, add_generation_prompt: bool = False) -> str:
+    """Render chat messages via tokenizer template with safe system-merge fallback."""
+    clean_msgs = [{"role": str(m.get("role", "user")), "content": str(m.get("content", ""))} for m in messages]
+    if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
+        try:
+            return str(
+                tokenizer.apply_chat_template(
+                    clean_msgs,
+                    tokenize=False,
+                    add_generation_prompt=add_generation_prompt,
+                )
+            )
+        except Exception:
+            # Merge leading system message into first user turn for templates without system role
+            merged: list[dict[str, str]] = []
+            sys_prefix = ""
+            for m in clean_msgs:
+                if m["role"] == "system":
+                    sys_prefix = (sys_prefix + "\n" + m["content"]).strip()
+                elif m["role"] == "user" and sys_prefix:
+                    merged.append({"role": "user", "content": f"{sys_prefix}\n\n{m['content']}"})
+                    sys_prefix = ""
+                else:
+                    merged.append(m)
+            if merged:
+                try:
+                    return str(
+                        tokenizer.apply_chat_template(
+                            merged,
+                            tokenize=False,
+                            add_generation_prompt=add_generation_prompt,
+                        )
+                    )
+                except Exception:
+                    pass
+    parts = [f"{m['role'].upper()}: {m['content']}" for m in clean_msgs]
+    if add_generation_prompt:
+        parts.append("ASSISTANT:")
+    return "\n\n".join(parts)
+
+
 def run_gpu_lora_training(
     *,
     model_preset_key: str,
@@ -299,13 +340,15 @@ def run_gpu_lora_training(
     out_dir: Path,
     epochs: int,
     learning_rate: float,
+    eval_samples: int = 24,
 ) -> Path:
     """Execute real PyTorch + PEFT + TRL LoRA fine-tuning on a CUDA GPU runtime (Colab)."""
     try:
         import torch  # type: ignore[import-not-found]
-        from datasets import load_dataset  # type: ignore[import-not-found]
+        from datasets import Dataset  # type: ignore[import-not-found]
         from peft import LoraConfig  # type: ignore[import-not-found]
-        from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig  # type: ignore[import-not-found]
+        import transformers  # type: ignore[import-not-found]
+        from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore[import-not-found]
         from trl import SFTConfig, SFTTrainer  # type: ignore[import-not-found]
     except ImportError as exc:
         raise RuntimeError(
@@ -320,6 +363,8 @@ def run_gpu_lora_training(
     gpu = GPU_PROFILES[gpu_profile_key]
     quant_cfg = None
     if "4bit" in gpu["quantization"]:
+        from transformers import BitsAndBytesConfig  # type: ignore[import-not-found]
+
         quant_cfg = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
@@ -331,12 +376,22 @@ def run_gpu_lora_training(
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    model = AutoModelForCausalLM.from_pretrained(
-        preset["hf_repo"],
-        quantization_config=quant_cfg,
-        torch_dtype=torch.bfloat16,
-        device_map="auto",
-    )
+    load_kwargs: dict[str, Any] = {
+        "torch_dtype": torch.bfloat16,
+        "device_map": "auto",
+    }
+    if quant_cfg is not None:
+        load_kwargs["quantization_config"] = quant_cfg
+
+    model = None
+    auto_vlm_cls = getattr(transformers, "AutoModelForImageTextToText", None)
+    if auto_vlm_cls is not None:
+        try:
+            model = auto_vlm_cls.from_pretrained(preset["hf_repo"], **load_kwargs)
+        except Exception:
+            model = None
+    if model is None:
+        model = AutoModelForCausalLM.from_pretrained(preset["hf_repo"], **load_kwargs)
 
     lora_cfg = LoraConfig(
         r=gpu["lora_r"],
@@ -347,8 +402,12 @@ def run_gpu_lora_training(
         target_modules=preset["target_modules"],
     )
 
-    ds = load_dataset("json", data_files=str(dataset_path), split="train")
-    train_ds = ds.filter(lambda r: r.get("split", "train") == "train")
+    raw_rows, _ = load_and_validate_sft_jsonl(dataset_path)
+    train_rows = [r for r in raw_rows if r.get("split", "train") == "train"] or raw_rows
+    val_rows = [r for r in raw_rows if r.get("split") == "val"]
+
+    train_texts = [_format_chat_for_sft(tokenizer, r["messages"], add_generation_prompt=False) for r in train_rows]
+    train_ds = Dataset.from_dict({"text": train_texts})
 
     sft_cfg = SFTConfig(
         output_dir=str(out_dir / "checkpoints"),
@@ -357,9 +416,10 @@ def run_gpu_lora_training(
         gradient_accumulation_steps=gpu["grad_accum_steps"],
         learning_rate=learning_rate,
         bf16=True,
-        logging_steps=10,
-        save_strategy="epoch",
+        logging_steps=5,
+        save_strategy="no",
         max_length=preset["max_seq_len"],
+        dataset_text_field="text",
         report_to=[],
     )
 
@@ -370,9 +430,60 @@ def run_gpu_lora_training(
         peft_config=lora_cfg,
         processing_class=tokenizer,
     )
-    trainer.train()
+    train_result = trainer.train()
+    out_dir.mkdir(parents=True, exist_ok=True)
     trainer.model.save_pretrained(str(out_dir))
     tokenizer.save_pretrained(str(out_dir))
+
+    # Generate real validation predictions on GPU for offline eval_suite.py grading
+    eval_subset = val_rows[: max(0, eval_samples)]
+    if eval_subset:
+        trainer.model.eval()
+        preds_path = out_dir / "vlm_predictions.jsonl"
+        pred_lines: list[str] = []
+        with torch.no_grad():
+            for row in eval_subset:
+                prompt_msgs = [m for m in row["messages"] if m.get("role") != "assistant"]
+                prompt_text = _format_chat_for_sft(tokenizer, prompt_msgs, add_generation_prompt=True)
+                inputs = tokenizer(prompt_text, return_tensors="pt").to(trainer.model.device)
+                gen = trainer.model.generate(
+                    **inputs,
+                    max_new_tokens=360,
+                    do_sample=False,
+                    pad_token_id=tokenizer.pad_token_id,
+                    eos_token_id=tokenizer.eos_token_id,
+                )
+                new_tokens = gen[0][inputs["input_ids"].shape[-1] :]
+                decoded = tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
+                # Extract first JSON object if wrapped in code fences or thinking prefix
+                if "{" in decoded and "}" in decoded:
+                    start_i = decoded.find("{")
+                    end_i = decoded.rfind("}")
+                    candidate = decoded[start_i : end_i + 1]
+                    try:
+                        json.loads(candidate)
+                        decoded = candidate
+                    except Exception:
+                        pass
+                pred_lines.append(json.dumps({"id": row["id"], "prediction": decoded}, sort_keys=True))
+        preds_path.write_text("\n".join(pred_lines) + "\n", encoding="utf-8")
+
+    metrics_path = out_dir / "train_metrics.json"
+    metrics_path.write_text(
+        json.dumps(
+            {
+                "gpu_name": torch.cuda.get_device_name(0),
+                "train_loss": getattr(train_result, "training_loss", None),
+                "train_samples": len(train_rows),
+                "val_predictions_generated": len(eval_subset),
+                "epochs": epochs,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
     safetensors = out_dir / "adapter_model.safetensors"
     bin_weights = out_dir / "adapter_model.bin"

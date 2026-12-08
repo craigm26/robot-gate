@@ -175,15 +175,6 @@ else
     -C "$(dirname "$SCRIPT_DIR")" "$(basename "$SCRIPT_DIR")"
   colab_cmd upload -s "$COLAB_SESSION_ID" "$BUNDLE_TAR" /content/graft_bundle.tar.gz
 
-  if [[ "$MODE" == "vlm-lora" || "$MODE" == "all" ]]; then
-    echo "[colab] Installing VLM LoRA dependencies on remote VM..."
-    colab_cmd install -s "$COLAB_SESSION_ID" transformers peft trl datasets accelerate bitsandbytes sentencepiece
-  fi
-  if [[ "$MODE" == "smolvla" || "$MODE" == "all" ]]; then
-    echo "[colab] Installing SmolVLA / LeRobot dependencies on remote VM..."
-    colab_cmd install -s "$COLAB_SESSION_ID" lerobot
-  fi
-
   EXEC_ENV_ARGS=(
     --env "GRAFT_MODE=${MODE}"
     --env "GRAFT_MODEL=${MODEL}"
@@ -191,12 +182,16 @@ else
     --env "GRAFT_SYNC=${SYNC}"
     --env "GRAFT_DRIVE_DIR=${DRIVE_DIR}/${TIMESTAMP}"
   )
-  if [[ -n "${HF_TOKEN:-}" ]]; then
-    EXEC_ENV_ARGS+=(--env "HF_TOKEN=${HF_TOKEN}")
+  RESOLVED_HF_TOKEN="${HF_TOKEN:-}"
+  if [[ -z "$RESOLVED_HF_TOKEN" && -f "${HOME}/.cache/huggingface/token" ]]; then
+    RESOLVED_HF_TOKEN="$(tr -d '\r\n' < "${HOME}/.cache/huggingface/token")"
+  fi
+  if [[ -n "$RESOLVED_HF_TOKEN" ]]; then
+    EXEC_ENV_ARGS+=(--env "HF_TOKEN=${RESOLVED_HF_TOKEN}")
   fi
 
   colab_cmd exec -s "$COLAB_SESSION_ID" --timeout 0 "${EXEC_ENV_ARGS[@]}" <<'PYEOF'
-import os, pathlib, subprocess, tarfile
+import os, pathlib, subprocess, sys, tarfile
 
 work = pathlib.Path("/content/graft_work")
 out = pathlib.Path("/content/out")
@@ -210,9 +205,14 @@ model = os.environ["GRAFT_MODEL"]
 gpu = os.environ["GRAFT_GPU"]
 
 if mode in ("vlm-lora", "all"):
+    print("[colab] Installing/upgrading transformers, peft, trl, datasets, accelerate, sentencepiece...")
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "-q", "-U", "transformers", "peft", "trl", "datasets", "accelerate", "sentencepiece"],
+        check=True,
+    )
     subprocess.run(
         [
-            "python3",
+            sys.executable,
             str(work / "trainer" / "train_vlm_lora.py"),
             "--dataset",
             str(work / "dataset" / "vlm_sft.jsonl"),
@@ -227,9 +227,11 @@ if mode in ("vlm-lora", "all"):
     )
 
 if mode in ("smolvla", "all"):
+    print("[colab] Installing lerobot for SmolVLA skill recipe...")
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "lerobot"], check=True)
     subprocess.run(
         [
-            "python3",
+            sys.executable,
             str(work / "trainer" / "train_smolvla_skill.py"),
             "--out-dir",
             str(out / "smolvla"),
@@ -265,6 +267,9 @@ EVAL_ARGS=(
   --vlm-dataset "${DATASET_DIR}/vlm_sft.jsonl"
   --out-dir "$EVAL_DIR"
 )
+if [[ -f "${LORA_DIR}/vlm_predictions.jsonl" ]]; then
+  EVAL_ARGS+=(--vlm-predictions "${LORA_DIR}/vlm_predictions.jsonl")
+fi
 if [[ -f "${MICRO_DIR}/graft_micro_head.json" ]]; then
   EVAL_ARGS+=(
     --micro-head-weights "${MICRO_DIR}/graft_micro_head.json"
