@@ -25,6 +25,24 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import {
+  getAllRobotStageVisuals,
+  getAllRobotThumbnails,
+  getCncStageVisual,
+  getMotionProfile,
+  getRobotVisual,
+} from "./robot-visuals.mjs";
+import {
+  buildIntegratorSummary,
+  deleteCatalogEntity,
+  getTrayRecipe,
+  upsertCatalogCell,
+  upsertClient,
+  upsertFactory,
+  upsertLine,
+  upsertTrayRecipe,
+} from "./integrator-catalog.mjs";
+
+import {
   DEMO_MOVES,
   PRESET_LIST,
   SAFETY_NOTICE,
@@ -2312,6 +2330,8 @@ function enrichCellState(
     autoBoundLiveCell: Boolean(autoBoundLiveCell),
     hardware: { ...baseState.hardware, serialPorts, cameras, bridgeReachable, gatewayReachable },
     joints,
+    robotVisual: getRobotVisual(baseState.preset),
+    integratorCatalog: buildIntegratorSummary(workspaceDir),
   };
 }
 
@@ -2668,6 +2688,10 @@ const TOOL_DEFINITIONS = [
           enum: ["none", "cnc-haas-vf2", "cnc-tormach-1100mx", "cnc-fanuc-robodrill", "generic-vmc"],
           description: "Optional CNC tending keep-out template adding signed cnc_enclosure_wall, cnc_door_frame_header, and fixture_tray_deck keep-outs (never widens bounds).",
         },
+        clientName: { type: "string", description: "Optional integrator client name to organize this cell inside the local Fleet/Lines catalog." },
+        factoryName: { type: "string", description: "Optional factory/site name under clientName." },
+        lineName: { type: "string", description: "Optional production line name under factoryName." },
+        trayRecipeId: { type: "string", description: "Optional default reusable tray recipe id (e.g. billet-3x3-6061) to link to this cell." },
         optIn: { type: "object", description: "Optional opt-in extras (robotMdGateway, robotMd, rcan, rrf, rrfUrl, castorHal, cellMemory, localVlm, microHead; all false by default)." },
         enableCellMemory: { type: "boolean", description: "Optional opt-in: enable Tier-1 Cell Swap Memory (default false)." },
         enableLocalVlm: { type: "boolean", description: "Optional opt-in: enable Tier-2 loopback local VLM (default false)." },
@@ -2826,6 +2850,14 @@ const TOOL_DEFINITIONS = [
             slotH: { type: "number", minimum: 0, maximum: 1 },
             note: { type: "string" },
           },
+        },
+        trayRecipeId: {
+          type: "string",
+          description: "Optional saved integrator tray recipe id (e.g. billet-3x3-6061) to expand onto the camera image; optional trayGrid corners override defaultCorners.",
+        },
+        saveAsRecipe: {
+          type: "object",
+          description: "Optional metadata to save a mapped trayGrid as a reusable integrator tray recipe ({ name, material, pitchMm, partSizeMm, approachMm, clientId, lineId, notes }).",
         },
         workspaceDir: WS_PROP,
       },
@@ -3007,6 +3039,11 @@ const TOOL_DEFINITIONS = [
         organization: { type: "string" },
         mountHeightMm: { type: "number" },
         addChassisKeepOut: { type: "boolean" },
+        cncTendingTemplate: { type: "string" },
+        clientName: { type: "string" },
+        factoryName: { type: "string" },
+        lineName: { type: "string" },
+        trayRecipeId: { type: "string" },
         optIn: { type: "object" },
         enableCellMemory: { type: "boolean" },
         enableLocalVlm: { type: "boolean" },
@@ -3241,11 +3278,19 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_scene_marks",
-    description: "App-only: list, save, delete, clear, pin OAK-D snapshot, or measure_side_gap on iPhone LiDAR side frames. 0 PL/SIL information only.",
+    description: "App-only: list, save, delete, clear, pin OAK-D snapshot, measure_side_gap on iPhone LiDAR side frames, or manage local integrator Clients -> Factories -> Lines -> Cells -> Tray Recipes. 0 PL/SIL information only.",
     inputSchema: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["list", "save", "delete", "clear", "pin", "measure_side_gap"] },
+        action: {
+          type: "string",
+          enum: [
+            "list", "save", "delete", "clear", "pin", "measure_side_gap",
+            "integrator_get", "integrator_upsert_client", "integrator_upsert_factory",
+            "integrator_upsert_line", "integrator_upsert_cell", "integrator_upsert_tray_recipe",
+            "integrator_delete", "integrator_apply_tray_recipe",
+          ],
+        },
         snapshot: { type: "string" },
         frameSource: { type: "string", enum: ["oakd-lite", "usb-webcam", "iphone-lidar", "iphone-rgb"] },
         mark: { type: "object" },
@@ -3257,6 +3302,10 @@ const TOOL_DEFINITIONS = [
         markedRevision: { type: "number" },
         frameCapturedAt: { type: "string" },
         device: { type: "string" },
+        payload: { type: "object" },
+        entityType: { type: "string" },
+        recipeId: { type: "string" },
+        trayGrid: { type: "object" },
         workspaceDir: WS_PROP,
       },
       additionalProperties: false,
@@ -4377,6 +4426,27 @@ function writeScaffoldedCellAndReset(workspaceDir, args) {
     trust: { level: "L0_OBSERVE", cleanRuns: 0, leaseExpiresAt: null },
   });
   pushRuntimeReceipt(workspaceDir, result.receipt);
+  const clientName = String(args.clientName || args.client_name || "").trim();
+  const factoryName = String(args.factoryName || args.factory_name || "").trim();
+  const lineName = String(args.lineName || args.line_name || "").trim();
+  const trayRecipeId = String(args.trayRecipeId || args.tray_recipe_id || "").trim();
+  const cncTpl = String(args.cncTendingTemplate || args.cnc_tending_template || "none").trim().toLowerCase();
+  if (clientName || factoryName || lineName || trayRecipeId || (cncTpl && cncTpl !== "none")) {
+    try {
+      upsertCatalogCell(workspaceDir, {
+        cellName: result.cellName,
+        cellWorkspaceDir: result.workspaceDir,
+        preset: presetId,
+        cncTendingTemplate: cncTpl,
+        clientName: clientName || organization,
+        factoryName: factoryName || "Primary Shop",
+        lineName: lineName || "Line 1",
+        activeTrayRecipeId: trayRecipeId || null,
+      });
+    } catch {
+      // non-fatal
+    }
+  }
   return { presetId, result, state: enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR)) };
 }
 
@@ -4550,6 +4620,12 @@ async function handleToolCall(name, rawArgs) {
           ...state,
           scaffoldPreview: { written: false, preset: presetId, cellName, organization, workspaceDir, presetSpec: presetObj },
           presets: PRESET_LIST,
+          robotVisuals: {
+            active: getRobotVisual(presetId),
+            thumbs: getAllRobotThumbnails(),
+            stages: getAllRobotStageVisuals(),
+            cncStage: getCncStageVisual(args.cncTendingTemplate),
+          },
         },
       };
     }
@@ -4733,6 +4809,11 @@ async function handleToolCall(name, rawArgs) {
           video_devices: mergedHw.cameras.map((p) => ({ path: p, desc: "V4L2 Camera" })),
           recommendedDrivers: driverScan.recommendedDrivers,
           microduckEndpoints,
+          robotVisuals: {
+            active: getRobotVisual(state.preset),
+            thumbs: getAllRobotThumbnails(),
+            stages: getAllRobotStageVisuals(),
+          },
           ...(hasSaveContext ? { contextSaved: true } : {}),
           ...(hasCameraCalibration ? { cameraCalibrationSaved: true } : {}),
           ...(networkHosts ? { networkHosts } : {}),
@@ -5830,8 +5911,33 @@ async function handleToolCall(name, rawArgs) {
     }
 
     case "annotate_scene": {
-      if (args.trayGrid && typeof args.trayGrid === "object") {
-        const expanded = expandTrayGridSpec(args.trayGrid);
+      const hasTrayRecipe = typeof args.trayRecipeId === "string" && args.trayRecipeId.trim().length > 0;
+      const hasTrayGrid = args.trayGrid && typeof args.trayGrid === "object";
+      if (hasTrayRecipe || hasTrayGrid) {
+        let effectiveGrid = hasTrayGrid ? { ...args.trayGrid } : {};
+        let appliedRecipe = null;
+        if (hasTrayRecipe) {
+          appliedRecipe = getTrayRecipe(workspaceDir, args.trayRecipeId);
+          if (!appliedRecipe) {
+            return {
+              isError: true,
+              content: [{ type: "text", text: `annotate_scene: tray recipe '${args.trayRecipeId}' not found.` }],
+              structuredContent: { ok: false, error: `tray recipe '${args.trayRecipeId}' not found` },
+            };
+          }
+          effectiveGrid = {
+            rows: appliedRecipe.rows,
+            cols: appliedRecipe.cols,
+            prefix: appliedRecipe.prefix,
+            role: appliedRecipe.role,
+            slotW: appliedRecipe.slotW,
+            slotH: appliedRecipe.slotH,
+            note: appliedRecipe.name,
+            ...(appliedRecipe.defaultCorners || {}),
+            ...effectiveGrid,
+          };
+        }
+        const expanded = expandTrayGridSpec(effectiveGrid);
         if (expanded.error) {
           return { isError: true, content: [{ type: "text", text: `annotate_scene (trayGrid): ${expanded.error}` }], structuredContent: { ok: false, error: expanded.error } };
         }
@@ -5851,17 +5957,33 @@ async function handleToolCall(name, rawArgs) {
           savedMarks.push(res.mark);
           lastDoc = res.doc;
         }
+        let savedRecipe = null;
+        if (args.saveAsRecipe && typeof args.saveAsRecipe === "object" && args.saveAsRecipe.name) {
+          const recRes = upsertTrayRecipe(workspaceDir, {
+            ...args.saveAsRecipe,
+            rows: expanded.meta.rows,
+            cols: expanded.meta.cols,
+            prefix: expanded.meta.prefix,
+            role: expanded.meta.role,
+            slotW: effectiveGrid.slotW,
+            slotH: effectiveGrid.slotH,
+            defaultCorners: expanded.meta.corners,
+          });
+          if (recRes.ok) savedRecipe = recRes.recipe;
+        }
         const firstLbl = savedMarks[0]?.label || "";
         const lastLbl = savedMarks[savedMarks.length - 1]?.label || "";
         return {
           content: [{
             type: "text",
-            text: `Saved ${savedMarks.length} tray grid marks (${expanded.meta.rows}x${expanded.meta.cols}: ${firstLbl}..${lastLbl}, ${expanded.meta.kind}). Call propose_motion(target_mark="${firstLbl}", action="hover") to preview before human-confirmed motion. ${SCENE_INFO_NOTICE}`,
+            text: `Saved ${savedMarks.length} tray grid marks (${expanded.meta.rows}x${expanded.meta.cols}: ${firstLbl}..${lastLbl}, ${expanded.meta.kind}${appliedRecipe ? `, recipe=${appliedRecipe.id}` : ""}${savedRecipe ? `, saved recipe=${savedRecipe.id}` : ""}). Call propose_motion(target_mark="${firstLbl}", action="hover") to preview before human-confirmed motion. ${SCENE_INFO_NOTICE}`,
           }],
           structuredContent: {
             ok: true,
             mode: "trayGrid",
             grid: expanded.meta,
+            appliedRecipe,
+            savedRecipe,
             createdCount: savedMarks.length,
             marks: savedMarks,
             count: lastDoc ? lastDoc.marks.length : savedMarks.length,
@@ -6217,6 +6339,86 @@ async function handleToolCall(name, rawArgs) {
         for (const f of [p.frame, p.marked, p.depthVis]) { try { fs.unlinkSync(f); } catch { /* ignore */ } }
         const saved = writeSceneMarks(workspaceDir, { ...readSceneMarks(workspaceDir), marks: [], frame: null }, { bump: true });
         return { content: [{ type: "text", text: "Cleared all scene marks and saved frames." }], structuredContent: { ok: true, ...saved } };
+      }
+
+      if (action === "integrator_get") {
+        const catalog = buildIntegratorSummary(workspaceDir);
+        return { content: [{ type: "text", text: `Integrator catalog: ${catalog.counts.clients} client(s), ${catalog.counts.factories} factory(ies), ${catalog.counts.lines} line(s), ${catalog.counts.cells} cell(s), ${catalog.counts.trayRecipes} tray recipe(s).` }], structuredContent: { ok: true, catalog } };
+      }
+
+      if (action === "integrator_upsert_client") {
+        const res = upsertClient(workspaceDir, args.payload || {});
+        if (!res.ok) return { isError: true, content: [{ type: "text", text: res.error }], structuredContent: res };
+        return { content: [{ type: "text", text: `Saved client '${res.client.name}' (${res.client.id}).` }], structuredContent: { ok: true, client: res.client, catalog: buildIntegratorSummary(workspaceDir) } };
+      }
+
+      if (action === "integrator_upsert_factory") {
+        const res = upsertFactory(workspaceDir, args.payload || {});
+        if (!res.ok) return { isError: true, content: [{ type: "text", text: res.error }], structuredContent: res };
+        return { content: [{ type: "text", text: `Saved factory '${res.factory.name}' (${res.factory.id}).` }], structuredContent: { ok: true, factory: res.factory, catalog: buildIntegratorSummary(workspaceDir) } };
+      }
+
+      if (action === "integrator_upsert_line") {
+        const res = upsertLine(workspaceDir, args.payload || {});
+        if (!res.ok) return { isError: true, content: [{ type: "text", text: res.error }], structuredContent: res };
+        return { content: [{ type: "text", text: `Saved production line '${res.line.name}' (${res.line.id}).` }], structuredContent: { ok: true, line: res.line, catalog: buildIntegratorSummary(workspaceDir) } };
+      }
+
+      if (action === "integrator_upsert_cell") {
+        const res = upsertCatalogCell(workspaceDir, args.payload || {});
+        if (!res.ok) return { isError: true, content: [{ type: "text", text: res.error }], structuredContent: res };
+        return { content: [{ type: "text", text: `Linked robot cell '${res.cell.cellName}' (${res.cell.id}).` }], structuredContent: { ok: true, cell: res.cell, catalog: buildIntegratorSummary(workspaceDir) } };
+      }
+
+      if (action === "integrator_upsert_tray_recipe") {
+        const res = upsertTrayRecipe(workspaceDir, args.payload || {});
+        if (!res.ok) return { isError: true, content: [{ type: "text", text: res.error }], structuredContent: res };
+        return { content: [{ type: "text", text: `Saved tray recipe '${res.recipe.name}' (${res.recipe.rows}x${res.recipe.cols}).` }], structuredContent: { ok: true, recipe: res.recipe, catalog: buildIntegratorSummary(workspaceDir) } };
+      }
+
+      if (action === "integrator_delete") {
+        const res = deleteCatalogEntity(workspaceDir, { entityType: args.entityType || args.payload?.entityType, id: args.id || args.payload?.id });
+        if (!res.ok) return { isError: true, content: [{ type: "text", text: res.error }], structuredContent: res };
+        return { content: [{ type: "text", text: `Deleted ${res.entityType} '${res.deletedId}'.` }], structuredContent: { ok: true, deletedId: res.deletedId, catalog: buildIntegratorSummary(workspaceDir) } };
+      }
+
+      if (action === "integrator_apply_tray_recipe") {
+        const recipeId = String(args.recipeId || args.id || args.payload?.recipeId || "").trim();
+        const recipe = getTrayRecipe(workspaceDir, recipeId);
+        if (!recipe) {
+          return { isError: true, content: [{ type: "text", text: `Tray recipe '${recipeId}' not found.` }], structuredContent: { ok: false, error: `Tray recipe '${recipeId}' not found` } };
+        }
+        const effectiveGrid = {
+          rows: recipe.rows,
+          cols: recipe.cols,
+          prefix: recipe.prefix,
+          role: recipe.role,
+          slotW: recipe.slotW,
+          slotH: recipe.slotH,
+          note: recipe.name,
+          ...(recipe.defaultCorners || {}),
+          ...(args.trayGrid && typeof args.trayGrid === "object" ? args.trayGrid : {}),
+        };
+        const expanded = expandTrayGridSpec(effectiveGrid);
+        if (expanded.error) {
+          return { isError: true, content: [{ type: "text", text: expanded.error }], structuredContent: { ok: false, error: expanded.error } };
+        }
+        const frame = readSceneMarks(workspaceDir).frame;
+        const savedMarks = [];
+        let lastDoc = null;
+        for (const spec of expanded.specs) {
+          const pre = normalizeSceneMark(spec, "operator");
+          if (pre.error) return { isError: true, content: [{ type: "text", text: pre.error }], structuredContent: { ok: false, error: pre.error } };
+          const depth = await measureMarkDepth(pre.mark, frame);
+          const res = upsertSceneMark(workspaceDir, spec, "operator", { depth });
+          if (!res.ok) return { isError: true, content: [{ type: "text", text: res.error }], structuredContent: res };
+          savedMarks.push(res.mark);
+          lastDoc = res.doc;
+        }
+        return {
+          content: [{ type: "text", text: `Applied tray recipe '${recipe.name}' (${savedMarks.length} marks). ${SCENE_INFO_NOTICE}` }],
+          structuredContent: { ok: true, recipe, createdCount: savedMarks.length, marks: savedMarks, count: lastDoc ? lastDoc.marks.length : savedMarks.length, catalog: buildIntegratorSummary(workspaceDir) },
+        };
       }
 
       return { isError: true, content: [{ type: "text", text: `app_scene_marks: unknown action '${action}'.` }] };

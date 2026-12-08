@@ -142,6 +142,38 @@
 
   /* Dual Orthographic Canvases, Legend & Scrubber */
   .canvas-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+  .robot-verdict-strip {
+    display: none; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 9px;
+    border-radius: var(--radius-md); background: var(--bg-elevated); border: 1px solid var(--border-subtle);
+  }
+  .robot-verdict-strip.visible { display: flex; }
+  .robot-verdict-strip.verdict-allow { border-color: var(--c-allow-bd); background: linear-gradient(90deg, var(--c-allow-bg), var(--bg-elevated) 55%); }
+  .robot-verdict-strip.verdict-deny { border-color: var(--c-deny-bd); background: linear-gradient(90deg, var(--c-deny-bg), var(--bg-elevated) 55%); }
+  .rv-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
+  .rv-portrait {
+    position: relative; width: 46px; height: 46px; border-radius: 8px; flex-shrink: 0;
+    background: var(--canvas-bg); border: 1px solid var(--border-subtle);
+    display: grid; place-items: center; overflow: hidden;
+  }
+  .rv-portrait::after {
+    content: ""; position: absolute; inset: 0; border-radius: 7px; pointer-events: none;
+    box-shadow: inset 0 0 0 1.5px var(--c-allow); opacity: 0.55;
+    animation: rvPulse 2.4s ease-in-out infinite;
+  }
+  .robot-verdict-strip.verdict-deny .rv-portrait::after { box-shadow: inset 0 0 0 2px var(--c-deny); }
+  .rv-portrait img { width: 40px; height: 40px; object-fit: contain; animation: rvFloat 3.4s ease-in-out infinite; }
+  @keyframes rvPulse { 0%, 100% { opacity: 0.35; } 50% { opacity: 0.95; } }
+  @keyframes rvFloat { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-2px); } }
+  @media (prefers-reduced-motion: reduce) { .rv-portrait::after, .rv-portrait img { animation: none !important; } }
+  .rv-copy { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+  .rv-title { font-size: 11.5px; font-weight: 600; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .rv-sub { font-family: var(--font-mono); font-size: 9.5px; color: var(--text-secondary); }
+  .rv-estop {
+    display: inline-flex; align-items: center; gap: 5px; padding: 3px 7px 3px 4px; border-radius: 6px;
+    background: var(--bg-card); border: 1px solid var(--border-subtle); font-family: var(--font-mono);
+    font-size: 9.2px; color: var(--text-secondary); flex-shrink: 0;
+  }
+  .rv-estop img { width: 18px; height: 18px; object-fit: contain; }
   .ortho-frame {
     background: var(--canvas-bg); border: 1px solid var(--border-subtle); border-radius: var(--radius-md);
     overflow: hidden; display: flex; flex-direction: column; min-width: 0;
@@ -357,6 +389,17 @@
     </div>
 
     <div class="summary-grid" id="summaryGrid"></div>
+
+    <div class="robot-verdict-strip" id="robotVerdictStrip" aria-label="Active robot pre-flight preview">
+      <div class="rv-left">
+        <div class="rv-portrait"><img id="approvalRobotImg" alt="Active robot"/></div>
+        <div class="rv-copy">
+          <span class="rv-title" id="approvalRobotTitle">Robot Embodiment · Envelope 0.2 Pre-Flight</span>
+          <span class="rv-sub" id="approvalRobotSub">Deterministic 5-stage swept-path check · 0 PL/SIL</span>
+        </div>
+      </div>
+      <span class="rv-estop"><img id="approvalEstopImg" alt="" style="display:none"/><span>ISO 13850 E-Stop Required</span></span>
+    </div>
 
     <div class="mode-banner" id="modeBanner" role="status">
       <div class="mode-banner-copy">
@@ -1111,6 +1154,7 @@
       trustTier: raw.trust?.level || raw.trustTier || raw.trustLevel || raw.trust_tier || ev.trustLevel || model.trustTier,
       mode: normalizeMode(raw, ev), armed: softwareHold ? false : armed, softwareHold,
       estopState: (hwStatus === "CLOSED" || hwStatus === "OPEN") ? hwStatus : "UNMONITORED", verdict,
+      robotVisual: raw.robotVisual || ev.robotVisual || model.robotVisual || null,
       recovery: raw.recovery || ev.recovery || null, mount: raw.mount || ev.mount || raw.kinematics?.mount || null,
       start: start.slice(), target: target.slice(), segments, workspace: ws, keepOuts: kos, sceneMarks, targetMark,
       motionKind: raw.motionKind || ev.motionKind || (segments.length > 1 ? "multi_step" : "direct"),
@@ -1516,6 +1560,23 @@
     tp.textContent = model.trustTier.replace("_", " · ");
     const vp = $("verdictPill"); vp.className = "badge " + (isAllow ? "allow" : "deny"); vp.textContent = isAllow ? "✓ ALLOW" : "✕ DENY";
     renderCascadeProvenance();
+
+    const rvs = $("robotVerdictStrip"), rvImg = $("approvalRobotImg"), rvEstop = $("approvalEstopImg");
+    if (rvs && rvImg) {
+      const vis = model.robotVisual;
+      const srcUri = vis?.stageDataUri || vis?.thumbDataUri || "";
+      if (srcUri) {
+        rvImg.src = srcUri;
+        rvs.className = "robot-verdict-strip visible " + (isAllow ? "verdict-allow" : "verdict-deny");
+        $("approvalRobotTitle").textContent = String(model.preset || "robot").toUpperCase() + " · " + (isAllow ? "Path Cleared Pre-Flight" : "Motion Blocked Before Actuators");
+        $("approvalRobotSub").textContent = isAllow
+          ? ("+" + model.clearanceMm.toFixed(1) + " mm min clearance · " + model.trustTier + " · 0 PL/SIL")
+          : ((model.hitBox ? "Keep-out hit: " + model.hitBox : "Envelope violation") + " · 0% servo motion · 0 PL/SIL");
+        if (rvEstop && vis?.props?.estopDataUri) { rvEstop.src = vis.props.estopDataUri; rvEstop.style.display = "inline-block"; }
+      } else {
+        rvs.className = "robot-verdict-strip";
+      }
+    }
 
     const overInfo = getOverBoxInfo(), cXY = $("calloutXY"), cXZ = $("calloutXZ");
     cXY.className = cXZ.className = "ortho-cap-stat " + (isAllow ? "allow" : "deny");

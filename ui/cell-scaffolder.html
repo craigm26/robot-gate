@@ -128,10 +128,93 @@
     display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px;
     max-height: 168px; overflow-y: auto; padding-right: 2px;
   }
-  .preset-radio { gap: 1px; padding: 5px 7px; border-radius: var(--radius-sm); }
+  .preset-radio { gap: 2px; padding: 5px 7px; border-radius: var(--radius-sm); }
+  .preset-radio .pr-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .preset-radio .pr-thumb {
+    width: 30px; height: 30px; border-radius: 5px; object-fit: contain; flex-shrink: 0;
+    background: var(--bg-canvas); border: 1px solid var(--border-subtle); padding: 2px;
+  }
+  .preset-radio .pr-copy { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; }
   .preset-radio .pr-top { display: flex; align-items: center; justify-content: space-between; gap: 4px; font-size: 11px; font-weight: 600; }
   .preset-radio .pr-name { display: inline-flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .preset-radio .pr-sub { font-family: var(--font-mono); font-size: 9.5px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .preset-radio .pr-sub { font-family: var(--font-mono); font-size: 9.2px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Live Animated Embodiment Stage (Nano Banana 3 Studio Cutouts + Envelope 0.2 Pulse) */
+  .embodiment-stage {
+    position: relative; display: grid; grid-template-columns: minmax(0, 148px) minmax(0, 1fr); gap: 10px;
+    align-items: center; padding: 8px 10px; border-radius: var(--radius-md);
+    background: radial-gradient(circle at 22% 45%, rgba(45,212,191,0.11), transparent 62%), var(--bg-elevated);
+    border: 1px solid var(--border-subtle); overflow: hidden;
+  }
+  .embodiment-stage.has-cnc { border-color: rgba(232,93,42,0.42); }
+  .stage-visual-box {
+    position: relative; height: 114px; border-radius: var(--radius-sm);
+    background:
+      linear-gradient(to right, rgba(45,212,191,0.08) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(45,212,191,0.08) 1px, transparent 1px),
+      var(--bg-canvas);
+    background-size: 18px 18px;
+    border: 1px solid var(--c-l0-bd);
+    display: flex; align-items: center; justify-content: center; gap: 4px; overflow: hidden;
+  }
+  .stage-scan-line {
+    position: absolute; inset: 0; pointer-events: none;
+    background: linear-gradient(180deg, transparent 0%, rgba(45,212,191,0.16) 48%, rgba(45,212,191,0.02) 52%, transparent 100%);
+    animation: grScanSweep 3.8s ease-in-out infinite;
+  }
+  .stage-keepout-bar {
+    position: absolute; inset: 4px 4px auto auto; padding: 1px 5px; border-radius: 4px;
+    background: rgba(232,93,42,0.18); border: 1px solid rgba(232,93,42,0.52); color: #F97316;
+    font-family: var(--font-mono); font-size: 8.5px; font-weight: 700; display: none;
+  }
+  .embodiment-stage.has-cnc .stage-keepout-bar { display: inline-block; }
+  .stage-robot-img {
+    position: relative; z-index: 1; width: 102px; height: 102px; object-fit: contain;
+    filter: drop-shadow(0 8px 14px rgba(0,0,0,0.34)); transition: transform 0.2s ease;
+  }
+  .stage-cnc-img {
+    position: relative; z-index: 1; width: 64px; height: 64px; object-fit: contain; display: none;
+    margin-left: -14px; filter: drop-shadow(0 6px 10px rgba(0,0,0,0.32));
+  }
+  .embodiment-stage.has-cnc .stage-robot-img { width: 78px; height: 78px; }
+  .embodiment-stage.has-cnc .stage-cnc-img { display: block; }
+  .motion-biped-bob { animation: grBipedBob 2.6s ease-in-out infinite; }
+  .motion-arm-sweep { animation: grArmSweep 4.2s ease-in-out infinite; transform-origin: 50% 85%; }
+  .motion-cobot-poise { animation: grCobotPoise 4.8s ease-in-out infinite; transform-origin: 50% 85%; }
+  .motion-quad-bounce { animation: grBipedBob 3.1s ease-in-out infinite; }
+  .motion-humanoid-poise { animation: grCobotPoise 4.5s ease-in-out infinite; }
+  .motion-rover-scan { animation: grRoverSlide 4.4s ease-in-out infinite; }
+  .motion-cnc-enclosure { animation: grCncPulse 3.6s ease-in-out infinite; }
+  @keyframes grScanSweep { 0%, 100% { transform: translateY(-62%); opacity: 0.4; } 50% { transform: translateY(62%); opacity: 0.9; } }
+  @keyframes grBipedBob { 0%, 100% { transform: translateY(0) rotate(-1.6deg); } 50% { transform: translateY(-4px) rotate(1.8deg); } }
+  @keyframes grArmSweep { 0%, 100% { transform: rotate(-1.5deg) scale(1); } 50% { transform: rotate(2.1deg) scale(1.02); } }
+  @keyframes grCobotPoise { 0%, 100% { transform: translateY(0) scale(1); } 50% { transform: translateY(-2.5px) scale(1.018); } }
+  @keyframes grRoverSlide { 0%, 100% { transform: translateX(-2px); } 50% { transform: translateX(3px); } }
+  @keyframes grCncPulse { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.015); } }
+  @media (prefers-reduced-motion: reduce) {
+    .stage-scan-line, .stage-robot-img { animation: none !important; }
+  }
+  .stage-copy { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .stage-title-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+  .stage-name { font-size: 13px; font-weight: 700; color: var(--text-primary); }
+  .stage-spec { font-family: var(--font-mono); font-size: 10px; color: var(--text-secondary); }
+  .stage-props { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+  .prop-pill {
+    display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px 2px 3px; border-radius: 5px;
+    background: var(--bg-card); border: 1px solid var(--border-subtle); font-family: var(--font-mono);
+    font-size: 9.2px; color: var(--text-secondary);
+  }
+  .prop-pill img { width: 18px; height: 18px; object-fit: contain; }
+  .integrator-details {
+    border-radius: var(--radius-md); background: var(--bg-elevated); border: 1px solid var(--border-subtle); padding: 6px 9px;
+  }
+  .integrator-details summary {
+    cursor: pointer; list-style: none; display: flex; align-items: center; justify-content: space-between;
+    font-size: 10.5px; font-weight: 600; color: var(--text-primary);
+  }
+  .integrator-details summary::-webkit-details-marker { display: none; }
+  .integrator-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-top: 7px; }
+  select.input { appearance: auto; cursor: pointer; }
 
   /* Form Fields */
   .fields-row { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 0.9fr); gap: 7px; align-items: end; }
@@ -302,8 +385,67 @@
           <span class="sec-label" id="presetSecLabel">Robot Model</span>
           <span class="mono preset-limits" id="presetLimitsSummary">0.30 m/s · 25 N</span>
         </div>
-        <div class="preset-grid" id="presetGrid" role="radiogroup" aria-label="Robot Preset"></div>
+        <div class="embodiment-stage" id="embodimentStage" aria-label="Selected robot embodiment preview">
+          <div class="stage-visual-box">
+            <div class="stage-scan-line" aria-hidden="true"></div>
+            <span class="stage-keepout-bar" id="stageKeepoutTag">CNC KEEP-OUTS</span>
+            <img class="stage-robot-img motion-arm-sweep" id="stageRobotImg" alt="Selected robot embodiment"/>
+            <img class="stage-cnc-img" id="stageCncImg" alt="Paired CNC enclosure"/>
+          </div>
+          <div class="stage-copy">
+            <div class="stage-title-row">
+              <span class="stage-name" id="stageRobotName">Demo Arm</span>
+              <span class="badge l0" id="stageLockBadge">L0_OBSERVE · LOCKED</span>
+            </div>
+            <div class="stage-spec" id="stageRobotSpec">6-DOF · 0.35m · Zero-HW Sim · 0.30 m/s · 25 N</div>
+            <div class="stage-props">
+              <span class="prop-pill"><img id="propEstopImg" alt="" style="display:none"/><span>ISO 13850 E-Stop Required</span></span>
+              <span class="prop-pill"><img id="propLidarImg" alt="" style="display:none"/><span>Graft Eye LiDAR (:8788, 0 PL/SIL)</span></span>
+            </div>
+          </div>
+        </div>
+        <div class="preset-grid" id="presetGrid" role="radiogroup" aria-label="Robot Preset" style="margin-top:6px"></div>
       </div>
+
+      <details class="integrator-details" id="integratorDetails">
+        <summary>
+          <span>Factory / CNC Tending &amp; Integrator Line Context</span>
+          <span class="mini-tag" id="cncTplBadge">Optional · Client / Factory / Line</span>
+        </summary>
+        <div class="integrator-grid">
+          <div class="field">
+            <label for="cncTemplateSelect">CNC Keep-Out Template</label>
+            <select class="input" id="cncTemplateSelect">
+              <option value="none">None (standard preset keep-outs)</option>
+              <option value="cnc-haas-vf2">Haas VF-2 VMC + Fixture Deck</option>
+              <option value="cnc-tormach-1100mx">Tormach 1100MX + Fixture Deck</option>
+              <option value="cnc-fanuc-robodrill">FANUC ROBODRILL + Fixture Deck</option>
+              <option value="generic-vmc">Generic VMC Enclosure + Deck</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="trayRecipeSelect">Default Tray Recipe</label>
+            <select class="input" id="trayRecipeSelect">
+              <option value="">None (mark later)</option>
+              <option value="billet-3x3-6061">3x3 6061 Aluminum Billets</option>
+              <option value="barstock-4x4-compact">4x4 Compact Bar Stock</option>
+              <option value="casting-2x5-vise">2x5 Castings / Secondary-Op</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="clientNameInput">Client / Customer</label>
+            <input class="input" id="clientNameInput" type="text" placeholder="e.g. Acme Precision CNC" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="factoryNameInput">Factory / Site</label>
+            <input class="input" id="factoryNameInput" type="text" placeholder="e.g. Bay 2 Machining" autocomplete="off">
+          </div>
+          <div class="field" style="grid-column:1 / -1">
+            <label for="lineNameInput">Production Line</label>
+            <input class="input" id="lineNameInput" type="text" placeholder="e.g. Line A - VMC Tending" autocomplete="off">
+          </div>
+        </div>
+      </details>
 
       <div class="fields-row">
         <div class="field">
@@ -605,8 +747,42 @@
       hasWorkspaceCalibration: false, mujocoActive: false, calibrationPresent: false, calibrationStale: false,
       singleBusOwner: "robot-gate (:8785)"
     },
+    robotThumbs: {},
+    robotStages: {},
+    cncTendingTemplate: "none",
     signedResult: null, standaloneBenchDemo: false
   };
+
+  const MOTION_CLASSES = {
+    microduck: "motion-biped-bob", "bittle-x": "motion-quad-bounce", "unitree-go2": "motion-quad-bounce",
+    "boston-spot": "motion-quad-bounce", "unitree-g1": "motion-humanoid-poise", "asimov-1": "motion-humanoid-poise",
+    "so-arm101": "motion-arm-sweep", "demo-arm": "motion-arm-sweep", "aloha-bimanual": "motion-arm-sweep",
+    turtlebot4: "motion-rover-scan", "clearpath-husky": "motion-rover-scan",
+    "ag-isobus-tractor": "motion-rover-scan", "ag-orchard-rover": "motion-rover-scan",
+    "cnc-haas-vf2": "motion-cnc-enclosure", "cnc-tormach-1100mx": "motion-cnc-enclosure",
+    "cnc-grbl-mill": "motion-cnc-enclosure", "cnc-fanuc-robodrill": "motion-cnc-enclosure",
+    "ag-greenhouse-gantry": "motion-cnc-enclosure"
+  };
+
+  function captureVisuals(payload) {
+    if (!payload || typeof payload !== "object") return;
+    if (payload.robotVisuals && typeof payload.robotVisuals === "object") {
+      if (payload.robotVisuals.thumbs) Object.assign(state.robotThumbs, payload.robotVisuals.thumbs);
+      if (payload.robotVisuals.stages) Object.assign(state.robotStages, payload.robotVisuals.stages);
+    }
+    if (payload.robotVisual?.presetId) {
+      if (payload.robotVisual.stageDataUri) state.robotStages[payload.robotVisual.presetId] = payload.robotVisual.stageDataUri;
+      if (payload.robotVisual.thumbDataUri) state.robotThumbs[payload.robotVisual.presetId] = payload.robotVisual.thumbDataUri;
+      if (payload.robotVisual.props?.estopDataUri) state.robotThumbs["iso13850-estop"] = payload.robotVisual.props.estopDataUri;
+      if (payload.robotVisual.props?.graftEyeDataUri) state.robotThumbs["graft-eye-iphone"] = payload.robotVisual.props.graftEyeDataUri;
+    }
+    if (Array.isArray(payload.integratorCatalog?.trayRecipes) && $("trayRecipeSelect")) {
+      const sel = $("trayRecipeSelect"), cur = sel.value;
+      sel.innerHTML = '<option value="">None (mark later)</option>' +
+        payload.integratorCatalog.trayRecipes.map((r) => '<option value="' + esc(r.id) + '">' + esc(r.name) + ' (' + r.rows + 'x' + r.cols + ')</option>').join("");
+      if (cur) sel.value = cur;
+    }
+  }
 
   const hasBenchHw = () => Boolean(
     state.hardware.serials.length || state.hardware.bridgeReachable ||
@@ -615,6 +791,7 @@
 
   function applyHardwarePayload(hw) {
     if (!hw || typeof hw !== "object") return;
+    captureVisuals(hw);
     const src = hw.hardware || hw.probe || hw;
     if (hw.host || src.host || src.hostname) state.hardware.host = hw.host || src.host || src.hostname;
     const sers = hw.serials || hw.serial_ports || src.serials || src.serialPorts || src.serial_ports || src.ttyDevices;
@@ -734,23 +911,48 @@
     $("hostTag").textContent = state.hardware.host || "Local Bench";
   }
 
+  function renderEmbodimentStage(active) {
+    const stage = $("embodimentStage"), img = $("stageRobotImg"), cncImg = $("stageCncImg");
+    if (!stage || !img || !active) return;
+    const tpl = state.cncTendingTemplate || "none";
+    const hasCnc = tpl !== "none";
+    stage.classList.toggle("has-cnc", hasCnc);
+    const stageUri = state.robotStages[active.id] || state.robotThumbs[active.id] || "";
+    if (stageUri) { img.src = stageUri; img.style.display = "block"; } else { img.style.display = "none"; }
+    img.className = "stage-robot-img " + (MOTION_CLASSES[active.id] || "motion-cobot-poise");
+    const cncKey = tpl === "generic-vmc" ? "cnc-haas-vf2" : tpl;
+    const cncUri = hasCnc ? (state.robotStages[cncKey] || state.robotThumbs[cncKey] || "") : "";
+    if (cncImg) { if (cncUri) { cncImg.src = cncUri; cncImg.style.display = "block"; } else { cncImg.style.display = "none"; } }
+    $("stageRobotName").textContent = active.label;
+    $("stageRobotSpec").textContent = active.spec + " · " + active.limits + (hasCnc ? (" · + " + tpl) : "");
+    if ($("cncTplBadge")) $("cncTplBadge").textContent = hasCnc ? ("Active: " + tpl) : "Optional · Client / Factory / Line";
+    const estopUri = state.robotThumbs["iso13850-estop"] || state.robotStages["iso13850-estop"];
+    const lidarUri = state.robotThumbs["graft-eye-iphone"] || state.robotStages["graft-eye-iphone"];
+    if ($("propEstopImg") && estopUri) { $("propEstopImg").src = estopUri; $("propEstopImg").style.display = "inline-block"; }
+    if ($("propLidarImg") && lidarUri) { $("propLidarImg").src = lidarUri; $("propLidarImg").style.display = "inline-block"; }
+  }
+
   function renderPresets() {
     const grid = $("presetGrid"), hint = state.hardware.detectedPresetHint;
     const rank = (p) => state.setupPath === "bench"
-      ? (p.id === hint ? 0 : p.id === "so-arm101" ? 1 : 2)
-      : (p.id === "demo-arm" ? 0 : p.id === "so-arm101" ? 1 : 2);
+      ? (p.id === hint ? 0 : p.id === "so-arm101" ? 1 : p.id === "doosan-m1013" ? 2 : 3)
+      : (p.id === "demo-arm" ? 0 : p.id === "so-arm101" ? 1 : p.id === "microduck" ? 2 : 3);
     const ordered = PRESETS.slice().sort((a, b) => rank(a) - rank(b));
     grid.innerHTML = ordered.map((p) => {
       let pill = "";
       if (hint && p.id === hint) pill = '<span class="pr-pill">Detected</span>';
       else if (state.setupPath === "sim" && p.id === "demo-arm") pill = '<span class="pr-pill starter">Starter</span>';
       else if (state.setupPath === "bench" && !hint && p.id === "so-arm101") pill = '<span class="pr-pill starter">Popular</span>';
+      const tUri = state.robotThumbs[p.id] || state.robotStages[p.id] || "";
+      const thumbHtml = tUri ? '<img class="pr-thumb" src="' + tUri + '" alt=""/>' : "";
       return '<button type="button" class="preset-radio" role="radio" data-preset="' + esc(p.id) + '" aria-checked="' + (p.id === state.selectedPreset) + '">' +
+        '<div class="pr-row">' + thumbHtml + '<div class="pr-copy">' +
         '<div class="pr-top"><span class="pr-name"><span>' + esc(p.label) + '</span>' + pill + '</span><span class="pr-dot"></span></div>' +
-        '<div class="pr-sub">' + esc(p.spec) + '</div></button>';
+        '<div class="pr-sub">' + esc(p.spec) + '</div></div></div></button>';
     }).join("");
     const active = PRESETS.find((p) => p.id === state.selectedPreset) || PRESETS[0];
     $("presetLimitsSummary").textContent = active.limits;
+    renderEmbodimentStage(active);
   }
 
   function renderFilesList(targetId, signed) {
@@ -905,17 +1107,30 @@
   $("cellNameInput").addEventListener("input", (e) => {
     state.userEditedName = true; state.cellName = e.target.value.trim() || "bench-cell-01";
   });
+  if ($("cncTemplateSelect")) {
+    $("cncTemplateSelect").addEventListener("change", (e) => {
+      state.cncTendingTemplate = e.target.value || "none";
+      const active = PRESETS.find((p) => p.id === state.selectedPreset) || PRESETS[0];
+      renderEmbodimentStage(active);
+    });
+  }
   $("btnScaffold").addEventListener("click", async () => {
     const btn = $("btnScaffold"), cellName = ($("cellNameInput").value || "bench-cell-01").trim();
     state.cellName = cellName; btn.disabled = true; btn.textContent = "Signing (ML-DSA-65 + Ed25519)...";
     const mountHeightMm = Math.max(0, Number($("mountHeightInput")?.value || 0) || 0);
     const addChassisKeepOut = Boolean($("addChassisKeepOut")?.checked);
+    const cncTendingTemplate = $("cncTemplateSelect")?.value || "none";
+    const clientName = ($("clientNameInput")?.value || "").trim();
+    const factoryName = ($("factoryNameInput")?.value || "").trim();
+    const lineName = ($("lineNameInput")?.value || "").trim();
+    const trayRecipeId = ($("trayRecipeSelect")?.value || "").trim();
     const optIn = {
       cellMemory: Boolean($("optInCellMemory")?.checked),
       localVlm: Boolean($("optInLocalVlm")?.checked)
     };
     const res = await bridge.callTool("app_scaffold_cell", {
-      preset: state.selectedPreset, cellName, mountHeightMm, addChassisKeepOut, optIn
+      preset: state.selectedPreset, cellName, mountHeightMm, addChassisKeepOut,
+      cncTendingTemplate, clientName, factoryName, lineName, trayRecipeId, optIn
     });
     state.signedResult = {
       cellName: res?.cellName || res?.cell_name || cellName,

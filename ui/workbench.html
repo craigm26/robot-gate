@@ -412,6 +412,49 @@
   #appRoot[data-exp-mode="guided"] .operator-plus, #appRoot[data-exp-mode="guided"] .engineer-only { display: none !important; }
   #appRoot[data-exp-mode="operator"] .engineer-only { display: none !important; }
   .guided-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .guided-hero-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .guided-robot-frame {
+    position: relative; width: 54px; height: 54px; border-radius: 9px; flex-shrink: 0;
+    background: var(--canvas-bg); border: 1.5px solid var(--c-l0-bd);
+    display: none; place-items: center; overflow: hidden;
+  }
+  .guided-robot-frame.visible { display: grid; }
+  .guided-robot-frame.state-hold { border-color: var(--c-deny); box-shadow: 0 0 0 2px var(--c-deny-bg); }
+  .guided-robot-frame.state-l1 { border-color: var(--c-l1); }
+  .guided-robot-frame img { width: 48px; height: 48px; object-fit: contain; animation: wbRobotIdle 3.8s ease-in-out infinite; }
+  @keyframes wbRobotIdle { 0%, 100% { transform: translateY(0) rotate(-1deg); } 50% { transform: translateY(-2.5px) rotate(1.2deg); } }
+  @media (prefers-reduced-motion: reduce) { .guided-robot-frame img { animation: none !important; } }
+
+  /* Integrator Fleet / Client / Factory / Line / Tray Recipes Drawer */
+  .fleet-panel {
+    display: none; flex-direction: column; gap: 8px; margin-top: 8px; padding: 10px 11px;
+    border-radius: var(--radius-md); background: var(--bg-elevated); border: 1px solid var(--border-subtle);
+  }
+  .fleet-panel.open { display: flex; }
+  .fleet-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .fleet-title-wrap { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .fleet-title { font-size: 12px; font-weight: 700; color: var(--text-primary); }
+  .fleet-grid { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 8px; }
+  @media (max-width: 760px) { .fleet-grid { grid-template-columns: 1fr; } }
+  .fleet-box {
+    display: flex; flex-direction: column; gap: 6px; padding: 8px; border-radius: var(--radius-sm);
+    background: var(--bg-card); border: 1px solid var(--border-subtle);
+  }
+  .fleet-box-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 10.5px; font-weight: 700; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.04em; }
+  .fleet-list { display: flex; flex-direction: column; gap: 5px; max-height: 210px; overflow-y: auto; }
+  .fleet-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 7px;
+    border-radius: 5px; background: var(--bg-elevated); border: 1px solid var(--border-subtle); font-size: 11px;
+  }
+  .fleet-row-main { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+  .fleet-row-title { font-weight: 600; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .fleet-row-sub { font-family: var(--font-mono); font-size: 9.5px; color: var(--text-secondary); }
+  .fleet-form-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
+  .fleet-input {
+    height: 27px; padding: 0 7px; border-radius: 5px; background: var(--bg-canvas);
+    border: 1px solid var(--border-subtle); color: var(--text-primary); font-family: var(--font-mono); font-size: 10.5px; width: 100%; min-width: 0;
+  }
+  .fleet-notice { font-family: var(--font-mono); font-size: 9.5px; color: var(--text-muted); line-height: 1.38; }
   .guided-title { font-size: 12.5px; font-weight: 600; color: var(--text-primary); }
   .guided-sub { font-size: 11px; color: var(--text-secondary); }
   .guided-btn-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
@@ -1115,10 +1158,12 @@
   #appRoot[data-exp-mode="guided"] #jointManipPanel,
   #appRoot[data-exp-mode="guided"] #watchSpacePanel,
   #appRoot[data-exp-mode="guided"] #memoryWeightsPanel,
+  #appRoot[data-exp-mode="guided"] #fleetCatalogPanel,
   #appRoot[data-exp-mode="guided"] .ws-cam-ctrl,
   #appRoot[data-exp-mode="guided"] #btnToggleWatchSpace,
   #appRoot[data-exp-mode="guided"] #btnToggleJointDrawer,
   #appRoot[data-exp-mode="guided"] #btnToggleMemoryDrawer,
+  #appRoot[data-exp-mode="guided"] #btnToggleFleetDrawer,
   #appRoot[data-exp-mode="guided"] #btnToggleTeach,
   #appRoot[data-exp-mode="guided"] #camSourceSwitch,
   #appRoot[data-exp-mode="guided"] #camDeviceSelect,
@@ -1610,9 +1655,12 @@
       <!-- Guided Mode Plain-English Quick Goals (visible in Guided mode) -->
       <div class="guided-goals-bar" id="guidedGoalsBar" aria-label="Guided quick actions">
         <div class="guided-head">
-          <div>
-            <div class="guided-title">Plain-English Goals · Zero IK Math</div>
-            <div class="guided-sub">Pick a safe pose, click an object, or ask chat. Every move checks signed bounds first (0 PL/SIL; keep ISO 13850 E-stop in reach).</div>
+          <div class="guided-hero-left">
+            <div class="guided-robot-frame" id="guidedRobotFrame"><img id="guidedRobotImg" alt="Active robot"/></div>
+            <div>
+              <div class="guided-title">Plain-English Goals · Zero IK Math</div>
+              <div class="guided-sub">Pick a safe pose, click an object, or ask chat. Every move checks signed bounds first (0 PL/SIL; keep ISO 13850 E-stop in reach).</div>
+            </div>
           </div>
           <div class="guided-top-badges"><span class="badge l0" id="guidedModeBadge">L0 · OBSERVE · SIM</span><button type="button" class="btn btn-sm btn-accent" id="btnGuidedAskChat">Ask Chat</button></div>
         </div>
@@ -1660,6 +1708,7 @@
               <button type="button" class="btn btn-sm btn-accent" id="btnToggleJointDrawer" aria-pressed="true" title="Show or hide interactive Joint Jog &amp; STS3215 Servo Load drawer">Joints</button>
               <button type="button" class="btn btn-sm" id="btnToggleWatchSpace" aria-pressed="false" title="Open Watch Space (Bounded Intuition) standing-order monitor (0 PL/SIL)">Watch</button>
               <button type="button" class="btn btn-sm operator-plus btn-accent" id="btnToggleMemoryDrawer" aria-pressed="true" title="Open Memory &amp; Weights (4-Tier Latency Cascade, signed .graftmem swap packs, LoRA/ONNX adapters · 0 PL/SIL)">Memory</button>
+              <button type="button" class="btn btn-sm operator-plus" id="btnToggleFleetDrawer" aria-pressed="false" title="Open Integrator Fleet Platform: manage Clients, Factories, Lines, Cells, and 1-click CNC Tray Recipes (0 PL/SIL)">Fleet / Lines</button>
               <button type="button" class="btn btn-sm operator-plus" id="btnToggleTeach" aria-pressed="false" title="Toggle Teach &amp; Train 6-DoF trajectory recorder drawer">Teach</button>
               <div class="view-switch" id="cellViewSwitch" role="group" aria-label="Workspace view mode">
                 <button type="button" class="view-seg active" data-view="both">2D Ortho</button>
@@ -1882,6 +1931,43 @@
                 <span id="wsVlmStatusText">Deterministic 3D fit + Envelope 0.2 gate (0 PL/SIL; hardwired ISO 13850 E-stop required).</span>
                 <span class="mono" id="wsLastTickMeta"></span>
               </div>
+            </div>
+            <!-- Integrator Fleet Platform Drawer (Clients -> Factories -> Lines -> Cells -> Tray Recipes; 0 PL/SIL) -->
+            <div class="fleet-panel operator-plus" id="fleetCatalogPanel" role="region" aria-label="Integrator Fleet and Tray Recipes">
+              <div class="fleet-head">
+                <div class="fleet-title-wrap">
+                  <span class="fleet-title">Integrator Platform · Clients, Factories, Lines &amp; Tray Recipes</span>
+                  <span class="badge l0" id="fleetCountsBadge">0 clients · 3 tray recipes</span>
+                </div>
+                <button type="button" class="btn btn-sm" id="btnFleetRefresh">Refresh</button>
+              </div>
+              <div class="fleet-grid">
+                <div class="fleet-box">
+                  <div class="fleet-box-head"><span>Client / Factory / Line Hierarchy</span><span class="mono">1 ROBOT.md / robot</span></div>
+                  <div class="fleet-list" id="fleetHierarchyList"></div>
+                  <div class="fleet-form-row">
+                    <input class="fleet-input" id="fleetClientInput" placeholder="Client (e.g. Acme CNC)"/>
+                    <input class="fleet-input" id="fleetFactoryInput" placeholder="Factory (e.g. Bay 2)"/>
+                  </div>
+                  <div class="fleet-form-row">
+                    <input class="fleet-input" id="fleetLineInput" placeholder="Line (e.g. VMC Line A)"/>
+                    <button type="button" class="btn btn-sm btn-accent" id="btnFleetAddCellLink">+ Link Active Cell</button>
+                  </div>
+                </div>
+                <div class="fleet-box">
+                  <div class="fleet-box-head"><span>Reusable CNC Tray Recipes</span><span class="mono">1-click &lt;1s</span></div>
+                  <div class="fleet-list" id="fleetRecipesList"></div>
+                  <div class="fleet-form-row">
+                    <input class="fleet-input" id="fleetRecipeName" placeholder="Recipe name (e.g. 3x4 Hex)"/>
+                    <input class="fleet-input" id="fleetRecipeDims" placeholder="Rows x Cols (e.g. 3x4)"/>
+                  </div>
+                  <div class="fleet-form-row">
+                    <input class="fleet-input" id="fleetRecipePrefix" placeholder="Prefix (e.g. billet)"/>
+                    <button type="button" class="btn btn-sm btn-accent" id="btnFleetSaveRecipe">+ Save Tray Recipe</button>
+                  </div>
+                </div>
+              </div>
+              <div class="fleet-notice">0 PL/SIL operational catalog: tray recipes generate info-only scene marks checked by signed Envelope 0.2 before motion. Each physical robot keeps its own signed ROBOT.md workspace and hardwired ISO 13850 E-stop.</div>
             </div>
             <!-- Memory & Weights · 4-Tier Latency Cascade Drawer (Operator + Engineer; 0 PL/SIL) -->
             <div class="memory-weights-panel operator-plus" id="memoryWeightsPanel" role="region" aria-label="Memory and Weights Latency Cascade">
@@ -7293,6 +7379,12 @@
     if (data.cellMemory && typeof data.cellMemory === "object") {
       state.cellMemorySummary = Object.assign({}, state.cellMemorySummary || {}, data.cellMemory);
     }
+    if (data.robotVisual && typeof data.robotVisual === "object") {
+      state.robotVisual = data.robotVisual;
+    }
+    if (data.integratorCatalog && typeof data.integratorCatalog === "object") {
+      state.integratorCatalog = data.integratorCatalog;
+    }
     if (data.memoryState && typeof data.memoryState === "object") {
       applyMemoryStatePayload(data.memoryState, true);
     }
@@ -8149,7 +8241,48 @@
       goLiveBtn.textContent = isLiveNow ? "LIVE · Switch to SIM" : "Verify & Go Live"; goLiveBtn.classList.toggle("btn-armed", isLiveNow);
       goLiveBtn.classList.toggle("btn-accent", !isLiveNow);
     }
-    renderGuidedMarks(); renderGuidedNextStep(); renderIphoneParticipant(); syncTeachDrawerVisibility(); renderEngineerTelemetry();
+    renderGuidedMarks(); renderGuidedNextStep(); renderIphoneParticipant(); syncTeachDrawerVisibility(); renderEngineerTelemetry(); renderGuidedRobotHero(); renderFleetCatalog();
+  }
+  function renderGuidedRobotHero() {
+    const frame = $("guidedRobotFrame"), img = $("guidedRobotImg");
+    if (!frame || !img) return;
+    const uri = state.robotVisual?.stageDataUri || state.robotVisual?.thumbDataUri || "";
+    if (!uri) { frame.className = "guided-robot-frame"; return; }
+    img.src = uri;
+    frame.className = "guided-robot-frame visible" + (state.swHold ? " state-hold" : (state.trustTier !== "L0_OBSERVE" ? " state-l1" : ""));
+  }
+  function syncFleetDrawerVisibility() {
+    const panel = $("fleetCatalogPanel"), btn = $("btnToggleFleetDrawer");
+    if (panel) panel.classList.toggle("open", Boolean(state.fleetDrawerOpen));
+    if (btn) btn.setAttribute("aria-pressed", String(Boolean(state.fleetDrawerOpen)));
+  }
+  function renderFleetCatalog() {
+    const cat = state.integratorCatalog;
+    const badge = $("fleetCountsBadge"), hList = $("fleetHierarchyList"), rList = $("fleetRecipesList");
+    if (!cat || !hList || !rList) return;
+    const c = cat.counts || {};
+    if (badge) badge.textContent = (c.clients || 0) + " clients · " + (c.factories || 0) + " factories · " + (c.lines || 0) + " lines · " + (c.trayRecipes || 0) + " recipes";
+    const clients = Array.isArray(cat.clients) ? cat.clients : [];
+    const factories = Array.isArray(cat.factories) ? cat.factories : [];
+    const lines = Array.isArray(cat.lines) ? cat.lines : [];
+    const cells = Array.isArray(cat.cells) ? cat.cells : [];
+    if (!cells.length && !clients.length) {
+      hList.innerHTML = '<div class="fleet-row"><div class="fleet-row-main"><span class="fleet-row-title">No client lines linked yet</span><span class="fleet-row-sub">Enter Client / Factory / Line below to organize this cell.</span></div></div>';
+    } else {
+      hList.innerHTML = cells.map((cell) => {
+        const cli = clients.find((x) => x.id === cell.clientId);
+        const fac = factories.find((x) => x.id === cell.factoryId);
+        const ln = lines.find((x) => x.id === cell.lineId);
+        const crumb = [cli?.name, fac?.name, ln?.name].filter(Boolean).join(" / ") || "Unassigned line";
+        return '<div class="fleet-row"><div class="fleet-row-main"><span class="fleet-row-title">' + escapeHtml(cell.cellName) + ' (' + escapeHtml(cell.preset) + ')</span><span class="fleet-row-sub">' + escapeHtml(crumb) + (cell.cncTendingTemplate && cell.cncTendingTemplate !== "none" ? ' · ' + escapeHtml(cell.cncTendingTemplate) : '') + '</span></div>' +
+          '<button type="button" class="btn btn-sm" data-fleet-del-cell="' + escapeHtml(cell.id) + '">Remove</button></div>';
+      }).join("");
+    }
+    const recipes = Array.isArray(cat.trayRecipes) ? cat.trayRecipes : [];
+    rList.innerHTML = recipes.map((r) =>
+      '<div class="fleet-row"><div class="fleet-row-main"><span class="fleet-row-title">' + escapeHtml(r.name) + '</span><span class="fleet-row-sub">' + r.rows + 'x' + r.cols + ' (' + escapeHtml(r.prefix) + ') · ' + escapeHtml(r.material || "stock") + '</span></div>' +
+      '<button type="button" class="btn btn-sm btn-accent" data-apply-recipe="' + escapeHtml(r.id) + '">Apply</button></div>'
+    ).join("");
   }
   function renderGuidedNextStep() {
     const badge = $("guidedModeBadge"); const lbl = $("guidedNextLabel"); const hint = $("guidedNextHint"); const cta = $("btnGuidedNextStep");
@@ -10490,6 +10623,82 @@
         state.memoryDrawerOpen = !state.memoryDrawerOpen;
         syncMemoryDrawerVisibility();
         if (state.memoryDrawerOpen && !state.memoryState) fetchMemoryState(true).catch(() => {});
+      });
+    }
+    const btnToggleFleetDrawer = $("btnToggleFleetDrawer");
+    if (btnToggleFleetDrawer) {
+      btnToggleFleetDrawer.addEventListener("click", async () => {
+        state.fleetDrawerOpen = !state.fleetDrawerOpen;
+        syncFleetDrawerVisibility();
+        if (state.fleetDrawerOpen) {
+          const res = await bridge.callTool("app_scene_marks", { action: "integrator_get" });
+          if (res?.catalog) { state.integratorCatalog = res.catalog; renderFleetCatalog(); }
+        }
+      });
+    }
+    const btnFleetRefresh = $("btnFleetRefresh");
+    if (btnFleetRefresh) {
+      btnFleetRefresh.addEventListener("click", async () => {
+        const res = await bridge.callTool("app_scene_marks", { action: "integrator_get" });
+        if (res?.catalog) { state.integratorCatalog = res.catalog; renderFleetCatalog(); showToast("Refreshed integrator fleet catalog"); }
+      });
+    }
+    const btnFleetAddCellLink = $("btnFleetAddCellLink");
+    if (btnFleetAddCellLink) {
+      btnFleetAddCellLink.addEventListener("click", async () => {
+        const clientName = ($("fleetClientInput")?.value || "").trim() || "Default Client";
+        const factoryName = ($("fleetFactoryInput")?.value || "").trim() || "Primary Shop";
+        const lineName = ($("fleetLineInput")?.value || "").trim() || "Line 1";
+        const res = await bridge.callTool("app_scene_marks", {
+          action: "integrator_upsert_cell",
+          payload: { cellName: state.cellName || "cell-01", preset: state.preset || "demo-arm", clientName, factoryName, lineName }
+        });
+        if (res?.catalog) { state.integratorCatalog = res.catalog; renderFleetCatalog(); showToast("Linked cell to " + clientName + " / " + lineName); }
+      });
+    }
+    const btnFleetSaveRecipe = $("btnFleetSaveRecipe");
+    if (btnFleetSaveRecipe) {
+      btnFleetSaveRecipe.addEventListener("click", async () => {
+        const name = ($("fleetRecipeName")?.value || "").trim();
+        const dims = ($("fleetRecipeDims")?.value || "3x3").trim().toLowerCase().split("x");
+        const rows = Math.max(1, Math.min(12, parseInt(dims[0], 10) || 3));
+        const cols = Math.max(1, Math.min(12, parseInt(dims[1], 10) || 3));
+        const prefix = ($("fleetRecipePrefix")?.value || "billet").trim() || "billet";
+        if (!name) { showToast("Enter a tray recipe name first"); return; }
+        const res = await bridge.callTool("app_scene_marks", {
+          action: "integrator_upsert_tray_recipe",
+          payload: { name, rows, cols, prefix }
+        });
+        if (res?.catalog) {
+          state.integratorCatalog = res.catalog; renderFleetCatalog();
+          if ($("fleetRecipeName")) $("fleetRecipeName").value = "";
+          showToast("Saved tray recipe: " + name + " (" + rows + "x" + cols + ")");
+        }
+      });
+    }
+    const fleetRecipesList = $("fleetRecipesList");
+    if (fleetRecipesList) {
+      fleetRecipesList.addEventListener("click", async (ev) => {
+        const btn = ev.target.closest("[data-apply-recipe]");
+        if (!btn) return;
+        const recipeId = btn.getAttribute("data-apply-recipe");
+        btn.disabled = true; btn.textContent = "Applying...";
+        const res = await bridge.callTool("app_scene_marks", { action: "integrator_apply_tray_recipe", recipeId });
+        btn.disabled = false; btn.textContent = "Apply";
+        if (res?.ok) {
+          if (Array.isArray(res.marks) && typeof scene !== "undefined") { scene.marks = res.marks; renderGuidedMarks(); }
+          showToast("Applied " + (res.recipe?.name || recipeId) + " (" + res.createdCount + " slots)");
+        }
+      });
+    }
+    const fleetHierarchyList = $("fleetHierarchyList");
+    if (fleetHierarchyList) {
+      fleetHierarchyList.addEventListener("click", async (ev) => {
+        const btn = ev.target.closest("[data-fleet-del-cell]");
+        if (!btn) return;
+        const id = btn.getAttribute("data-fleet-del-cell");
+        const res = await bridge.callTool("app_scene_marks", { action: "integrator_delete", entityType: "cell", id });
+        if (res?.catalog) { state.integratorCatalog = res.catalog; renderFleetCatalog(); showToast("Removed cell from catalog"); }
       });
     }
     const guidedMemoryPill = $("guidedMemoryPill");
