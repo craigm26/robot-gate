@@ -34,7 +34,14 @@ import {
 import {
   buildIntegratorSummary,
   deleteCatalogEntity,
+  evaluateTrayCalibration,
+  exportCatalogCsv,
+  exportCatalogJson,
   getTrayRecipe,
+  importCatalogCsv,
+  importCatalogJson,
+  startRecipeQueue,
+  updateRecipeQueue,
   upsertCatalogCell,
   upsertClient,
   upsertFactory,
@@ -3289,6 +3296,9 @@ const TOOL_DEFINITIONS = [
             "integrator_get", "integrator_upsert_client", "integrator_upsert_factory",
             "integrator_upsert_line", "integrator_upsert_cell", "integrator_upsert_tray_recipe",
             "integrator_delete", "integrator_apply_tray_recipe",
+            "integrator_export_csv", "integrator_import_csv",
+            "integrator_export_json", "integrator_import_json",
+            "integrator_lidar_snap_tray", "integrator_queue_action",
           ],
         },
         snapshot: { type: "string" },
@@ -3306,6 +3316,12 @@ const TOOL_DEFINITIONS = [
         entityType: { type: "string" },
         recipeId: { type: "string" },
         trayGrid: { type: "object" },
+        csv: { type: "string" },
+        json: { type: "string" },
+        mode: { type: "string", enum: ["merge", "replace"] },
+        op: { type: "string", enum: ["start", "mark_previewed", "mark_done", "complete", "skip", "reset"] },
+        slotId: { type: "string" },
+        planHash: { type: "string" },
         workspaceDir: WS_PROP,
       },
       additionalProperties: false,
@@ -6415,10 +6431,113 @@ async function handleToolCall(name, rawArgs) {
           savedMarks.push(res.mark);
           lastDoc = res.doc;
         }
+        const queueRes = startRecipeQueue(workspaceDir, recipe, { cellName: loadCellState(workspaceDir, STATE_DIR).cellName || "" });
         return {
           content: [{ type: "text", text: `Applied tray recipe '${recipe.name}' (${savedMarks.length} marks). ${SCENE_INFO_NOTICE}` }],
-          structuredContent: { ok: true, recipe, createdCount: savedMarks.length, marks: savedMarks, count: lastDoc ? lastDoc.marks.length : savedMarks.length, catalog: buildIntegratorSummary(workspaceDir) },
+          structuredContent: {
+            ok: true,
+            recipe,
+            createdCount: savedMarks.length,
+            marks: savedMarks,
+            count: lastDoc ? lastDoc.marks.length : savedMarks.length,
+            queue: queueRes.ok ? queueRes.queue : null,
+            catalog: buildIntegratorSummary(workspaceDir),
+          },
         };
+      }
+
+      if (action === "integrator_export_csv") {
+        const res = exportCatalogCsv(workspaceDir);
+        return { content: [{ type: "text", text: `Exported ${res.rowCount} integrator catalog row(s) to CSV (${res.filename}).` }], structuredContent: res };
+      }
+
+      if (action === "integrator_import_csv") {
+        const res = importCatalogCsv(workspaceDir, args.csv ?? args.payload?.csv ?? "", { mode: args.mode || args.payload?.mode || "merge" });
+        if (!res.ok) return { isError: true, content: [{ type: "text", text: res.error }], structuredContent: res };
+        return { content: [{ type: "text", text: `Imported CSV (${res.mode}): ${res.importedCells} cell(s), ${res.importedRecipes} recipe(s).` }], structuredContent: res };
+      }
+
+      if (action === "integrator_export_json") {
+        const res = exportCatalogJson(workspaceDir);
+        return { content: [{ type: "text", text: `Exported integrator catalog JSON (${res.counts.cells} cell(s), ${res.counts.trayRecipes} recipe(s)).` }], structuredContent: res };
+      }
+
+      if (action === "integrator_import_json") {
+        const raw = args.json !== undefined ? args.json : (args.payload?.json !== undefined ? args.payload.json : args.payload);
+        const res = importCatalogJson(workspaceDir, raw, { mode: args.mode || args.payload?.mode || "merge" });
+        if (!res.ok) return { isError: true, content: [{ type: "text", text: res.error }], structuredContent: res };
+        return { content: [{ type: "text", text: `Imported JSON (${res.mode}): ${res.importedCells} cell(s), ${res.importedRecipes} recipe(s).` }], structuredContent: res };
+      }
+
+      if (action === "integrator_lidar_snap_tray") {
+        const recipeId = String(args.recipeId || args.id || args.payload?.recipeId || "billet-3x3-6061").trim();
+        const recipe = getTrayRecipe(workspaceDir, recipeId);
+        if (!recipe) {
+          return { isError: true, content: [{ type: "text", text: `Tray/part recipe '${recipeId}' not found.` }], structuredContent: { ok: false, error: `Recipe '${recipeId}' not found` } };
+        }
+        const cellSt = loadCellState(workspaceDir, STATE_DIR);
+        const lidarState = cellSt.iphoneParticipant || null;
+        const corners = (args.trayGrid && typeof args.trayGrid === "object")
+          ? { ...(recipe.defaultCorners || {}), ...args.trayGrid }
+          : (args.payload?.corners || recipe.defaultCorners);
+        const calibration = evaluateTrayCalibration(recipe, corners, {
+          lidarState,
+          metricSpanM: args.payload?.metricSpanM || null,
+        });
+        const effectiveGrid = {
+          rows: recipe.rows,
+          cols: recipe.cols,
+          prefix: recipe.prefix,
+          role: recipe.role,
+          slotW: recipe.slotW,
+          slotH: recipe.slotH,
+          note: `${recipe.name} (${calibration.source}, skew ${calibration.skewDeg} deg)`,
+          ...calibration.corners,
+        };
+        const expanded = expandTrayGridSpec(effectiveGrid);
+        if (expanded.error) {
+          return { isError: true, content: [{ type: "text", text: expanded.error }], structuredContent: { ok: false, error: expanded.error } };
+        }
+        const frame = readSceneMarks(workspaceDir).frame;
+        const savedMarks = [];
+        for (const spec of expanded.specs) {
+          const pre = normalizeSceneMark(spec, "operator");
+          if (pre.error) return { isError: true, content: [{ type: "text", text: pre.error }], structuredContent: { ok: false, error: pre.error } };
+          const depth = await measureMarkDepth(pre.mark, frame);
+          const res = upsertSceneMark(workspaceDir, spec, "operator", { depth });
+          if (!res.ok) return { isError: true, content: [{ type: "text", text: res.error }], structuredContent: res };
+          savedMarks.push(res.mark);
+        }
+        const qRes = startRecipeQueue(workspaceDir, recipe, { calibration, cellName: cellSt.cellName || "" });
+        return {
+          content: [{ type: "text", text: `3-corner LiDAR snap (${calibration.source}): ${savedMarks.length} slots expanded, skew=${calibration.skewDeg} deg, status=${calibration.status}. ${calibration.notice}` }],
+          structuredContent: {
+            ok: true,
+            recipe,
+            calibration,
+            createdCount: savedMarks.length,
+            marks: savedMarks,
+            queue: qRes.ok ? qRes.queue : null,
+            catalog: buildIntegratorSummary(workspaceDir),
+          },
+        };
+      }
+
+      if (action === "integrator_queue_action") {
+        const op = String(args.op || args.payload?.op || "mark_done").trim();
+        if (op === "start") {
+          const recipeId = String(args.recipeId || args.id || args.payload?.recipeId || "billet-3x3-6061").trim();
+          const res = startRecipeQueue(workspaceDir, recipeId, { cellName: loadCellState(workspaceDir, STATE_DIR).cellName || "" });
+          if (!res.ok) return { isError: true, content: [{ type: "text", text: res.error }], structuredContent: res };
+          return { content: [{ type: "text", text: `Started operator batch queue for '${res.queue.recipeName}' (${res.queue.slots.length} slots).` }], structuredContent: res };
+        }
+        const res = updateRecipeQueue(workspaceDir, {
+          op,
+          slotId: args.slotId || args.payload?.slotId || "",
+          planHash: args.planHash || args.payload?.planHash || "",
+        });
+        if (!res.ok) return { isError: true, content: [{ type: "text", text: res.error }], structuredContent: res };
+        return { content: [{ type: "text", text: `Updated operator batch queue (${op}).` }], structuredContent: res };
       }
 
       return { isError: true, content: [{ type: "text", text: `app_scene_marks: unknown action '${action}'.` }] };

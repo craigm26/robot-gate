@@ -17,7 +17,14 @@ import {
   BUILTIN_TRAY_RECIPES,
   buildIntegratorSummary,
   deleteCatalogEntity,
+  evaluateTrayCalibration,
+  exportCatalogCsv,
+  exportCatalogJson,
   getTrayRecipe,
+  importCatalogCsv,
+  importCatalogJson,
+  startRecipeQueue,
+  updateRecipeQueue,
   upsertCatalogCell,
   upsertClient,
   upsertFactory,
@@ -225,8 +232,156 @@ test("Live MCP flow: scaffold with Client/Factory/Line + robot visuals + apply &
     });
     assert.equal(Boolean(prop.isError), false);
     assert.ok(prop.structuredContent.robotVisual?.stageDataUri?.startsWith("data:image/webp;base64,"));
+
+    // v2: CSV & JSON export/import round-trip + LiDAR 3-corner snap + No-CAD foundry queue via MCP
+    const csvOut = await client.callTool("app_scene_marks", {
+      action: "integrator_export_csv",
+      workspaceDir: ws,
+    });
+    assert.equal(Boolean(csvOut.isError), false);
+    assert.ok(csvOut.structuredContent.csv.includes("Acme Aerospace"));
+    assert.ok(csvOut.structuredContent.csv.includes("kuph-cell-a1"));
+
+    const lidarSnap = await client.callTool("app_scene_marks", {
+      action: "integrator_lidar_snap_tray",
+      recipeId: "foundry-gate-riser-grind",
+      workspaceDir: ws,
+    });
+    assert.equal(Boolean(lidarSnap.isError), false);
+    assert.equal(lidarSnap.structuredContent.createdCount, 6);
+    assert.equal(lidarSnap.structuredContent.calibration.cadRequired, false);
+    assert.equal(lidarSnap.structuredContent.calibration.safetyCredit, "0 PL/SIL");
+    assert.equal(lidarSnap.structuredContent.queue.slots.length, 6);
+
+    const qDone = await client.callTool("app_scene_marks", {
+      action: "integrator_queue_action",
+      op: "mark_done",
+      workspaceDir: ws,
+    });
+    assert.equal(Boolean(qDone.isError), false);
+    assert.equal(qDone.structuredContent.catalog.activeQueue.completedSlots, 1);
   } finally {
     client.close();
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test("Integrator v2: RFC-4180 CSV & JSON bulk portability, private-key rejection, LiDAR skew check, and No-CAD foundry queue", () => {
+  const ws = makeTmpDir("graft-int-v2-");
+  try {
+    // 4 built-in recipes including high-mix no-CAD foundry grinding
+    assert.ok(BUILTIN_TRAY_RECIPES.length >= 4);
+    const foundry = getTrayRecipe(ws, "foundry-gate-riser-grind");
+    assert.ok(foundry);
+    assert.equal(foundry.mode, "adaptive_scan_part");
+    assert.equal(foundry.cadRequired, false);
+
+    // Seed two client lines and a custom recipe
+    upsertCatalogCell(ws, {
+      cellName: "kuph-haas-01",
+      clientName: 'Acme "Precision", LLC',
+      factoryName: "Bay 2",
+      lineName: "VMC Line A",
+      preset: "doosan-m1013",
+      cncTendingTemplate: "cnc-haas-vf2",
+      trayRecipeId: "billet-3x3-6061",
+    });
+    upsertCatalogCell(ws, {
+      cellName: "instinct-grind-01",
+      clientName: "Midwest Iron Foundry",
+      factoryName: "Cleaning Room",
+      lineName: "Small-Batch Grinding Line 1",
+      processType: "foundry_grinding",
+      preset: "ur10e",
+      trayRecipeId: "foundry-gate-riser-grind",
+    });
+    upsertTrayRecipe(ws, {
+      id: "custom-2x3-flange",
+      name: "2x3 Cast Flange Plate",
+      mode: "adaptive_scan_part",
+      rows: 2,
+      cols: 3,
+      prefix: "flange",
+      material: "Ductile Iron",
+    });
+
+    // CSV round-trip into a brand-new workspace
+    const expCsv = exportCatalogCsv(ws);
+    assert.equal(expCsv.ok, true);
+    assert.ok(expCsv.csv.includes('"Acme ""Precision"", LLC"'));
+    assert.ok(expCsv.csv.includes("foundry_grinding"));
+
+    const ws2 = makeTmpDir("graft-int-csv-");
+    try {
+      const imp = importCatalogCsv(ws2, expCsv.csv, { mode: "replace" });
+      assert.equal(imp.ok, true);
+      assert.equal(imp.importedCells, 2);
+      assert.equal(imp.catalog.clients.length, 2);
+      assert.ok(getTrayRecipe(ws2, "custom-2x3-flange"));
+
+      // Refuse private keys in CSV and JSON
+      const badCsv = importCatalogCsv(ws2, "record_type,client_name\ncell,-----BEGIN PRIVATE KEY-----");
+      assert.equal(badCsv.ok, false);
+      const badJson = importCatalogJson(ws2, '{"key":"-----BEGIN PRIVATE KEY-----"}');
+      assert.equal(badJson.ok, false);
+
+      // Web-exported nested JSON format (from /integrators/) imports cleanly
+      const webJson = {
+        schema: "graft.integrator_catalog/0.1",
+        clients: [{
+          name: "Valley Aero",
+          factories: [{
+            name: "Plant West",
+            lines: [{
+              name: "Haas Line 3",
+              cnc_template: "cnc-haas-vf2",
+              cells: [{ cell_id: "valley-haas-3", preset: "doosan-m1013", default_tray_recipe: "billet-3x3-6061" }],
+            }],
+          }],
+        }],
+        tray_recipes: [{ id: "web-3x4-hex", name: "3x4 Hex Bar", rows: 3, cols: 4, prefix: "hex", pitch_mm: 70, approach_clearance_mm: 55 }],
+      };
+      const impWeb = importCatalogJson(ws2, webJson, { mode: "merge" });
+      assert.equal(impWeb.ok, true);
+      assert.equal(impWeb.importedCells, 1);
+      assert.equal(impWeb.importedRecipes, 1);
+      assert.ok(getTrayRecipe(ws2, "web-3x4-hex"));
+    } finally {
+      fs.rmSync(ws2, { recursive: true, force: true });
+    }
+
+    // LiDAR 3-corner geometry & skew check
+    const calOk = evaluateTrayCalibration(
+      getTrayRecipe(ws, "billet-3x3-6061"),
+      { origin: [0.2, 0.2], colEnd: [0.5, 0.2], rowEnd: [0.2, 0.5] },
+      { lidarState: { active: true, centerDepthMm: 412.5 } },
+    );
+    assert.equal(calOk.status, "PASS");
+    assert.equal(calOk.source, "iphone_lidar_3corner_snap");
+    assert.equal(calOk.skewDeg, 0);
+    assert.equal(calOk.slotCount, 9);
+
+    const calSkew = evaluateTrayCalibration(
+      getTrayRecipe(ws, "billet-3x3-6061"),
+      { origin: [0.2, 0.2], colEnd: [0.5, 0.2], rowEnd: [0.35, 0.45] },
+    );
+    assert.equal(calSkew.status, "WARN_SKEW");
+    assert.ok(calSkew.skewDeg > 5.0);
+
+    // Operator batch queue stepping
+    const qStart = startRecipeQueue(ws, foundry, { cellName: "instinct-grind-01" });
+    assert.equal(qStart.ok, true);
+    assert.equal(qStart.queue.slots.length, 6);
+    const qPrev = updateRecipeQueue(ws, { op: "mark_previewed", slotId: "grind_zone_r1_c1", planHash: "abc123" });
+    assert.equal(qPrev.updatedSlot.status, "previewed");
+    const qDone = updateRecipeQueue(ws, { op: "mark_done", slotId: "grind_zone_r1_c1" });
+    assert.equal(qDone.updatedSlot.status, "completed");
+    assert.equal(qDone.nextSlot.slotId, "grind_zone_r1_c2");
+    const qSkip = updateRecipeQueue(ws, { op: "skip" });
+    assert.equal(qSkip.updatedSlot.status, "skipped");
+    const qReset = updateRecipeQueue(ws, { op: "reset" });
+    assert.equal(qReset.catalog.activeQueue.completedSlots, 0);
+  } finally {
     fs.rmSync(ws, { recursive: true, force: true });
   }
 });

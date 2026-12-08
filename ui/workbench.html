@@ -1936,10 +1936,26 @@
             <div class="fleet-panel operator-plus" id="fleetCatalogPanel" role="region" aria-label="Integrator Fleet and Tray Recipes">
               <div class="fleet-head">
                 <div class="fleet-title-wrap">
-                  <span class="fleet-title">Integrator Platform · Clients, Factories, Lines &amp; Tray Recipes</span>
-                  <span class="badge l0" id="fleetCountsBadge">0 clients · 3 tray recipes</span>
+                  <span class="fleet-title">Integrator Platform · Clients, Factories, Lines &amp; Recipes</span>
+                  <span class="badge l0" id="fleetCountsBadge">0 clients · 4 recipes</span>
                 </div>
-                <button type="button" class="btn btn-sm" id="btnFleetRefresh">Refresh</button>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <button type="button" class="btn btn-sm" id="btnFleetExportCsv">Export CSV</button>
+                  <button type="button" class="btn btn-sm" id="btnFleetExportJson">Export JSON</button>
+                  <button type="button" class="btn btn-sm" id="btnFleetToggleImport">Import</button>
+                  <button type="button" class="btn btn-sm" id="btnFleetRefresh">Refresh</button>
+                </div>
+              </div>
+              <div id="fleetPortabilityBox" style="display:none;flex-direction:column;gap:6px;padding:9px 10px;border-radius:8px;border:1px solid var(--border);background:var(--bg-canvas,rgba(2,6,23,0.35))">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:10.5px;color:var(--text-secondary)">
+                  <span id="fleetPortabilityLabel">Bulk CSV / JSON Catalog Portability (no private keys allowed)</span>
+                  <div style="display:flex;gap:6px">
+                    <button type="button" class="btn btn-sm" id="btnFleetCopyText">Copy</button>
+                    <button type="button" class="btn btn-sm btn-accent" id="btnFleetImportMerge">Import Merge</button>
+                    <button type="button" class="btn btn-sm" id="btnFleetImportReplace">Replace</button>
+                  </div>
+                </div>
+                <textarea id="fleetPortabilityText" rows="4" class="fleet-input mono" style="width:100%;font-size:10.5px;resize:vertical" placeholder="Paste RFC-4180 CSV or integrator_catalog.json here..."></textarea>
               </div>
               <div class="fleet-grid">
                 <div class="fleet-box">
@@ -1955,7 +1971,7 @@
                   </div>
                 </div>
                 <div class="fleet-box">
-                  <div class="fleet-box-head"><span>Reusable CNC Tray Recipes</span><span class="mono">1-click &lt;1s</span></div>
+                  <div class="fleet-box-head"><span>CNC Tray &amp; No-CAD Foundry Recipes</span><span class="mono">3-corner snap &lt;1m</span></div>
                   <div class="fleet-list" id="fleetRecipesList"></div>
                   <div class="fleet-form-row">
                     <input class="fleet-input" id="fleetRecipeName" placeholder="Recipe name (e.g. 3x4 Hex)"/>
@@ -1963,11 +1979,26 @@
                   </div>
                   <div class="fleet-form-row">
                     <input class="fleet-input" id="fleetRecipePrefix" placeholder="Prefix (e.g. billet)"/>
-                    <button type="button" class="btn btn-sm btn-accent" id="btnFleetSaveRecipe">+ Save Tray Recipe</button>
+                    <button type="button" class="btn btn-sm btn-accent" id="btnFleetSaveRecipe">+ Save Recipe</button>
                   </div>
                 </div>
               </div>
-              <div class="fleet-notice">0 PL/SIL operational catalog: tray recipes generate info-only scene marks checked by signed Envelope 0.2 before motion. Each physical robot keeps its own signed ROBOT.md workspace and hardwired ISO 13850 E-stop.</div>
+              <div id="fleetQueueBox" class="fleet-box" style="display:none">
+                <div class="fleet-box-head">
+                  <span id="fleetQueueTitle">Operator Batch Queue</span>
+                  <span class="mono" id="fleetQueueMeta">0 / 0 slots · 0 PL/SIL</span>
+                </div>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                  <span class="mono" id="fleetQueueNext" style="font-size:11px;color:var(--text-secondary)">Next slot: none</span>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap">
+                    <button type="button" class="btn btn-sm btn-accent" id="btnQueuePreviewNext">Preview Next Slot</button>
+                    <button type="button" class="btn btn-sm" id="btnQueueMarkDone">Mark Done</button>
+                    <button type="button" class="btn btn-sm" id="btnQueueSkip">Skip</button>
+                    <button type="button" class="btn btn-sm" id="btnQueueReset">Reset</button>
+                  </div>
+                </div>
+              </div>
+              <div class="fleet-notice">0 PL/SIL operational catalog: CNC tray recipes, no-CAD foundry scan zones, iPhone LiDAR 3-corner snaps, and batch queues generate info-only marks checked by signed Envelope 0.2 before motion. Each physical robot keeps its own signed ROBOT.md workspace and hardwired ISO 13850 E-stop.</div>
             </div>
             <!-- Memory & Weights · 4-Tier Latency Cascade Drawer (Operator + Engineer; 0 PL/SIL) -->
             <div class="memory-weights-panel operator-plus" id="memoryWeightsPanel" role="region" aria-label="Memory and Weights Latency Cascade">
@@ -8279,10 +8310,32 @@
       }).join("");
     }
     const recipes = Array.isArray(cat.trayRecipes) ? cat.trayRecipes : [];
-    rList.innerHTML = recipes.map((r) =>
-      '<div class="fleet-row"><div class="fleet-row-main"><span class="fleet-row-title">' + escapeHtml(r.name) + '</span><span class="fleet-row-sub">' + r.rows + 'x' + r.cols + ' (' + escapeHtml(r.prefix) + ') · ' + escapeHtml(r.material || "stock") + '</span></div>' +
-      '<button type="button" class="btn btn-sm btn-accent" data-apply-recipe="' + escapeHtml(r.id) + '">Apply</button></div>'
-    ).join("");
+    rList.innerHTML = recipes.map((r) => {
+      const modeTag = r.mode === "adaptive_scan_part" ? "No-CAD Scan" : "CNC Tray";
+      return '<div class="fleet-row"><div class="fleet-row-main"><span class="fleet-row-title">' + escapeHtml(r.name) + '</span><span class="fleet-row-sub">' + escapeHtml(modeTag) + ' · ' + r.rows + 'x' + r.cols + ' (' + escapeHtml(r.prefix) + ') · ' + escapeHtml(r.material || "stock") + '</span></div>' +
+        '<div style="display:flex;gap:5px;flex-shrink:0"><button type="button" class="btn btn-sm" data-lidar-snap-recipe="' + escapeHtml(r.id) + '" title="3-corner iPhone LiDAR snap and skew check (0 PL/SIL)">LiDAR Snap</button>' +
+        '<button type="button" class="btn btn-sm btn-accent" data-apply-recipe="' + escapeHtml(r.id) + '">Apply</button></div></div>';
+    }).join("");
+
+    const qBox = $("fleetQueueBox");
+    const q = cat.activeQueue;
+    if (qBox) {
+      if (q && Array.isArray(q.slots) && q.slots.length) {
+        qBox.style.display = "flex";
+        const qTitle = $("fleetQueueTitle");
+        const qMeta = $("fleetQueueMeta");
+        const qNext = $("fleetQueueNext");
+        if (qTitle) qTitle.textContent = "Operator Queue · " + (q.recipeName || q.recipeId);
+        if (qMeta) qMeta.textContent = (q.completedSlots || 0) + " / " + (q.totalSlots || q.slots.length) + " done · skew " + Number(q.skewDeg || 0).toFixed(1) + "° · " + (q.cadRequired ? "CAD" : "No CAD");
+        if (qNext) {
+          qNext.textContent = q.nextSlot
+            ? ("Next slot: " + q.nextSlot.slotId + " (row " + q.nextSlot.row + ", col " + q.nextSlot.col + ", +" + (q.nextSlot.approachMm || 60) + "mm approach)")
+            : "All batch slots complete! Reset or apply next recipe.";
+        }
+      } else {
+        qBox.style.display = "none";
+      }
+    }
   }
   function renderGuidedNextStep() {
     const badge = $("guidedModeBadge"); const lbl = $("guidedNextLabel"); const hint = $("guidedNextHint"); const cta = $("btnGuidedNextStep");
@@ -10679,6 +10732,21 @@
     const fleetRecipesList = $("fleetRecipesList");
     if (fleetRecipesList) {
       fleetRecipesList.addEventListener("click", async (ev) => {
+        const snapBtn = ev.target.closest("[data-lidar-snap-recipe]");
+        if (snapBtn) {
+          const recipeId = snapBtn.getAttribute("data-lidar-snap-recipe");
+          snapBtn.disabled = true; snapBtn.textContent = "Snapping...";
+          const res = await bridge.callTool("app_scene_marks", { action: "integrator_lidar_snap_tray", recipeId });
+          snapBtn.disabled = false; snapBtn.textContent = "LiDAR Snap";
+          if (res?.ok) {
+            if (res.catalog) state.integratorCatalog = res.catalog;
+            if (Array.isArray(res.marks) && typeof scene !== "undefined") { scene.marks = res.marks; renderGuidedMarks(); }
+            renderFleetCatalog();
+            const cal = res.calibration || {};
+            showToast("3-corner snap (" + (cal.source || "sim") + "): " + res.createdCount + " slots, skew " + Number(cal.skewDeg || 0).toFixed(1) + "° (" + (cal.status || "PASS") + ")");
+          }
+          return;
+        }
         const btn = ev.target.closest("[data-apply-recipe]");
         if (!btn) return;
         const recipeId = btn.getAttribute("data-apply-recipe");
@@ -10686,9 +10754,101 @@
         const res = await bridge.callTool("app_scene_marks", { action: "integrator_apply_tray_recipe", recipeId });
         btn.disabled = false; btn.textContent = "Apply";
         if (res?.ok) {
+          if (res.catalog) state.integratorCatalog = res.catalog;
           if (Array.isArray(res.marks) && typeof scene !== "undefined") { scene.marks = res.marks; renderGuidedMarks(); }
+          renderFleetCatalog();
           showToast("Applied " + (res.recipe?.name || recipeId) + " (" + res.createdCount + " slots)");
         }
+      });
+    }
+    const fleetPortBox = $("fleetPortabilityBox");
+    const fleetPortText = $("fleetPortabilityText");
+    const fleetPortLbl = $("fleetPortabilityLabel");
+    if ($("btnFleetToggleImport") && fleetPortBox) {
+      $("btnFleetToggleImport").addEventListener("click", () => {
+        const open = fleetPortBox.style.display === "flex";
+        fleetPortBox.style.display = open ? "none" : "flex";
+      });
+    }
+    if ($("btnFleetExportCsv")) {
+      $("btnFleetExportCsv").addEventListener("click", async () => {
+        const res = await bridge.callTool("app_scene_marks", { action: "integrator_export_csv" });
+        if (res?.ok && fleetPortBox && fleetPortText) {
+          fleetPortBox.style.display = "flex";
+          fleetPortText.value = res.csv || "";
+          if (fleetPortLbl) fleetPortLbl.textContent = "Exported CSV (" + (res.rowCount || 0) + " rows · " + (res.filename || "catalog.csv") + ")";
+          showToast("Exported integrator CSV (" + (res.rowCount || 0) + " rows)");
+        }
+      });
+    }
+    if ($("btnFleetExportJson")) {
+      $("btnFleetExportJson").addEventListener("click", async () => {
+        const res = await bridge.callTool("app_scene_marks", { action: "integrator_export_json" });
+        if (res?.ok && fleetPortBox && fleetPortText) {
+          fleetPortBox.style.display = "flex";
+          fleetPortText.value = res.json || "";
+          if (fleetPortLbl) fleetPortLbl.textContent = "Exported JSON (" + (res.filename || "integrator_catalog.json") + ")";
+          showToast("Exported integrator JSON");
+        }
+      });
+    }
+    if ($("btnFleetCopyText") && fleetPortText) {
+      $("btnFleetCopyText").addEventListener("click", () => {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(fleetPortText.value || "").then(() => showToast("Copied catalog export to clipboard"));
+        }
+      });
+    }
+    async function runFleetImport(mode) {
+      const raw = (fleetPortText?.value || "").trim();
+      if (!raw) { showToast("Paste CSV or JSON catalog text first"); return; }
+      const isJson = raw.startsWith("{") || raw.startsWith("[");
+      const res = isJson
+        ? await bridge.callTool("app_scene_marks", { action: "integrator_import_json", json: raw, mode })
+        : await bridge.callTool("app_scene_marks", { action: "integrator_import_csv", csv: raw, mode });
+      if (res?.ok && res.catalog) {
+        state.integratorCatalog = res.catalog;
+        renderFleetCatalog();
+        showToast("Imported " + (isJson ? "JSON" : "CSV") + " (" + mode + "): " + (res.importedCells || 0) + " cells, " + (res.importedRecipes || 0) + " recipes");
+      } else {
+        showToast(res?.error || "Import refused");
+      }
+    }
+    if ($("btnFleetImportMerge")) $("btnFleetImportMerge").addEventListener("click", () => runFleetImport("merge"));
+    if ($("btnFleetImportReplace")) $("btnFleetImportReplace").addEventListener("click", () => runFleetImport("replace"));
+
+    if ($("btnQueuePreviewNext")) {
+      $("btnQueuePreviewNext").addEventListener("click", async () => {
+        const nextSlot = state.integratorCatalog?.activeQueue?.nextSlot;
+        if (!nextSlot) { showToast("No pending slot in active queue"); return; }
+        const mark = (typeof scene !== "undefined" && Array.isArray(scene.marks))
+          ? scene.marks.find((m) => m.label === nextSlot.slotId || m.id === nextSlot.slotId)
+          : null;
+        if (mark && typeof previewMarkAction === "function") {
+          const act = state.integratorCatalog?.activeQueue?.mode === "adaptive_scan_part" ? "inspect" : "pick";
+          await previewMarkAction(mark, act);
+        }
+        const res = await bridge.callTool("app_scene_marks", { action: "integrator_queue_action", op: "mark_previewed", slotId: nextSlot.slotId });
+        if (res?.catalog) { state.integratorCatalog = res.catalog; renderFleetCatalog(); }
+        showToast("Previewed " + nextSlot.slotId + " via deterministic 5-stage Envelope 0.2 check");
+      });
+    }
+    if ($("btnQueueMarkDone")) {
+      $("btnQueueMarkDone").addEventListener("click", async () => {
+        const res = await bridge.callTool("app_scene_marks", { action: "integrator_queue_action", op: "mark_done" });
+        if (res?.catalog) { state.integratorCatalog = res.catalog; renderFleetCatalog(); showToast("Marked slot done"); }
+      });
+    }
+    if ($("btnQueueSkip")) {
+      $("btnQueueSkip").addEventListener("click", async () => {
+        const res = await bridge.callTool("app_scene_marks", { action: "integrator_queue_action", op: "skip" });
+        if (res?.catalog) { state.integratorCatalog = res.catalog; renderFleetCatalog(); showToast("Skipped slot"); }
+      });
+    }
+    if ($("btnQueueReset")) {
+      $("btnQueueReset").addEventListener("click", async () => {
+        const res = await bridge.callTool("app_scene_marks", { action: "integrator_queue_action", op: "reset" });
+        if (res?.catalog) { state.integratorCatalog = res.catalog; renderFleetCatalog(); showToast("Reset operator queue"); }
       });
     }
     const fleetHierarchyList = $("fleetHierarchyList");
