@@ -295,37 +295,34 @@ def _format_chat_for_sft(tokenizer: Any, messages: list[dict[str, Any]], *, add_
     """Render chat messages via tokenizer template with safe system-merge fallback."""
     clean_msgs = [{"role": str(m.get("role", "user")), "content": str(m.get("content", ""))} for m in messages]
     if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
-        try:
-            return str(
-                tokenizer.apply_chat_template(
-                    clean_msgs,
-                    tokenize=False,
-                    add_generation_prompt=add_generation_prompt,
-                )
-            )
-        except Exception:
-            # Merge leading system message into first user turn for templates without system role
-            merged: list[dict[str, str]] = []
-            sys_prefix = ""
-            for m in clean_msgs:
-                if m["role"] == "system":
-                    sys_prefix = (sys_prefix + "\n" + m["content"]).strip()
-                elif m["role"] == "user" and sys_prefix:
-                    merged.append({"role": "user", "content": f"{sys_prefix}\n\n{m['content']}"})
-                    sys_prefix = ""
-                else:
-                    merged.append(m)
-            if merged:
+        for candidate_msgs in (clean_msgs, None):
+            msgs_to_use = candidate_msgs
+            if msgs_to_use is None:
+                merged: list[dict[str, str]] = []
+                sys_prefix = ""
+                for m in clean_msgs:
+                    if m["role"] == "system":
+                        sys_prefix = (sys_prefix + "\n" + m["content"]).strip()
+                    elif m["role"] == "user" and sys_prefix:
+                        merged.append({"role": "user", "content": f"{sys_prefix}\n\n{m['content']}"})
+                        sys_prefix = ""
+                    else:
+                        merged.append(m)
+                msgs_to_use = merged
+            if not msgs_to_use:
+                continue
+            for extra_kw in ({"enable_thinking": False}, {}):
                 try:
                     return str(
                         tokenizer.apply_chat_template(
-                            merged,
+                            msgs_to_use,
                             tokenize=False,
                             add_generation_prompt=add_generation_prompt,
+                            **extra_kw,
                         )
                     )
                 except Exception:
-                    pass
+                    continue
     parts = [f"{m['role'].upper()}: {m['content']}" for m in clean_msgs]
     if add_generation_prompt:
         parts.append("ASSISTANT:")
@@ -343,6 +340,8 @@ def run_gpu_lora_training(
     eval_samples: int = 24,
 ) -> Path:
     """Execute real PyTorch + PEFT + TRL LoRA fine-tuning on a CUDA GPU runtime (Colab)."""
+    import inspect
+
     try:
         import torch  # type: ignore[import-not-found]
         from datasets import Dataset  # type: ignore[import-not-found]
@@ -361,6 +360,11 @@ def run_gpu_lora_training(
 
     preset = MODEL_PRESETS[model_preset_key]
     gpu = GPU_PROFILES[gpu_profile_key]
+    print(
+        f"[train_vlm_lora] GPU={torch.cuda.get_device_name(0)} "
+        f"model={preset['hf_repo']} profile={gpu_profile_key} quant={gpu['quantization']}",
+        flush=True,
+    )
     quant_cfg = None
     if "4bit" in gpu["quantization"]:
         from transformers import BitsAndBytesConfig  # type: ignore[import-not-found]
@@ -377,7 +381,7 @@ def run_gpu_lora_training(
         tokenizer.pad_token = tokenizer.eos_token
 
     load_kwargs: dict[str, Any] = {
-        "torch_dtype": torch.bfloat16,
+        "dtype": torch.bfloat16,
         "device_map": "auto",
     }
     if quant_cfg is not None:
@@ -388,10 +392,34 @@ def run_gpu_lora_training(
     if auto_vlm_cls is not None:
         try:
             model = auto_vlm_cls.from_pretrained(preset["hf_repo"], **load_kwargs)
-        except Exception:
+        except TypeError:
+            load_kwargs.pop("dtype", None)
+            load_kwargs["torch_dtype"] = torch.bfloat16
+            model = auto_vlm_cls.from_pretrained(preset["hf_repo"], **load_kwargs)
+        except Exception as exc:
+            print(f"[train_vlm_lora] AutoModelForImageTextToText fallback ({exc}); trying AutoModelForCausalLM", flush=True)
             model = None
     if model is None:
-        model = AutoModelForCausalLM.from_pretrained(preset["hf_repo"], **load_kwargs)
+        try:
+            model = AutoModelForCausalLM.from_pretrained(preset["hf_repo"], **load_kwargs)
+        except TypeError:
+            load_kwargs.pop("dtype", None)
+            load_kwargs["torch_dtype"] = torch.bfloat16
+            model = AutoModelForCausalLM.from_pretrained(preset["hf_repo"], **load_kwargs)
+
+    # Resolve exact nn.Linear language-model target module paths (skips Gemma4ClippableLinear / vision & audio towers)
+    leaf_set = set(preset["target_modules"])
+    skip_substrings = ("vision_tower", "audio_tower", "embed_vision", "embed_audio", "multi_modal_projector")
+    resolved_targets: list[str] = []
+    for mod_name, mod in model.named_modules():
+        if any(s in mod_name for s in skip_substrings):
+            continue
+        leaf = mod_name.rsplit(".", 1)[-1]
+        if leaf in leaf_set and isinstance(mod, torch.nn.Linear):
+            resolved_targets.append(mod_name)
+    if not resolved_targets:
+        resolved_targets = list(preset["target_modules"])
+    print(f"[train_vlm_lora] Resolved {len(resolved_targets)} linear LoRA target modules", flush=True)
 
     lora_cfg = LoraConfig(
         r=gpu["lora_r"],
@@ -399,7 +427,7 @@ def run_gpu_lora_training(
         lora_dropout=0.05,
         bias="none",
         task_type="CAUSAL_LM",
-        target_modules=preset["target_modules"],
+        target_modules=resolved_targets,
     )
 
     raw_rows, _ = load_and_validate_sft_jsonl(dataset_path)
@@ -409,27 +437,42 @@ def run_gpu_lora_training(
     train_texts = [_format_chat_for_sft(tokenizer, r["messages"], add_generation_prompt=False) for r in train_rows]
     train_ds = Dataset.from_dict({"text": train_texts})
 
-    sft_cfg = SFTConfig(
-        output_dir=str(out_dir / "checkpoints"),
-        num_train_epochs=epochs,
-        per_device_train_batch_size=gpu["per_device_batch_size"],
-        gradient_accumulation_steps=gpu["grad_accum_steps"],
-        learning_rate=learning_rate,
-        bf16=True,
-        logging_steps=5,
-        save_strategy="no",
-        max_length=preset["max_seq_len"],
-        dataset_text_field="text",
-        report_to=[],
-    )
+    sft_params = inspect.signature(SFTConfig.__init__).parameters
+    sft_kwargs: dict[str, Any] = {
+        "output_dir": str(out_dir / "checkpoints"),
+        "num_train_epochs": epochs,
+        "per_device_train_batch_size": gpu["per_device_batch_size"],
+        "gradient_accumulation_steps": gpu["grad_accum_steps"],
+        "learning_rate": learning_rate,
+        "bf16": True,
+        "logging_steps": 5,
+        "save_strategy": "no",
+        "report_to": [],
+    }
+    if "activation_checkpointing" in sft_params:
+        sft_kwargs["activation_checkpointing"] = False
+    elif "gradient_checkpointing" in sft_params:
+        sft_kwargs["gradient_checkpointing"] = False
+    if "max_length" in sft_params:
+        sft_kwargs["max_length"] = preset["max_seq_len"]
+    elif "max_seq_length" in sft_params:
+        sft_kwargs["max_seq_length"] = preset["max_seq_len"]
+    if "dataset_text_field" in sft_params:
+        sft_kwargs["dataset_text_field"] = "text"
+    sft_cfg = SFTConfig(**sft_kwargs)
 
-    trainer = SFTTrainer(
-        model=model,
-        args=sft_cfg,
-        train_dataset=train_ds,
-        peft_config=lora_cfg,
-        processing_class=tokenizer,
-    )
+    trainer_params = inspect.signature(SFTTrainer.__init__).parameters
+    trainer_kwargs: dict[str, Any] = {
+        "model": model,
+        "args": sft_cfg,
+        "train_dataset": train_ds,
+        "peft_config": lora_cfg,
+    }
+    if "processing_class" in trainer_params:
+        trainer_kwargs["processing_class"] = tokenizer
+    elif "tokenizer" in trainer_params:
+        trainer_kwargs["tokenizer"] = tokenizer
+    trainer = SFTTrainer(**trainer_kwargs)
     train_result = trainer.train()
     out_dir.mkdir(parents=True, exist_ok=True)
     trainer.model.save_pretrained(str(out_dir))
@@ -442,7 +485,7 @@ def run_gpu_lora_training(
         preds_path = out_dir / "vlm_predictions.jsonl"
         pred_lines: list[str] = []
         with torch.no_grad():
-            for row in eval_subset:
+            for idx, row in enumerate(eval_subset, start=1):
                 prompt_msgs = [m for m in row["messages"] if m.get("role") != "assistant"]
                 prompt_text = _format_chat_for_sft(tokenizer, prompt_msgs, add_generation_prompt=True)
                 inputs = tokenizer(prompt_text, return_tensors="pt").to(trainer.model.device)
@@ -455,7 +498,6 @@ def run_gpu_lora_training(
                 )
                 new_tokens = gen[0][inputs["input_ids"].shape[-1] :]
                 decoded = tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
-                # Extract first JSON object if wrapped in code fences or thinking prefix
                 if "{" in decoded and "}" in decoded:
                     start_i = decoded.find("{")
                     end_i = decoded.rfind("}")
@@ -466,6 +508,8 @@ def run_gpu_lora_training(
                     except Exception:
                         pass
                 pred_lines.append(json.dumps({"id": row["id"], "prediction": decoded}, sort_keys=True))
+                if idx % 6 == 0 or idx == len(eval_subset):
+                    print(f"[train_vlm_lora] Generated val predictions: {idx}/{len(eval_subset)}", flush=True)
         preds_path.write_text("\n".join(pred_lines) + "\n", encoding="utf-8")
 
     metrics_path = out_dir / "train_metrics.json"

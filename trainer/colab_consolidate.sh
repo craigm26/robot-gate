@@ -193,24 +193,39 @@ else
   colab_cmd exec -s "$COLAB_SESSION_ID" --timeout 0 "${EXEC_ENV_ARGS[@]}" <<'PYEOF'
 import os, pathlib, subprocess, sys, tarfile
 
+def run_stream(cmd):
+    print("[colab] $", " ".join(cmd), flush=True)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+    rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(f"Command failed with exit code {rc}: {' '.join(cmd)}")
+
 work = pathlib.Path("/content/graft_work")
 out = pathlib.Path("/content/out")
 work.mkdir(parents=True, exist_ok=True)
 out.mkdir(parents=True, exist_ok=True)
 with tarfile.open("/content/graft_bundle.tar.gz", "r:gz") as tf:
-    tf.extractall(work)
+    tf.extractall(work, filter="data")
 
 mode = os.environ["GRAFT_MODE"]
 model = os.environ["GRAFT_MODEL"]
 gpu = os.environ["GRAFT_GPU"]
 
 if mode in ("vlm-lora", "all"):
-    print("[colab] Installing/upgrading transformers, peft, trl, datasets, accelerate, sentencepiece...")
-    subprocess.run(
-        [sys.executable, "-m", "pip", "install", "-q", "-U", "transformers", "peft", "trl", "datasets", "accelerate", "sentencepiece"],
-        check=True,
+    print("[colab] Installing/upgrading transformers, peft, trl, datasets, accelerate, bitsandbytes, sentencepiece...", flush=True)
+    run_stream(
+        [sys.executable, "-m", "pip", "install", "-q", "-U", "transformers", "peft", "trl", "datasets", "accelerate", "bitsandbytes", "sentencepiece"]
     )
-    subprocess.run(
+    run_stream(
         [
             sys.executable,
             str(work / "trainer" / "train_vlm_lora.py"),
@@ -222,14 +237,13 @@ if mode in ("vlm-lora", "all"):
             model,
             "--gpu",
             gpu,
-        ],
-        check=True,
+        ]
     )
 
 if mode in ("smolvla", "all"):
-    print("[colab] Installing lerobot for SmolVLA skill recipe...")
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "lerobot"], check=True)
-    subprocess.run(
+    print("[colab] Installing lerobot for SmolVLA skill recipe...", flush=True)
+    run_stream([sys.executable, "-m", "pip", "install", "-q", "lerobot"])
+    run_stream(
         [
             sys.executable,
             str(work / "trainer" / "train_smolvla_skill.py"),
@@ -237,13 +251,12 @@ if mode in ("smolvla", "all"):
             str(out / "smolvla"),
             "--gpu",
             gpu,
-        ],
-        check=True,
+        ]
     )
 
 with tarfile.open("/content/graft_out.tar.gz", "w:gz") as tf:
     tf.add(out, arcname=".")
-print("REMOTE_OUT_TAR=/content/graft_out.tar.gz")
+print("REMOTE_OUT_TAR=/content/graft_out.tar.gz", flush=True)
 PYEOF
 
   colab_cmd download -s "$COLAB_SESSION_ID" /content/graft_out.tar.gz "${OUT_DIR}/graft_out.tar.gz"
