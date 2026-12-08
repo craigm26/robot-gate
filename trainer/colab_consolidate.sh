@@ -22,6 +22,7 @@ OUT_DIR=""
 SYNC="none"
 HF_REPO=""
 DRIVE_DIR="/content/drive/MyDrive/graft-cell-adapters"
+COLAB_AUTH="oauth2"
 DRY_RUN=0
 COLAB_SESSION_ID=""
 COLAB_ACTIVE=0
@@ -34,6 +35,7 @@ Options:
   --gpu L4|A100|H100|G4            Target Colab GPU runtime (G4 = 96 GB Blackwell) [default: L4]
   --mode vlm-lora|micro-head|smolvla|all   Consolidation mode [default: all]
   --model gemma-4-e2b|gemma-4-e4b|qwen3.5-2b  Base VLM preset [default: gemma-4-e2b]
+  --auth oauth2|adc                Colab CLI auth strategy [default: oauth2]
   --workspace <dir>                Robot cell workspace containing .robot-gate/ [default: .]
   --out-dir <dir>                  Output directory for datasets, adapters, eval gate
   --sync none|hf|drive             Checkpoint sync target [default: none]
@@ -51,6 +53,7 @@ while [[ $# -gt 0 ]]; do
     --gpu) GPU="${2:-}"; shift 2 ;;
     --mode) MODE="${2:-}"; shift 2 ;;
     --model) MODEL="${2:-}"; shift 2 ;;
+    --auth) COLAB_AUTH="${2:-}"; shift 2 ;;
     --workspace) WORKSPACE="${2:-}"; shift 2 ;;
     --out-dir) OUT_DIR="${2:-}"; shift 2 ;;
     --sync) SYNC="${2:-}"; shift 2 ;;
@@ -90,9 +93,9 @@ mkdir -p "$OUT_DIR"
 
 colab_cmd() {
   if command -v colab >/dev/null 2>&1; then
-    colab "$@"
+    colab --auth "$COLAB_AUTH" "$@"
   elif command -v uv >/dev/null 2>&1; then
-    uv tool run --from google-colab-cli colab "$@"
+    uv tool run --from google-colab-cli colab --auth "$COLAB_AUTH" "$@"
   else
     echo "Neither 'colab' nor 'uv' found on PATH. Install google-colab-cli first." >&2
     return 127
@@ -104,9 +107,9 @@ cleanup() {
   if [[ "$COLAB_ACTIVE" -eq 1 ]]; then
     echo "[cleanup] Stopping Colab runtime to prevent idle compute burn..."
     if [[ -n "$COLAB_SESSION_ID" ]]; then
-      colab_cmd stop "$COLAB_SESSION_ID" || true
+      colab_cmd stop -s "$COLAB_SESSION_ID" || true
     else
-      colab_cmd stop || true
+      colab_cmd stop --all || true
     fi
     COLAB_ACTIVE=0
   fi
@@ -155,29 +158,94 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
       --dry-run
   fi
   echo "[dry-run] Planned Colab CLI invocation (skipped):"
-  echo "  colab new --gpu ${GPU} --name graft-consolidate-${TIMESTAMP}"
-  echo "  colab upload ${DATASET_DIR} /content/graft_dataset"
-  echo "  colab stop  # always enforced by EXIT/INT/TERM trap"
+  echo "  colab --auth ${COLAB_AUTH} new -s graft-consolidate-${TIMESTAMP} --gpu ${GPU}"
+  echo "  colab --auth ${COLAB_AUTH} upload -s graft-consolidate-${TIMESTAMP} <bundle.tar.gz> /content/graft_bundle.tar.gz"
+  echo "  colab --auth ${COLAB_AUTH} exec -s graft-consolidate-${TIMESTAMP} --timeout 0 <train_runner.py>"
+  echo "  colab --auth ${COLAB_AUTH} download -s graft-consolidate-${TIMESTAMP} /content/graft_out.tar.gz ${OUT_DIR}/graft_out.tar.gz"
+  echo "  colab --auth ${COLAB_AUTH} stop -s graft-consolidate-${TIMESTAMP}  # always enforced by EXIT/INT/TERM trap"
 else
-  echo "[colab] Provisioning Colab runtime (--gpu ${GPU})..."
+  echo "[colab] Provisioning Colab runtime (--gpu ${GPU}, --auth ${COLAB_AUTH})..."
   COLAB_SESSION_ID="graft-consolidate-${TIMESTAMP}"
-  colab_cmd new --gpu "$GPU" --name "$COLAB_SESSION_ID"
+  colab_cmd new -s "$COLAB_SESSION_ID" --gpu "$GPU"
   COLAB_ACTIVE=1
 
-  colab_cmd upload "$DATASET_DIR" /content/graft_dataset
-  colab_cmd upload "$SCRIPT_DIR" /content/trainer
+  BUNDLE_TAR="${OUT_DIR}/graft_bundle.tar.gz"
+  tar -czf "$BUNDLE_TAR" \
+    -C "$OUT_DIR" dataset \
+    -C "$(dirname "$SCRIPT_DIR")" "$(basename "$SCRIPT_DIR")"
+  colab_cmd upload -s "$COLAB_SESSION_ID" "$BUNDLE_TAR" /content/graft_bundle.tar.gz
 
   if [[ "$MODE" == "vlm-lora" || "$MODE" == "all" ]]; then
-    colab_cmd run --name "$COLAB_SESSION_ID" \
-      "python3 /content/trainer/train_vlm_lora.py --dataset /content/graft_dataset/vlm_sft.jsonl --out-dir /content/out/vlm_lora --model ${MODEL} --gpu ${GPU}"
-    colab_cmd download /content/out/vlm_lora "$LORA_DIR"
+    echo "[colab] Installing VLM LoRA dependencies on remote VM..."
+    colab_cmd install -s "$COLAB_SESSION_ID" transformers peft trl datasets accelerate bitsandbytes sentencepiece
+  fi
+  if [[ "$MODE" == "smolvla" || "$MODE" == "all" ]]; then
+    echo "[colab] Installing SmolVLA / LeRobot dependencies on remote VM..."
+    colab_cmd install -s "$COLAB_SESSION_ID" lerobot
   fi
 
-  if [[ "$MODE" == "smolvla" || "$MODE" == "all" ]]; then
-    colab_cmd run --name "$COLAB_SESSION_ID" \
-      "python3 /content/trainer/train_smolvla_skill.py --out-dir /content/out/smolvla --gpu ${GPU}"
-    colab_cmd download /content/out/smolvla "$SMOLVLA_DIR"
+  EXEC_ENV_ARGS=(
+    --env "GRAFT_MODE=${MODE}"
+    --env "GRAFT_MODEL=${MODEL}"
+    --env "GRAFT_GPU=${GPU}"
+    --env "GRAFT_SYNC=${SYNC}"
+    --env "GRAFT_DRIVE_DIR=${DRIVE_DIR}/${TIMESTAMP}"
+  )
+  if [[ -n "${HF_TOKEN:-}" ]]; then
+    EXEC_ENV_ARGS+=(--env "HF_TOKEN=${HF_TOKEN}")
   fi
+
+  colab_cmd exec -s "$COLAB_SESSION_ID" --timeout 0 "${EXEC_ENV_ARGS[@]}" <<'PYEOF'
+import os, pathlib, subprocess, tarfile
+
+work = pathlib.Path("/content/graft_work")
+out = pathlib.Path("/content/out")
+work.mkdir(parents=True, exist_ok=True)
+out.mkdir(parents=True, exist_ok=True)
+with tarfile.open("/content/graft_bundle.tar.gz", "r:gz") as tf:
+    tf.extractall(work)
+
+mode = os.environ["GRAFT_MODE"]
+model = os.environ["GRAFT_MODEL"]
+gpu = os.environ["GRAFT_GPU"]
+
+if mode in ("vlm-lora", "all"):
+    subprocess.run(
+        [
+            "python3",
+            str(work / "trainer" / "train_vlm_lora.py"),
+            "--dataset",
+            str(work / "dataset" / "vlm_sft.jsonl"),
+            "--out-dir",
+            str(out / "vlm_lora"),
+            "--model",
+            model,
+            "--gpu",
+            gpu,
+        ],
+        check=True,
+    )
+
+if mode in ("smolvla", "all"):
+    subprocess.run(
+        [
+            "python3",
+            str(work / "trainer" / "train_smolvla_skill.py"),
+            "--out-dir",
+            str(out / "smolvla"),
+            "--gpu",
+            gpu,
+        ],
+        check=True,
+    )
+
+with tarfile.open("/content/graft_out.tar.gz", "w:gz") as tf:
+    tf.add(out, arcname=".")
+print("REMOTE_OUT_TAR=/content/graft_out.tar.gz")
+PYEOF
+
+  colab_cmd download -s "$COLAB_SESSION_ID" /content/graft_out.tar.gz "${OUT_DIR}/graft_out.tar.gz"
+  tar -xzf "${OUT_DIR}/graft_out.tar.gz" -C "$OUT_DIR"
 
   if [[ "$SYNC" == "hf" ]]; then
     echo "[sync] Uploading adapters to Hugging Face Hub repo: ${HF_REPO}"
@@ -187,9 +255,7 @@ else
       echo "WARNING: 'hf' CLI not found; skipping Hub sync (artifacts saved locally in ${OUT_DIR})." >&2
     fi
   elif [[ "$SYNC" == "drive" ]]; then
-    echo "[sync] Syncing checkpoints inside Colab to Google Drive: ${DRIVE_DIR}/${TIMESTAMP}"
-    colab_cmd run --name "$COLAB_SESSION_ID" \
-      "mkdir -p '${DRIVE_DIR}/${TIMESTAMP}' && cp -r /content/out/* '${DRIVE_DIR}/${TIMESTAMP}/'"
+    echo "[sync] Note: mount Drive interactively via 'colab drivemount' before copying to ${DRIVE_DIR}/${TIMESTAMP}."
   fi
 fi
 
