@@ -474,7 +474,15 @@ def run_gpu_lora_training(
 
     # Resolve exact nn.Linear language-model target module paths (skips Gemma4ClippableLinear / vision & audio towers)
     leaf_set = set(preset["target_modules"])
-    skip_substrings = ("vision_tower", "audio_tower", "embed_vision", "embed_audio", "multi_modal_projector")
+    skip_substrings = (
+        "vision_tower",
+        "vision_model",
+        "visual",
+        "audio_tower",
+        "embed_vision",
+        "embed_audio",
+        "multi_modal_projector",
+    )
     resolved_targets: list[str] = []
     for mod_name, mod in model.named_modules():
         if any(s in mod_name for s in skip_substrings):

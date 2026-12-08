@@ -17,6 +17,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GPU="L4"
 MODE="all"
 MODEL="gemma-4-e2b"
+ADAPTER_ID="cell-vlm-lora-v1"
 WORKSPACE="."
 OUT_DIR=""
 BENCH_DIR=""
@@ -67,6 +68,7 @@ while [[ $# -gt 0 ]]; do
     --gpu) GPU="${2:-}"; shift 2 ;;
     --mode) MODE="${2:-}"; shift 2 ;;
     --model) MODEL="${2:-}"; shift 2 ;;
+    --adapter-id) ADAPTER_ID="${2:-}"; shift 2 ;;
     --auth) COLAB_AUTH="${2:-}"; shift 2 ;;
     --workspace) WORKSPACE="${2:-}"; shift 2 ;;
     --bench-dir) BENCH_DIR="${2:-}"; shift 2 ;;
@@ -210,6 +212,7 @@ elif [[ "$MODE" != "micro-head" ]]; then
   EXEC_ENV_ARGS=(
     --env "GRAFT_MODE=${MODE}"
     --env "GRAFT_MODEL=${MODEL}"
+    --env "GRAFT_ADAPTER_ID=${ADAPTER_ID}"
     --env "GRAFT_GPU=${GPU}"
     --env "GRAFT_EPOCHS=${EPOCHS}"
     --env "GRAFT_EVAL_SAMPLES=${EVAL_SAMPLES}"
@@ -253,6 +256,7 @@ with tarfile.open("/content/graft_bundle.tar.gz", "r:gz") as tf:
 
 mode = os.environ["GRAFT_MODE"]
 model = os.environ["GRAFT_MODEL"]
+adapter_id = os.environ.get("GRAFT_ADAPTER_ID", "cell-vlm-lora-v1")
 gpu = os.environ["GRAFT_GPU"]
 epochs = os.environ.get("GRAFT_EPOCHS", "3")
 eval_samples = os.environ.get("GRAFT_EVAL_SAMPLES", "40")
@@ -272,6 +276,8 @@ if mode in ("vlm-lora", "vlm+micro", "all"):
         str(out / "vlm_lora"),
         "--model",
         model,
+        "--adapter-id",
+        adapter_id,
         "--gpu",
         gpu,
         "--epochs",
