@@ -529,7 +529,7 @@ def run_gpu_lora_training(
         "gradient_accumulation_steps": gpu["grad_accum_steps"],
         "learning_rate": learning_rate,
         "bf16": use_bf16,
-        "fp16": not use_bf16,
+        "fp16": False,
         "logging_steps": 5,
         "save_strategy": "no",
         "report_to": [],
