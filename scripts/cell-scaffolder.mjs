@@ -1376,10 +1376,61 @@ export function computeBoundsDiff(oldEnvelope, newEnvelope, oldLimits = null, ne
   return { classification: widened ? "WIDENED" : tightened ? "TIGHTENED" : "UNCHANGED", widened, tightened, changes };
 }
 
+export const CNC_TENDING_TEMPLATES = Object.freeze({
+  "cnc-haas-vf2": Object.freeze({
+    label: "Haas VF-2 VMC tending cell",
+    keepOuts: [
+      { id: "cnc_enclosure_wall", min_m: [-1.15, 0.42, 0.0], max_m: [1.15, 1.15, 1.40] },
+      { id: "cnc_door_frame_header", min_m: [-0.65, 0.28, 0.72], max_m: [0.65, 0.52, 1.40] },
+      { id: "fixture_tray_deck", min_m: [-0.45, -0.45, -0.04], max_m: [0.45, 0.22, 0.015] },
+    ],
+  }),
+  "cnc-tormach-1100mx": Object.freeze({
+    label: "Tormach 1100MX mill tending cell",
+    keepOuts: [
+      { id: "cnc_enclosure_wall", min_m: [-0.95, 0.36, 0.0], max_m: [0.95, 0.95, 1.15] },
+      { id: "cnc_door_frame_header", min_m: [-0.52, 0.24, 0.62], max_m: [0.52, 0.46, 1.15] },
+      { id: "fixture_tray_deck", min_m: [-0.38, -0.38, -0.04], max_m: [0.38, 0.20, 0.015] },
+    ],
+  }),
+  "cnc-fanuc-robodrill": Object.freeze({
+    label: "FANUC ROBODRILL tending cell",
+    keepOuts: [
+      { id: "cnc_enclosure_wall", min_m: [-1.10, 0.40, 0.0], max_m: [1.10, 1.10, 1.35] },
+      { id: "cnc_door_frame_header", min_m: [-0.60, 0.26, 0.68], max_m: [0.60, 0.50, 1.35] },
+      { id: "fixture_tray_deck", min_m: [-0.42, -0.42, -0.04], max_m: [0.42, 0.22, 0.015] },
+    ],
+  }),
+  "generic-vmc": Object.freeze({
+    label: "Generic VMC CNC tending cell",
+    keepOuts: [
+      { id: "cnc_enclosure_wall", min_m: [-1.05, 0.38, 0.0], max_m: [1.05, 1.05, 1.30] },
+      { id: "cnc_door_frame_header", min_m: [-0.55, 0.25, 0.66], max_m: [0.55, 0.48, 1.30] },
+      { id: "fixture_tray_deck", min_m: [-0.40, -0.40, -0.04], max_m: [0.40, 0.20, 0.015] },
+    ],
+  }),
+});
+
+export function buildCncTendingKeepOuts(templateId, workspace = null) {
+  const key = String(templateId || "none").trim().toLowerCase();
+  if (!key || key === "none") return [];
+  const tpl = CNC_TENDING_TEMPLATES[key];
+  if (!tpl) {
+    throw new Error(`Unknown cncTendingTemplate '${templateId}'. Allowed: none, ${Object.keys(CNC_TENDING_TEMPLATES).join(", ")}`);
+  }
+  const wsMin = Array.isArray(workspace?.min_m) ? workspace.min_m.map(Number) : null;
+  const wsMax = Array.isArray(workspace?.max_m) ? workspace.max_m.map(Number) : null;
+  return tpl.keepOuts.map((k) => {
+    const min_m = k.min_m.map((v, i) => (wsMin ? Math.max(v, wsMin[i] - 0.05) : v));
+    const max_m = k.max_m.map((v, i) => (wsMax ? Math.min(v, wsMax[i] + 0.05) : v));
+    return { id: k.id, min_m, max_m };
+  });
+}
+
 /* Public API: scaffoldCell / scaffoldRobotCell */
 export function scaffoldCell({
   workspaceDir, preset = "demo-arm", cellName, organization = "Graft Robotics Lab",
-  optIn = {}, mountHeightMm = 0, addChassisKeepOut = false,
+  optIn = {}, mountHeightMm = 0, addChassisKeepOut = false, cncTendingTemplate = "none",
   enableCellMemory = undefined, enableLocalVlm = undefined, enableMicroHead = undefined,
 } = {}) {
   if (!workspaceDir) throw new Error("workspaceDir is required for scaffoldCell");
@@ -1409,6 +1460,13 @@ export function scaffoldCell({
       if (/tabletop|floor|bench_plane/i.test(keepOuts[i].id) && keepOuts[i].max_m[2] >= -0.005) keepOuts.splice(i, 1);
     }
     if (addChassisKeepOut) keepOuts.push({ id: "chassis_deck", min_m: [-0.14, -0.12, floorZ], max_m: [0.10, 0.12, 0.0] });
+  }
+  const resolvedCncTemplate = String(cncTendingTemplate || "none").trim().toLowerCase() || "none";
+  const cncKeepOuts = buildCncTendingKeepOuts(resolvedCncTemplate, workspace);
+  for (const ko of cncKeepOuts) {
+    const existingIdx = keepOuts.findIndex((k) => k.id === ko.id);
+    if (existingIdx >= 0) keepOuts[existingIdx] = ko;
+    else keepOuts.push(ko);
   }
   const limits = { maxVelocityMps: presetObj.limits.maxVelocityMps, maxForceN: presetObj.limits.maxForceN };
 
@@ -1457,12 +1515,13 @@ export function scaffoldCell({
   writeJsonAtomic(path.join(absDir, ".robot-gate", "gate_receipt.json"), signedReceipt, 0o644);
 
   const auditEntry = appendAuditEntry(absDir, "CELL_SCAFFOLDED", {
-    cellName: resolvedCellName, organization: resolvedOrg, preset: presetId, trustLevel: "L0_OBSERVE",
+    cellName: resolvedCellName, organization: resolvedOrg, preset: presetId, cncTendingTemplate: resolvedCncTemplate, trustLevel: "L0_OBSERVE",
     kid: kp.kid, robotMdSha256, envelopeSha256: signedEnvelope.signature.sha256, receiptId: signedReceipt.receiptId,
   }, "cell-scaffolder");
 
   return {
     ok: true, workspaceDir: absDir, cellName: resolvedCellName, organization: resolvedOrg, preset: presetId,
+    cncTendingTemplate: resolvedCncTemplate, keepOutIds: keepOuts.map((k) => k.id),
     kid: kp.kid, robotMdSha256, envelopeSha256: signedEnvelope.signature.sha256,
     receipt: signedReceipt, auditEntry, ossStack: readOssStackStatus(absDir),
     files: [

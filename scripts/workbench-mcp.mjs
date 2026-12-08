@@ -1361,6 +1361,71 @@ function writeSceneMarks(workspaceDir, doc, { bump = false } = {}) {
   return next;
 }
 
+function expandTrayGridSpec(grid) {
+  if (!grid || typeof grid !== "object") return { error: "trayGrid must be an object" };
+  const rows = Number(grid.rows);
+  const cols = Number(grid.cols);
+  if (!Number.isInteger(rows) || rows < 1 || rows > 12) return { error: "trayGrid.rows must be an integer in 1..12" };
+  if (!Number.isInteger(cols) || cols < 1 || cols > 12) return { error: "trayGrid.cols must be an integer in 1..12" };
+  if (rows * cols > SCENE_MARKS_MAX) return { error: `trayGrid rows*cols (${rows * cols}) exceeds max ${SCENE_MARKS_MAX} marks` };
+  const parsePt = (pt, name) => {
+    if (!Array.isArray(pt) || pt.length !== 2) return { error: `trayGrid.${name} must be [x, y] in 0..1` };
+    const x = Number(pt[0]);
+    const y = Number(pt[1]);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > 1 || y < 0 || y > 1) {
+      return { error: `trayGrid.${name} coordinates must stay in 0..1` };
+    }
+    return { x, y };
+  };
+  const p00 = parsePt(grid.origin, "origin");
+  if (p00.error) return p00;
+  const p10 = cols > 1 ? parsePt(grid.colEnd, "colEnd") : p00;
+  if (p10.error) return p10;
+  const p01 = rows > 1 ? parsePt(grid.rowEnd, "rowEnd") : p00;
+  if (p01.error) return p01;
+  let p11;
+  if (grid.diagEnd !== undefined && grid.diagEnd !== null) {
+    p11 = parsePt(grid.diagEnd, "diagEnd");
+    if (p11.error) return p11;
+  } else {
+    p11 = { x: p10.x + (p01.x - p00.x), y: p10.y + (p01.y - p00.y) };
+    if (p11.x < 0 || p11.x > 1 || p11.y < 0 || p11.y > 1) {
+      return { error: "trayGrid inferred far corner falls outside 0..1 image bounds; supply explicit diagEnd or adjust corners" };
+    }
+  }
+  const prefix = String(grid.prefix ?? "tray").trim().replace(/[^A-Za-z0-9_-]+/g, "_").slice(0, 40) || "tray";
+  const role = String(grid.role ?? "object").trim();
+  const hasBox = grid.slotW !== undefined || grid.slotH !== undefined;
+  const slotW = hasBox ? Number(grid.slotW) : null;
+  const slotH = hasBox ? Number(grid.slotH) : null;
+  if (hasBox && (!Number.isFinite(slotW) || !Number.isFinite(slotH) || slotW <= 0 || slotH <= 0 || slotW > 1 || slotH > 1)) {
+    return { error: "trayGrid.slotW and trayGrid.slotH must be numbers in (0..1]" };
+  }
+  const noteBase = String(grid.note ?? "").trim();
+  const specs = [];
+  for (let r = 0; r < rows; r += 1) {
+    const v = rows > 1 ? r / (rows - 1) : 0;
+    for (let c = 0; c < cols; c += 1) {
+      const u = cols > 1 ? c / (cols - 1) : 0;
+      const cx = (1 - u) * (1 - v) * p00.x + u * (1 - v) * p10.x + (1 - u) * v * p01.x + u * v * p11.x;
+      const cy = (1 - u) * (1 - v) * p00.y + u * (1 - v) * p10.y + (1 - u) * v * p01.y + u * v * p11.y;
+      const label = `${prefix}_r${r + 1}_c${c + 1}`;
+      const note = noteBase ? `${noteBase} (row ${r + 1}, col ${c + 1})` : `Tray grid slot row ${r + 1}, col ${c + 1}`;
+      if (hasBox) {
+        const x = Math.max(0, Math.min(1 - slotW, cx - slotW / 2));
+        const y = Math.max(0, Math.min(1 - slotH, cy - slotH / 2));
+        specs.push({ label, role, kind: "box", x: round4(x), y: round4(y), w: round4(slotW), h: round4(slotH), note });
+      } else {
+        specs.push({ label, role, kind: "point", x: round4(cx), y: round4(cy), note });
+      }
+    }
+  }
+  return {
+    specs,
+    meta: { rows, cols, prefix, role, kind: hasBox ? "box" : "point", corners: { origin: [round4(p00.x), round4(p00.y)], colEnd: [round4(p10.x), round4(p10.y)], rowEnd: [round4(p01.x), round4(p01.y)], diagEnd: [round4(p11.x), round4(p11.y)] } },
+  };
+}
+
 function normalizeSceneMark(input, source) {
   const m = input && typeof input === "object" ? input : {};
   const label = String(m.label ?? "").trim().slice(0, 80);
@@ -2598,6 +2663,11 @@ const TOOL_DEFINITIONS = [
         writeNow: { type: "boolean", description: "Write & sign files (pqc-hybrid-v1: ML-DSA-65 + Ed25519) immediately if true; preview card if omitted/false." },
         mountHeightMm: { type: "number", description: "Base height above tabletop in mm (0=tabletop, >0=pedestal/chassis)." },
         addChassisKeepOut: { type: "boolean", description: "Add protective chassis_deck keep-out under base when mountHeightMm > 0." },
+        cncTendingTemplate: {
+          type: "string",
+          enum: ["none", "cnc-haas-vf2", "cnc-tormach-1100mx", "cnc-fanuc-robodrill", "generic-vmc"],
+          description: "Optional CNC tending keep-out template adding signed cnc_enclosure_wall, cnc_door_frame_header, and fixture_tray_deck keep-outs (never widens bounds).",
+        },
         optIn: { type: "object", description: "Optional opt-in extras (robotMdGateway, robotMd, rcan, rrf, rrfUrl, castorHal, cellMemory, localVlm, microHead; all false by default)." },
         enableCellMemory: { type: "boolean", description: "Optional opt-in: enable Tier-1 Cell Swap Memory (default false)." },
         enableLocalVlm: { type: "boolean", description: "Optional opt-in: enable Tier-2 loopback local VLM (default false)." },
@@ -2727,10 +2797,9 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "annotate_scene",
-    description: "Add or update a scene mark (normalized 0..1 box or point) on the Workbench camera image; auto-measures OAK-D or iPhone LiDAR depth when applicable. 0 PL/SIL information only.",
+    description: "Add or update a scene mark (normalized 0..1 box or point) OR expand a 3-corner/4-corner CNC fixture trayGrid into named slot marks (e.g. tray_r1_c1..tray_r3_c3) on the Workbench camera image; auto-measures OAK-D or iPhone LiDAR depth when applicable. 0 PL/SIL information only.",
     inputSchema: {
       type: "object",
-      required: ["label", "role", "kind", "x", "y"],
       properties: {
         label: { type: "string" },
         role: { type: "string", enum: ["object", "target", "keep-out", "tool", "landmark", "unknown"] },
@@ -2741,6 +2810,23 @@ const TOOL_DEFINITIONS = [
         h: { type: "number", minimum: 0, maximum: 1 },
         note: { type: "string" },
         id: { type: "string" },
+        trayGrid: {
+          type: "object",
+          description: "Generate rows x cols named tray slot marks from 3 corners (origin, colEnd, rowEnd) plus optional perspective 4th corner (diagEnd) in normalized 0..1 camera coordinates. 0 PL/SIL information only.",
+          properties: {
+            rows: { type: "integer", minimum: 1, maximum: 12 },
+            cols: { type: "integer", minimum: 1, maximum: 12 },
+            origin: { type: "array", items: { type: "number" } },
+            colEnd: { type: "array", items: { type: "number" } },
+            rowEnd: { type: "array", items: { type: "number" } },
+            diagEnd: { type: "array", items: { type: "number" } },
+            prefix: { type: "string" },
+            role: { type: "string", enum: ["object", "target", "keep-out", "tool", "landmark", "unknown"] },
+            slotW: { type: "number", minimum: 0, maximum: 1 },
+            slotH: { type: "number", minimum: 0, maximum: 1 },
+            note: { type: "string" },
+          },
+        },
         workspaceDir: WS_PROP,
       },
       additionalProperties: false,
@@ -4254,6 +4340,7 @@ function writeScaffoldedCellAndReset(workspaceDir, args) {
     optIn: mergedOptIn,
     mountHeightMm: args.mountHeightMm,
     addChassisKeepOut: Boolean(args.addChassisKeepOut),
+    cncTendingTemplate: args.cncTendingTemplate || args.cnc_tending_template || "none",
   });
   if (normOptIn.cellMemory) {
     try {
@@ -5743,6 +5830,44 @@ async function handleToolCall(name, rawArgs) {
     }
 
     case "annotate_scene": {
+      if (args.trayGrid && typeof args.trayGrid === "object") {
+        const expanded = expandTrayGridSpec(args.trayGrid);
+        if (expanded.error) {
+          return { isError: true, content: [{ type: "text", text: `annotate_scene (trayGrid): ${expanded.error}` }], structuredContent: { ok: false, error: expanded.error } };
+        }
+        const frame = readSceneMarks(workspaceDir).frame;
+        const savedMarks = [];
+        let lastDoc = null;
+        for (const spec of expanded.specs) {
+          const pre = normalizeSceneMark(spec, "model");
+          if (pre.error) {
+            return { isError: true, content: [{ type: "text", text: `annotate_scene (trayGrid): ${pre.error}` }], structuredContent: { ok: false, error: pre.error } };
+          }
+          const depth = await measureMarkDepth(pre.mark, frame);
+          const res = upsertSceneMark(workspaceDir, spec, "model", { depth });
+          if (!res.ok) {
+            return { isError: true, content: [{ type: "text", text: `annotate_scene (trayGrid): ${res.error}` }], structuredContent: res };
+          }
+          savedMarks.push(res.mark);
+          lastDoc = res.doc;
+        }
+        const firstLbl = savedMarks[0]?.label || "";
+        const lastLbl = savedMarks[savedMarks.length - 1]?.label || "";
+        return {
+          content: [{
+            type: "text",
+            text: `Saved ${savedMarks.length} tray grid marks (${expanded.meta.rows}x${expanded.meta.cols}: ${firstLbl}..${lastLbl}, ${expanded.meta.kind}). Call propose_motion(target_mark="${firstLbl}", action="hover") to preview before human-confirmed motion. ${SCENE_INFO_NOTICE}`,
+          }],
+          structuredContent: {
+            ok: true,
+            mode: "trayGrid",
+            grid: expanded.meta,
+            createdCount: savedMarks.length,
+            marks: savedMarks,
+            count: lastDoc ? lastDoc.marks.length : savedMarks.length,
+          },
+        };
+      }
       const pre = normalizeSceneMark(args, "model");
       if (pre.error) return { isError: true, content: [{ type: "text", text: `annotate_scene: ${pre.error}` }], structuredContent: { ok: false, error: pre.error } };
       const depth = await measureMarkDepth(pre.mark, readSceneMarks(workspaceDir).frame);
