@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "graft-core"
-version = "0.2.0"
+version = "0.3.0"
 description = "Rust hot-path kernel for Graft Robotics (continuous Kay-Kajiya swept-path slab checks, Envelope 0.2 geometry, and LiDAR voxel-to-OBJ meshing)"
 readme = "README.md"
 requires-python = ">=3.11"
