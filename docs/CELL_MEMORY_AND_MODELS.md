@@ -272,7 +272,7 @@ Only register and activate an adapter in `.robot-gate/memory/` after `eval_suite
   - Model tool: `cell_memory` (`status | remember | recall | swap | list_packs | register_adapter | activate_adapter | verify | export_dataset | set_cascade`)
   - App-only UI tools: `workbench_memory_state`, `workbench_memory_action`
   - Extended tools: `get_cell_status` (`cellMemory` summary), `scaffold_robot_cell` (`optIn: { cellMemory, localVlm, microHead }`), `propose_motion` (`cascadeProvenance` rendered in `ui/motion-approval.html`), `watch_space` (`localVlmBackend: ollama|vllm|llama_cpp`, `localVlmEndpoint`, `localVlmAdapter`, `useCellMemory`, `autoRatchetMemory`, `t1ConfidenceThreshold`, `t3EscalationEnabled`, `watchSpace.cascade`)
-- **Python CLI MCP (`robot-gate mcp`, 29 tools):**
+- **Python CLI MCP (`robot-gate mcp`, 30 tools):**
   - `cell_memory_status` (read-only), `cell_memory_remember`, `cell_memory_recall` (read-only), `cell_memory_swap`, `cell_memory_adapters`, `cell_memory_export`, plus compact `cell_memory` summary on `robot_get_status`.
 
 ### Standalone Rust Verifier (`graft-verify`)

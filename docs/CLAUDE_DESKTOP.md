@@ -44,7 +44,7 @@ claude mcp add graft-robotics \
   -- node /path/to/robot-gate/scripts/workbench-mcp.mjs
 ```
 
-Optional headless Python CLI MCP server (**29 tools**, including `robot_scaffold_cell`, `robot_dry_run_plan`, `robot_execute_plan`, and `cell_memory_*`):
+Optional headless Python CLI MCP server (**30 tools**, including `robot_scaffold_cell`, `robot_handover`, `robot_dry_run_plan`, `robot_execute_plan`, and `cell_memory_*`):
 
 ```bash
 claude mcp add robot-gate -- uvx --from "robot-gate>=0.5.3" robot-gate mcp --dir .

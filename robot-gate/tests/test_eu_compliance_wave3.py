@@ -219,7 +219,7 @@ def test_mcp_server_exposes_all_7_new_eu_tools_preserving_existing_15(tmp_path: 
     listed = srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     assert listed is not None
     names = {t["name"] for t in listed["result"]["tools"]}
-    assert len(names) == 29
+    assert len(names) == 30
     expected_new = {
         "change_status",
         "eu_compliance_pack",

@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.7.1] - 2026-12-08
+
+### Added
+
+- **1-Command Offline Handover Wizard (`robot-gate handover` + `robot_handover` MCP tool):**
+  Strictly read-only (`L0_OBSERVE`, `--sim-only`, 0% motor motion, 0 PL/SIL credit; never replaces a
+  hardwired ISO 13850 emergency stop or ISO 12100 risk assessment). Auto-initializes an uninitialized
+  cell with `pqc-hybrid-v1` (ML-DSA-65 + Ed25519) keys, signed `ROBOT.md` and `envelope.json`,
+  signed `foreseen_changes.yaml`, and a signed Change Check entry; runs the 4-stage + change_control
+  gate fail-closed; builds the EU Machinery Regulation (EU) 2023/1230 compliance pack (`en`, `de`,
+  `fr`) and signed `GRAFT_CELL_PASSPORT.json`; emits standalone zero-external-dependency
+  `START_HERE_BUYER.html` + `VERIFY_OFFLINE.md` + `signer.pub.json` + `changes/` + sibling `.zip`
+  with strictly 0 private keys; and self-verifies both folder and ZIP offline before returning.
+- **Additional cobot presets in `robot-gate handover`:** Supports `kuka-iiwa14` and `fanuc-crx10`
+  alongside `ur5e`, `fairino-fr5`, `xarm6`, `so-arm101`, `asimov-1`, and `microduck`.
+- **MCP surface:** Exposes the 30th Python MCP tool (`robot_handover`) with generate and offline
+  `verify_path` modes.
+
 ## [0.7.0] - 2026-12-07
 
 ### Added

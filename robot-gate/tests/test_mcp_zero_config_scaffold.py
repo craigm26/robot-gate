@@ -76,8 +76,8 @@ def test_uninitialized_dir_status_and_manifest_tools_return_clean_hint(tmp_path:
         ],
     )
 
-    assert len(TOOL_DEFINITIONS) == 29
-    assert len(by_id[1]["result"]["tools"]) == 29
+    assert len(TOOL_DEFINITIONS) == 30
+    assert len(by_id[1]["result"]["tools"]) == 30
 
     status_payload = json.loads(by_id[2]["result"]["content"][0]["text"])
     assert by_id[2]["result"]["isError"] is False

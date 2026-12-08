@@ -20,6 +20,7 @@ Commands:
   robot-gate registry        Offline Physical-AI Hazard & Boundary Signature Registry (`list`, `check`, `export-anon`, `sync`, `submit-anon`)
   robot-gate passport        Verify a signed cell passport or 10-year lineage chain (`verify`, `verify-chain`, `log`, `handover`)
   robot-gate compliance-pack Generate or offline-verify ISO 10218:2025 & EU 2023/1230 compliance dossiers
+  robot-gate handover        1-command offline handover wizard (init, foreseen, change check, EU 2023/1230 pack, passport, buyer guide)
   robot-gate vault           Opt-in Hosted Fleet Receipt Vault sync (`push` / `status`; zero phone-home without key)
 """
 
@@ -5140,6 +5141,69 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument("--require-pq", action="store_true", help="Reject Ed25519-only (classical signature only) records; accept only pqc-hybrid-v1 (ML-DSA-65 + Ed25519)")
     p_comp.set_defaults(func=_cmd_compliance_pack)
 
+    from .handover_wizard import HANDOVER_PRESET_CHOICES
+
+    p_handover = sub.add_parser(
+        "handover",
+        help="1-command offline commissioning handover bundle (L0_OBSERVE, EU 2023/1230 pack, signed passport, buyer guide)",
+    )
+    p_handover.add_argument("--dir", default=".", help="Target cell workspace directory (auto-initialized in L0_OBSERVE if empty)")
+    p_handover.add_argument(
+        "--preset",
+        choices=list(HANDOVER_PRESET_CHOICES),
+        default="ur5e",
+        help="Robot preset when auto-initializing a new workspace (default: ur5e)",
+    )
+    p_handover.add_argument("--org", default=None, help="Organization name for ROBOT.md and dossier (defaults to --integrator)")
+    p_handover.add_argument("--integrator", default=None, help="Systems integrator company name signed into Cell Passport")
+    p_handover.add_argument("--engineer", default=None, help="Commissioning engineer name")
+    p_handover.add_argument("--commissioned", default=None, help="Commissioning date YYYY-MM-DD (default: today UTC)")
+    p_handover.add_argument("--partner-id", default=None, help="Optional Graft partner id")
+    p_handover.add_argument("--rrn", default=None, help="Optional RRF Robot Registration Number (RRN-XXXXXXXXXXXX)")
+    p_handover.add_argument("--kid", default="commissioning-1", help="Signing key id when auto-initializing a workspace")
+    p_handover.add_argument(
+        "--risk-assessment-ref",
+        default=None,
+        help="Risk assessment document reference for auto-generated foreseen_changes.yaml",
+    )
+    p_handover.add_argument(
+        "--boundary",
+        default=None,
+        metavar="PATH",
+        help="Optional path to hardware_safety_boundary.json declaration",
+    )
+    p_handover.add_argument(
+        "--lang",
+        default="en",
+        choices=list(SUPPORTED_PACK_LANGUAGES),
+        help="Language for EU 2023/1230 pack and buyer guide (en, de, fr; default: en)",
+    )
+    p_handover.add_argument(
+        "--out",
+        default=None,
+        help="Output folder or .zip path (default: <dir>/handover-bundle + <dir>/handover-bundle.zip)",
+    )
+    p_handover.add_argument(
+        "--sim-only",
+        action="store_true",
+        default=True,
+        help="Run strictly offline read-only L0_OBSERVE simulation gate (default: enabled, 0%% motor motion)",
+    )
+    p_handover.add_argument(
+        "--verify",
+        default=None,
+        metavar="PATH",
+        help="Offline fail-closed verification of an existing handover folder or handover-bundle.zip",
+    )
+    p_handover.add_argument(
+        "--require-pq",
+        action="store_true",
+        help="Require post-quantum hybrid signatures (pqc-hybrid-v1: ML-DSA-65 + Ed25519)",
+    )
+    p_handover.add_argument("--force", action="store_true", help="Overwrite an existing non-empty --out directory")
+    p_handover.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_handover.set_defaults(func=_cmd_handover)
+
     p_vault = sub.add_parser(
         "vault",
         help="Opt-in Hosted Fleet Receipt Vault sync & multi-robot drift status (zero phone-home when key unset)",
@@ -6485,6 +6549,64 @@ def _cmd_model_consolidate(args: argparse.Namespace) -> int:
     else:
         print(f"  Dataset  : {dataset_path} (initialize cell memory first for real workspace records)")
     print(f"  Run      : {colab_cmd}")
+    return 0
+
+
+def _cmd_handover(args: argparse.Namespace) -> int:
+    from .handover_wizard import (
+        HandoverError,
+        format_handover_summary,
+        run_handover_wizard,
+        verify_handover_bundle,
+    )
+
+    if getattr(args, "verify", None):
+        res = verify_handover_bundle(
+            Path(args.verify).expanduser().resolve(),
+            require_pq=bool(getattr(args, "require_pq", False)),
+        )
+        if args.json:
+            print(json.dumps(res.to_dict(), indent=2))
+        elif res.valid:
+            print(
+                f"[VERIFIED] handover bundle intact ({res.files_verified} file(s), "
+                f"{res.change_records_verified} change record(s), 0 private keys): {res.target}"
+            )
+        else:
+            print(f"[FAILED] handover bundle verification failed ({res.target}):", file=sys.stderr)
+            for err in res.errors:
+                print(f"  - {err}", file=sys.stderr)
+        return 0 if res.valid else 1
+
+    try:
+        result = run_handover_wizard(
+            workspace_dir=args.dir,
+            preset=args.preset,
+            organization=args.org,
+            integrator=args.integrator,
+            engineer=args.engineer,
+            commissioned_date=args.commissioned,
+            partner_id=args.partner_id,
+            rrn=args.rrn,
+            kid=args.kid,
+            risk_assessment_ref=args.risk_assessment_ref,
+            hardware_boundary_path=args.boundary,
+            lang=args.lang,
+            out=args.out,
+            require_pq=bool(getattr(args, "require_pq", False)),
+            force=bool(getattr(args, "force", False)),
+        )
+    except HandoverError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc), "details": exc.details}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return int(exc.exit_code)
+
+    if args.json:
+        print(json.dumps(result.to_dict(), indent=2))
+    else:
+        print(format_handover_summary(result))
     return 0
 
 

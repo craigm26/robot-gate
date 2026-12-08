@@ -1584,6 +1584,60 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "robot_handover",
+        "description": (
+            "1-command offline commissioning handover wizard (strictly read-only L0_OBSERVE, --sim-only, "
+            "0% motor motion, 0 PL/SIL credit; never replaces a hardwired ISO 13850 E-stop). "
+            "Auto-initializes a pqc-hybrid-v1 (ML-DSA-65 + Ed25519) cell if needed, ensures signed "
+            "foreseen_changes.yaml and Change Check baseline/diff, runs 4-stage + change_control gate, "
+            "builds the EU 2023/1230 compliance pack + signed Cell Passport + standalone START_HERE_BUYER.html "
+            "with 0 private keys, and self-verifies both folder and ZIP offline."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_dir": {
+                    "type": "string",
+                    "description": "Optional target cell workspace directory (defaults to MCP server root).",
+                },
+                "preset": {
+                    "type": "string",
+                    "enum": [
+                        "asimov-1",
+                        "fairino-fr5",
+                        "fanuc-crx10",
+                        "kuka-iiwa14",
+                        "microduck",
+                        "so-arm101",
+                        "ur5e",
+                        "xarm6",
+                    ],
+                    "default": "ur5e",
+                    "description": "Robot preset used when auto-initializing an uninitialized workspace.",
+                },
+                "organization": {"type": "string", "description": "Optional organization name override."},
+                "integrator": {"type": "string", "description": "Systems integrator company name signed into Cell Passport."},
+                "engineer": {"type": "string", "description": "Commissioning engineer name."},
+                "commissioned_date": {"type": "string", "description": "Commissioning date YYYY-MM-DD (default today UTC)."},
+                "partner_id": {"type": "string", "description": "Optional Graft partner id."},
+                "rrn": {"type": "string", "description": "Optional RRF Robot Registration Number (RRN-XXXXXXXXXXXX)."},
+                "risk_assessment_ref": {
+                    "type": "string",
+                    "description": "Risk assessment reference for auto-generated foreseen_changes.yaml.",
+                },
+                "lang": {"type": "string", "enum": ["en", "de", "fr"], "default": "en"},
+                "out": {"type": "string", "description": "Optional output folder or .zip path (default <dir>/handover-bundle)."},
+                "require_pq": {"type": "boolean", "default": False},
+                "force": {"type": "boolean", "default": False},
+                "verify_path": {
+                    "type": "string",
+                    "description": "Optional existing handover folder or .zip path to offline-verify instead of generating.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -1626,6 +1680,7 @@ TOOL_ANNOTATIONS: dict[str, dict[str, Any]] = {
     "cell_memory_swap": {"title": "Swap active Cell Swap Memory pack", **_WRITE},
     "cell_memory_adapters": {"title": "Manage pinned model adapters", **_WRITE},
     "cell_memory_export": {"title": "Export memory consolidation dataset", **_WRITE},
+    "robot_handover": {"title": "Build offline cell handover bundle", **_WRITE},
 }
 
 _tool_names = {tool["name"] for tool in TOOL_DEFINITIONS}
@@ -2571,6 +2626,46 @@ class RobotGateMCPServer:
                 include_audit_log=bool(args.get("include_audit_log", True)),
                 include_bench_record=bool(args.get("include_bench_record", True)),
             )
+
+        if name == "robot_handover":
+            from .handover_wizard import (
+                format_handover_summary,
+                run_handover,
+                verify_handover_bundle,
+            )
+
+            verify_path = args.get("verify_path")
+            if verify_path:
+                v_res = verify_handover_bundle(
+                    Path(str(verify_path)).expanduser().resolve(),
+                    require_pq=bool(args.get("require_pq", False)),
+                )
+                return {
+                    "ok": v_res.valid,
+                    "safety_credit": "0_PL_SIL",
+                    "verification": v_res.to_dict(),
+                }
+
+            target_dir = Path(str(args["workspace_dir"])).expanduser().resolve() if args.get("workspace_dir") else self.root
+            h_res = run_handover(
+                workspace_dir=target_dir,
+                preset=str(args.get("preset") or "ur5e"),
+                organization=args.get("organization"),
+                integrator=args.get("integrator"),
+                engineer=args.get("engineer"),
+                commissioned_date=args.get("commissioned_date"),
+                partner_id=args.get("partner_id"),
+                rrn=args.get("rrn"),
+                risk_assessment_ref=args.get("risk_assessment_ref"),
+                lang=str(args.get("lang") or "en"),
+                out=args.get("out"),
+                require_pq=bool(args.get("require_pq", False)),
+                force=bool(args.get("force", False)),
+            )
+            return {
+                **h_res.to_dict(),
+                "summary": format_handover_summary(h_res),
+            }
 
         raise KeyError(f"Unknown MCP tool '{name}'")
 
