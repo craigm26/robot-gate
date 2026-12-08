@@ -195,6 +195,163 @@ def convert_lora_to_gguf(
     return gguf_out
 
 
+def export_merged_gguf_q4(
+    *,
+    adapter_dir: Path,
+    base_model_hf_repo: str,
+    adapter_id: str,
+    quant_type: str = "Q4_K_M",
+) -> tuple[Path, str]:
+    """Merge PEFT LoRA into base model weights and quantize to a standalone mmapped GGUF.
+
+    Eliminates Ollama's runtime F16 LoRA CPU matmul overhead and restores mmap=true on
+    Raspberry Pi 5 hosts. Falls back to convert_hf_to_gguf.py --outtype q8_0 if cmake
+    quantizer build is unavailable.
+    """
+    import gc
+    import os
+    import shutil
+    import subprocess
+    import torch  # type: ignore[import-not-found]
+    import transformers  # type: ignore[import-not-found]
+    from peft import PeftModel  # type: ignore[import-not-found]
+    from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore[import-not-found]
+
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    merged_hf_dir = Path("/tmp/graft_merged_hf")
+    if merged_hf_dir.exists():
+        shutil.rmtree(merged_hf_dir)
+    merged_hf_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"[train_vlm_lora] Loading bf16 base model on CPU for clean LoRA merge: {base_model_hf_repo}", flush=True)
+    base_model = None
+    auto_vlm_cls = getattr(transformers, "AutoModelForImageTextToText", None)
+    if auto_vlm_cls is not None:
+        try:
+            base_model = auto_vlm_cls.from_pretrained(base_model_hf_repo, dtype=torch.bfloat16, device_map="cpu")
+        except TypeError:
+            base_model = auto_vlm_cls.from_pretrained(base_model_hf_repo, torch_dtype=torch.bfloat16, device_map="cpu")
+        except Exception:
+            base_model = None
+    if base_model is None:
+        try:
+            base_model = AutoModelForCausalLM.from_pretrained(base_model_hf_repo, dtype=torch.bfloat16, device_map="cpu")
+        except TypeError:
+            base_model = AutoModelForCausalLM.from_pretrained(base_model_hf_repo, torch_dtype=torch.bfloat16, device_map="cpu")
+
+    peft_model = PeftModel.from_pretrained(base_model, str(adapter_dir))
+    merged = peft_model.merge_and_unload()
+    merged.save_pretrained(str(merged_hf_dir), safe_serialization=True)
+    tokenizer = AutoTokenizer.from_pretrained(str(adapter_dir))
+    tokenizer.save_pretrained(str(merged_hf_dir))
+    # Copy processor/preprocessor config if present in base repo cache so HF->GGUF converter has full metadata
+    try:
+        proc_cls = getattr(transformers, "AutoProcessor", None)
+        if proc_cls is not None:
+            proc = proc_cls.from_pretrained(base_model_hf_repo)
+            proc.save_pretrained(str(merged_hf_dir))
+    except Exception:
+        pass
+    del merged, peft_model, base_model
+    gc.collect()
+
+    llama_cpp_dir = Path(os.environ.get("LLAMA_CPP_DIR", "/tmp/llama.cpp"))
+    hf_converter = llama_cpp_dir / "convert_hf_to_gguf.py"
+    if not hf_converter.is_file():
+        print(f"[train_vlm_lora] Cloning llama.cpp (shallow) into {llama_cpp_dir}...", flush=True)
+        subprocess.run(
+            ["git", "clone", "--depth", "1", "https://github.com/ggml-org/llama.cpp.git", str(llama_cpp_dir)],
+            check=True,
+        )
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "gguf"], check=True)
+
+    f16_tmp = Path("/tmp/graft_merged_f16.gguf")
+    if f16_tmp.exists():
+        f16_tmp.unlink()
+
+    # Try building llama-quantize for true Q4_K_M; fallback cleanly to q8_0 direct export if cmake unavailable
+    quant_bin = llama_cpp_dir / "build" / "bin" / "llama-quantize"
+    used_quant = quant_type
+    if not quant_bin.is_file() and shutil.which("cmake"):
+        print("[train_vlm_lora] Building llama-quantize (CPU-only) for Q4_K_M quantization...", flush=True)
+        try:
+            subprocess.run(
+                [
+                    "cmake",
+                    "-S",
+                    str(llama_cpp_dir),
+                    "-B",
+                    str(llama_cpp_dir / "build"),
+                    "-DGGML_CUDA=OFF",
+                    "-DLLAMA_BUILD_TESTS=OFF",
+                    "-DLLAMA_BUILD_EXAMPLES=OFF",
+                    "-DLLAMA_BUILD_SERVER=OFF",
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "cmake",
+                    "--build",
+                    str(llama_cpp_dir / "build"),
+                    "--target",
+                    "llama-quantize",
+                    "-j",
+                ],
+                check=True,
+            )
+        except Exception as exc:
+            print(f"[train_vlm_lora] llama-quantize build failed ({exc}); falling back to q8_0 direct export", flush=True)
+
+    if quant_bin.is_file():
+        print(f"[train_vlm_lora] Converting merged HF weights -> F16 GGUF -> {quant_type}...", flush=True)
+        subprocess.run(
+            [
+                sys.executable,
+                str(hf_converter),
+                str(merged_hf_dir),
+                "--outfile",
+                str(f16_tmp),
+                "--outtype",
+                "f16",
+            ],
+            check=True,
+        )
+        gguf_out = adapter_dir / f"{adapter_id}-merged-{quant_type.lower()}.gguf"
+        subprocess.run([str(quant_bin), str(f16_tmp), str(gguf_out), quant_type], check=True)
+        if f16_tmp.exists():
+            f16_tmp.unlink()
+    else:
+        used_quant = "Q8_0"
+        gguf_out = adapter_dir / f"{adapter_id}-merged-q8_0.gguf"
+        print("[train_vlm_lora] Converting merged HF weights directly to Q8_0 GGUF...", flush=True)
+        subprocess.run(
+            [
+                sys.executable,
+                str(hf_converter),
+                str(merged_hf_dir),
+                "--outfile",
+                str(gguf_out),
+                "--outtype",
+                "q8_0",
+            ],
+            check=True,
+        )
+
+    shutil.rmtree(merged_hf_dir, ignore_errors=True)
+    if not gguf_out.is_file():
+        raise RuntimeError(f"Merged GGUF export did not produce {gguf_out}")
+    print(
+        f"[train_vlm_lora] Exported standalone mmapped GGUF ({used_quant}): {gguf_out.name} "
+        f"({gguf_out.stat().st_size / (1024 * 1024):.2f} MB)",
+        flush=True,
+    )
+    return gguf_out, used_quant
+
+
 def write_export_artifacts(
     *,
     out_dir: Path,
@@ -209,6 +366,8 @@ def write_export_artifacts(
     dry_run: bool,
     trained_weights_path: Path | None = None,
     gguf_lora_path: Path | None = None,
+    merged_gguf_path: Path | None = None,
+    merged_quant_type: str | None = None,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     preset = MODEL_PRESETS[model_preset_key]
@@ -358,6 +517,35 @@ def write_export_artifacts(
             "path": str(gguf_lora_path),
             "sha256": sha256_file(gguf_lora_path),
             "size_mb": round(gguf_lora_path.stat().st_size / (1024 * 1024), 6),
+        }
+    if merged_gguf_path and merged_gguf_path.is_file():
+        merged_mf_text = "\n".join(
+            [
+                f"# Graft Robotics Merged Standalone Modelfile ({adapter_id}, {merged_quant_type or 'Q4_K_M'})",
+                "# Restores mmap=true and removes runtime F16 LoRA CPU matmul overhead on Raspberry Pi 5.",
+                "# 0 PL/SIL software perception model only; never replaces ISO 13850 hardware E-stop.",
+                f"FROM ./{merged_gguf_path.name}",
+                "PARAMETER temperature 0",
+                "PARAMETER top_p 0.9",
+                "PARAMETER num_predict 360",
+                'SYSTEM """You are a strict-JSON robotics perception and safety critic. '
+                "Ignore the robot arm links and servos. Every object in watch_space_scene MUST include positive size_mm and boolean fits_box. "
+                'Never override deterministic DENY verdicts."""',
+                "",
+            ]
+        )
+        merged_mf_path = out_dir / "Modelfile.merged"
+        merged_mf_path.write_text(merged_mf_text, encoding="utf-8")
+        manifest["artifacts"]["merged_gguf"] = {
+            "path": str(merged_gguf_path),
+            "sha256": sha256_file(merged_gguf_path),
+            "size_mb": round(merged_gguf_path.stat().st_size / (1024 * 1024), 6),
+            "quant_type": merged_quant_type or "Q4_K_M",
+            "mmap_compatible": True,
+        }
+        manifest["artifacts"]["modelfile_merged"] = {
+            "path": str(merged_mf_path),
+            "sha256": sha256_file(merged_mf_path),
         }
 
     manifest_path = out_dir / "adapter_manifest.json"
@@ -630,6 +818,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--lr", type=float, default=2e-4, help="Peak learning rate")
     p.add_argument("--eval-samples", type=int, default=40, help="Validation rows to generate live GPU predictions for")
     p.add_argument("--export-gguf", action="store_true", help="Convert trained PEFT LoRA to Ollama/llama.cpp f16 GGUF")
+    p.add_argument("--export-merged-q4", action="store_true", help="Merge LoRA into base model and quantize standalone Q4_K_M GGUF for mmapped Pi 5 Ollama")
+    p.add_argument("--quant-type", default="Q4_K_M", help="llama-quantize type for --export-merged-q4 (default: Q4_K_M)")
     p.add_argument("--dry-run", action="store_true", help="Validate dataset & emit PEFT/Ollama/LiteRT specs + manifest without GPU")
     p.add_argument("--json", action="store_true", help="Print adapter manifest JSON to stdout")
     return p.parse_args(argv)
@@ -640,6 +830,8 @@ def main(argv: list[str] | None = None) -> int:
     rows, task_counts = load_and_validate_sft_jsonl(args.dataset)
     trained_weights: Path | None = None
     gguf_lora: Path | None = None
+    merged_gguf: Path | None = None
+    merged_quant: str | None = None
     if not args.dry_run:
         try:
             trained_weights = run_gpu_lora_training(
@@ -658,6 +850,13 @@ def main(argv: list[str] | None = None) -> int:
                     adapter_id=args.adapter_id,
                     outtype="f16",
                 )
+            if args.export_merged_q4:
+                merged_gguf, merged_quant = export_merged_gguf_q4(
+                    adapter_dir=args.out_dir,
+                    base_model_hf_repo=MODEL_PRESETS[args.model]["hf_repo"],
+                    adapter_id=args.adapter_id,
+                    quant_type=args.quant_type,
+                )
         except Exception as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
@@ -675,6 +874,8 @@ def main(argv: list[str] | None = None) -> int:
         dry_run=args.dry_run,
         trained_weights_path=trained_weights,
         gguf_lora_path=gguf_lora,
+        merged_gguf_path=merged_gguf,
+        merged_quant_type=merged_quant,
     )
     if args.json:
         print(json.dumps(manifest, indent=2, sort_keys=True))

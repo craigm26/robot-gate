@@ -107,6 +107,24 @@ def _write_mock_workspace(ws: Path) -> tuple[Path, Path]:
 """,
         encoding="utf-8",
     )
+    # Also write a tiny valid 1x1 PNG camera frame and watch_space.json to verify real frame ingestion
+    frames_dir = ws / ".robot-gate" / "frames"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    tiny_png = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x10\x00\x00\x00\x10"
+        b"\x08\x02\x00\x00\x00\x90\x91h6\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    (frames_dir / "overhead_latest.png").write_bytes(tiny_png)
+    (ws / ".robot-gate" / "watch_space.json").write_text(
+        json.dumps(
+            {
+                "handIntrusion": False,
+                "standingOrder": {"targetContainer": {"label": "open_box", "interiorMm": [120, 80, 60]}},
+                "trackedObjects": [{"label": "red_lego_brick", "role": "object", "sizeMm": [16, 32, 10], "x": 0.42, "y": 0.55}],
+            }
+        ),
+        encoding="utf-8",
+    )
     return bench_dir, mj_dir
 
 
@@ -131,7 +149,9 @@ def test_dataset_builder_ingests_all_sources_and_emits_strict_json(tmp_path: Pat
     assert manifest["sources"]["memory_packs_ingested"] == 1
     assert manifest["sources"]["bench_records_ingested"] == 1
     assert manifest["sources"]["audit_lines_scanned"] == 2
+    assert manifest["sources"]["camera_frames_ingested"] == 1
     assert manifest["sources"]["mujoco_scenes_ingested"] == 1
+    assert (out_dir / "frames" / "001_overhead_latest.png").is_file()
 
     vlm_path = Path(manifest["outputs"]["vlm_sft"]["path"])
     mh_path = Path(manifest["outputs"]["micro_head_dataset"]["path"])

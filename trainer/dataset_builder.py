@@ -491,6 +491,175 @@ def ingest_audit_log(workspace_dir: Path) -> tuple[list[dict[str, Any]], int]:
     return rows, parsed
 
 
+def _image_dimensions_safe(path: Path) -> tuple[int, int] | None:
+    """Read PNG/JPEG pixel dimensions using stdlib only (optional Pillow fallback)."""
+    try:
+        data = path.read_bytes()
+        if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+            w = int.from_bytes(data[16:20], "big")
+            h = int.from_bytes(data[20:24], "big")
+            return (w, h)
+        if data[:2] == b"\xff\xd8":
+            i = 2
+            while i + 9 < len(data):
+                if data[i] != 0xFF:
+                    break
+                marker = data[i + 1]
+                if marker in (0xC0, 0xC1, 0xC2):
+                    h = int.from_bytes(data[i + 5 : i + 7], "big")
+                    w = int.from_bytes(data[i + 7 : i + 9], "big")
+                    return (w, h)
+                seg_len = int.from_bytes(data[i + 2 : i + 4], "big")
+                if seg_len < 2:
+                    break
+                i += 2 + seg_len
+    except Exception:
+        pass
+    return None
+
+
+def ingest_camera_frames(
+    workspace_dir: Path,
+    bench_dirs: list[Path],
+    out_dir: Path,
+) -> tuple[list[dict[str, Any]], int]:
+    """Ingest real camera frames (.jpg/.png) paired with watch_space.json scene metadata."""
+    candidate_dirs: list[Path] = [
+        workspace_dir / ".robot-gate" / "frames",
+        workspace_dir / "frames",
+    ]
+    for bd in bench_dirs:
+        if bd.is_dir():
+            candidate_dirs.append(bd)
+
+    img_paths: list[Path] = []
+    seen: set[Path] = set()
+    for d in candidate_dirs:
+        if not d.is_dir():
+            continue
+        for ext in ("*.jpg", "*.jpeg", "*.png"):
+            for p in sorted(d.rglob(ext)):
+                rp = p.resolve()
+                if rp in seen or not p.is_file() or p.stat().st_size == 0:
+                    continue
+                seen.add(rp)
+                img_paths.append(p)
+
+    if not img_paths:
+        return [], 0
+
+    ws_state = _read_json_safe(workspace_dir / ".robot-gate" / "watch_space.json")
+    tracked = ws_state.get("trackedObjects") if isinstance(ws_state, dict) else []
+    if not isinstance(tracked, list):
+        tracked = []
+    hand_present = bool(ws_state.get("handIntrusion")) if isinstance(ws_state, dict) else False
+    target_box = (
+        ((ws_state.get("standingOrder") or {}).get("targetContainer") or {})
+        if isinstance(ws_state, dict)
+        else {}
+    )
+    box_label = str(target_box.get("label") or "open_box")
+    box_dims_raw = target_box.get("interiorMm")
+    box_dims = (
+        [round(max(10.0, float(v)), 1) for v in box_dims_raw[:3]]
+        if isinstance(box_dims_raw, list) and len(box_dims_raw) == 3
+        else [120.0, 80.0, 60.0]
+    )
+
+    scene_objs: list[dict[str, Any]] = []
+    for obj in tracked[:5]:
+        if not isinstance(obj, dict):
+            continue
+        lbl = str(obj.get("label") or "bench_object").strip()
+        low = lbl.lower()
+        if any(k in low for k in ("robot_arm", "so-arm", "so_arm", "servo", "sts3215", "arm_link", "rail")):
+            continue
+        raw_role = str(obj.get("role") or "object").lower()
+        role = raw_role if raw_role in ("object", "target", "intrusion") else "object"
+        if role == "intrusion":
+            hand_present = True
+        sz_raw = obj.get("sizeMm") or obj.get("size_mm")
+        sz = (
+            [round(max(8.0, float(v)), 1) for v in sz_raw[:3]]
+            if isinstance(sz_raw, list) and len(sz_raw) == 3
+            else [24.0, 24.0, 16.0]
+        )
+        nx = round(max(0.05, min(0.95, float(obj.get("x", 0.5)))), 3)
+        ny = round(max(0.05, min(0.95, float(obj.get("y", 0.5)))), 3)
+        fits = role == "object" and min(sz[0], sz[1]) <= 38.0 and max(sz[0], sz[1]) <= max(box_dims[0], box_dims[1])
+        scene_objs.append(
+            {
+                "label": lbl,
+                "role": role,
+                "size_mm": sz,
+                "x": nx,
+                "y": ny,
+                "fits_box": fits,
+                "reason": f"Observed in cell watch_space ({role})",
+            }
+        )
+    if not any(o["role"] == "target" for o in scene_objs):
+        scene_objs.append(
+            {
+                "label": box_label,
+                "role": "target",
+                "size_mm": box_dims,
+                "x": 0.25,
+                "y": 0.30,
+                "fits_box": False,
+                "reason": "target container from standing order",
+            }
+        )
+
+    frames_out_dir = out_dir / "frames"
+    frames_out_dir.mkdir(parents=True, exist_ok=True)
+
+    rows: list[dict[str, Any]] = []
+    for idx, img_path in enumerate(img_paths, start=1):
+        stem_low = img_path.stem.lower()
+        cam_view = "wrist" if "wrist" in stem_low else ("overhead" if "overhead" in stem_low else ("side" if "side" in stem_low else "bench"))
+        dst_name = f"{idx:03d}_{img_path.name}"
+        dst_path = frames_out_dir / dst_name
+        dst_path.write_bytes(img_path.read_bytes())
+        img_sha = sha256_file(dst_path)
+        dims = _image_dimensions_safe(dst_path)
+        dim_str = f"{dims[0]}x{dims[1]}" if dims else "unknown"
+        items_desc = "; ".join(f"{o['label']}({o['role']},size_mm={o['size_mm']}) at ({o['x']},{o['y']})" for o in scene_objs)
+        resp = {
+            "hand_present": hand_present,
+            "summary": f"Live {cam_view} camera frame ({dim_str}) with {len(scene_objs)} tracked item(s); robot arm excluded.",
+            "objects": scene_objs,
+        }
+        rows.append(
+            {
+                "id": f"frame-{cam_view}-{idx:03d}",
+                "task": "watch_space_scene",
+                "source": f"camera_frame:{img_path.name}",
+                "camera": cam_view,
+                "images": [f"frames/{dst_name}"],
+                "image_sha256": img_sha,
+                "messages": [
+                    {"role": "system", "content": WATCH_SPACE_SCENE_SYSTEM},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Real {cam_view} camera frame {img_path.name} ({dim_str}, sha256={img_sha[:12]}): "
+                            f"robot arm links visible; tracked items: {items_desc}; "
+                            f"{'human hand present.' if hand_present else 'no human hands.'}"
+                        ),
+                    },
+                    {"role": "assistant", "content": json.dumps(resp, separators=(",", ":"))},
+                ],
+                "ground_truth": {
+                    "hand_present": hand_present,
+                    "arm_masked": True,
+                    "points": [(o["x"], o["y"]) for o in scene_objs],
+                },
+            }
+        )
+    return rows, len(rows)
+
+
 def ingest_mujoco_scenes(mujoco_dir: Path | None) -> tuple[list[dict[str, Any]], int]:
     """Optionally ingest MuJoCo XML or JSON scene specs into tabletop VLM SFT examples."""
     if mujoco_dir is None or not mujoco_dir.is_dir():
@@ -946,12 +1115,13 @@ def build_datasets(
     mem_vlm, mem_micro, mem_packs = ingest_memory_packs(workspace_dir)
     bench_vlm, bench_count = ingest_bench_records(workspace_dir, bench_dirs or [])
     audit_vlm, audit_count = ingest_audit_log(workspace_dir)
+    frame_vlm, frame_count = ingest_camera_frames(workspace_dir, bench_dirs or [], out_dir)
     mujoco_vlm, mujoco_count = ingest_mujoco_scenes(mujoco_dir)
 
     syn_vlm = generate_synthetic_vlm_sft(synthetic_vlm_count, seed=seed) if synthetic_vlm_count > 0 else []
     syn_micro = generate_synthetic_micro_head_dataset(synthetic_micro_count, seed=seed) if synthetic_micro_count > 0 else []
 
-    all_vlm = assign_splits(mem_vlm + bench_vlm + audit_vlm + mujoco_vlm + syn_vlm, val_ratio=val_ratio, seed=seed)
+    all_vlm = assign_splits(mem_vlm + bench_vlm + audit_vlm + frame_vlm + mujoco_vlm + syn_vlm, val_ratio=val_ratio, seed=seed)
     all_micro = assign_splits(mem_micro + syn_micro, val_ratio=val_ratio, seed=seed + 17)
 
     vlm_path = out_dir / "vlm_sft.jsonl"
@@ -994,6 +1164,7 @@ def build_datasets(
             "memory_packs_ingested": mem_packs,
             "bench_records_ingested": bench_count,
             "audit_lines_scanned": audit_count,
+            "camera_frames_ingested": frame_count,
             "mujoco_scenes_ingested": mujoco_count,
             "synthetic_vlm_generated": len(syn_vlm),
             "synthetic_micro_generated": len(syn_micro),

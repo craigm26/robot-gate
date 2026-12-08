@@ -27,6 +27,7 @@ SYNTHETIC_MICRO_COUNT="480"
 EPOCHS="3"
 EVAL_SAMPLES="40"
 EXPORT_GGUF=0
+EXPORT_MERGED_Q4=0
 SYNC="none"
 HF_REPO=""
 DRIVE_DIR="/content/drive/MyDrive/graft-cell-adapters"
@@ -52,6 +53,7 @@ Options:
   --epochs <int>                   VLM LoRA training epochs [default: 3]
   --eval-samples <int>             Validation rows to evaluate live on Colab GPU [default: 40]
   --export-gguf                    Convert trained PEFT LoRA to Ollama/llama.cpp f16 GGUF on Colab
+  --export-merged-q4               Merge LoRA into base model & quantize standalone Q4_K_M GGUF (mmap=true on Pi 5)
   --out-dir <dir>                  Output directory for datasets, adapters, eval gate
   --sync none|hf|drive             Checkpoint sync target [default: none]
   --hf-repo <org/repo>             Hugging Face Hub repo ID when --sync hf
@@ -78,6 +80,7 @@ while [[ $# -gt 0 ]]; do
     --epochs) EPOCHS="${2:-}"; shift 2 ;;
     --eval-samples) EVAL_SAMPLES="${2:-}"; shift 2 ;;
     --export-gguf) EXPORT_GGUF=1; shift ;;
+    --export-merged-q4) EXPORT_MERGED_Q4=1; shift ;;
     --out-dir) OUT_DIR="${2:-}"; shift 2 ;;
     --sync) SYNC="${2:-}"; shift 2 ;;
     --hf-repo) HF_REPO="${2:-}"; shift 2 ;;
@@ -217,6 +220,7 @@ elif [[ "$MODE" != "micro-head" ]]; then
     --env "GRAFT_EPOCHS=${EPOCHS}"
     --env "GRAFT_EVAL_SAMPLES=${EVAL_SAMPLES}"
     --env "GRAFT_EXPORT_GGUF=${EXPORT_GGUF}"
+    --env "GRAFT_EXPORT_MERGED_Q4=${EXPORT_MERGED_Q4}"
     --env "GRAFT_SYNC=${SYNC}"
     --env "GRAFT_DRIVE_DIR=${DRIVE_DIR}/${TIMESTAMP}"
   )
@@ -261,6 +265,7 @@ gpu = os.environ["GRAFT_GPU"]
 epochs = os.environ.get("GRAFT_EPOCHS", "3")
 eval_samples = os.environ.get("GRAFT_EVAL_SAMPLES", "40")
 export_gguf = os.environ.get("GRAFT_EXPORT_GGUF", "0") == "1"
+export_merged_q4 = os.environ.get("GRAFT_EXPORT_MERGED_Q4", "0") == "1"
 
 if mode in ("vlm-lora", "vlm+micro", "all"):
     print("[colab] Installing/upgrading transformers, peft, trl, datasets, accelerate, bitsandbytes, sentencepiece...", flush=True)
@@ -287,6 +292,8 @@ if mode in ("vlm-lora", "vlm+micro", "all"):
     ]
     if export_gguf:
         vlm_cmd.append("--export-gguf")
+    if export_merged_q4:
+        vlm_cmd.append("--export-merged-q4")
     run_stream(vlm_cmd)
 
 if mode in ("smolvla", "all"):
@@ -304,9 +311,9 @@ if mode in ("smolvla", "all"):
     )
 
 def _pack_filter(tarinfo):
-    # Skip large tokenizer.json / checkpoints in download tarball to keep transfer lean
+    # Skip large tokenizer.json / checkpoints / standalone merged GGUF (downloaded directly uncompressed)
     base = pathlib.Path(tarinfo.name).name
-    if base in ("tokenizer.json", "checkpoints"):
+    if base in ("tokenizer.json", "checkpoints") or "-merged-" in base and base.endswith(".gguf"):
         return None
     return tarinfo
 
@@ -317,6 +324,15 @@ PYEOF
 
   colab_cmd download -s "$COLAB_SESSION_ID" /content/graft_out.tar.gz "${OUT_DIR}/graft_out.tar.gz"
   tar -xzf "${OUT_DIR}/graft_out.tar.gz" -C "$OUT_DIR"
+
+  if [[ "$EXPORT_MERGED_Q4" -eq 1 ]]; then
+    MERGED_REMOTE="$(python3 -c 'import json, sys; m=json.load(open(sys.argv[1])); print((m.get("artifacts") or {}).get("merged_gguf", {}).get("path", ""))' "${LORA_DIR}/adapter_manifest.json" 2>/dev/null || true)"
+    if [[ -n "$MERGED_REMOTE" ]]; then
+      MERGED_NAME="$(basename "$MERGED_REMOTE")"
+      echo "[colab] Downloading standalone mmapped GGUF (${MERGED_NAME})..."
+      colab_cmd download -s "$COLAB_SESSION_ID" "$MERGED_REMOTE" "${LORA_DIR}/${MERGED_NAME}"
+    fi
+  fi
 
   if [[ "$SYNC" == "hf" ]]; then
     echo "[sync] Uploading adapters to Hugging Face Hub repo: ${HF_REPO}"
