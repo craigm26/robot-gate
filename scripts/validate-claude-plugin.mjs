@@ -34,6 +34,7 @@ const FORBIDDEN_PATTERNS = [
 ];
 
 const EXPECTED_COMMANDS = [
+  "assist.md",
   "compliance.md",
   "diagnose.md",
   "hold.md",

@@ -5668,19 +5668,40 @@ def create_app(
         finally:
             runtime.shutdown()
 
+    import inspect
+
+    allowed_cors_origins = [
+        "http://127.0.0.1:8785",
+        "http://localhost:8785",
+        "http://127.0.0.1:8788",
+        "http://localhost:8788",
+        "https://hearaura.app",
+        "https://hearauraapp.com",
+        "https://graftrobotics.ai",
+    ]
+    allowed_cors_origin_set = frozenset(allowed_cors_origins)
     app = FastAPI(title="Graft Robotics robot-gate Cell Console", version=__version__, lifespan=_lifespan)
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=[
-            "http://127.0.0.1:8785",
-            "http://localhost:8785",
-            "http://127.0.0.1:8788",
-            "http://localhost:8788",
-        ],
-        allow_credentials=False,
-        allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "Accept", "X-Graft-Clear-Token"],
-    )
+    cors_kwargs: dict[str, Any] = {
+        "allow_origins": allowed_cors_origins,
+        "allow_credentials": False,
+        "allow_methods": ["GET", "POST", "OPTIONS"],
+        "allow_headers": ["Authorization", "Content-Type", "Accept", "X-Graft-Clear-Token"],
+    }
+    starlette_handles_pna = "allow_private_network" in inspect.signature(CORSMiddleware.__init__).parameters
+    if starlette_handles_pna:
+        cors_kwargs["allow_private_network"] = True
+    app.add_middleware(CORSMiddleware, **cors_kwargs)
+
+    @app.middleware("http")
+    async def _private_network_access_middleware(request: Request, call_next):
+        response = await call_next(request)
+        origin = request.headers.get("origin")
+        if origin in allowed_cors_origin_set:
+            if request.headers.get("access-control-request-private-network", "").lower() == "true":
+                response.headers["Access-Control-Allow-Private-Network"] = "true"
+        elif "access-control-allow-private-network" in response.headers:
+            del response.headers["access-control-allow-private-network"]
+        return response
     app.state.runtime = runtime
     app.state.bind_host = bind_host
     app.state.clear_token = _resolve_clear_token(runtime)

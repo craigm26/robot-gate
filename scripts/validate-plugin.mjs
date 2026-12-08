@@ -76,6 +76,7 @@ const EXPECTED_SKILLS = [
   "bench-record",
   "cell-memory",
   "compliance-audit",
+  "hearaura-assist",
   "operate-robot",
   "preflight-move",
   "robot-diagnose",

@@ -11,7 +11,7 @@ Connect Anthropic Claude Code or Claude Desktop to the Graft Robotics Workbench 
 
 ## 1. Claude Code Plugin (Recommended)
 
-Registers the `graft-robotics` MCP Apps server (`.mcp.json`), SessionStart/PreToolUse safety hooks (`hooks/claude-hooks.json`), **7 robotics skills** (`skills/`), read-only `cell-auditor` agent (`agents/`), and **7 slash commands** (`commands/`):
+Registers the `graft-robotics` MCP Apps server (`.mcp.json`), SessionStart/PreToolUse safety hooks (`hooks/claude-hooks.json`), **8 robotics skills** (`skills/`), read-only `cell-auditor` agent (`agents/`), and **8 slash commands** (`commands/`):
 
 ```text
 /plugin marketplace add craigm26/robot-gate
@@ -26,6 +26,7 @@ Local clone alternative: `claude --plugin-dir /path/to/robot-gate`.
 | --- | --- |
 | `/graft-robotics:setup-cell` | Scan local arms/cameras/iPhone LiDAR and scaffold a signed `L0_OBSERVE` cell (ML-DSA-65 + Ed25519) |
 | `/graft-robotics:operate` | Run a plain-English goal (look, nudge, pick, place, Watch Space, or MuJoCo sim rehearsal) |
+| `/graft-robotics:assist` | Run the HearAura x Graft Robotics no-implant assistive workflow (`hearaura.app/graft`, `hearaura://graft`, iOS/macOS/Vision Pro/OpenGlasses) |
 | `/graft-robotics:preflight` | Run a zero-IK 5-stage swept-path and joint-stop preview (`propose_motion`) |
 | `/graft-robotics:diagnose` | Strictly read-only `L0_OBSERVE` hardware, camera/LiDAR, servo load, signature, and fault check |
 | `/graft-robotics:compliance` | Run ISO 10218:2025, Annex M 29-region contact, SPOC, CRA, and EU 2023/1230 checks/exports |
