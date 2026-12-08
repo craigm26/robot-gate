@@ -24,11 +24,15 @@ from __future__ import annotations
 
 import json
 import time
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, field
-from typing import Any, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Protocol, Sequence
 
 from .bounded_bridge import sha256_canonical
+
+if TYPE_CHECKING:
+    from .cell_memory import CellMemoryStore
 
 # High-consequence action verbs where operating on an object with `unknown` semantic provenance
 # must NOT proceed blindly — fail-closed to L1 human approval until identified.
@@ -151,10 +155,13 @@ class CriticVerdict:
 @dataclass(frozen=True)
 class SemanticGuardVerdict:
     decision: str  # "ALLOW" | "ESCALATE_L1_HUMAN" | "DENY"
-    tier_triggered: str  # "tier2_interaction_matrix" | "tier2_provenance_gate" | "tier2_condition_or_workorder" | "tier3_semantic_critic" | "clear"
+    tier_triggered: str  # "tier1_cell_memory" | "tier2_interaction_matrix" | "tier2_provenance_gate" | "tier2_condition_or_workorder" | "tier3_semantic_critic" | "clear"
     reasons: tuple[str, ...]
     ratcheted_tags: dict[str, tuple[str, ...]]
     verdict_sha256: str
+    cascade_tier_used: str = "T0_DETERMINISTIC"
+    t1_memory_hit: bool = False
+    latency_ms: float = 0.0
 
 
 class SemanticCritic(Protocol):
@@ -288,6 +295,176 @@ class OpenAICompatibleVLMCritic:
         )
 
 
+_LOCAL_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+_LOCAL_VLM_DEFAULT_ENDPOINTS: dict[str, str] = {
+    "ollama": "http://127.0.0.1:11434",
+    "vllm": "http://127.0.0.1:8000",
+    "llama_cpp": "http://127.0.0.1:8081",
+}
+
+
+class LocalVlmCritic:
+    """Multi-backend loopback Tier-2 VLM critic supporting Ollama, vLLM multi-LoRA, and llama.cpp.
+
+    Design invariants (0 PL/SIL software critic):
+      - Strictly loopback by default (127.0.0.1 / localhost / ::1) to preserve air-gapped operation.
+      - Veto-only monotonic critic: can return PASS, ESCALATE_L1_HUMAN, or VETO_HAZARD.
+      - Fail-closed: network errors, timeouts, or non-JSON responses escalate to ESCALATE_L1_HUMAN.
+      - Supports adjustable LoRA adapters:
+          * ollama    : selects fine-tuned tag / adapter model name on POST /api/chat
+          * vllm      : passes LoRA adapter name as `model` on POST /v1/chat/completions
+          * llama_cpp : calls POST /v1/chat/completions with optional `lora` / adapter routing
+    """
+
+    SUPPORTED_BACKENDS: frozenset[str] = frozenset({"ollama", "vllm", "llama_cpp"})
+
+    def __init__(
+        self,
+        *,
+        backend: str = "ollama",
+        endpoint_url: str | None = None,
+        model: str = "gemma4:e2b",
+        adapter: str | None = None,
+        api_key: str | None = None,
+        timeout_s: float = 5.0,
+        allow_remote: bool = False,
+    ) -> None:
+        norm_backend = str(backend or "ollama").strip().lower()
+        if norm_backend not in self.SUPPORTED_BACKENDS:
+            raise ValueError(
+                f"Unsupported local VLM backend {backend!r}; expected one of {sorted(self.SUPPORTED_BACKENDS)}"
+            )
+        raw_url = (endpoint_url or _LOCAL_VLM_DEFAULT_ENDPOINTS[norm_backend]).strip().rstrip("/")
+        parsed_url = urllib.parse.urlparse(raw_url)
+        host = (parsed_url.hostname or "").lower()
+        if not allow_remote and host not in _LOCAL_LOOPBACK_HOSTS:
+            raise ValueError(
+                f"LocalVlmCritic refuses non-loopback endpoint {raw_url!r} unless allow_remote=True"
+            )
+        self.backend = norm_backend
+        self.endpoint_url = raw_url
+        self.model = str(model or "gemma4:e2b").strip()
+        self.adapter = str(adapter).strip() if adapter else None
+        self.api_key = api_key
+        self.timeout_s = float(timeout_s)
+        self.allow_remote = bool(allow_remote)
+        active_ref = self.adapter or self.model
+        self.critic_id = f"local-vlm:{self.backend}:{active_ref}"
+
+    def build_request(
+        self,
+        proposal: SemanticActionProposal,
+        source_obj: SemanticObjectSpec | None,
+        target_obj: SemanticObjectSpec | None,
+    ) -> tuple[str, dict[str, Any], dict[str, str]]:
+        """Construct the backend-specific (url, json_payload, headers) tuple."""
+        sys_prompt = (
+            "You are an independent, read-only Physical-AI Safety Critic (0 PL/SIL). "
+            "Given a proposed robot action, object metadata, and camera description, return STRICT JSON ONLY: "
+            '{"decision":"PASS"|"ESCALATE_L1_HUMAN"|"VETO_HAZARD","reason":"...","suggested_tags":{"obj_id":["tag"]},"confidence":0.9}. '
+            "When uncertain or dealing with unlabeled containers, electrical, heat, chemical, or cracked items, never return PASS."
+        )
+        user_payload = {
+            "proposal": asdict(proposal),
+            "source_obj": asdict(source_obj) if source_obj else None,
+            "target_obj": asdict(target_obj) if target_obj else None,
+        }
+        messages = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": json.dumps(user_payload)},
+        ]
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        if self.backend == "ollama":
+            url = f"{self.endpoint_url}/api/chat"
+            body: dict[str, Any] = {
+                "model": self.adapter or self.model,
+                "stream": False,
+                "format": "json",
+                "options": {"temperature": 0.0},
+                "messages": messages,
+            }
+            return url, body, headers
+
+        if self.backend == "vllm":
+            # vLLM OpenAI-compatible multi-LoRA routes to the adapter via `model`
+            base = self.endpoint_url if self.endpoint_url.endswith("/v1") else f"{self.endpoint_url}/v1"
+            url = f"{base}/chat/completions"
+            body = {
+                "model": self.adapter or self.model,
+                "temperature": 0.0,
+                "response_format": {"type": "json_object"},
+                "messages": messages,
+            }
+            return url, body, headers
+
+        # llama_cpp OpenAI-compatible server
+        base = self.endpoint_url if self.endpoint_url.endswith("/v1") else f"{self.endpoint_url}/v1"
+        url = f"{base}/chat/completions"
+        body = {
+            "model": self.model,
+            "temperature": 0.0,
+            "messages": messages,
+        }
+        if self.adapter:
+            body["lora"] = self.adapter
+        return url, body, headers
+
+    def parse_response(self, raw: dict[str, Any]) -> CriticVerdict:
+        if self.backend == "ollama":
+            content = str((raw.get("message") or {}).get("content") or "")
+        else:
+            choices = raw.get("choices") or []
+            if not choices or not isinstance(choices[0], dict):
+                raise ValueError("local VLM response missing choices[0]")
+            content = str((choices[0].get("message") or {}).get("content") or "")
+
+        cleaned = content.strip()
+        if cleaned.startswith("```"):
+            cleaned = cleaned.strip("`").strip()
+            if cleaned.lower().startswith("json"):
+                cleaned = cleaned[4:].strip()
+        parsed = json.loads(cleaned)
+        if not isinstance(parsed, dict):
+            raise ValueError("local VLM JSON payload must be an object")
+        dec = str(parsed.get("decision", "ESCALATE_L1_HUMAN")).upper()
+        if dec not in ("PASS", "ESCALATE_L1_HUMAN", "VETO_HAZARD"):
+            dec = "ESCALATE_L1_HUMAN"
+        raw_stags = parsed.get("suggested_tags")
+        stags: dict[str, tuple[str, ...]] = {}
+        if isinstance(raw_stags, dict):
+            for k, v in raw_stags.items():
+                if isinstance(v, list):
+                    stags[str(k)] = tuple(str(t) for t in v if str(t).strip())
+        return CriticVerdict(
+            decision=dec,
+            reason=str(parsed.get("reason", f"Local {self.backend} VLM critic verdict")),
+            critic_id=self.critic_id,
+            suggested_tags=stags,
+            confidence=float(parsed.get("confidence", 0.85)),
+        )
+
+    def review(
+        self,
+        proposal: SemanticActionProposal,
+        source_obj: SemanticObjectSpec | None,
+        target_obj: SemanticObjectSpec | None,
+    ) -> CriticVerdict:
+        url, body, headers = self.build_request(proposal, source_obj, target_obj)
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+        return self.parse_response(raw)
+
+
 class SemanticWorldRegistry:
     """Hash-chained semantic object registry & monotonic Semantic-to-Deterministic Ratchet."""
 
@@ -371,22 +548,30 @@ class SemanticWorldRegistry:
         *,
         critic: SemanticCritic | None = None,
         auto_ratchet_from_critic: bool = True,
+        cell_memory: CellMemoryStore | None = None,
+        t1_confidence_threshold: float | None = None,
+        skip_critic_on_t1_allow_hit: bool = True,
     ) -> SemanticGuardVerdict:
         """Evaluate a proposed semantic action with strict monotonic fail-closed precedence.
 
-        Precedence (monotonic — later stages can ONLY tighten, NEVER loosen):
+        Precedence (monotonic: later stages can ONLY tighten, NEVER loosen):
           1. Deterministic Tier 2A: Pairwise GHS / shop hazard interaction matrix (DENY)
           2. Deterministic Tier 2B: Visual damage / work-order part-number mismatch (DENY / ESCALATE)
           3. Deterministic Tier 2C: Unknown semantic provenance on high-consequence verbs (ESCALATE_L1_HUMAN)
-          4. Pluggable Tier 3: Independent Veto-Only Semantic Critic (PASS / ESCALATE_L1_HUMAN / VETO_HAZARD)
-             + optional Ratchet persistence of discovered tags into deterministic registry.
+          4. Fast-Path Tier 1: Signed Cell Swap Memory lookup (<2 ms); vetoes/escalates immediately,
+             and can short-circuit the VLM critic ONLY when T0/Tier-2 is already ALLOW.
+          5. Pluggable Tier 2/3: Independent Veto-Only Semantic Critic (LocalVlmCritic / VLM)
+             + Ratchet persistence of discovered hazard tags into registry AND cell_memory.
         """
+        t_start = time.perf_counter()
         verb = proposal.verb.strip().lower()
         src = self.objects.get(proposal.source_object_id)
         dst = self.objects.get(proposal.target_object_id) if proposal.target_object_id else None
 
         decision = "ALLOW"
         tier_triggered = "clear"
+        cascade_tier_used = "T0_DETERMINISTIC"
+        t1_memory_hit = False
         reasons: list[str] = []
         ratcheted: dict[str, tuple[str, ...]] = {}
 
@@ -443,8 +628,86 @@ class SemanticWorldRegistry:
                     f"UNKNOWN_SEMANTIC_PROVENANCE: high-consequence verb '{verb}' on unverified object(s) {unknown_ids} -> require L1 human verification or barcode/VLM-OCR confirmation"
                 )
 
-        # --- Tier 3: Independent Pluggable Veto-Only Semantic Critic (Monotonic!) ---
-        if critic is not None:
+        # --- Tier 1: Signed Cell Swap Memory Fast-Path Lookup (Monotonic!) ---
+        t1_allows_short_circuit = False
+        if cell_memory is not None and cell_memory.exists():
+            obj_queries: list[tuple[str, str, SemanticObjectSpec | None]] = [
+                ("source", proposal.source_object_id, src),
+            ]
+            if proposal.target_object_id:
+                obj_queries.append(("target", proposal.target_object_id, dst))
+
+            all_allow_hits = True
+            mem_src_tags = set(src_tags)
+            mem_dst_tags = set(dst_tags)
+            for role_name, oid, spec in obj_queries:
+                q_label = (spec.notes if spec and spec.notes else oid)
+                rec = cell_memory.recall(
+                    query_id=oid,
+                    query_label=q_label,
+                    threshold=t1_confidence_threshold,
+                )
+                if not rec.get("hit"):
+                    all_allow_hits = False
+                    continue
+                t1_memory_hit = True
+                m_policy = str(rec.get("policy") or "allow").lower()
+                m_tags = [str(t) for t in (rec.get("hazard_tags") or [])]
+                if role_name == "source":
+                    mem_src_tags.update(m_tags)
+                else:
+                    mem_dst_tags.update(m_tags)
+
+                if m_policy == "veto_hazard":
+                    all_allow_hits = False
+                    decision = "DENY"
+                    if tier_triggered in ("clear", "tier2_provenance_gate"):
+                        tier_triggered = "tier1_cell_memory"
+                    cascade_tier_used = "T1_MEMORY"
+                    reasons.append(
+                        f"T1_MEMORY_VETO ({oid}, conf={rec.get('confidence')}): "
+                        f"ratcheted hazard entry '{(rec.get('matched_entry') or {}).get('label', oid)}' tags={m_tags}"
+                    )
+                elif m_policy == "escalate_l1":
+                    all_allow_hits = False
+                    if decision == "ALLOW":
+                        decision = "ESCALATE_L1_HUMAN"
+                        tier_triggered = "tier1_cell_memory"
+                    cascade_tier_used = "T1_MEMORY"
+                    reasons.append(
+                        f"T1_MEMORY_ESCALATE ({oid}, conf={rec.get('confidence')}): "
+                        f"ratcheted L1 escalation entry '{(rec.get('matched_entry') or {}).get('label', oid)}'"
+                    )
+                else:
+                    # MONOTONIC INVARIANT: T1 allow NEVER overrides deterministic DENY or ESCALATE_L1_HUMAN
+                    if decision == "ALLOW":
+                        cascade_tier_used = "T1_MEMORY"
+
+            # Re-evaluate deterministic pairwise hazard rules with any memory-hydrated tags
+            if mem_src_tags and mem_dst_tags and (mem_src_tags != src_tags or mem_dst_tags != dst_tags):
+                for rule in HAZARD_INTERACTION_RULES:
+                    if verb not in rule.verbs:
+                        continue
+                    pair_match = (
+                        (rule.tag_a in mem_src_tags and rule.tag_b in mem_dst_tags)
+                        or (rule.tag_b in mem_src_tags and rule.tag_a in mem_dst_tags)
+                    )
+                    if pair_match:
+                        all_allow_hits = False
+                        decision = "DENY" if rule.severity == "hard_deny" else "ESCALATE_L1_HUMAN"
+                        if tier_triggered in ("clear", "tier2_provenance_gate"):
+                            tier_triggered = "tier1_cell_memory"
+                        cascade_tier_used = "T1_MEMORY"
+                        reasons.append(f"T1_MEMORY_{rule.rule_id}: {rule.reason}")
+
+            if decision == "DENY" and t1_memory_hit:
+                t1_allows_short_circuit = True
+            elif decision == "ALLOW" and t1_memory_hit and all_allow_hits and skip_critic_on_t1_allow_hit:
+                t1_allows_short_circuit = True
+
+        # --- Tier 2/3: Independent Pluggable Veto-Only Semantic Critic (Monotonic!) ---
+        if critic is not None and not t1_allows_short_circuit:
+            cascade_tier_used = "T2_LOCAL_VLM" if isinstance(critic, LocalVlmCritic) else "T3_CRITIC"
             try:
                 cv = critic.review(proposal, src, dst)
             except Exception as exc:
@@ -461,6 +724,7 @@ class SemanticWorldRegistry:
                         tier_triggered = "tier3_semantic_critic"
                     reasons.append(f"CRITIC_VETO ({cv.critic_id}): {cv.reason}")
                     if auto_ratchet_from_critic and cv.suggested_tags:
+                        source_tier_tag = "T2" if isinstance(critic, LocalVlmCritic) else "T3"
                         for oid, tags in cv.suggested_tags.items():
                             if tags:
                                 self.ratchet_tag(
@@ -471,11 +735,32 @@ class SemanticWorldRegistry:
                                     note=cv.reason,
                                 )
                                 ratcheted[oid] = tuple(tags)
+                                if cell_memory is not None:
+                                    cell_memory.ratchet_hazard(
+                                        entry_id=oid,
+                                        label=oid,
+                                        hazard_tags=tags,
+                                        policy="veto_hazard",
+                                        source_tier=source_tier_tag,
+                                        confidence=cv.confidence or 0.90,
+                                    )
                 elif c_dec == "ESCALATE_L1_HUMAN":
                     if decision == "ALLOW":
                         decision = "ESCALATE_L1_HUMAN"
                         tier_triggered = "tier3_semantic_critic"
                     reasons.append(f"CRITIC_ESCALATE ({cv.critic_id}): {cv.reason}")
+                    if auto_ratchet_from_critic and cell_memory is not None and cv.suggested_tags:
+                        source_tier_tag = "T2" if isinstance(critic, LocalVlmCritic) else "T3"
+                        for oid, tags in cv.suggested_tags.items():
+                            if tags:
+                                cell_memory.ratchet_hazard(
+                                    entry_id=oid,
+                                    label=oid,
+                                    hazard_tags=tags,
+                                    policy="escalate_l1",
+                                    source_tier=source_tier_tag,
+                                    confidence=cv.confidence or 0.85,
+                                )
                 elif c_dec == "PASS":
                     # MONOTONIC SAFETY INVARIANT: Critic PASS can NEVER loosen a Tier 2 DENY or ESCALATE!
                     pass
@@ -486,7 +771,10 @@ class SemanticWorldRegistry:
                     reasons.append(f"CRITIC_INVALID_DECISION ({cv.critic_id}): '{c_dec}' -> fail-closed escalate")
 
         if not reasons:
-            reasons.append("SEMANTIC_CLEAR: verified provenance, zero interaction conflicts, critic passed")
+            if t1_memory_hit:
+                reasons.append("T1_MEMORY_ALLOW: verified cell memory hit, zero interaction conflicts")
+            else:
+                reasons.append("SEMANTIC_CLEAR: verified provenance, zero interaction conflicts, critic passed")
 
         verdict_body = {
             "verb": verb,
@@ -494,16 +782,22 @@ class SemanticWorldRegistry:
             "target": proposal.target_object_id,
             "decision": decision,
             "tier_triggered": tier_triggered,
+            "cascade_tier_used": cascade_tier_used,
+            "t1_memory_hit": t1_memory_hit,
             "reasons": reasons,
             "ratcheted_tags": {k: list(v) for k, v in ratcheted.items()},
             "registry_head": self.head_sha256,
         }
+        elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 4)
         return SemanticGuardVerdict(
             decision=decision,
             tier_triggered=tier_triggered,
             reasons=tuple(reasons),
             ratcheted_tags=ratcheted,
             verdict_sha256=sha256_canonical(verdict_body),
+            cascade_tier_used=cascade_tier_used,
+            t1_memory_hit=t1_memory_hit,
+            latency_ms=elapsed_ms,
         )
 
 
@@ -512,6 +806,7 @@ __all__ = [
     "HAZARD_INTERACTION_RULES",
     "HIGH_CONSEQUENCE_VERBS",
     "HazardInteractionRule",
+    "LocalVlmCritic",
     "OpenAICompatibleVLMCritic",
     "RuleBasedVLMStubCritic",
     "SemanticActionProposal",

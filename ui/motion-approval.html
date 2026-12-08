@@ -93,6 +93,25 @@
   .badge.mark { color: var(--c-mark); background: var(--c-mark-bg); border-color: var(--c-mark-bd); }
   .pill-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
 
+  /* Cascade Provenance Pill Strip */
+  .cascade-prov-strip {
+    display: none; align-items: center; justify-content: space-between; gap: 6px 10px; flex-wrap: wrap;
+    padding: 5px 8px; border-radius: var(--radius-sm); background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle); font-size: 10px;
+  }
+  .cascade-prov-strip.visible { display: flex; }
+  .cascade-prov-strip.tier-t0 { border-color: var(--c-allow-bd); background: var(--c-allow-bg); }
+  .cascade-prov-strip.tier-t1 { border-color: var(--c-l0-bd); background: var(--c-l0-bg); }
+  .cascade-prov-strip.tier-t2 { border-color: var(--c-l2-bd); background: var(--c-l2-bg); }
+  .cascade-prov-strip.tier-t3 { border-color: var(--c-l1-bd); background: var(--c-l1-bg); }
+  .cascade-prov-left { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+  .cascade-prov-hashes {
+    display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    font-size: 9.5px; color: var(--text-secondary);
+  }
+  .cascade-prov-hashes strong { color: var(--text-primary); font-weight: 600; }
+  .cascade-prov-gate { font-size: 9.5px; font-weight: 600; color: var(--text-secondary); white-space: nowrap; }
+
   /* Body & Summary Strip */
   .body { padding: 8px 11px; display: flex; flex-direction: column; gap: 7px; }
   .summary-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; }
@@ -329,6 +348,14 @@
   </header>
 
   <div class="body">
+    <div class="cascade-prov-strip" id="cascadeProvStrip" role="status" aria-label="Latency cascade provenance">
+      <div class="cascade-prov-left">
+        <span class="badge l0" id="cascadeTierPill">Source: T1 Swap Memory</span>
+        <span class="cascade-prov-hashes mono" id="cascadeProvHashes"></span>
+      </div>
+      <span class="cascade-prov-gate mono" id="cascadeProvGate">Gated by graft-core Envelope 0.2 · 0 PL/SIL</span>
+    </div>
+
     <div class="summary-grid" id="summaryGrid"></div>
 
     <div class="mode-banner" id="modeBanner" role="status">
@@ -450,6 +477,10 @@
   const JOINT_ORDER = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"];
 
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const shortSha = (h, n = 10) => {
+    const clean = String(h || "").replace(/^sha256:/i, "").trim();
+    return clean ? clean.slice(0, n) : "";
+  };
   const lerp = (a, b, t) => a + (b - a) * t;
   const lerp3 = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
   const isVec3 = (v) => Array.isArray(v) && v.length >= 3 && Number.isFinite(Number(v[0])) && Number.isFinite(Number(v[1])) && Number.isFinite(Number(v[2]));
@@ -706,6 +737,7 @@
       wholeArmChecked: true, safeZLiftM: hitBoxObj ? computeSafeZLift(start, target, ws, hitBoxObj) : null,
       entryPoint: hitSlab?.entry || null, exitPoint: hitSlab?.exit || null, reason,
       checkLatencyUs: isDeny ? 94 : 112, planHash, kid: "ed25519-bench-01",
+      cascade: ctx.cascade || null,
       signatureProfile: null, signature: "preview:" + fnvHex("sig:" + planHash, 96), tsUtc: new Date().toISOString(),
       stages: [
         { id: "charter", label: "Charter", ok: true, detail: "ROBOT.md v1.1 preview (unsigned demo)" },
@@ -733,7 +765,17 @@
           { label: "Descend to red_block", tool: "arm.move_bounded", from_m: hover, to_m: grasp, velocity_mps: 0.08, force_n: 4.0, gripper_pct: 85 },
           { label: "Close jaws and lift clear", tool: "gripper_close", from_m: grasp, to_m: lift, velocity_mps: 0.12, force_n: 5.0, gripper_pct: 12 }
         ],
-        sceneMarks: demoMarks, targetMark: demoMarks[0], motionKind: "target_mark_pick", startGripperPct: 80, targetGripperPct: 12
+        sceneMarks: demoMarks, targetMark: demoMarks[0], motionKind: "target_mark_pick", startGripperPct: 80, targetGripperPct: 12,
+        cascade: {
+          sourceTier: "T1_MEMORY",
+          latencyMs: 14,
+          packId: "bench-cell-default",
+          packSha256: fnvHex("pack:bench-cell-default", 64),
+          adapterId: "grasp-micro-head-v1",
+          adapterSha256: fnvHex("adapter:grasp-micro-head-v1", 64),
+          confidence: 0.96,
+          matchedLabel: "red_block"
+        }
       }, overrides));
     }
     const start = [0.02, -0.12, 0.20], target = kind === "DENY" ? [0.16, 0.17, 0.06] : [0.16, 0.17, 0.24];
@@ -913,6 +955,80 @@
     return t.includes("gripper_open") || t.includes("gripper.open") ? 90 : (t.includes("gripper_close") || t.includes("gripper.close") ? 10 : fallbackPct);
   }
 
+  function extractCascadeProvenance(raw, ev, receipt) {
+    const c = (raw && (raw.cascade || raw.cascadeProvenance || raw.cascade_provenance || raw.memoryProvenance || raw.memory_provenance || raw.provenance))
+      || (ev && (ev.cascade || ev.cascadeProvenance || ev.cascade_provenance || ev.memoryProvenance || ev.memory_provenance || ev.provenance))
+      || (receipt && (receipt.cascade || receipt.provenance))
+      || null;
+    const src = (c && typeof c === "object") ? c : {};
+    const tierRaw = src.sourceTier ?? src.source_tier ?? src.tierUsed ?? src.tier_used ?? src.cascadeTier ?? src.cascade_tier ?? src.tier
+      ?? raw?.sourceTier ?? raw?.source_tier ?? raw?.tierUsed ?? raw?.tier_used
+      ?? ev?.sourceTier ?? ev?.source_tier ?? ev?.tierUsed ?? ev?.tier_used ?? null;
+    const packId = src.packId ?? src.pack_id ?? src.activePackId ?? src.active_pack_id ?? raw?.packId ?? raw?.pack_id ?? ev?.packId ?? ev?.pack_id ?? null;
+    const packSha256 = src.packSha256 ?? src.pack_sha256 ?? src.activePackSha256 ?? src.active_pack_sha256 ?? raw?.packSha256 ?? raw?.pack_sha256 ?? ev?.packSha256 ?? ev?.pack_sha256 ?? null;
+    const adapterId = src.adapterId ?? src.adapter_id ?? src.activeAdapterId ?? src.active_adapter_id ?? raw?.adapterId ?? raw?.adapter_id ?? ev?.adapterId ?? ev?.adapter_id ?? null;
+    const adapterSha256 = src.adapterSha256 ?? src.adapter_sha256 ?? src.activeAdapterSha256 ?? src.active_adapter_sha256 ?? raw?.adapterSha256 ?? raw?.adapter_sha256 ?? ev?.adapterSha256 ?? ev?.adapter_sha256 ?? null;
+    const rawLat = src.latencyMs ?? src.latency_ms ?? src.cascadeLatencyMs ?? src.cascade_latency_ms ?? raw?.cascadeLatencyMs ?? raw?.cascade_latency_ms ?? ev?.cascadeLatencyMs ?? ev?.cascade_latency_ms;
+    const latencyMs = (rawLat !== undefined && rawLat !== null && Number.isFinite(Number(rawLat))) ? Number(rawLat) : null;
+    const backend = src.backend ?? src.localVlmBackend ?? src.local_vlm_backend ?? raw?.localVlmBackend ?? ev?.localVlmBackend ?? null;
+    const modelName = src.model ?? src.localVlmModel ?? src.local_vlm_model ?? null;
+    const matchedLabel = src.matchedLabel ?? src.matched_label ?? src.entryLabel ?? src.entry_label ?? null;
+    const rawConf = src.confidence;
+    const confidence = (rawConf !== undefined && rawConf !== null && Number.isFinite(Number(rawConf))) ? Number(rawConf) : null;
+    if (!tierRaw && !packSha256 && !adapterSha256 && !packId && !adapterId) return null;
+    const tNorm = String(tierRaw || (adapterId || adapterSha256 ? "T2_LOCAL_VLM" : "T1_MEMORY")).toUpperCase();
+    let tierKey = "t1", tierLabel = "T1 Swap Memory", badgeCls = "l0";
+    if (tNorm.includes("T0") || tNorm.includes("DETERMINISTIC") || tNorm === "GATE") {
+      tierKey = "t0"; tierLabel = "T0 Deterministic Gate"; badgeCls = "allow";
+    } else if (tNorm.includes("T3") || tNorm.includes("FRONTIER") || tNorm.includes("CLOUD")) {
+      tierKey = "t3"; tierLabel = "T3 Frontier"; badgeCls = "l1";
+    } else if (tNorm.includes("T2") || tNorm.includes("VLM") || tNorm.includes("LORA") || tNorm.includes("LOCAL")) {
+      tierKey = "t2"; tierLabel = (adapterId || adapterSha256 || tNorm.includes("LORA")) ? "T2 Local VLM + LoRA" : "T2 Local VLM"; badgeCls = "l2";
+    } else {
+      tierKey = "t1"; tierLabel = "T1 Swap Memory"; badgeCls = "l0";
+    }
+    return {
+      tierKey, tierRaw: tNorm, tierLabel, badgeCls, latencyMs,
+      packId: packId ? String(packId) : null,
+      packSha256: packSha256 ? String(packSha256) : null,
+      adapterId: adapterId ? String(adapterId) : null,
+      adapterSha256: adapterSha256 ? String(adapterSha256) : null,
+      backend: backend ? String(backend) : null,
+      model: modelName ? String(modelName) : null,
+      matchedLabel: matchedLabel ? String(matchedLabel) : null,
+      confidence
+    };
+  }
+
+  function renderCascadeProvenance() {
+    const strip = $("cascadeProvStrip");
+    if (!strip) return;
+    const cp = model.cascade;
+    strip.className = "cascade-prov-strip";
+    if (!cp) return;
+    strip.classList.add("visible", "tier-" + (cp.tierKey || "t1"));
+    const latTxt = cp.latencyMs !== null && Number.isFinite(cp.latencyMs)
+      ? (" (" + (cp.latencyMs < 10 ? cp.latencyMs.toFixed(1) : Math.round(cp.latencyMs)) + " ms)")
+      : "";
+    const pill = $("cascadeTierPill");
+    if (pill) {
+      pill.className = "badge " + (cp.badgeCls || "l0");
+      pill.textContent = "Source: " + cp.tierLabel + latTxt;
+    }
+    const parts = [];
+    if (cp.packSha256) parts.push("<span>pack_sha256: <strong>" + esc(shortSha(cp.packSha256, 10)) + "</strong>" + (cp.packId ? " (" + esc(cp.packId) + ")" : "") + "</span>");
+    else if (cp.packId) parts.push("<span>pack: <strong>" + esc(cp.packId) + "</strong></span>");
+    if (cp.adapterSha256) parts.push("<span>adapter_sha256: <strong>" + esc(shortSha(cp.adapterSha256, 10)) + "</strong>" + (cp.adapterId ? " (" + esc(cp.adapterId) + ")" : "") + "</span>");
+    else if (cp.adapterId) parts.push("<span>adapter: <strong>" + esc(cp.adapterId) + "</strong></span>");
+    if (cp.backend) parts.push("<span>backend: <strong>" + esc(cp.backend) + "</strong></span>");
+    if (cp.confidence !== null && Number.isFinite(cp.confidence)) {
+      const pct = cp.confidence <= 1 ? Math.round(cp.confidence * 100) : Math.round(cp.confidence);
+      parts.push("<span>conf: <strong>" + pct + "%</strong></span>");
+    }
+    const hashesEl = $("cascadeProvHashes");
+    if (hashesEl) hashesEl.innerHTML = parts.join('<span aria-hidden="true">·</span>');
+  }
+
   function normalizePayload(raw) {
     if (!raw || typeof raw !== "object") return;
     const ev = raw.proposal || raw.evaluation || raw.plan || raw;
@@ -1014,6 +1130,7 @@
       reason: raw.reason || ev.reason || ev.summary || (verdict === "ALLOW" ? "Pre-flight cleared" : "Gate denied motion"),
       checkLatencyUs: Number(raw.checkLatencyUs ?? ev.checkLatencyUs ?? ev.check_latency_us ?? receipt.checkLatencyUs ?? 108),
       planHash: raw.planHash || ev.planHash || ev.plan_hash || receipt.planHash || fnvHex(JSON.stringify({ start, target }), 64),
+      cascade: extractCascadeProvenance(raw, ev, receipt),
       kid: raw.charter?.kid || receipt.kid || ev.kid || raw.kid || "ed25519-bench-01",
       signatureProfile: (() => {
         const sig = receipt && receipt.signature;
@@ -1351,8 +1468,13 @@
     }
     $("stageDetailList").innerHTML = stageCards.join("");
     $("wholeArmTag").textContent = model.wholeArmChecked ? "Whole-arm 5-stage checked" : "TCP swept checked";
-    $("auditMetaRow").innerHTML = '<span>RFC 8785 JCS</span><span>planHash: <strong style="color:var(--text-primary)">' + esc(shortHash) + '</strong></span><span>kid: <strong style="color:var(--text-primary)">' + esc(model.kid) + '</strong></span><span>target: <strong style="color:var(--text-primary)">(' + model.target.map((n) => Math.round(n * 1000)).join(", ") + ') mm</strong></span><span>latency: ' + model.checkLatencyUs + ' µs</span>';
-    $("receiptPre").textContent = JSON.stringify({
+    const cascadeMetaHtml = model.cascade
+      ? ('<span>source: <strong style="color:var(--text-primary)">' + esc(model.cascade.tierLabel) + (model.cascade.latencyMs !== null ? (" (" + Math.round(model.cascade.latencyMs) + " ms)") : "") + '</strong></span>'
+        + (model.cascade.packSha256 ? ('<span>pack_sha256: <strong style="color:var(--text-primary)">' + esc(shortSha(model.cascade.packSha256, 12)) + '</strong></span>') : "")
+        + (model.cascade.adapterSha256 ? ('<span>adapter_sha256: <strong style="color:var(--text-primary)">' + esc(shortSha(model.cascade.adapterSha256, 12)) + '</strong></span>') : ""))
+      : "";
+    $("auditMetaRow").innerHTML = '<span>RFC 8785 JCS</span><span>planHash: <strong style="color:var(--text-primary)">' + esc(shortHash) + '</strong></span><span>kid: <strong style="color:var(--text-primary)">' + esc(model.kid) + '</strong></span><span>target: <strong style="color:var(--text-primary)">(' + model.target.map((n) => Math.round(n * 1000)).join(", ") + ') mm</strong></span><span>latency: ' + model.checkLatencyUs + ' µs</span>' + cascadeMetaHtml;
+    const receiptObj = {
       schema: "graft.gate_receipt/0.2", canonicalization: "RFC 8785 JCS", cell: model.cellName, preset: model.preset,
       mode: model.mode, armed: model.armed, softwareHold: model.softwareHold, verdict: model.verdict, trustTier: model.trustTier,
       stepCount: model.segments.length, planHash: model.planHash, clearanceMm: model.clearanceMm, breachedBox: model.breachedBox,
@@ -1361,7 +1483,19 @@
       signatureProfile: model.signatureProfile === "pqc-hybrid-v1" ? "pqc-hybrid-v1 (ML-DSA-65 + Ed25519)" : model.signatureProfile === "ed25519" ? "ed25519 (classical signature only)" : "unsigned preview",
       signature: (() => { const v = String(model.signature || ""); return v.length > 72 ? v.slice(0, 40) + "..." + v.slice(-16) + " (" + v.length + " chars)" : v; })(),
       software_pl_sil_credit: 0
-    }, null, 2);
+    };
+    if (model.cascade) {
+      receiptObj.cascade_provenance = {
+        source_tier: model.cascade.tierRaw,
+        latency_ms: model.cascade.latencyMs,
+        pack_id: model.cascade.packId,
+        pack_sha256: model.cascade.packSha256,
+        adapter_id: model.cascade.adapterId,
+        adapter_sha256: model.cascade.adapterSha256,
+        gated_by: "graft-core Envelope 0.2 (0 PL/SIL)"
+      };
+    }
+    $("receiptPre").textContent = JSON.stringify(receiptObj, null, 2);
   }
 
   function renderAll() {
@@ -1381,6 +1515,7 @@
     tp.className = "badge " + (model.trustTier === "L1_ATOMIC" ? "l1" : (model.trustTier.startsWith("L2") || model.trustTier.startsWith("L3") ? "l2" : "l0"));
     tp.textContent = model.trustTier.replace("_", " · ");
     const vp = $("verdictPill"); vp.className = "badge " + (isAllow ? "allow" : "deny"); vp.textContent = isAllow ? "✓ ALLOW" : "✕ DENY";
+    renderCascadeProvenance();
 
     const overInfo = getOverBoxInfo(), cXY = $("calloutXY"), cXZ = $("calloutXZ");
     cXY.className = cXZ.className = "ortho-cap-stat " + (isAllow ? "allow" : "deny");
@@ -1661,7 +1796,19 @@
   };
   $("btnDemoAllow").addEventListener("click", () => loadDemo("ALLOW", { mode: "sim", armed: false, trustTier: "L1_ATOMIC" }));
   $("btnDemoPick").addEventListener("click", () => loadDemo("PICK", { mode: "sim", armed: false, trustTier: "L1_ATOMIC" }));
-  $("btnDemoLive").addEventListener("click", () => loadDemo("PICK", { mode: "live_bridge", armed: true, trustTier: "L1_ATOMIC" }));
+  $("btnDemoLive").addEventListener("click", () => loadDemo("PICK", {
+    mode: "live_bridge", armed: true, trustTier: "L1_ATOMIC",
+    cascade: {
+      sourceTier: "T2_LOCAL_VLM",
+      latencyMs: 185,
+      packId: "bench-cell-default",
+      packSha256: fnvHex("pack:bench-cell-default", 64),
+      adapterId: "so101-lora-r16",
+      adapterSha256: fnvHex("adapter:so101-lora-r16", 64),
+      backend: "vllm",
+      confidence: 0.91
+    }
+  }));
   $("btnDemoL0").addEventListener("click", () => loadDemo("ALLOW", { mode: "sim", armed: false, trustTier: "L0_OBSERVE" }));
   $("btnDemoDeny").addEventListener("click", () => loadDemo("DENY", { mode: "sim", armed: false, trustTier: "L1_ATOMIC" }));
   $("btnDemoTheme").addEventListener("click", () => {

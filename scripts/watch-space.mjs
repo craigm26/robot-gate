@@ -17,6 +17,18 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { SAFETY_NOTICE, computeArmLinks3D, evaluateSweptPlan, sha256Hex } from "./geometry-kernel.mjs";
+import {
+  DEFAULT_T2_ENDPOINTS,
+  DEFAULT_T2_MODEL,
+  VALID_VLM_BACKENDS,
+  getCellMemorySummary,
+  loadCellMemory,
+  readCascadeStats,
+  recallEntry,
+  recordCascadeLatency,
+  rememberEntry,
+  validateLoopbackEndpoint,
+} from "./cell-memory.mjs";
 
 export const WATCH_SPACE_SCHEMA = "graft.watch_space/0.1";
 
@@ -47,6 +59,7 @@ export const PRESET_GRIPPER_WIDTH_MM = Object.freeze({
 });
 
 const round1 = (v) => Math.round(Number(v) * 10) / 10;
+const round3 = (v) => Math.round(Number(v) * 1000) / 1000;
 const round4 = (v) => Math.round(Number(v) * 10000) / 10000;
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const distance3 = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
@@ -92,7 +105,14 @@ export function defaultWatchSpaceState(presetId = "so-arm101") {
       maxVelocityMps: 0.12,
       maxForceN: 6.0,
       useLocalVlm: false,
-      localVlmModel: "gemma4:e4b-it-qat",
+      localVlmBackend: "ollama", // ollama | vllm | llama_cpp
+      localVlmEndpoint: DEFAULT_T2_ENDPOINTS.ollama,
+      localVlmModel: DEFAULT_T2_MODEL,
+      localVlmAdapter: null,
+      useCellMemory: true,
+      autoRatchetMemory: true,
+      t1ConfidenceThreshold: 0.82,
+      t3EscalationEnabled: true,
       leaseExpiresAt: null,
     },
     simulatedObjects: [],
@@ -103,9 +123,36 @@ export function defaultWatchSpaceState(presetId = "so-arm101") {
     localVlmStatus: {
       enabled: false,
       reachable: false,
-      model: null,
+      backend: "ollama",
+      endpoint: DEFAULT_T2_ENDPOINTS.ollama,
+      model: DEFAULT_T2_MODEL,
+      adapter: null,
       lastLatencyMs: null,
-      note: "Opt-in loopback Ollama only (127.0.0.1:11434)",
+      note: "Opt-in loopback local VLM (ollama | vllm | llama_cpp)",
+    },
+    tierCounts: { T0_GATE: 0, T1_MEMORY: 0, T2_LOCAL_VLM: 0, T3_FRONTIER: 0 },
+    lastTierUsed: null,
+    lastLatencyMs: null,
+    t1HitRatePct: 0,
+    activePackId: null,
+    activePackSha256: null,
+    activeAdapterId: null,
+    activeAdapterSha256: null,
+    cascade: {
+      tierCounts: { T0_GATE: 0, T1_MEMORY: 0, T2_LOCAL_VLM: 0, T3_FRONTIER: 0 },
+      lastTierUsed: null,
+      lastLatencyMs: null,
+      t1HitRatePct: 0,
+      activePackId: null,
+      activePackSha256: null,
+      activeAdapterId: null,
+      activeAdapterSha256: null,
+      t2Backend: "ollama",
+      t2Endpoint: DEFAULT_T2_ENDPOINTS.ollama,
+      t2Model: DEFAULT_T2_MODEL,
+      t2Adapter: null,
+      autoRatchetMemory: true,
+      ratchetedCount: 0,
     },
     safetyNotice: SAFETY_NOTICE,
   };
@@ -131,6 +178,18 @@ export function readWatchSpaceState(workspaceDir, presetId = "so-arm101") {
     localVlmStatus: {
       ...base.localVlmStatus,
       ...(saved.localVlmStatus && typeof saved.localVlmStatus === "object" ? saved.localVlmStatus : {}),
+    },
+    cascade: {
+      ...base.cascade,
+      ...(saved.cascade && typeof saved.cascade === "object" ? saved.cascade : {}),
+      tierCounts: {
+        ...base.cascade.tierCounts,
+        ...(saved.cascade?.tierCounts && typeof saved.cascade.tierCounts === "object" ? saved.cascade.tierCounts : {}),
+      },
+    },
+    tierCounts: {
+      ...base.tierCounts,
+      ...(saved.tierCounts && typeof saved.tierCounts === "object" ? saved.tierCounts : {}),
     },
     activeParticipants: Array.isArray(saved.activeParticipants) ? saved.activeParticipants : [],
     simulatedObjects: Array.isArray(saved.simulatedObjects) ? saved.simulatedObjects : [],
@@ -191,9 +250,37 @@ export function configureWatchSpace(workspaceDir, patch = {}, presetId = "so-arm
     so.useLocalVlm = patch.useLocalVlm;
     cur.localVlmStatus = { ...cur.localVlmStatus, enabled: patch.useLocalVlm };
   }
-  if (typeof patch.localVlmModel === "string" && patch.localVlmModel.trim()) {
-    so.localVlmModel = patch.localVlmModel.trim().slice(0, 80);
+  if (typeof patch.localVlmBackend === "string" && patch.localVlmBackend.trim()) {
+    const b = patch.localVlmBackend.trim().toLowerCase();
+    if (VALID_VLM_BACKENDS.includes(b)) {
+      const prevBackend = so.localVlmBackend || "ollama";
+      so.localVlmBackend = b;
+      if (!patch.localVlmEndpoint && (!so.localVlmEndpoint || so.localVlmEndpoint === DEFAULT_T2_ENDPOINTS[prevBackend])) {
+        so.localVlmEndpoint = DEFAULT_T2_ENDPOINTS[b];
+      }
+      cur.localVlmStatus = { ...cur.localVlmStatus, backend: b, endpoint: so.localVlmEndpoint };
+    }
   }
+  if (typeof patch.localVlmEndpoint === "string" && patch.localVlmEndpoint.trim()) {
+    so.localVlmEndpoint = validateLoopbackEndpoint(patch.localVlmEndpoint, so.localVlmBackend || "ollama");
+    cur.localVlmStatus = { ...cur.localVlmStatus, endpoint: so.localVlmEndpoint };
+  }
+  if (typeof patch.localVlmModel === "string" && patch.localVlmModel.trim()) {
+    so.localVlmModel = patch.localVlmModel.trim().slice(0, 120);
+    cur.localVlmStatus = { ...cur.localVlmStatus, model: so.localVlmModel };
+  }
+  if (patch.localVlmAdapter !== undefined) {
+    so.localVlmAdapter = patch.localVlmAdapter && String(patch.localVlmAdapter).trim()
+      ? String(patch.localVlmAdapter).trim().slice(0, 160)
+      : null;
+    cur.localVlmStatus = { ...cur.localVlmStatus, adapter: so.localVlmAdapter };
+  }
+  if (typeof patch.useCellMemory === "boolean") so.useCellMemory = patch.useCellMemory;
+  if (typeof patch.autoRatchetMemory === "boolean") so.autoRatchetMemory = patch.autoRatchetMemory;
+  if (Number.isFinite(Number(patch.t1ConfidenceThreshold))) {
+    so.t1ConfidenceThreshold = round3(clamp(Number(patch.t1ConfidenceThreshold), 0.3, 0.99));
+  }
+  if (typeof patch.t3EscalationEnabled === "boolean") so.t3EscalationEnabled = patch.t3EscalationEnabled;
   if (patch.leaseExpiresAt !== undefined) so.leaseExpiresAt = patch.leaseExpiresAt ? String(patch.leaseExpiresAt) : null;
 
   cur.standingOrder = so;
@@ -281,78 +368,247 @@ export function evaluateSemanticPolicy(obj, standingOrder) {
   return { allowed: true, intrusion: false, code: "POLICY_ALLOW", reason: "Matches standing-order safe object policy." };
 }
 
-/* Strictly opt-in loopback-only local Ollama VLM client (127.0.0.1:11434) */
-async function callLocalOllamaJson({ model, prompt, images = null, temperature = 0, numPredict = 64, timeoutMs = 1200, think = undefined }) {
-  const t0 = Date.now();
+function parseJsonLoose(rawText) {
+  const txt = String(rawText || "").trim();
+  if (!txt) return null;
   try {
-    const body = {
+    return JSON.parse(txt);
+  } catch {
+    const start = txt.indexOf("{");
+    const end = txt.lastIndexOf("}");
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(txt.slice(start, end + 1));
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+export function resolveLocalVlmConfig(standingOrder = {}) {
+  const rawBackend = String(standingOrder?.localVlmBackend || "ollama").trim().toLowerCase();
+  const backend = VALID_VLM_BACKENDS.includes(rawBackend) ? rawBackend : "ollama";
+  let endpoint = DEFAULT_T2_ENDPOINTS[backend];
+  try {
+    endpoint = validateLoopbackEndpoint(standingOrder?.localVlmEndpoint || endpoint, backend);
+  } catch {
+    endpoint = DEFAULT_T2_ENDPOINTS[backend];
+  }
+  const model = String(standingOrder?.localVlmModel || DEFAULT_T2_MODEL).trim() || DEFAULT_T2_MODEL;
+  const adapter =
+    standingOrder?.localVlmAdapter && String(standingOrder.localVlmAdapter).trim()
+      ? String(standingOrder.localVlmAdapter).trim()
+      : null;
+  return { backend, endpoint, model, adapter };
+}
+
+/* Strictly opt-in loopback-only local VLM client supporting ollama | vllm | llama_cpp */
+export async function callLocalVlmJson({
+  backend = "ollama",
+  endpoint = null,
+  model = DEFAULT_T2_MODEL,
+  adapter = null,
+  prompt,
+  images = null,
+  temperature = 0,
+  numPredict = 64,
+  timeoutMs = 1200,
+  think = undefined,
+}) {
+  const t0 = Date.now();
+  const normBackend = VALID_VLM_BACKENDS.includes(String(backend || "").toLowerCase())
+    ? String(backend).toLowerCase()
+    : "ollama";
+  let baseUrl;
+  try {
+    baseUrl = validateLoopbackEndpoint(endpoint || DEFAULT_T2_ENDPOINTS[normBackend], normBackend);
+  } catch (err) {
+    return {
+      reachable: false,
+      backend: normBackend,
+      endpoint: null,
       model,
-      prompt,
-      stream: false,
-      format: "json",
-      options: { temperature, num_predict: numPredict },
-      ...(images ? { images } : {}),
-      ...(think !== undefined ? { think } : {}),
+      adapter,
+      latencyMs: Date.now() - t0,
+      parsed: null,
+      error: err.message,
     };
-    const res = await fetch("http://127.0.0.1:11434/api/generate", {
+  }
+
+  try {
+    if (normBackend === "ollama") {
+      const effectiveModel = adapter || model;
+      const body = {
+        model: effectiveModel,
+        prompt,
+        stream: false,
+        format: "json",
+        options: { temperature, num_predict: numPredict },
+        ...(images ? { images } : {}),
+        ...(think !== undefined ? { think } : {}),
+      };
+      const res = await fetch(`${baseUrl}/api/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const latencyMs = Date.now() - t0;
+      if (!res.ok) {
+        return { reachable: false, backend: normBackend, endpoint: baseUrl, model: effectiveModel, adapter, latencyMs, parsed: null, error: `Ollama HTTP ${res.status}` };
+      }
+      const data = await res.json();
+      const parsed = parseJsonLoose(data?.response || "");
+      return {
+        reachable: true,
+        backend: normBackend,
+        endpoint: baseUrl,
+        model: effectiveModel,
+        adapter,
+        latencyMs,
+        parsed,
+        error: parsed ? null : "Unparseable local VLM JSON",
+      };
+    }
+
+    // OpenAI-compatible loopback API for vLLM (multi-LoRA via model name) and llama.cpp (optional lora metadata)
+    const effectiveModel = normBackend === "vllm" && adapter ? adapter : model;
+    const userContent =
+      Array.isArray(images) && images.length > 0
+        ? [
+            { type: "text", text: prompt },
+            ...images.map((b64) => ({
+              type: "image_url",
+              image_url: { url: b64.startsWith("data:") ? b64 : `data:image/jpeg;base64,${b64}` },
+            })),
+          ]
+        : prompt;
+    const body = {
+      model: effectiveModel,
+      messages: [{ role: "user", content: userContent }],
+      temperature,
+      max_tokens: numPredict,
+      response_format: { type: "json_object" },
+      ...(normBackend === "llama_cpp" && adapter ? { lora: [{ id: 0, scale: 1.0, path: adapter }] } : {}),
+    };
+    const res = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs),
     });
     const latencyMs = Date.now() - t0;
-    if (!res.ok) return { reachable: false, latencyMs, parsed: null, error: `Ollama HTTP ${res.status}` };
-    const data = await res.json();
-    let parsed = null;
-    try {
-      parsed = JSON.parse(String(data?.response || "{}"));
-    } catch {
-      parsed = null;
+    if (!res.ok) {
+      return {
+        reachable: false,
+        backend: normBackend,
+        endpoint: baseUrl,
+        model: effectiveModel,
+        adapter,
+        latencyMs,
+        parsed: null,
+        error: `${normBackend} HTTP ${res.status}`,
+      };
     }
-    return { reachable: true, latencyMs, parsed, error: parsed ? null : "Unparseable local VLM JSON" };
+    const data = await res.json();
+    const rawContent = data?.choices?.[0]?.message?.content ?? data?.content ?? "";
+    const parsed = parseJsonLoose(rawContent);
+    return {
+      reachable: true,
+      backend: normBackend,
+      endpoint: baseUrl,
+      model: effectiveModel,
+      adapter,
+      latencyMs,
+      parsed,
+      error: parsed ? null : "Unparseable local VLM JSON",
+    };
   } catch (err) {
     return {
       reachable: false,
+      backend: normBackend,
+      endpoint: baseUrl,
+      model,
+      adapter,
       latencyMs: Date.now() - t0,
       parsed: null,
-      error: err?.name === "TimeoutError" ? "Local Ollama timed out" : "Local Ollama offline (deterministic policy active)",
+      error:
+        err?.name === "TimeoutError"
+          ? `Local ${normBackend} timed out`
+          : `Local ${normBackend} offline (deterministic policy active)`,
     };
   }
 }
 
-export async function queryLocalOllamaVlmFit(obj, standingOrder, { timeoutMs = 1200 } = {}) {
-  const model = standingOrder?.localVlmModel || "gemma4:e4b-it-qat";
+export async function queryLocalVlmFit(obj, standingOrder, { timeoutMs = 4000 } = {}) {
+  const cfg = resolveLocalVlmConfig(standingOrder);
   const prompt = [
-    'You are a concise robotics standing-order classifier. Reply ONLY valid JSON: {"allow": true|false, "reason": "short reason"}.',
+    'You are a concise robotics standing-order classifier. Reply ONLY valid JSON: {"allow": true|false, "hazard_tags": [], "reason": "short reason"}.',
     `Standing order: ${standingOrder?.goal || "Tidy small fitting objects into box."}`,
     `Candidate object: label=${obj.label}, size_mm=${JSON.stringify(obj.sizeMm)}, container=${standingOrder?.targetContainer?.label || "open_box"}.`,
     "Reject hands, fragile items, liquids, electronics, tools, or anything unsafe.",
   ].join("\n");
-  const res = await callLocalOllamaJson({ model, prompt, temperature: 0, numPredict: 64, timeoutMs });
+  const res = await callLocalVlmJson({
+    backend: cfg.backend,
+    endpoint: cfg.endpoint,
+    model: cfg.model,
+    adapter: cfg.adapter,
+    prompt,
+    temperature: 0,
+    numPredict: 96,
+    timeoutMs,
+  });
   if (res.parsed && typeof res.parsed.allow === "boolean") {
+    const hazardTags = Array.isArray(res.parsed.hazard_tags)
+      ? res.parsed.hazard_tags.map((t) => String(t || "").trim().toLowerCase()).filter(Boolean)
+      : [];
     return {
       reachable: true,
       used: true,
-      model,
+      backend: res.backend,
+      endpoint: res.endpoint,
+      model: res.model,
+      adapter: cfg.adapter,
       latencyMs: res.latencyMs,
       allow: res.parsed.allow,
+      hazardTags,
       reason: String(res.parsed.reason || "Local VLM decision").slice(0, 140),
     };
   }
   return {
     reachable: res.reachable,
     used: false,
-    model,
+    backend: res.backend,
+    endpoint: res.endpoint,
+    model: res.model,
+    adapter: cfg.adapter,
     latencyMs: res.latencyMs,
     allow: null,
+    hazardTags: [],
     reason: res.error === "Unparseable local VLM JSON" ? "Unparseable local VLM JSON; fell back to deterministic policy" : res.error,
   };
 }
 
-export async function queryLocalOllamaVlmScene({ imageBase64, standingOrder, timeoutMs = 15000, source = "local_vlm" } = {}) {
-  const model = standingOrder?.localVlmModel || "gemma4:e4b-it-qat";
+export const queryLocalOllamaVlmFit = queryLocalVlmFit;
+
+export async function queryLocalVlmScene({ imageBase64, standingOrder, timeoutMs = 15000, source = "local_vlm" } = {}) {
+  const cfg = resolveLocalVlmConfig(standingOrder);
   if (!imageBase64 || typeof imageBase64 !== "string") {
-    return { reachable: false, used: false, model, latencyMs: 0, handPresent: false, objects: [], summary: "", reason: "No live camera frame available" };
+    return {
+      reachable: false,
+      used: false,
+      backend: cfg.backend,
+      endpoint: cfg.endpoint,
+      model: cfg.model,
+      adapter: cfg.adapter,
+      latencyMs: 0,
+      handPresent: false,
+      objects: [],
+      summary: "",
+      reason: "No live camera frame available",
+    };
   }
   const cleanB64 = imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, "").trim();
   const boxDims = standingOrder?.targetContainer?.interiorMm || [120, 80, 60];
@@ -363,17 +619,31 @@ export async function queryLocalOllamaVlmScene({ imageBase64, standingOrder, tim
     '{"hand_present":false,"summary":"short scene summary","objects":[{"label":"red_lego_brick","role":"object","size_mm":[16,32,10],"x":0.5,"y":0.5,"fits_box":true,"reason":"small brick"}]}',
     'Rules: role must be "object", "target" (for boxes/bins), or "intrusion" (human hand/person). x and y are normalized 0..1 image coordinates (x right, y down). Only list real tabletop items, not the robot arm itself.',
   ].join("\n");
-  const res = await callLocalOllamaJson({ model, prompt, images: [cleanB64], temperature: 0.1, numPredict: 360, timeoutMs, think: false });
+  const res = await callLocalVlmJson({
+    backend: cfg.backend,
+    endpoint: cfg.endpoint,
+    model: cfg.model,
+    adapter: cfg.adapter,
+    prompt,
+    images: [cleanB64],
+    temperature: 0.1,
+    numPredict: 360,
+    timeoutMs,
+    think: false,
+  });
   if (!res.parsed || typeof res.parsed !== "object") {
     return {
       reachable: res.reachable,
       used: false,
-      model,
+      backend: res.backend,
+      endpoint: res.endpoint,
+      model: res.model,
+      adapter: cfg.adapter,
       latencyMs: res.latencyMs,
       handPresent: false,
       objects: [],
       summary: "",
-      reason: res.error || "Local Ollama vision unavailable",
+      reason: res.error || `Local ${cfg.backend} vision unavailable`,
     };
   }
   const objs = (Array.isArray(res.parsed.objects) ? res.parsed.objects : [])
@@ -395,14 +665,19 @@ export async function queryLocalOllamaVlmScene({ imageBase64, standingOrder, tim
   return {
     reachable: true,
     used: true,
-    model,
+    backend: res.backend,
+    endpoint: res.endpoint,
+    model: res.model,
+    adapter: cfg.adapter,
     latencyMs: res.latencyMs,
     handPresent: Boolean(res.parsed.hand_present),
     objects: objs,
     summary: String(res.parsed.summary || "").slice(0, 180),
-    reason: `Local VLM ${model} (${res.latencyMs}ms): ${objs.length} object(s)`,
+    reason: `Local VLM [${res.backend}] ${res.model} (${res.latencyMs}ms): ${objs.length} object(s)`,
   };
 }
+
+export const queryLocalOllamaVlmScene = queryLocalVlmScene;
 
 export function distancePointToSegment3D(p, a, b) {
   const vx = b[0] - a[0], vy = b[1] - a[1], vz = b[2] - a[2];
@@ -611,15 +886,39 @@ export async function runWatchSpaceTick({
   const iphoneLive = Boolean(resolvedIphone?.connected);
   const iphoneTag = iphoneLive ? (resolvedIphone.sourceTag || (resolvedIphone.hasLidar ? "[LiDAR]" : "[iPHONE]")) : null;
 
-  let lastVlmStatus = { ...wsState.localVlmStatus, enabled: Boolean(so.useLocalVlm) };
+  const memPack = loadCellMemory(workspaceDir, { autoCreate: false });
+  const memVlmCfg = memPack?.cascade_policy?.t2_local_vlm || null;
+  const effectiveSo = {
+    ...so,
+    localVlmBackend: so.localVlmBackend || memVlmCfg?.backend || "ollama",
+    localVlmEndpoint: so.localVlmEndpoint || memVlmCfg?.endpoint || DEFAULT_T2_ENDPOINTS[so.localVlmBackend || "ollama"],
+    localVlmModel: so.localVlmModel || memVlmCfg?.model || DEFAULT_T2_MODEL,
+    localVlmAdapter: so.localVlmAdapter ?? memVlmCfg?.adapter ?? null,
+    t1ConfidenceThreshold: so.t1ConfidenceThreshold ?? memPack?.cascade_policy?.t1_confidence_threshold ?? 0.82,
+  };
+  const vlmCfg = resolveLocalVlmConfig(effectiveSo);
+  let lastVlmStatus = {
+    ...wsState.localVlmStatus,
+    enabled: Boolean(effectiveSo.useLocalVlm),
+    backend: vlmCfg.backend,
+    endpoint: vlmCfg.endpoint,
+    model: vlmCfg.model,
+    adapter: vlmCfg.adapter,
+  };
   let vlmSceneResult = null;
-  if (so.useLocalVlm && liveFrameBase64) {
+  if (effectiveSo.useLocalVlm && liveFrameBase64) {
     const vlmSource = liveFrameSource === "side" && iphoneLive ? (resolvedIphone.hasLidar ? "iphone_lidar" : "iphone_rgb") : "local_vlm";
-    vlmSceneResult = await queryLocalOllamaVlmScene({ imageBase64: liveFrameBase64, standingOrder: so, source: vlmSource });
+    vlmSceneResult = await queryLocalVlmScene({ imageBase64: liveFrameBase64, standingOrder: effectiveSo, source: vlmSource });
+    if (vlmSceneResult.used) {
+      recordCascadeLatency(workspaceDir, { tier: "T2", latencyMs: vlmSceneResult.latencyMs });
+    }
     lastVlmStatus = {
       enabled: true,
       reachable: vlmSceneResult.reachable,
+      backend: vlmSceneResult.backend,
+      endpoint: vlmSceneResult.endpoint,
       model: vlmSceneResult.model,
+      adapter: vlmSceneResult.adapter,
       lastLatencyMs: vlmSceneResult.latencyMs,
       summary: vlmSceneResult.summary || "",
       objectCount: vlmSceneResult.objects.length,
@@ -768,15 +1067,28 @@ export async function runWatchSpaceTick({
   const swHold = Boolean(cellState?.estop?.softwareHold);
   const trustLevel = cellState?.trust?.level || "L0_OBSERVE";
   const charterSigned = cellState?.charter?.signed !== false;
+  const servoLoadPct = Number.isFinite(Number(cellState?.servoTelemetry?.maxLoadPct))
+    ? Number(cellState.servoTelemetry.maxLoadPct)
+    : null;
+  const memSummaryBefore = getCellMemorySummary(workspaceDir);
   let handIntrusion = false;
   let handIntrusionDetail = null;
   const decisions = [];
   let bestPlan = null;
+  let lastTickTier = null;
+  let lastTickLatencyMs = null;
+  let ratchetedThisTick = 0;
 
   for (const obj of nextTracked) {
+    const objStartNs = process.hrtime.bigint();
+    const objElapsedMs = () => round3(Number(process.hrtime.bigint() - objStartNs) / 1e6);
+
     if (obj.source === "oakd_detect" && (obj.zone === "far" || (obj.medianM !== null && obj.medianM > 0.78))) {
+      const ms = objElapsedMs();
       decisions.push(makeDecision(obj, nowIso, {
         verdict: "SKIP_OUT_OF_BENCH_ZONE",
+        tierUsed: "T0_GATE",
+        latencyMs: ms,
         reason: `Outside bench zone (zone=${obj.zone}${obj.medianM ? `, depth=${obj.medianM}m` : ""}); ignored.`,
       }));
       continue;
@@ -785,69 +1097,253 @@ export async function runWatchSpaceTick({
     if (obj.source === "oakd_detect" && armLinks3D) {
       const occ = checkSelfArmOcclusion(obj.xyz_m, armLinks3D, 0.055);
       if (occ.occluded) {
+        const ms = objElapsedMs();
         decisions.push(makeDecision(obj, nowIso, {
           verdict: "SKIP_SELF_ARM_OCCLUSION",
+          tierUsed: "T0_GATE",
+          latencyMs: ms,
           reason: `Overlaps robot's own ${occ.nearestLink} link (${occ.minDistMm} mm); filtered as self-occlusion.`,
         }));
         continue;
       }
     }
 
+    // Tier 0: Deterministic semantic policy & human hand intrusion check (monotonic: NEVER overridden)
     const sem = evaluateSemanticPolicy(obj, so);
     if (sem.intrusion) {
       handIntrusion = true;
       handIntrusionDetail = sem.reason;
-      decisions.push(makeDecision(obj, nowIso, { verdict: "HOLD_HAND_INTRUSION", actionTier: "BLOCKED", reason: sem.reason }));
+      const ms = objElapsedMs();
+      recordCascadeLatency(workspaceDir, { tier: "T0", latencyMs: ms });
+      lastTickTier = "T0_GATE";
+      lastTickLatencyMs = ms;
+      decisions.push(makeDecision(obj, nowIso, {
+        verdict: "HOLD_HAND_INTRUSION",
+        actionTier: "BLOCKED",
+        tierUsed: "T0_GATE",
+        latencyMs: ms,
+        reason: sem.reason,
+      }));
       continue;
     }
     if (obj.alreadyInBox) {
-      decisions.push(makeDecision(obj, nowIso, { verdict: "SKIP_ALREADY_IN_BOX", reason: `Already inside '${so.targetContainer.label}'.` }));
+      const ms = objElapsedMs();
+      decisions.push(makeDecision(obj, nowIso, {
+        verdict: "SKIP_ALREADY_IN_BOX",
+        tierUsed: "T0_GATE",
+        latencyMs: ms,
+        reason: `Already inside '${so.targetContainer.label}'.`,
+      }));
       continue;
     }
     if (!sem.allowed) {
-      decisions.push(makeDecision(obj, nowIso, { verdict: sem.code, reason: sem.reason }));
+      const ms = objElapsedMs();
+      recordCascadeLatency(workspaceDir, { tier: "T0", latencyMs: ms });
+      lastTickTier = "T0_GATE";
+      lastTickLatencyMs = ms;
+      decisions.push(makeDecision(obj, nowIso, {
+        verdict: sem.code,
+        tierUsed: "T0_GATE",
+        latencyMs: ms,
+        reason: sem.reason,
+      }));
       continue;
     }
 
     const fit = evaluateGeometricFit(obj.sizeMm, so.targetContainer.interiorMm, so.gripperMaxWidthMm, so.targetContainer.clearanceMarginMm);
     if (!fit.fits) {
-      decisions.push(makeDecision(obj, nowIso, { verdict: fit.code, reason: fit.reason, fit }));
+      const ms = objElapsedMs();
+      recordCascadeLatency(workspaceDir, { tier: "T0", latencyMs: ms });
+      lastTickTier = "T0_GATE";
+      lastTickLatencyMs = ms;
+      decisions.push(makeDecision(obj, nowIso, {
+        verdict: fit.code,
+        tierUsed: "T0_GATE",
+        latencyMs: ms,
+        reason: fit.reason,
+        fit,
+      }));
       continue;
     }
     if (obj.settledS < so.settleTimeS) {
+      const ms = objElapsedMs();
       decisions.push(makeDecision(obj, nowIso, {
         verdict: "WAIT_SETTLING",
         actionTier: "WAIT",
+        tierUsed: "T0_GATE",
+        latencyMs: ms,
         reason: `Fits container (${fit.reason}); waiting for object to settle (${obj.settledS}s / ${so.settleTimeS}s).`,
         fit,
       }));
       continue;
     }
 
+    // Tier 1: Signed Cell Swap Memory recall (<10ms hit skips T2 local VLM!)
+    let tierUsed = "T0_GATE";
+    let cascadeLatencyMs = objElapsedMs();
+    let cascadeConfidence = null;
+    let graspPrior = null;
+    let matchedMemoryEntry = null;
+    let memoryEscalateL1 = false;
+    let t3EscalationHint = null;
+    let shouldAutoRatchetAllow = false;
+    let ratchetSourceTier = null;
+    let ratchetNote = "";
     let vlmNote = null;
-    if (so.useLocalVlm && !vlmSceneResult?.used) {
-      const vlm = await queryLocalOllamaVlmFit(obj, so);
-      lastVlmStatus = { enabled: true, reachable: vlm.reachable, model: vlm.model, lastLatencyMs: vlm.latencyMs, note: vlm.reason };
-      if (vlm.used && vlm.allow === false) {
-        decisions.push(makeDecision(obj, nowIso, {
-          verdict: "SKIP_LOCAL_VLM_REJECTED",
-          reason: `Local VLM (${vlm.model}, ${vlm.latencyMs}ms): ${vlm.reason}`,
-          fit,
-        }));
-        continue;
+
+    const memoryEnabled = effectiveSo.useCellMemory !== false && Boolean(memPack);
+    if (memoryEnabled) {
+      const t1 = recallEntry(
+        workspaceDir,
+        {
+          label: obj.label,
+          role: obj.role,
+          sizeMm: obj.sizeMm,
+          xyz_m: obj.xyz_m,
+          note: obj.note,
+          servoLoadPct,
+        },
+        { threshold: effectiveSo.t1ConfidenceThreshold, recordStats: true },
+      );
+      if (t1.hit && t1.matchedEntry) {
+        tierUsed = "T1_MEMORY";
+        cascadeLatencyMs = t1.latencyMs;
+        cascadeConfidence = t1.confidence;
+        graspPrior = t1.graspPrior || null;
+        matchedMemoryEntry = t1.matchedEntry;
+        lastTickTier = "T1_MEMORY";
+        lastTickLatencyMs = t1.latencyMs;
+
+        if (t1.policy === "veto_hazard") {
+          decisions.push(makeDecision(obj, nowIso, {
+            verdict: "SKIP_MEMORY_HAZARD_VETO",
+            actionTier: "BLOCKED",
+            tierUsed: "T1_MEMORY",
+            latencyMs: t1.latencyMs,
+            cascadeConfidence: t1.confidence,
+            memoryEntryId: t1.matchedEntry.id,
+            hazardTags: t1.hazardTags,
+            reason: `T1 Swap Memory hazard veto (${t1.latencyMs}ms, conf ${Math.round(t1.confidence * 100)}%): '${t1.matchedEntry.label}' [${(t1.hazardTags || []).join(", ") || "hazard"}].`,
+            fit,
+          }));
+          continue;
+        }
+        if (t1.policy === "escalate_l1") memoryEscalateL1 = true;
+        vlmNote = `T1 Swap Memory hit (${t1.latencyMs}ms, conf ${Math.round(t1.confidence * 100)}%, pack ${t1.packId}; T2 VLM skipped)`;
       }
-      if (vlm.used) vlmNote = `Local VLM (${vlm.model}, ${vlm.latencyMs}ms): ${vlm.reason}`;
-    } else if (vlmSceneResult?.used && obj.note) {
-      vlmNote = `Local VLM (${vlmSceneResult.model}, ${vlmSceneResult.latencyMs}ms): ${obj.note}`;
     }
 
+    // Tier 2: Opt-in loopback local VLM (ollama | vllm | llama_cpp) - ONLY called on T1 miss
+    if (tierUsed !== "T1_MEMORY") {
+      if (effectiveSo.useLocalVlm && !vlmSceneResult?.used) {
+        const vlm = await queryLocalVlmFit(obj, effectiveSo);
+        lastVlmStatus = {
+          enabled: true,
+          reachable: vlm.reachable,
+          backend: vlm.backend,
+          endpoint: vlm.endpoint,
+          model: vlm.model,
+          adapter: vlm.adapter,
+          lastLatencyMs: vlm.latencyMs,
+          note: vlm.reason,
+        };
+        if (vlm.used) {
+          tierUsed = "T2_LOCAL_VLM";
+          cascadeLatencyMs = vlm.latencyMs;
+          cascadeConfidence = 0.9;
+          recordCascadeLatency(workspaceDir, { tier: "T2", latencyMs: vlm.latencyMs });
+          lastTickTier = "T2_LOCAL_VLM";
+          lastTickLatencyMs = vlm.latencyMs;
+
+          if (vlm.allow === false) {
+            let ratcheted = false;
+            if (effectiveSo.autoRatchetMemory !== false) {
+              try {
+                rememberEntry(workspaceDir, {
+                  label: obj.label,
+                  role: "hazard",
+                  policy: "veto_hazard",
+                  hazardTags: vlm.hazardTags.length > 0 ? vlm.hazardTags : ["vlm_veto"],
+                  sizeMm: obj.sizeMm,
+                  xyz_m: obj.xyz_m,
+                  note: vlm.reason,
+                  sourceTier: "T2_LOCAL_VLM",
+                  confidence: 0.92,
+                });
+                ratcheted = true;
+                ratchetedThisTick += 1;
+              } catch {
+                // non-fatal
+              }
+            }
+            decisions.push(makeDecision(obj, nowIso, {
+              verdict: "SKIP_LOCAL_VLM_REJECTED",
+              actionTier: "BLOCKED",
+              tierUsed: "T2_LOCAL_VLM",
+              latencyMs: vlm.latencyMs,
+              ratcheted,
+              reason: `T2 Local VLM [${vlm.backend}] (${vlm.model}, ${vlm.latencyMs}ms): ${vlm.reason}${ratcheted ? " (ratcheted into T1 memory)" : ""}`,
+              fit,
+            }));
+            continue;
+          }
+          vlmNote = `T2 Local VLM [${vlm.backend}] (${vlm.model}${vlm.adapter ? ` + ${vlm.adapter}` : ""}, ${vlm.latencyMs}ms): ${vlm.reason}`;
+          shouldAutoRatchetAllow = effectiveSo.autoRatchetMemory !== false;
+          ratchetSourceTier = "T2_LOCAL_VLM";
+          ratchetNote = vlm.reason;
+        }
+      } else if (vlmSceneResult?.used) {
+        tierUsed = "T2_LOCAL_VLM";
+        cascadeLatencyMs = vlmSceneResult.latencyMs;
+        cascadeConfidence = 0.88;
+        lastTickTier = "T2_LOCAL_VLM";
+        lastTickLatencyMs = vlmSceneResult.latencyMs;
+        vlmNote = `T2 Local VLM [${vlmSceneResult.backend}] (${vlmSceneResult.model}, ${vlmSceneResult.latencyMs}ms): ${obj.note || "scene detection"}`;
+        shouldAutoRatchetAllow = effectiveSo.autoRatchetMemory !== false;
+        ratchetSourceTier = "T2_LOCAL_VLM";
+        ratchetNote = obj.note || "Verified T2 scene detection";
+      }
+
+      // Tier 3: Frontier escalation hint when neither T1 nor T2 resolved the novel object
+      if (tierUsed === "T0_GATE") {
+        if (obj.source === "frontier" || obj.source === "t3_frontier") {
+          tierUsed = "T3_FRONTIER";
+          cascadeLatencyMs = objElapsedMs();
+          cascadeConfidence = obj.confidence ?? 0.95;
+          recordCascadeLatency(workspaceDir, { tier: "T3", latencyMs: cascadeLatencyMs });
+          lastTickTier = "T3_FRONTIER";
+          lastTickLatencyMs = cascadeLatencyMs;
+          shouldAutoRatchetAllow = effectiveSo.autoRatchetMemory !== false;
+          ratchetSourceTier = "T3_FRONTIER";
+          ratchetNote = obj.note || "Verified T3 frontier detection";
+        } else {
+          cascadeLatencyMs = objElapsedMs();
+          recordCascadeLatency(workspaceDir, { tier: "T0", latencyMs: cascadeLatencyMs });
+          lastTickTier = "T0_GATE";
+          lastTickLatencyMs = cascadeLatencyMs;
+          if (effectiveSo.t3EscalationEnabled !== false && !matchedMemoryEntry) {
+            t3EscalationHint = `Novel object '${obj.label}' not in T1 Swap Memory; inspect once with T2/T3 and ratchet via cell_memory(action="remember") for <10ms future hits.`;
+          }
+        }
+      }
+    }
+
+    // Tier 0 deterministic swept-path gate ALWAYS validates every step (memory/adapters NEVER widen bounds)
     const wsMinZ = Number(workspace.min_m?.[2] ?? 0);
     const wsMaxZ = Number(workspace.max_m?.[2] ?? 0.25);
     const hoverZ = round4(clamp(Math.max(obj.xyz_m[2], containerXyz[2]) + 0.08, wsMinZ + 0.06, wsMaxZ - 0.03));
     const placeZ = round4(clamp(containerXyz[2] + 0.02, wsMinZ + 0.05, hoverZ));
+    const graspGripperPct = Number.isFinite(Number(graspPrior?.gripper_pct)) ? clamp(Number(graspPrior.gripper_pct), 0, 100) : undefined;
     const steps = [
       { label: `Hover over ${obj.label}`, target_m: [obj.xyz_m[0], obj.xyz_m[1], hoverZ], velocity_mps: so.maxVelocityMps, force_n: so.maxForceN, gripper_open: true },
-      { label: `Grasp ${obj.label}`, target_m: [obj.xyz_m[0], obj.xyz_m[1], obj.xyz_m[2]], velocity_mps: round4(so.maxVelocityMps * 0.65), force_n: so.maxForceN, gripper_close: true },
+      {
+        label: `Grasp ${obj.label}`,
+        target_m: [obj.xyz_m[0], obj.xyz_m[1], obj.xyz_m[2]],
+        velocity_mps: round4(so.maxVelocityMps * 0.65),
+        force_n: so.maxForceN,
+        gripper_close: true,
+        ...(graspGripperPct !== undefined ? { gripper_pct: graspGripperPct } : {}),
+      },
       { label: `Lift ${obj.label}`, target_m: [obj.xyz_m[0], obj.xyz_m[1], hoverZ], velocity_mps: so.maxVelocityMps, force_n: so.maxForceN },
       { label: `Place in ${so.targetContainer.label}`, target_m: [containerXyz[0], containerXyz[1], placeZ], velocity_mps: so.maxVelocityMps, force_n: so.maxForceN, gripper_open: true },
     ];
@@ -865,6 +1361,38 @@ export async function runWatchSpaceTick({
       presetId,
     });
 
+    // Auto-ratchet verified T2/T3 gate-approved detection into T1 Cell Swap Memory
+    let ratcheted = false;
+    if (evalRes.approved && shouldAutoRatchetAllow) {
+      try {
+        rememberEntry(workspaceDir, {
+          label: obj.label,
+          role: obj.role || "object",
+          policy: "allow",
+          sizeMm: obj.sizeMm,
+          xyz_m: obj.xyz_m,
+          note: ratchetNote || `Auto-ratcheted from ${ratchetSourceTier}`,
+          sourceTier: ratchetSourceTier || tierUsed,
+          confidence: cascadeConfidence ?? 0.9,
+          receiptSha256: evalRes.planHash,
+          graspPrior: {
+            dx_m: 0,
+            dy_m: 0,
+            dz_m: 0,
+            yaw_deg: 0,
+            gripper_pct: graspGripperPct ?? 35,
+            expected_load_pct: servoLoadPct,
+            success_count: 1,
+            failure_count: 0,
+          },
+        });
+        ratcheted = true;
+        ratchetedThisTick += 1;
+      } catch {
+        // non-fatal
+      }
+    }
+
     const leaseExpired = Boolean(so.leaseExpiresAt && Date.parse(so.leaseExpiresAt) < nowMs);
     let verdict = "SHADOW_WOULD_ACT";
     let actionTier = "L0_SHADOW";
@@ -874,17 +1402,32 @@ export async function runWatchSpaceTick({
     } else if (!evalRes.approved) {
       verdict = "GATE_DENY";
       actionTier = "BLOCKED";
-    } else if (wsState.mode === "autonomous_l3" && trustLevel === "L3_AUTONOMOUS" && !leaseExpired) {
+    } else if (wsState.mode === "autonomous_l3" && trustLevel === "L3_AUTONOMOUS" && !leaseExpired && !memoryEscalateL1) {
       verdict = "AUTONOMOUS_ELIGIBLE";
       actionTier = "L3_STANDING_ORDER";
-    } else if (wsState.mode === "assist_l1" && trustLevel !== "L0_OBSERVE") {
+    } else if ((wsState.mode === "assist_l1" || memoryEscalateL1) && trustLevel !== "L0_OBSERVE") {
       verdict = "PROPOSE_READY";
       actionTier = "L1_ASSIST";
     }
 
     const detail = evalRes.approved
-      ? `${fit.reason} Swept gate PASS (+${round1(evalRes.minMarginMm)} mm, ${steps.length} steps)${vlmNote ? `. ${vlmNote}` : ""}.`
+      ? `${fit.reason} Swept gate PASS (+${round1(evalRes.minMarginMm)} mm, ${steps.length} steps)${vlmNote ? `. ${vlmNote}` : ""}${ratcheted ? " [ratcheted->T1]" : ""}.`
       : `${fit.reason} Gate DENY (${(evalRes.denyCodes || []).join(", ") || evalRes.reason}).`;
+
+    const curMemAfter = ratcheted ? getCellMemorySummary(workspaceDir) : memSummaryBefore;
+    const cascadeProvenance = {
+      tierUsed,
+      latencyMs: cascadeLatencyMs,
+      confidence: cascadeConfidence,
+      packId: curMemAfter.activePackId,
+      packSha256: curMemAfter.activePackSha256,
+      adapterId: curMemAfter.activeAdapterId || vlmCfg.adapter || null,
+      adapterSha256: curMemAfter.activeAdapterSha256 || null,
+      backend: tierUsed === "T2_LOCAL_VLM" ? vlmCfg.backend : null,
+      model: tierUsed === "T2_LOCAL_VLM" ? vlmCfg.model : null,
+      matchedLabel: matchedMemoryEntry?.label || obj.label,
+      gatedBy: "graft-core Envelope 0.2 (0 PL/SIL)",
+    };
 
     decisions.push(
       makeDecision(obj, nowIso, {
@@ -892,6 +1435,14 @@ export async function runWatchSpaceTick({
         containerXyz_m: containerXyz,
         verdict,
         actionTier,
+        tierUsed,
+        latencyMs: cascadeLatencyMs,
+        cascadeConfidence,
+        memoryEntryId: matchedMemoryEntry?.id || null,
+        graspPrior,
+        ratcheted,
+        t3EscalationHint,
+        cascadeProvenance,
         reason: detail,
         fit,
         gateApproved: evalRes.approved,
@@ -911,6 +1462,7 @@ export async function runWatchSpaceTick({
         minMarginMm: round1(evalRes.minMarginMm),
         steps,
         goal: evalRes.goal,
+        cascadeProvenance,
       };
     }
   }
@@ -951,11 +1503,41 @@ export async function runWatchSpaceTick({
         label: d.label,
         sourceTag: d.sourceTag || iphoneTag || null,
         verdict: d.verdict,
+        tierUsed: d.tierUsed || null,
+        latencyMs: d.latencyMs ?? null,
         reason: d.reason,
         planHash: d.planHash ? d.planHash.slice(0, 12) : null,
       });
     }
   }
+
+  const finalMemSummary = getCellMemorySummary(workspaceDir);
+  const finalStats = readCascadeStats(workspaceDir);
+  const tierCounts = {
+    T0_GATE: finalStats.counts.T0,
+    T1_MEMORY: finalStats.counts.T1,
+    T2_LOCAL_VLM: finalStats.counts.T2,
+    T3_FRONTIER: finalStats.counts.T3,
+  };
+  const resolvedLastTier = lastTickTier || finalStats.last_tier || wsState.lastTierUsed || null;
+  const resolvedLastLatencyMs = lastTickLatencyMs ?? finalMemSummary.lastLatencyMs ?? wsState.lastLatencyMs ?? null;
+  const totalRatcheted = (Number(wsState.cascade?.ratchetedCount) || 0) + ratchetedThisTick;
+  const cascadeTelemetry = {
+    tierCounts,
+    lastTierUsed: resolvedLastTier,
+    lastLatencyMs: resolvedLastLatencyMs,
+    t1HitRatePct: finalStats.t1_hit_rate_pct,
+    activePackId: finalMemSummary.activePackId,
+    activePackSha256: finalMemSummary.activePackSha256,
+    activeAdapterId: finalMemSummary.activeAdapterId || vlmCfg.adapter || null,
+    activeAdapterSha256: finalMemSummary.activeAdapterSha256 || null,
+    t2Backend: vlmCfg.backend,
+    t2Endpoint: vlmCfg.endpoint,
+    t2Model: vlmCfg.model,
+    t2Adapter: vlmCfg.adapter,
+    autoRatchetMemory: effectiveSo.autoRatchetMemory !== false,
+    ratchetedCount: totalRatcheted,
+  };
 
   return saveWatchSpaceState(workspaceDir, {
     ...wsState,
@@ -972,6 +1554,15 @@ export async function runWatchSpaceTick({
     decisionLog: nextLog.slice(0, 24),
     lastPlan: bestPlan,
     localVlmStatus: lastVlmStatus,
+    tierCounts,
+    lastTierUsed: resolvedLastTier,
+    lastLatencyMs: resolvedLastLatencyMs,
+    t1HitRatePct: finalStats.t1_hit_rate_pct,
+    activePackId: finalMemSummary.activePackId,
+    activePackSha256: finalMemSummary.activePackSha256,
+    activeAdapterId: cascadeTelemetry.activeAdapterId,
+    activeAdapterSha256: cascadeTelemetry.activeAdapterSha256,
+    cascade: cascadeTelemetry,
     safetyNotice: SAFETY_NOTICE,
   });
 }

@@ -19,6 +19,7 @@ Start a live bench monitoring and signed recording session (`bench-record.json`)
    - Local signed recording: `robot-gate bench --open` (fallback: `uvx --from "robot-gate>=0.5.3" robot-gate bench --open`).
    - Trusted-LAN phone oversight (only when requested): `agy remote-control start --name "robot"`, then `robot-gate bench --open --lan` (or `uvx --from "robot-gate>=0.5.3" robot-gate bench --open --lan`).
    - Optional iPhone Pro LiDAR side bridge: `node scripts/lidar-sensor-bridge.mjs --host 0.0.0.0 --port 8788 --https-port 8789`.
-4. **Evidence & Safety Boundary:**
+4. **Evidence, Sleep-Time Consolidation Export & Safety Boundary:**
    - Verify receipts in `open_workbench(tab="receipts")` (`.robot-gate/gate_receipt.json`, SHA-256 `.robot-gate/audit_log.jsonl`) and keep `software_hold` ready.
-   - Keep chat to 2-4 plain-English lines and remind the operator that cameras, LiDAR, servo loads, and LAN viewing provide **0 PL/SIL** credit and never replace physical line-of-sight presence or a hardwired **ISO 13850 E-stop**.
+   - To consolidate signed `bench-record.json`, `.robot-gate/audit_log.jsonl`, and `.robot-gate/memory/*.graftmem.json` sessions into updated T1 `<5 MB` Micro-Heads or T2 VLM LoRA adapters offline/on Colab, run `cell_memory(action="export_dataset")` (or `robot-gate memory export-dataset`) and `./trainer/colab_consolidate.sh --gpu G4 --mode all --model gemma-4-e2b --workspace . --dry-run` (see `cell-memory` skill and [docs/CELL_MEMORY_AND_MODELS.md](../../docs/CELL_MEMORY_AND_MODELS.md)).
+   - Keep chat to 2-4 plain-English lines and remind the operator that cameras, LiDAR, servo loads, Cell Swap Memory, trained adapters, and LAN viewing provide **0 PL/SIL** credit, never widen signed `ROBOT.md` bounds or override `DENY`, and never replace physical line-of-sight presence or a hardwired **ISO 13850 E-stop**.

@@ -23,11 +23,16 @@
 //! A passing check says the record is intact and was signed by the key. It says nothing about
 //! whether a robot cell is safe.
 
+pub mod cell_memory;
 pub mod compliance_pack;
 pub mod pld_bundle;
 pub mod pq;
 pub mod wasm;
 
+pub use cell_memory::{
+    cell_memory_pack_hash, cell_memory_signed_bytes, verify_cell_memory, CellMemoryOptions,
+    CheckedAdapter, CheckedCellMemory, CELL_MEMORY_SCHEMA, CELL_MEMORY_STATEMENT,
+};
 pub use compliance_pack::{
     validate_hardware_safety_boundary, validate_sbom_json, verify_compliance_pack,
     CheckedCompliancePack, CompliancePackFileInfo, CompliancePackInput, CompliancePackOptions,

@@ -363,7 +363,7 @@ def test_builtin_mcp_server_exposes_wedge_a_upmarket_tools(
     by_id = {r["id"]: r for r in (json.loads(ln) for ln in out.getvalue().splitlines() if ln.strip())}
 
     tool_names = [t["name"] for t in by_id[1]["result"]["tools"]]
-    assert len(tool_names) == 23
+    assert len(tool_names) == 29
     for expected in (
         "robot_scaffold_cell",
         "compliance_pack",

@@ -1,8 +1,8 @@
 # Graft Robotics for Claude Code & Claude Desktop (Anthropic)
 
-Connect Anthropic Claude Code or Claude Desktop to the Graft Robotics Workbench MCP Apps server (`scripts/workbench-mcp.mjs`, **14 model + 19 app-only = 33 MCP tools**) for 2D/3D swept-path pre-flight collision checks, Watch Space standing orders, active iPhone Pro LiDAR sensing, `ROBOT.md` cells signed with ML-DSA-65 and Ed25519, and offline compliance tooling.
+Connect Anthropic Claude Code or Claude Desktop to the Graft Robotics Workbench MCP Apps server (`scripts/workbench-mcp.mjs`, **15 model + 21 app-only = 36 MCP tools**) for 2D/3D swept-path pre-flight collision checks, the 4-tier Latency & Memory Cascade (signed `.graftmem.json` Cell Swap Memory + SHA-256 pinned adjustable weights), Watch Space standing orders, active iPhone Pro LiDAR sensing, `ROBOT.md` cells signed with ML-DSA-65 and Ed25519, and offline compliance tooling.
 
-> **Safety Boundary (`0 PL/SIL`):** Every session and newly scaffolded cell starts in read-only **`L0_OBSERVE`** mode (motors locked). All software checks, hooks, signatures, LiDAR depth, servo load sensing, and `software_hold` carry **0 PL/SIL** functional-safety credit and never replace a dedicated hardware safety controller, physical guarding, or a hardwired **ISO 13850** Emergency Stop (E-stop) within reach.
+> **Safety Boundary (`0 PL/SIL`):** Every session and newly scaffolded cell starts in read-only **`L0_OBSERVE`** mode (motors locked). All software checks, hooks, signatures, Cell Swap Memory packs, Micro-Heads, Local VLMs/LoRA adapters, LiDAR depth, servo load sensing, and `software_hold` carry **0 PL/SIL** functional-safety credit, never widen `ROBOT.md` / Envelope 0.2 bounds or override deterministic `DENY`, and never replace a dedicated hardware safety controller, physical guarding, or a hardwired **ISO 13850** Emergency Stop (E-stop) within reach.
 
 ## Prerequisites
 
@@ -11,7 +11,7 @@ Connect Anthropic Claude Code or Claude Desktop to the Graft Robotics Workbench 
 
 ## 1. Claude Code Plugin (Recommended)
 
-Registers the `graft-robotics` MCP Apps server (`.mcp.json`), SessionStart/PreToolUse safety hooks (`hooks/claude-hooks.json`), **6 robotics skills** (`skills/`), read-only `cell-auditor` agent (`agents/`), and **6 slash commands** (`commands/`):
+Registers the `graft-robotics` MCP Apps server (`.mcp.json`), SessionStart/PreToolUse safety hooks (`hooks/claude-hooks.json`), **7 robotics skills** (`skills/`), read-only `cell-auditor` agent (`agents/`), and **7 slash commands** (`commands/`):
 
 ```text
 /plugin marketplace add craigm26/robot-gate
@@ -29,6 +29,7 @@ Local clone alternative: `claude --plugin-dir /path/to/robot-gate`.
 | `/graft-robotics:preflight` | Run a zero-IK 5-stage swept-path and joint-stop preview (`propose_motion`) |
 | `/graft-robotics:diagnose` | Strictly read-only `L0_OBSERVE` hardware, camera/LiDAR, servo load, signature, and fault check |
 | `/graft-robotics:compliance` | Run ISO 10218:2025, Annex M 29-region contact, SPOC, CRA, and EU 2023/1230 checks/exports |
+| `/graft-robotics:memory` | Inspect/swap signed `.graftmem.json` Cell Memory packs, pin LoRA/ONNX adapters, configure T2 loopback VLM, or export Colab consolidation datasets |
 | `/graft-robotics:hold` | Immediately engage software HOLD (`0 PL/SIL`; not an **ISO 13850** E-stop) |
 
 ## 2. Claude Code CLI (`claude mcp add`)
@@ -43,7 +44,7 @@ claude mcp add graft-robotics \
   -- node /path/to/robot-gate/scripts/workbench-mcp.mjs
 ```
 
-Optional headless Python CLI MCP server (`robot_scaffold_cell`, `robot_dry_run_plan`, `robot_execute_plan`):
+Optional headless Python CLI MCP server (**29 tools**, including `robot_scaffold_cell`, `robot_dry_run_plan`, `robot_execute_plan`, and `cell_memory_*`):
 
 ```bash
 claude mcp add robot-gate -- uvx --from "robot-gate>=0.5.3" robot-gate mcp --dir .
@@ -91,9 +92,9 @@ Serves 3 strict-CSP interactive HTML apps (`text/html;profile=mcp-app`, zero ext
 
 | MCP App URI | Triggered By | Purpose |
 | --- | --- | --- |
-| `ui://graft-robotics/workbench.html` | `open_workbench`, `open_charter_viewer` | 3 modes (**Guided** / **Operator** / **Engineer**), **2D Ortho** & **3D World Mesh**, Watch Space (`watch_space`), iPhone Pro LiDAR Side Cam PiP + 2-point gap measure, STS3215 servo load / contact-resistance strip (`0 PL/SIL`), Bounds Tighten/Widen auto-re-sign editor, signed Charter, Receipts, Bench cameras/chat/marks |
-| `ui://graft-robotics/motion-approval.html` | `propose_motion` | Inline 5-stage swept-path Motion Approval card with multi-link posture transition, clearance (mm), colliding link, `planHash`, and `L0_OBSERVE` / armed badges |
-| `ui://graft-robotics/cell-scaffolder.html` | `scaffold_robot_cell` | Interactive preset selector across 28 robot embodiments with optional `mountHeightMm` and one-click signing (ML-DSA-65 + Ed25519) |
+| `ui://graft-robotics/workbench.html` | `open_workbench`, `open_charter_viewer` | 3 modes (**Guided** / **Operator** / **Engineer**), **2D Ortho** & **3D World Mesh**, **Memory & Weights (Latency Cascade)** drawer (`.graftmem.json` swap packs, `pqc-hybrid-v1` badges, SHA-256 pinned LoRA/ONNX adapters, Ollama/vLLM/llama.cpp switcher, Colab G4/H100 export), Watch Space (`watch_space`), iPhone Pro LiDAR Side Cam PiP + 2-point gap measure, STS3215 servo load strip (`0 PL/SIL`), Bounds Tighten/Widen auto-re-sign editor, signed Charter, Receipts, Bench cameras/chat/marks |
+| `ui://graft-robotics/motion-approval.html` | `propose_motion` | Inline 5-stage swept-path Motion Approval card with multi-link posture transition, cascade provenance pill (`T1 Swap Memory` / `T2 Local VLM + LoRA` / `T3 Frontier`, short pack/adapter SHA-256, `Gated by graft-core Envelope 0.2 · 0 PL/SIL`), clearance (mm), colliding link, `planHash`, and `L0_OBSERVE` / armed badges |
+| `ui://graft-robotics/cell-scaffolder.html` | `scaffold_robot_cell` | Interactive preset selector across 28 robot embodiments with optional `mountHeightMm`, strictly opt-in Layer 2 checkboxes for Cell Swap Memory (T1) and Local VLM / Adapter (T2), and one-click signing (ML-DSA-65 + Ed25519) |
 
 Starter prompts (zero hardware required, read-only `L0_OBSERVE`):
 1. `Open the Graft Robotics Workbench and scan for connected arms, cameras, or iPhone LiDAR.`
@@ -116,4 +117,10 @@ node scripts/lidar-sensor-bridge.mjs --host 0.0.0.0 --port 8788 --https-port 878
 
 # Optional LAN bench observation viewer (0 PL/SIL; never replaces physical presence or ISO 13850 E-stop)
 uvx --from "robot-gate>=0.5.3" robot-gate bench --open --lan
+
+# Optional Tier-2 local loopback VLM backends (strictly opt-in, 127.0.0.1 only, 0 PL/SIL):
+#   Ollama (:11434, default gemma4:e2b), vLLM multi-LoRA (:8000), llama.cpp (:8081)
+robot-gate model pull-spec --backend ollama --model gemma4:e2b
 ```
+
+Full 4-tier Latency & Memory Cascade, signed `.graftmem.json` swap packs, and Google Colab CLI sleep-time consolidation guide: [docs/CELL_MEMORY_AND_MODELS.md](CELL_MEMORY_AND_MODELS.md).

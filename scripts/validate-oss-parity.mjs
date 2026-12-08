@@ -63,7 +63,7 @@ const FORBIDDEN_PATTERNS = [
   { label: "Civqo", re: /\bcivqo\b/i },
 ];
 
-const OPT_IN_KEYS = ["robot_md_gateway", "robot_md", "rcan", "rrf", "castor_hal"];
+const OPT_IN_KEYS = ["robot_md_gateway", "robot_md", "rcan", "rrf", "castor_hal", "cell_memory", "local_vlm", "micro_head"];
 
 /* -------------------------------------------------------------------------- */
 /*  Test Runner                                                               */
@@ -105,6 +105,9 @@ function cleanOfflineEnv(extra = {}) {
     "ROBOT_GATE_ENABLE_RRF",
     "ROBOT_GATE_RRF_URL",
     "ROBOT_GATE_ENABLE_HAL",
+    "ROBOT_GATE_ENABLE_CELL_MEMORY",
+    "ROBOT_GATE_ENABLE_LOCAL_VLM",
+    "ROBOT_GATE_ENABLE_MICRO_HEAD",
   ]) {
     delete env[k];
   }
@@ -335,7 +338,7 @@ async function main() {
         assert.equal(jsStack.optIn[key].enabled, false, `JS readOssStackStatus optIn.${key}.enabled must be false`);
       }
 
-      return `kid=${robotVerify.kid || "local"}, ${auditVerify.count} audit entry, all 5 opt-in layers OFF`;
+      return `kid=${robotVerify.kid || "local"}, ${auditVerify.count} audit entry, all ${OPT_IN_KEYS.length} opt-in layers OFF`;
     });
 
     await check("parity", "Python robot-gate verify & verify-audit PASS on JS-scaffolded cell", () => {
@@ -547,7 +550,7 @@ async function main() {
         }
       }
 
-      return "get_cell_status & app_get_state both return core active + 5 optIn OFF";
+      return `get_cell_status & app_get_state both return core active + ${OPT_IN_KEYS.length} optIn OFF`;
     });
 
     await check("plugin", "app_probe_hardware({ includeNetwork: true }) default bootstrapCmd never forces opt-in packages", async () => {
@@ -567,12 +570,17 @@ async function main() {
         "robot-gate[robot-md]",
         "robot-gate[rcan]",
         "robot-gate[hal]",
+        "robot-gate[memory]",
+        "robot-gate[vlm]",
         "robot-gate[stack]",
         "castor-hal",
         "--with-gateway",
         "--with-robot-md",
         "--with-rcan",
         "--with-hal",
+        "--with-cell-memory",
+        "--with-local-vlm",
+        "--with-micro-head",
       ];
 
       for (const host of networkHosts) {

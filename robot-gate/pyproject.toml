@@ -88,6 +88,14 @@ so-arm101 = [
 sim = [
     "mujoco>=4.0",
 ]
+memory = [
+    "numpy>=1.26",
+    "onnxruntime>=1.18",
+]
+vlm = [
+    "httpx>=0.27",
+    "Pillow>=10.0",
+]
 stack = [
     "robot-gate[server,robot-md,rcan]",
 ]

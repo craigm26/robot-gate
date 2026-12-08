@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# Graft Robotics Sleep-Time Consolidation Pipeline via Google Colab CLI (`colab_consolidate.sh`).
+#
+# Usage:
+#   ./trainer/colab_consolidate.sh --gpu L4|A100|H100|G4 --mode vlm-lora|micro-head|smolvla|all [options]
+#
+# Safety & Cost Guardrails:
+#   - `trap cleanup EXIT INT TERM` ALWAYS stops any active Colab runtime via `colab stop`
+#     so compute units never idle-burn after training finishes or fails.
+#   - Hardware Safety Boundary: 0 PL/SIL software training orchestration only. Never replaces
+#     hardware safety controllers or hardwired ISO 13850 emergency stops, and never widens
+#     ROBOT.md or Envelope 0.2 bounds.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+GPU="L4"
+MODE="all"
+MODEL="gemma-4-e2b"
+WORKSPACE="."
+OUT_DIR=""
+SYNC="none"
+HF_REPO=""
+DRIVE_DIR="/content/drive/MyDrive/graft-cell-adapters"
+DRY_RUN=0
+COLAB_SESSION_ID=""
+COLAB_ACTIVE=0
+
+usage() {
+  cat <<'EOF'
+Graft Robotics Google Colab CLI Sleep-Time Consolidation
+
+Options:
+  --gpu L4|A100|H100|G4            Target Colab GPU runtime (G4 = 96 GB Blackwell) [default: L4]
+  --mode vlm-lora|micro-head|smolvla|all   Consolidation mode [default: all]
+  --model gemma-4-e2b|gemma-4-e4b|qwen3.5-2b  Base VLM preset [default: gemma-4-e2b]
+  --workspace <dir>                Robot cell workspace containing .robot-gate/ [default: .]
+  --out-dir <dir>                  Output directory for datasets, adapters, eval gate
+  --sync none|hf|drive             Checkpoint sync target [default: none]
+  --hf-repo <org/repo>             Hugging Face Hub repo ID when --sync hf
+  --drive-dir <path>               Google Drive destination when --sync drive
+  --dry-run                        Run local dataset + dry-run trainers + local micro-head + eval gate (0 Colab units)
+  -h, --help                       Show this help
+
+Hardware Safety Boundary: 0 PL/SIL software tooling only. Never replaces ISO 13850 hardwired E-stops.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --gpu) GPU="${2:-}"; shift 2 ;;
+    --mode) MODE="${2:-}"; shift 2 ;;
+    --model) MODEL="${2:-}"; shift 2 ;;
+    --workspace) WORKSPACE="${2:-}"; shift 2 ;;
+    --out-dir) OUT_DIR="${2:-}"; shift 2 ;;
+    --sync) SYNC="${2:-}"; shift 2 ;;
+    --hf-repo) HF_REPO="${2:-}"; shift 2 ;;
+    --drive-dir) DRIVE_DIR="${2:-}"; shift 2 ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+case "$GPU" in
+  L4|A100|H100|G4) ;;
+  *) echo "Invalid --gpu '$GPU' (expected L4|A100|H100|G4)" >&2; exit 2 ;;
+esac
+
+case "$MODE" in
+  vlm-lora|micro-head|smolvla|all) ;;
+  *) echo "Invalid --mode '$MODE' (expected vlm-lora|micro-head|smolvla|all)" >&2; exit 2 ;;
+esac
+
+case "$SYNC" in
+  none|hf|drive) ;;
+  *) echo "Invalid --sync '$SYNC' (expected none|hf|drive)" >&2; exit 2 ;;
+esac
+
+if [[ "$SYNC" == "hf" && -z "$HF_REPO" ]]; then
+  echo "--sync hf requires --hf-repo <org/repo>" >&2
+  exit 2
+fi
+
+TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+if [[ -z "$OUT_DIR" ]]; then
+  OUT_DIR="${WORKSPACE}/.robot-gate/trainer_runs/${TIMESTAMP}"
+fi
+mkdir -p "$OUT_DIR"
+
+colab_cmd() {
+  if command -v colab >/dev/null 2>&1; then
+    colab "$@"
+  elif command -v uv >/dev/null 2>&1; then
+    uv tool run --from google-colab-cli colab "$@"
+  else
+    echo "Neither 'colab' nor 'uv' found on PATH. Install google-colab-cli first." >&2
+    return 127
+  fi
+}
+
+cleanup() {
+  local rc=$?
+  if [[ "$COLAB_ACTIVE" -eq 1 ]]; then
+    echo "[cleanup] Stopping Colab runtime to prevent idle compute burn..."
+    if [[ -n "$COLAB_SESSION_ID" ]]; then
+      colab_cmd stop "$COLAB_SESSION_ID" || true
+    else
+      colab_cmd stop || true
+    fi
+    COLAB_ACTIVE=0
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT INT TERM
+
+echo "=== Graft Robotics Sleep-Time Consolidation ==="
+echo "  gpu=${GPU} mode=${MODE} model=${MODEL} sync=${SYNC} dry_run=${DRY_RUN}"
+echo "  workspace=${WORKSPACE}"
+echo "  out_dir=${OUT_DIR}"
+echo "  notice: 0 PL/SIL software tooling only; never replaces hardwired ISO 13850 E-stops."
+
+# Step 1: Build local offline SFT + Micro-Head datasets from .robot-gate artifacts
+DATASET_DIR="${OUT_DIR}/dataset"
+python3 "${SCRIPT_DIR}/dataset_builder.py" \
+  --workspace "$WORKSPACE" \
+  --out-dir "$DATASET_DIR"
+
+# Step 2: Train T1 Micro-Head locally on CPU (<2s on Pi 5, <50 KB artifact)
+MICRO_DIR="${OUT_DIR}/micro_head"
+if [[ "$MODE" == "micro-head" || "$MODE" == "all" ]]; then
+  python3 "${SCRIPT_DIR}/train_micro_head.py" \
+    --dataset "${DATASET_DIR}/micro_head_dataset.jsonl" \
+    --out-dir "$MICRO_DIR"
+fi
+
+# Step 3: VLM LoRA & optional SmolVLA (dry-run offline vs remote Colab GPU)
+LORA_DIR="${OUT_DIR}/vlm_lora"
+SMOLVLA_DIR="${OUT_DIR}/smolvla"
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "[dry-run] Validating Colab GPU recipes offline (0 compute units consumed)."
+  if [[ "$MODE" == "vlm-lora" || "$MODE" == "all" ]]; then
+    python3 "${SCRIPT_DIR}/train_vlm_lora.py" \
+      --dataset "${DATASET_DIR}/vlm_sft.jsonl" \
+      --out-dir "$LORA_DIR" \
+      --model "$MODEL" \
+      --gpu "$GPU" \
+      --dry-run
+  fi
+  if [[ "$MODE" == "smolvla" || "$MODE" == "all" ]]; then
+    python3 "${SCRIPT_DIR}/train_smolvla_skill.py" \
+      --out-dir "$SMOLVLA_DIR" \
+      --gpu "$GPU" \
+      --dry-run
+  fi
+  echo "[dry-run] Planned Colab CLI invocation (skipped):"
+  echo "  colab new --gpu ${GPU} --name graft-consolidate-${TIMESTAMP}"
+  echo "  colab upload ${DATASET_DIR} /content/graft_dataset"
+  echo "  colab stop  # always enforced by EXIT/INT/TERM trap"
+else
+  echo "[colab] Provisioning Colab runtime (--gpu ${GPU})..."
+  COLAB_SESSION_ID="graft-consolidate-${TIMESTAMP}"
+  colab_cmd new --gpu "$GPU" --name "$COLAB_SESSION_ID"
+  COLAB_ACTIVE=1
+
+  colab_cmd upload "$DATASET_DIR" /content/graft_dataset
+  colab_cmd upload "$SCRIPT_DIR" /content/trainer
+
+  if [[ "$MODE" == "vlm-lora" || "$MODE" == "all" ]]; then
+    colab_cmd run --name "$COLAB_SESSION_ID" \
+      "python3 /content/trainer/train_vlm_lora.py --dataset /content/graft_dataset/vlm_sft.jsonl --out-dir /content/out/vlm_lora --model ${MODEL} --gpu ${GPU}"
+    colab_cmd download /content/out/vlm_lora "$LORA_DIR"
+  fi
+
+  if [[ "$MODE" == "smolvla" || "$MODE" == "all" ]]; then
+    colab_cmd run --name "$COLAB_SESSION_ID" \
+      "python3 /content/trainer/train_smolvla_skill.py --out-dir /content/out/smolvla --gpu ${GPU}"
+    colab_cmd download /content/out/smolvla "$SMOLVLA_DIR"
+  fi
+
+  if [[ "$SYNC" == "hf" ]]; then
+    echo "[sync] Uploading adapters to Hugging Face Hub repo: ${HF_REPO}"
+    if command -v hf >/dev/null 2>&1; then
+      hf upload "$HF_REPO" "$OUT_DIR" "runs/${TIMESTAMP}" --repo-type model
+    else
+      echo "WARNING: 'hf' CLI not found; skipping Hub sync (artifacts saved locally in ${OUT_DIR})." >&2
+    fi
+  elif [[ "$SYNC" == "drive" ]]; then
+    echo "[sync] Syncing checkpoints inside Colab to Google Drive: ${DRIVE_DIR}/${TIMESTAMP}"
+    colab_cmd run --name "$COLAB_SESSION_ID" \
+      "mkdir -p '${DRIVE_DIR}/${TIMESTAMP}' && cp -r /content/out/* '${DRIVE_DIR}/${TIMESTAMP}/'"
+  fi
+fi
+
+# Step 4: Strict offline release evaluation gate
+EVAL_DIR="${OUT_DIR}/eval"
+EVAL_ARGS=(
+  --vlm-dataset "${DATASET_DIR}/vlm_sft.jsonl"
+  --out-dir "$EVAL_DIR"
+)
+if [[ -f "${MICRO_DIR}/graft_micro_head.json" ]]; then
+  EVAL_ARGS+=(
+    --micro-head-weights "${MICRO_DIR}/graft_micro_head.json"
+    --micro-head-dataset "${DATASET_DIR}/micro_head_dataset.jsonl"
+  )
+fi
+python3 "${SCRIPT_DIR}/eval_suite.py" "${EVAL_ARGS[@]}"
+
+echo "=== Consolidation Complete ==="
+echo "  Eval report: ${EVAL_DIR}/eval_report.json"
+echo "  Next: register pinned SHA-256 adapter with 'robot-gate model register' and verify offline with 'graft-verify memory'."

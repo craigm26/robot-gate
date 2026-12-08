@@ -11,6 +11,8 @@
 //!                [--foreseen-pubkey <file>] [--require-approver-keys] [--require-pq] [--json]
 //!   graft-verify pld-bundle <file-or-dir> [--pubkey <file>] [--witness <heads.jsonl>]
 //!                [--require-witness-match] [--require-pq] [--json]
+//!   graft-verify memory <pack.graftmem.json> --pubkey <file> [--adapters-dir <dir>]
+//!                [--require-adapter-files] [--require-pq] [--json]
 //!   graft-verify signer <domain> <rcan-keys.json>
 //!   graft-verify canon <file.json>
 //!
@@ -58,6 +60,12 @@ const USAGE: &str = "graft-verify: check Graft Robotics records offline.
       Verifies a Directive (EU) 2024/2853 redacted evidence bundle: RFC 8785 content
       hashes, unbroken prev_sha256 linkage, structured trade-secret redaction tombstones,
       optional signatures (pqc-hybrid-v1 or Ed25519), and optional witness heads.
+
+  graft-verify memory <pack.graftmem.json> --pubkey <file> [--adapters-dir <dir>]
+               [--require-adapter-files] [--require-pq] [--json]
+      Verifies a signed graft.cell_memory/0.1 swap pack offline: RFC 8785 pack_sha256,
+      pqc-hybrid-v1 (ML-DSA-65 + Ed25519) or legacy Ed25519 signature (no downgrade),
+      private-key exclusion, 0 PL/SIL safety notice, and adapter SHA-256 digests.
 
   graft-verify signer <domain> <rcan-keys.json>
       Checks a website's RCAN key file (RCAN §5.8): each key's domain proof and dates.
@@ -983,6 +991,106 @@ fn cmd_pld_bundle(raw: &[String]) -> Result<(), Fail> {
     Ok(())
 }
 
+fn cmd_memory(raw: &[String]) -> Result<(), Fail> {
+    let a = parse_args_with_flags(
+        raw,
+        &["pubkey", "key", "adapters-dir"],
+        &["require-adapter-files", "require-pq", "json"],
+    )?;
+    let [path_str] = a.pos.as_slice() else { return Err(Fail(2, USAGE.into())) };
+    let json_out = a.has_flag("json");
+    let doc = read_json(path_str)?;
+
+    let mut opts = gv::CellMemoryOptions {
+        require_adapter_files: a.has_flag("require-adapter-files"),
+        require_pq: a.has_flag("require-pq"),
+        ..Default::default()
+    };
+
+    for kpath in a.get_all("pubkey").into_iter().chain(a.get_all("key")) {
+        opts.pubkeys.extend(read_pubkeys_file(kpath)?);
+    }
+
+    for adir in a.get_all("adapters-dir") {
+        opts.adapters_search_dirs.push(std::path::PathBuf::from(adir));
+    }
+    // Also search the pack's own directory, its adapters/ sibling, and workspace ancestors.
+    let pack_path = Path::new(path_str);
+    if let Some(parent) = pack_path.parent() {
+        let p_buf = if parent.as_os_str().is_empty() {
+            std::path::PathBuf::from(".")
+        } else {
+            parent.to_path_buf()
+        };
+        opts.adapters_search_dirs.push(p_buf.join("adapters"));
+        opts.adapters_search_dirs.push(p_buf.clone());
+        if let Some(gp) = p_buf.parent() {
+            opts.adapters_search_dirs.push(gp.join("adapters"));
+            opts.adapters_search_dirs.push(gp.to_path_buf());
+            if let Some(ggp) = gp.parent() {
+                opts.adapters_search_dirs.push(ggp.to_path_buf());
+                if let Some(gggp) = ggp.parent() {
+                    opts.adapters_search_dirs.push(gggp.to_path_buf());
+                }
+            }
+        }
+    }
+
+    let checked = match gv::verify_cell_memory(&doc, &opts) {
+        Ok(c) => c,
+        Err(errs) => {
+            if json_out {
+                let first = errs
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "cell memory verification failed".into());
+                println!(
+                    "{}",
+                    serde_json::json!({"ok": false, "pack_valid": false, "error": first, "errors": errs})
+                );
+                return Err(Fail(1, String::new()));
+            }
+            let msg = errs
+                .iter()
+                .map(|m| format!("FAIL  {m}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Err(Fail(1, msg));
+        }
+    };
+
+    if json_out {
+        println!("{}", gv::wasm::checked_cell_memory_to_json(&checked));
+        return Ok(());
+    }
+
+    ok(format!(
+        "cell memory pack {:?} intact (pack_sha256 {}, {} entr{}, {} adapter{})",
+        checked.pack_id,
+        checked.pack_sha256,
+        checked.entry_count,
+        if checked.entry_count == 1 { "y" } else { "ies" },
+        checked.adapter_count,
+        if checked.adapter_count == 1 { "" } else { "s" }
+    ));
+    ok(format!(
+        "signed by key {}",
+        checked.kid.as_deref().unwrap_or("verified")
+    ));
+    println!("      {}", profile_line(&checked.profile));
+    if let Some(pqk) = &checked.pq_kid {
+        println!("      pq_kid {pqk}");
+    }
+    let files_checked = checked.adapters.iter().filter(|a| a.file_checked).count();
+    if files_checked > 0 {
+        ok(format!("verified {files_checked} adapter file SHA-256 digest(s) on disk"));
+    }
+    for w in &checked.warnings {
+        println!("      warning: {w}");
+    }
+    Ok(())
+}
+
 fn cmd_canon(raw: &[String]) -> Result<(), Fail> {
     let [path] = raw else { return Err(Fail(2, USAGE.into())) };
     let c = gv::canonicalize(&read_json(path)?).map_err(|e| Fail(1, e))?;
@@ -998,6 +1106,7 @@ fn main() -> ExitCode {
         Some("change-chain") => cmd_change_chain(&args[1..]),
         Some("compliance-pack") => cmd_compliance_pack(&args[1..]),
         Some("pld-bundle") => cmd_pld_bundle(&args[1..]),
+        Some("memory") => cmd_memory(&args[1..]),
         Some("signer") => cmd_signer(&args[1..]),
         Some("canon") => cmd_canon(&args[1..]),
         Some("--version" | "-V") => {

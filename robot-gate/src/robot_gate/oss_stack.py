@@ -84,6 +84,33 @@ _OPT_IN_SPECS: tuple[dict[str, Any], ...] = (
         "opt_in_install": 'uv tool install "robot-gate[hal]"',
         "purpose": "Hardware abstraction drivers (Serial, CAN/J1939, ROS 2) for physical actuators",
     },
+    {
+        "key": "cell_memory",
+        "distributions": ("onnxruntime",),
+        "binaries": (),
+        "extra": "memory",
+        "env_flag": "ROBOT_GATE_ENABLE_CELL_MEMORY",
+        "opt_in_install": 'uv tool install "robot-gate[memory]"',
+        "purpose": "Tier-1 signed Cell Swap Memory (.graftmem.json) and optional ONNX vision embedder (0 PL/SIL)",
+    },
+    {
+        "key": "local_vlm",
+        "distributions": ("httpx",),
+        "binaries": ("ollama", "vllm", "llama-server"),
+        "extra": "vlm",
+        "env_flag": "ROBOT_GATE_ENABLE_LOCAL_VLM",
+        "opt_in_install": 'uv tool install "robot-gate[vlm]"',
+        "purpose": "Tier-2 local loopback VLM critic + adjustable LoRA (Ollama, vLLM multi-LoRA, llama.cpp; 0 PL/SIL)",
+    },
+    {
+        "key": "micro_head",
+        "distributions": ("onnxruntime",),
+        "binaries": (),
+        "extra": "memory",
+        "env_flag": "ROBOT_GATE_ENABLE_MICRO_HEAD",
+        "opt_in_install": 'uv tool install "robot-gate[memory]"',
+        "purpose": "Tier-1 ultra-small (<5 MB) ONNX or portable grasp-contact residual micro-head (0 PL/SIL)",
+    },
 )
 
 
@@ -95,6 +122,9 @@ def default_integrations_config() -> dict[str, dict[str, Any]]:
         "rcan": {"enabled": False},
         "rrf": {"enabled": False, "url": None},
         "castor_hal": {"enabled": False},
+        "cell_memory": {"enabled": False},
+        "local_vlm": {"enabled": False},
+        "micro_head": {"enabled": False},
     }
 
 
@@ -105,6 +135,9 @@ def build_integrations_config(
     with_rcan: bool = False,
     rrf_url: str | None = None,
     with_hal: bool = False,
+    with_cell_memory: bool = False,
+    with_local_vlm: bool = False,
+    with_micro_head: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Build a normalized `integrations:` mapping from explicit opt-in flags."""
     clean_rrf_url = (rrf_url or "").strip() or None
@@ -114,6 +147,9 @@ def build_integrations_config(
         "rcan": {"enabled": bool(with_rcan)},
         "rrf": {"enabled": bool(clean_rrf_url), "url": clean_rrf_url},
         "castor_hal": {"enabled": bool(with_hal)},
+        "cell_memory": {"enabled": bool(with_cell_memory)},
+        "local_vlm": {"enabled": bool(with_local_vlm)},
+        "micro_head": {"enabled": bool(with_micro_head)},
     }
 
 
@@ -140,6 +176,13 @@ def normalize_integrations(raw: Any) -> dict[str, dict[str, Any]]:
                     result[key]["enabled"] = bool(clean_url)
             else:
                 result[key]["enabled"] = bool(enabled_raw) if isinstance(enabled_raw, bool) else False
+                if key == "local_vlm":
+                    for opt_field in ("backend", "endpoint", "model", "adapter"):
+                        if opt_field in val and val[opt_field] is not None:
+                            result[key][opt_field] = str(val[opt_field]).strip()
+                elif key == "cell_memory":
+                    if isinstance(val.get("pack_id"), str) and val["pack_id"].strip():
+                        result[key]["pack_id"] = val["pack_id"].strip()
     return result
 
 

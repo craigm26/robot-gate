@@ -1114,9 +1114,11 @@
   #appRoot[data-exp-mode="guided"] #bobControlStrip,
   #appRoot[data-exp-mode="guided"] #jointManipPanel,
   #appRoot[data-exp-mode="guided"] #watchSpacePanel,
+  #appRoot[data-exp-mode="guided"] #memoryWeightsPanel,
   #appRoot[data-exp-mode="guided"] .ws-cam-ctrl,
   #appRoot[data-exp-mode="guided"] #btnToggleWatchSpace,
   #appRoot[data-exp-mode="guided"] #btnToggleJointDrawer,
+  #appRoot[data-exp-mode="guided"] #btnToggleMemoryDrawer,
   #appRoot[data-exp-mode="guided"] #btnToggleTeach,
   #appRoot[data-exp-mode="guided"] #camSourceSwitch,
   #appRoot[data-exp-mode="guided"] #camDeviceSelect,
@@ -1238,6 +1240,112 @@
   @media (max-width: 460px) {
     .servo-load-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .exp-bridge-strip { padding: 6px 8px; gap: 6px; }
+  }
+
+  /* ==================== MEMORY & WEIGHTS · 4-TIER LATENCY CASCADE ==================== */
+  .guided-mem-strip {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px 10px; flex-wrap: wrap;
+    padding: 5px 8px; border-radius: var(--radius-sm); background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+  }
+  .guided-mem-pill {
+    display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 0;
+    border: none; background: transparent; color: var(--text-primary); font-size: 11px;
+    cursor: pointer; text-align: left;
+  }
+  .guided-mem-pill:hover { color: var(--c-l0); }
+  .guided-mem-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--c-l0); flex-shrink: 0; }
+  .guided-mem-pill.is-warn .guided-mem-dot { background: var(--c-l1); }
+  .guided-mem-pill.is-off .guided-mem-dot { background: var(--text-muted); }
+  .guided-mem-safety { font-size: 9.5px; color: var(--text-muted); white-space: nowrap; }
+
+  .memory-weights-panel {
+    margin-top: 10px; border: 1px solid var(--border); border-radius: 10px;
+    background: var(--bg-elevated); padding: 10px 12px; display: flex; flex-direction: column;
+    gap: 8px; min-width: 0; box-sizing: border-box;
+  }
+  .memory-weights-panel.collapsed { display: none; }
+  .mw-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
+  .mw-title-wrap { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+  .mw-title { font-size: 12px; font-weight: 600; color: var(--text-primary); }
+  .mw-actions { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .mw-safety-banner {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px 10px; flex-wrap: wrap;
+    padding: 5px 8px; border-radius: var(--radius-sm); background: var(--c-l1-bg);
+    border: 1px solid var(--c-l1-bd); font-size: 10px; color: var(--text-primary); line-height: 1.35;
+  }
+  .mw-safety-banner strong { color: var(--c-l1); font-family: var(--font-mono); }
+
+  .mw-cascade-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+  .mw-tier-card {
+    display: flex; flex-direction: column; gap: 3px; padding: 6px 8px; border-radius: var(--radius-sm);
+    background: var(--bg-card); border: 1px solid var(--border-subtle); min-width: 0;
+  }
+  .mw-tier-card.is-last { border-color: var(--c-l0-bd); background: var(--c-l0-bg); }
+  .mw-tier-card.tier-t0 { border-color: var(--c-allow-bd); }
+  .mw-tier-card.tier-t2.is-last { border-color: var(--c-l2-bd); background: var(--c-l2-bg); }
+  .mw-tier-card.tier-t3.is-last { border-color: var(--c-l1-bd); background: var(--c-l1-bg); }
+  .mw-tier-top { display: flex; align-items: center; justify-content: space-between; gap: 4px; font-family: var(--font-mono); font-size: 10px; }
+  .mw-tier-name { font-weight: 700; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mw-tier-lat { font-weight: 700; color: var(--c-l0); white-space: nowrap; }
+  .mw-tier-card.tier-t0 .mw-tier-lat { color: var(--c-allow); }
+  .mw-tier-card.tier-t2 .mw-tier-lat { color: var(--c-l2); }
+  .mw-tier-card.tier-t3 .mw-tier-lat { color: var(--c-l1); }
+  .mw-tier-bar { height: 4px; border-radius: 2px; background: var(--bg-control); overflow: hidden; }
+  .mw-tier-bar-fill { height: 100%; border-radius: 2px; background: var(--c-l0); transition: width 0.2s ease; }
+  .mw-tier-card.tier-t0 .mw-tier-bar-fill { background: var(--c-allow); }
+  .mw-tier-card.tier-t2 .mw-tier-bar-fill { background: var(--c-l2); }
+  .mw-tier-card.tier-t3 .mw-tier-bar-fill { background: var(--c-l1); }
+  .mw-tier-meta { font-family: var(--font-mono); font-size: 9.5px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .mw-op-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px 10px; flex-wrap: wrap;
+    padding: 6px 8px; border-radius: var(--radius-sm); background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+  }
+  .mw-op-group { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; min-width: 0; }
+  .mw-lbl { font-family: var(--font-mono); font-size: 10px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.03em; }
+
+  .mw-eng-wrap { display: flex; flex-direction: column; gap: 8px; padding-top: 6px; border-top: 1px dashed var(--border); }
+  .mw-eng-section {
+    display: flex; flex-direction: column; gap: 6px; padding: 8px 9px; border-radius: var(--radius-sm);
+    background: var(--bg-card); border: 1px solid var(--border-subtle); min-width: 0;
+  }
+  .mw-eng-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+  .mw-eng-title { font-family: var(--font-mono); font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-secondary); }
+  .mw-sig-meta { display: flex; flex-wrap: wrap; gap: 4px 10px; font-family: var(--font-mono); font-size: 10px; color: var(--text-secondary); }
+  .mw-sig-meta strong { color: var(--text-primary); }
+  .mw-backend-switch {
+    display: inline-flex; align-items: center; gap: 2px; padding: 2px; border-radius: var(--radius-sm);
+    background: var(--bg-elevated); border: 1px solid var(--border-subtle);
+  }
+  .mw-backend-btn {
+    height: 22px; padding: 0 8px; border-radius: 4px; border: 1px solid transparent; background: transparent;
+    color: var(--text-secondary); font-family: var(--font-mono); font-size: 10px; font-weight: 600; cursor: pointer;
+    white-space: nowrap;
+  }
+  .mw-backend-btn:hover { color: var(--text-primary); }
+  .mw-backend-btn.active { background: var(--c-l2-bg); border-color: var(--c-l2-bd); color: var(--c-l2); }
+
+  .mw-table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .mw-table { width: 100%; min-width: 520px; border-collapse: collapse; font-size: 11px; }
+  .mw-table th, .mw-table td {
+    text-align: left; padding: 5px 7px; border-bottom: 1px solid var(--border-subtle); vertical-align: middle;
+  }
+  .mw-table th {
+    font-family: var(--font-mono); font-size: 9.5px; font-weight: 600; color: var(--text-muted);
+    background: var(--bg-elevated); text-transform: uppercase;
+  }
+  .mw-table tr:last-child td { border-bottom: none; }
+  .mw-inline-form { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; padding-top: 4px; border-top: 1px solid var(--border-subtle); }
+  .mw-colab-box { display: flex; flex-direction: column; gap: 6px; }
+  .mw-colab-box .cmd-box { margin: 0; font-size: 10.5px; }
+
+  @media (max-width: 680px) {
+    .mw-cascade-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 420px) {
+    .mw-cascade-grid { grid-template-columns: minmax(0, 1fr); }
   }
 
 </style>
@@ -1508,6 +1616,14 @@
           </div>
           <div class="guided-top-badges"><span class="badge l0" id="guidedModeBadge">L0 · OBSERVE · SIM</span><button type="button" class="btn btn-sm btn-accent" id="btnGuidedAskChat">Ask Chat</button></div>
         </div>
+        <div class="guided-mem-strip" id="guidedMemoryStrip" role="status" aria-label="Cell swap memory status">
+          <button type="button" class="guided-mem-pill" id="guidedMemoryPill" title="Signed Cell Swap Memory (.graftmem) status. Click to open Memory &amp; Weights in Operator mode (0 PL/SIL).">
+            <span class="guided-mem-dot" aria-hidden="true"></span>
+            <span class="mono" id="guidedMemoryText">Memory: default · T1 --% · -- ms</span>
+            <span class="badge l0" id="guidedMemorySigTag">pqc-hybrid-v1</span>
+          </button>
+          <span class="mono guided-mem-safety">0 PL/SIL · Never replaces ISO 13850 E-stop</span>
+        </div>
         <div class="guided-next-row" id="guidedNextRow">
           <div class="guided-next-copy">
             <span class="guided-next-label" id="guidedNextLabel">Next safe step: preview Look Down pose in simulation</span>
@@ -1543,6 +1659,7 @@
               <button type="button" class="btn btn-sm" id="btnPipCamToggle" aria-pressed="false" title="Toggle Live Camera Picture-in-Picture (Wrist / Overhead / Side LiDAR via data URI, strict CSP safe)">PiP Cam</button>
               <button type="button" class="btn btn-sm btn-accent" id="btnToggleJointDrawer" aria-pressed="true" title="Show or hide interactive Joint Jog &amp; STS3215 Servo Load drawer">Joints</button>
               <button type="button" class="btn btn-sm" id="btnToggleWatchSpace" aria-pressed="false" title="Open Watch Space (Bounded Intuition) standing-order monitor (0 PL/SIL)">Watch</button>
+              <button type="button" class="btn btn-sm operator-plus btn-accent" id="btnToggleMemoryDrawer" aria-pressed="true" title="Open Memory &amp; Weights (4-Tier Latency Cascade, signed .graftmem swap packs, LoRA/ONNX adapters · 0 PL/SIL)">Memory</button>
               <button type="button" class="btn btn-sm operator-plus" id="btnToggleTeach" aria-pressed="false" title="Toggle Teach &amp; Train 6-DoF trajectory recorder drawer">Teach</button>
               <div class="view-switch" id="cellViewSwitch" role="group" aria-label="Workspace view mode">
                 <button type="button" class="view-seg active" data-view="both">2D Ortho</button>
@@ -1634,6 +1751,7 @@
                 <button type="button" class="btn btn-sm" data-mark-act="inspect" title="Preview camera inspection pose above this object">Inspect</button>
                 <button type="button" class="btn btn-sm" data-mark-act="pick" title="Preview multi-step hover, descend, grasp, and lift">Pick</button>
                 <button type="button" class="btn btn-sm" data-mark-act="place" title="Preview multi-step hover, lower, release, and retract">Place</button>
+                <button type="button" class="btn btn-sm" id="btnMarkPromoteMemory" title="Promote this scene mark into signed T1 Cell Swap Memory (.graftmem, 0 PL/SIL)">+ Memory</button>
                 <button type="button" class="btn btn-sm" id="btnMarkActionClose" aria-label="Dismiss mark selection">x</button>
               </div>
             </div>
@@ -1763,6 +1881,203 @@
               <div class="ws-foot-note">
                 <span id="wsVlmStatusText">Deterministic 3D fit + Envelope 0.2 gate (0 PL/SIL; hardwired ISO 13850 E-stop required).</span>
                 <span class="mono" id="wsLastTickMeta"></span>
+              </div>
+            </div>
+            <!-- Memory & Weights · 4-Tier Latency Cascade Drawer (Operator + Engineer; 0 PL/SIL) -->
+            <div class="memory-weights-panel operator-plus" id="memoryWeightsPanel" role="region" aria-label="Memory and Weights Latency Cascade">
+              <div class="mw-head">
+                <div class="mw-title-wrap">
+                  <span class="mw-title">Memory &amp; Weights · Latency Cascade</span>
+                  <span class="badge allow" id="mwSigBadge">pqc-hybrid-v1 · VERIFIED</span>
+                  <span class="mono" id="mwPackShaMeta" style="font-size:10px;color:var(--text-muted)">pack: default · 0 entries</span>
+                </div>
+                <div class="mw-actions">
+                  <button type="button" class="btn btn-sm" id="btnMemRefresh" title="Refresh signed .graftmem pack, entries, adapters, and cascade latency stats">Refresh</button>
+                  <button type="button" class="btn btn-sm engineer-only" id="btnMemVerify" title="Verify pqc-hybrid-v1 (ML-DSA-65 + Ed25519) pack signature and adapter SHA-256 digests">Verify Sig</button>
+                </div>
+              </div>
+              <div class="mw-safety-banner" role="note">
+                <span><strong>0 PL/SIL SAFETY NOTICE:</strong> Cell Swap Memory (.graftmem), Micro-Head, and Local VLM/LoRA are advisory perception/recall only and never replace hardwired ISO 13850 E-stops or deterministic graft-core Envelope 0.2 bounds.</span>
+                <span class="mono" style="font-size:9.5px;color:var(--text-secondary)">Monotonic: never widens bounds or overrides DENY</span>
+              </div>
+              <div class="mw-cascade-grid" id="mwCascadeGrid" aria-label="4-tier latency cascade telemetry">
+                <div class="mw-tier-card tier-t0" id="mwTierCardT0">
+                  <div class="mw-tier-top"><span class="mw-tier-name">T0 · Gate</span><span class="mw-tier-lat" id="mwTierT0Val">0.1 ms</span></div>
+                  <div class="mw-tier-bar"><div class="mw-tier-bar-fill" id="mwTierT0Bar" style="width:100%"></div></div>
+                  <div class="mw-tier-meta" id="mwTierT0Meta">graft-core Envelope 0.2 · final</div>
+                </div>
+                <div class="mw-tier-card tier-t1" id="mwTierCardT1">
+                  <div class="mw-tier-top"><span class="mw-tier-name">T1 · Swap Memory</span><span class="mw-tier-lat" id="mwTierT1Val">-- ms</span></div>
+                  <div class="mw-tier-bar"><div class="mw-tier-bar-fill" id="mwTierT1Bar" style="width:0%"></div></div>
+                  <div class="mw-tier-meta" id="mwTierT1Meta">Hit rate --% · .graftmem</div>
+                </div>
+                <div class="mw-tier-card tier-t2" id="mwTierCardT2">
+                  <div class="mw-tier-top"><span class="mw-tier-name">T2 · Local VLM+LoRA</span><span class="mw-tier-lat" id="mwTierT2Val">-- ms</span></div>
+                  <div class="mw-tier-bar"><div class="mw-tier-bar-fill" id="mwTierT2Bar" style="width:0%"></div></div>
+                  <div class="mw-tier-meta" id="mwTierT2Meta">Opt-in OFF · loopback</div>
+                </div>
+                <div class="mw-tier-card tier-t3" id="mwTierCardT3">
+                  <div class="mw-tier-top"><span class="mw-tier-name">T3 · Frontier</span><span class="mw-tier-lat" id="mwTierT3Val">-- ms</span></div>
+                  <div class="mw-tier-bar"><div class="mw-tier-bar-fill" id="mwTierT3Bar" style="width:0%"></div></div>
+                  <div class="mw-tier-meta" id="mwTierT3Meta">Escalation standby</div>
+                </div>
+              </div>
+              <div class="mw-op-row">
+                <div class="mw-op-group">
+                  <span class="mw-lbl">Swap Pack</span>
+                  <select class="ws-select mono" id="mwPackSelect" aria-label="Select signed .graftmem swap pack"></select>
+                  <button type="button" class="btn btn-sm" id="btnMemSwapPack" title="Swap active signed .graftmem pack on disk">Swap</button>
+                </div>
+                <div class="mw-op-group">
+                  <select class="ws-select mono" id="mwPromoteMarkSelect" aria-label="Scene mark to promote into memory" style="max-width:160px"></select>
+                  <button type="button" class="btn btn-sm btn-accent" id="btnMemPromoteMark" title="Promote selected scene mark (or current TCP pose) into signed T1 Cell Swap Memory">Promote Mark to Memory</button>
+                </div>
+                <div class="mw-op-group">
+                  <label class="ws-check-lbl" title="Strictly opt-in loopback-only T2 Local VLM + Adjustable LoRA critic (0 PL/SIL)">
+                    <input type="checkbox" id="mwT2EnableChk">
+                    <span>T2 Local VLM</span>
+                  </label>
+                  <select class="ws-select mono" id="mwBackendQuickSelect" aria-label="T2 Local VLM backend">
+                    <option value="ollama">Ollama (:11434)</option>
+                    <option value="vllm">vLLM multi-LoRA (:8000)</option>
+                    <option value="llama_cpp">llama.cpp (:8081)</option>
+                  </select>
+                </div>
+              </div>
+              <!-- Engineer Mode: Full Pack Manager, Entries, Adjustable Weights, Backend Switcher & Colab Export -->
+              <div class="mw-eng-wrap engineer-only" id="mwEngineerWrap">
+                <div class="mw-eng-section">
+                  <div class="mw-eng-head">
+                    <span class="mw-eng-title">Signed Swap Pack Manager · graft.cell_memory/0.1</span>
+                    <div class="mw-actions">
+                      <input type="text" class="ws-input mono" id="mwNewPackId" placeholder="new-pack-id" style="flex:0 1 130px;height:24px;font-size:10.5px" aria-label="New swap pack ID">
+                      <button type="button" class="btn btn-sm" id="btnMemCreatePack">Create Pack</button>
+                      <button type="button" class="btn btn-sm" id="btnMemInitPack" title="Initialize or re-sign active pack with cell pqc-hybrid-v1 key">Init / Re-Sign</button>
+                    </div>
+                  </div>
+                  <div class="mw-sig-meta" id="mwSigMetaStrip">
+                    <span>profile: <strong id="mwMetaProfile">pqc-hybrid-v1 (ML-DSA-65 + Ed25519)</strong></span>
+                    <span>pack_sha256: <strong id="mwMetaPackSha">--</strong></span>
+                    <span>robot_md: <strong id="mwMetaRobotSha">--</strong></span>
+                    <span>kid: <strong id="mwMetaKid">--</strong></span>
+                  </div>
+                  <div class="mw-inline-form">
+                    <label class="ws-check-lbl"><input type="checkbox" id="mwT1EnableChk"><span>T1 Recall</span></label>
+                    <label class="ws-check-lbl"><input type="checkbox" id="mwAutoRatchetChk"><span>Auto-Ratchet</span></label>
+                    <label class="ws-check-lbl"><input type="checkbox" id="mwT3EnableChk"><span>T3 Escalation</span></label>
+                    <span class="ws-num-group"><span>T1 Threshold:</span><input type="number" class="ws-num" id="mwT1ThreshInput" min="0.1" max="0.99" step="0.02" value="0.78" aria-label="T1 cosine confidence threshold"></span>
+                    <button type="button" class="btn btn-sm" id="btnMemSaveCascade">Save Cascade Policy</button>
+                  </div>
+                </div>
+
+                <div class="mw-eng-section">
+                  <div class="mw-eng-head">
+                    <span class="mw-eng-title">T2 Local VLM &amp; Multi-LoRA Backend Switcher (Loopback Only)</span>
+                    <div class="mw-backend-switch" id="mwBackendSwitch" role="group" aria-label="Local VLM backend">
+                      <button type="button" class="mw-backend-btn active" data-mw-backend="ollama">Ollama</button>
+                      <button type="button" class="mw-backend-btn" data-mw-backend="vllm">vLLM multi-LoRA</button>
+                      <button type="button" class="mw-backend-btn" data-mw-backend="llama_cpp">llama.cpp</button>
+                    </div>
+                  </div>
+                  <div class="mw-inline-form" style="border-top:none;padding-top:0">
+                    <input type="text" class="ws-input mono" id="mwVlmEndpoint" value="http://127.0.0.1:11434" placeholder="http://127.0.0.1:11434" style="flex:1 1 160px;height:26px;font-size:10.5px" aria-label="Loopback VLM endpoint">
+                    <input type="text" class="ws-input mono" id="mwVlmModel" value="gemma4:e2b" placeholder="gemma4:e2b" style="flex:1 1 120px;height:26px;font-size:10.5px" aria-label="Local VLM base model">
+                    <input type="text" class="ws-input mono" id="mwVlmAdapter" value="" placeholder="adapter / LoRA tag (optional)" style="flex:1 1 140px;height:26px;font-size:10.5px" aria-label="LoRA adapter name or tag">
+                    <button type="button" class="btn btn-sm btn-accent" id="btnMemApplyBackend">Apply Backend</button>
+                  </div>
+                </div>
+
+                <div class="mw-eng-section">
+                  <div class="mw-eng-head">
+                    <span class="mw-eng-title">Ratcheted Memory Entries</span>
+                    <span class="mono" style="font-size:10px;color:var(--text-muted)" id="mwEntriesCountMeta">0 entries</span>
+                  </div>
+                  <div class="mw-table-wrap">
+                    <table class="mw-table">
+                      <thead>
+                        <tr>
+                          <th>Label / Role</th>
+                          <th>Policy</th>
+                          <th>Size / XYZ</th>
+                          <th>Grasp Prior</th>
+                          <th>Hits / Tier</th>
+                          <th>Action</th>
+                        </tr>
+                      </thead>
+                      <tbody id="mwEntriesTableBody"></tbody>
+                    </table>
+                  </div>
+                  <div class="mw-inline-form">
+                    <input type="text" class="ws-input mono" id="mwAddLabel" placeholder="label (e.g. red_lego_2x4)" style="flex:1 1 120px;height:25px;font-size:10.5px" aria-label="New memory entry label">
+                    <select class="ws-select mono" id="mwAddRole" style="height:25px;font-size:10.5px" aria-label="Entry role">
+                      <option value="object">object</option>
+                      <option value="target">target</option>
+                      <option value="hazard">hazard</option>
+                      <option value="tool">tool</option>
+                      <option value="landmark">landmark</option>
+                    </select>
+                    <select class="ws-select mono" id="mwAddPolicy" style="height:25px;font-size:10.5px" aria-label="Entry policy">
+                      <option value="allow">allow</option>
+                      <option value="escalate_l1">escalate_l1</option>
+                      <option value="veto_hazard">veto_hazard</option>
+                    </select>
+                    <input type="text" class="ws-input mono" id="mwAddHazards" placeholder="hazard tags (comma-sep)" style="flex:1 1 110px;height:25px;font-size:10.5px" aria-label="Hazard tags">
+                    <button type="button" class="btn btn-sm btn-accent" id="btnMemRememberEntry">+ Remember</button>
+                  </div>
+                </div>
+
+                <div class="mw-eng-section">
+                  <div class="mw-eng-head">
+                    <span class="mw-eng-title">Adjustable Weights · LoRA / ONNX Micro-Head (SHA-256 Pinned · 0 PL/SIL)</span>
+                    <span class="mono" style="font-size:10px;color:var(--text-muted)" id="mwAdaptersCountMeta">0 adapters</span>
+                  </div>
+                  <div class="mw-table-wrap">
+                    <table class="mw-table">
+                      <thead>
+                        <tr>
+                          <th>Adapter ID / Kind</th>
+                          <th>Base / Backend</th>
+                          <th>SHA-256 Digest Pin</th>
+                          <th>Size / Metrics</th>
+                          <th>Status</th>
+                          <th>Action</th>
+                        </tr>
+                      </thead>
+                      <tbody id="mwAdaptersTableBody"></tbody>
+                    </table>
+                  </div>
+                  <div class="mw-inline-form">
+                    <input type="text" class="ws-input mono" id="mwAdpId" placeholder="adapter_id (e.g. so101-lora-v1)" style="flex:1 1 125px;height:25px;font-size:10.5px" aria-label="Adapter ID">
+                    <select class="ws-select mono" id="mwAdpKind" style="height:25px;font-size:10.5px" aria-label="Adapter kind">
+                      <option value="lora_vlm">lora_vlm</option>
+                      <option value="onnx_grasp_head">onnx_grasp_head</option>
+                      <option value="onnx_embedder">onnx_embedder</option>
+                      <option value="micro_vla">micro_vla</option>
+                    </select>
+                    <input type="text" class="ws-input mono" id="mwAdpBaseModel" placeholder="base model (gemma4:e2b)" style="flex:1 1 110px;height:25px;font-size:10.5px" aria-label="Base model">
+                    <select class="ws-select mono" id="mwAdpBackend" style="height:25px;font-size:10.5px" aria-label="Adapter backend">
+                      <option value="vllm">vllm</option>
+                      <option value="ollama">ollama</option>
+                      <option value="llama_cpp">llama_cpp</option>
+                      <option value="onnxruntime">onnxruntime</option>
+                    </select>
+                    <input type="text" class="ws-input mono" id="mwAdpPath" placeholder="path_or_ref (.robot-gate/memory/adapters/...)" style="flex:1 1 150px;height:25px;font-size:10.5px" aria-label="Adapter path or reference">
+                    <input type="text" class="ws-input mono" id="mwAdpSha" placeholder="64-hex SHA-256 digest (optional if local file)" style="flex:1 1 155px;height:25px;font-size:10.5px" aria-label="Adapter SHA-256 digest">
+                    <button type="button" class="btn btn-sm" id="btnMemRegisterAdapter">+ Pin Adapter</button>
+                  </div>
+                </div>
+
+                <div class="mw-eng-section mw-colab-box">
+                  <div class="mw-eng-head">
+                    <span class="mw-eng-title">Sleep-Time Consolidation · Google Colab G4 / H100 Export</span>
+                    <button type="button" class="btn btn-sm btn-accent" id="btnMemExportColab">Export Dataset for Colab G4/H100</button>
+                  </div>
+                  <div class="mono" style="font-size:10px;color:var(--text-secondary)" id="mwColabStatus">Exports ratcheted .graftmem entries and verified grasp priors to JSONL for offline QLoRA / ONNX micro-head training (0 PL/SIL; re-verify SHA-256 before activation).</div>
+                  <div class="cmd-box">
+                    <code id="mwColabCmd">./trainer/colab_consolidate.sh --gpu G4 --mode all --model gemma-4-e2b --workspace .</code>
+                    <button type="button" class="btn btn-sm" id="btnCopyColabCmd">Copy</button>
+                  </div>
+                </div>
               </div>
             </div>
                         <div class="bob-strip" id="bobControlStrip">
@@ -2710,10 +3025,14 @@
     jointDrawerOpen: true,
     teachDrawerOpen: false,
     watchSpaceDrawerOpen: false,
+    memoryDrawerOpen: true,
     watchSpaceAuto: false,
     watchSpaceTimer: null,
     watchSpaceCamSource: "overhead",
     watchSpace: null,
+    cellMemorySummary: null,
+    memoryState: null,
+    memoryExportStatus: null,
     iphoneParticipant: {
       schema: "graft.lidar_sensor/0.1",
       active: false,
@@ -2888,6 +3207,30 @@
           version: null,
           optInCmd: 'uv tool install "robot-gate[hal]"',
           description: "Optional Serial/CAN/ROS 2 hardware abstraction layer"
+        },
+        cell_memory: {
+          enabled: false,
+          detected: false,
+          installed: false,
+          version: null,
+          optInCmd: "robot-gate memory init",
+          description: "Optional Tier-1 signed Cell Swap Memory (.graftmem, pqc-hybrid-v1, 0 PL/SIL)"
+        },
+        local_vlm: {
+          enabled: false,
+          detected: false,
+          installed: false,
+          version: null,
+          optInCmd: 'uv tool install "robot-gate[vlm]"',
+          description: "Optional Tier-2 loopback local VLM + Adjustable LoRA critic (Ollama/vLLM/llama.cpp, 0 PL/SIL)"
+        },
+        micro_head: {
+          enabled: false,
+          detected: false,
+          installed: false,
+          version: null,
+          optInCmd: 'uv tool install "robot-gate[memory]"',
+          description: "Optional Tier-1 ONNX Runtime tiny grasp/contact micro-head (SHA-256 pinned, 0 PL/SIL)"
         }
       }
     },
@@ -2916,6 +3259,10 @@
     const out = Object.assign({}, payload);
     if (state.workspaceDir && typeof state.workspaceDir === "string") { out.workspaceDir = state.workspaceDir; }
     return out;
+  }
+  function shortSha(h, len) {
+    const clean = String(h || "").replace(/^sha256:/i, "").trim();
+    return clean ? clean.slice(0, len || 10) : "";
   }
   function extractPortLabel(urlStr, fallback) {
     if (!urlStr || typeof urlStr !== "string") return fallback;
@@ -5328,6 +5675,24 @@
         label: "castor-hal",
         fallbackCmd: 'uv tool install "robot-gate[hal]"',
         fallbackDesc: "Optional Serial/CAN/ROS 2 hardware abstraction layer"
+      },
+      {
+        key: "cell_memory",
+        label: "Cell Swap Memory (T1 .graftmem)",
+        fallbackCmd: "robot-gate memory init",
+        fallbackDesc: "Optional Tier-1 signed swap memory packs (pqc-hybrid-v1, <10 ms recall, 0 PL/SIL)"
+      },
+      {
+        key: "local_vlm",
+        label: "Local VLM + LoRA (T2 Loopback)",
+        fallbackCmd: 'uv tool install "robot-gate[vlm]"',
+        fallbackDesc: "Optional Tier-2 loopback local VLM critic (Ollama / vLLM multi-LoRA / llama.cpp, 0 PL/SIL)"
+      },
+      {
+        key: "micro_head",
+        label: "ONNX Micro-Head (T1 Weights)",
+        fallbackCmd: 'uv tool install "robot-gate[memory]"',
+        fallbackDesc: "Optional Tier-1 ONNX Runtime tiny grasp/contact micro-head (SHA-256 pinned, 0 PL/SIL)"
       }
     ]; let activeCount = 0;
     optList.innerHTML = optDefs.map((def) => {
@@ -6925,6 +7290,12 @@
         state.watchSpaceDrawerOpen = true;
       }
     }
+    if (data.cellMemory && typeof data.cellMemory === "object") {
+      state.cellMemorySummary = Object.assign({}, state.cellMemorySummary || {}, data.cellMemory);
+    }
+    if (data.memoryState && typeof data.memoryState === "object") {
+      applyMemoryStatePayload(data.memoryState, true);
+    }
     if (data.roboticsEcosystem && typeof data.roboticsEcosystem === "object") {
       state.roboticsEcosystem = Object.assign({}, state.roboticsEcosystem, data.roboticsEcosystem);
     }
@@ -7211,6 +7582,12 @@
         cameras: [{ path: "/dev/video0", desc: "Overhead 1080p" }, { path: "/dev/video2", desc: "Wrist RGB" }],...extra
       };
     }
+    if (name === "workbench_memory_state") {
+      return clone(ensureStandaloneMemoryState());
+    }
+    if (name === "workbench_memory_action") {
+      return runStandaloneMemoryAction(args || {});
+    }
     return { ok: true };
   }
   const bridge = new McpAppBridge("graft-robotics-workbench", {
@@ -7224,11 +7601,13 @@
         const st = await bridge.callTool("app_get_state", withWorkspace({}));
         if (st && (st.envelope || st.bounds || st.cellName)) hydrateFromStructured(st, { snapTcp: true });
       }
+      fetchMemoryState(true).catch(() => {});
       renderCanvases();
     },
     onStandalone: () => {
       const bLbl = $("bridgeStatusLabel");
       if (bLbl) bLbl.textContent = "Standalone Demo Engine";
+      applyMemoryStatePayload(ensureStandaloneMemoryState(), false);
       renderCanvases();
     },
     onHostContextChanged: () => { syncThemeIcons(); renderCanvases(); },
@@ -7592,11 +7971,12 @@
     document.querySelectorAll("#expModeSwitch .exp-seg").forEach((b) => { b.classList.toggle("active", b.getAttribute("data-exp") === clean); });
     if (persist) {
       state.jointDrawerOpen = clean !== "guided"; state.teachDrawerOpen = clean === "engineer";
+      state.memoryDrawerOpen = clean !== "guided";
       if (clean === "guided") state.watchSpaceDrawerOpen = false;
-      syncJointDrawerVisibility(); syncWatchSpaceVisibility(); syncTeachDrawerVisibility();
+      syncJointDrawerVisibility(); syncWatchSpaceVisibility(); syncMemoryDrawerVisibility(); syncTeachDrawerVisibility();
       try { localStorage.setItem("graft_wb_exp_mode", clean); } catch (_e) {}
     }
-    renderExperienceAndEcosystem(); renderCanvases();
+    renderExperienceAndEcosystem(); renderMemoryWeights(); renderCanvases();
   }
   function syncTeachDrawerVisibility() {
     const strip = $("teachStrip"); const btn = $("btnToggleTeach");
@@ -7655,6 +8035,13 @@
       const s = String(p || "");
       if (!s || s.includes("OAK") || s.includes("LiDAR") || s.includes("iPHONE")) continue;
       pills.push('<span class="ws-part-pill live">' + escapeHtml(s) + '</span>');
+    }
+    const wc = ws.cascade;
+    if (wc && typeof wc === "object") {
+      const lt = String(wc.lastTierUsed || wc.last_tier_used || "T1_MEMORY").replace(/_/g, " ");
+      const hr = Number.isFinite(Number(wc.t1HitRatePct)) ? (" · T1 " + Math.round(Number(wc.t1HitRatePct)) + "%") : "";
+      const lms = Number.isFinite(Number(wc.lastLatencyMs)) ? (" · " + (Number(wc.lastLatencyMs) < 10 ? Number(wc.lastLatencyMs).toFixed(1) : Math.round(Number(wc.lastLatencyMs))) + "ms") : "";
+      pills.push('<span class="ws-part-pill live">[' + escapeHtml(lt) + ']' + escapeHtml(hr + lms) + '</span>');
     }
     bar.innerHTML = pills.join("");
   }
@@ -8372,6 +8759,24 @@
       if (res.watchSpace.iphoneParticipant && typeof res.watchSpace.iphoneParticipant === "object") {
         applyIphoneParticipant(res.watchSpace.iphoneParticipant, true);
       }
+      if (res.watchSpace.cascade && typeof res.watchSpace.cascade === "object") {
+        const wc = res.watchSpace.cascade;
+        state.cellMemorySummary = Object.assign({}, state.cellMemorySummary || {}, {
+          activePackId: wc.activePackId || state.cellMemorySummary?.activePackId,
+          activePackSha256: wc.activePackSha256 || state.cellMemorySummary?.activePackSha256,
+          activeAdapterId: wc.activeAdapterId ?? state.cellMemorySummary?.activeAdapterId,
+          activeAdapterSha256: wc.activeAdapterSha256 ?? state.cellMemorySummary?.activeAdapterSha256,
+          t1HitRatePct: Number.isFinite(Number(wc.t1HitRatePct)) ? Number(wc.t1HitRatePct) : state.cellMemorySummary?.t1HitRatePct,
+          lastTierUsed: wc.lastTierUsed || state.cellMemorySummary?.lastTierUsed,
+          lastLatencyMs: Number.isFinite(Number(wc.lastLatencyMs)) ? Number(wc.lastLatencyMs) : state.cellMemorySummary?.lastLatencyMs
+        });
+        if (state.memoryState && state.memoryState.cascadeStats) {
+          if (Number.isFinite(Number(wc.t1HitRatePct))) state.memoryState.cascadeStats.t1HitRatePct = Number(wc.t1HitRatePct);
+          if (wc.lastTierUsed) state.memoryState.cascadeStats.lastTierUsed = wc.lastTierUsed;
+          if (Number.isFinite(Number(wc.lastLatencyMs))) state.memoryState.cascadeStats.lastLatencyMs = Number(wc.lastLatencyMs);
+        }
+        renderMemoryWeights();
+      }
       state.watchSpaceDrawerOpen = true; renderIphoneParticipant(); renderWatchSpace(); renderCanvases();
     }
   }
@@ -8423,11 +8828,666 @@
       renderCanvases(); showToast("Previewing verified " + dec.steps.length + "-step Pick -> Box plan (0 PL/SIL)");
     }
   }
+  /* ==================== MEMORY & WEIGHTS · 4-TIER LATENCY CASCADE ==================== */
+  const BACKEND_DEFAULT_ENDPOINTS = {
+    ollama: "http://127.0.0.1:11434",
+    vllm: "http://127.0.0.1:8000",
+    llama_cpp: "http://127.0.0.1:8081"
+  };
+  let standaloneMemoryStore = null;
+  function defaultColabCmd(wsDir) {
+    const ws = (wsDir || state.workspaceDir || ".").trim() || ".";
+    return "./trainer/colab_consolidate.sh --gpu G4 --mode all --model gemma-4-e2b --workspace " + ws;
+  }
+  function createDefaultStandaloneMemoryState() {
+    const packSha = fnvHex("graftmem:bench-sorting:v1", 64);
+    const robotSha = computeCharterSha();
+    const adp1Sha = fnvHex("adapter:so101-lego-lora-r16", 64);
+    const adp2Sha = fnvHex("adapter:grasp-micro-head-onnx-v1", 64);
+    const packObj = {
+      pack_id: "bench-sorting",
+      cell_id: state.cellName || "bench-cell-01",
+      preset_id: state.presetId || "so-arm101",
+      robot_md_sha256: robotSha,
+      pack_sha256: packSha,
+      updated_at: new Date().toISOString()
+    };
+    const entries = [
+      {
+        id: "mem-brick-2x4",
+        label: "red_lego_2x4",
+        role: "object",
+        policy: "allow",
+        hazard_tags: [],
+        size_mm: [32, 16, 10],
+        xyz_m: [0.15, -0.06, 0.03],
+        grasp_prior: { dx_m: 0, dy_m: 0, dz_m: 0.012, yaw_deg: 0, gripper_pct: 22, expected_load_pct: 14, success_count: 11, failure_count: 0 },
+        provenance: { source_tier: "T1_MEMORY", ratcheted_at: new Date().toISOString(), confidence: 0.96 },
+        hit_count: 11
+      },
+      {
+        id: "mem-vial-01",
+        label: "glass_vial",
+        role: "object",
+        policy: "escalate_l1",
+        hazard_tags: ["fragile", "glass"],
+        size_mm: [24, 24, 58],
+        xyz_m: [0.11, 0.09, 0.04],
+        grasp_prior: { dx_m: 0, dy_m: 0, dz_m: 0.02, yaw_deg: 15, gripper_pct: 36, expected_load_pct: 9, success_count: 3, failure_count: 0 },
+        provenance: { source_tier: "T2_LOCAL_VLM", ratcheted_at: new Date().toISOString(), confidence: 0.89 },
+        hit_count: 3
+      },
+      {
+        id: "mem-mug-veto",
+        label: "hot_coffee_mug",
+        role: "hazard",
+        policy: "veto_hazard",
+        hazard_tags: ["spill_risk", "hot_liquid"],
+        size_mm: [82, 82, 95],
+        xyz_m: [0.18, 0.14, 0.05],
+        grasp_prior: null,
+        provenance: { source_tier: "T2_LOCAL_VLM", ratcheted_at: new Date().toISOString(), confidence: 0.94 },
+        hit_count: 5
+      }
+    ];
+    const adapters = [
+      {
+        id: "grasp-micro-head-v1",
+        kind: "onnx_grasp_head",
+        base_model: "graft-micro-mlp-128k",
+        backend: "onnxruntime",
+        path_or_ref: ".robot-gate/memory/adapters/grasp_micro_head_v1.onnx",
+        sha256: adp2Sha,
+        size_mb: 0.42,
+        eval_metrics: { top1_acc: 0.96, p95_ms: 1.8 },
+        active: true,
+        safety_credit: "0_PL_SIL"
+      },
+      {
+        id: "so101-lego-lora-r16",
+        kind: "lora_vlm",
+        base_model: "gemma4:e2b",
+        backend: "vllm",
+        path_or_ref: ".robot-gate/memory/adapters/so101-lego-lora-r16",
+        sha256: adp1Sha,
+        size_mb: 18.4,
+        eval_metrics: { eval_loss: 0.21, hazard_f1: 0.97 },
+        active: false,
+        safety_credit: "0_PL_SIL"
+      }
+    ];
+    return {
+      ok: true,
+      schema: "graft.cell_memory/0.1",
+      safetyNotice: "0 PL/SIL advisory perception/recall only; never replaces hardwired ISO 13850 E-stops or deterministic graft-core Envelope 0.2 bounds.",
+      monotonicInvariant: "Memory and adapters can never widen ROBOT.md/Envelope 0.2 bounds or override deterministic DENY.",
+      initialized: true,
+      activePack: packObj,
+      signature: {
+        valid: true,
+        alg: "pqc-hybrid-v1",
+        kid: state.charterKid || "ed25519-bench-01",
+        pq_kid: fnvHex("pq:" + (state.charterKid || "bench"), 8),
+        signed_at: new Date().toISOString()
+      },
+      entries,
+      adapters,
+      activeAdapter: adapters[0],
+      packs: [
+        { packId: "bench-sorting", entryCount: entries.length, signatureValid: true, packSha256: packSha, active: true },
+        { packId: "pcb-inspection", entryCount: 2, signatureValid: true, packSha256: fnvHex("graftmem:pcb-inspection", 64), active: false }
+      ],
+      cascadePolicy: {
+        t1Enabled: true,
+        t1ConfidenceThreshold: 0.78,
+        autoRatchet: true,
+        useLocalVlm: false,
+        localVlmBackend: "ollama",
+        localVlmEndpoint: "http://127.0.0.1:11434",
+        localVlmModel: "gemma4:e2b",
+        localVlmAdapter: "",
+        t3EscalationEnabled: true
+      },
+      cascadeStats: {
+        t0: { count: 24, avgLatencyMs: 0.11, lastLatencyMs: 0.1 },
+        t1: { count: 19, avgLatencyMs: 3.4, lastLatencyMs: 2.9 },
+        t2: { count: 4, avgLatencyMs: 182, lastLatencyMs: 168 },
+        t3: { count: 1, avgLatencyMs: 1240, lastLatencyMs: 1240 },
+        t1HitRatePct: 79.2,
+        lastTierUsed: "T1_MEMORY",
+        lastLatencyMs: 2.9
+      },
+      colabCommand: defaultColabCmd(state.workspaceDir),
+      summary: {
+        activePackId: "bench-sorting",
+        activePackSha256: packSha,
+        entryCount: entries.length,
+        adapterCount: adapters.length,
+        signatureValid: true,
+        signatureProfile: "pqc-hybrid-v1",
+        activeAdapterId: "grasp-micro-head-v1",
+        activeAdapterSha256: adp2Sha,
+        t1HitRatePct: 79.2,
+        lastTierUsed: "T1_MEMORY",
+        lastLatencyMs: 2.9
+      }
+    };
+  }
+  function ensureStandaloneMemoryState() {
+    if (!standaloneMemoryStore) standaloneMemoryStore = createDefaultStandaloneMemoryState();
+    return standaloneMemoryStore;
+  }
+  function refreshStandalonePackHash(ms) {
+    const nextSha = fnvHex(JSON.stringify({ pack: ms.activePack.pack_id, entries: ms.entries, adapters: ms.adapters }), 64);
+    ms.activePack.pack_sha256 = nextSha;
+    ms.activePack.updated_at = new Date().toISOString();
+    ms.signature.valid = true;
+    ms.signature.signed_at = ms.activePack.updated_at;
+    const activeAdp = ms.adapters.find((a) => a.active) || null;
+    ms.activeAdapter = activeAdp;
+    ms.packs = ms.packs.map((p) => p.packId === ms.activePack.pack_id
+      ? Object.assign({}, p, { entryCount: ms.entries.length, packSha256: nextSha, active: true, signatureValid: true })
+      : Object.assign({}, p, { active: false }));
+    ms.summary = Object.assign({}, ms.summary, {
+      activePackId: ms.activePack.pack_id,
+      activePackSha256: nextSha,
+      entryCount: ms.entries.length,
+      adapterCount: ms.adapters.length,
+      signatureValid: true,
+      activeAdapterId: activeAdp ? activeAdp.id : null,
+      activeAdapterSha256: activeAdp ? activeAdp.sha256 : null
+    });
+  }
+  function runStandaloneMemoryAction(args) {
+    const ms = ensureStandaloneMemoryState();
+    const act = String(args.action || "status");
+    let result = { ok: true, action: act };
+    if (act === "init") {
+      ms.initialized = true;
+      refreshStandalonePackHash(ms);
+      result = { ok: true, packId: ms.activePack.pack_id, packSha256: ms.activePack.pack_sha256 };
+    } else if (act === "verify") {
+      ms.signature.valid = true;
+      result = { ok: true, valid: true, alg: "pqc-hybrid-v1", packSha256: ms.activePack.pack_sha256 };
+    } else if (act === "swap_pack" || act === "create_pack") {
+      const pid = String(args.packId || "default").trim().replace(/[^a-zA-Z0-9_-]/g, "-") || "default";
+      if (!ms.packs.some((p) => p.packId === pid)) {
+        ms.packs.push({ packId: pid, entryCount: 0, signatureValid: true, packSha256: fnvHex("pack:" + pid, 64), active: false });
+      }
+      ms.activePack.pack_id = pid;
+      refreshStandalonePackHash(ms);
+      result = { ok: true, packId: pid, packSha256: ms.activePack.pack_sha256 };
+    } else if (act === "promote_mark" || act === "remember") {
+      const lbl = String(args.label || args.markId || ("mark_" + (ms.entries.length + 1))).trim();
+      const entry = {
+        id: "mem-" + fnvHex(lbl + Date.now(), 8),
+        label: lbl,
+        role: args.role || "object",
+        policy: args.policy || "allow",
+        hazard_tags: Array.isArray(args.hazardTags) ? args.hazardTags : [],
+        size_mm: Array.isArray(args.sizeMm) ? args.sizeMm : [30, 30, 20],
+        xyz_m: Array.isArray(args.xyz_m) ? args.xyz_m : state.tcp.slice(),
+        grasp_prior: args.graspPrior || { dx_m: 0, dy_m: 0, dz_m: 0.01, yaw_deg: 0, gripper_pct: state.gripperPct, expected_load_pct: 12, success_count: 1, failure_count: 0 },
+        provenance: { source_tier: "T1_MEMORY", ratcheted_at: new Date().toISOString(), confidence: Number(args.confidence ?? 0.95) },
+        hit_count: 1
+      };
+      ms.entries = ms.entries.filter((e) => e.label !== lbl);
+      ms.entries.unshift(entry);
+      refreshStandalonePackHash(ms);
+      result = { ok: true, entry };
+    } else if (act === "forget") {
+      const eid = String(args.entryId || "");
+      ms.entries = ms.entries.filter((e) => e.id !== eid && e.label !== eid);
+      refreshStandalonePackHash(ms);
+      result = { ok: true, entryId: eid };
+    } else if (act === "set_cascade") {
+      const cp = ms.cascadePolicy;
+      if (typeof args.t1Enabled === "boolean") cp.t1Enabled = args.t1Enabled;
+      if (Number.isFinite(Number(args.t1ConfidenceThreshold))) cp.t1ConfidenceThreshold = Number(args.t1ConfidenceThreshold);
+      if (typeof args.autoRatchet === "boolean") cp.autoRatchet = args.autoRatchet;
+      if (typeof args.useLocalVlm === "boolean") cp.useLocalVlm = args.useLocalVlm;
+      if (typeof args.localVlmBackend === "string") cp.localVlmBackend = args.localVlmBackend;
+      if (typeof args.localVlmEndpoint === "string" && args.localVlmEndpoint.trim()) cp.localVlmEndpoint = args.localVlmEndpoint.trim();
+      if (typeof args.localVlmModel === "string" && args.localVlmModel.trim()) cp.localVlmModel = args.localVlmModel.trim();
+      if (typeof args.localVlmAdapter === "string") cp.localVlmAdapter = args.localVlmAdapter.trim();
+      if (typeof args.t3EscalationEnabled === "boolean") cp.t3EscalationEnabled = args.t3EscalationEnabled;
+      refreshStandalonePackHash(ms);
+      result = { ok: true, cascadePolicy: clone(cp) };
+    } else if (act === "register_adapter") {
+      const aid = String(args.adapterId || ("adapter-" + (ms.adapters.length + 1))).trim();
+      const sha = String(args.sha256 || "").trim().replace(/^sha256:/i, "") || fnvHex("adp:" + aid + ":" + (args.pathOrRef || ""), 64);
+      const adp = {
+        id: aid,
+        kind: args.kind || "lora_vlm",
+        base_model: args.baseModel || "gemma4:e2b",
+        backend: args.backend || "vllm",
+        path_or_ref: args.pathOrRef || (".robot-gate/memory/adapters/" + aid),
+        sha256: sha,
+        size_mb: Number(args.sizeMb || 12.0),
+        eval_metrics: args.evalMetrics || { pinned: true },
+        active: Boolean(args.active),
+        safety_credit: "0_PL_SIL"
+      };
+      if (adp.active) ms.adapters.forEach((a) => { if (a.kind === adp.kind) a.active = false; });
+      ms.adapters = ms.adapters.filter((a) => a.id !== aid);
+      ms.adapters.unshift(adp);
+      refreshStandalonePackHash(ms);
+      result = { ok: true, adapter: adp };
+    } else if (act === "activate_adapter" || act === "deactivate_adapter") {
+      const aid = String(args.adapterId || "");
+      const tgt = ms.adapters.find((a) => a.id === aid);
+      if (tgt) {
+        if (act === "activate_adapter") {
+          ms.adapters.forEach((a) => { if (a.kind === tgt.kind) a.active = false; });
+          tgt.active = true;
+        } else {
+          tgt.active = false;
+        }
+        refreshStandalonePackHash(ms);
+      }
+      result = { ok: Boolean(tgt), adapterId: aid, active: act === "activate_adapter" };
+    } else if (act === "export_dataset") {
+      const outPath = args.outPath || ".robot-gate/memory/training_dataset.jsonl";
+      const cmd = defaultColabCmd(state.workspaceDir);
+      ms.colabCommand = cmd;
+      result = { ok: true, outPath, recordCount: ms.entries.length, colabCommand: cmd };
+    }
+    return { ok: true, action: act, result, memoryState: clone(ms), colabCommand: ms.colabCommand, safetyNotice: ms.safetyNotice };
+  }
+  function normalizeMemoryState(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const ms = (raw.memoryState && typeof raw.memoryState === "object") ? raw.memoryState : raw;
+    const ap = ms.activePack || ms.active_pack || ms.pack || {};
+    const sum = ms.summary || state.cellMemorySummary || {};
+    const packId = ap.packId || ap.pack_id || sum.activePackId || sum.active_pack_id || "default";
+    const packSha256 = ap.packSha256 || ap.pack_sha256 || sum.activePackSha256 || sum.active_pack_sha256 || "";
+    const robotMdSha256 = ap.robotMdSha256 || ap.robot_md_sha256 || "";
+    const sigRaw = ms.signature || ap.signature || {};
+    const sigObj = Array.isArray(sigRaw) ? (sigRaw[0] || {}) : sigRaw;
+    const sigValid = Boolean(sigObj.valid ?? sigObj.verified ?? sum.signatureValid ?? ms.initialized);
+    const sigAlg = sigObj.alg || sigObj.profile || sum.signatureProfile || "pqc-hybrid-v1";
+    const sigKid = sigObj.kid || "";
+    const sigPqKid = sigObj.pq_kid || sigObj.pqKid || "";
+
+    const rawEntries = Array.isArray(ms.entries) ? ms.entries : (Array.isArray(ap.entries) ? ap.entries : []);
+    const entries = rawEntries.map((e) => {
+      const gp = e.grasp_prior || e.graspPrior || null;
+      const prov = e.provenance || {};
+      const okCnt = Number(gp?.success_count ?? gp?.successCount ?? 0);
+      const failCnt = Number(gp?.failure_count ?? gp?.failureCount ?? 0);
+      return {
+        id: e.id || e.label || "entry",
+        label: e.label || e.id || "object",
+        role: e.role || "object",
+        policy: e.policy || "allow",
+        hazardTags: Array.isArray(e.hazard_tags || e.hazardTags) ? (e.hazard_tags || e.hazardTags) : [],
+        sizeMm: Array.isArray(e.size_mm || e.sizeMm) ? (e.size_mm || e.sizeMm) : null,
+        xyzM: Array.isArray(e.xyz_m || e.xyzM) ? (e.xyz_m || e.xyzM) : null,
+        graspPrior: gp,
+        sourceTier: prov.source_tier || prov.sourceTier || e.sourceTier || "T1_MEMORY",
+        confidence: Number.isFinite(Number(prov.confidence ?? e.confidence)) ? Number(prov.confidence ?? e.confidence) : null,
+        hitCount: Number(e.hit_count ?? e.hitCount ?? (okCnt + failCnt)),
+        successCount: okCnt,
+        failureCount: failCnt
+      };
+    });
+
+    const rawAdapters = Array.isArray(ms.adapters) ? ms.adapters : (Array.isArray(ap.adapters) ? ap.adapters : []);
+    const adapters = rawAdapters.map((a) => ({
+      id: a.id || a.adapterId || "adapter",
+      kind: a.kind || "lora_vlm",
+      baseModel: a.base_model || a.baseModel || "",
+      backend: a.backend || "vllm",
+      pathOrRef: a.path_or_ref || a.pathOrRef || "",
+      sha256: a.sha256 || "",
+      sizeMb: Number.isFinite(Number(a.size_mb ?? a.sizeMb)) ? Number(a.size_mb ?? a.sizeMb) : null,
+      evalMetrics: a.eval_metrics || a.evalMetrics || null,
+      active: Boolean(a.active),
+      safetyCredit: a.safety_credit || a.safetyCredit || "0_PL_SIL"
+    }));
+
+    const rawPacks = Array.isArray(ms.packs) ? ms.packs : [];
+    const packs = rawPacks.map((p) => {
+      if (typeof p === "string") return { packId: p, entryCount: null, signatureValid: true, active: p === packId };
+      const id = p.packId || p.pack_id || p.id || "default";
+      return {
+        packId: id,
+        entryCount: Number.isFinite(Number(p.entryCount ?? p.entry_count)) ? Number(p.entryCount ?? p.entry_count) : null,
+        signatureValid: p.signatureValid ?? p.signature_valid ?? true,
+        packSha256: p.packSha256 || p.pack_sha256 || "",
+        active: Boolean(p.active ?? (id === packId))
+      };
+    });
+    if (!packs.some((p) => p.packId === packId)) {
+      packs.unshift({ packId, entryCount: entries.length, signatureValid: sigValid, packSha256, active: true });
+    }
+
+    const cpRaw = ms.cascadePolicy || ms.cascade_policy || ap.cascade_policy || {};
+    const t2Obj = cpRaw.t2_local_vlm || cpRaw.t2LocalVlm || {};
+    const cascadePolicy = {
+      t1Enabled: cpRaw.t1Enabled ?? cpRaw.t1_enabled ?? true,
+      t1ConfidenceThreshold: Number(cpRaw.t1ConfidenceThreshold ?? cpRaw.t1_confidence_threshold ?? 0.78),
+      autoRatchet: cpRaw.autoRatchet ?? cpRaw.auto_ratchet ?? true,
+      useLocalVlm: Boolean(cpRaw.useLocalVlm ?? cpRaw.use_local_vlm ?? t2Obj.enabled ?? false),
+      localVlmBackend: String(cpRaw.localVlmBackend ?? cpRaw.local_vlm_backend ?? t2Obj.backend ?? "ollama"),
+      localVlmEndpoint: String(cpRaw.localVlmEndpoint ?? cpRaw.local_vlm_endpoint ?? t2Obj.endpoint ?? BACKEND_DEFAULT_ENDPOINTS[cpRaw.localVlmBackend || t2Obj.backend || "ollama"] ?? "http://127.0.0.1:11434"),
+      localVlmModel: String(cpRaw.localVlmModel ?? cpRaw.local_vlm_model ?? t2Obj.model ?? "gemma4:e2b"),
+      localVlmAdapter: String(cpRaw.localVlmAdapter ?? cpRaw.local_vlm_adapter ?? t2Obj.adapter ?? ""),
+      t3EscalationEnabled: cpRaw.t3EscalationEnabled ?? cpRaw.t3_escalation_enabled ?? true
+    };
+
+    const csRaw = ms.cascadeStats || ms.cascade_stats || ap.cascade_stats || {};
+    const tierCounts = csRaw.tierCounts || csRaw.tier_counts || {};
+    const normTierStat = (upper, lower, fallbackLat) => {
+      const obj = csRaw[upper] || csRaw[lower] || {};
+      const cnt = Number(obj.count ?? tierCounts[upper] ?? tierCounts[lower] ?? 0);
+      const avg = Number(obj.avgLatencyMs ?? obj.avg_latency_ms ?? obj.lastLatencyMs ?? obj.last_latency_ms ?? fallbackLat);
+      const last = Number(obj.lastLatencyMs ?? obj.last_latency_ms ?? avg);
+      return { count: Number.isFinite(cnt) ? cnt : 0, avgLatencyMs: Number.isFinite(avg) ? avg : null, lastLatencyMs: Number.isFinite(last) ? last : null };
+    };
+    const t0 = normTierStat("T0", "t0", 0.12);
+    const t1 = normTierStat("T1", "t1", null);
+    const t2 = normTierStat("T2", "t2", null);
+    const t3 = normTierStat("T3", "t3", null);
+    const totalNonT0 = t1.count + t2.count + t3.count;
+    const t1HitRatePct = Number.isFinite(Number(csRaw.t1HitRatePct ?? csRaw.t1_hit_rate_pct ?? sum.t1HitRatePct))
+      ? Number(csRaw.t1HitRatePct ?? csRaw.t1_hit_rate_pct ?? sum.t1HitRatePct)
+      : (totalNonT0 > 0 ? Math.round((t1.count / totalNonT0) * 1000) / 10 : null);
+    const lastTierUsed = csRaw.lastTierUsed || csRaw.last_tier_used || sum.lastTierUsed || null;
+    const lastLatencyMs = Number.isFinite(Number(csRaw.lastLatencyMs ?? csRaw.last_latency_ms ?? sum.lastLatencyMs))
+      ? Number(csRaw.lastLatencyMs ?? csRaw.last_latency_ms ?? sum.lastLatencyMs)
+      : (t1.lastLatencyMs ?? null);
+
+    return {
+      initialized: Boolean(ms.initialized ?? true),
+      packId, packSha256, robotMdSha256,
+      signature: { valid: sigValid, alg: sigAlg, kid: sigKid, pqKid: sigPqKid, reason: sigObj.reason || sigObj.error || "" },
+      entries, adapters, packs, cascadePolicy,
+      cascadeStats: { t0, t1, t2, t3, t1HitRatePct, lastTierUsed, lastLatencyMs },
+      colabCommand: raw.colabCommand || ms.colabCommand || ms.colab_command || defaultColabCmd(state.workspaceDir),
+      safetyNotice: raw.safetyNotice || ms.safetyNotice || ms.safety_notice || ""
+    };
+  }
+  function applyMemoryStatePayload(res, deferRender) {
+    const norm = normalizeMemoryState(res);
+    if (!norm) return;
+    state.memoryState = norm;
+    state.cellMemorySummary = {
+      activePackId: norm.packId,
+      activePackSha256: norm.packSha256,
+      entryCount: norm.entries.length,
+      adapterCount: norm.adapters.length,
+      signatureValid: norm.signature.valid,
+      signatureProfile: norm.signature.alg,
+      t1HitRatePct: norm.cascadeStats.t1HitRatePct,
+      lastTierUsed: norm.cascadeStats.lastTierUsed,
+      lastLatencyMs: norm.cascadeStats.lastLatencyMs
+    };
+    if (!deferRender) renderMemoryWeights();
+  }
+  function syncMemoryDrawerVisibility() {
+    const panel = $("memoryWeightsPanel"); const btn = $("btnToggleMemoryDrawer");
+    const isOpen = state.expMode === "guided" ? false : Boolean(state.memoryDrawerOpen);
+    if (panel) panel.classList.toggle("collapsed", !isOpen);
+    if (btn) {
+      btn.classList.toggle("btn-accent", isOpen);
+      btn.setAttribute("aria-pressed", isOpen ? "true" : "false");
+    }
+  }
+  function renderMemoryWeights() {
+    syncMemoryDrawerVisibility();
+    const ms = state.memoryState;
+    const sum = state.cellMemorySummary || {};
+    const packId = ms ? ms.packId : (sum.activePackId || "default");
+    const sigValid = ms ? ms.signature.valid : Boolean(sum.signatureValid);
+    const sigAlg = ms ? ms.signature.alg : (sum.signatureProfile || "pqc-hybrid-v1");
+    const hitRate = ms ? ms.cascadeStats.t1HitRatePct : (Number.isFinite(Number(sum.t1HitRatePct)) ? Number(sum.t1HitRatePct) : null);
+    const t1Lat = ms && Number.isFinite(ms.cascadeStats.t1.lastLatencyMs)
+      ? ms.cascadeStats.t1.lastLatencyMs
+      : (Number.isFinite(Number(sum.lastLatencyMs)) ? Number(sum.lastLatencyMs) : null);
+
+    // 1. Guided 1-line status pill
+    const gTxt = $("guidedMemoryText"); const gTag = $("guidedMemorySigTag"); const gPill = $("guidedMemoryPill");
+    if (gTxt) {
+      const hrTxt = hitRate !== null ? (Math.round(hitRate) + "% T1 hit") : "T1 ready";
+      const latTxt = t1Lat !== null ? ((t1Lat < 10 ? t1Lat.toFixed(1) : Math.round(t1Lat)) + " ms") : "<10 ms";
+      gTxt.textContent = "Memory: " + packId + " · " + hrTxt + " · " + latTxt;
+    }
+    if (gTag) {
+      gTag.textContent = sigValid ? sigAlg : "Uninit";
+      gTag.className = "badge " + (sigValid ? "allow" : "l0");
+    }
+    if (gPill) {
+      gPill.classList.toggle("is-off", !ms && !sum.activePackId);
+      gPill.classList.toggle("is-warn", Boolean(ms && !sigValid));
+    }
+
+    if (!ms) return;
+
+    // 2. Panel header & cryptographic badge
+    const sigBadge = $("mwSigBadge");
+    if (sigBadge) {
+      sigBadge.className = "badge " + (ms.signature.valid ? "allow" : (ms.initialized ? "deny" : "l0"));
+      sigBadge.textContent = ms.signature.valid
+        ? (ms.signature.alg + " · VERIFIED")
+        : (ms.initialized ? "SIG CHECK NEEDED" : "NOT INITIALIZED");
+    }
+    const shaMeta = $("mwPackShaMeta");
+    if (shaMeta) {
+      const activeAdp = ms.adapters.find((a) => a.active);
+      shaMeta.textContent = "pack: " + ms.packId + (ms.packSha256 ? (" · #" + shortSha(ms.packSha256, 8)) : "")
+        + " · " + ms.entries.length + " entries"
+        + (activeAdp ? (" · active: " + activeAdp.id) : "");
+    }
+
+    // 3. 4-Tier Latency Cascade Bar
+    const cs = ms.cascadeStats;
+    const cp = ms.cascadePolicy;
+    const totalCalls = Math.max(1, cs.t1.count + cs.t2.count + cs.t3.count);
+    const lastTier = String(cs.lastTierUsed || "").toUpperCase();
+    const fmtMs = (v) => (v !== null && Number.isFinite(v)) ? ((v < 10 ? v.toFixed(1) : Math.round(v)) + " ms") : "-- ms";
+    if ($("mwTierT0Val")) $("mwTierT0Val").textContent = fmtMs(cs.t0.lastLatencyMs ?? 0.1);
+    if ($("mwTierT0Meta")) $("mwTierT0Meta").textContent = "Envelope 0.2 · " + cs.t0.count + " checks (final)";
+    if ($("mwTierT1Val")) $("mwTierT1Val").textContent = fmtMs(cs.t1.lastLatencyMs ?? cs.t1.avgLatencyMs);
+    if ($("mwTierT1Bar")) $("mwTierT1Bar").style.width = (cs.t1HitRatePct !== null ? Math.min(100, Math.max(4, cs.t1HitRatePct)) : 0) + "%";
+    if ($("mwTierT1Meta")) $("mwTierT1Meta").textContent = (cs.t1HitRatePct !== null ? (Math.round(cs.t1HitRatePct) + "% hit") : "0 hits") + " · " + cs.t1.count + " recalls";
+    if ($("mwTierT2Val")) $("mwTierT2Val").textContent = cp.useLocalVlm ? fmtMs(cs.t2.lastLatencyMs ?? cs.t2.avgLatencyMs) : "OFF";
+    if ($("mwTierT2Bar")) $("mwTierT2Bar").style.width = cp.useLocalVlm ? Math.min(100, Math.round((cs.t2.count / totalCalls) * 100)) + "%" : "0%";
+    if ($("mwTierT2Meta")) $("mwTierT2Meta").textContent = cp.useLocalVlm ? (cp.localVlmBackend + " · " + cp.localVlmModel + (cp.localVlmAdapter ? (" +" + cp.localVlmAdapter) : "")) : "Opt-in OFF · loopback";
+    if ($("mwTierT3Val")) $("mwTierT3Val").textContent = fmtMs(cs.t3.lastLatencyMs ?? cs.t3.avgLatencyMs);
+    if ($("mwTierT3Bar")) $("mwTierT3Bar").style.width = Math.min(100, Math.round((cs.t3.count / totalCalls) * 100)) + "%";
+    if ($("mwTierT3Meta")) $("mwTierT3Meta").textContent = (cp.t3EscalationEnabled ? "Escalation ready" : "Offline only") + " · " + cs.t3.count + " calls";
+    if ($("mwTierCardT0")) $("mwTierCardT0").classList.toggle("is-last", lastTier.includes("T0"));
+    if ($("mwTierCardT1")) $("mwTierCardT1").classList.toggle("is-last", lastTier.includes("T1") || lastTier.includes("MEMORY"));
+    if ($("mwTierCardT2")) $("mwTierCardT2").classList.toggle("is-last", lastTier.includes("T2") || lastTier.includes("VLM"));
+    if ($("mwTierCardT3")) $("mwTierCardT3").classList.toggle("is-last", lastTier.includes("T3") || lastTier.includes("FRONTIER"));
+
+    // 4. Operator controls (Pack selector, Promote Mark selector, T2 toggle)
+    const packSel = $("mwPackSelect");
+    if (packSel && document.activeElement !== packSel) {
+      packSel.innerHTML = ms.packs.map((p) =>
+        '<option value="' + escapeHtml(p.packId) + '"' + (p.packId === ms.packId ? " selected" : "") + '>' +
+          escapeHtml(p.packId + (p.entryCount !== null ? (" (" + p.entryCount + ")") : "")) +
+        '</option>'
+      ).join("");
+    }
+    const markSel = $("mwPromoteMarkSelect");
+    if (markSel && document.activeElement !== markSel) {
+      const marks = (typeof scene !== "undefined" && Array.isArray(scene.marks)) ? scene.marks : [];
+      const opts = [];
+      if (state.selectedMark && state.selectedMark.label) {
+        opts.push('<option value="' + escapeHtml(state.selectedMark.id || state.selectedMark.label) + '">Selected: ' + escapeHtml(state.selectedMark.label) + '</option>');
+      }
+      for (const m of marks) {
+        if (!m || !m.label) continue;
+        if (state.selectedMark && m.label === state.selectedMark.label) continue;
+        opts.push('<option value="' + escapeHtml(m.id || m.label) + '">Mark: ' + escapeHtml(m.label) + '</option>');
+      }
+      opts.push('<option value="__tcp__">Current TCP (' + state.tcp.map((v) => Math.round(v * 1000)).join(",") + ' mm)</option>');
+      markSel.innerHTML = opts.join("");
+    }
+    if ($("mwT2EnableChk")) $("mwT2EnableChk").checked = Boolean(cp.useLocalVlm);
+    const bkQuick = $("mwBackendQuickSelect");
+    if (bkQuick && document.activeElement !== bkQuick) bkQuick.value = cp.localVlmBackend || "ollama";
+
+    // 5. Engineer Pack Metadata & Backend Switcher
+    if ($("mwMetaProfile")) $("mwMetaProfile").textContent = ms.signature.alg + (ms.signature.valid ? " (ML-DSA-65 + Ed25519)" : " (unverified)");
+    if ($("mwMetaPackSha")) $("mwMetaPackSha").textContent = ms.packSha256 ? shortSha(ms.packSha256, 14) : "--";
+    if ($("mwMetaRobotSha")) $("mwMetaRobotSha").textContent = ms.robotMdSha256 ? shortSha(ms.robotMdSha256, 12) : shortSha(computeCharterSha(), 12);
+    if ($("mwMetaKid")) $("mwMetaKid").textContent = (ms.signature.kid ? ms.signature.kid.slice(0, 14) : (state.charterKid || "--")) + (ms.signature.pqKid ? (" · pq:" + ms.signature.pqKid) : "");
+    if ($("mwT1EnableChk")) $("mwT1EnableChk").checked = Boolean(cp.t1Enabled);
+    if ($("mwAutoRatchetChk")) $("mwAutoRatchetChk").checked = Boolean(cp.autoRatchet);
+    if ($("mwT3EnableChk")) $("mwT3EnableChk").checked = Boolean(cp.t3EscalationEnabled);
+    if ($("mwT1ThreshInput") && document.activeElement !== $("mwT1ThreshInput")) $("mwT1ThreshInput").value = String(cp.t1ConfidenceThreshold);
+    document.querySelectorAll("#mwBackendSwitch .mw-backend-btn").forEach((b) => {
+      b.classList.toggle("active", b.getAttribute("data-mw-backend") === (cp.localVlmBackend || "ollama"));
+    });
+    if ($("mwVlmEndpoint") && document.activeElement !== $("mwVlmEndpoint")) $("mwVlmEndpoint").value = cp.localVlmEndpoint || BACKEND_DEFAULT_ENDPOINTS[cp.localVlmBackend || "ollama"] || "http://127.0.0.1:11434";
+    if ($("mwVlmModel") && document.activeElement !== $("mwVlmModel")) $("mwVlmModel").value = cp.localVlmModel || "gemma4:e2b";
+    if ($("mwVlmAdapter") && document.activeElement !== $("mwVlmAdapter")) $("mwVlmAdapter").value = cp.localVlmAdapter || "";
+
+    // 6. Ratcheted Entries Table
+    if ($("mwEntriesCountMeta")) $("mwEntriesCountMeta").textContent = ms.entries.length + (ms.entries.length === 1 ? " entry" : " entries");
+    const eBody = $("mwEntriesTableBody");
+    if (eBody) {
+      if (!ms.entries.length) {
+        eBody.innerHTML = '<tr><td colspan="6" style="color:var(--text-muted)">No ratcheted entries in pack yet. Click Promote Mark to Memory or add one below.</td></tr>';
+      } else {
+        eBody.innerHTML = ms.entries.map((e) => {
+          const polCls = e.policy === "veto_hazard" ? "deny" : (e.policy === "escalate_l1" ? "l1" : "allow");
+          const hazTxt = e.hazardTags.length ? ('<div class="mono" style="font-size:9px;color:var(--c-deny)">' + escapeHtml(e.hazardTags.join(", ")) + '</div>') : "";
+          const dimTxt = e.sizeMm ? (e.sizeMm.map((n) => Math.round(n)).join("x") + "mm") : "--";
+          const xyzTxt = e.xyzM ? ("(" + e.xyzM.map((n) => Math.round(Number(n) * 1000)).join(",") + ")mm") : "";
+          const gp = e.graspPrior;
+          const gpTxt = gp
+            ? ("grip " + Math.round(Number(gp.gripper_pct ?? gp.gripperPct ?? 50)) + "% · load " + Math.round(Number(gp.expected_load_pct ?? gp.expectedLoadPct ?? 0)) + "%")
+            : "none";
+          const hitsTxt = e.hitCount + " hits (" + e.successCount + "/" + e.failureCount + ")";
+          return '<tr>' +
+            '<td><strong class="mono">' + escapeHtml(e.label) + '</strong><div class="mono" style="font-size:9.5px;color:var(--text-muted)">' + escapeHtml(e.role) + '</div></td>' +
+            '<td><span class="badge ' + polCls + '">' + escapeHtml(e.policy) + '</span>' + hazTxt + '</td>' +
+            '<td class="mono" style="font-size:10px">' + escapeHtml(dimTxt) + '<div style="color:var(--text-muted);font-size:9px">' + escapeHtml(xyzTxt) + '</div></td>' +
+            '<td class="mono" style="font-size:10px">' + escapeHtml(gpTxt) + '</td>' +
+            '<td class="mono" style="font-size:10px">' + escapeHtml(hitsTxt) + '<div style="color:var(--text-muted);font-size:9px">' + escapeHtml(e.sourceTier) + '</div></td>' +
+            '<td><button type="button" class="btn btn-sm" data-mem-forget="' + escapeHtml(e.id) + '" title="Remove entry and re-sign pack">Forget</button></td>' +
+          '</tr>';
+        }).join("");
+      }
+    }
+
+    // 7. Adjustable Weights / LoRA / ONNX Micro-Head Table
+    if ($("mwAdaptersCountMeta")) $("mwAdaptersCountMeta").textContent = ms.adapters.length + (ms.adapters.length === 1 ? " adapter" : " adapters");
+    const aBody = $("mwAdaptersTableBody");
+    if (aBody) {
+      if (!ms.adapters.length) {
+        aBody.innerHTML = '<tr><td colspan="6" style="color:var(--text-muted)">No adjustable weights pinned yet (0 MB Core). Pin a SHA-256 verified LoRA or ONNX micro-head below.</td></tr>';
+      } else {
+        aBody.innerHTML = ms.adapters.map((a) => {
+          const shaShort = shortSha(a.sha256, 12) || "unpinned";
+          const sizeTxt = a.sizeMb !== null ? (a.sizeMb.toFixed(2) + " MB") : "--";
+          const metTxt = a.evalMetrics && typeof a.evalMetrics === "object"
+            ? Object.entries(a.evalMetrics).slice(0, 2).map(([k, v]) => k + ":" + v).join(" ")
+            : "";
+          return '<tr>' +
+            '<td><strong class="mono">' + escapeHtml(a.id) + '</strong><div class="mono" style="font-size:9.5px;color:var(--text-muted)">' + escapeHtml(a.kind) + ' · 0 PL/SIL</div></td>' +
+            '<td class="mono" style="font-size:10px">' + escapeHtml(a.baseModel || "--") + '<div style="color:var(--c-l2);font-size:9.5px">' + escapeHtml(a.backend) + '</div></td>' +
+            '<td class="mono" style="font-size:10px" title="' + escapeHtml(a.sha256 || "") + '">' + escapeHtml(shaShort) + '<div style="color:var(--text-muted);font-size:9px;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + escapeHtml(a.pathOrRef) + '</div></td>' +
+            '<td class="mono" style="font-size:10px">' + escapeHtml(sizeTxt) + '<div style="color:var(--text-muted);font-size:9px">' + escapeHtml(metTxt) + '</div></td>' +
+            '<td><span class="badge ' + (a.active ? "allow" : "") + '">' + (a.active ? "ACTIVE" : "IDLE") + '</span></td>' +
+            '<td><button type="button" class="btn btn-sm ' + (a.active ? "" : "btn-accent") + '" data-mem-adp-act="' + (a.active ? "deactivate" : "activate") + '" data-mem-adp-id="' + escapeHtml(a.id) + '">' + (a.active ? "Deactivate" : "Activate") + '</button></td>' +
+          '</tr>';
+        }).join("");
+      }
+    }
+
+    // 8. Colab Sleep-Time Consolidation Command
+    if ($("mwColabCmd")) $("mwColabCmd").textContent = ms.colabCommand || defaultColabCmd(state.workspaceDir);
+    if ($("mwColabStatus") && state.memoryExportStatus) $("mwColabStatus").textContent = state.memoryExportStatus;
+  }
+  async function fetchMemoryState(verifyFlag) {
+    const res = await bridge.callTool("workbench_memory_state", withWorkspace({
+      includeEntries: true,
+      includePacks: true,
+      includeAdapters: true,
+      verify: Boolean(verifyFlag)
+    }));
+    if (res && typeof res === "object") applyMemoryStatePayload(res, false);
+    return res;
+  }
+  async function promoteMarkOrPoseToMemory(explicitMark) {
+    let targetMark = explicitMark || null;
+    if (!targetMark) {
+      const selVal = ($("mwPromoteMarkSelect") || {}).value || "";
+      if (selVal && selVal !== "__tcp__") {
+        const marks = (typeof scene !== "undefined" && Array.isArray(scene.marks)) ? scene.marks : [];
+        targetMark = (state.selectedMark && (state.selectedMark.id === selVal || state.selectedMark.label === selVal))
+          ? state.selectedMark
+          : (marks.find((m) => m && (m.id === selVal || m.label === selVal)) || null);
+      }
+    }
+    let res = null;
+    if (targetMark && targetMark.label) {
+      const wp = resolveMarkWorldM(targetMark) || state.tcp.slice();
+      res = await bridge.callTool("workbench_memory_action", withWorkspace({
+        action: "promote_mark",
+        markId: targetMark.id || targetMark.label,
+        label: targetMark.label,
+        role: targetMark.role || "object",
+        policy: targetMark.role === "keep-out" ? "veto_hazard" : "allow",
+        xyz_m: wp,
+        note: targetMark.note || "Promoted from Workbench scene mark (0 PL/SIL)"
+      }));
+    } else {
+      const lbl = "tcp_pose_" + state.tcp.map((v) => Math.round(v * 1000)).join("_");
+      res = await bridge.callTool("workbench_memory_action", withWorkspace({
+        action: "remember",
+        label: lbl,
+        role: "landmark",
+        policy: "allow",
+        xyz_m: state.tcp.slice(),
+        graspPrior: {
+          dx_m: 0, dy_m: 0, dz_m: 0, yaw_deg: 0,
+          gripper_pct: state.gripperPct,
+          expected_load_pct: Number(state.servoTelemetry?.maxLoadPct || 12)
+        },
+        note: "Promoted from live Workbench TCP pose (0 PL/SIL)"
+      }));
+    }
+    if (res) {
+      applyMemoryStatePayload(res, false);
+      showToast("Promoted to signed T1 Cell Swap Memory (" + (targetMark ? targetMark.label : "current TCP") + ")");
+    }
+  }
+  async function saveCascadeSettings(overrides) {
+    const cur = (state.memoryState && state.memoryState.cascadePolicy) || {};
+    const backend = (overrides && overrides.localVlmBackend) || ($("mwBackendQuickSelect") && $("mwBackendQuickSelect").value) || cur.localVlmBackend || "ollama";
+    const epInp = $("mwVlmEndpoint");
+    const epVal = (overrides && overrides.localVlmEndpoint) || (epInp && epInp.value.trim()) || BACKEND_DEFAULT_ENDPOINTS[backend] || "http://127.0.0.1:11434";
+    const modInp = $("mwVlmModel");
+    const adpInp = $("mwVlmAdapter");
+    const t1Thr = Number(($("mwT1ThreshInput") && $("mwT1ThreshInput").value) || cur.t1ConfidenceThreshold || 0.78);
+    const res = await bridge.callTool("workbench_memory_action", withWorkspace({
+      action: "set_cascade",
+      t1Enabled: (overrides && typeof overrides.t1Enabled === "boolean") ? overrides.t1Enabled : ($("mwT1EnableChk") ? Boolean($("mwT1EnableChk").checked) : (cur.t1Enabled !== false)),
+      t1ConfidenceThreshold: Number.isFinite(t1Thr) ? Math.max(0.1, Math.min(0.99, t1Thr)) : 0.78,
+      autoRatchet: (overrides && typeof overrides.autoRatchet === "boolean") ? overrides.autoRatchet : ($("mwAutoRatchetChk") ? Boolean($("mwAutoRatchetChk").checked) : (cur.autoRatchet !== false)),
+      useLocalVlm: (overrides && typeof overrides.useLocalVlm === "boolean") ? overrides.useLocalVlm : ($("mwT2EnableChk") ? Boolean($("mwT2EnableChk").checked) : Boolean(cur.useLocalVlm)),
+      localVlmBackend: backend,
+      localVlmEndpoint: epVal,
+      localVlmModel: (modInp && modInp.value.trim()) || cur.localVlmModel || "gemma4:e2b",
+      localVlmAdapter: (adpInp && adpInp.value.trim()) || "",
+      t3EscalationEnabled: (overrides && typeof overrides.t3EscalationEnabled === "boolean") ? overrides.t3EscalationEnabled : ($("mwT3EnableChk") ? Boolean($("mwT3EnableChk").checked) : (cur.t3EscalationEnabled !== false))
+    }));
+    if (res) {
+      applyMemoryStatePayload(res, false);
+      showToast("Saved Latency Cascade policy (T2: " + backend + ", 0 PL/SIL)");
+    }
+  }
   function renderAll() {
     renderTopBar(); renderExperienceAndEcosystem(); renderBobControls(); renderCameraFeed();
     renderPipCam(); renderTelemetry(); renderJointManipulator(false); renderWatchSpace();
-    renderMarkActionBar(); renderTeachWaypoints(); renderPreviewBanner(); renderBoundsEditor();
-    renderCharter(); renderReceipts(); renderBench(); renderCanvases();
+    renderMemoryWeights(); renderMarkActionBar(); renderTeachWaypoints(); renderPreviewBanner();
+    renderBoundsEditor(); renderCharter(); renderReceipts(); renderBench(); renderCanvases();
   }
 
   /* ==================== INTERACTIONS: CELL COCKPIT ==================== */
@@ -9424,6 +10484,216 @@
     if (btnToggleWatchSpace) {
       btnToggleWatchSpace.addEventListener("click", () => { state.watchSpaceDrawerOpen = !state.watchSpaceDrawerOpen; syncWatchSpaceVisibility(); });
     }
+    const btnToggleMemoryDrawer = $("btnToggleMemoryDrawer");
+    if (btnToggleMemoryDrawer) {
+      btnToggleMemoryDrawer.addEventListener("click", () => {
+        state.memoryDrawerOpen = !state.memoryDrawerOpen;
+        syncMemoryDrawerVisibility();
+        if (state.memoryDrawerOpen && !state.memoryState) fetchMemoryState(true).catch(() => {});
+      });
+    }
+    const guidedMemoryPill = $("guidedMemoryPill");
+    if (guidedMemoryPill) {
+      guidedMemoryPill.addEventListener("click", () => {
+        state.memoryDrawerOpen = true;
+        applyExpMode("operator", true);
+        if (!state.memoryState) fetchMemoryState(true).catch(() => {});
+        const panel = $("memoryWeightsPanel");
+        if (panel) panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
+    }
+    const btnMarkPromoteMemory = $("btnMarkPromoteMemory");
+    if (btnMarkPromoteMemory) {
+      btnMarkPromoteMemory.addEventListener("click", () => {
+        if (state.selectedMark) promoteMarkOrPoseToMemory(state.selectedMark).catch(() => {});
+      });
+    }
+    const btnMemRefresh = $("btnMemRefresh");
+    if (btnMemRefresh) {
+      btnMemRefresh.addEventListener("click", async () => {
+        btnMemRefresh.disabled = true; btnMemRefresh.textContent = "Loading...";
+        try { await fetchMemoryState(true); showToast("Refreshed signed .graftmem pack & cascade telemetry"); }
+        finally { btnMemRefresh.disabled = false; btnMemRefresh.textContent = "Refresh"; }
+      });
+    }
+    const btnMemVerify = $("btnMemVerify");
+    if (btnMemVerify) {
+      btnMemVerify.addEventListener("click", async () => {
+        btnMemVerify.disabled = true; btnMemVerify.textContent = "Verifying...";
+        try {
+          const res = await bridge.callTool("workbench_memory_action", withWorkspace({ action: "verify", requirePq: true }));
+          if (res) applyMemoryStatePayload(res, false);
+          const ok = Boolean(res && res.ok !== false && (!res.result || res.result.valid !== false));
+          showToast(ok ? "Verified pqc-hybrid-v1 (ML-DSA-65 + Ed25519) signature" : "Signature verification failed (fail-closed)");
+        } finally { btnMemVerify.disabled = false; btnMemVerify.textContent = "Verify Sig"; }
+      });
+    }
+    const btnMemSwapPack = $("btnMemSwapPack");
+    if (btnMemSwapPack) {
+      btnMemSwapPack.addEventListener("click", async () => {
+        const pid = ($("mwPackSelect") || {}).value;
+        if (!pid) return;
+        const res = await bridge.callTool("workbench_memory_action", withWorkspace({ action: "swap_pack", packId: pid }));
+        if (res) { applyMemoryStatePayload(res, false); showToast("Swapped active .graftmem pack -> " + pid); }
+      });
+    }
+    const btnMemCreatePack = $("btnMemCreatePack");
+    if (btnMemCreatePack) {
+      btnMemCreatePack.addEventListener("click", async () => {
+        const inp = $("mwNewPackId"); const pid = (inp && inp.value.trim()) || "";
+        if (!pid) { showToast("Enter a new pack ID first"); return; }
+        const res = await bridge.callTool("workbench_memory_action", withWorkspace({ action: "create_pack", packId: pid, createIfMissing: true }));
+        if (res) { applyMemoryStatePayload(res, false); if (inp) inp.value = ""; showToast("Created & signed swap pack '" + pid + "'"); }
+      });
+    }
+    const btnMemInitPack = $("btnMemInitPack");
+    if (btnMemInitPack) {
+      btnMemInitPack.addEventListener("click", async () => {
+        const res = await bridge.callTool("workbench_memory_action", withWorkspace({ action: "init" }));
+        if (res) { applyMemoryStatePayload(res, false); showToast("Initialized & signed active .graftmem pack (pqc-hybrid-v1)"); }
+      });
+    }
+    const btnMemPromoteMark = $("btnMemPromoteMark");
+    if (btnMemPromoteMark) {
+      btnMemPromoteMark.addEventListener("click", () => { promoteMarkOrPoseToMemory(null).catch(() => {}); });
+    }
+    const mwT2EnableChk = $("mwT2EnableChk");
+    if (mwT2EnableChk) {
+      mwT2EnableChk.addEventListener("change", () => { saveCascadeSettings({ useLocalVlm: Boolean(mwT2EnableChk.checked) }).catch(() => {}); });
+    }
+    const mwBackendQuickSelect = $("mwBackendQuickSelect");
+    if (mwBackendQuickSelect) {
+      mwBackendQuickSelect.addEventListener("change", () => {
+        const bk = mwBackendQuickSelect.value || "ollama";
+        const defEp = BACKEND_DEFAULT_ENDPOINTS[bk] || "http://127.0.0.1:11434";
+        if ($("mwVlmEndpoint")) $("mwVlmEndpoint").value = defEp;
+        saveCascadeSettings({ localVlmBackend: bk, localVlmEndpoint: defEp }).catch(() => {});
+      });
+    }
+    document.querySelectorAll("#mwBackendSwitch .mw-backend-btn").forEach((b) => {
+      b.addEventListener("click", () => {
+        const bk = b.getAttribute("data-mw-backend") || "ollama";
+        const defEp = BACKEND_DEFAULT_ENDPOINTS[bk] || "http://127.0.0.1:11434";
+        if ($("mwBackendQuickSelect")) $("mwBackendQuickSelect").value = bk;
+        if ($("mwVlmEndpoint")) $("mwVlmEndpoint").value = defEp;
+        document.querySelectorAll("#mwBackendSwitch .mw-backend-btn").forEach((x) => x.classList.toggle("active", x === b));
+      });
+    });
+    const btnMemSaveCascade = $("btnMemSaveCascade");
+    if (btnMemSaveCascade) { btnMemSaveCascade.addEventListener("click", () => { saveCascadeSettings({}).catch(() => {}); }); }
+    const btnMemApplyBackend = $("btnMemApplyBackend");
+    if (btnMemApplyBackend) {
+      btnMemApplyBackend.addEventListener("click", () => {
+        const activeBtn = document.querySelector("#mwBackendSwitch .mw-backend-btn.active");
+        const bk = (activeBtn && activeBtn.getAttribute("data-mw-backend")) || ($("mwBackendQuickSelect") && $("mwBackendQuickSelect").value) || "ollama";
+        saveCascadeSettings({ localVlmBackend: bk }).catch(() => {});
+      });
+    }
+    const btnMemRememberEntry = $("btnMemRememberEntry");
+    if (btnMemRememberEntry) {
+      btnMemRememberEntry.addEventListener("click", async () => {
+        const lbl = ($("mwAddLabel") && $("mwAddLabel").value.trim()) || "";
+        if (!lbl) { showToast("Enter an object label first"); return; }
+        const role = ($("mwAddRole") && $("mwAddRole").value) || "object";
+        const policy = ($("mwAddPolicy") && $("mwAddPolicy").value) || "allow";
+        const hazRaw = ($("mwAddHazards") && $("mwAddHazards").value.trim()) || "";
+        const hazardTags = hazRaw ? hazRaw.split(",").map((s) => s.trim()).filter(Boolean) : [];
+        const res = await bridge.callTool("workbench_memory_action", withWorkspace({
+          action: "remember",
+          label: lbl,
+          role,
+          policy,
+          hazardTags,
+          xyz_m: state.tcp.slice(),
+          note: "Added in Workbench Engineer Memory Manager (0 PL/SIL)"
+        }));
+        if (res) {
+          applyMemoryStatePayload(res, false);
+          if ($("mwAddLabel")) $("mwAddLabel").value = "";
+          if ($("mwAddHazards")) $("mwAddHazards").value = "";
+          showToast("Ratcheted '" + lbl + "' (" + policy + ") into signed .graftmem");
+        }
+      });
+    }
+    const mwEntriesTableBody = $("mwEntriesTableBody");
+    if (mwEntriesTableBody) {
+      mwEntriesTableBody.addEventListener("click", async (ev) => {
+        const btn = ev.target.closest("button[data-mem-forget]");
+        if (!btn) return;
+        const entryId = btn.getAttribute("data-mem-forget");
+        const res = await bridge.callTool("workbench_memory_action", withWorkspace({ action: "forget", entryId }));
+        if (res) { applyMemoryStatePayload(res, false); showToast("Removed memory entry & re-signed pack"); }
+      });
+    }
+    const btnMemRegisterAdapter = $("btnMemRegisterAdapter");
+    if (btnMemRegisterAdapter) {
+      btnMemRegisterAdapter.addEventListener("click", async () => {
+        const adapterId = ($("mwAdpId") && $("mwAdpId").value.trim()) || "";
+        const pathOrRef = ($("mwAdpPath") && $("mwAdpPath").value.trim()) || "";
+        if (!adapterId || !pathOrRef) { showToast("Enter adapter ID and path_or_ref first"); return; }
+        const kind = ($("mwAdpKind") && $("mwAdpKind").value) || "lora_vlm";
+        const baseModel = ($("mwAdpBaseModel") && $("mwAdpBaseModel").value.trim()) || "gemma4:e2b";
+        const backend = ($("mwAdpBackend") && $("mwAdpBackend").value) || "vllm";
+        const sha256 = ($("mwAdpSha") && $("mwAdpSha").value.trim()) || undefined;
+        const res = await bridge.callTool("workbench_memory_action", withWorkspace({
+          action: "register_adapter",
+          adapterId,
+          kind,
+          baseModel,
+          backend,
+          pathOrRef,
+          sha256,
+          active: false
+        }));
+        if (res) {
+          applyMemoryStatePayload(res, false);
+          if ($("mwAdpId")) $("mwAdpId").value = "";
+          if ($("mwAdpPath")) $("mwAdpPath").value = "";
+          if ($("mwAdpSha")) $("mwAdpSha").value = "";
+          showToast("Pinned adapter '" + adapterId + "' with SHA-256 digest (0 PL/SIL)");
+        }
+      });
+    }
+    const mwAdaptersTableBody = $("mwAdaptersTableBody");
+    if (mwAdaptersTableBody) {
+      mwAdaptersTableBody.addEventListener("click", async (ev) => {
+        const btn = ev.target.closest("button[data-mem-adp-act]");
+        if (!btn) return;
+        const act = btn.getAttribute("data-mem-adp-act");
+        const adapterId = btn.getAttribute("data-mem-adp-id");
+        if (!adapterId) return;
+        const res = act === "activate"
+          ? await bridge.callTool("workbench_memory_action", withWorkspace({ action: "activate_adapter", adapterId }))
+          : await bridge.callTool("workbench_memory_action", withWorkspace({ action: "deactivate_adapter", adapterId }));
+        if (res) {
+          applyMemoryStatePayload(res, false);
+          showToast((act === "activate" ? "Activated" : "Deactivated") + " adapter '" + adapterId + "' (0 PL/SIL)");
+        }
+      });
+    }
+    const btnMemExportColab = $("btnMemExportColab");
+    if (btnMemExportColab) {
+      btnMemExportColab.addEventListener("click", async () => {
+        btnMemExportColab.disabled = true; btnMemExportColab.textContent = "Exporting...";
+        try {
+          const res = await bridge.callTool("workbench_memory_action", withWorkspace({ action: "export_dataset", format: "jsonl" }));
+          if (res) {
+            const outP = (res.result && (res.result.outPath || res.result.path)) || ".robot-gate/memory/training_dataset.jsonl";
+            const cnt = (res.result && (res.result.recordCount ?? res.result.count)) ?? (state.memoryState ? state.memoryState.entries.length : 0);
+            state.memoryExportStatus = "Exported " + cnt + " record(s) -> " + outP + " · Run trainer/colab_consolidate.sh below (0 PL/SIL).";
+            applyMemoryStatePayload(res, false);
+            showToast("Exported JSONL dataset for Colab G4/H100 consolidation");
+          }
+        } finally { btnMemExportColab.disabled = false; btnMemExportColab.textContent = "Export Dataset for Colab G4/H100"; }
+      });
+    }
+    const btnCopyColabCmd = $("btnCopyColabCmd");
+    if (btnCopyColabCmd) {
+      btnCopyColabCmd.addEventListener("click", () => {
+        const el = $("mwColabCmd");
+        if (el) copyText(el.textContent.trim(), "Colab G4/H100 consolidation command");
+      });
+    }
     const btnWsToggleEnable = $("btnWsToggleEnable");
     if (btnWsToggleEnable) {
       btnWsToggleEnable.addEventListener("click", async () => {
@@ -9943,7 +11213,8 @@
   }
   setGripperPercent(state.gripperPct); updateServosFromTcp(state.tcp); seedInitialReceipts(); syncThemeIcons();
   state.jointDrawerOpen = state.expMode !== "guided"; state.teachDrawerOpen = state.expMode === "engineer";
-  syncJointDrawerVisibility(); syncTeachDrawerVisibility(); syncWatchSpaceVisibility(); wireEvents();
+  state.memoryDrawerOpen = state.expMode !== "guided";
+  syncJointDrawerVisibility(); syncTeachDrawerVisibility(); syncWatchSpaceVisibility(); syncMemoryDrawerVisibility(); wireEvents();
   wireSceneAndChat(); renderAll(); bridge.start();
 })();</script>
 </body>

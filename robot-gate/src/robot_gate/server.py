@@ -6491,4 +6491,231 @@ def create_app(
             res = verify_audit_chain(tmp)
         return {"valid": res.valid, "record_count": res.record_count, "error": res.error}
 
+    # --- Tier-1 Signed Cell Swap Memory & Adjustable Adapters (`/api/memory*`, 0 PL/SIL) ---
+    from .cell_memory import (
+        CELL_MEMORY_SAFETY_NOTICE,
+        activate_adapter as _cm_activate_adapter,
+        evaluate_micro_head as _cm_evaluate_micro_head,
+        export_training_jsonl as _cm_export_training_jsonl,
+        get_active_memory_summary as _cm_summary,
+        init_cell_memory as _cm_init,
+        list_memory_packs as _cm_list_packs,
+        load_cell_memory as _cm_load,
+        recall_entry as _cm_recall,
+        register_adapter as _cm_register_adapter,
+        remember_entry as _cm_remember,
+        swap_memory_pack as _cm_swap_pack,
+        verify_cell_memory as _cm_verify,
+    )
+
+    @app.get("/api/memory")
+    def get_api_memory(verify: bool = False, include_entries: bool = True) -> dict[str, Any]:
+        summary = _cm_summary(workspace_root, verify=bool(verify))
+        packs = _cm_list_packs(workspace_root)
+        entries: list[dict[str, Any]] = []
+        adapters: list[dict[str, Any]] = []
+        if summary.get("present"):
+            try:
+                doc = _cm_load(workspace_root)
+                if include_entries:
+                    entries = list(doc.get("entries") or [])
+                adapters = list(doc.get("adapters") or [])
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            **summary,
+            "entries": entries,
+            "adapters": adapters,
+            "packs": packs.get("packs", []),
+            "safety_notice": CELL_MEMORY_SAFETY_NOTICE,
+            "safety_credit": "0_PL_SIL",
+        }
+
+    @app.post("/api/memory/remember")
+    def post_api_memory_remember(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        label = str(payload.get("label") or "").strip()
+        if not label:
+            raise HTTPException(status_code=422, detail="label is required")
+        try:
+            res = _cm_remember(
+                workspace_root,
+                label=label,
+                entry_id=payload.get("entry_id") or payload.get("id"),
+                role=str(payload.get("role") or "object"),
+                policy=str(payload.get("policy") or "allow"),
+                hazard_tags=payload.get("hazard_tags") or (),
+                size_mm=payload.get("size_mm"),
+                xyz_m=payload.get("xyz_m"),
+                visual_embedding=payload.get("visual_embedding"),
+                color_rgb=payload.get("color_rgb"),
+                grasp_prior=payload.get("grasp_prior"),
+                source_tier=str(payload.get("source_tier") or "T2"),
+                confidence=float(payload.get("confidence", 0.90)),
+                receipt_sha256=payload.get("receipt_sha256"),
+                pack_id=payload.get("pack_id"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        append_audit_record(
+            workspace_root / config.audit_path,
+            event="memory.remember",
+            decision="RECORDED",
+            details={
+                "entry_id": res["entry"]["id"],
+                "policy": res["entry"]["policy"],
+                "pack_id": res["pack_id"],
+                "pack_sha256": str(res["pack_sha256"])[:16],
+            },
+        )
+        return res
+
+    @app.post("/api/memory/recall")
+    def post_api_memory_recall(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            res = _cm_recall(
+                workspace_root,
+                query_id=payload.get("query_id") or payload.get("id"),
+                query_label=str(payload.get("query_label") or payload.get("label") or ""),
+                query_role=str(payload.get("query_role") or payload.get("role") or ""),
+                query_hazard_tags=payload.get("hazard_tags") or (),
+                query_embedding=payload.get("query_embedding"),
+                color_rgb=payload.get("color_rgb"),
+                size_mm=payload.get("size_mm"),
+                xyz_m=payload.get("xyz_m"),
+                servo_load_pct=payload.get("servo_load_pct"),
+                threshold=payload.get("threshold"),
+                top_k=int(payload.get("top_k", 3)),
+                pack_id=payload.get("pack_id"),
+            )
+            if payload.get("evaluate_micro_head"):
+                res["micro_head"] = _cm_evaluate_micro_head(
+                    workspace_root,
+                    visual_embedding=(res.get("matched_entry") or {}).get("visual_embedding"),
+                    size_mm=payload.get("size_mm") or (res.get("matched_entry") or {}).get("size_mm"),
+                    joints_deg=payload.get("joints_deg"),
+                    servo_load_pct=payload.get("servo_load_pct"),
+                    following_error_deg=payload.get("following_error_deg"),
+                    grasp_prior=res.get("grasp_prior"),
+                )
+            return res
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/memory/swap")
+    def post_api_memory_swap(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        target_pack = str(payload.get("pack_id") or "").strip()
+        if not target_pack:
+            raise HTTPException(status_code=422, detail="pack_id is required")
+        try:
+            res = _cm_swap_pack(
+                workspace_root,
+                target_pack,
+                create_if_missing=bool(payload.get("create_if_missing", False)),
+                require_pq=bool(payload.get("require_pq", False)),
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        append_audit_record(
+            workspace_root / config.audit_path,
+            event="memory.swap",
+            decision="SWAPPED",
+            details={"pack_id": res["pack_id"], "pack_sha256": str(res["pack_sha256"])[:16]},
+        )
+        return res
+
+    @app.get("/api/memory/adapters")
+    def get_api_memory_adapters(verify: bool = False) -> dict[str, Any]:
+        summary = _cm_summary(workspace_root, verify=bool(verify))
+        adapters: list[dict[str, Any]] = []
+        if summary.get("present"):
+            try:
+                adapters = list(_cm_load(workspace_root).get("adapters") or [])
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "pack_id": summary.get("pack_id"),
+            "pack_sha256": summary.get("pack_sha256"),
+            "signature_valid": summary.get("signature_valid"),
+            "adapters": adapters,
+            "active_adapters": summary.get("active_adapters", []),
+            "t2_local_vlm": (summary.get("cascade_policy") or {}).get("t2_local_vlm"),
+            "safety_notice": CELL_MEMORY_SAFETY_NOTICE,
+            "safety_credit": "0_PL_SIL",
+        }
+
+    @app.post("/api/memory/adapters")
+    def post_api_memory_adapters(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        action = str(payload.get("action") or "register").strip().lower()
+        try:
+            if action in ("activate", "deactivate"):
+                aid = str(payload.get("adapter_id") or payload.get("id") or "").strip()
+                if not aid:
+                    raise HTTPException(status_code=422, detail="adapter_id is required")
+                res = _cm_activate_adapter(workspace_root, aid, active=(action == "activate"))
+                append_audit_record(
+                    workspace_root / config.audit_path,
+                    event=f"memory.adapter.{action}",
+                    decision="RECORDED",
+                    details={"adapter_id": aid, "pack_sha256": str(res["pack_sha256"])[:16]},
+                )
+                return res
+            if action == "verify":
+                return _cm_verify(workspace_root, require_pq=bool(payload.get("require_pq", False)))
+            if action == "init":
+                doc = _cm_init(
+                    workspace_root,
+                    pack_id=str(payload.get("pack_id") or "default"),
+                    overwrite=bool(payload.get("overwrite", False)),
+                )
+                return {"ok": True, "pack_id": doc["pack_id"], "pack_sha256": doc["pack_sha256"]}
+            # Default: register adapter
+            aid = str(payload.get("adapter_id") or payload.get("id") or "").strip()
+            if not aid:
+                raise HTTPException(status_code=422, detail="adapter_id is required")
+            res = _cm_register_adapter(
+                workspace_root,
+                adapter_id=aid,
+                kind=str(payload.get("kind") or "lora_vlm"),
+                base_model=str(payload.get("base_model") or "gemma4:e2b"),
+                backend=str(payload.get("backend") or "ollama"),
+                path_or_ref=str(payload.get("path_or_ref") or ""),
+                sha256=payload.get("sha256"),
+                size_mb=payload.get("size_mb"),
+                eval_metrics=payload.get("eval_metrics"),
+                active=bool(payload.get("active", False)),
+            )
+            append_audit_record(
+                workspace_root / config.audit_path,
+                event="memory.adapter.register",
+                decision="RECORDED",
+                details={"adapter_id": aid, "sha256": str(res["adapter"]["sha256"])[:16]},
+            )
+            return res
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/memory/export")
+    def post_api_memory_export(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            return _cm_export_training_jsonl(
+                workspace_root,
+                out_path=payload.get("out_path"),
+                include_audit_log=bool(payload.get("include_audit_log", True)),
+                include_bench_record=bool(payload.get("include_bench_record", True)),
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/memory/verify")
+    def get_api_memory_verify(pack_id: str | None = None, require_pq: bool = False) -> dict[str, Any]:
+        return _cm_verify(workspace_root, pack_id=pack_id, require_pq=bool(require_pq))
+
     return app

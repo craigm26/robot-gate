@@ -1,7 +1,7 @@
 {
   "name": "robot-gate",
-  "version": "0.5.3",
-  "description": "2D/3D robot workbench, signed ROBOT.md v1.1 bounds, Watch Space, iPhone LiDAR sensing, and deterministic pre-flight motion checks (0 PL/SIL; pair with hardwired ISO 13850 E-stop).",
+  "version": "0.6.0",
+  "description": "2D/3D robot workbench (36 MCP tools), signed ROBOT.md v1.1 bounds, 4-tier Latency Cascade with signed .graftmem Cell Swap Memory & adjustable weights, Watch Space, iPhone LiDAR sensing, and deterministic pre-flight motion checks (0 PL/SIL; pair with hardwired ISO 13850 E-stop).",
   "contextFileName": "GEMINI.md",
   "mcpServers": {
     "robot-gate": {

@@ -183,6 +183,7 @@ class RobotManifest:
     signature_b64: str | None = None
     schema_version: str = "1.0"
     end_effectors: tuple[EndEffectorConfig, ...] = ()
+    memory_policy: dict[str, Any] = field(default_factory=dict)
 
     def get_embodiment(self, name: str | None = None) -> EmbodimentSpec:
         if not self.embodiments:
@@ -338,6 +339,33 @@ def _parse_rcan_v1_embodiment(data: dict[str, Any]) -> EmbodimentSpec | None:
     )
 
 
+def extract_memory_policy(data: dict[str, Any]) -> dict[str, Any]:
+    """Parse optional `cell_memory` / `memory` metadata block from ROBOT.md frontmatter.
+
+    Strictly opt-in (defaults enabled=False) and non-widening: cell memory and adjustable
+    weights carry 0 PL/SIL credit and can NEVER widen ROBOT.md / Envelope 0.2 limits.
+    """
+    raw = data.get("cell_memory") or data.get("memory")
+    if not isinstance(raw, dict):
+        return {
+            "enabled": False,
+            "pack_id": None,
+            "pack_sha256": None,
+            "allowed_adapters": [],
+            "safety_credit": "0_PL_SIL",
+            "can_override_deterministic_deny": False,
+        }
+    allowed = raw.get("allowed_adapters")
+    return {
+        "enabled": bool(raw.get("enabled", False)),
+        "pack_id": str(raw["pack_id"]).strip() if isinstance(raw.get("pack_id"), str) and raw["pack_id"].strip() else None,
+        "pack_sha256": str(raw["pack_sha256"]).strip() if isinstance(raw.get("pack_sha256"), str) and raw["pack_sha256"].strip() else None,
+        "allowed_adapters": [str(a).strip() for a in allowed if str(a).strip()] if isinstance(allowed, list) else [],
+        "safety_credit": "0_PL_SIL",
+        "can_override_deterministic_deny": False,
+    }
+
+
 def load_manifest(path: Path) -> RobotManifest:
     raw = path.read_text(encoding="utf-8")
     body, kid, sig = _strip_sig_footer(raw)
@@ -392,6 +420,7 @@ def load_manifest(path: Path) -> RobotManifest:
         signature_b64=sig,
         schema_version=str(data.get("schema_version", "1.0")),
         end_effectors=tuple(all_ees),
+        memory_policy=extract_memory_policy(data),
     )
 
 
