@@ -89,8 +89,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$GPU" in
-  L4|A100|H100|G4) ;;
-  *) echo "Invalid --gpu '$GPU' (expected L4|A100|H100|G4)" >&2; exit 2 ;;
+  T4|L4|A100|H100|G4) ;;
+  *) echo "Invalid --gpu '$GPU' (expected T4|L4|A100|H100|G4)" >&2; exit 2 ;;
 esac
 
 case "$MODE" in

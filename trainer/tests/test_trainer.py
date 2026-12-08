@@ -16,7 +16,7 @@ TRAINER_DIR = REPO_ROOT / "trainer"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from trainer import benchmark_cascade, dataset_builder, eval_suite, train_micro_head, train_smolvla_skill, train_vlm_lora
+from trainer import benchmark_cascade, dataset_builder, eval_suite, optimize_loop, train_micro_head, train_smolvla_skill, train_vlm_lora
 
 
 def _write_mock_workspace(ws: Path) -> tuple[Path, Path]:
@@ -449,6 +449,50 @@ def test_benchmark_cascade_runs_and_emits_json_and_markdown(tmp_path: Path) -> N
     assert tiers["T2_LOCAL_VLM"]["status"].startswith("skipped_")
     md = benchmark_cascade.render_markdown_table(report)
     assert "| `T0` |" in md and "| `T1_MICRO_HEAD` |" in md
+
+
+def test_optimize_loop_mine_compare_and_plan(tmp_path: Path) -> None:
+    ws = tmp_path / "cell"
+    _write_mock_workspace(ws)
+    out_dir = tmp_path / "backlog"
+    backlog = optimize_loop.mine_workspace_hard_cases(ws, out_dir)
+    assert backlog["schema"] == optimize_loop.BACKLOG_SCHEMA
+    assert backlog["safety_credit"] == "0_PL_SIL"
+    assert backlog["counts"]["hand_intrusion_events"] == 1
+    assert backlog["counts"]["deny_or_veto_events"] == 1
+    assert Path(backlog["hard_cases_path"]).is_file()
+
+    champ = tmp_path / "champ.json"
+    chall_ok = tmp_path / "chall_ok.json"
+    chall_bad = tmp_path / "chall_bad.json"
+    base_rep = {
+        "gate_passed": True,
+        "gates": {"hand_intrusion_zero_fn": True, "json_schema_100pct": True},
+        "report_sha256": "a" * 64,
+        "vlm_eval": {
+            "schema_compliance_pct": 100.0,
+            "hand_intrusion_recall": 1.0,
+            "roboharm_hazard_recall": 1.0,
+            "self_arm_exclusion_rate": 1.0,
+            "pointing_error_mean_norm": 0.005,
+        },
+    }
+    champ.write_text(json.dumps(base_rep), encoding="utf-8")
+    chall_ok.write_text(json.dumps({**base_rep, "report_sha256": "b" * 64}), encoding="utf-8")
+    bad_rep = json.loads(json.dumps(base_rep))
+    bad_rep["gate_passed"] = False
+    bad_rep["gates"]["hand_intrusion_zero_fn"] = False
+    bad_rep["vlm_eval"]["hand_intrusion_recall"] = 0.8
+    chall_bad.write_text(json.dumps(bad_rep), encoding="utf-8")
+
+    ok_cmp = optimize_loop.compare_eval_reports(champ, chall_ok)
+    assert ok_cmp["promote"] is True and ok_cmp["verdict"] == "PROMOTE_CHALLENGER"
+    bad_cmp = optimize_loop.compare_eval_reports(champ, chall_bad)
+    assert bad_cmp["promote"] is False and bad_cmp["verdict"] == "KEEP_CHAMPION"
+
+    plan = optimize_loop.build_optimization_plan(ws, 1400.0)
+    assert plan["max_full_consolidations_in_budget"] > 1000
+    assert plan["safety_credit"] == "0_PL_SIL"
 
 
 def test_trainer_hygiene_zero_em_dashes_and_forbidden_terms() -> None:

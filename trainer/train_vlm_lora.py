@@ -62,6 +62,15 @@ MODEL_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 GPU_PROFILES: dict[str, dict[str, Any]] = {
+    "T4": {
+        "vram_gb": 16,
+        "quantization": "4bit-nf4-qlora",
+        "dtype": "float16",
+        "per_device_batch_size": 2,
+        "grad_accum_steps": 8,
+        "lora_r": 16,
+        "lora_alpha": 32,
+    },
     "L4": {
         "vram_gb": 24,
         "quantization": "4bit-nf4-qlora",
@@ -430,6 +439,8 @@ def run_gpu_lora_training(
         f"model={preset['hf_repo']} profile={gpu_profile_key} quant={gpu['quantization']}",
         flush=True,
     )
+    use_bf16 = gpu["dtype"] == "bfloat16"
+    compute_dtype = torch.bfloat16 if use_bf16 else torch.float16
     quant_cfg = None
     if "4bit" in gpu["quantization"]:
         from transformers import BitsAndBytesConfig  # type: ignore[import-not-found]
@@ -437,7 +448,7 @@ def run_gpu_lora_training(
         quant_cfg = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=torch.bfloat16,
+            bnb_4bit_compute_dtype=compute_dtype,
             bnb_4bit_use_double_quant=True,
         )
 
@@ -446,7 +457,7 @@ def run_gpu_lora_training(
         tokenizer.pad_token = tokenizer.eos_token
 
     load_kwargs: dict[str, Any] = {
-        "dtype": torch.bfloat16,
+        "dtype": compute_dtype,
         "device_map": "auto",
     }
     if quant_cfg is not None:
@@ -459,7 +470,7 @@ def run_gpu_lora_training(
             model = auto_vlm_cls.from_pretrained(preset["hf_repo"], **load_kwargs)
         except TypeError:
             load_kwargs.pop("dtype", None)
-            load_kwargs["torch_dtype"] = torch.bfloat16
+            load_kwargs["torch_dtype"] = compute_dtype
             model = auto_vlm_cls.from_pretrained(preset["hf_repo"], **load_kwargs)
         except Exception as exc:
             print(f"[train_vlm_lora] AutoModelForImageTextToText fallback ({exc}); trying AutoModelForCausalLM", flush=True)
@@ -469,7 +480,7 @@ def run_gpu_lora_training(
             model = AutoModelForCausalLM.from_pretrained(preset["hf_repo"], **load_kwargs)
         except TypeError:
             load_kwargs.pop("dtype", None)
-            load_kwargs["torch_dtype"] = torch.bfloat16
+            load_kwargs["torch_dtype"] = compute_dtype
             model = AutoModelForCausalLM.from_pretrained(preset["hf_repo"], **load_kwargs)
 
     # Resolve exact nn.Linear language-model target module paths (skips Gemma4ClippableLinear / vision & audio towers)
@@ -517,7 +528,8 @@ def run_gpu_lora_training(
         "per_device_train_batch_size": gpu["per_device_batch_size"],
         "gradient_accumulation_steps": gpu["grad_accum_steps"],
         "learning_rate": learning_rate,
-        "bf16": True,
+        "bf16": use_bf16,
+        "fp16": not use_bf16,
         "logging_steps": 5,
         "save_strategy": "no",
         "report_to": [],
