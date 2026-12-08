@@ -192,6 +192,7 @@ def capture_state(root: Path, config: GateConfig) -> dict[str, Any]:
     state["checks"] = checks
 
     state["behaviour"] = _capture_behaviour(root, config)
+    state["cell_memory"] = _capture_cell_memory(root)
 
     fpath = root / config.foreseen_path
     state["foreseen_sha256"] = sha256_file(fpath) if fpath.exists() else None
@@ -199,6 +200,45 @@ def capture_state(root: Path, config: GateConfig) -> dict[str, Any]:
     task_roots = tuple(p.rstrip("/") + "/" for p in config.watched_paths if p in ("skills", "policies"))
     state["tasks"] = {k: v for k, v in fp.files.items() if k.startswith(task_roots)}
     return state
+
+
+def _capture_cell_memory(root: Path) -> dict[str, Any] | None:
+    """Capture active Cell Swap Memory pack_sha256 and pinned active adapter SHA-256 digests."""
+    mem_path = root / ".robot-gate" / "memory" / "cell_memory.graftmem.json"
+    if not mem_path.is_file():
+        return None
+    try:
+        raw = json.loads(mem_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("cell_memory.graftmem.json must be a JSON object")
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "error": f"cell_memory.graftmem.json unreadable: {exc}",
+            "pack_id": None,
+            "memory_pack_sha256": sha256_file(mem_path),
+            "adapter_sha256": None,
+            "active_adapters": {},
+        }
+    active_adapters: dict[str, dict[str, Any]] = {}
+    for ad in raw.get("adapters") or []:
+        if isinstance(ad, dict) and ad.get("active") and ad.get("id"):
+            aid = str(ad["id"])
+            active_adapters[aid] = {
+                "kind": ad.get("kind"),
+                "backend": ad.get("backend"),
+                "adapter_sha256": ad.get("sha256"),
+            }
+    primary_adapter_sha = next(
+        (v["adapter_sha256"] for _, v in sorted(active_adapters.items()) if v.get("adapter_sha256")),
+        None,
+    )
+    return {
+        "error": None,
+        "pack_id": raw.get("pack_id"),
+        "memory_pack_sha256": raw.get("pack_sha256") or sha256_file(mem_path),
+        "adapter_sha256": primary_adapter_sha,
+        "active_adapters": active_adapters,
+    }
 
 
 BEHAVIOUR_KINDS = ("prompt", "model", "policy")
@@ -414,6 +454,60 @@ def classify(before: dict[str, Any], after: dict[str, Any], config: GateConfig) 
         what = "removed" if after.get("foreseen_sha256") is None else (
             "added" if before.get("foreseen_sha256") is None else "changed")
         out.append(Change("foreseen", config.foreseen_path, what, f"foreseen changes file {what}"))
+
+    bm = before.get("cell_memory")
+    am = after.get("cell_memory")
+    if bm != am:
+        bm_sha = bm.get("memory_pack_sha256") if isinstance(bm, dict) else None
+        am_sha = am.get("memory_pack_sha256") if isinstance(am, dict) else None
+        if bm_sha != am_sha:
+            if bm_sha is None:
+                direction = "added"
+                summary = f"cell memory pack '{am.get('pack_id')}' initialized (memory_pack_sha256:{str(am_sha)[:12]})"
+            elif am_sha is None:
+                direction = "removed"
+                summary = f"cell memory pack '{bm.get('pack_id')}' removed"
+            else:
+                direction = "changed"
+                summary = (
+                    f"cell memory pack '{bm.get('pack_id')}' -> '{am.get('pack_id')}' "
+                    f"(memory_pack_sha256 {str(bm_sha)[:12]} -> {str(am_sha)[:12]})"
+                )
+            out.append(Change("memory", "memory_pack_sha256", direction, summary))
+
+        b_ads = (bm.get("active_adapters") or {}) if isinstance(bm, dict) else {}
+        a_ads = (am.get("active_adapters") or {}) if isinstance(am, dict) else {}
+        for aid in sorted(set(a_ads) - set(b_ads)):
+            sha_s = str(a_ads[aid].get("adapter_sha256") or "")[:12]
+            out.append(
+                Change(
+                    "memory",
+                    f"adapter_sha256.{aid}",
+                    "added",
+                    f"active adapter '{aid}' ({a_ads[aid].get('kind')}) activated (adapter_sha256:{sha_s})",
+                )
+            )
+        for aid in sorted(set(b_ads) - set(a_ads)):
+            out.append(
+                Change(
+                    "memory",
+                    f"adapter_sha256.{aid}",
+                    "removed",
+                    f"active adapter '{aid}' deactivated",
+                )
+            )
+        for aid in sorted(set(a_ads) & set(b_ads)):
+            old_sha = b_ads[aid].get("adapter_sha256")
+            new_sha = a_ads[aid].get("adapter_sha256")
+            if old_sha != new_sha:
+                out.append(
+                    Change(
+                        "memory",
+                        f"adapter_sha256.{aid}",
+                        "changed",
+                        f"active adapter '{aid}' adapter_sha256 {str(old_sha)[:12]} -> {str(new_sha)[:12]}",
+                    )
+                )
 
     # Any watched file whose change is not explained above (ROBOT.md prose, gate.yaml settings).
     explained = ({config.foreseen_path, config.hardware_profile_path, config.behaviour_path}
@@ -833,8 +927,9 @@ def status(root: Path, config: GateConfig) -> dict[str, Any]:
     if not records:
         return {"ok_to_run": False, "reason": "no change records yet; run `robot-gate change`",
                 "latest_seq": None, "latest_verdict": None, "unrecorded_changes": []}
+    current_state = capture_state(root, config)
     latest = records[-1]
-    pending = classify(_state(_changes_dir(root), int(latest["seq"])), capture_state(root, config), config)
+    pending = classify(_state(_changes_dir(root), int(latest["seq"])), current_state, config)
     verdict = latest.get("verdict")
     if pending:
         ok, reason = False, f"{len(pending)} change(s) not recorded yet; run `robot-gate change`"
@@ -844,8 +939,18 @@ def status(root: Path, config: GateConfig) -> dict[str, Any]:
         ok, reason = False, f"record #{latest['seq']} is waiting for a person: `robot-gate change confirm {latest['seq']} --by NAME`"
     else:
         ok, reason = False, f"record #{latest['seq']} is '{verdict}'"
-    return {"ok_to_run": ok, "reason": reason, "latest_seq": int(latest["seq"]), "latest_verdict": verdict,
-            "unrecorded_changes": [c.to_dict() for c in pending]}
+    cm = current_state.get("cell_memory") if isinstance(current_state.get("cell_memory"), dict) else None
+    result: dict[str, Any] = {
+        "ok_to_run": ok,
+        "reason": reason,
+        "latest_seq": int(latest["seq"]),
+        "latest_verdict": verdict,
+        "unrecorded_changes": [c.to_dict() for c in pending],
+    }
+    if cm is not None:
+        result["memory_pack_sha256"] = cm.get("memory_pack_sha256")
+        result["adapter_sha256"] = cm.get("adapter_sha256")
+    return result
 
 
 @dataclass(frozen=True)

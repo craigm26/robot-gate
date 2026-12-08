@@ -3,12 +3,13 @@
  * Graft Robotics Workbench MCP Server - Zero-Dependency Node.js ESM (>=20)
  *
  * Newline-delimited JSON-RPC 2.0 stdio MCP server exposing:
- * - 14 model-callable tools + 19 app-only tools (_meta.ui.visibility: ["app"]) = 33 total
+ * - 15 model-callable tools + 21 app-only tools (_meta.ui.visibility: ["app"]) = 36 total
  * - 3 ui:// MCP App HTML resources (strict CSP, text/html;profile=mcp-app) + graft://cell/state
  * - Live HTTP bridging to robot-gate (:8785), opt-in robot-md-gateway (:8080),
  *   OAK-D Lite depth (:8787), and iPhone LiDAR Side Cam (:8788/:8789, graft.lidar_sensor/0.1)
  * - Deterministic 5-stage Kay-Kajiya swept-path gate, pqc-hybrid-v1 (ML-DSA-65 + Ed25519) signing,
- *   Tighten/Widen auto-demotion, STS3215 load/contact-resistance telemetry, and Watch Space bounded intuition.
+ *   Tighten/Widen auto-demotion, STS3215 load/contact-resistance telemetry, Watch Space 4-tier Latency Cascade,
+ *   and signed Cell Swap Memory (graft.cell_memory/0.1) + adjustable LoRA/ONNX adapters.
  *
  * Hardware Safety Boundary: 0 PL/SIL software pre-flight check only.
  * Never replaces hardwired ISO 13850 emergency stops or ISO 13849-1 safety relays.
@@ -88,6 +89,26 @@ import {
   runWatchSpaceTick,
   saveWatchSpaceState,
 } from "./watch-space.mjs";
+
+import {
+  CELL_MEMORY_SAFETY_NOTICE,
+  CELL_MEMORY_SCHEMA,
+  MONOTONIC_INVARIANT,
+  activateAdapter,
+  buildColabConsolidateCommand,
+  exportTrainingJsonl,
+  forgetEntry,
+  getCellMemorySummary,
+  getWorkbenchMemoryState,
+  initCellMemory,
+  listMemoryPacks,
+  recallEntry,
+  registerAdapter,
+  rememberEntry,
+  setCascadePolicy,
+  swapMemoryPack,
+  verifyCellMemory,
+} from "./cell-memory.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -2198,6 +2219,7 @@ function enrichCellState(
     iphoneParticipant,
     activeParticipants,
   };
+  const cellMemory = getCellMemorySummary(workspaceDir);
 
   return {
     ...baseState,
@@ -2209,6 +2231,7 @@ function enrichCellState(
     cameraPrefs: workbenchContext?.cameraPrefs && typeof workbenchContext.cameraPrefs === "object" ? workbenchContext.cameraPrefs : {},
     bridgeService,
     watchSpace,
+    cellMemory,
     kinematics,
     roboticsEcosystem: detectRoboticsEcosystem(workspaceDir),
     cameras: camerasStatus,
@@ -2351,13 +2374,16 @@ function formatStateSummary(state, { compact = false } = {}) {
   const wpCount = Array.isArray(state.workbenchContext?.teachWaypoints) ? state.workbenchContext.teachWaypoints.length : 0;
   const camCalSummary = state.cameraCalibration?.calibrated ? "calibrated" : state.cameraCalibration ? "saved" : "uncalibrated";
   const hwDrift = state.gateReceiptStages?.hardware_drift || "NOT_MEASURED";
+  const memPart = state.cellMemory?.initialized
+    ? ` · memory=${state.cellMemory.activePackId}(${state.cellMemory.entryCount} entries, ${state.cellMemory.signatureValid ? "pqc-ok" : "unverified"}, T1=${state.cellMemory.t1HitRatePct}%)`
+    : "";
 
   return [
     `Cell: ${state.cellName} (${state.preset}, ${state.initialized ? "signed" : "zero-hw demo"}) · ${modeLabel} · ${state.workspaceDir}`,
     `Trust: ${formatTrustBrief(state.trust)} · ${holdSummary} · Gripper: ${state.gripperPct ?? 50}% · Servos: ${srvBrief}`,
     `Bridge (:8785): ${bridgeSummary} · Gateway (:8080): ${gwParts.join(", ")} · iPhone (:8788): ${ipBrief}`,
     `Charter: ${state.charter.signed ? `${state.charter.signatureProfileLabel || "pqc-hybrid-v1 (ML-DSA-65 + Ed25519)"} verified (kid=${state.charter.kid})` : state.initialized ? "UNSIGNED/TAMPERED" : "preview"} · Audit: ${state.auditChainValid ? "VALID" : "BROKEN"} · Receipts: ${state.receipts.length} · Local /dev: ${serialCount} serial, ${camCount} cam`,
-    `Context: teach=${wpCount}wp · camCal=${camCalSummary} · hardware_drift=${hwDrift}${state.autoBoundLiveCell ? ` · autoBound=${state.workspaceDir}` : ""}`,
+    `Context: teach=${wpCount}wp · camCal=${camCalSummary} · hardware_drift=${hwDrift}${memPart}${state.autoBoundLiveCell ? ` · autoBound=${state.workspaceDir}` : ""}`,
     `TCP: [${tcp}] · Bounds: [${ws.min_m.join(",")}]..[${ws.max_m.join(",")}] m · Keep-outs: ${koNames} · Limits: <=${state.limits.maxVelocityMps}m/s, <=${state.limits.maxForceN}N`,
     SHORT_SAFETY_NOTE,
   ].join("\n");
@@ -2450,7 +2476,7 @@ function readUiHtml(uri) {
 }
 
 /* -------------------------------------------------------------------------- */
-/*  MCP Tool Definitions (EXACTLY 14 Model-Callable + 19 App-Only = 33 Tools) */
+/*  MCP Tool Definitions (EXACTLY 15 Model-Callable + 21 App-Only = 36 Tools) */
 /* -------------------------------------------------------------------------- */
 
 const APP_ONLY_META = Object.freeze({ ui: { visibility: ["app"] } });
@@ -2475,7 +2501,7 @@ const PRESET_ENUM = [
 ];
 
 const TOOL_DEFINITIONS = [
-  /* --- 14 Model-Callable Tools --- */
+  /* --- 15 Model-Callable Tools --- */
   {
     name: "open_workbench",
     description: "Open the Graft Robotics Workbench UI (swept-path cockpit, bounds, signed charter, receipts, bench tools). Works in sim or live mode.",
@@ -2537,6 +2563,7 @@ const TOOL_DEFINITIONS = [
             },
           },
         },
+        cascadeProvenance: { type: "object", description: "Optional Latency Cascade provenance metadata (tierUsed, latencyMs, confidence, packId, packSha256, adapterId, adapterSha256, backend, model)." },
         workspaceDir: WS_PROP,
       },
       additionalProperties: true,
@@ -2571,7 +2598,14 @@ const TOOL_DEFINITIONS = [
         writeNow: { type: "boolean", description: "Write & sign files (pqc-hybrid-v1: ML-DSA-65 + Ed25519) immediately if true; preview card if omitted/false." },
         mountHeightMm: { type: "number", description: "Base height above tabletop in mm (0=tabletop, >0=pedestal/chassis)." },
         addChassisKeepOut: { type: "boolean", description: "Add protective chassis_deck keep-out under base when mountHeightMm > 0." },
-        optIn: { type: "object", description: "Optional opt-in extras (robotMdGateway, robotMd, rcan, rrf, rrfUrl, castorHal)." },
+        optIn: { type: "object", description: "Optional opt-in extras (robotMdGateway, robotMd, rcan, rrf, rrfUrl, castorHal, cellMemory, localVlm, microHead; all false by default)." },
+        enableCellMemory: { type: "boolean", description: "Optional opt-in: enable Tier-1 Cell Swap Memory (default false)." },
+        enableLocalVlm: { type: "boolean", description: "Optional opt-in: enable Tier-2 loopback local VLM (default false)." },
+        enableMicroHead: { type: "boolean", description: "Optional opt-in: enable Tier-1 ONNX micro-head (default false)." },
+        localVlmBackend: { type: "string", enum: ["ollama", "vllm", "llama_cpp"] },
+        localVlmEndpoint: { type: "string" },
+        localVlmModel: { type: "string" },
+        localVlmAdapter: { type: "string" },
       },
       additionalProperties: true,
     },
@@ -2740,7 +2774,14 @@ const TOOL_DEFINITIONS = [
         maxVelocityMps: { type: "number" },
         maxForceN: { type: "number" },
         useLocalVlm: { type: "boolean" },
+        localVlmBackend: { type: "string", enum: ["ollama", "vllm", "llama_cpp"] },
+        localVlmEndpoint: { type: "string" },
         localVlmModel: { type: "string" },
+        localVlmAdapter: { type: "string" },
+        useCellMemory: { type: "boolean" },
+        autoRatchetMemory: { type: "boolean" },
+        t1ConfidenceThreshold: { type: "number", minimum: 0.3, maximum: 0.99 },
+        t3EscalationEnabled: { type: "boolean" },
         leaseExpiresAt: { type: "string" },
         scenario: { type: "string", enum: ["fitting_brick", "oversized_box", "blocked_mug", "hand_intrusion", "clear"] },
         observedObjects: { type: "array", items: { type: "object", additionalProperties: true } },
@@ -2752,8 +2793,96 @@ const TOOL_DEFINITIONS = [
     },
     _meta: MODEL_AND_APP_META,
   },
+  {
+    name: "cell_memory",
+    description: "Inspect or update Graft Robotics Signed Cell Swap Memory (graft.cell_memory/0.1, pqc-hybrid-v1 ML-DSA-65 + Ed25519), swap .graftmem packs, recall objects in <10ms (Tier-1), pin/activate LoRA or ONNX adapters, configure the 4-tier Latency Cascade (ollama|vllm|llama_cpp), verify signatures, or export Colab consolidation JSONL. 0 PL/SIL; never widens ROBOT.md bounds or overrides deterministic DENY.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: [
+            "status",
+            "remember",
+            "recall",
+            "swap",
+            "list_packs",
+            "register_adapter",
+            "activate_adapter",
+            "verify",
+            "export_dataset",
+            "set_cascade",
+          ],
+          default: "status",
+        },
+        packId: { type: "string" },
+        pack_id: { type: "string" },
+        createIfMissing: { type: "boolean" },
+        cellId: { type: "string" },
+        cell_id: { type: "string" },
+        markId: { type: "string" },
+        entryId: { type: "string" },
+        id: { type: "string" },
+        label: { type: "string" },
+        role: { type: "string" },
+        policy: { type: "string", enum: ["allow", "escalate_l1", "veto_hazard"] },
+        hazardTags: { type: "array", items: { type: "string" } },
+        hazard_tags: { type: "array", items: { type: "string" } },
+        sizeMm: { type: "array", items: { type: "number" } },
+        size_mm: { type: "array", items: { type: "number" } },
+        xyz_m: XYZ_PROP,
+        visualEmbedding: { type: "array", items: { type: "number" } },
+        visual_embedding: { type: "array", items: { type: "number" } },
+        graspPrior: { type: "object", additionalProperties: true },
+        grasp_prior: { type: "object", additionalProperties: true },
+        note: { type: "string" },
+        sourceTier: { type: "string" },
+        source_tier: { type: "string" },
+        confidence: { type: "number" },
+        servoLoadPct: { type: "number" },
+        servo_load_pct: { type: "number" },
+        threshold: { type: "number" },
+        adapter: { type: "object", additionalProperties: true },
+        adapterId: { type: "string" },
+        kind: { type: "string", enum: ["lora_vlm", "onnx_grasp_head", "onnx_embedder", "micro_vla"] },
+        baseModel: { type: "string" },
+        base_model: { type: "string" },
+        backend: { type: "string", enum: ["ollama", "vllm", "llama_cpp", "onnxruntime"] },
+        pathOrRef: { type: "string" },
+        path_or_ref: { type: "string" },
+        sha256: { type: "string" },
+        sizeMb: { type: "number" },
+        size_mb: { type: "number" },
+        evalMetrics: { type: "object", additionalProperties: true },
+        eval_metrics: { type: "object", additionalProperties: true },
+        active: { type: "boolean" },
+        requirePq: { type: "boolean" },
+        outPath: { type: "string" },
+        out_path: { type: "string" },
+        format: { type: "string", enum: ["all", "jsonl", "vlm_sft", "micro_head"] },
+        t1Enabled: { type: "boolean" },
+        t1_enabled: { type: "boolean" },
+        t1ConfidenceThreshold: { type: "number" },
+        t1_confidence_threshold: { type: "number" },
+        autoRatchet: { type: "boolean" },
+        auto_ratchet: { type: "boolean" },
+        useLocalVlm: { type: "boolean" },
+        t2LocalVlm: { type: "object", additionalProperties: true },
+        t2_local_vlm: { type: "object", additionalProperties: true },
+        localVlmBackend: { type: "string", enum: ["ollama", "vllm", "llama_cpp"] },
+        localVlmEndpoint: { type: "string" },
+        localVlmModel: { type: "string" },
+        localVlmAdapter: { type: "string" },
+        t3EscalationEnabled: { type: "boolean" },
+        t3_escalation_enabled: { type: "boolean" },
+        workspaceDir: WS_PROP,
+      },
+      additionalProperties: false,
+    },
+    _meta: MODEL_AND_APP_META,
+  },
 
-  /* --- 19 App-Only Tools (_meta.ui.visibility: ["app"]) --- */
+  /* --- 21 App-Only Tools (_meta.ui.visibility: ["app"]) --- */
   {
     name: "app_get_state",
     description: "App-only: retrieve current CellState (with optional demo preset switch).",
@@ -2793,6 +2922,13 @@ const TOOL_DEFINITIONS = [
         mountHeightMm: { type: "number" },
         addChassisKeepOut: { type: "boolean" },
         optIn: { type: "object" },
+        enableCellMemory: { type: "boolean" },
+        enableLocalVlm: { type: "boolean" },
+        enableMicroHead: { type: "boolean" },
+        localVlmBackend: { type: "string" },
+        localVlmEndpoint: { type: "string" },
+        localVlmModel: { type: "string" },
+        localVlmAdapter: { type: "string" },
       },
       additionalProperties: true,
     },
@@ -2823,6 +2959,7 @@ const TOOL_DEFINITIONS = [
         velocity_mps: { type: "number" },
         force_n: { type: "number" },
         label: { type: "string" },
+        cascadeProvenance: { type: "object" },
         workspaceDir: { type: "string" },
       },
       additionalProperties: true,
@@ -3075,6 +3212,89 @@ const TOOL_DEFINITIONS = [
     },
     _meta: WORKBENCH_APP_ONLY_META,
   },
+  {
+    name: "workbench_memory_state",
+    description: "App-only: read signed Cell Swap Memory (graft.cell_memory/0.1), swappable packs, adjustable LoRA/ONNX adapters, and 4-tier Latency Cascade telemetry for Workbench UI (0 PL/SIL).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceDir: WS_PROP,
+        includeEntries: { type: "boolean", default: true },
+        includePacks: { type: "boolean", default: true },
+        includeAdapters: { type: "boolean", default: true },
+        verify: { type: "boolean", default: true },
+      },
+      additionalProperties: false,
+    },
+    _meta: WORKBENCH_APP_ONLY_META,
+  },
+  {
+    name: "workbench_memory_action",
+    description: "App-only: inspect/swap .graftmem packs, promote scene marks to T1 memory, pin/activate LoRA or ONNX adapters, configure T2 local VLM backend (ollama|vllm|llama_cpp), verify pqc-hybrid-v1 signatures, or export Colab consolidation JSONL (0 PL/SIL).",
+    inputSchema: {
+      type: "object",
+      required: ["action"],
+      properties: {
+        action: {
+          type: "string",
+          enum: [
+            "init",
+            "remember",
+            "promote_mark",
+            "forget",
+            "recall",
+            "swap_pack",
+            "create_pack",
+            "register_adapter",
+            "activate_adapter",
+            "deactivate_adapter",
+            "verify",
+            "set_cascade",
+            "export_dataset",
+          ],
+        },
+        workspaceDir: WS_PROP,
+        packId: { type: "string" },
+        createIfMissing: { type: "boolean" },
+        markId: { type: "string" },
+        entryId: { type: "string" },
+        label: { type: "string" },
+        role: { type: "string" },
+        policy: { type: "string", enum: ["allow", "escalate_l1", "veto_hazard"] },
+        hazardTags: { type: "array", items: { type: "string" } },
+        sizeMm: { type: "array", items: { type: "number" } },
+        xyz_m: XYZ_PROP,
+        graspPrior: { type: "object", additionalProperties: true },
+        note: { type: "string" },
+        confidence: { type: "number" },
+        servoLoadPct: { type: "number" },
+        threshold: { type: "number" },
+        adapterId: { type: "string" },
+        kind: { type: "string", enum: ["lora_vlm", "onnx_grasp_head", "onnx_embedder", "micro_vla"] },
+        baseModel: { type: "string" },
+        backend: { type: "string", enum: ["ollama", "vllm", "llama_cpp", "onnxruntime"] },
+        pathOrRef: { type: "string" },
+        sha256: { type: "string" },
+        sizeMb: { type: "number" },
+        evalMetrics: { type: "object", additionalProperties: true },
+        active: { type: "boolean" },
+        t1Enabled: { type: "boolean" },
+        t1ConfidenceThreshold: { type: "number" },
+        autoRatchet: { type: "boolean" },
+        useLocalVlm: { type: "boolean" },
+        localVlmBackend: { type: "string", enum: ["ollama", "vllm", "llama_cpp"] },
+        localVlmEndpoint: { type: "string" },
+        localVlmModel: { type: "string" },
+        localVlmAdapter: { type: "string" },
+        t3EscalationEnabled: { type: "boolean" },
+        requirePq: { type: "boolean" },
+        format: { type: "string", enum: ["all", "jsonl", "vlm_sft", "micro_head"] },
+        outPath: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+    _meta: WORKBENCH_APP_ONLY_META,
+  },
 ];
 
 const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze(["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]);
@@ -3118,10 +3338,13 @@ const TOOL_ANNOTATIONS = Object.freeze({
   get_scene_marks: { title: "Read camera scene marks", ...RO },
   annotate_scene: { title: "Mark something on the camera image", ...WRITE },
   watch_space: { title: "Monitor space and evaluate standing orders", ...WRITE },
+  cell_memory: { title: "Inspect or update signed Cell Swap Memory and adapters", ...WRITE },
   app_chat: { title: "Workbench chat log", ...WRITE },
   app_scene_marks: { title: "Edit camera scene marks", ...WRITE },
   app_preview_joints: { title: "Preview joint angles and clearances", ...RO },
   app_export_sim_handoff: { title: "Export Real-to-Sim handoff JSON", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  workbench_memory_state: { title: "Read Cell Swap Memory, adapters, and cascade telemetry", ...RO },
+  workbench_memory_action: { title: "Manage Cell Swap Memory, packs, and adapters", ...WRITE },
 });
 
 for (const tool of TOOL_DEFINITIONS) {
@@ -3527,12 +3750,59 @@ function runPreviewInternal(workspaceDir, args, isWorkbenchPointPreview = false)
       ? computeArmLinks3D(state.preset, resolved.targetJointsDeg, { gripperPct: targetGripperPct })
       : solveArmIK3D(state.preset, targetTcp, { gripperPct: targetGripperPct, wristRollDeg: startArmLinks3D.jointsDeg?.wrist_roll ?? 0 }).armLinks3D);
 
+  let cascadeProvenance = null;
+  if (args?.cascadeProvenance && typeof args.cascadeProvenance === "object" && !Array.isArray(args.cascadeProvenance)) {
+    cascadeProvenance = {
+      gatedBy: "graft-core Envelope 0.2 (0 PL/SIL)",
+      ...args.cascadeProvenance,
+    };
+  } else if (resolved.targetMark && state.cellMemory?.initialized) {
+    try {
+      const mkSize = Array.isArray(resolved.targetMark?.depth?.size_m) && resolved.targetMark.depth.size_m.length >= 2
+        ? [
+            Math.round(Number(resolved.targetMark.depth.size_m[0]) * 1000),
+            Math.round(Number(resolved.targetMark.depth.size_m[1]) * 1000),
+            Math.round(Number(resolved.targetMark.depth.size_m[2] || 0.02) * 1000),
+          ]
+        : undefined;
+      const t1 = recallEntry(
+        workspaceDir,
+        { label: resolved.targetMark.label, role: resolved.targetMark.role, sizeMm: mkSize },
+        { recordStats: false },
+      );
+      if (t1.hit && t1.matchedEntry) {
+        cascadeProvenance = {
+          tierUsed: "T1_MEMORY",
+          latencyMs: t1.latencyMs,
+          confidence: t1.confidence,
+          packId: t1.packId,
+          packSha256: t1.packSha256,
+          adapterId: state.cellMemory?.activeAdapterId || null,
+          adapterSha256: state.cellMemory?.activeAdapterSha256 || null,
+          backend: null,
+          model: null,
+          matchedLabel: t1.matchedEntry.label,
+          gatedBy: "graft-core Envelope 0.2 (0 PL/SIL)",
+        };
+      }
+    } catch {
+      // non-fatal
+    }
+  } else if (
+    state.watchSpace?.lastPlan?.cascadeProvenance &&
+    typeof goal === "string" &&
+    (goal === state.watchSpace.lastPlan.goal || goal.includes(state.watchSpace.lastPlan.label || "\u0000"))
+  ) {
+    cascadeProvenance = { ...state.watchSpace.lastPlan.cascadeProvenance };
+  }
+
   const storedProposal = {
     ...proposal,
     motionKind: resolved.motionKind || "steps",
     ...(resolved.targetJointsDeg ? { targetJointsDeg: resolved.targetJointsDeg } : {}),
     targetGripperPct,
     ...(resolved.targetMark ? { targetMark: resolved.targetMark } : {}),
+    ...(cascadeProvenance ? { cascadeProvenance } : {}),
   };
 
   patchRuntimeState(workspaceDir, STATE_DIR, { lastProposal: storedProposal });
@@ -3578,6 +3848,7 @@ function runPreviewInternal(workspaceDir, args, isWorkbenchPointPreview = false)
       armed: updatedState.armed,
       softwareHold: Boolean(updatedState.estop?.softwareHold),
       proposal: storedProposal,
+      cascadeProvenance: cascadeProvenance || null,
       planHash: proposal.planHash,
       goal: proposal.goal,
       motionKind: resolved.motionKind || "steps",
@@ -3968,15 +4239,44 @@ function writeScaffoldedCellAndReset(workspaceDir, args) {
   const presetObj = getPreset(presetId);
   const cellName = (args.cellName || args.cell_name || `${presetId}-cell-01`).trim();
   const organization = (args.organization || args.org || "Graft Robotics Lab").trim();
+  const mergedOptIn = {
+    ...(args.optIn && typeof args.optIn === "object" ? args.optIn : {}),
+    ...(args.enableCellMemory !== undefined ? { cellMemory: Boolean(args.enableCellMemory) } : {}),
+    ...(args.enableLocalVlm !== undefined ? { localVlm: Boolean(args.enableLocalVlm) } : {}),
+    ...(args.enableMicroHead !== undefined ? { microHead: Boolean(args.enableMicroHead) } : {}),
+  };
+  const normOptIn = normalizeOptInConfig(mergedOptIn);
   const result = scaffoldCell({
     workspaceDir,
     preset: presetId,
     cellName,
     organization,
-    optIn: args.optIn,
+    optIn: mergedOptIn,
     mountHeightMm: args.mountHeightMm,
     addChassisKeepOut: Boolean(args.addChassisKeepOut),
   });
+  if (normOptIn.cellMemory) {
+    try {
+      initCellMemory(workspaceDir, { packId: "default", cellId: result.cellName, presetId });
+    } catch {
+      // non-fatal
+    }
+  }
+  if (normOptIn.localVlm) {
+    try {
+      const vlmPatch = {
+        useLocalVlm: true,
+        ...(args.localVlmBackend ? { localVlmBackend: args.localVlmBackend } : {}),
+        ...(args.localVlmEndpoint ? { localVlmEndpoint: args.localVlmEndpoint } : {}),
+        ...(args.localVlmModel ? { localVlmModel: args.localVlmModel } : {}),
+        ...(args.localVlmAdapter ? { localVlmAdapter: args.localVlmAdapter } : {}),
+      };
+      configureWatchSpace(workspaceDir, vlmPatch, presetId);
+      if (normOptIn.cellMemory) setCascadePolicy(workspaceDir, vlmPatch);
+    } catch {
+      // non-fatal
+    }
+  }
   patchRuntimeState(workspaceDir, STATE_DIR, {
     preset: presetId,
     cellName: result.cellName,
@@ -5542,7 +5842,19 @@ async function handleToolCall(name, rawArgs) {
       }
 
       if (action === "tick") {
-        if (args.useLocalVlm !== undefined || args.localVlmModel !== undefined) configureWatchSpace(workspaceDir, args, cellState.preset);
+        if (
+          args.useLocalVlm !== undefined ||
+          args.localVlmModel !== undefined ||
+          args.localVlmBackend !== undefined ||
+          args.localVlmEndpoint !== undefined ||
+          args.localVlmAdapter !== undefined ||
+          args.useCellMemory !== undefined ||
+          args.autoRatchetMemory !== undefined ||
+          args.t1ConfidenceThreshold !== undefined ||
+          args.t3EscalationEnabled !== undefined
+        ) {
+          configureWatchSpace(workspaceDir, args, cellState.preset);
+        }
         const curWs = readWatchSpaceState(workspaceDir, cellState.preset);
         const wantLive = args.useLiveCamera !== false;
         const wantVlm = Boolean(curWs.standingOrder?.useLocalVlm);
@@ -5942,6 +6254,320 @@ async function handleToolCall(name, rawArgs) {
         }],
         structuredContent: { ok: true, handoffPath, schema: handoff.schema, exportedAt, handoff, roboticsEcosystem: detectRoboticsEcosystem(workspaceDir), safetyNotice: SAFETY_NOTICE },
       };
+    }
+
+    case "workbench_memory_state": {
+      const memState = getWorkbenchMemoryState(workspaceDir, {
+        includeEntries: args.includeEntries !== false,
+        includePacks: args.includePacks !== false,
+        includeAdapters: args.includeAdapters !== false,
+        verify: args.verify !== false,
+      });
+      const ws = readWatchSpaceState(workspaceDir, loadCellState(workspaceDir, STATE_DIR).preset);
+      const summary = memState.summary;
+      return {
+        content: [{
+          type: "text",
+          text: summary.initialized
+            ? `Cell Swap Memory pack '${summary.activePackId}' (${summary.entryCount} entries, ${summary.adapterCount} adapters, sig=${summary.signatureValid ? summary.signatureProfile : "INVALID"}, T1 hit rate ${summary.t1HitRatePct}%). ${CELL_MEMORY_SAFETY_NOTICE}`
+            : `Cell Swap Memory not initialized (opt-in Layer 2). ${CELL_MEMORY_SAFETY_NOTICE}`,
+        }],
+        structuredContent: {
+          ...memState,
+          watchSpaceCascade: ws.cascade || null,
+        },
+      };
+    }
+
+    case "cell_memory":
+    case "workbench_memory_action": {
+      const isAppTool = name === "workbench_memory_action";
+      const rawAction = String(args.action || (isAppTool ? "" : "status")).trim().toLowerCase();
+      const presetId = loadCellState(workspaceDir, STATE_DIR).preset || "so-arm101";
+      const colabCommand = buildColabConsolidateCommand();
+      const wrapMemoryResult = (actionName, text, actionResult, { isError = false } = {}) => {
+        const memoryState = getWorkbenchMemoryState(workspaceDir, { includeEntries: true, includePacks: true, includeAdapters: true, verify: true });
+        return {
+          ...(isError ? { isError: true } : {}),
+          content: [{ type: "text", text }],
+          structuredContent: {
+            ok: !isError && actionResult?.ok !== false,
+            action: actionName,
+            schema: CELL_MEMORY_SCHEMA,
+            result: actionResult,
+            memoryState,
+            summary: memoryState.summary,
+            colabCommand: actionResult?.colabCommand || colabCommand,
+            monotonicInvariant: MONOTONIC_INVARIANT,
+            safetyNotice: CELL_MEMORY_SAFETY_NOTICE,
+          },
+        };
+      };
+
+      try {
+        if (rawAction === "status") {
+          const memoryState = getWorkbenchMemoryState(workspaceDir, { includeEntries: true, includePacks: true, includeAdapters: true, verify: true });
+          const s = memoryState.summary;
+          return wrapMemoryResult(
+            "status",
+            s.initialized
+              ? `Cell Swap Memory '${s.activePackId}': ${s.entryCount} entries, ${s.adapterCount} adapters, sig=${s.signatureValid ? s.signatureProfile : "INVALID"}, T1=${s.t1HitRatePct}% (${s.activeAdapterId ? `adapter=${s.activeAdapterId}` : "no active adapter"}). 0 PL/SIL; ISO 13850 E-stop required.`
+              : "Cell Swap Memory not yet initialized (strictly opt-in). Call action='remember' or action='init' to create a pqc-hybrid-v1 signed pack. 0 PL/SIL; ISO 13850 E-stop required.",
+            { ok: true, summary: s },
+          );
+        }
+
+        if (rawAction === "init") {
+          const pack = initCellMemory(workspaceDir, {
+            packId: args.packId || args.pack_id || "default",
+            cellId: args.cellId || args.cell_id || null,
+            presetId,
+          });
+          return wrapMemoryResult(
+            "init",
+            `Initialized & signed Cell Swap Memory pack '${pack.pack_id}' (pqc-hybrid-v1, sha256=${pack.pack_sha256.slice(0, 12)}). 0 PL/SIL; ISO 13850 E-stop required.`,
+            { ok: true, pack_id: pack.pack_id, pack_sha256: pack.pack_sha256 },
+          );
+        }
+
+        if (rawAction === "promote_mark" || (rawAction === "remember" && args.markId)) {
+          const marks = readSceneMarks(workspaceDir).marks || [];
+          const needle = String(args.markId || args.label || "").trim().toLowerCase();
+          const mark = marks.find((m) => m && (String(m.id || "").toLowerCase() === needle || String(m.label || "").toLowerCase() === needle)) || null;
+          let sizeMm = args.sizeMm || args.size_mm || null;
+          if (!sizeMm && Array.isArray(mark?.depth?.size_m) && mark.depth.size_m.length >= 2) {
+            const sx = Math.max(8, Math.round(Number(mark.depth.size_m[0]) * 1000));
+            const sy = Math.max(8, Math.round(Number(mark.depth.size_m[1]) * 1000));
+            const sz = mark.depth.size_m[2] ? Math.max(8, Math.round(Number(mark.depth.size_m[2]) * 1000)) : Math.min(sx, sy, 25);
+            sizeMm = [sx, sy, sz];
+          }
+          const label = args.label || mark?.label;
+          if (!label) {
+            return wrapMemoryResult(rawAction, `Cannot promote mark '${args.markId || ""}': mark not found and no label provided.`, { ok: false, error: "mark not found" }, { isError: true });
+          }
+          const res = rememberEntry(workspaceDir, {
+            id: args.entryId || args.id || undefined,
+            label,
+            role: args.role || mark?.role || "object",
+            policy: args.policy || (mark?.role === "keep-out" ? "veto_hazard" : "allow"),
+            hazardTags: args.hazardTags || args.hazard_tags || [],
+            sizeMm,
+            xyz_m: args.xyz_m || mark?.depth?.robot_xyz_m || null,
+            graspPrior: args.graspPrior || args.grasp_prior || null,
+            note: args.note || mark?.note || "Promoted from Workbench scene mark (0 PL/SIL)",
+            sourceTier: args.sourceTier || args.source_tier || "operator",
+            confidence: args.confidence ?? 0.95,
+          });
+          return wrapMemoryResult(
+            rawAction,
+            `Promoted '${res.entry.label}' (${res.entry.policy}) into signed T1 Cell Swap Memory pack '${res.pack.pack_id}' (pqc-hybrid-v1). 0 PL/SIL; ISO 13850 E-stop required.`,
+            { ok: true, entry: res.entry, updated: res.updated, pack_sha256: res.pack.pack_sha256 },
+          );
+        }
+
+        if (rawAction === "remember") {
+          const res = rememberEntry(workspaceDir, {
+            id: args.entryId || args.id || undefined,
+            label: args.label,
+            role: args.role,
+            policy: args.policy,
+            hazardTags: args.hazardTags || args.hazard_tags || [],
+            sizeMm: args.sizeMm || args.size_mm || null,
+            xyz_m: args.xyz_m || null,
+            visualEmbedding: args.visualEmbedding || args.visual_embedding || null,
+            graspPrior: args.graspPrior || args.grasp_prior || null,
+            note: args.note || "",
+            sourceTier: args.sourceTier || args.source_tier || "operator",
+            confidence: args.confidence,
+          });
+          return wrapMemoryResult(
+            "remember",
+            `${res.updated ? "Updated" : "Remembered"} '${res.entry.label}' (policy=${res.entry.policy}, id=${res.entry.id}) in signed pack '${res.pack.pack_id}'. 0 PL/SIL; ISO 13850 E-stop required.`,
+            { ok: true, entry: res.entry, updated: res.updated, pack_sha256: res.pack.pack_sha256 },
+          );
+        }
+
+        if (rawAction === "forget") {
+          const res = forgetEntry(workspaceDir, args.entryId || args.id || args.label);
+          if (!res.ok) {
+            return wrapMemoryResult("forget", `cell_memory forget failed: ${res.error}`, res, { isError: true });
+          }
+          return wrapMemoryResult(
+            "forget",
+            `Removed entry '${args.entryId || args.id || args.label}' and re-signed pack '${res.pack.pack_id}' (pqc-hybrid-v1). 0 PL/SIL.`,
+            { ok: true, removed: true, pack_sha256: res.pack.pack_sha256 },
+          );
+        }
+
+        if (rawAction === "recall") {
+          const res = recallEntry(
+            workspaceDir,
+            {
+              label: args.label,
+              role: args.role,
+              sizeMm: args.sizeMm || args.size_mm || null,
+              xyz_m: args.xyz_m || null,
+              visualEmbedding: args.visualEmbedding || args.visual_embedding || null,
+              servoLoadPct: args.servoLoadPct ?? args.servo_load_pct ?? null,
+              note: args.note || "",
+            },
+            { threshold: args.threshold ?? null, recordStats: true },
+          );
+          return wrapMemoryResult(
+            "recall",
+            res.hit
+              ? `T1 Swap Memory HIT in ${res.latencyMs}ms (conf=${res.confidence}, policy=${res.policy}, label='${res.matchedEntry.label}', pack='${res.packId}'). 0 PL/SIL.`
+              : `T1 Swap Memory MISS in ${res.latencyMs}ms (best=${res.confidence} < threshold ${res.threshold}). 0 PL/SIL.`,
+            res,
+          );
+        }
+
+        if (rawAction === "swap" || rawAction === "swap_pack" || rawAction === "create_pack") {
+          const pid = args.packId || args.pack_id;
+          if (!pid) {
+            return wrapMemoryResult(rawAction, `${rawAction} requires packId`, { ok: false, error: "packId required" }, { isError: true });
+          }
+          const res = swapMemoryPack(workspaceDir, pid, {
+            createIfMissing: rawAction === "create_pack" ? true : Boolean(args.createIfMissing),
+            cellId: args.cellId || args.cell_id || null,
+            presetId,
+            requirePq: Boolean(args.requirePq),
+          });
+          if (!res.ok) {
+            return wrapMemoryResult(rawAction, `Pack swap failed: ${res.error}`, res, { isError: true });
+          }
+          return wrapMemoryResult(
+            rawAction,
+            `${res.created ? "Created & activated" : "Swapped to"} signed memory pack '${res.pack.pack_id}' (${res.pack.entries.length} entries, sha256=${res.pack.pack_sha256.slice(0, 12)}). 0 PL/SIL.`,
+            { ok: true, created: res.created, previousPackId: res.previousPackId, pack_id: res.pack.pack_id, pack_sha256: res.pack.pack_sha256, packs: res.packs },
+          );
+        }
+
+        if (rawAction === "list_packs") {
+          const packs = listMemoryPacks(workspaceDir);
+          return wrapMemoryResult(
+            "list_packs",
+            `Found ${packs.length} Cell Swap Memory pack(s): ${packs.map((p) => `${p.pack_id}${p.active ? "*" : ""}(${p.entryCount})`).join(", ") || "none"}. 0 PL/SIL.`,
+            { ok: true, packs },
+          );
+        }
+
+        if (rawAction === "register_adapter") {
+          const src = args.adapter && typeof args.adapter === "object" ? { ...args.adapter, ...args } : args;
+          const res = registerAdapter(workspaceDir, {
+            id: src.adapterId || src.id,
+            kind: src.kind,
+            baseModel: src.baseModel || src.base_model,
+            backend: src.backend,
+            pathOrRef: src.pathOrRef || src.path_or_ref,
+            sha256: src.sha256,
+            sizeMb: src.sizeMb ?? src.size_mb,
+            evalMetrics: src.evalMetrics || src.eval_metrics || {},
+            active: Boolean(src.active),
+          });
+          if (res.adapter.active && res.adapter.kind === "lora_vlm") {
+            try {
+              configureWatchSpace(workspaceDir, { localVlmAdapter: res.adapter.id, ...(res.adapter.backend !== "onnxruntime" ? { localVlmBackend: res.adapter.backend } : {}) }, presetId);
+            } catch { /* non-fatal */ }
+          }
+          return wrapMemoryResult(
+            "register_adapter",
+            `Pinned adapter '${res.adapter.id}' (${res.adapter.kind}/${res.adapter.backend}, sha256=${res.adapter.sha256.slice(0, 12)}, 0_PL_SIL) into signed pack '${res.pack.pack_id}'.`,
+            { ok: true, adapter: res.adapter, pack_sha256: res.pack.pack_sha256 },
+          );
+        }
+
+        if (rawAction === "activate_adapter" || rawAction === "deactivate_adapter") {
+          const wantActive = rawAction === "deactivate_adapter" ? false : args.active !== false;
+          const targetId = args.adapterId || args.id || null;
+          const res = activateAdapter(workspaceDir, targetId, { active: wantActive });
+          if (!res.ok) {
+            return wrapMemoryResult(rawAction, `Adapter update failed: ${res.error}`, res, { isError: true });
+          }
+          try {
+            const vlmPatch = res.adapter && wantActive && res.adapter.kind === "lora_vlm"
+              ? { localVlmAdapter: res.adapter.id, ...(res.adapter.backend !== "onnxruntime" ? { localVlmBackend: res.adapter.backend } : {}) }
+              : { localVlmAdapter: null };
+            configureWatchSpace(workspaceDir, vlmPatch, presetId);
+          } catch { /* non-fatal */ }
+          return wrapMemoryResult(
+            rawAction,
+            `${wantActive ? "Activated" : "Deactivated"} adapter '${res.adapter?.id || targetId || "all"}' (0_PL_SIL). Signed pack '${res.pack.pack_id}' updated.`,
+            { ok: true, adapter: res.adapter, active: wantActive, pack_sha256: res.pack.pack_sha256 },
+          );
+        }
+
+        if (rawAction === "verify") {
+          const res = verifyCellMemory(workspaceDir, {
+            packId: args.packId || args.pack_id || null,
+            requirePq: Boolean(args.requirePq),
+            checkAdapterFiles: true,
+          });
+          return wrapMemoryResult(
+            "verify",
+            res.valid
+              ? `Cell Swap Memory pack '${res.pack_id || "active"}' VERIFIED (${res.profileLabel}, kid=${res.kid}, pq_kid=${res.pq_kid}). 0 PL/SIL.`
+              : `Cell Swap Memory verification FAILED: ${res.reason}. 0 PL/SIL.`,
+            res,
+            { isError: !res.valid },
+          );
+        }
+
+        if (rawAction === "export_dataset") {
+          const res = exportTrainingJsonl(workspaceDir, {
+            outPath: args.outPath || args.out_path || null,
+            format: args.format || "all",
+          });
+          return wrapMemoryResult(
+            "export_dataset",
+            `Exported ${res.recordCount} training sample(s) to ${res.relativePath} (sha256=${res.sha256.slice(0, 12)}). Run: ${res.colabCommand} (0 PL/SIL).`,
+            res,
+          );
+        }
+
+        if (rawAction === "set_cascade") {
+          const res = setCascadePolicy(workspaceDir, args);
+          const p = res.cascadePolicy;
+          try {
+            configureWatchSpace(
+              workspaceDir,
+              {
+                useCellMemory: p.t1_enabled,
+                autoRatchetMemory: p.auto_ratchet,
+                t1ConfidenceThreshold: p.t1_confidence_threshold,
+                useLocalVlm: p.t2_local_vlm.enabled,
+                localVlmBackend: p.t2_local_vlm.backend,
+                localVlmEndpoint: p.t2_local_vlm.endpoint,
+                localVlmModel: p.t2_local_vlm.model,
+                localVlmAdapter: p.t2_local_vlm.adapter,
+                t3EscalationEnabled: p.t3_escalation_enabled,
+              },
+              presetId,
+            );
+          } catch {
+            // non-fatal
+          }
+          return wrapMemoryResult(
+            "set_cascade",
+            `Updated 4-tier Latency Cascade policy: T1=${p.t1_enabled ? `ON(>=${p.t1_confidence_threshold})` : "OFF"}, T2=${p.t2_local_vlm.enabled ? `${p.t2_local_vlm.backend}@${p.t2_local_vlm.model}` : "OFF"}, T3=${p.t3_escalation_enabled ? "ON" : "OFF"}. 0 PL/SIL.`,
+            { ok: true, cascadePolicy: p, pack_sha256: res.pack.pack_sha256 },
+          );
+        }
+
+        return wrapMemoryResult(
+          rawAction || "unknown",
+          `${name}: unknown action '${rawAction}'.`,
+          { ok: false, error: `Unknown action '${rawAction}'` },
+          { isError: true },
+        );
+      } catch (err) {
+        return wrapMemoryResult(
+          rawAction || "error",
+          `${name} (${rawAction}) error: ${err?.message || String(err)}`,
+          { ok: false, error: err?.message || String(err) },
+          { isError: true },
+        );
+      }
     }
 
     default:

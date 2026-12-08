@@ -294,7 +294,21 @@ def _adopt_existing_manifest(
         req_rcan = bool(getattr(args, "with_rcan", False))
         req_rrf_url = (getattr(args, "rrf_url", None) or "").strip() or None
         req_hal = bool(getattr(args, "with_hal", False))
-        has_opt_in_request = any((req_gateway, req_robot_md, req_rcan, bool(req_rrf_url), req_hal))
+        req_cell_memory = bool(getattr(args, "with_cell_memory", False))
+        req_local_vlm = bool(getattr(args, "with_local_vlm", False))
+        req_micro_head = bool(getattr(args, "with_micro_head", False))
+        has_opt_in_request = any(
+            (
+                req_gateway,
+                req_robot_md,
+                req_rcan,
+                bool(req_rrf_url),
+                req_hal,
+                req_cell_memory,
+                req_local_vlm,
+                req_micro_head,
+            )
+        )
 
         if not has_opt_in_request:
             print(f"{root} is already set up for robot-gate (gate.yaml exists).")
@@ -329,6 +343,15 @@ def _adopt_existing_manifest(
         if req_hal:
             merged["castor_hal"]["enabled"] = True
             enabled_now.append("castor_hal")
+        if req_cell_memory:
+            merged["cell_memory"]["enabled"] = True
+            enabled_now.append("cell_memory")
+        if req_local_vlm:
+            merged["local_vlm"]["enabled"] = True
+            enabled_now.append("local_vlm")
+        if req_micro_head:
+            merged["micro_head"]["enabled"] = True
+            enabled_now.append("micro_head")
 
         raw_existing["integrations"] = merged
         gate_yaml.write_text(yaml.safe_dump(raw_existing, sort_keys=False), encoding="utf-8")
@@ -356,6 +379,9 @@ def _adopt_existing_manifest(
         with_rcan=bool(getattr(args, "with_rcan", False)),
         rrf_url=getattr(args, "rrf_url", None),
         with_hal=bool(getattr(args, "with_hal", False)),
+        with_cell_memory=bool(getattr(args, "with_cell_memory", False)),
+        with_local_vlm=bool(getattr(args, "with_local_vlm", False)),
+        with_micro_head=bool(getattr(args, "with_micro_head", False)),
     )
     cfg = GateConfig(
         embodiment=names[0],
@@ -403,6 +429,9 @@ def _cmd_init(args: argparse.Namespace) -> int:
         with_rcan=bool(getattr(args, "with_rcan", False)),
         rrf_url=getattr(args, "rrf_url", None),
         with_hal=bool(getattr(args, "with_hal", False)),
+        with_cell_memory=bool(getattr(args, "with_cell_memory", False)),
+        with_local_vlm=bool(getattr(args, "with_local_vlm", False)),
+        with_micro_head=bool(getattr(args, "with_micro_head", False)),
     )
     cfg = GateConfig(
         embodiment=args.preset.replace("-", "_"),
@@ -4581,6 +4610,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Opt in to castor-hal hardware driver integration in gate.yaml (default: OFF)",
     )
+    p_init.add_argument(
+        "--with-cell-memory",
+        action="store_true",
+        default=False,
+        help="Opt in to Tier-1 signed Cell Swap Memory (.graftmem.json) in gate.yaml (default: OFF)",
+    )
+    p_init.add_argument(
+        "--with-local-vlm",
+        action="store_true",
+        default=False,
+        help="Opt in to Tier-2 local loopback VLM critic (Ollama/vLLM/llama.cpp) in gate.yaml (default: OFF)",
+    )
+    p_init.add_argument(
+        "--with-micro-head",
+        action="store_true",
+        default=False,
+        help="Opt in to Tier-1 ONNX / portable grasp-contact micro-head in gate.yaml (default: OFF)",
+    )
     p_init.set_defaults(func=_cmd_init)
 
     p_stack = sub.add_parser(
@@ -5498,6 +5545,184 @@ def build_parser() -> argparse.ArgumentParser:
     p_mdi.add_argument("--json", action="store_true", help="Output structured JSON")
     p_mdi.set_defaults(func=_cmd_microduck_import_castor)
 
+    # --- Tier-1 Signed Cell Swap Memory (`robot-gate memory`) ---
+    p_mem = sub.add_parser(
+        "memory",
+        help="Signed Tier-1 Cell Swap Memory (graft.cell_memory/0.1, pqc-hybrid-v1, <10 ms recall; 0 PL/SIL)",
+    )
+    mem_sub = p_mem.add_subparsers(dest="memory_cmd", required=True)
+
+    p_ms = mem_sub.add_parser("status", help="Show active Cell Swap Memory pack, adapters, and cascade stats")
+    p_ms.add_argument("--dir", default=".", help="Workspace directory")
+    p_ms.add_argument("--verify", action="store_true", help="Also verify pqc-hybrid-v1 signature")
+    p_ms.add_argument("--pubkey", default=None, help="Optional public key path")
+    p_ms.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_ms.set_defaults(func=_cmd_memory_status)
+
+    p_mi = mem_sub.add_parser("init", help="Initialize and pqc-hybrid-v1 sign a Cell Swap Memory pack")
+    p_mi.add_argument("--dir", default=".", help="Workspace directory")
+    p_mi.add_argument("--pack-id", default="default", help="Memory pack identifier (default: default)")
+    p_mi.add_argument("--cell-id", default=None, help="Cell identifier override")
+    p_mi.add_argument("--preset", default=None, help="Robot preset identifier override")
+    p_mi.add_argument("--key", default=None, help="Optional pqc-hybrid-v1 private key path")
+    p_mi.add_argument("--force", action="store_true", help="Overwrite existing active pack")
+    p_mi.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_mi.set_defaults(func=_cmd_memory_init)
+
+    p_mr = mem_sub.add_parser("remember", help="Ratchet or store an object/hazard entry in signed Cell Swap Memory")
+    p_mr.add_argument("--dir", default=".", help="Workspace directory")
+    p_mr.add_argument("--label", required=True, help="Human-readable label for the object or hazard")
+    p_mr.add_argument("--id", dest="entry_id", default=None, help="Optional stable entry ID")
+    p_mr.add_argument("--role", default="object", help="Entry role (object, target, hazard, fixture, tool)")
+    p_mr.add_argument(
+        "--policy",
+        choices=["allow", "escalate_l1", "veto_hazard"],
+        default="allow",
+        help="Monotonic safety policy tag (default: allow)",
+    )
+    p_mr.add_argument("--tag", dest="tags", action="append", default=[], help="Hazard tag (repeatable)")
+    p_mr.add_argument("--size-mm", default=None, help="Object bounding size as L,W,H in mm (e.g. 60,40,35)")
+    p_mr.add_argument("--xyz", default=None, help="Approximate workspace coordinates as X,Y,Z in meters")
+    p_mr.add_argument("--gripper-pct", type=float, default=35.0, help="Grasp prior gripper opening pct (0..100)")
+    p_mr.add_argument("--expected-load-pct", type=float, default=22.0, help="Expected STS3215 grasp load pct")
+    p_mr.add_argument("--source-tier", default="T2", help="Provenance source tier (T0, T1, T2, T3, operator)")
+    p_mr.add_argument("--confidence", type=float, default=0.90, help="Confidence score 0..1")
+    p_mr.add_argument("--pack-id", default=None, help="Optional named pack instead of active pack")
+    p_mr.add_argument("--key", default=None, help="Optional pqc-hybrid-v1 private key path")
+    p_mr.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_mr.set_defaults(func=_cmd_memory_remember)
+
+    p_mrc = mem_sub.add_parser("recall", help="Fast Tier-1 similarity recall (cosine + size_mm + STS3215 load)")
+    p_mrc.add_argument("--dir", default=".", help="Workspace directory")
+    p_mrc.add_argument("--id", dest="query_id", default=None, help="Optional exact entry ID")
+    p_mrc.add_argument("--label", default="", help="Query label or description")
+    p_mrc.add_argument("--role", default="", help="Optional query role")
+    p_mrc.add_argument("--size-mm", default=None, help="Observed size as L,W,H in mm")
+    p_mrc.add_argument("--xyz", default=None, help="Observed position as X,Y,Z in meters")
+    p_mrc.add_argument("--load-pct", type=float, default=None, help="Observed STS3215 servo load pct")
+    p_mrc.add_argument("--threshold", type=float, default=None, help="Override T1 confidence threshold")
+    p_mrc.add_argument("--top-k", type=int, default=3, help="Number of candidates to return")
+    p_mrc.add_argument("--pack-id", default=None, help="Optional named pack instead of active pack")
+    p_mrc.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_mrc.set_defaults(func=_cmd_memory_recall)
+
+    p_msw = mem_sub.add_parser("swap", help="Atomically swap the active Cell Swap Memory pack (verifies signature)")
+    p_msw.add_argument("pack_id", help="Target pack_id under .robot-gate/memory/packs/")
+    p_msw.add_argument("--dir", default=".", help="Workspace directory")
+    p_msw.add_argument("--create", action="store_true", help="Create and sign the pack if it does not exist yet")
+    p_msw.add_argument("--key", default=None, help="Optional signing key path (used with --create)")
+    p_msw.add_argument("--pubkey", default=None, help="Optional public key path for verification")
+    p_msw.add_argument("--require-pq", action="store_true", help="Require pqc-hybrid-v1 signature")
+    p_msw.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_msw.set_defaults(func=_cmd_memory_swap)
+
+    p_ml = mem_sub.add_parser("list", help="List all swappable .graftmem.json packs in the workspace")
+    p_ml.add_argument("--dir", default=".", help="Workspace directory")
+    p_ml.add_argument("--pubkey", default=None, help="Optional public key path")
+    p_ml.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_ml.set_defaults(func=_cmd_memory_list)
+
+    p_mv = mem_sub.add_parser("verify", help="Offline-verify graft.cell_memory/0.1 pack_sha256, pqc-hybrid-v1 signature, and adapters")
+    p_mv.add_argument("--dir", default=".", help="Workspace directory")
+    p_mv.add_argument("--file", dest="memory_file", default=None, help="Explicit .graftmem.json file path")
+    p_mv.add_argument("--pack-id", default=None, help="Named pack under .robot-gate/memory/packs/")
+    p_mv.add_argument("--pubkey", default=None, help="Optional public key path")
+    p_mv.add_argument("--require-pq", action="store_true", help="Reject Ed25519-only signatures")
+    p_mv.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_mv.set_defaults(func=_cmd_memory_verify)
+
+    p_me = mem_sub.add_parser("export-dataset", help="Export signed memory + audit/bench records to consolidation JSONL")
+    p_me.add_argument("--dir", default=".", help="Workspace directory")
+    p_me.add_argument("--out", default=None, help="Output JSONL file path")
+    p_me.add_argument("--no-audit", action="store_true", help="Exclude .robot-gate/audit_log.jsonl events")
+    p_me.add_argument("--no-bench", action="store_true", help="Exclude bench-record.json")
+    p_me.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_me.set_defaults(func=_cmd_memory_export)
+
+    p_mb = mem_sub.add_parser("benchmark", help="Run local CPU latency benchmark for T1 embedder, recall, and micro-head")
+    p_mb.add_argument("--dir", default=".", help="Workspace directory")
+    p_mb.add_argument("--entries", type=int, default=50, help="Synthetic pack entry count if active pack is empty")
+    p_mb.add_argument("--iterations", type=int, default=200, help="Benchmark iterations per stage")
+    p_mb.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_mb.set_defaults(func=_cmd_memory_benchmark)
+
+    # --- Adjustable Weights & Local VLM Adapters (`robot-gate model`) ---
+    p_mod = sub.add_parser(
+        "model",
+        help="Manage SHA-256 pinned LoRA / ONNX micro-head adapters, local VLM specs, and Colab consolidation (0 PL/SIL)",
+    )
+    mod_sub = p_mod.add_subparsers(dest="model_cmd", required=True)
+
+    p_mods = mod_sub.add_parser("status", help="Show registered adjustable weights, active adapters, and T2 VLM config")
+    p_mods.add_argument("--dir", default=".", help="Workspace directory")
+    p_mods.add_argument("--verify", action="store_true", help="Also verify pack signature and local adapter SHA-256 digests")
+    p_mods.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_mods.set_defaults(func=_cmd_model_status)
+
+    p_modr = mod_sub.add_parser("register", help="Pin a LoRA / ONNX micro-head / embedder / micro-VLA adapter with SHA-256")
+    p_modr.add_argument("--dir", default=".", help="Workspace directory")
+    p_modr.add_argument("--id", dest="adapter_id", required=True, help="Unique adapter ID")
+    p_modr.add_argument(
+        "--kind",
+        choices=["lora_vlm", "onnx_grasp_head", "onnx_embedder", "micro_vla"],
+        required=True,
+        help="Adapter kind",
+    )
+    p_modr.add_argument("--base-model", default="gemma4:e2b", help="Base model name (default: gemma4:e2b)")
+    p_modr.add_argument(
+        "--backend",
+        choices=["ollama", "vllm", "llama_cpp", "onnxruntime"],
+        required=True,
+        help="Serving backend",
+    )
+    p_modr.add_argument("--ref", dest="path_or_ref", required=True, help="Local file path or model tag reference")
+    p_modr.add_argument("--sha256", default=None, help="Optional 64-hex SHA-256 digest (auto-computed for local files)")
+    p_modr.add_argument("--size-mb", type=float, default=None, help="Optional weight size in MB")
+    p_modr.add_argument("--activate", action="store_true", help="Activate this adapter immediately")
+    p_modr.add_argument("--key", default=None, help="Optional pqc-hybrid-v1 private key path")
+    p_modr.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_modr.set_defaults(func=_cmd_model_register)
+
+    p_moda = mod_sub.add_parser("activate", help="Activate or deactivate a registered adapter (verifies SHA-256 first)")
+    p_moda.add_argument("adapter_id", help="Registered adapter ID")
+    p_moda.add_argument("--dir", default=".", help="Workspace directory")
+    p_moda.add_argument("--deactivate", action="store_true", help="Deactivate instead of activate")
+    p_moda.add_argument("--key", default=None, help="Optional pqc-hybrid-v1 private key path")
+    p_moda.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_moda.set_defaults(func=_cmd_model_activate)
+
+    p_modv = mod_sub.add_parser("verify", help="Offline-verify pack signature and SHA-256 digests of all pinned adapters")
+    p_modv.add_argument("--dir", default=".", help="Workspace directory")
+    p_modv.add_argument("--pubkey", default=None, help="Optional public key path")
+    p_modv.add_argument("--require-pq", action="store_true", help="Require pqc-hybrid-v1 signature")
+    p_modv.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_modv.set_defaults(func=_cmd_model_verify)
+
+    p_modp = mod_sub.add_parser("pull-spec", help="Print offline loopback serving & pull commands for Ollama, vLLM, llama.cpp, or ONNX")
+    p_modp.add_argument(
+        "--backend",
+        choices=["ollama", "vllm", "llama_cpp", "onnxruntime"],
+        default="ollama",
+        help="Target local inference backend (default: ollama)",
+    )
+    p_modp.add_argument("--model", default="gemma4:e2b", help="Base model identifier")
+    p_modp.add_argument("--adapter", default=None, help="Optional LoRA adapter ID or path")
+    p_modp.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_modp.set_defaults(func=_cmd_model_pull_spec)
+
+    p_modc = mod_sub.add_parser("consolidate", help="Export training dataset and print turnkey Google Colab CLI consolidation command")
+    p_modc.add_argument("--dir", default=".", help="Workspace directory")
+    p_modc.add_argument("--gpu", choices=["L4", "A100", "H100", "G4"], default="G4", help="Colab GPU tier (default: G4)")
+    p_modc.add_argument(
+        "--mode",
+        choices=["vlm-lora", "micro-head", "smolvla", "all"],
+        default="all",
+        help="Consolidation training mode (default: all)",
+    )
+    p_modc.add_argument("--out", default=None, help="Optional exported JSONL path")
+    p_modc.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_modc.set_defaults(func=_cmd_model_consolidate)
+
     return parser
 
 
@@ -5734,6 +5959,532 @@ def _cmd_microduck_import_castor(args: argparse.Namespace) -> int:
     print(f"Imported OpenCastor MicroDuck manifest ({src}) into Ed25519-signed Graft cell: {root}")
     print(f"  Pairing: {pair_path} (transport={transport}, endpoint={sock_path if transport == 'unix' else f'{host}:{port}'})")
     print("  Next   : robot-gate microduck health --dir " + str(root))
+    return 0
+
+
+def _parse_csv_vec3(raw: str | None, flag_name: str) -> list[float] | None:
+    if raw is None or not str(raw).strip():
+        return None
+    parts = [p.strip() for p in str(raw).split(",")]
+    if len(parts) != 3:
+        raise ValueError(f"{flag_name} must be 3 comma-separated numbers (got {raw!r})")
+    return [float(p) for p in parts]
+
+
+def _cmd_memory_status(args: argparse.Namespace) -> int:
+    from .cell_memory import get_active_memory_summary
+
+    root = Path(args.dir).resolve()
+    summary = get_active_memory_summary(
+        root,
+        verify=bool(args.verify),
+        public_key_path=args.pubkey,
+    )
+    if args.json:
+        print(json.dumps(summary, indent=2))
+        return 0
+    if not summary.get("present"):
+        print(f"No active Cell Swap Memory pack in {root}.")
+        print(f"Run: robot-gate memory init --dir {root}")
+        return 0
+    print(f"Cell Swap Memory ({summary.get('schema')}): pack={summary.get('pack_id')}")
+    print(f"  pack_sha256 : {summary.get('pack_sha256')}")
+    print(f"  entries     : {summary.get('entry_count')} | adapters: {summary.get('adapter_count')}")
+    if summary.get("active_adapter_id"):
+        print(f"  active_adpt : {summary['active_adapter_id']} (sha256:{str(summary.get('active_adapter_sha256') or '')[:12]})")
+    if summary.get("signature_valid") is not None:
+        print(f"  signature   : {'VALID' if summary['signature_valid'] else 'INVALID'} ({summary.get('signature_profile')})")
+    print("  Boundary    : 0 PL/SIL software memory only; never replaces hardwired ISO 13850 E-stop or ROBOT.md bounds.")
+    return 0
+
+
+def _cmd_memory_init(args: argparse.Namespace) -> int:
+    from .cell_memory import init_cell_memory
+
+    root = Path(args.dir).resolve()
+    try:
+        doc = init_cell_memory(
+            root,
+            pack_id=args.pack_id,
+            cell_id=args.cell_id,
+            preset_id=args.preset,
+            private_key_path=args.key,
+            overwrite=bool(args.force),
+        )
+    except Exception as exc:  # noqa: BLE001
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps({"ok": True, "pack_id": doc["pack_id"], "pack_sha256": doc["pack_sha256"], "schema": doc["schema"]}, indent=2))
+        return 0
+    print(f"Initialized signed Cell Swap Memory pack '{doc['pack_id']}' ({doc['schema']})")
+    print(f"  pack_sha256 : {doc['pack_sha256']}")
+    print(f"  signature   : {doc['signature']['alg']} (pq_kid={doc['signature']['pq_kid']})")
+    print("  Boundary    : 0 PL/SIL software perception memory; never replaces ISO 13850 E-stops.")
+    return 0
+
+
+def _cmd_memory_remember(args: argparse.Namespace) -> int:
+    from .cell_memory import remember_entry
+
+    root = Path(args.dir).resolve()
+    try:
+        size_mm = _parse_csv_vec3(args.size_mm, "--size-mm")
+        xyz_m = _parse_csv_vec3(args.xyz, "--xyz")
+        res = remember_entry(
+            root,
+            label=args.label,
+            entry_id=args.entry_id,
+            role=args.role,
+            policy=args.policy,
+            hazard_tags=args.tags or (),
+            size_mm=size_mm,
+            xyz_m=xyz_m,
+            grasp_prior={
+                "gripper_pct": args.gripper_pct,
+                "expected_load_pct": args.expected_load_pct,
+            },
+            source_tier=args.source_tier,
+            confidence=args.confidence,
+            private_key_path=args.key,
+            pack_id=args.pack_id,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    ent = res["entry"]
+    print(f"Remembered '{ent['label']}' (id={ent['id']}, policy={ent['policy']}) in pack '{res['pack_id']}'")
+    print(f"  pack_sha256 : {res['pack_sha256']} ({res['entry_count']} entries)")
+    return 0
+
+
+def _cmd_memory_recall(args: argparse.Namespace) -> int:
+    from .cell_memory import recall_entry
+
+    root = Path(args.dir).resolve()
+    try:
+        size_mm = _parse_csv_vec3(args.size_mm, "--size-mm")
+        xyz_m = _parse_csv_vec3(args.xyz, "--xyz")
+        res = recall_entry(
+            root,
+            query_id=args.query_id,
+            query_label=args.label,
+            query_role=args.role,
+            size_mm=size_mm,
+            xyz_m=xyz_m,
+            servo_load_pct=args.load_pct,
+            threshold=args.threshold,
+            top_k=args.top_k,
+            pack_id=args.pack_id,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    verdict = "HIT (T1_MEMORY)" if res["hit"] else "MISS (T1_MISS)"
+    print(f"Cell Memory Recall: {verdict} | conf={res['confidence']:.3f} (thr={res['threshold']:.2f}) | {res['latency_ms']:.3f} ms")
+    if res["matched_entry"]:
+        me = res["matched_entry"]
+        print(f"  matched : {me['id']} '{me['label']}' | policy={me['policy']} | tags={me.get('hazard_tags', [])}")
+    return 0
+
+
+def _cmd_memory_swap(args: argparse.Namespace) -> int:
+    from .cell_memory import swap_memory_pack
+
+    root = Path(args.dir).resolve()
+    try:
+        res = swap_memory_pack(
+            root,
+            args.pack_id,
+            create_if_missing=bool(args.create),
+            private_key_path=args.key,
+            public_key_path=args.pubkey,
+            require_pq=bool(args.require_pq),
+        )
+    except Exception as exc:  # noqa: BLE001
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    action = "Created and activated" if res["created"] else "Swapped active"
+    print(f"{action} Cell Swap Memory pack '{res['pack_id']}' (pack_sha256={res['pack_sha256'][:16]}..., {res['entry_count']} entries)")
+    return 0
+
+
+def _cmd_memory_list(args: argparse.Namespace) -> int:
+    from .cell_memory import list_memory_packs
+
+    root = Path(args.dir).resolve()
+    res = list_memory_packs(root, public_key_path=args.pubkey)
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    if not res["packs"]:
+        print(f"No memory packs found in {root / '.robot-gate/memory/packs'}.")
+        return 0
+    for p in res["packs"]:
+        mark = "*" if p["active"] else " "
+        sig_txt = "OK" if p["signature_valid"] else "INVALID"
+        print(f"  {mark} {p['pack_id']:<20} entries={p['entry_count']:<4} adapters={p['adapter_count']:<3} sig={sig_txt}")
+    return 0
+
+
+def _cmd_memory_verify(args: argparse.Namespace) -> int:
+    from .cell_memory import verify_cell_memory
+
+    target = Path(args.memory_file).expanduser().resolve() if args.memory_file else Path(args.dir).resolve()
+    res = verify_cell_memory(
+        target,
+        public_key_path=args.pubkey,
+        pack_id=args.pack_id,
+        require_pq=bool(args.require_pq),
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0 if res["valid"] else 1
+    if res["valid"]:
+        print(
+            f"Cell Swap Memory VALID: pack={res['pack_id']} ({res['profile_label']}) | "
+            f"pack_sha256={str(res['pack_sha256'])[:16]}... | {res['entry_count']} entries, {res['adapter_count']} adapters"
+        )
+        return 0
+    print(f"Cell Swap Memory INVALID: {'; '.join(res['errors'])}", file=sys.stderr)
+    return 1
+
+
+def _cmd_memory_export(args: argparse.Namespace) -> int:
+    from .cell_memory import export_training_jsonl
+
+    root = Path(args.dir).resolve()
+    try:
+        res = export_training_jsonl(
+            root,
+            out_path=args.out,
+            include_audit_log=not bool(args.no_audit),
+            include_bench_record=not bool(args.no_bench),
+        )
+    except Exception as exc:  # noqa: BLE001
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    print(f"Exported {res['record_count']} consolidation record(s) -> {res['output_path']}")
+    print(f"  sha256 : {res['sha256']}")
+    print(f"  Colab  : {res['colab_command']}")
+    return 0
+
+
+def _cmd_memory_benchmark(args: argparse.Namespace) -> int:
+    from .cell_memory import (
+        CELL_MEMORY_SCHEMA,
+        compute_deterministic_embedding,
+        evaluate_micro_head,
+        load_cell_memory,
+        recall_entry,
+    )
+
+    root = Path(args.dir).resolve()
+    iters = max(10, int(args.iterations))
+    try:
+        doc = load_cell_memory(root)
+    except FileNotFoundError:
+        doc = {"schema": CELL_MEMORY_SCHEMA, "pack_id": "synthetic_bench", "entries": [], "cascade_policy": {"t1_confidence_threshold": 0.82}}
+
+    entries = list(doc.get("entries") or [])
+    if not entries:
+        n_ent = max(5, int(args.entries))
+        for i in range(n_ent):
+            lbl = f"bench_part_{i:03d}_blue_bracket" if i == 0 else f"bench_part_{i:03d}"
+            sz = [40.0 + (i % 7) * 5.0, 30.0, 20.0]
+            entries.append(
+                {
+                    "id": f"part_{i:03d}",
+                    "label": lbl,
+                    "role": "target",
+                    "policy": "allow",
+                    "hazard_tags": [],
+                    "size_mm": sz,
+                    "visual_embedding": compute_deterministic_embedding(label=lbl, role="target", size_mm=sz),
+                    "grasp_prior": {"dx_m": 0.0, "dy_m": 0.0, "dz_m": 0.002, "yaw_deg": 0.0, "gripper_pct": 38.0, "expected_load_pct": 24.0, "success_count": 5, "failure_count": 0},
+                }
+            )
+        doc = {**doc, "entries": entries}
+
+    target_entry = entries[0]
+    emb_times: list[float] = []
+    recall_times: list[float] = []
+    mh_times: list[float] = []
+
+    for _ in range(iters):
+        t0 = time.perf_counter()
+        vec = compute_deterministic_embedding(
+            label=str(target_entry.get("label", "bench_part_000")),
+            role=str(target_entry.get("role", "target")),
+            size_mm=target_entry.get("size_mm"),
+        )
+        emb_times.append((time.perf_counter() - t0) * 1000.0)
+
+        t1 = time.perf_counter()
+        rec = recall_entry(
+            doc=doc,
+            query_label=str(target_entry.get("label", "bench_part_000")),
+            query_embedding=vec,
+            size_mm=target_entry.get("size_mm"),
+            servo_load_pct=24.0,
+        )
+        recall_times.append((time.perf_counter() - t1) * 1000.0)
+
+        t2 = time.perf_counter()
+        evaluate_micro_head(
+            visual_embedding=vec,
+            size_mm=target_entry.get("size_mm"),
+            servo_load_pct=24.0,
+            grasp_prior=rec.get("grasp_prior"),
+        )
+        mh_times.append((time.perf_counter() - t2) * 1000.0)
+
+    def _stats(vals: list[float]) -> dict[str, float]:
+        s = sorted(vals)
+        p50 = s[len(s) // 2]
+        p95 = s[min(len(s) - 1, int(len(s) * 0.95))]
+        return {
+            "avg_ms": round(sum(s) / len(s), 4),
+            "p50_ms": round(p50, 4),
+            "p95_ms": round(p95, 4),
+            "max_ms": round(s[-1], 4),
+        }
+
+    report = {
+        "ok": True,
+        "entry_count": len(entries),
+        "iterations": iters,
+        "embedder": _stats(emb_times),
+        "t1_recall": _stats(recall_times),
+        "t1_micro_head": _stats(mh_times),
+        "safety_credit": "0_PL_SIL",
+    }
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0
+    print(f"Tier-1 CPU Latency Benchmark ({len(entries)} entries, {iters} iters):")
+    print(f"  embedder      : p50={report['embedder']['p50_ms']:.3f} ms | p95={report['embedder']['p95_ms']:.3f} ms")
+    print(f"  t1_recall     : p50={report['t1_recall']['p50_ms']:.3f} ms | p95={report['t1_recall']['p95_ms']:.3f} ms")
+    print(f"  t1_micro_head : p50={report['t1_micro_head']['p50_ms']:.3f} ms | p95={report['t1_micro_head']['p95_ms']:.3f} ms")
+    return 0
+
+
+def _cmd_model_status(args: argparse.Namespace) -> int:
+    from .cell_memory import get_active_memory_summary, load_cell_memory
+
+    root = Path(args.dir).resolve()
+    summary = get_active_memory_summary(root, verify=bool(args.verify))
+    adapters: list[dict[str, Any]] = []
+    if summary.get("present"):
+        try:
+            adapters = list(load_cell_memory(root).get("adapters") or [])
+        except Exception:
+            adapters = []
+    payload = {
+        "ok": True,
+        "pack_id": summary.get("pack_id"),
+        "pack_sha256": summary.get("pack_sha256"),
+        "signature_valid": summary.get("signature_valid"),
+        "t2_local_vlm": (summary.get("cascade_policy") or {}).get("t2_local_vlm"),
+        "adapters": adapters,
+        "active_adapters": summary.get("active_adapters", []),
+        "safety_credit": "0_PL_SIL",
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+    t2 = payload["t2_local_vlm"] or {}
+    print(f"Model & Adapter Status (pack={payload['pack_id'] or 'none'}, 0 PL/SIL):")
+    print(f"  T2 local VLM : enabled={t2.get('enabled', False)} backend={t2.get('backend', 'ollama')} model={t2.get('model', 'gemma4:e2b')} adapter={t2.get('adapter')}")
+    if not adapters:
+        print("  Adapters     : none registered (use `robot-gate model register ...`)")
+    else:
+        for ad in adapters:
+            mark = "ACTIVE" if ad.get("active") else "idle  "
+            print(f"  [{mark}] {ad['id']} ({ad['kind']}, {ad['backend']}) sha256={str(ad.get('sha256', ''))[:12]} ref={ad.get('path_or_ref')}")
+    return 0
+
+
+def _cmd_model_register(args: argparse.Namespace) -> int:
+    from .cell_memory import register_adapter
+
+    root = Path(args.dir).resolve()
+    try:
+        res = register_adapter(
+            root,
+            adapter_id=args.adapter_id,
+            kind=args.kind,
+            base_model=args.base_model,
+            backend=args.backend,
+            path_or_ref=args.path_or_ref,
+            sha256=args.sha256,
+            size_mb=args.size_mb,
+            active=bool(args.activate),
+            private_key_path=args.key,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    ad = res["adapter"]
+    print(f"Registered adapter '{ad['id']}' ({ad['kind']}, {ad['backend']}, active={ad['active']})")
+    print(f"  sha256 : {ad['sha256']}")
+    return 0
+
+
+def _cmd_model_activate(args: argparse.Namespace) -> int:
+    from .cell_memory import activate_adapter
+
+    root = Path(args.dir).resolve()
+    try:
+        res = activate_adapter(
+            root,
+            args.adapter_id,
+            active=not bool(args.deactivate),
+            private_key_path=args.key,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    state = "Activated" if res["active"] else "Deactivated"
+    print(f"{state} adapter '{args.adapter_id}' (pack_sha256={res['pack_sha256'][:16]}...)")
+    return 0
+
+
+def _cmd_model_verify(args: argparse.Namespace) -> int:
+    from .cell_memory import verify_cell_memory
+
+    root = Path(args.dir).resolve()
+    res = verify_cell_memory(
+        root,
+        public_key_path=args.pubkey,
+        require_pq=bool(args.require_pq),
+        check_adapters=True,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0 if res["valid"] else 1
+    if res["valid"]:
+        print(f"Model & Adapter verification VALID: {res['adapter_count']} adapter(s), pack={res['pack_id']} ({res['profile_label']})")
+        return 0
+    print(f"Model & Adapter verification FAILED: {'; '.join(res['errors'])}", file=sys.stderr)
+    return 1
+
+
+def _cmd_model_pull_spec(args: argparse.Namespace) -> int:
+    backend = str(args.backend)
+    model = str(args.model)
+    adapter = args.adapter
+    if backend == "ollama":
+        endpoint = "http://127.0.0.1:11434"
+        commands = [f"ollama pull {model}"]
+        if adapter:
+            commands.append(f"ollama create {adapter} -f .robot-gate/memory/adapters/Modelfile.{adapter}")
+    elif backend == "vllm":
+        endpoint = "http://127.0.0.1:8000/v1"
+        lora_flag = f" --enable-lora --lora-modules {adapter}=.robot-gate/memory/adapters/{adapter}" if adapter else ""
+        commands = [f"vllm serve {model} --host 127.0.0.1 --port 8000{lora_flag}"]
+    elif backend == "llama_cpp":
+        endpoint = "http://127.0.0.1:8081/v1"
+        lora_flag = f" --lora .robot-gate/memory/adapters/{adapter}.gguf" if adapter else ""
+        commands = [f"llama-server -m {model} --host 127.0.0.1 --port 8081{lora_flag}"]
+    else:
+        endpoint = "local://onnxruntime"
+        commands = ['uv tool install "robot-gate[memory]"']
+
+    spec = {
+        "ok": True,
+        "backend": backend,
+        "model": model,
+        "adapter": adapter,
+        "loopback_endpoint": endpoint,
+        "commands": commands,
+        "network_calls_made": 0,
+        "safety_credit": "0_PL_SIL",
+        "safety_notice": "Local models and adapters carry 0 PL/SIL credit and never replace ISO 13850 hardware stops.",
+    }
+    if args.json:
+        print(json.dumps(spec, indent=2))
+        return 0
+    print(f"Local Model Pull/Serve Spec ({backend}, loopback={endpoint}, 0 PL/SIL):")
+    for cmd in commands:
+        print(f"  {cmd}")
+    return 0
+
+
+def _cmd_model_consolidate(args: argparse.Namespace) -> int:
+    from .cell_memory import active_memory_path, export_training_jsonl
+
+    root = Path(args.dir).resolve()
+    exported: dict[str, Any] | None = None
+    if active_memory_path(root).is_file():
+        exported = export_training_jsonl(root, out_path=args.out)
+        dataset_path = exported["output_path"]
+    else:
+        dataset_path = str(Path(args.out).resolve()) if args.out else str(root / ".robot-gate/memory/consolidation.jsonl")
+
+    colab_cmd = f"./trainer/colab_consolidate.sh --gpu {args.gpu} --mode {args.mode} --dataset {dataset_path}"
+    payload = {
+        "ok": True,
+        "gpu": args.gpu,
+        "mode": args.mode,
+        "dataset_path": dataset_path,
+        "exported": exported,
+        "colab_command": colab_cmd,
+        "next_steps": [
+            colab_cmd,
+            f"robot-gate model register --dir {root} --id <adapter_id> --kind lora_vlm --backend vllm --ref <adapter_path> --activate",
+            f"robot-gate model verify --dir {root}",
+        ],
+        "safety_credit": "0_PL_SIL",
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+    print(f"Sleep-Time Consolidation Plan (GPU={args.gpu}, mode={args.mode}, 0 PL/SIL):")
+    if exported:
+        print(f"  Exported : {exported['record_count']} records -> {dataset_path} (sha256={exported['sha256'][:16]}...)")
+    else:
+        print(f"  Dataset  : {dataset_path} (initialize cell memory first for real workspace records)")
+    print(f"  Run      : {colab_cmd}")
     return 0
 
 

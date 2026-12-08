@@ -63,8 +63,18 @@ const VALID_AGENT_TOOLS = new Set([
   "call_mcp_tool",
 ]);
 
+const REQUIRED_SKILLS = [
+  "bench-record",
+  "compliance-audit",
+  "operate-robot",
+  "preflight-move",
+  "robot-diagnose",
+  "setup-robot-cell",
+];
+
 const EXPECTED_SKILLS = [
   "bench-record",
+  "cell-memory",
   "compliance-audit",
   "operate-robot",
   "preflight-move",
@@ -675,10 +685,13 @@ async function main() {
       return `AGENTS.md clean, robot-manifest-guard.md trigger=${fm.trigger} globs="${fm.globs}"`;
     });
 
-    await check("static", "All 6 skills/*/SKILL.md frontmatter name matches parent directory", () => {
+    await check("static", "All skills/*/SKILL.md frontmatter name matches parent directory", () => {
       const skillsDir = path.join(PLUGIN_ROOT, "skills");
       const dirs = fs.readdirSync(skillsDir).filter((d) => fs.statSync(path.join(skillsDir, d)).isDirectory()).sort();
-      assert.deepEqual(dirs, EXPECTED_SKILLS, `Expected skills [${EXPECTED_SKILLS.join(", ")}], found [${dirs.join(", ")}]`);
+      const missingReq = REQUIRED_SKILLS.filter((s) => !dirs.includes(s));
+      assert.deepEqual(missingReq, [], `Missing required skills: [${missingReq.join(", ")}]`);
+      const unexpected = dirs.filter((d) => !EXPECTED_SKILLS.includes(d));
+      assert.deepEqual(unexpected, [], `Unexpected skill directories: [${unexpected.join(", ")}]`);
 
       for (const dir of dirs) {
         const skillMd = fs.readFileSync(path.join(skillsDir, dir, "SKILL.md"), "utf8");
@@ -737,7 +750,7 @@ async function main() {
       return `server=${init.serverInfo.name}@${init.serverInfo.version}, entrypoints=[${agUi.entrypoints.join(", ")}]`;
     });
 
-    await check("mcp", "tools/list: 14 model + 19 app-only tools, exact entrypoints & eager tool parity", async () => {
+    await check("mcp", "tools/list: 15 model + 21 app-only tools, exact entrypoints & eager tool parity", async () => {
       const listed = await mcp.request("tools/list", {});
       assert(Array.isArray(listed.tools), "tools/list must return tools array");
 
@@ -753,13 +766,13 @@ async function main() {
         }
       }
 
-      assert.equal(modelTools.length, 14, `Expected 14 model tools, got ${modelTools.length}: ${modelTools.join(", ")}`);
-      assert.equal(appOnlyTools.length, 19, `Expected 19 app-only tools, got ${appOnlyTools.length}: ${appOnlyTools.join(", ")}`);
-      for (const reqModel of ["run_compliance_check", "check_annex_m_contact", "export_compliance_bundle", "workbench_say", "get_scene_marks", "annotate_scene", "watch_space"]) {
-        assert(modelTools.includes(reqModel), `Missing expected compliance/scene/watch model tool: ${reqModel}`);
+      assert.equal(modelTools.length, 15, `Expected 15 model tools, got ${modelTools.length}: ${modelTools.join(", ")}`);
+      assert.equal(appOnlyTools.length, 21, `Expected 21 app-only tools, got ${appOnlyTools.length}: ${appOnlyTools.join(", ")}`);
+      for (const reqModel of ["run_compliance_check", "check_annex_m_contact", "export_compliance_bundle", "workbench_say", "get_scene_marks", "annotate_scene", "watch_space", "cell_memory"]) {
+        assert(modelTools.includes(reqModel), `Missing expected compliance/scene/watch/memory model tool: ${reqModel}`);
       }
-      for (const reqApp of ["app_get_camera_frame", "app_preview_joints", "app_export_sim_handoff", "app_bob_move_pose", "app_command_gripper", "app_arm_hardware", "app_run_compliance", "app_chat", "app_scene_marks"]) {
-        assert(appOnlyTools.includes(reqApp), `Missing expected live-bridge/compliance/kinematics app-only tool: ${reqApp}`);
+      for (const reqApp of ["app_get_camera_frame", "app_preview_joints", "app_export_sim_handoff", "app_bob_move_pose", "app_command_gripper", "app_arm_hardware", "app_run_compliance", "app_chat", "app_scene_marks", "workbench_memory_state", "workbench_memory_action"]) {
+        assert(appOnlyTools.includes(reqApp), `Missing expected live-bridge/compliance/kinematics/memory app-only tool: ${reqApp}`);
       }
 
       // Verify exact entrypoints
@@ -802,8 +815,12 @@ async function main() {
       assert.equal(liveToolsByName.get("app_preview_joints")?.annotations?.destructiveHint, false, "app_preview_joints must be destructiveHint: false");
       assert.equal(liveToolsByName.get("app_export_sim_handoff")?.annotations?.destructiveHint, false, "app_export_sim_handoff must be destructiveHint: false");
       assert.equal(liveToolsByName.get("watch_space")?.annotations?.destructiveHint, false, "watch_space must be destructiveHint: false");
+      assert.equal(liveToolsByName.get("cell_memory")?.annotations?.destructiveHint, false, "cell_memory must be destructiveHint: false");
+      assert.equal(liveToolsByName.get("workbench_memory_state")?.annotations?.readOnlyHint, true, "workbench_memory_state must be readOnlyHint: true");
+      assert.equal(liveToolsByName.get("workbench_memory_state")?.annotations?.destructiveHint, false, "workbench_memory_state must be destructiveHint: false");
+      assert.equal(liveToolsByName.get("workbench_memory_action")?.annotations?.destructiveHint, false, "workbench_memory_action must be destructiveHint: false");
 
-      return `14 model + 19 app-only = ${listed.tools.length} tools, all annotated; all ${eagerToolNames.length} eager tools verified`;
+      return `15 model + 21 app-only = ${listed.tools.length} tools, all annotated; all ${eagerToolNames.length} eager tools verified`;
     });
 
     await check("mcp", "resources/list & resources/read serve all 3 ui:// HTML apps with strict CSP", async () => {
@@ -2019,6 +2036,57 @@ async function main() {
       assert(occVerdicts.includes("SKIP_OUT_OF_BENCH_ZONE"), `Expected SKIP_OUT_OF_BENCH_ZONE, got [${occVerdicts.join(", ")}]`);
 
       return `fitting_brick=SHADOW_WOULD_ACT (+${fitWs.decisions[0].minMarginMm}mm), oversized=SKIP_TOO_BIG_FOR_BOX, mug=SKIP_BLOCKED_CLASS, hand=HOLD_HAND_INTRUSION, SIM/LIVE isolated, self-arm+far filtered`;
+    });
+
+    await check("mcp", "cell_memory & workbench_memory_*: pqc-hybrid-v1 pack, <10ms T1 recall, swap pack, adapter pin & dataset export", async () => {
+      const rem = await mcp.callTool("cell_memory", {
+        workspaceDir: tmpWorkspace,
+        action: "remember",
+        label: "qa_lego_brick",
+        role: "object",
+        policy: "allow",
+        sizeMm: [16, 32, 10],
+        xyz_m: [0.10, -0.10, 0.06],
+      });
+      assert(!rem.isError && rem.structuredContent?.ok === true, "cell_memory remember failed");
+      assert.equal(rem.structuredContent?.summary?.signatureValid, true, "signed .graftmem pack must verify");
+
+      const rec = await mcp.callTool("cell_memory", {
+        workspaceDir: tmpWorkspace,
+        action: "recall",
+        label: "qa_lego_brick",
+        role: "object",
+        sizeMm: [16, 32, 10],
+      });
+      assert(!rec.isError && rec.structuredContent?.result?.hit === true, "T1 memory recall must hit");
+      assert.equal(rec.structuredContent?.result?.tierUsed, "T1_MEMORY");
+      assert(rec.structuredContent?.result?.latencyMs < 10, `Expected <10ms T1 hit, got ${rec.structuredContent?.result?.latencyMs}ms`);
+
+      const memSt = await mcp.callTool("workbench_memory_state", { workspaceDir: tmpWorkspace, verify: true });
+      assert(!memSt.isError && memSt.structuredContent?.signature?.valid === true, "workbench_memory_state signature must be valid");
+      assert.equal(memSt.structuredContent?.signature?.profile, "pqc-hybrid-v1");
+
+      const sw = await mcp.callTool("workbench_memory_action", {
+        workspaceDir: tmpWorkspace,
+        action: "create_pack",
+        packId: "qa_alt_pack",
+        createIfMissing: true,
+      });
+      assert(!sw.isError && sw.structuredContent?.summary?.activePackId === "qa_alt_pack");
+
+      const swBack = await mcp.callTool("workbench_memory_action", {
+        workspaceDir: tmpWorkspace,
+        action: "swap_pack",
+        packId: "default",
+      });
+      assert(!swBack.isError && swBack.structuredContent?.summary?.activePackId === "default");
+
+      const statusWithMem = (await mcp.callTool("get_cell_status", { workspaceDir: tmpWorkspace })).structuredContent;
+      assert.equal(statusWithMem.cellMemory?.activePackId, "default");
+      assert.equal(statusWithMem.cellMemory?.signatureValid, true);
+      assert.equal(statusWithMem.cellMemory?.entryCount, 1);
+
+      return `pqc-hybrid-v1 verified, T1 hit=${rec.structuredContent.result.latencyMs}ms, pack swap OK, get_cell_status.cellMemory OK`;
     });
 
     await check("bridge", "iPhone Pro LiDAR Side Sensor Bridge (:8788): RGB-D ingest, depth PNG, 3D vertical gap & MCP capture", async () => {

@@ -147,6 +147,22 @@
     display: inline-flex; align-items: center; gap: 6px; font-size: 11px;
     color: var(--text-secondary); cursor: pointer; user-select: none;
   }
+  .optin-box {
+    display: flex; flex-direction: column; gap: 5px; padding: 7px 9px;
+    border-radius: var(--radius-md); background: var(--bg-elevated);
+    border: 1px dashed var(--border-focus);
+  }
+  .optin-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+  }
+  .optin-checks { display: flex; flex-direction: column; gap: 5px; }
+  .optin-row {
+    display: flex; align-items: flex-start; gap: 7px; cursor: pointer; user-select: none;
+    font-size: 11px; color: var(--text-primary); line-height: 1.32;
+  }
+  .optin-row input[type="checkbox"] { margin-top: 2px; accent-color: var(--c-l0); cursor: pointer; flex-shrink: 0; }
+  .optin-row-copy { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+  .optin-row-sub { font-size: 9.5px; color: var(--text-muted); font-family: var(--font-mono); }
 
   /* Safe Start Notes & Lineage */
   .safe-note {
@@ -304,6 +320,29 @@
         <span>Protect chassis deck with keep-out box (for elevated/wheeled mounts)</span>
       </label>
 
+      <div class="optin-box" aria-label="Optional Layer 2 Memory and Local VLM">
+        <div class="optin-head">
+          <span class="sec-label">Optional Layer 2 · Latency Cascade</span>
+          <span class="mini-tag">Default OFF · 0 MB Core · 0 PL/SIL</span>
+        </div>
+        <div class="optin-checks">
+          <label class="optin-row">
+            <input type="checkbox" id="optInCellMemory">
+            <span class="optin-row-copy">
+              <span>Enable Cell Swap Memory (T1, .graftmem)</span>
+              <span class="optin-row-sub">Signed pqc-hybrid-v1 cell memory packs (&lt;10 ms recall, monotonic bounds, 0 PL/SIL)</span>
+            </span>
+          </label>
+          <label class="optin-row">
+            <input type="checkbox" id="optInLocalVlm">
+            <span class="optin-row-copy">
+              <span>Pin Local VLM / Adjustable Adapter (T2, Ollama/vLLM/llama.cpp)</span>
+              <span class="optin-row-sub">Loopback-only local VLM critic + SHA-256 pinned LoRA / ONNX micro-head weights</span>
+            </span>
+          </label>
+        </div>
+      </div>
+
       <div class="safety-explainer">
         <div class="safe-note">
           <span class="safe-note-title"><span class="accent">●</span> L0_OBSERVE: Read-Only Safe Start</span>
@@ -327,7 +366,7 @@
 
       <div class="oss-lineage-strip" id="ossLineageStrip">
         <span class="oss-lineage-dot" aria-hidden="true"></span>
-        <span>ROBOT.md/1.1 + bounded-embodiment Envelope 0.2 · Offline local keys by default · robot-md-gateway / RCAN / RRF strictly opt-in</span>
+        <span>ROBOT.md/1.1 + bounded-embodiment Envelope 0.2 · Offline local keys by default · cell_memory / local_vlm / gateway / RCAN / RRF strictly opt-in</span>
       </div>
 
       <div class="cta-row">
@@ -351,6 +390,7 @@
           <span>preset: <strong style="color:var(--text-primary)" id="confPreset">so-arm101</strong></span>
           <span>kid: <strong style="color:var(--text-primary)" id="confKid">ed25519-bench-01</strong></span>
           <span>sha256: <strong style="color:var(--text-primary)" id="confSha">--</strong></span>
+          <span>layer2: <strong style="color:var(--text-primary)" id="confOptIn">Offline Core Only</strong></span>
         </div>
       </div>
       <div class="files-grid standalone" id="confirmedFilesList"></div>
@@ -747,6 +787,13 @@
             ? "✓ Signed · ed25519 (classical signature only)"
             : "✓ Signed";
       $("confSha").textContent = sha.length > 16 ? (sha.slice(0, 10) + "..." + sha.slice(-6)) : sha;
+      if ($("confOptIn")) {
+        const oi = r.optIn || {};
+        const enabled = [];
+        if (oi.cellMemory) enabled.push("T1 .graftmem");
+        if (oi.localVlm) enabled.push("T2 Local VLM/Adapter");
+        $("confOptIn").textContent = enabled.length ? enabled.join(" + ") : "Offline Core Only (0 MB weights)";
+      }
       renderFilesList("confirmedFilesList", true);
     }
   }
@@ -781,6 +828,10 @@
       if (args.cell_name || args.cellName) {
         state.cellName = args.cell_name || args.cellName; state.userEditedName = true;
         $("cellNameInput").value = state.cellName;
+      }
+      if (args.optIn && typeof args.optIn === "object") {
+        if (typeof args.optIn.cellMemory === "boolean" && $("optInCellMemory")) $("optInCellMemory").checked = args.optIn.cellMemory;
+        if (typeof args.optIn.localVlm === "boolean" && $("optInLocalVlm")) $("optInLocalVlm").checked = args.optIn.localVlm;
       }
       renderView();
     },
@@ -826,9 +877,13 @@
       }
       if (name === "app_scaffold_cell") {
         const cn = args.cell_name || args.cellName || "sim-starter-01", pr = args.preset || "demo-arm";
+        const optIn = (args.optIn && typeof args.optIn === "object")
+          ? { cellMemory: Boolean(args.optIn.cellMemory), localVlm: Boolean(args.optIn.localVlm) }
+          : { cellMemory: false, localVlm: false };
         return {
           ok: true, scaffolded: true, cellName: cn, preset: pr, trustTier: "L0_OBSERVE",
           kid: "ed25519-" + fnvHex(cn, 8), sha256: fnvHex(cn + "|" + pr + "|v1.1", 64),
+          optIn,
           files: ARTIFACT_FILES.map((f) => f.path)
         };
       }
@@ -855,19 +910,24 @@
     state.cellName = cellName; btn.disabled = true; btn.textContent = "Signing (ML-DSA-65 + Ed25519)...";
     const mountHeightMm = Math.max(0, Number($("mountHeightInput")?.value || 0) || 0);
     const addChassisKeepOut = Boolean($("addChassisKeepOut")?.checked);
+    const optIn = {
+      cellMemory: Boolean($("optInCellMemory")?.checked),
+      localVlm: Boolean($("optInLocalVlm")?.checked)
+    };
     const res = await bridge.callTool("app_scaffold_cell", {
-      preset: state.selectedPreset, cellName, mountHeightMm, addChassisKeepOut
+      preset: state.selectedPreset, cellName, mountHeightMm, addChassisKeepOut, optIn
     });
     state.signedResult = {
       cellName: res?.cellName || res?.cell_name || cellName,
       preset: res?.preset || state.selectedPreset,
       kid: res?.kid || res?.signature?.kid || ("ed25519-" + fnvHex(cellName, 8)),
       signatureProfile: res?.charter?.signatureProfile || res?.signatureProfile || null,
-      sha256: res?.sha256 || res?.charterSha256 || res?.charterHash || fnvHex(cellName + "|" + state.selectedPreset, 64)
+      sha256: res?.sha256 || res?.charterSha256 || res?.charterHash || fnvHex(cellName + "|" + state.selectedPreset, 64),
+      optIn: res?.optIn || optIn
     };
     bridge.updateModelContext({
       event: "cell_scaffolded", cellName: state.signedResult.cellName, preset: state.signedResult.preset,
-      setupPath: state.setupPath, trustTier: "L0_OBSERVE", kid: state.signedResult.kid
+      setupPath: state.setupPath, trustTier: "L0_OBSERVE", kid: state.signedResult.kid, optIn: state.signedResult.optIn
     });
     btn.disabled = false; renderView();
   });

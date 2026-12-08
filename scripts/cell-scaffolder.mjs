@@ -354,6 +354,9 @@ export function parseGateIntegrations(gateYamlText) {
     rcan: { enabled: false },
     rrf: { enabled: false, url: null },
     castor_hal: { enabled: false },
+    cell_memory: { enabled: false },
+    local_vlm: { enabled: false },
+    micro_head: { enabled: false },
   };
   if (!gateYamlText || typeof gateYamlText !== "string") return result;
 
@@ -377,7 +380,7 @@ export function parseGateIntegrations(gateYamlText) {
       activeKey = null;
       continue;
     }
-    const secMatch = trimmed.match(/^(robot_md_gateway|robot_md|rcan|rrf|castor_hal)\s*:\s*(.*)$/);
+    const secMatch = trimmed.match(/^(robot_md_gateway|robot_md|rcan|rrf|castor_hal|cell_memory|local_vlm|micro_head)\s*:\s*(.*)$/);
     if (secMatch && (activeKey === null || indent <= keyIndent)) {
       activeKey = secMatch[1];
       keyIndent = indent;
@@ -405,6 +408,9 @@ export function normalizeOptInConfig(optIn = {}) {
     rrf,
     rrfUrl: rrf ? rrfUrl : null,
     castorHal: Boolean(src.castorHal ?? src.castor_hal ?? false),
+    cellMemory: Boolean(src.cellMemory ?? src.cell_memory ?? src.enableCellMemory ?? false),
+    localVlm: Boolean(src.localVlm ?? src.local_vlm ?? src.enableLocalVlm ?? false),
+    microHead: Boolean(src.microHead ?? src.micro_head ?? src.enableMicroHead ?? false),
   };
 }
 
@@ -421,6 +427,14 @@ export function readOssStackStatus(workspaceDir, { gatewayReachable = false } = 
     hasRrfKeys = fs.existsSync(rrfDir) && fs.readdirSync(rrfDir).some((f) => f.endsWith(".pem") || f.endsWith(".json"));
   } catch {
     hasRrfKeys = false;
+  }
+  const hasCellMemoryPack = fs.existsSync(path.join(absDir, ".robot-gate", "memory", "cell_memory.graftmem.json"));
+  let hasMicroHeadAdapter = false;
+  try {
+    const adDir = path.join(absDir, ".robot-gate", "memory", "adapters");
+    hasMicroHeadAdapter = fs.existsSync(adDir) && fs.readdirSync(adDir).some((f) => /\.(onnx|json)$/i.test(f));
+  } catch {
+    hasMicroHeadAdapter = false;
   }
 
   return {
@@ -472,7 +486,25 @@ export function readOssStackStatus(workspaceDir, { gatewayReachable = false } = 
         id: "castor_hal", label: "castor-hal", extra: "hal",
         enabled: Boolean(integrations.castor_hal.enabled), detected: hasTool("castor-hal", "castor"),
         optInCmd: 'uv tool install "robot-gate[hal]"',
-        description: "Optional Serial/CAN/ROS 2 hardware abstraction drivers for physical robots.",
+        description: "Optional Serial/CAN/ROS 2 hardware abstraction drivers for physical actuators.",
+      },
+      cell_memory: {
+        id: "cell_memory", label: "Cell Swap Memory (.graftmem)", extra: "memory",
+        enabled: Boolean(integrations.cell_memory.enabled), detected: hasCellMemoryPack,
+        optInCmd: 'uv tool install "robot-gate[memory]"',
+        description: "Optional Tier-1 signed Cell Swap Memory (graft.cell_memory/0.1, <10ms lookup, 0 PL/SIL).",
+      },
+      local_vlm: {
+        id: "local_vlm", label: "Local VLM (Ollama/vLLM/llama.cpp)", extra: "vlm",
+        enabled: Boolean(integrations.local_vlm.enabled), detected: Boolean(hasTool("ollama") || hasTool("vllm") || hasTool("llama-server")),
+        optInCmd: 'uv tool install "robot-gate[vlm]"',
+        description: "Optional Tier-2 loopback-only local VLM critic with adjustable LoRA adapters (0 PL/SIL).",
+      },
+      micro_head: {
+        id: "micro_head", label: "T1 ONNX Micro-Head", extra: "memory",
+        enabled: Boolean(integrations.micro_head.enabled), detected: hasMicroHeadAdapter,
+        optInCmd: 'uv tool install "robot-gate[memory]"',
+        description: "Optional ultra-small Tier-1 ONNX grasp/contact micro-head runner (<5MB, 0 PL/SIL).",
       },
     },
   };
@@ -1086,6 +1118,12 @@ integrations:
     url: ${norm.rrfUrl ? yamlStr(norm.rrfUrl) : "null"}
   castor_hal:
     enabled: ${norm.castorHal}
+  cell_memory:
+    enabled: ${norm.cellMemory}
+  local_vlm:
+    enabled: ${norm.localVlm}
+  micro_head:
+    enabled: ${norm.microHead}
 gateway:
   host: "127.0.0.1"
   port: 8080
@@ -1342,8 +1380,15 @@ export function computeBoundsDiff(oldEnvelope, newEnvelope, oldLimits = null, ne
 export function scaffoldCell({
   workspaceDir, preset = "demo-arm", cellName, organization = "Graft Robotics Lab",
   optIn = {}, mountHeightMm = 0, addChassisKeepOut = false,
+  enableCellMemory = undefined, enableLocalVlm = undefined, enableMicroHead = undefined,
 } = {}) {
   if (!workspaceDir) throw new Error("workspaceDir is required for scaffoldCell");
+  const mergedOptIn = {
+    ...(optIn && typeof optIn === "object" ? optIn : {}),
+    ...(enableCellMemory !== undefined ? { cellMemory: Boolean(enableCellMemory) } : {}),
+    ...(enableLocalVlm !== undefined ? { localVlm: Boolean(enableLocalVlm) } : {}),
+    ...(enableMicroHead !== undefined ? { microHead: Boolean(enableMicroHead) } : {}),
+  };
   const absDir = path.resolve(workspaceDir);
   ensureDir(path.join(absDir, ".robot-gate", "keys"));
   ensureDir(path.join(absDir, "gateway"));
@@ -1381,7 +1426,7 @@ export function scaffoldCell({
   writeAtomic(path.join(absDir, "envelope.json"), envelopeJsonText, 0o644);
   writeAtomic(path.join(absDir, ".robot-gate", "envelope.json"), envelopeJsonText, 0o644);
 
-  writeAtomic(path.join(absDir, "gate.yaml"), renderGateYaml({ cellName: resolvedCellName, presetId, kid: kp.kid, optIn }), 0o644);
+  writeAtomic(path.join(absDir, "gate.yaml"), renderGateYaml({ cellName: resolvedCellName, presetId, kid: kp.kid, optIn: mergedOptIn }), 0o644);
   writeAtomic(path.join(absDir, "foreseen_changes.yaml"), renderForeseenChangesYaml({ cellName: resolvedCellName, presetId, organization: resolvedOrg, privateKeyText: kp.privateKeyText, kid: kp.kid }), 0o644);
   writeJsonAtomic(path.join(absDir, "hardware_safety_boundary.json"), buildHardwareSafetyBoundary({ cellName: resolvedCellName, presetId, organization: resolvedOrg }), 0o644);
 

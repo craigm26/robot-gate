@@ -10,6 +10,7 @@ It checks:
 - **change-record chains**: every change record's RFC 8785 digest, signatures (cell key and optional per-approver key), unbroken `prev_record_sha256` linkage from genesis, open reviews, and `foreseen_changes.yaml` hash/signature binding;
 - **compliance packs**: `compliance_manifest.json` RFC 8785 digest, every bundled file SHA-256, private-key exclusion, cell passport, bundled change chain, `hardware_safety_boundary.json` (0 PL/SIL demarcation), and CycloneDX/SPDX SBOM structure;
 - **PLD redacted evidence bundles** (Directive (EU) 2024/2853 Art. 9(4)): RFC 8785 content hashes, unbroken `prev_sha256` chain linkage, structured trade-secret redaction tombstones, optional signatures, and witness head checks;
+- **signed cell swap memory packs** (`graft.cell_memory/0.1`): RFC 8785 `pack_sha256`, `pqc-hybrid-v1` (ML-DSA-65 + Ed25519) signature verification (no downgrade), private-key exclusion, `0 PL/SIL` + ISO 13850 boundary notices, and pinned adapter SHA-256 digests;
 - **who published the key**: the supplier's RCAN §5.8 `/.well-known/rcan-keys.json`, the
   key's `domain_proof`, and that the key was valid when the passport was signed;
 - **revisions**: that a passport is the next revision of an earlier one;
@@ -29,7 +30,7 @@ ML-DSA-65 is checked with the RustCrypto `ml-dsa` crate (pure mode, empty contex
 - Hybrid signature: both halves must verify, or the check fails.
 - Ed25519-only signature (older records): still verifies, reported as profile `ed25519`,
   "classical signature only".
-- `--require-pq` (on `passport`, `change-chain`, `compliance-pack` and `pld-bundle`, and
+- `--require-pq` (on `passport`, `change-chain`, `compliance-pack`, `pld-bundle` and `memory`, and
   `require_pq` in the WebAssembly requests) rejects Ed25519-only records.
 - If the signer's key has an ML-DSA-65 half, an Ed25519-only signature from that key is
   rejected, so removing the ML-DSA-65 half never turns a hybrid record into a valid older one.
@@ -56,6 +57,7 @@ graft-verify change-chain .robot-gate/changes --pubkey .robot-gate/cell.pub --fo
 graft-verify change-chain change_chain.json --pubkey cell.pub --approver-pubkey role:cell_tech_shift_a=approver.pub --json
 graft-verify compliance-pack ./extracted-pack --pubkey cell.pub --approver-pubkey role:cell_tech_shift_a=approver.pub
 graft-verify pld-bundle ./pld_bundle.json --pubkey cell.pub --witness heads.jsonl
+graft-verify memory .robot-gate/memory/cell_memory.graftmem.json --pubkey .robot-gate/keys/robot_gate.pub.json --require-pq
 graft-verify log entries.json --witness heads.jsonl
 graft-verify signer example-integrator.com rcan-keys.json
 graft-verify canon anything.json           # RFC 8785 form, for comparing implementations

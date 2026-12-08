@@ -1,7 +1,7 @@
 """Zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 stdio server (`robot-gate mcp`).
 
 Plug Claude Code, Antigravity, Gemini CLI, Cursor, or Codex directly into any robot governed by
-`ROBOT.md` with zero prior workspace setup (`uvx robot-gate mcp --dir .`). Exposes 23 structured
+`ROBOT.md` with zero prior workspace setup (`uvx robot-gate mcp --dir .`). Exposes 29 structured
 tools, 3 guided authoring prompts, and 1 resource:
   - robot_get_status
   - robot_scaffold_cell
@@ -1457,6 +1457,133 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "cell_memory_status",
+        "description": (
+            "Inspect active Tier-1 signed Cell Swap Memory (graft.cell_memory/0.1), list swappable packs, "
+            "and optionally verify pqc-hybrid-v1 signatures and adapter SHA-256 digests (0 PL/SIL credit)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "verify": {"type": "boolean", "default": False, "description": "Verify pqc-hybrid-v1 signature and adapter SHA-256 digests."},
+                "require_pq": {"type": "boolean", "default": False, "description": "Reject Ed25519-only signatures when verifying."},
+                "include_entries": {"type": "boolean", "default": False, "description": "Include full entry list from active pack."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cell_memory_remember",
+        "description": (
+            "Ratchet or store an object, grasp prior, or hazard policy entry into the signed Tier-1 Cell Swap Memory "
+            "pack (pqc-hybrid-v1; 0 PL/SIL credit; never overrides deterministic DENY)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "label": {"type": "string", "description": "Human-readable object or hazard label."},
+                "entry_id": {"type": "string", "description": "Optional stable entry identifier."},
+                "role": {"type": "string", "default": "object", "description": "Entry role (object, target, hazard, fixture, tool)."},
+                "policy": {"type": "string", "enum": ["allow", "escalate_l1", "veto_hazard"], "default": "allow"},
+                "hazard_tags": {"type": "array", "items": {"type": "string"}, "default": []},
+                "size_mm": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                "xyz_m": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                "grasp_prior": {"type": "object", "description": "Optional grasp prior {dx_m, dy_m, dz_m, yaw_deg, gripper_pct, expected_load_pct}."},
+                "source_tier": {"type": "string", "default": "T2"},
+                "confidence": {"type": "number", "default": 0.9},
+                "pack_id": {"type": "string", "description": "Optional named pack override."},
+            },
+            "required": ["label"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cell_memory_recall",
+        "description": (
+            "Run fast (<2 ms) Tier-1 Cell Swap Memory cosine + size_mm + STS3215 load recall and optional "
+            "grasp/contact micro-head evaluation (0 PL/SIL credit; read-only)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query_id": {"type": "string"},
+                "query_label": {"type": "string", "default": ""},
+                "query_role": {"type": "string", "default": ""},
+                "size_mm": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                "xyz_m": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                "servo_load_pct": {"type": "number"},
+                "threshold": {"type": "number"},
+                "top_k": {"type": "integer", "default": 3},
+                "pack_id": {"type": "string"},
+                "evaluate_micro_head": {"type": "boolean", "default": False},
+                "joints_deg": {"type": "array", "items": {"type": "number"}},
+                "following_error_deg": {"type": "number"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cell_memory_swap",
+        "description": (
+            "Atomically swap the active Cell Swap Memory pack under .robot-gate/memory/packs/<pack_id>.graftmem.json "
+            "after verifying its pqc-hybrid-v1 signature (or create a new signed pack when create_if_missing=true)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pack_id": {"type": "string", "description": "Target pack identifier."},
+                "create_if_missing": {"type": "boolean", "default": False},
+                "require_pq": {"type": "boolean", "default": False},
+            },
+            "required": ["pack_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cell_memory_adapters",
+        "description": (
+            "List, register, activate, deactivate, or verify SHA-256 pinned adjustable weight adapters "
+            "(lora_vlm, onnx_grasp_head, onnx_embedder, micro_vla) for Ollama, vLLM multi-LoRA, llama.cpp, or ONNX Runtime (0 PL/SIL)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "register", "activate", "deactivate", "verify"],
+                    "default": "list",
+                },
+                "adapter_id": {"type": "string"},
+                "kind": {"type": "string", "enum": ["lora_vlm", "onnx_grasp_head", "onnx_embedder", "micro_vla"]},
+                "base_model": {"type": "string", "default": "gemma4:e2b"},
+                "backend": {"type": "string", "enum": ["ollama", "vllm", "llama_cpp", "onnxruntime"]},
+                "path_or_ref": {"type": "string"},
+                "sha256": {"type": "string"},
+                "size_mb": {"type": "number"},
+                "eval_metrics": {"type": "object"},
+                "active": {"type": "boolean", "default": False},
+                "require_pq": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cell_memory_export",
+        "description": (
+            "Export signed Cell Swap Memory entries, audit events, and bench records to consolidation JSONL "
+            "plus turnkey Google Colab CLI command (0 PL/SIL credit)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "out_path": {"type": "string", "description": "Optional output JSONL path."},
+                "include_audit_log": {"type": "boolean", "default": True},
+                "include_bench_record": {"type": "boolean", "default": True},
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -1493,6 +1620,12 @@ TOOL_ANNOTATIONS: dict[str, dict[str, Any]] = {
     "annex_m_check": {"title": "Check contact force limits (Annex M)", **_RO},
     "pld_evidence_export": {"title": "Export incident evidence", **_WRITE},
     "eu_shadow_report": {"title": "Write a shadow-trial report", **_WRITE},
+    "cell_memory_status": {"title": "Inspect Cell Swap Memory", **_RO},
+    "cell_memory_remember": {"title": "Ratchet entry into Cell Swap Memory", **_WRITE},
+    "cell_memory_recall": {"title": "Recall from Cell Swap Memory (T1)", **_RO},
+    "cell_memory_swap": {"title": "Swap active Cell Swap Memory pack", **_WRITE},
+    "cell_memory_adapters": {"title": "Manage pinned model adapters", **_WRITE},
+    "cell_memory_export": {"title": "Export memory consolidation dataset", **_WRITE},
 }
 
 _tool_names = {tool["name"] for tool in TOOL_DEFINITIONS}
@@ -1739,12 +1872,15 @@ class RobotGateMCPServer:
             return res
 
         if name == "robot_get_status":
+            from .cell_memory import get_active_memory_summary
+
             st = self.runtime.status()
             gate_present = (self.root / "gate.yaml").is_file()
             oss_stack = inspect_oss_stack(
                 self.root,
                 config=self.config if gate_present else None,
             )
+            cm_summary = get_active_memory_summary(self.root)
             if not self._manifest_exists():
                 return {
                     **st,
@@ -1756,6 +1892,7 @@ class RobotGateMCPServer:
                     "zero_pl_sil_credit": True,
                     "embodiment": None,
                     "oss_stack": oss_stack,
+                    "cell_memory": cm_summary,
                     "next_step": UNINITIALIZED_NEXT_STEP,
                 }
             emb = load_manifest(self.root / self.config.manifest_path).get_embodiment(
@@ -1768,6 +1905,7 @@ class RobotGateMCPServer:
                 "envelope_present": (self.root / self.config.envelope_path).is_file(),
                 "gate_config_present": gate_present,
                 "oss_stack": oss_stack,
+                "cell_memory": cm_summary,
                 "embodiment": {
                     "name": emb.name,
                     "dof": emb.dof,
@@ -2289,6 +2427,150 @@ class RobotGateMCPServer:
                 "software_pl_sil_credit": 0,
                 **res.to_dict(),
             }
+
+        if name == "cell_memory_status":
+            from .cell_memory import (
+                CELL_MEMORY_SAFETY_NOTICE,
+                get_active_memory_summary,
+                list_memory_packs,
+                load_cell_memory,
+                verify_cell_memory,
+            )
+
+            verify_flag = bool(args.get("verify", False))
+            summary = get_active_memory_summary(self.root, verify=verify_flag)
+            packs = list_memory_packs(self.root)
+            out: dict[str, Any] = {
+                "ok": True,
+                **summary,
+                "packs": packs.get("packs", []),
+                "safety_notice": CELL_MEMORY_SAFETY_NOTICE,
+            }
+            if verify_flag and summary.get("present"):
+                out["verification"] = verify_cell_memory(
+                    self.root,
+                    require_pq=bool(args.get("require_pq", False)),
+                )
+            if bool(args.get("include_entries", False)) and summary.get("present"):
+                out["entries"] = list(load_cell_memory(self.root).get("entries") or [])
+            return out
+
+        if name == "cell_memory_remember":
+            from .cell_memory import remember_entry
+
+            return remember_entry(
+                self.root,
+                label=str(args.get("label") or ""),
+                entry_id=args.get("entry_id"),
+                role=str(args.get("role") or "object"),
+                policy=str(args.get("policy") or "allow"),
+                hazard_tags=args.get("hazard_tags") or (),
+                size_mm=args.get("size_mm"),
+                xyz_m=args.get("xyz_m"),
+                grasp_prior=args.get("grasp_prior"),
+                source_tier=str(args.get("source_tier") or "T2"),
+                confidence=float(args.get("confidence", 0.90)),
+                pack_id=args.get("pack_id"),
+            )
+
+        if name == "cell_memory_recall":
+            from .cell_memory import evaluate_micro_head, recall_entry
+
+            rec = recall_entry(
+                self.root,
+                query_id=args.get("query_id"),
+                query_label=str(args.get("query_label") or ""),
+                query_role=str(args.get("query_role") or ""),
+                size_mm=args.get("size_mm"),
+                xyz_m=args.get("xyz_m"),
+                servo_load_pct=args.get("servo_load_pct"),
+                threshold=args.get("threshold"),
+                top_k=int(args.get("top_k", 3)),
+                pack_id=args.get("pack_id"),
+            )
+            if bool(args.get("evaluate_micro_head", False)):
+                rec["micro_head"] = evaluate_micro_head(
+                    self.root,
+                    visual_embedding=(rec.get("matched_entry") or {}).get("visual_embedding"),
+                    size_mm=args.get("size_mm") or (rec.get("matched_entry") or {}).get("size_mm"),
+                    joints_deg=args.get("joints_deg"),
+                    servo_load_pct=args.get("servo_load_pct"),
+                    following_error_deg=args.get("following_error_deg"),
+                    grasp_prior=rec.get("grasp_prior"),
+                )
+            return rec
+
+        if name == "cell_memory_swap":
+            from .cell_memory import swap_memory_pack
+
+            return swap_memory_pack(
+                self.root,
+                str(args.get("pack_id") or ""),
+                create_if_missing=bool(args.get("create_if_missing", False)),
+                require_pq=bool(args.get("require_pq", False)),
+            )
+
+        if name == "cell_memory_adapters":
+            from .cell_memory import (
+                CELL_MEMORY_SAFETY_NOTICE,
+                activate_adapter,
+                get_active_memory_summary,
+                load_cell_memory,
+                register_adapter,
+                verify_cell_memory,
+            )
+
+            action = str(args.get("action") or "list").strip().lower()
+            if action == "list":
+                summary = get_active_memory_summary(self.root)
+                adapters: list[dict[str, Any]] = []
+                if summary.get("present"):
+                    adapters = list(load_cell_memory(self.root).get("adapters") or [])
+                return {
+                    "ok": True,
+                    "pack_id": summary.get("pack_id"),
+                    "pack_sha256": summary.get("pack_sha256"),
+                    "adapters": adapters,
+                    "active_adapters": summary.get("active_adapters", []),
+                    "safety_notice": CELL_MEMORY_SAFETY_NOTICE,
+                    "safety_credit": "0_PL_SIL",
+                }
+            if action == "register":
+                return register_adapter(
+                    self.root,
+                    adapter_id=str(args.get("adapter_id") or ""),
+                    kind=str(args.get("kind") or "lora_vlm"),
+                    base_model=str(args.get("base_model") or "gemma4:e2b"),
+                    backend=str(args.get("backend") or "ollama"),
+                    path_or_ref=str(args.get("path_or_ref") or ""),
+                    sha256=args.get("sha256"),
+                    size_mb=args.get("size_mb"),
+                    eval_metrics=args.get("eval_metrics"),
+                    active=bool(args.get("active", False)),
+                )
+            if action in ("activate", "deactivate"):
+                return activate_adapter(
+                    self.root,
+                    str(args.get("adapter_id") or ""),
+                    active=(action == "activate"),
+                )
+            if action == "verify":
+                return verify_cell_memory(
+                    self.root,
+                    require_pq=bool(args.get("require_pq", False)),
+                    check_adapters=True,
+                )
+            raise ValueError(f"Unsupported cell_memory_adapters action: {action!r}")
+
+        if name == "cell_memory_export":
+            from .cell_memory import export_training_jsonl
+
+            return export_training_jsonl(
+                self.root,
+                out_path=args.get("out_path"),
+                include_audit_log=bool(args.get("include_audit_log", True)),
+                include_bench_record=bool(args.get("include_bench_record", True)),
+            )
 
         raise KeyError(f"Unknown MCP tool '{name}'")
 

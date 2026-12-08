@@ -3,7 +3,7 @@
   "name": "graft-robotics",
   "displayName": "Graft Robotics",
   "version": "0.6.1",
-  "description": "2D/3D robot workbench, zero-IK pre-flight checks, Watch Space, iPhone LiDAR sensing, Real-to-Sim handoff, and Ed25519-signed ROBOT.md cells starting in L0_OBSERVE.",
+  "description": "2D/3D robot workbench (36 MCP tools), zero-IK pre-flight checks, 4-tier Latency Cascade with ML-DSA-65 + Ed25519 signed ROBOT.md & .graftmem Cell Swap Memory, Watch Space, iPhone LiDAR sensing, and Real-to-Sim handoff starting in L0_OBSERVE (0 PL/SIL).",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open the Graft Robotics Workbench and scan for connected arms, cameras, iPhone LiDAR, or MuJoCo sim",

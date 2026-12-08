@@ -1,7 +1,7 @@
 {
   "name": "graft-robotics",
   "version": "0.6.1",
-  "description": "2D/3D robot workbench (33 MCP tools), zero-IK pre-flight checks, Watch Space, iPhone LiDAR sensing, ROBOT.md cells signed with ML-DSA-65 and Ed25519, and offline compliance starting in L0_OBSERVE (0 PL/SIL; hardwired ISO 13850 E-stop required).",
+  "description": "2D/3D robot workbench (36 MCP tools), zero-IK pre-flight checks, 4-tier Latency Cascade with signed .graftmem Cell Swap Memory & adjustable weights, Watch Space, iPhone LiDAR sensing, ROBOT.md cells signed with ML-DSA-65 and Ed25519, and offline compliance starting in L0_OBSERVE (0 PL/SIL; hardwired ISO 13850 E-stop required).",
   "author": {
     "name": "Graft Robotics",
     "url": "https://graftrobotics.ai"

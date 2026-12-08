@@ -13,6 +13,7 @@
 //!      9 verify_change_record {record, ...} 10 verify_change_chain {records, ...}
 //!     11 verify_compliance_pack {...}       12 verify_pld_bundle {bundle, ...}
 //!     13 verify_doc_signature {doc, kid?, x, pqc_public_key?, require_pq?}
+//!     14 verify_cell_memory {pack, pubkey|pubkeys, adapter_file_digests?, require_pq?}
 //!
 //! Op 4 stays Ed25519-only for old callers. Op 13 applies the pqc-hybrid-v1 policy: a hybrid
 //! entry needs both halves; an Ed25519 entry is rejected when the key has an ML-DSA-65 half or
@@ -92,6 +93,11 @@ pub fn verify_compliance_pack_json(request_json: &str) -> String {
 /// Offline PLD (EU) 2024/2853 redacted evidence bundle verification entrypoint (op 12).
 pub fn verify_pld_bundle_json(request_json: &str) -> String {
     dispatch_text(12, request_json.as_bytes())
+}
+
+/// Offline `graft.cell_memory/0.1` pack verification entrypoint (op 14).
+pub fn verify_cell_memory_json(request_json: &str) -> String {
+    dispatch_text(14, request_json.as_bytes())
 }
 
 /// A JSON request in, a JSON reply out. Used by the WebAssembly exports and by graft-core's
@@ -332,6 +338,7 @@ pub fn dispatch(op: u32, req: &Value) -> Value {
         }
         11 => dispatch_compliance_pack(req),
         12 => dispatch_pld_bundle(req),
+        14 => dispatch_cell_memory(req),
         _ => err(format!("unknown op {op}")),
     }
 }
@@ -616,4 +623,81 @@ fn verify_doc_signature(req: &Value) -> Value {
         }
     }
     json!({"ok": true, "kid": kid, "profile": profile})
+}
+
+pub fn checked_cell_memory_to_json(c: &CheckedCellMemory) -> Value {
+    let adapters: Vec<Value> = c
+        .adapters
+        .iter()
+        .map(|a| {
+            json!({
+                "id": a.id,
+                "kind": a.kind,
+                "path_or_ref": a.path_or_ref,
+                "sha256": a.sha256,
+                "safety_credit": a.safety_credit,
+                "active": a.active,
+                "file_checked": a.file_checked,
+                "file_sha256_matched": a.file_sha256_matched,
+            })
+        })
+        .collect();
+    json!({
+        "ok": true,
+        "pack_valid": true,
+        "schema": CELL_MEMORY_SCHEMA,
+        "pack_id": c.pack_id,
+        "cell_id": c.cell_id,
+        "preset_id": c.preset_id,
+        "robot_md_sha256": c.robot_md_sha256,
+        "pack_sha256": c.pack_sha256,
+        "signed_body_sha256": c.signed_body_sha256,
+        "entry_count": c.entry_count,
+        "adapter_count": c.adapter_count,
+        "signature_verified": c.signature_verified,
+        "profile": c.profile,
+        "kid": c.kid,
+        "pq_kid": c.pq_kid,
+        "adapters": adapters,
+        "warnings": c.warnings,
+        "statement": CELL_MEMORY_STATEMENT,
+    })
+}
+
+fn dispatch_cell_memory(req: &Value) -> Value {
+    let mut opts = CellMemoryOptions::default();
+    let pack_val = req.get("pack").unwrap_or(req);
+    if req.is_object() {
+        for field in ["pubkey", "pubkeys", "key"] {
+            if let Some(v) = req.get(field) {
+                match parse_public_keys_value(v) {
+                    Ok(ks) => opts.pubkeys.extend(ks),
+                    Err(e) => return json!({"ok": false, "pack_valid": false, "error": e, "errors": [e]}),
+                }
+            }
+        }
+        if let Some(digs) = req.get("adapter_file_digests").and_then(Value::as_object) {
+            for (k, v) in digs {
+                if let Some(s) = v.as_str() {
+                    opts.adapter_file_digests.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        if let Some(b) = req.get("require_pq").and_then(Value::as_bool) {
+            opts.require_pq = b;
+        }
+        if let Some(b) = req.get("require_adapter_files").and_then(Value::as_bool) {
+            opts.require_adapter_files = b;
+        }
+    }
+    match verify_cell_memory(pack_val, &opts) {
+        Ok(c) => checked_cell_memory_to_json(&c),
+        Err(errors) => {
+            let first = errors
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "cell memory verification failed".into());
+            json!({"ok": false, "pack_valid": false, "error": first, "errors": errors})
+        }
+    }
 }
