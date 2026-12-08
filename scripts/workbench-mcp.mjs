@@ -138,7 +138,7 @@ import {
 const execFileAsync = promisify(execFile);
 
 const SERVER_NAME = "graft-robotics-workbench";
-const SERVER_VERSION = "0.6.1";
+const SERVER_VERSION = "0.6.2";
 const MCP_APP_MIME = "text/html;profile=mcp-app";
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.resolve(SCRIPT_DIR, "../ui");
@@ -7210,5 +7210,8 @@ rl.on("line", (line) => {
 });
 
 rl.on("close", () => {
-  queue.finally(() => process.exit(0));
+  queue.finally(() => {
+    // Drain buffered stdout writes (>64 KB JSON-RPC responses) before exiting.
+    process.stdout.write("", () => process.exit(0));
+  });
 });

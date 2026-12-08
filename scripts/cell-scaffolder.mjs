@@ -1087,7 +1087,7 @@ export function buildSignedEnvelopeObject({
 
 export function renderGateYaml({ cellName, presetId, kid = null, optIn = {} }) {
   const norm = normalizeOptInConfig(optIn);
-  return `# Graft Robotics Gate Configuration (v0.6.1)
+  return `# Graft Robotics Gate Configuration (v0.6.2)
 schema: "graft.gate/0.2"
 cell_name: ${yamlStr(cellName)}
 preset: ${yamlStr(presetId)}

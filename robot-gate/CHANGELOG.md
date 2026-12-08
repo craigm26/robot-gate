@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.7.2] - 2026-12-08
+
+### Added
+
+- **HearAura CORS & Private Network Access (PNA) support (`robot-gate serve`):** Allows loopback
+  HearAura / Apple / browser clients to connect to the local `robot-gate` bridge with strict
+  preflight handling (`test_hearaura_cors_pna.py`), plus `/graft-robotics:assist` skill.
+- **Workbench Plugin `0.6.2` (Integrator Platform v2 & Studio Visuals):** Ships 30 transparent
+  studio WebP robot/prop visuals (`assets/robots/{stage,thumb}`), CNC tending keep-out template
+  with 3-corner `trayGrid` mark generation, local integrator fleet catalog (Clients, Factories,
+  Lines, Cells, Tray Recipes), RFC-4180 CSV/JSON bulk portability with private-key rejection,
+  LiDAR 3-corner snap skew check, and No-CAD foundry batch queue.
+
+### Fixed
+
+- **Large stdio MCP JSON-RPC drain (`scripts/workbench-mcp.mjs`):** Wait for buffered stdout
+  writes (>64 KB payloads such as `app_probe_hardware` with embedded thumbnails) to flush before
+  exiting on stdin EOF.
+
 ## [0.7.1] - 2026-12-08
 
 ### Added

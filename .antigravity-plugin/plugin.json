@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "graft-robotics",
   "displayName": "Graft Robotics",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "2D/3D robot workbench (36 MCP tools), zero-IK pre-flight checks, 4-tier Latency Cascade with ML-DSA-65 + Ed25519 signed ROBOT.md & .graftmem Cell Swap Memory, Watch Space, iPhone LiDAR sensing, and Real-to-Sim handoff starting in L0_OBSERVE (0 PL/SIL).",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
