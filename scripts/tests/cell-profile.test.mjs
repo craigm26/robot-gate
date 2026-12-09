@@ -99,9 +99,17 @@ test("anti-poisoning ignores ephemeral /tmp and pytest dirs in non-isolated user
   const xdgConfig = path.join(fakeTmpHome, "xdg");
   const env = { XDG_CONFIG_HOME: xdgConfig };
 
-  // Confirm cross-client profile path lands inside XDG_CONFIG_HOME/graft-robotics/cell-profile.json.
+  // Confirm cross-client profile path lands inside XDG_CONFIG_HOME/graft-robotics/cell-profile.json,
+  // even when Claude Code passes a persistent GRAFT_DATA_DIR (${CLAUDE_PLUGIN_DATA}).
   assert.equal(
     resolveProfileFilePath({ env, homeDir: fakeTmpHome }),
+    path.join(xdgConfig, "graft-robotics", "cell-profile.json"),
+  );
+  assert.equal(
+    resolveProfileFilePath({
+      env: { ...env, GRAFT_DATA_DIR: "/home/example/.claude/plugins/data/graft-robotics" },
+      homeDir: fakeTmpHome,
+    }),
     path.join(xdgConfig, "graft-robotics", "cell-profile.json"),
   );
   assert.equal(isEphemeralTestPath("/tmp/pytest-of-craigm26/pytest-16/plugin-cell"), true);

@@ -630,7 +630,7 @@
       this._request("ui/initialize", {
         protocolVersion: "2026-01-26",
         appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] },
-        appInfo: { name: this.appName, version: "0.6.1" }
+        appInfo: { name: this.appName, version: "0.6.3" }
       }, 4000).then((res) => {
         this.initialized = true;
         if (res?.hostContext) this.applyHostContext(res.hostContext);

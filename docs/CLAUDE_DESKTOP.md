@@ -13,12 +13,26 @@ Connect Anthropic Claude Code or Claude Desktop to the Graft Robotics Workbench 
 
 Registers the `graft-robotics` MCP Apps server (`.mcp.json`), SessionStart/PreToolUse safety hooks (`hooks/claude-hooks.json`), **8 robotics skills** (`skills/`), read-only `cell-auditor` agent (`agents/`), and **8 slash commands** (`commands/`):
 
-```text
+```bash
+# Direct one-command public install (Claude Code v2.1.337+)
+claude plugin install craigm26/robot-gate
+
+# Or inside an active Claude Code session via marketplace
 /plugin marketplace add craigm26/robot-gate
 /plugin install graft-robotics@graft-robotics
 ```
 
 Local clone alternative: `claude --plugin-dir /path/to/robot-gate`.
+
+### Surface Matrix: MCP Tools vs Interactive SEP-1865 MCP Apps
+
+| Client Surface | Interactive 2D/3D MCP Apps (`ui://`) | Tools, Hooks, Skills, Commands | Shared Default/Last Cell Profile |
+| --- | --- | --- | --- |
+| **Claude Desktop** (macOS / Windows / Linux) | Yes: renders `workbench.html`, `motion-approval.html`, and `cell-scaffolder.html` inline via SEP-1865 (`io.modelcontextprotocol/ui`) | 36 MCP tools (15 model + 21 app-only) | Yes (`~/.config/graft-robotics/cell-profile.json`) |
+| **Claude Code CLI** (terminal) | Terminal host (text summaries only; no iframe UI) | 15 model tools, 8 skills, 8 slash commands, `cell-auditor`, `SessionStart` + `PreToolUse` hooks | Yes (`~/.config/graft-robotics/cell-profile.json`) |
+| **Antigravity IDE** | Yes: side pane, global entrypoint, and inline cards | 36 MCP tools, hooks, 8 skills, `cell-auditor` | Yes (`~/.config/graft-robotics/cell-profile.json`) |
+
+Returning operators automatically resume their live connected `:8785` cell, pinned profile default, or last connected cell instead of falling back to `demo-arm` (only brand-new users with zero signed cells start in `demo-arm`).
 
 ### Included Slash Commands
 

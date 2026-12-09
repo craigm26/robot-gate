@@ -58,17 +58,22 @@ export function isEphemeralTestPath(dirPath) {
 }
 
 export function isIsolatedDataDir(env = process.env) {
-  return Boolean(
-    (typeof env?.GRAFT_DATA_DIR === "string" && env.GRAFT_DATA_DIR.trim()) ||
-    (typeof env?.GRAFT_PROFILE_FILE === "string" && env.GRAFT_PROFILE_FILE.trim()),
-  );
+  if (env?.GRAFT_TEST_ISOLATED === "1") return true;
+  if (typeof env?.GRAFT_PROFILE_FILE === "string" && env.GRAFT_PROFILE_FILE.trim()) return true;
+  if (typeof env?.GRAFT_DATA_DIR === "string" && env.GRAFT_DATA_DIR.trim()) {
+    // Only treat ephemeral /tmp test dirs as isolated test harnesses; real persistent
+    // plugin data dirs (such as Claude Code's ${CLAUDE_PLUGIN_DATA}) share the user's
+    // cross-client ~/.config/graft-robotics/cell-profile.json with Antigravity.
+    return isEphemeralTestPath(env.GRAFT_DATA_DIR.trim());
+  }
+  return false;
 }
 
 export function resolveProfileFilePath({ env = process.env, homeDir = os.homedir() } = {}) {
   if (typeof env?.GRAFT_PROFILE_FILE === "string" && env.GRAFT_PROFILE_FILE.trim()) {
     return path.resolve(env.GRAFT_PROFILE_FILE.trim());
   }
-  if (typeof env?.GRAFT_DATA_DIR === "string" && env.GRAFT_DATA_DIR.trim()) {
+  if (typeof env?.GRAFT_DATA_DIR === "string" && env.GRAFT_DATA_DIR.trim() && isIsolatedDataDir(env)) {
     return path.join(path.resolve(env.GRAFT_DATA_DIR.trim()), "cell-profile.json");
   }
   const xdg = typeof env?.XDG_CONFIG_HOME === "string" && env.XDG_CONFIG_HOME.trim()
