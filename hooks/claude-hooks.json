@@ -13,7 +13,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash|Write|Edit|MultiEdit|mcp__graft-robotics__.*|mcp__robot-gate__.*",
+        "matcher": "Read|Bash|Write|Edit|MultiEdit|mcp__graft-robotics__.*|mcp__robot-gate__.*",
         "hooks": [
           {
             "type": "command",

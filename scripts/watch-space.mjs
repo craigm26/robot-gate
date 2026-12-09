@@ -16,7 +16,16 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { SAFETY_NOTICE, computeArmLinks3D, evaluateSweptPlan, sha256Hex } from "./geometry-kernel.mjs";
+import {
+  SAFETY_NOTICE,
+  buildActiveWiggleScanSteps,
+  buildHighArchBenchSteps,
+  computeArmLinks3D,
+  evaluateSweptPlan,
+  normalizeTrustLevel,
+  sha256Hex,
+} from "./geometry-kernel.mjs";
+import { revokeAutonomyLease, verifyAutonomyLease } from "./autonomy-lease.mjs";
 import {
   DEFAULT_T2_ENDPOINTS,
   DEFAULT_T2_MODEL,
@@ -31,6 +40,139 @@ import {
 } from "./cell-memory.mjs";
 
 export const WATCH_SPACE_SCHEMA = "graft.watch_space/0.1";
+
+export const AUTONOMY_STAGES = Object.freeze([
+  "IDLE",
+  "SCAN_WIGGLE",
+  "ALIGN_HOVER",
+  "COMPLIANT_DESCEND",
+  "CLAMP_VERIFY",
+  "TEST_LIFT",
+  "TRANSIT_PLACE",
+  "RELEASE_VERIFY",
+  "RATCHET_MEMORY",
+  "HOLD_WATCHDOG",
+]);
+
+export const MAX_GRASP_RETRIES = 3;
+export const DEFAULT_GRIPPER_EMPTY_STOP_PCT = 51.0;
+export const DEFAULT_ARM_LOAD_GUARD_PCT = 35.0;
+export const DEFAULT_STAND_DRIFT_LIMIT_MM = 15.0;
+
+/**
+ * Software tactile grasp confirmation heuristic from live STS3215 telemetry (0 PL/SIL).
+ * Empirically verified on Bob: empty closed jaws stop ~51% @ 3-8% load; a grasped 16mm
+ * red 2x4 LEGO brick stops ~66.8% (+15.8%) @ ~20% load.
+ */
+export function verifyTactileGrasp(
+  servoTelemetry,
+  { emptyStopPct = DEFAULT_GRIPPER_EMPTY_STOP_PCT, minStopMarginPct = 10.0, minGripperLoadPct = 16.0 } = {},
+) {
+  if (!servoTelemetry || typeof servoTelemetry !== "object") {
+    return { grasped: false, telemetryAvailable: false, reason: "No live STS3215 telemetry available", safetyNotice: SAFETY_NOTICE };
+  }
+  const gripRow = Array.isArray(servoTelemetry.servos)
+    ? servoTelemetry.servos.find((s) => String(s?.name || "").toLowerCase().includes("gripper"))
+    : null;
+  const gripperPct = Number.isFinite(Number(servoTelemetry.gripperPct))
+    ? Number(servoTelemetry.gripperPct)
+    : null;
+  const gripperLoadPct = Number.isFinite(Number(gripRow?.loadPct))
+    ? Math.abs(Number(gripRow.loadPct))
+    : (Number.isFinite(Number(servoTelemetry.gripperLoadPct)) ? Math.abs(Number(servoTelemetry.gripperLoadPct)) : null);
+  const stopDeltaPct = gripperPct !== null ? round1(gripperPct - emptyStopPct) : null;
+  const hwFlag = Boolean(servoTelemetry.gripperObjectDetected);
+  const stopOk = stopDeltaPct !== null && stopDeltaPct >= minStopMarginPct;
+  const loadOk = gripperLoadPct !== null && gripperLoadPct >= minGripperLoadPct;
+  const grasped = Boolean((stopOk && loadOk) || (hwFlag && (gripperLoadPct === null || loadOk)));
+  const reason = grasped
+    ? `Tactile grasp confirmed: gripper ${gripperPct ?? "?"}% (+${stopDeltaPct ?? "?"}% above ${emptyStopPct}% empty stop) at ${gripperLoadPct ?? "?"}% load (0 PL/SIL).`
+    : `No solid tactile grasp: gripper ${gripperPct ?? "?"}% (delta ${stopDeltaPct ?? "?"}%, need >= +${minStopMarginPct}%) at ${gripperLoadPct ?? "?"}% load (need >= ${minGripperLoadPct}%).`;
+  return {
+    grasped,
+    telemetryAvailable: true,
+    gripperPct,
+    gripperLoadPct,
+    emptyStopPct,
+    stopDeltaPct,
+    reason,
+    safetyNotice: SAFETY_NOTICE,
+  };
+}
+
+/**
+ * Arm-only compliant contact-resistance watchdog (0 PL/SIL software sensing).
+ * Separates unexpected arm surface/box push (shoulder/elbow/wrist) from intentional gripper clamp.
+ */
+export function checkCompliantLoadGuard(
+  servoTelemetry,
+  { maxArmLoadPct = DEFAULT_ARM_LOAD_GUARD_PCT, maxFollowingErrorDeg = 8.0 } = {},
+) {
+  if (!servoTelemetry || typeof servoTelemetry !== "object" || !Array.isArray(servoTelemetry.servos)) {
+    return { tripped: false, maxArmLoadPct: 0, trippedJoints: [], reason: "Arm load telemetry unavailable", safetyNotice: SAFETY_NOTICE };
+  }
+  let peakLoad = 0;
+  let peakJoint = null;
+  const trippedJoints = [];
+  for (const s of servoTelemetry.servos) {
+    const name = String(s?.name || "");
+    if (!name || name.toLowerCase().includes("gripper")) continue;
+    const lp = Number.isFinite(Number(s.loadPct)) ? Math.abs(Number(s.loadPct)) : 0;
+    const fe = Number.isFinite(Number(s.followingErrorDeg)) ? Math.abs(Number(s.followingErrorDeg)) : 0;
+    if (lp > peakLoad) {
+      peakLoad = lp;
+      peakJoint = name;
+    }
+    if (lp >= maxArmLoadPct || fe >= maxFollowingErrorDeg) {
+      trippedJoints.push({ name, loadPct: round1(lp), followingErrorDeg: round1(fe) });
+    }
+  }
+  const tripped = trippedJoints.length > 0;
+  return {
+    tripped,
+    maxArmLoadPct: round1(peakLoad),
+    peakJoint,
+    thresholdLoadPct: maxArmLoadPct,
+    thresholdFollowingErrorDeg: maxFollowingErrorDeg,
+    trippedJoints,
+    reason: tripped
+      ? `Unexpected arm surface/contact resistance on ${trippedJoints.map((j) => `${j.name} (${j.loadPct}% load, ${j.followingErrorDeg}deg err)`).join(", ")} (0 PL/SIL).`
+      : `Arm joints clear (peak ${round1(peakLoad)}% on ${peakJoint || "none"} < ${maxArmLoadPct}%).`,
+    safetyNotice: SAFETY_NOTICE,
+  };
+}
+
+/**
+ * Evaluate a gated 3-pose active-perception "wiggle" scan plan through T0 Envelope 0.2 (0 torque).
+ */
+export function buildWiggleScanPlan({ cellState, panSweepDeg = [-14, 0, 14], liftDeg = 12, elbowDeg = 48, wristDeg = 20 } = {}) {
+  const presetId = cellState?.preset || "so-arm101";
+  const workspace = cellState?.envelope?.workspace || cellState?.workspace || { min_m: [-0.25, -0.25, -0.3], max_m: [0.34, 0.34, 0.25] };
+  const keepOuts = cellState?.envelope?.keepOuts || cellState?.keepOuts || [];
+  const steps = buildActiveWiggleScanSteps({ presetId, panSweepDeg, liftDeg, elbowDeg, wristDeg, gripperPct: 90, velocityMps: 0.07 });
+  const evalRes = evaluateSweptPlan({
+    goal: "Active-perception wiggle scan: clear arm shadow and sweep parallax poses for OAK-D/LiDAR 3D mesh",
+    steps,
+    startTcp_m: cellState?.tcp_m || [0.15, 0.0, -0.2],
+    envelope: { workspace, keepOuts },
+    limits: cellState?.limits,
+    trustLevel: cellState?.trust?.level || "L0_OBSERVE",
+    signatureValid: cellState?.charter?.signed !== false,
+    softwareHold: Boolean(cellState?.estop?.softwareHold),
+    mode: "preview",
+    initialized: cellState?.initialized !== false,
+    presetId,
+  });
+  return {
+    ok: evalRes.approved,
+    planHash: evalRes.planHash,
+    minMarginMm: round1(evalRes.minMarginMm),
+    denyCodes: evalRes.denyCodes || [],
+    goal: evalRes.goal,
+    steps,
+    safetyNotice: SAFETY_NOTICE,
+  };
+}
 
 export const DEFAULT_BLOCKED_CLASSES = Object.freeze([
   "hand", "human", "person", "finger", "arm", "phone", "laptop",
@@ -154,6 +296,22 @@ export function defaultWatchSpaceState(presetId = "so-arm101") {
       autoRatchetMemory: true,
       ratchetedCount: 0,
     },
+    wiggleScanRecommended: false,
+    wiggleScanReason: null,
+    autonomy: {
+      stage: "IDLE",
+      retries: 0,
+      maxRetries: MAX_GRASP_RETRIES,
+      targetLabel: null,
+      containerLabel: "open_box",
+      lastTransitionAt: null,
+      lastReason: "Idle in L0 Shadow default; zero direct motor actuation.",
+      watchdogReason: null,
+      tactileGrasp: null,
+      armLoadGuard: null,
+      ratchetedEntryId: null,
+      history: [],
+    },
     safetyNotice: SAFETY_NOTICE,
   };
 }
@@ -165,6 +323,10 @@ export function readWatchSpaceState(workspaceDir, presetId = "so-arm101") {
   return {
     ...base,
     ...saved,
+    autonomy: {
+      ...base.autonomy,
+      ...(saved.autonomy && typeof saved.autonomy === "object" ? saved.autonomy : {}),
+    },
     standingOrder: {
       ...base.standingOrder,
       ...(saved.standingOrder && typeof saved.standingOrder === "object" ? saved.standingOrder : {}),
@@ -817,6 +979,15 @@ function normalizeObservedObject(raw, idx, workspace) {
     }
   }
 
+  const rawValidPct = raw.validPct ?? raw.valid_pct ?? raw.depth?.valid_pct;
+  const rawValidRatio = raw.validRatio ?? raw.valid_ratio ?? raw.depth?.valid_ratio;
+  const validPct =
+    rawValidPct !== null && rawValidPct !== undefined && Number.isFinite(Number(rawValidPct))
+      ? round1(Number(rawValidPct))
+      : rawValidRatio !== null && rawValidRatio !== undefined && Number.isFinite(Number(rawValidRatio))
+        ? round1(Number(rawValidRatio) <= 1 ? Number(rawValidRatio) * 100 : Number(rawValidRatio))
+        : null;
+
   return {
     id: String(raw.id || `obj-${idx + 1}-${sha256Hex(String(raw.label || "obj") + idx).slice(0, 6)}`),
     label: String(raw.label || raw.name || `object_${idx + 1}`),
@@ -826,6 +997,7 @@ function normalizeObservedObject(raw, idx, workspace) {
     sourceTag: raw.sourceTag || null,
     zone: raw.zone ? String(raw.zone).toLowerCase() : "bench",
     medianM: Number.isFinite(Number(raw.median_m)) ? round4(Number(raw.median_m)) : null,
+    validPct,
     confidence: Number.isFinite(Number(raw.confidence)) ? round4(Number(raw.confidence)) : null,
     xyz_m: xyz,
     sizeMm,
@@ -1070,9 +1242,17 @@ export async function runWatchSpaceTick({
   const servoLoadPct = Number.isFinite(Number(cellState?.servoTelemetry?.maxLoadPct))
     ? Number(cellState.servoTelemetry.maxLoadPct)
     : null;
+  const armLoadGuard = checkCompliantLoadGuard(cellState?.servoTelemetry);
+  const standDriftTripped = Boolean(
+    iphoneLive &&
+      (resolvedIphone.standStable === false ||
+        (Number.isFinite(Number(resolvedIphone.standMovedMm)) && Number(resolvedIphone.standMovedMm) > DEFAULT_STAND_DRIFT_LIMIT_MM)),
+  );
   const memSummaryBefore = getCellMemorySummary(workspaceDir);
   let handIntrusion = false;
   let handIntrusionDetail = null;
+  let selfArmOccludedCount = 0;
+  let lowDepthCoverageCount = 0;
   const decisions = [];
   let bestPlan = null;
   let lastTickTier = null;
@@ -1097,6 +1277,7 @@ export async function runWatchSpaceTick({
     if (obj.source === "oakd_detect" && armLinks3D) {
       const occ = checkSelfArmOcclusion(obj.xyz_m, armLinks3D, 0.055);
       if (occ.occluded) {
+        selfArmOccludedCount += 1;
         const ms = objElapsedMs();
         decisions.push(makeDecision(obj, nowIso, {
           verdict: "SKIP_SELF_ARM_OCCLUSION",
@@ -1106,6 +1287,9 @@ export async function runWatchSpaceTick({
         }));
         continue;
       }
+    }
+    if (obj.source === "oakd_detect" && obj.validPct !== null && Number.isFinite(Number(obj.validPct)) && Number(obj.validPct) < 30) {
+      lowDepthCoverageCount += 1;
     }
 
     // Tier 0: Deterministic semantic policy & human hand intrusion check (monotonic: NEVER overridden)
@@ -1329,24 +1513,37 @@ export async function runWatchSpaceTick({
     }
 
     // Tier 0 deterministic swept-path gate ALWAYS validates every step (memory/adapters NEVER widen bounds)
+    // High-arch transit: lift clear of current spot and box rims before any horizontal sweep.
     const wsMinZ = Number(workspace.min_m?.[2] ?? 0);
     const wsMaxZ = Number(workspace.max_m?.[2] ?? 0.25);
-    const hoverZ = round4(clamp(Math.max(obj.xyz_m[2], containerXyz[2]) + 0.08, wsMinZ + 0.06, wsMaxZ - 0.03));
+    const startTcp = Array.isArray(cellState.tcp_m) && cellState.tcp_m.length === 3 ? cellState.tcp_m : [0.0, -0.12, 0.2];
+    const hoverZ = round4(clamp(Math.max(obj.xyz_m[2], containerXyz[2], startTcp[2]) + 0.06, wsMinZ + 0.06, wsMaxZ - 0.025));
     const placeZ = round4(clamp(containerXyz[2] + 0.02, wsMinZ + 0.05, hoverZ));
     const graspGripperPct = Number.isFinite(Number(graspPrior?.gripper_pct)) ? clamp(Number(graspPrior.gripper_pct), 0, 100) : undefined;
-    const steps = [
-      { label: `Hover over ${obj.label}`, target_m: [obj.xyz_m[0], obj.xyz_m[1], hoverZ], velocity_mps: so.maxVelocityMps, force_n: so.maxForceN, gripper_open: true },
+    const steps = [];
+    if (startTcp[2] < hoverZ - 0.025) {
+      steps.push({
+        label: "High-arch clear lift before transit",
+        target_m: [round4(startTcp[0]), round4(startTcp[1]), hoverZ],
+        velocity_mps: so.maxVelocityMps,
+        force_n: so.maxForceN,
+        gripper_open: true,
+      });
+    }
+    steps.push(
+      { label: `High-arch hover over ${obj.label}`, target_m: [obj.xyz_m[0], obj.xyz_m[1], hoverZ], velocity_mps: so.maxVelocityMps, force_n: so.maxForceN, gripper_open: true },
       {
-        label: `Grasp ${obj.label}`,
+        label: `Compliant descend and grasp ${obj.label}`,
         target_m: [obj.xyz_m[0], obj.xyz_m[1], obj.xyz_m[2]],
-        velocity_mps: round4(so.maxVelocityMps * 0.65),
+        velocity_mps: round4(so.maxVelocityMps * 0.55),
         force_n: so.maxForceN,
         gripper_close: true,
         ...(graspGripperPct !== undefined ? { gripper_pct: graspGripperPct } : {}),
       },
-      { label: `Lift ${obj.label}`, target_m: [obj.xyz_m[0], obj.xyz_m[1], hoverZ], velocity_mps: so.maxVelocityMps, force_n: so.maxForceN },
-      { label: `Place in ${so.targetContainer.label}`, target_m: [containerXyz[0], containerXyz[1], placeZ], velocity_mps: so.maxVelocityMps, force_n: so.maxForceN, gripper_open: true },
-    ];
+      { label: `High-arch lift ${obj.label} clear of rim`, target_m: [obj.xyz_m[0], obj.xyz_m[1], hoverZ], velocity_mps: so.maxVelocityMps, force_n: so.maxForceN },
+      { label: `Glide high over ${so.targetContainer.label}`, target_m: [containerXyz[0], containerXyz[1], hoverZ], velocity_mps: so.maxVelocityMps, force_n: so.maxForceN },
+      { label: `Lower and release into ${so.targetContainer.label}`, target_m: [containerXyz[0], containerXyz[1], placeZ], velocity_mps: round4(so.maxVelocityMps * 0.65), force_n: so.maxForceN, gripper_open: true },
+    );
     const evalRes = evaluateSweptPlan({
       goal: `Watch Space: pick ${obj.label} into ${so.targetContainer.label}`,
       steps,
@@ -1394,6 +1591,14 @@ export async function runWatchSpaceTick({
     }
 
     const leaseExpired = Boolean(so.leaseExpiresAt && Date.parse(so.leaseExpiresAt) < nowMs);
+    const normTrust = normalizeTrustLevel(trustLevel) || trustLevel;
+    const isTier3Trust = normTrust === "L3_FROZEN";
+    const signedLeaseCheck =
+      wsState.mode === "autonomous_l3" && isTier3Trust
+        ? verifyAutonomyLease(workspaceDir, { requireTrustTier3: false, checkWatchdogs: false, nowMs })
+        : null;
+    const signedLeaseBlocked = Boolean(signedLeaseCheck && signedLeaseCheck.exists && !signedLeaseCheck.valid);
+
     let verdict = "SHADOW_WOULD_ACT";
     let actionTier = "L0_SHADOW";
     if (swHold) {
@@ -1402,7 +1607,13 @@ export async function runWatchSpaceTick({
     } else if (!evalRes.approved) {
       verdict = "GATE_DENY";
       actionTier = "BLOCKED";
-    } else if (wsState.mode === "autonomous_l3" && trustLevel === "L3_AUTONOMOUS" && !leaseExpired && !memoryEscalateL1) {
+    } else if (wsState.mode === "autonomous_l3" && standDriftTripped) {
+      verdict = "HOLD_STAND_DRIFT";
+      actionTier = "BLOCKED";
+    } else if (wsState.mode === "autonomous_l3" && armLoadGuard.tripped) {
+      verdict = "HOLD_SERVO_RESISTANCE";
+      actionTier = "BLOCKED";
+    } else if (wsState.mode === "autonomous_l3" && isTier3Trust && !leaseExpired && !signedLeaseBlocked && !memoryEscalateL1) {
       verdict = "AUTONOMOUS_ELIGIBLE";
       actionTier = "L3_STANDING_ORDER";
     } else if ((wsState.mode === "assist_l1" || memoryEscalateL1) && trustLevel !== "L0_OBSERVE") {
@@ -1410,9 +1621,13 @@ export async function runWatchSpaceTick({
       actionTier = "L1_ASSIST";
     }
 
-    const detail = evalRes.approved
-      ? `${fit.reason} Swept gate PASS (+${round1(evalRes.minMarginMm)} mm, ${steps.length} steps)${vlmNote ? `. ${vlmNote}` : ""}${ratcheted ? " [ratcheted->T1]" : ""}.`
-      : `${fit.reason} Gate DENY (${(evalRes.denyCodes || []).join(", ") || evalRes.reason}).`;
+    const detail = verdict === "HOLD_STAND_DRIFT"
+      ? `Watchdog hold: iPhone LiDAR stand moved ${resolvedIphone.standMovedMm} mm (> ${DEFAULT_STAND_DRIFT_LIMIT_MM} mm); re-anchor before autonomous execution.`
+      : verdict === "HOLD_SERVO_RESISTANCE"
+        ? `Watchdog hold: ${armLoadGuard.reason}`
+        : evalRes.approved
+          ? `${fit.reason} Swept gate PASS (+${round1(evalRes.minMarginMm)} mm, ${steps.length} high-arch steps)${vlmNote ? `. ${vlmNote}` : ""}${ratcheted ? " [ratcheted->T1]" : ""}.`
+          : `${fit.reason} Gate DENY (${(evalRes.denyCodes || []).join(", ") || evalRes.reason}).`;
 
     const curMemAfter = ratcheted ? getCellMemorySummary(workspaceDir) : memSummaryBefore;
     const cascadeProvenance = {
@@ -1452,7 +1667,7 @@ export async function runWatchSpaceTick({
       }),
     );
 
-    if (evalRes.approved && !bestPlan) {
+    if (evalRes.approved && actionTier !== "BLOCKED" && !bestPlan) {
       bestPlan = {
         planHash: evalRes.planHash,
         objectId: obj.id,
@@ -1482,15 +1697,27 @@ export async function runWatchSpaceTick({
     ? "HOLD_SW_HOLD"
     : handIntrusion
       ? "HOLD_HAND_INTRUSION"
-      : decisions.some((d) => d.verdict === "AUTONOMOUS_ELIGIBLE")
-        ? "AUTONOMOUS_ELIGIBLE"
-        : decisions.some((d) => d.verdict === "PROPOSE_READY")
-          ? "PROPOSE_READY"
-          : decisions.some((d) => d.verdict === "SHADOW_WOULD_ACT")
-            ? "WOULD_ACT"
-            : wsState.enabled
-              ? "WATCHING"
-              : "IDLE";
+      : decisions.some((d) => d.verdict === "HOLD_STAND_DRIFT")
+        ? "HOLD_STAND_DRIFT"
+        : decisions.some((d) => d.verdict === "HOLD_SERVO_RESISTANCE")
+          ? "HOLD_SERVO_RESISTANCE"
+          : decisions.some((d) => d.verdict === "AUTONOMOUS_ELIGIBLE")
+            ? "AUTONOMOUS_ELIGIBLE"
+            : decisions.some((d) => d.verdict === "PROPOSE_READY")
+              ? "PROPOSE_READY"
+              : decisions.some((d) => d.verdict === "SHADOW_WOULD_ACT")
+                ? "WOULD_ACT"
+                : wsState.enabled
+                  ? "WATCHING"
+                  : "IDLE";
+
+  if (handIntrusion || status === "HOLD_STAND_DRIFT" || status === "HOLD_SERVO_RESISTANCE" || status === "HOLD_SW_HOLD") {
+    try {
+      revokeAutonomyLease(workspaceDir, `watch_space:${status}`);
+    } catch {
+      // non-fatal
+    }
+  }
 
   const nextLog = [...(wsState.decisionLog || [])];
   for (const d of decisions) {
@@ -1539,6 +1766,13 @@ export async function runWatchSpaceTick({
     ratchetedCount: totalRatcheted,
   };
 
+  const wiggleScanRecommended = selfArmOccludedCount > 0 || lowDepthCoverageCount > 0;
+  const wiggleScanReason = selfArmOccludedCount > 0
+    ? `${selfArmOccludedCount} OAK-D detection(s) overlapped robot arm; run active-perception wiggle scan to clear occlusion.`
+    : lowDepthCoverageCount > 0
+      ? `${lowDepthCoverageCount} detection(s) had <30% stereo depth coverage; wiggle scan recommended.`
+      : null;
+
   return saveWatchSpaceState(workspaceDir, {
     ...wsState,
     lastTickAt: nowIso,
@@ -1549,6 +1783,8 @@ export async function runWatchSpaceTick({
     status,
     handIntrusion,
     handIntrusionDetail,
+    wiggleScanRecommended,
+    wiggleScanReason,
     trackedObjects: nextTracked,
     decisions,
     decisionLog: nextLog.slice(0, 24),
@@ -1565,4 +1801,222 @@ export async function runWatchSpaceTick({
     cascade: cascadeTelemetry,
     safetyNotice: SAFETY_NOTICE,
   });
+}
+
+/**
+ * Deterministic 5-stage autonomous pick-and-place state machine (0 PL/SIL; zero direct actuation).
+ * Every stage validates watchdogs (SW HOLD, hand intrusion, stand drift, arm load guard),
+ * verifies tactile + visual outcomes before advancing, caps grasp retries at <= 3, and
+ * auto-ratchets verified picks into signed Cell Swap Memory on RELEASE_VERIFY.
+ */
+export function advanceAutonomyStage(
+  workspaceDir,
+  {
+    cellState = null,
+    event = "step",
+    verifiedVisual = false,
+    servoTelemetry = null,
+    iphoneParticipant = null,
+    targetLabel = null,
+    containerLabel = null,
+    sizeMm = [32, 16, 10],
+    graspXyzM = null,
+    graspJointsDeg = null,
+    placeJointsDeg = null,
+    note = "",
+  } = {},
+) {
+  const presetId = cellState?.preset || "so-arm101";
+  const wsState = readWatchSpaceState(workspaceDir, presetId);
+  const nowIso = new Date().toISOString();
+  const prev = wsState.autonomy || defaultWatchSpaceState(presetId).autonomy;
+  const st = servoTelemetry || cellState?.servoTelemetry || null;
+  const ip = iphoneParticipant || cellState?.iphoneParticipant || wsState.iphoneParticipant || null;
+  const loadGuard = checkCompliantLoadGuard(st);
+  const tactile = verifyTactileGrasp(st);
+  const standDrift = Boolean(
+    ip?.connected &&
+      (ip.standStable === false || (Number.isFinite(Number(ip.standMovedMm)) && Number(ip.standMovedMm) > DEFAULT_STAND_DRIFT_LIMIT_MM)),
+  );
+  const swHold = Boolean(cellState?.estop?.softwareHold);
+  const handIntrusion = Boolean(wsState.handIntrusion);
+  const ev = String(event || "step").trim().toLowerCase();
+
+  let nextStage = prev.stage || "IDLE";
+  let retries = Number(prev.retries) || 0;
+  let reason = "";
+  let watchdogReason = null;
+  let ratchetedEntryId = prev.ratchetedEntryId || null;
+  let recommendedAction = null;
+
+  if (ev === "reset") {
+    nextStage = "IDLE";
+    retries = 0;
+    reason = "Autonomy state machine reset to IDLE (0 torque).";
+  } else if (swHold || handIntrusion || standDrift || (loadGuard.tripped && !["IDLE", "RELEASE_VERIFY", "RATCHET_MEMORY"].includes(prev.stage))) {
+    nextStage = "HOLD_WATCHDOG";
+    watchdogReason = swHold
+      ? "Software HOLD latched"
+      : handIntrusion
+        ? wsState.handIntrusionDetail || "Human hand intrusion detected"
+        : standDrift
+          ? `iPhone LiDAR stand moved ${ip.standMovedMm} mm (> ${DEFAULT_STAND_DRIFT_LIMIT_MM} mm)`
+          : loadGuard.reason;
+    reason = `Fail-closed HOLD_WATCHDOG: ${watchdogReason}. Engage/verify hardwired ISO 13850 E-stop and clear fault before resetting.`;
+    recommendedAction = "software_hold";
+  } else {
+    switch (prev.stage) {
+      case "IDLE":
+      case "RATCHET_MEMORY":
+        nextStage = "SCAN_WIGGLE";
+        retries = 0;
+        reason = "Start active-perception wiggle scan to clear arm shadow and refresh 3D World Mesh.";
+        recommendedAction = "wiggle_scan_plan";
+        break;
+      case "SCAN_WIGGLE":
+        nextStage = "ALIGN_HOVER";
+        reason = "3D World Mesh refreshed; propose high-arch hover above target object.";
+        recommendedAction = "propose_hover";
+        break;
+      case "ALIGN_HOVER":
+        if (verifiedVisual || ev === "aligned") {
+          nextStage = "COMPLIANT_DESCEND";
+          reason = "Multi-camera XY alignment confirmed; descend vertically watching STS3215 arm loads.";
+          recommendedAction = "propose_descend";
+        } else {
+          nextStage = "ALIGN_HOVER";
+          reason = "Awaiting visual XY alignment verification before compliant descent.";
+          recommendedAction = "verify_cameras";
+        }
+        break;
+      case "COMPLIANT_DESCEND":
+        nextStage = "CLAMP_VERIFY";
+        reason = "Arm settled at grasp height with clear arm loads; propose gripper clamp and verify tactile resistance.";
+        recommendedAction = "propose_clamp";
+        break;
+      case "CLAMP_VERIFY":
+        if (tactile.grasped) {
+          nextStage = "TEST_LIFT";
+          reason = `${tactile.reason} Propose high-arch test lift clear of box rim.`;
+          recommendedAction = "propose_lift";
+        } else if (retries + 1 >= MAX_GRASP_RETRIES) {
+          nextStage = "HOLD_WATCHDOG";
+          retries += 1;
+          watchdogReason = `Grasp whiff cap reached (${retries}/${MAX_GRASP_RETRIES}): ${tactile.reason}`;
+          reason = `Stopped after ${MAX_GRASP_RETRIES} grasp retries; operator inspection required.`;
+          recommendedAction = "escalate_human";
+        } else {
+          nextStage = "SCAN_WIGGLE";
+          retries += 1;
+          reason = `Grasp whiff (${retries}/${MAX_GRASP_RETRIES}): ${tactile.reason} Open jaws, lift clear, and re-scan.`;
+          recommendedAction = "retry_rescan";
+        }
+        break;
+      case "TEST_LIFT":
+        if (tactile.grasped && (verifiedVisual || ev === "airborne")) {
+          nextStage = "TRANSIT_PLACE";
+          reason = "Brick verified airborne inside jaws (tactile + visual); propose high-arch transit over target box.";
+          recommendedAction = "propose_transit_place";
+        } else {
+          nextStage = "SCAN_WIGGLE";
+          retries += 1;
+          reason = "Brick slipped during test lift; returning to SCAN_WIGGLE.";
+          recommendedAction = "retry_rescan";
+        }
+        break;
+      case "TRANSIT_PLACE":
+        if (verifiedVisual || ev === "over_box") {
+          nextStage = "RELEASE_VERIFY";
+          reason = "Brick confirmed squarely over target box interior; propose gripper open (90%) to release.";
+          recommendedAction = "propose_release";
+        } else {
+          nextStage = "TRANSIT_PLACE";
+          reason = "Awaiting dual-camera confirmation over box interior before releasing.";
+          recommendedAction = "verify_cameras";
+        }
+        break;
+      case "RELEASE_VERIFY":
+        if (!tactile.grasped && (verifiedVisual || ev === "released")) {
+          nextStage = "RATCHET_MEMORY";
+          const lbl = targetLabel || prev.targetLabel || "red_block";
+          try {
+            const rem = rememberEntry(workspaceDir, {
+              label: lbl,
+              role: "object",
+              policy: "allow",
+              sizeMm,
+              xyz_m: graspXyzM || null,
+              servoLoadPct: tactile.gripperLoadPct ?? 20,
+              graspPrior: {
+                dx_m: 0,
+                dy_m: 0,
+                dz_m: 0,
+                yaw_deg: 0,
+                gripper_pct: 5,
+                expected_load_pct: 20,
+                success_count: 1,
+                failure_count: retries,
+              },
+              note: note || `Autonomy verified pick/place into ${containerLabel || prev.containerLabel || "open_box"} (0 PL/SIL).`,
+              sourceTier: "operator",
+              confidence: 0.98,
+            });
+            ratchetedEntryId = rem?.entry?.id || null;
+          } catch {
+            // non-fatal if workspace memory pack not initialized
+          }
+          reason = `Release verified inside '${containerLabel || prev.containerLabel || "open_box"}' and ratcheted into signed T1 Cell Swap Memory (${ratchetedEntryId || "skipped"}).`;
+          recommendedAction = "complete";
+        } else {
+          nextStage = "RELEASE_VERIFY";
+          reason = "Awaiting visual confirmation that object released cleanly into target box.";
+          recommendedAction = "verify_cameras";
+        }
+        break;
+      default:
+        nextStage = "HOLD_WATCHDOG";
+        watchdogReason = prev.watchdogReason || "Hold active; send event='reset' after clearing fault.";
+        reason = watchdogReason;
+        recommendedAction = "reset_after_clear";
+    }
+  }
+
+  let highArchPreviewSteps = null;
+  if (graspJointsDeg && placeJointsDeg && nextStage === "TRANSIT_PLACE") {
+    highArchPreviewSteps = buildHighArchBenchSteps({
+      presetId,
+      startJointsDeg: graspJointsDeg,
+      targetJointsDeg: placeJointsDeg,
+      gripperPct: 5,
+      labelPrefix: "High-arch place",
+    });
+  }
+
+  const nextAutonomy = {
+    ...prev,
+    stage: nextStage,
+    retries,
+    maxRetries: MAX_GRASP_RETRIES,
+    targetLabel: targetLabel || prev.targetLabel || wsState.decisions?.[0]?.label || "red_block",
+    containerLabel: containerLabel || prev.containerLabel || wsState.standingOrder?.targetContainer?.label || "open_box",
+    lastTransitionAt: nowIso,
+    lastReason: reason,
+    watchdogReason,
+    recommendedAction,
+    tactileGrasp: tactile,
+    armLoadGuard: loadGuard,
+    ratchetedEntryId,
+    highArchPreviewSteps,
+    history: [{ tsUtc: nowIso, from: prev.stage, to: nextStage, event: ev, reason }, ...(prev.history || [])].slice(0, 16),
+  };
+
+  const saved = saveWatchSpaceState(workspaceDir, { ...wsState, autonomy: nextAutonomy });
+  if (nextStage === "HOLD_WATCHDOG") {
+    try {
+      revokeAutonomyLease(workspaceDir, `autonomy_watchdog:${watchdogReason || "hold"}`);
+    } catch {
+      // non-fatal
+    }
+  }
+  return { ok: nextStage !== "HOLD_WATCHDOG", autonomy: nextAutonomy, watchSpace: saved, safetyNotice: SAFETY_NOTICE };
 }

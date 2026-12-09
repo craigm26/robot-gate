@@ -108,12 +108,26 @@ import {
 } from "./live-bridge.mjs";
 
 import {
+  advanceAutonomyStage,
   buildSimulatedScenarioObjects,
+  buildWiggleScanPlan,
   configureWatchSpace,
   readWatchSpaceState,
   runWatchSpaceTick,
   saveWatchSpaceState,
 } from "./watch-space.mjs";
+import {
+  DEFAULT_HEARTBEAT_TIMEOUT_S,
+  DEFAULT_L3_LEASE_MIN,
+  MAX_L3_LEASE_MIN,
+  PENDING_PROPOSAL_REL,
+  heartbeatAutonomyLease,
+  mintAutonomyLease,
+  readAutonomyLeaseSummary,
+  revokeAutonomyLease,
+  verify2faCode,
+  verifyAutonomyLease,
+} from "./autonomy-lease.mjs";
 
 import {
   CELL_MEMORY_SAFETY_NOTICE,
@@ -1322,12 +1336,46 @@ const sanitizeSnapshotId = (v) => (typeof v === "string" && /^[A-Za-z0-9_-]{1,40
 const round3 = (n) => (Number.isFinite(Number(n)) ? Math.round(Number(n) * 1000) / 1000 : null);
 const round4 = (n) => Math.round(Number(n) * 10000) / 10000;
 
-async function measureMarkDepth(mark, frame) {
+async function refreshOakdSceneFrame(workspaceDir, client) {
+  try {
+    const pair = await client.pair({ includeDepthVis: true });
+    if (!pair?.ok || !pair.snapshot) return null;
+    const snap = sanitizeSnapshotId(pair.snapshot);
+    if (!snap) return null;
+    await client.pin(snap).catch(() => {});
+    const doc = readSceneMarks(workspaceDir);
+    const p = scenePaths(workspaceDir);
+    let savedFile = doc.frame?.file || null;
+    if (pair.rgb_jpeg_b64 && fs.existsSync(path.join(workspaceDir, ".robot-gate"))) {
+      fs.mkdirSync(path.dirname(p.frame), { recursive: true });
+      fs.writeFileSync(p.frame, Buffer.from(pair.rgb_jpeg_b64, "base64"));
+      savedFile = path.basename(p.frame);
+    }
+    if (pair.depth_vis_jpeg_b64 && fs.existsSync(path.join(workspaceDir, ".robot-gate"))) {
+      fs.mkdirSync(path.dirname(p.depthVis), { recursive: true });
+      fs.writeFileSync(p.depthVis, Buffer.from(pair.depth_vis_jpeg_b64, "base64"));
+    }
+    const nextFrame = {
+      ...(doc.frame || {}),
+      file: savedFile || "scene_frame.jpg",
+      source: "oakd-lite",
+      device: pair.device || "OAK-D Lite",
+      snapshot: snap,
+      capturedAt: new Date().toISOString(),
+    };
+    writeSceneMarks(workspaceDir, { ...doc, frame: nextFrame }, { bump: false });
+    return nextFrame;
+  } catch {
+    return null;
+  }
+}
+
+async function measureMarkDepth(mark, frame, workspaceDir = null) {
   const hasFrame = Boolean(frame && frame.file);
   const src = frame?.source || null;
   const now = new Date().toISOString();
 
-  if (src === "iphone-lidar") {
+  const tryIphoneLidarMeasure = async (snapId = null) => {
     const client = lidarClientFromEnv();
     const isBox = mark.kind === "box";
     const body = isBox
@@ -1336,40 +1384,76 @@ async function measureMarkDepth(mark, frame) {
     const res = await client.measure(body);
     if (!res.ok) {
       return {
-        median_m: null,
-        reason: `iPhone LiDAR depth unavailable (${res.error || "no valid pixels"})`,
-        measured_at: now,
-        source: "iphone-lidar",
-        snapshot: sanitizeSnapshotId(frame?.snapshot) || null,
+        ok: false,
+        depth: {
+          median_m: null,
+          reason: `iPhone LiDAR depth unavailable (${res.error || "no valid pixels"})`,
+          measured_at: now,
+          source: "iphone-lidar",
+          snapshot: sanitizeSnapshotId(snapId) || null,
+        },
       };
     }
     return {
-      median_m: res.median_m ?? null,
-      valid_pct: res.valid_pct ?? null,
-      center_cam_m: Array.isArray(res.point_cam_m) ? res.point_cam_m.map(round3) : null,
-      size_m: Array.isArray(res.box_size_mm) ? res.box_size_mm.map((v) => round3(v / 1000)) : null,
-      spread_m: res.min_mm !== undefined && res.max_mm !== undefined ? [round3(res.min_mm / 1000), round3(res.max_mm / 1000)] : null,
-      measured_at: now,
-      source: "iphone-lidar",
-      snapshot: sanitizeSnapshotId(frame?.snapshot) || null,
-      basis: "live frame",
+      ok: true,
+      depth: {
+        median_m: res.median_m ?? null,
+        valid_pct: res.valid_pct ?? null,
+        center_cam_m: Array.isArray(res.point_cam_m) ? res.point_cam_m.map(round3) : null,
+        size_m: Array.isArray(res.box_size_mm) ? res.box_size_mm.map((v) => round3(v / 1000)) : null,
+        spread_m: res.min_mm !== undefined && res.max_mm !== undefined ? [round3(res.min_mm / 1000), round3(res.max_mm / 1000)] : null,
+        measured_at: now,
+        source: "iphone-lidar",
+        snapshot: sanitizeSnapshotId(snapId) || null,
+        basis: "live frame",
+      },
     };
+  };
+
+  if (src === "iphone-lidar") {
+    return (await tryIphoneLidarMeasure(frame?.snapshot)).depth;
   }
 
   const isOak = src === "oakd-lite";
   if (hasFrame && !isOak) return undefined;
 
   const client = depthClientFromEnv();
-  const snapshot = isOak ? sanitizeSnapshotId(frame.snapshot) : null;
+  let snapshot = isOak ? sanitizeSnapshotId(frame.snapshot) : null;
   if (!snapshot) {
-    if (isOak) return { median_m: null, reason: "saved OAK-D frame has no depth snapshot id", measured_at: now, source: "oakd-lite" };
-    const h = await client.health();
-    if (!h.ok) return undefined;
+    if (isOak) {
+      const refreshed = workspaceDir ? await refreshOakdSceneFrame(workspaceDir, client) : null;
+      if (refreshed?.snapshot) {
+        snapshot = refreshed.snapshot;
+      } else {
+        return { median_m: null, reason: "saved OAK-D frame has no depth snapshot id", measured_at: now, source: "oakd-lite" };
+      }
+    } else {
+      const h = await client.health();
+      if (!h.ok) {
+        const lh = await lidarClientFromEnv().health().catch(() => ({ ok: false, connected: false }));
+        if (lh?.connected && lh?.hasLidar) return (await tryIphoneLidarMeasure(lh.snapshot)).depth;
+        return undefined;
+      }
+    }
   }
 
-  const body = { kind: mark.kind, x: mark.x, y: mark.y, ...(mark.kind === "box" ? { w: mark.w, h: mark.h } : {}), ...(snapshot ? { snapshot } : {}) };
-  const res = await client.measure(body);
+  let body = { kind: mark.kind, x: mark.x, y: mark.y, ...(mark.kind === "box" ? { w: mark.w, h: mark.h } : {}), ...(snapshot ? { snapshot } : {}) };
+  let res = await client.measure(body);
+  // Auto-refresh expired OAK-D snapshot so live marks stay grounded in fresh stereo depth
+  if (!res.ok && res.status === 404 && workspaceDir) {
+    const refreshed = await refreshOakdSceneFrame(workspaceDir, client);
+    if (refreshed?.snapshot) {
+      snapshot = refreshed.snapshot;
+      body = { kind: mark.kind, x: mark.x, y: mark.y, ...(mark.kind === "box" ? { w: mark.w, h: mark.h } : {}), snapshot };
+      res = await client.measure(body);
+    }
+  }
   if (!res.ok) {
+    const lh = await lidarClientFromEnv().health().catch(() => ({ ok: false, connected: false }));
+    if (lh?.connected && lh?.hasLidar) {
+      const fallbackLidar = await tryIphoneLidarMeasure(lh.snapshot);
+      if (fallbackLidar.ok) return fallbackLidar.depth;
+    }
     const reason =
       res.status === 404
         ? `depth snapshot for this frame expired (${res.error}); re-freeze and mark again`
@@ -2365,6 +2449,9 @@ function enrichCellState(
     activeParticipants,
   };
   const cellMemory = getCellMemorySummary(workspaceDir);
+  const autonomyLease = readAutonomyLeaseSummary(workspaceDir, {
+    softwareHoldOverride: Boolean(baseState.estop?.softwareHold),
+  });
 
   return {
     ...baseState,
@@ -2377,6 +2464,7 @@ function enrichCellState(
     bridgeService,
     watchSpace,
     cellMemory,
+    autonomyLease,
     kinematics,
     roboticsEcosystem: detectRoboticsEcosystem(workspaceDir),
     cameras: camerasStatus,
@@ -2953,11 +3041,11 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "watch_space",
-    description: "Configure or tick Watch Space (Bounded Intuition) under a Standing Order: deterministic 3D jaw/container fit, semantic blocklists, active OAK-D + iPhone LiDAR participant metadata, optional loopback Ollama VLM, and 5-stage Envelope 0.2 gate. Starts in shadow_l0 (0 torque). 0 PL/SIL; never energizes motors directly.",
+    description: "Configure, tick, build active-perception wiggle scan plans, or advance the 5-stage bounded-autonomy state machine in Watch Space (Bounded Intuition) under a Standing Order: deterministic 3D jaw/container fit, semantic blocklists, active OAK-D + iPhone LiDAR participant metadata, optional loopback local VLM, tactile grasp & load watchdogs, and 5-stage Envelope 0.2 gate. Starts in shadow_l0 (0 torque). 0 PL/SIL; never energizes motors directly.",
     inputSchema: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["status", "configure", "tick", "simulate"] },
+        action: { type: "string", enum: ["status", "configure", "tick", "simulate", "wiggle_scan_plan", "autonomy_step"] },
         enabled: { type: "boolean" },
         mode: { type: "string", enum: ["shadow_l0", "assist_l1", "autonomous_l3"] },
         goal: { type: "string" },
@@ -2991,6 +3079,20 @@ const TOOL_DEFINITIONS = [
         observedObjects: { type: "array", items: { type: "object", additionalProperties: true } },
         useLiveCamera: { type: "boolean" },
         cameraSource: { type: "string", enum: ["overhead", "wrist", "side"], description: "Live camera source ('overhead' OAK-D, 'wrist' USB, or 'side' iPhone LiDAR)." },
+        panSweepDeg: { type: "array", items: { type: "number" }, description: "Optional pan sweep angles in degrees for action='wiggle_scan_plan' (default [-14, 0, 14])." },
+        liftDeg: { type: "number", description: "Optional high-clear shoulder_lift angle in degrees for wiggle_scan_plan (default 12)." },
+        elbowDeg: { type: "number", description: "Optional elbow_flex angle in degrees for wiggle_scan_plan (default 48)." },
+        wristDeg: { type: "number", description: "Optional wrist_flex angle in degrees for wiggle_scan_plan (default 20)." },
+        autonomyEvent: { type: "string", enum: ["step", "aligned", "airborne", "over_box", "released", "reset"], description: "Event trigger for action='autonomy_step'." },
+        verifiedVisual: { type: "boolean", description: "Visual verification confirmation flag for action='autonomy_step'." },
+        targetLabel: { type: "string", description: "Target object label for action='autonomy_step'." },
+        containerLabel: { type: "string", description: "Target container label for action='autonomy_step'." },
+        sizeMm: { type: "array", items: { type: "number" }, description: "Target object dimensions [L, W, H] in mm for memory ratcheting." },
+        graspXyzM: { type: "array", items: { type: "number" }, description: "Verified grasp XYZ in metres for memory ratcheting." },
+        graspJointsDeg: { type: "object", additionalProperties: true, description: "Optional grasp joint angles for high-arch transit preview." },
+        placeJointsDeg: { type: "object", additionalProperties: true, description: "Optional target place joint angles for high-arch transit preview." },
+        servoTelemetry: { type: "object", additionalProperties: true, description: "Optional STS3215 servo telemetry snapshot override for action='autonomy_step'." },
+        note: { type: "string", description: "Optional note recorded when ratcheting a verified grasp into signed T1 memory." },
         workspaceDir: WS_PROP,
       },
       additionalProperties: false,
@@ -3227,22 +3329,26 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_set_trust_tier",
-    description: "App-only: promote (requires humanConfirmed/workspaceClear + estopVerified) or demote the cell Trust Ladder tier.",
+    description: "App-only: promote (requires humanConfirmed/workspaceClear + estopVerified, plus out-of-band 6-digit 2FA authCode for Tier 3 L3_AUTONOMOUS), send 30s L3 dead-man heartbeat, revoke L3 lease, or demote the cell Trust Ladder tier.",
     inputSchema: {
       type: "object",
       properties: {
         workspaceDir: { type: "string" },
         level: {
           oneOf: [
-            { type: "string", enum: ["L0_OBSERVE", "L1_ATOMIC", "L1_ATOMIC_ASSIST", "L2_SUPERVISED", "L2_SKILL", "L3_FROZEN"] },
+            { type: "string", enum: ["L0_OBSERVE", "L1_ATOMIC", "L1_ATOMIC_ASSIST", "L2_SUPERVISED", "L2_SKILL", "L3_FROZEN", "L3_AUTO", "L3_AUTONOMOUS", "L3_AUTONOMOUS_FROZEN"] },
             { type: "integer", enum: [0, 1, 2, 3] },
           ],
         },
         humanConfirmed: { type: "boolean" },
         workspaceClear: { type: "boolean" },
         estopVerified: { type: "boolean" },
+        authCode: { type: "string", description: "Out-of-band 6-digit 2FA code (terminal challenge or offline RFC 6238 TOTP) required to unlock Tier 3 L3_AUTONOMOUS." },
+        heartbeatOnly: { type: "boolean", description: "Refresh the 30s L3 dead-man heartbeat without changing trust tier; auto-demotes to L0_OBSERVE if expired." },
+        revokeLease: { type: "boolean", description: "Immediately revoke any active L3 signed autonomy lease." },
+        heartbeatTimeoutS: { type: "number", description: "L3 dead-man heartbeat timeout in seconds (10-60, default 30)." },
         reason: { type: "string" },
-        leaseMinutes: { type: "number" },
+        leaseMinutes: { type: "number", description: "Lease TTL in minutes (default 60 for L3, max 240 / 4h)." },
       },
       additionalProperties: true,
     },
@@ -4045,6 +4151,24 @@ function runPreviewInternal(workspaceDir, args, isWorkbenchPointPreview = false)
   };
 
   patchRuntimeState(workspaceDir, STATE_DIR, { lastProposal: storedProposal });
+  try {
+    const rgDir = path.join(workspaceDir, ".robot-gate");
+    if (fs.existsSync(rgDir)) {
+      fs.writeFileSync(
+        path.join(workspaceDir, PENDING_PROPOSAL_REL),
+        `${JSON.stringify({
+          planHash: proposal.planHash,
+          approved: Boolean(proposal.approved),
+          goal: proposal.goal,
+          minMarginMm: proposal.minMarginMm,
+          tsUtc: proposal.tsUtc,
+        }, null, 2)}\n`,
+        "utf8",
+      );
+    }
+  } catch {
+    // non-fatal on read-only workspaces
+  }
   pushRuntimeReceipt(workspaceDir, {
     ...proposal.receiptPreview,
     receiptId: `rcpt-${sha256Hex(proposal.planHash + proposal.tsUtc).slice(0, 12)}`,
@@ -4245,8 +4369,31 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
   }
 
   const denyCodes = [...recheck.denyCodes];
+  let activeL3Lease = null;
+  if (!dryRunRequested && state.trust.level === "L3_FROZEN") {
+    const l3Check = verifyAutonomyLease(workspaceDir, {
+      requireTrustTier3: state.initialized,
+      checkWatchdogs: true,
+      softwareHoldOverride: Boolean(state.estop?.softwareHold),
+    });
+    if (!l3Check.valid) {
+      revokeAutonomyLease(workspaceDir, `execute_denied:${l3Check.code}`);
+      const rtDem = readRuntimeState(workspaceDir, STATE_DIR);
+      patchRuntimeState(workspaceDir, STATE_DIR, {
+        armed: false,
+        trust: { ...(rtDem.trust || {}), level: "L0_OBSERVE", leaseExpiresAt: null },
+      });
+      if (state.initialized) {
+        setTrustTierOnDisk({ workspaceDir, level: "L0_OBSERVE", reason: `auto_demote_${l3Check.code}`, leaseExpiresAt: null });
+      }
+      if (!denyCodes.includes(l3Check.code)) denyCodes.push(l3Check.code);
+    } else {
+      activeL3Lease = l3Check;
+    }
+  }
+  const effectiveHumanConfirmed = Boolean(humanConfirmed || (activeL3Lease && estopVerified));
   if (!dryRunRequested) {
-    if (!humanConfirmed && !denyCodes.includes("HITL_CONFIRMATION_REQUIRED")) denyCodes.push("HITL_CONFIRMATION_REQUIRED");
+    if (!effectiveHumanConfirmed && !denyCodes.includes("HITL_CONFIRMATION_REQUIRED")) denyCodes.push("HITL_CONFIRMATION_REQUIRED");
     if (!estopVerified && !denyCodes.includes("ESTOP_VERIFICATION_REQUIRED")) denyCodes.push("ESTOP_VERIFICATION_REQUIRED");
     if (state.mode === "live_bridge" && !state.armed && !denyCodes.includes("HARDWARE_DISARMED")) denyCodes.push("HARDWARE_DISARMED");
   }
@@ -4410,6 +4557,14 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
   if (state.initialized) receipt = recordSignedReceiptOnDisk({ workspaceDir, receipt });
   pushRuntimeReceipt(workspaceDir, receipt);
 
+  if (state.initialized) {
+    try {
+      const pFile = path.join(workspaceDir, PENDING_PROPOSAL_REL);
+      if (fs.existsSync(pFile)) fs.unlinkSync(pFile);
+    } catch {
+      // non-fatal
+    }
+  }
   const nextState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR), { liveServos });
   const dispatchLabel = forwardedToBridge
     ? forwardedToGateway ? "robot-gate :8785 + gateway :8080" : "robot-gate :8785"
@@ -4443,10 +4598,16 @@ async function engageSoftwareHold(workspaceDir, reason) {
   const holdReason = (reason && String(reason).trim()) || "Operator software HOLD engaged";
   const state = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: false });
   const rt = readRuntimeState(workspaceDir, STATE_DIR);
+  const wasL3 = state.trust?.level === "L3_FROZEN";
+  revokeAutonomyLease(workspaceDir, `software_hold:${holdReason}`);
   patchRuntimeState(workspaceDir, STATE_DIR, {
     armed: false,
+    ...(wasL3 ? { trust: { ...(rt.trust || {}), level: "L0_OBSERVE", leaseExpiresAt: null } } : {}),
     estop: { ...(rt.estop || {}), hardwareStatus: state.estop.hardwareStatus, softwareHold: true, holdReason },
   });
+  if (wasL3 && state.initialized) {
+    setTrustTierOnDisk({ workspaceDir, level: "L0_OBSERVE", reason: `software_hold_demote:${holdReason}`, leaseExpiresAt: null });
+  }
   if (state.initialized) appendAuditEntry(workspaceDir, "SOFTWARE_HOLD_ENGAGED", { reason: holdReason }, "graft-workbench");
 
   const bridge = createBridgeForState(workspaceDir, state);
@@ -5055,6 +5216,7 @@ async function handleToolCall(name, rawArgs) {
         if (!res.ok) return { isError: true, content: [{ type: "text", text: `Bounds update failed (${res.code}): ${res.error}` }], structuredContent: { ...stateBefore, ...res } };
         if (res.receipt) pushRuntimeReceipt(workspaceDir, res.receipt);
         if (res.demotedToL0) {
+          revokeAutonomyLease(workspaceDir, "bounds_widened_auto_demote");
           const rt = readRuntimeState(workspaceDir, STATE_DIR);
           patchRuntimeState(workspaceDir, STATE_DIR, { armed: false, trust: { ...(rt.trust || {}), level: "L0_OBSERVE", leaseExpiresAt: null, cleanRuns: 0 } });
           const bridge = createBridgeForState(workspaceDir, stateBefore);
@@ -5076,6 +5238,7 @@ async function handleToolCall(name, rawArgs) {
       }
 
       const diff = computeBoundsDiff(stateBefore.envelope, { workspace: normalizedWs, keepOuts: normalizedKeepOuts }, stateBefore.limits, limits || stateBefore.limits);
+      if (diff.widened) revokeAutonomyLease(workspaceDir, "bounds_widened_auto_demote");
       const rt = readRuntimeState(workspaceDir, STATE_DIR);
       patchRuntimeState(workspaceDir, STATE_DIR, {
         envelope: { workspace: normalizedWs, keepOuts: normalizedKeepOuts },
@@ -5090,8 +5253,64 @@ async function handleToolCall(name, rawArgs) {
     }
 
     case "app_set_trust_tier": {
-      const stateBefore = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: false, allowAutoBind: true });
+      const stateBefore = await loadEnrichedCellState(workspaceDir, { probeLive: !Boolean(args.heartbeatOnly), readServos: false, allowAutoBind: true });
       const effectiveDir = stateBefore.workspaceDir || workspaceDir;
+
+      if (Boolean(args.heartbeatOnly)) {
+        const hb = heartbeatAutonomyLease(effectiveDir, { softwareHoldOverride: Boolean(stateBefore.estop?.softwareHold) });
+        if (!hb.ok) {
+          const rtDem = readRuntimeState(effectiveDir, STATE_DIR);
+          patchRuntimeState(effectiveDir, STATE_DIR, {
+            armed: false,
+            trust: { ...(rtDem.trust || {}), level: "L0_OBSERVE", leaseExpiresAt: null },
+          });
+          if (stateBefore.initialized) {
+            setTrustTierOnDisk({ workspaceDir: effectiveDir, level: "L0_OBSERVE", reason: `l3_heartbeat_failed:${hb.code}`, leaseExpiresAt: null });
+          }
+          if (isBridgeBoundToWorkspace(effectiveDir, stateBefore)) {
+            const bridge = createBridgeForState(effectiveDir, stateBefore);
+            await Promise.all([
+              bridge.demoteTrust({ target_level: "L0_OBSERVE", reason: `l3_heartbeat_failed:${hb.code}`, operator: "graft-workbench" }).catch(() => null),
+              bridge.disarm().catch(() => null),
+            ]);
+          }
+          const demotedState = enrichCellState(effectiveDir, loadCellState(effectiveDir, STATE_DIR));
+          return {
+            content: [{ type: "text", text: `L3 dead-man heartbeat failed (${hb.code}): auto-demoted to L0_OBSERVE and disarmed. 0 PL/SIL.` }],
+            structuredContent: {
+              ...demotedState,
+              ok: false,
+              expired: true,
+              demotedToL0: true,
+              heartbeat: hb,
+              trustTier: demotedState.trust.level,
+            },
+          };
+        }
+        const refreshed = enrichCellState(effectiveDir, loadCellState(effectiveDir, STATE_DIR));
+        return {
+          content: [{ type: "text", text: `L3 heartbeat OK (${Math.ceil(hb.remainingSeconds / 60)}m lease left, ${hb.heartbeatRemainingSeconds}s HB window). 0 PL/SIL.` }],
+          structuredContent: { ...refreshed, ok: true, heartbeat: hb, trustTier: refreshed.trust.level },
+        };
+      }
+
+      if (Boolean(args.revokeLease) && args.level === undefined && args.tier === undefined && args.targetLevel === undefined) {
+        revokeAutonomyLease(effectiveDir, String(args.reason || "operator_revoked_lease"));
+        const rtRev = readRuntimeState(effectiveDir, STATE_DIR);
+        patchRuntimeState(effectiveDir, STATE_DIR, {
+          armed: false,
+          trust: { ...(rtRev.trust || {}), level: "L0_OBSERVE", leaseExpiresAt: null },
+        });
+        if (stateBefore.initialized) {
+          setTrustTierOnDisk({ workspaceDir: effectiveDir, level: "L0_OBSERVE", reason: "operator_revoked_l3_lease", leaseExpiresAt: null });
+        }
+        const revState = enrichCellState(effectiveDir, loadCellState(effectiveDir, STATE_DIR));
+        return {
+          content: [{ type: "text", text: "L3 autonomy lease revoked; cell demoted to L0_OBSERVE (0 PL/SIL)." }],
+          structuredContent: { ...revState, ok: true, revoked: true, trustTier: revState.trust.level },
+        };
+      }
+
       const targetLevel = normalizeTrustLevel(args.level ?? args.tier ?? args.targetLevel);
       if (!targetLevel || !TRUST_ORDER.includes(targetLevel)) {
         return { isError: true, content: [{ type: "text", text: `Invalid trust level '${String(args.level ?? "")}'. Expected: ${TRUST_ORDER.join(", ")} (0-3).` }], structuredContent: { ...stateBefore, trustChange: { ok: false, error: "Invalid trust level" } } };
@@ -5121,13 +5340,33 @@ async function handleToolCall(name, rawArgs) {
         }
       }
 
+      let twoFaVerification = null;
+      if (targetLevel === "L3_FROZEN") {
+        if (stateBefore.estop.softwareHold) return denyTrust("DENY (SOFTWARE_ESTOP_LATCHED): Cannot unlock Tier 3 while software HOLD is active.", "SOFTWARE_ESTOP_LATCHED");
+        if (stateBefore.initialized && !stateBefore.charter.signed) return denyTrust("DENY (ERR_INVALID_SIGNATURE): Cannot unlock Tier 3 while charter signature is invalid.", "ERR_INVALID_SIGNATURE");
+        if (!humanConfirmed || !estopVerified) {
+          return denyTrust(
+            "DENY: Unlocking Tier 3 (L3_AUTONOMOUS) requires humanConfirmed/workspaceClear=true, estopVerified=true, and a valid out-of-band 6-digit 2FA code.",
+            "Requires humanConfirmed, estopVerified, and 6-digit 2FA authCode",
+          );
+        }
+        twoFaVerification = verify2faCode(effectiveDir, args.authCode);
+        if (!twoFaVerification.ok) {
+          return denyTrust(
+            `DENY (${twoFaVerification.code || "L3_2FA_REQUIRED"}): ${twoFaVerification.error}`,
+            twoFaVerification.error || twoFaVerification.code || "L3_2FA_REQUIRED",
+          );
+        }
+      }
+
       let bridgeForwarded = false;
       let bridgeResponse = null;
       if (isBridgeBoundToWorkspace(effectiveDir, stateBefore)) {
         const bridge = createBridgeForState(effectiveDir, stateBefore);
         if (isPromotion) {
+          const bridgeTarget = targetLevel === "L3_FROZEN" ? "L2_SUPERVISED" : targetLevel;
           bridgeResponse = await bridge.promoteTrust({
-            target_level: targetLevel,
+            target_level: bridgeTarget,
             hardware_estop_verified: estopVerified,
             confirm_hardware_estop: estopVerified,
             operator_signoff: humanConfirmed,
@@ -5136,11 +5375,14 @@ async function handleToolCall(name, rawArgs) {
           });
           if (!bridgeResponse.ok || bridgeResponse.data?.ok === false) {
             const errStr = extractBridgeError(bridgeResponse, "Live bridge rejected trust promotion");
-            return {
-              isError: true,
-              content: [{ type: "text", text: `DENY BY LIVE BRIDGE: Trust promotion to ${targetLevel} rejected (${errStr}).` }],
-              structuredContent: { ...stateBefore, trustChange: { ok: false, from: stateBefore.trust.level, to: targetLevel, error: errStr, bridgeForwarded: false, bridgeResponse } },
-            };
+            const alreadyAtTarget = targetLevel === "L3_FROZEN" && /already at|L2_SUPERVISED|L3_AUTONOMOUS/i.test(errStr);
+            if (!alreadyAtTarget) {
+              return {
+                isError: true,
+                content: [{ type: "text", text: `DENY BY LIVE BRIDGE: Trust promotion to ${targetLevel} rejected (${errStr}).` }],
+                structuredContent: { ...stateBefore, trustChange: { ok: false, from: stateBefore.trust.level, to: targetLevel, error: errStr, bridgeForwarded: false, bridgeResponse } },
+              };
+            }
           }
           bridgeForwarded = true;
         } else if (isDemotion) {
@@ -5149,8 +5391,9 @@ async function handleToolCall(name, rawArgs) {
         }
       }
 
-      const leaseMinutes = Number(args.leaseMinutes ?? args.ttlMinutes ?? 30);
-      const leaseExpiresAt = targetLevel === "L0_OBSERVE" ? null : new Date(Date.now() + Math.max(1, Math.min(240, leaseMinutes)) * 60_000).toISOString();
+      const defaultMin = targetLevel === "L3_FROZEN" ? DEFAULT_L3_LEASE_MIN : 30;
+      const leaseMinutes = Math.max(1, Math.min(MAX_L3_LEASE_MIN, Math.round(Number(args.leaseMinutes ?? args.ttlMinutes ?? defaultMin) || defaultMin)));
+      const leaseExpiresAt = targetLevel === "L0_OBSERVE" ? null : new Date(Date.now() + leaseMinutes * 60_000).toISOString();
       const rt = readRuntimeState(effectiveDir, STATE_DIR);
       patchRuntimeState(effectiveDir, STATE_DIR, {
         ...(targetLevel === "L0_OBSERVE" ? { armed: false } : {}),
@@ -5159,14 +5402,39 @@ async function handleToolCall(name, rawArgs) {
       });
       if (stateBefore.initialized) setTrustTierOnDisk({ workspaceDir: effectiveDir, level: targetLevel, reason, leaseExpiresAt });
 
+      let mintedLease = null;
+      if (targetLevel === "L3_FROZEN") {
+        mintedLease = mintAutonomyLease(effectiveDir, {
+          authFactor: twoFaVerification?.factor || "local_challenge",
+          operator,
+          leaseMinutes,
+          heartbeatTimeoutS: Number(args.heartbeatTimeoutS) || DEFAULT_HEARTBEAT_TIMEOUT_S,
+          reason,
+        });
+      } else {
+        revokeAutonomyLease(effectiveDir, `tier_changed_to_${targetLevel}`);
+      }
+
       const state = enrichCellState(effectiveDir, loadCellState(effectiveDir, STATE_DIR));
       const tier = getTrustTier(targetLevel);
       return {
-        content: [{ type: "text", text: `Trust Tier: ${stateBefore.trust.level} -> ${tier.level} (${tier.label})${leaseExpiresAt ? ` · Lease until ${leaseExpiresAt}` : ""}${bridgeForwarded ? " · Synced :8785" : ""}` }],
+        content: [{
+          type: "text",
+          text: `Trust Tier: ${stateBefore.trust.level} -> ${tier.level} (${tier.label})${mintedLease ? ` · 2FA (${mintedLease.authFactor}) lease ${mintedLease.leaseId} (${leaseMinutes}m, ${mintedLease.heartbeatTimeoutS}s HB)` : leaseExpiresAt ? ` · Lease until ${leaseExpiresAt}` : ""}${bridgeForwarded ? " · Synced :8785" : ""} (0 PL/SIL; ISO 13850 E-stop required).`,
+        }],
         structuredContent: {
           ...state,
           trustTier: state.trust.level,
-          trustChange: { ok: true, from: stateBefore.trust.level, to: targetLevel, reason, leaseExpiresAt, bridgeForwarded, ...(bridgeResponse ? { bridgeResponse } : {}) },
+          trustChange: {
+            ok: true,
+            from: stateBefore.trust.level,
+            to: targetLevel,
+            reason,
+            leaseExpiresAt: mintedLease?.expiresAtUtc || leaseExpiresAt,
+            ...(mintedLease ? { leaseId: mintedLease.leaseId, authFactor: mintedLease.authFactor, heartbeatTimeoutS: mintedLease.heartbeatTimeoutS } : {}),
+            bridgeForwarded,
+            ...(bridgeResponse ? { bridgeResponse } : {}),
+          },
         },
       };
     }
@@ -5910,6 +6178,10 @@ async function handleToolCall(name, rawArgs) {
           if (b64) {
             content.push({ type: "image", data: b64, mimeType: "image/jpeg" });
             capturedCameras.push({ role: "overhead", connected: true, device: "oakd-lite", bytes: oRes.bytes || null, savedPath: saveFrameBuf("overhead", b64), prefs: wbCtx?.cameraPrefs?.overhead || null });
+            const frameTs = doc.frame?.capturedAtUtc ? Date.parse(doc.frame.capturedAtUtc) : NaN;
+            if (!doc.frame?.snapshot || !Number.isFinite(frameTs) || Date.now() - frameTs > 90 * 60 * 1000) {
+              await refreshOakdSceneFrame(workspaceDir, depthClient).catch(() => null);
+            }
           } else {
             capturedCameras.push({ role: "overhead", connected: false, error: oRes?.error || "Overhead camera unreachable" });
           }
@@ -6097,7 +6369,7 @@ async function handleToolCall(name, rawArgs) {
           if (pre.error) {
             return { isError: true, content: [{ type: "text", text: `annotate_scene (trayGrid): ${pre.error}` }], structuredContent: { ok: false, error: pre.error } };
           }
-          const depth = await measureMarkDepth(pre.mark, frame);
+          const depth = await measureMarkDepth(pre.mark, frame, workspaceDir);
           const res = upsertSceneMark(workspaceDir, spec, "model", { depth });
           if (!res.ok) {
             return { isError: true, content: [{ type: "text", text: `annotate_scene (trayGrid): ${res.error}` }], structuredContent: res };
@@ -6140,7 +6412,7 @@ async function handleToolCall(name, rawArgs) {
       }
       const pre = normalizeSceneMark(args, "model");
       if (pre.error) return { isError: true, content: [{ type: "text", text: `annotate_scene: ${pre.error}` }], structuredContent: { ok: false, error: pre.error } };
-      const depth = await measureMarkDepth(pre.mark, readSceneMarks(workspaceDir).frame);
+      const depth = await measureMarkDepth(pre.mark, readSceneMarks(workspaceDir).frame, workspaceDir);
       const res = upsertSceneMark(workspaceDir, args, "model", { depth });
       if (!res.ok) return { isError: true, content: [{ type: "text", text: `annotate_scene: ${res.error}` }], structuredContent: res };
       const m = res.mark;
@@ -6301,9 +6573,21 @@ async function handleToolCall(name, rawArgs) {
           }
         }
 
+        let liveServoTelemetry = null;
+        if (wantLive && cellState.bridge?.connected) {
+          try {
+            const sr = await createBridgeForState(workspaceDir, cellState).readLiveServos();
+            if (sr?.ok) {
+              liveServoTelemetry =
+                sr.servoTelemetry ||
+                summarizeServoTelemetry(sr.joints || [], { raw: sr.raw, connected: true, gripperPct: sr.gripperPositionPct, source: "live_servos" });
+            }
+          } catch { /* offline fallback */ }
+        }
+
         const ws = await runWatchSpaceTick({
           workspaceDir,
-          cellState,
+          cellState: liveServoTelemetry ? { ...cellState, servoTelemetry: liveServoTelemetry } : cellState,
           sceneMarks: readSceneMarks(workspaceDir).marks || [],
           liveDetections,
           observedObjects: Array.isArray(args.observedObjects) ? args.observedObjects : null,
@@ -6340,7 +6624,99 @@ async function handleToolCall(name, rawArgs) {
         };
       }
 
-      return { isError: true, content: [{ type: "text", text: `watch_space: unknown action '${action}' (status, configure, tick, or simulate).` }], structuredContent: { ok: false, error: `Unknown action '${action}'` } };
+      if (action === "wiggle_scan_plan") {
+        const panSweepDeg = Array.isArray(args.panSweepDeg) && args.panSweepDeg.length > 0
+          ? args.panSweepDeg.map(Number).filter(Number.isFinite)
+          : [-14, 0, 14];
+        const wigglePlan = buildWiggleScanPlan({
+          cellState,
+          panSweepDeg: panSweepDeg.length > 0 ? panSweepDeg : [-14, 0, 14],
+          liftDeg: Number.isFinite(Number(args.liftDeg)) ? Number(args.liftDeg) : 12,
+          elbowDeg: Number.isFinite(Number(args.elbowDeg)) ? Number(args.elbowDeg) : 48,
+          wristDeg: Number.isFinite(Number(args.wristDeg)) ? Number(args.wristDeg) : 20,
+        });
+        const ws = mergeParticipant(readWatchSpaceState(workspaceDir, cellState.preset));
+        if (cellState.initialized) {
+          try {
+            appendAuditEntry(workspaceDir, {
+              event: "WATCH_SPACE_WIGGLE_PLAN",
+              approved: wigglePlan.ok,
+              planHash: wigglePlan.planHash,
+              minMarginMm: wigglePlan.minMarginMm,
+              steps: wigglePlan.steps.length,
+            });
+          } catch { /* non-fatal */ }
+        }
+        return {
+          content: [{
+            type: "text",
+            text: `Watch Space wiggle scan plan (${wigglePlan.ok ? "GATE ALLOW" : "GATE DENY"}, ${wigglePlan.steps.length} poses, min margin ${wigglePlan.minMarginMm}mm, hash #${String(wigglePlan.planHash || "").slice(0, 8)}): 0 torque preview only. Pass steps to propose_motion before human-confirmed execution. (0 PL/SIL; ISO 13850 E-stop required.)`,
+          }],
+          structuredContent: {
+            ok: wigglePlan.ok,
+            action,
+            iphoneParticipant,
+            watchSpace: ws,
+            wigglePlan,
+          },
+        };
+      }
+
+      if (action === "autonomy_step") {
+        let liveServoTelemetry = args.servoTelemetry && typeof args.servoTelemetry === "object" ? args.servoTelemetry : null;
+        if (!liveServoTelemetry && args.useLiveCamera !== false && cellState.bridge?.connected) {
+          try {
+            const sr = await createBridgeForState(workspaceDir, cellState).readLiveServos();
+            if (sr && sr.ok) {
+              liveServoTelemetry =
+                sr.servoTelemetry ||
+                summarizeServoTelemetry(sr.joints || [], { raw: sr.raw, connected: true, gripperPct: sr.gripperPositionPct, source: "live_servos" });
+            }
+          } catch { /* non-fatal fallback */ }
+        }
+        const stepRes = advanceAutonomyStage(workspaceDir, {
+          cellState,
+          event: args.autonomyEvent || "step",
+          verifiedVisual: Boolean(args.verifiedVisual),
+          servoTelemetry: liveServoTelemetry || cellState.servoTelemetry || null,
+          iphoneParticipant,
+          targetLabel: args.targetLabel || null,
+          containerLabel: args.containerLabel || null,
+          sizeMm: Array.isArray(args.sizeMm) && args.sizeMm.length === 3 ? args.sizeMm.map(Number) : [32, 16, 10],
+          graspXyzM: Array.isArray(args.graspXyzM) && args.graspXyzM.length === 3 ? args.graspXyzM.map(Number) : null,
+          graspJointsDeg: args.graspJointsDeg && typeof args.graspJointsDeg === "object" ? args.graspJointsDeg : null,
+          placeJointsDeg: args.placeJointsDeg && typeof args.placeJointsDeg === "object" ? args.placeJointsDeg : null,
+          note: typeof args.note === "string" ? args.note : "",
+        });
+        const ws = mergeParticipant(stepRes.watchSpace);
+        if (cellState.initialized) {
+          try {
+            appendAuditEntry(workspaceDir, {
+              event: "WATCH_SPACE_AUTONOMY_STEP",
+              stage: stepRes.autonomy.stage,
+              autonomyEvent: args.autonomyEvent || "step",
+              retries: stepRes.autonomy.retries,
+              watchdogReason: stepRes.autonomy.watchdogReason,
+              ratchetedEntryId: stepRes.autonomy.ratchetedEntryId,
+            });
+          } catch { /* non-fatal */ }
+        }
+        return {
+          content: [{
+            type: "text",
+            text: `Watch Space autonomy [${stepRes.autonomy.stage}] (retries ${stepRes.autonomy.retries}/${stepRes.autonomy.maxRetries}${ipTag ? `, ${ipTag}` : ""}): ${stepRes.autonomy.lastReason} (0 PL/SIL; zero direct actuation; ISO 13850 E-stop required.)`,
+          }],
+          structuredContent: {
+            ok: stepRes.ok,
+            action,
+            iphoneParticipant,
+            autonomy: stepRes.autonomy,
+            watchSpace: ws,
+          },
+        };
+      }
+
+      return { isError: true, content: [{ type: "text", text: `watch_space: unknown action '${action}' (status, configure, tick, simulate, wiggle_scan_plan, or autonomy_step).` }], structuredContent: { ok: false, error: `Unknown action '${action}'` } };
     }
 
     case "app_scene_marks": {
@@ -6422,7 +6798,7 @@ async function handleToolCall(name, rawArgs) {
         let mark = null;
         if (hasMark) {
           const pre = normalizeSceneMark(args.mark, "operator");
-          const depth = await measureMarkDepth(pre.mark, frameForDepth);
+          const depth = await measureMarkDepth(pre.mark, frameForDepth, workspaceDir);
           const res = upsertSceneMark(workspaceDir, args.mark, "operator", { depth });
           if (!res.ok) return { isError: true, content: [{ type: "text", text: `app_scene_marks: ${res.error}` }], structuredContent: res };
           mark = res.mark;
@@ -6557,7 +6933,7 @@ async function handleToolCall(name, rawArgs) {
         for (const spec of expanded.specs) {
           const pre = normalizeSceneMark(spec, "operator");
           if (pre.error) return { isError: true, content: [{ type: "text", text: pre.error }], structuredContent: { ok: false, error: pre.error } };
-          const depth = await measureMarkDepth(pre.mark, frame);
+          const depth = await measureMarkDepth(pre.mark, frame, workspaceDir);
           const res = upsertSceneMark(workspaceDir, spec, "operator", { depth });
           if (!res.ok) return { isError: true, content: [{ type: "text", text: res.error }], structuredContent: res };
           savedMarks.push(res.mark);
@@ -6635,7 +7011,7 @@ async function handleToolCall(name, rawArgs) {
         for (const spec of expanded.specs) {
           const pre = normalizeSceneMark(spec, "operator");
           if (pre.error) return { isError: true, content: [{ type: "text", text: pre.error }], structuredContent: { ok: false, error: pre.error } };
-          const depth = await measureMarkDepth(pre.mark, frame);
+          const depth = await measureMarkDepth(pre.mark, frame, workspaceDir);
           const res = upsertSceneMark(workspaceDir, spec, "operator", { depth });
           if (!res.ok) return { isError: true, content: [{ type: "text", text: res.error }], structuredContent: res };
           savedMarks.push(res.mark);

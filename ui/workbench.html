@@ -123,7 +123,7 @@
     justify-content: space-between; align-items: center;
   }
   .popover-sub { font-size: 11px; color: var(--text-secondary); margin-bottom: 10px; }
-  .tier-options { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 10px; }
+  .tier-options { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; margin-bottom: 10px; }
   .tier-opt {
     padding: 6px 6px; border-radius: var(--radius-sm); background: var(--bg-control); border: 1px solid var(--border);
     color: var(--text-secondary); font-family: var(--font-mono); font-size: 11px; font-weight: 600; cursor: pointer;
@@ -132,6 +132,31 @@
   .tier-opt.selected[data-val="L0_OBSERVE"] { border-color: var(--c-l0); color: var(--c-l0); background: var(--c-l0-bg); }
   .tier-opt.selected[data-val="L1_ATOMIC"] { border-color: var(--c-l1); color: var(--c-l1); background: var(--c-l1-bg); }
   .tier-opt.selected[data-val="L2_SKILL"] { border-color: var(--c-l2); color: var(--c-l2); background: var(--c-l2-bg); }
+  .tier-opt.selected[data-val="L3_FROZEN"] { border-color: #a855f7; color: #c084fc; background: rgba(168, 85, 247, 0.14); }
+  .l3-auth-box {
+    display: flex; flex-direction: column; gap: 6px; padding: 9px; border-radius: var(--radius-sm);
+    background: var(--bg-card); border: 1px solid rgba(168, 85, 247, 0.42); margin-bottom: 10px;
+  }
+  .l3-auth-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; font-weight: 600; color: var(--text-primary); }
+  .l3-auth-cmd {
+    display: flex; align-items: center; gap: 6px; padding: 5px 7px; border-radius: 5px;
+    background: var(--bg-control); border: 1px solid var(--border); min-width: 0;
+  }
+  .l3-auth-cmd code {
+    flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-family: var(--font-mono); font-size: 10px; color: var(--text-secondary);
+  }
+  .l3-auth-input {
+    width: 100%; box-sizing: border-box; height: 30px; padding: 0 9px; border-radius: 6px;
+    border: 1px solid var(--border-focus); background: var(--bg-control); color: var(--text-primary);
+    font-family: var(--font-mono); font-size: 13px; letter-spacing: 0.18em; text-align: center;
+  }
+  .l3-auth-note { font-size: 10px; line-height: 1.35; color: var(--text-muted); }
+  .l3-hb-pill {
+    font-size: 9.5px; padding: 1px 5px; border-radius: 999px; border: 1px solid rgba(168, 85, 247, 0.45);
+    background: rgba(168, 85, 247, 0.14); color: #c084fc; white-space: nowrap;
+  }
+  .l3-hb-pill.warn { border-color: rgba(245, 158, 11, 0.65); background: rgba(245, 158, 11, 0.16); color: var(--c-l1); }
   .checklist {
     display: flex; flex-direction: column; gap: 7px; padding: 9px; border-radius: var(--radius-sm);
     background: var(--bg-card); border: 1px solid var(--border-subtle); margin-bottom: 10px;
@@ -1465,6 +1490,7 @@
           <button type="button" class="trust-pill" id="trustPillBtn" data-tier="L0_OBSERVE" aria-haspopup="true" aria-expanded="false">
             <span class="trust-dot"></span>
             <span id="trustPillLabel">L0 · OBSERVE</span>
+            <span class="mono l3-hb-pill" id="l3HbPill" style="display:none" title="Tier 3 30-second dead-man heartbeat countdown (auto-demotes to L0 if missed)">HB 30s</span>
             <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 6.2L8 10.2L12 6.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
           <div class="popover" id="trustPopover" role="dialog" aria-label="Trust tier control">
@@ -1488,6 +1514,7 @@
               <button type="button" class="tier-opt selected" data-val="L0_OBSERVE">L0 · OBSERVE</button>
               <button type="button" class="tier-opt" data-val="L1_ATOMIC">L1 · ATOMIC</button>
               <button type="button" class="tier-opt" data-val="L2_SKILL">L2 · SKILL</button>
+              <button type="button" class="tier-opt" data-val="L3_FROZEN" title="2FA-unlocked bounded autonomy (60m default / 4h max TTL, 30s dead-man heartbeat; 0 PL/SIL)">L3 · AUTO</button>
             </div>
             <div class="checklist" id="promoChecklist" style="display:none">
               <label class="check-row"><input type="checkbox" class="promo-chk" id="chkClear"><span>Physical workspace is clear of people and unplanned obstacles.</span></label>
@@ -1497,11 +1524,24 @@
             <div class="ttl-row" id="ttlRow" style="display:none">
               <span>Lease TTL</span>
               <div class="ttl-pills" id="ttlPills">
-                <button type="button" class="ttl-btn" data-min="5">5m</button>
-                <button type="button" class="ttl-btn selected" data-min="15">15m</button>
-                <button type="button" class="ttl-btn" data-min="30">30m</button>
+                <button type="button" class="ttl-btn" data-min="15">15m</button>
+                <button type="button" class="ttl-btn selected" data-min="30">30m</button>
                 <button type="button" class="ttl-btn" data-min="60">60m</button>
+                <button type="button" class="ttl-btn" data-min="120">2h</button>
+                <button type="button" class="ttl-btn" data-min="240">4h</button>
               </div>
+            </div>
+            <div class="l3-auth-box" id="l3AuthBox" style="display:none">
+              <div class="l3-auth-head">
+                <span>Out-of-Band 2FA Unlock</span>
+                <span class="mono" id="l3AuthModeBadge" style="font-size:10px;color:#c084fc">Terminal Challenge</span>
+              </div>
+              <div class="l3-auth-cmd">
+                <code id="l3ChallengeCmd">node scripts/autonomy-lease-cli.mjs challenge --workspace .</code>
+                <button type="button" class="btn btn-sm" id="btnCopyL3Cmd">Copy</button>
+              </div>
+              <input type="text" class="l3-auth-input" id="l3AuthCodeInput" maxlength="6" inputmode="numeric" autocomplete="one-time-code" placeholder="Enter 6-digit 2FA code" aria-label="Tier 3 out-of-band 6-digit 2FA code">
+              <div class="l3-auth-note">60m default (max 4h) pqc-hybrid-v1 signed lease + 30s dead-man heartbeat. Autonomous host modes (including --dangerously-skip-permissions) remain bounded by signed ROBOT.md, robot-gate :8785, bounded-embodiment, and hard-deny safety hooks (0 PL/SIL; ISO 13850 E-stop required).</div>
             </div>
             <div class="trust-error-box" id="trustErrorBox" role="alert">
               <div class="trust-error-head"><span id="trustErrorTitle">Promotion blocked</span><button type="button" class="trust-error-dismiss" id="btnDismissTrustError" aria-label="Dismiss error">×</button></div>
@@ -1904,11 +1944,13 @@
                 <div class="ws-title-wrap">
                   <span class="ws-title">Watch Space · Bounded Intuition</span>
                   <span class="badge l0" id="wsStatusBadge">IDLE</span>
+                  <span class="badge l0" id="wsAutonomyStageBadge" style="display:none" title="Bounded autonomy state machine stage (0 PL/SIL; zero direct actuation)">STAGE: IDLE</span>
                   <span class="mono" id="wsRevMeta" style="font-size:10.5px;color:var(--text-muted)">rev #0 · L0 Shadow</span>
                 </div>
                 <div class="ws-actions">
                   <button type="button" class="btn btn-sm" id="btnWsToggleEnable" aria-pressed="false" title="Enable or pause Watch Space monitoring (starts in L0 Shadow with 0 torque)">Enable</button>
                   <button type="button" class="btn btn-sm" id="btnWsAutoScan" aria-pressed="false" title="Poll OAK-D Lite / iPhone LiDAR / scene marks every 2 seconds while panel is open">Auto (2s)</button>
+                  <button type="button" class="btn btn-sm" id="btnWsWiggleScan" title="Preview T0-gated 3-pose high-clear wiggle scan to clear arm shadow and refresh 3D mesh (0 torque)">Wiggle Scan</button>
                   <button type="button" class="btn btn-sm btn-accent" id="btnWsScanNow" title="Run one deterministic Watch Space fit and swept-path scan now">Scan Now</button>
                 </div>
               </div>
@@ -3100,6 +3142,11 @@
     trustTier: "L0_OBSERVE",
     trust: { level: "L0_OBSERVE", levelNumber: 0 },
     trustExpiryTs: null,
+    autonomyLease: null,
+    l3LastHbTs: null,
+    l3HbTimeoutS: 30,
+    l3HeartbeatTimer: null,
+    l3CountdownTimer: null,
     estopState: "UNMONITORED", // UNMONITORED | CLOSED | OPEN
     swHold: false,
     inMotion: false,
@@ -4823,8 +4870,10 @@
       "L1_ATOMIC_ASSIST": "L1 · ATOMIC",
       "L2_SKILL": "L2 · SKILL",
       "L2_SUPERVISED": "L2 · SKILL",
-      "L3_FROZEN": "L3 · FROZEN"
+      "L3_FROZEN": "L3 · AUTO",
+      "L3_AUTONOMOUS": "L3 · AUTO"
     }; $("trustPillLabel").textContent = shortMap[state.trustTier] || state.trustTier;
+    renderL3HeartbeatPill();
     const isLive = state.mode === "live_bridge" || Boolean(state.bridge && state.bridge.reachable);
     const liveState = state.swHold ? "sw-hold" : (isLive ? (state.armed ? "live-armed" : "live-disarmed") : "sim");
     const chromeHeader = $("chromeHeader");
@@ -7378,9 +7427,16 @@
     const tLevel = (data.trust && data.trust.level) || data.trustTier || data.trust_tier;
     const tNum = data.trust && typeof data.trust.levelNumber === "number" ? data.trust.levelNumber : undefined;
     if (tLevel) { setTrustLevelState(tLevel, tNum); }
+    if (data.autonomyLease && typeof data.autonomyLease === "object") {
+      state.autonomyLease = data.autonomyLease;
+      if (data.autonomyLease.heartbeatTimeoutS) state.l3HbTimeoutS = Number(data.autonomyLease.heartbeatTimeoutS) || 30;
+      const hbParsed = data.autonomyLease.lastHeartbeatAtUtc ? Date.parse(data.autonomyLease.lastHeartbeatAtUtc) : NaN;
+      if (Number.isFinite(hbParsed)) state.l3LastHbTs = hbParsed;
+    }
     if (data.trust && data.trust.leaseExpiresAt) {
       const ts = Date.parse(data.trust.leaseExpiresAt); state.trustExpiryTs = Number.isFinite(ts) ? ts : null;
     } else if (state.trustTier === "L0_OBSERVE") { state.trustExpiryTs = null; }
+    syncL3HeartbeatLoop();
     if (data.estop && typeof data.estop === "object") {
       if (typeof data.estop.softwareHold === "boolean") { state.swHold = data.estop.softwareHold; if (state.swHold) state.armed = false; }
       const hw = data.estop.hardwareStatus;
@@ -8958,7 +9014,29 @@
     badge.textContent = status.replace(/_/g, " ");
     badge.className = "badge " + (
       status.includes("HOLD") ? "deny" : (status === "WOULD_ACT" || status === "PROPOSE_READY" || status === "AUTONOMOUS_ELIGIBLE" ? "allow" : "l0")
-    ); const srcTag = (ws && ws.lastSource) ? (" · " + String(ws.lastSource).toUpperCase().replace(/_/g, " ")) : "";
+    );
+    const stageBadge = $("wsAutonomyStageBadge");
+    const btnWiggle = $("btnWsWiggleScan");
+    const autoSt = ws && ws.autonomy && typeof ws.autonomy === "object" ? ws.autonomy : null;
+    if (stageBadge) {
+      const stg = String((autoSt && autoSt.stage) || "IDLE");
+      if (stg && stg !== "IDLE") {
+        const retryTxt = autoSt && Number(autoSt.retries) > 0 ? (" · r" + autoSt.retries + "/" + (autoSt.maxRetries || 3)) : "";
+        stageBadge.style.display = "";
+        stageBadge.textContent = "STAGE: " + stg.replace(/_/g, " ") + retryTxt;
+        stageBadge.className = "badge " + (stg === "HOLD_WATCHDOG" ? "deny" : (stg === "RATCHET_MEMORY" ? "allow" : "l0"));
+        stageBadge.title = (autoSt && autoSt.lastReason) || "Bounded autonomy state machine stage (0 PL/SIL)";
+      } else {
+        stageBadge.style.display = "none";
+      }
+    }
+    if (btnWiggle) {
+      const rec = Boolean(ws && ws.wiggleScanRecommended);
+      btnWiggle.classList.toggle("btn-accent", rec);
+      btnWiggle.textContent = rec ? "Wiggle Scan (!)" : "Wiggle Scan";
+      btnWiggle.title = (ws && ws.wiggleScanReason) || "Preview T0-gated 3-pose high-clear wiggle scan to clear arm shadow and refresh 3D mesh (0 torque)";
+    }
+    const srcTag = (ws && ws.lastSource) ? (" · " + String(ws.lastSource).toUpperCase().replace(/_/g, " ")) : "";
     if (revMeta) revMeta.textContent = "rev #" + ((ws && ws.sceneRevision) || 0) + " · " + modeLabel + srcTag;
     if (btnEnable) {
       const en = Boolean(ws && ws.enabled); btnEnable.textContent = en ? "Pause" : "Enable";
@@ -9096,6 +9174,24 @@
     const res = await bridge.callTool("watch_space", withWorkspace({ action: "tick", useLiveCamera: true, cameraSource: camSource }));
     await applyWatchSpaceResult(res);
     if (!silent && res && res.watchSpace) { showToast("Watch Space rev #" + res.watchSpace.sceneRevision + ": " + res.watchSpace.status); }
+  }
+  async function runWatchSpaceWigglePreview() {
+    const res = await bridge.callTool("watch_space", withWorkspace({ action: "wiggle_scan_plan" }));
+    await applyWatchSpaceResult(res);
+    const wp = res && res.wigglePlan;
+    if (!wp || !Array.isArray(wp.steps) || wp.steps.length === 0) {
+      showToast("Wiggle scan plan unavailable (0 PL/SIL)");
+      return;
+    }
+    const prev = await bridge.callTool("app_preview_motion", withWorkspace({ goal: wp.goal || "Active-perception wiggle scan", steps: wp.steps }));
+    if (prev) {
+      const lastTarget = wp.steps[wp.steps.length - 1].target_m;
+      state.preview = normalizePreview(prev, state.tcp.slice(), lastTarget);
+      appendReceipt("WIGGLE_PREVIEW", wp.goal || "Active-perception wiggle scan", state.preview);
+      renderPreviewBanner();
+      renderCanvases();
+      showToast("Previewing " + wp.steps.length + "-pose Wiggle Scan (" + (wp.ok ? "GATE ALLOW" : "GATE DENY") + ", 0 torque)");
+    }
   }
   async function previewWatchSpaceDecision(dec) {
     if (!dec || !Array.isArray(dec.steps) || dec.steps.length === 0) return;
@@ -10066,12 +10162,71 @@
     const isLight = document.documentElement.getAttribute("data-theme") === "light"; $("themeIconSun").style.display = isLight ? "none" : "block";
     $("themeIconMoon").style.display = isLight ? "block" : "none";
   }
+  function renderL3HeartbeatPill() {
+    const hbEl = $("l3HbPill");
+    if (!hbEl) return;
+    const isL3 = getTrustLevelNumber() === 3 && !state.swHold;
+    if (!isL3) { hbEl.style.display = "none"; return; }
+    const timeoutS = Number(state.l3HbTimeoutS) || 30;
+    const lastTs = Number(state.l3LastHbTs) || Date.now();
+    const remainS = Math.max(0, Math.ceil(timeoutS - (Date.now() - lastTs) / 1000));
+    hbEl.style.display = "";
+    hbEl.textContent = "HB " + remainS + "s";
+    hbEl.classList.toggle("warn", remainS <= 10);
+  }
+  function stopL3HeartbeatLoop() {
+    if (state.l3HeartbeatTimer) { clearInterval(state.l3HeartbeatTimer); state.l3HeartbeatTimer = null; }
+    if (state.l3CountdownTimer) { clearInterval(state.l3CountdownTimer); state.l3CountdownTimer = null; }
+  }
+  function syncL3HeartbeatLoop() {
+    const isL3 = getTrustLevelNumber() === 3 && !state.swHold;
+    if (!isL3) { stopL3HeartbeatLoop(); renderL3HeartbeatPill(); return; }
+    if (!state.l3LastHbTs) state.l3LastHbTs = Date.now();
+    if (!state.l3CountdownTimer) {
+      state.l3CountdownTimer = setInterval(() => { renderL3HeartbeatPill(); }, 1000);
+    }
+    if (!state.l3HeartbeatTimer) {
+      state.l3HeartbeatTimer = setInterval(async () => {
+        if (document.visibilityState === "hidden" || getTrustLevelNumber() !== 3 || state.swHold) return;
+        try {
+          const hbRes = await bridge.callTool("app_set_trust_tier", withWorkspace({ heartbeatOnly: true }));
+          if (hbRes && hbRes.ok === true) {
+            state.l3LastHbTs = Date.now();
+            if (hbRes.autonomyLease) state.autonomyLease = hbRes.autonomyLease;
+            renderL3HeartbeatPill();
+          } else if (hbRes && (hbRes.expired || hbRes.demotedToL0)) {
+            stopL3HeartbeatLoop();
+            setTrustLevelState("L0_OBSERVE", 0);
+            state.trustExpiryTs = null;
+            state.armed = false;
+            renderTopBar(); renderBobControls(); renderPreviewBanner();
+            showToast("L3 dead-man heartbeat expired: auto-demoted to L0_OBSERVE");
+          }
+        } catch (_e) { /* keep countdown running; fails closed at 30s */ }
+      }, 15000);
+    }
+    renderL3HeartbeatPill();
+  }
   function updatePromoButtonState() {
-    const needChecks = state.selectedPromoTier !== "L0_OBSERVE"; const checklistEl = $("promoChecklist"); const ttlEl = $("ttlRow");
+    const needChecks = state.selectedPromoTier !== "L0_OBSERVE";
+    const need2fa = state.selectedPromoTier === "L3_FROZEN";
+    const checklistEl = $("promoChecklist"); const ttlEl = $("ttlRow"); const l3Box = $("l3AuthBox");
     if (checklistEl) checklistEl.style.display = needChecks ? "" : "none";
     if (ttlEl) ttlEl.style.display = needChecks ? "" : "none";
+    if (l3Box) {
+      l3Box.style.display = need2fa ? "flex" : "none";
+      const wsDir = (state.workspaceDir || ".").trim() || ".";
+      const cmdEl = $("l3ChallengeCmd");
+      const modeEl = $("l3AuthModeBadge");
+      const twoFa = state.autonomyLease && state.autonomyLease.twoFa;
+      if (cmdEl) cmdEl.textContent = (twoFa && twoFa.challengeCmd) || ('node scripts/autonomy-lease-cli.mjs challenge --workspace "' + wsDir + '"');
+      if (modeEl) modeEl.textContent = (twoFa && twoFa.totpEnrolled) ? "TOTP / Challenge" : "Terminal Challenge";
+    }
     const allChecked = Array.from(document.querySelectorAll(".promo-chk")).every((c) => c.checked);
-    $("btnApplyTier").disabled = needChecks && !allChecked;
+    const codeInp = $("l3AuthCodeInput");
+    const codeClean = codeInp ? String(codeInp.value || "").replace(/[\s-]+/g, "").trim() : "";
+    const has2faCode = !need2fa || /^\d{6}$/.test(codeClean);
+    $("btnApplyTier").disabled = (needChecks && !allChecked) || !has2faCode;
   }
   function wireEvents() {
     const pop = $("trustPopover"); const pill = $("trustPillBtn");
@@ -10577,9 +10732,22 @@
     document.querySelectorAll(".tier-opt").forEach((b) => {
       b.addEventListener("click", () => {
         state.selectedPromoTier = b.getAttribute("data-val");
+        if (state.selectedPromoTier === "L3_FROZEN" && Number(state.selectedTtlMin) < 60) {
+          state.selectedTtlMin = 60;
+          document.querySelectorAll("#ttlPills .ttl-btn").forEach((t) => t.classList.toggle("selected", Number(t.getAttribute("data-min")) === 60));
+        }
         document.querySelectorAll(".tier-opt").forEach((o) => o.classList.toggle("selected", o === b)); updatePromoButtonState();
       });
     }); document.querySelectorAll(".promo-chk").forEach((c) => c.addEventListener("change", updatePromoButtonState));
+    const l3CodeInp = $("l3AuthCodeInput");
+    if (l3CodeInp) { l3CodeInp.addEventListener("input", updatePromoButtonState); }
+    const btnCopyL3Cmd = $("btnCopyL3Cmd");
+    if (btnCopyL3Cmd) {
+      btnCopyL3Cmd.addEventListener("click", () => {
+        const el = $("l3ChallengeCmd");
+        if (el) copyText(el.textContent.trim(), "Tier 3 2FA challenge command");
+      });
+    }
     document.querySelectorAll(".ttl-btn").forEach((b) => {
       b.addEventListener("click", () => {
         state.selectedTtlMin = Number(b.getAttribute("data-min"));
@@ -10588,36 +10756,46 @@
     });
     $("btnRevokeL0").addEventListener("click", async () => {
       await bridge.callTool("app_set_trust_tier", withWorkspace({ level: "L0_OBSERVE", reason: "Operator revoked to L0_OBSERVE" }));
+      stopL3HeartbeatLoop();
       clearTrustError(); setTrustLevelState("L0_OBSERVE", 0); state.trustExpiryTs = null; closeTrustPopover();
       renderTopBar(); renderPreviewBanner(); showToast("Trust tier revoked to L0_OBSERVE");
     });
     $("btnApplyTier").addEventListener("click", async () => {
       const serverLevel = state.selectedPromoTier === "L2_SKILL" ? "L2_SUPERVISED" : state.selectedPromoTier; const applyBtn = $("btnApplyTier");
       const prevBtnText = applyBtn ? applyBtn.textContent : "Apply Tier";
+      const codeInp = $("l3AuthCodeInput");
+      const rawCode = codeInp ? String(codeInp.value || "").replace(/[\s-]+/g, "").trim() : "";
       if (applyBtn) { applyBtn.disabled = true; applyBtn.textContent = "Applying..."; }
       try {
-        const res = await bridge.callTool("app_set_trust_tier", withWorkspace({
+        const payload = Object.assign({
           level: serverLevel,
           humanConfirmed: true,
           workspaceClear: true,
           estopVerified: true,
           leaseMinutes: state.selectedTtlMin,
-          reason: "Operator verified 3-point checklist in Workbench"
-        }));
+          reason: serverLevel === "L3_FROZEN"
+            ? "Operator verified checklist + out-of-band 2FA for L3 bounded autonomy"
+            : "Operator verified 3-point checklist in Workbench"
+        }, serverLevel === "L3_FROZEN" ? { authCode: rawCode, heartbeatTimeoutS: 30 } : {});
+        const res = await bridge.callTool("app_set_trust_tier", withWorkspace(payload));
+        if (codeInp) codeInp.value = "";
         if (res && (res.workspaceDir || res.gateReceiptStages || res.bridge)) { hydrateFromStructured(res, { skipTcp: true }); }
         const failed = !res || res.ok === false || res.isError === true || (res.trustChange && res.trustChange.ok === false);
         if (failed) {
           const errMsg = (res && res.trustChange && res.trustChange.error) || (res && (res.error || res.reason))
-            || "Check 4-stage gate latch and live bridge prerequisites";
+            || "Check 4-stage gate latch, 2FA code, and live bridge prerequisites";
           const extraInfo = res && res.trustChange && res.trustChange.bridgeResponse ? JSON.stringify(res.trustChange.bridgeResponse).slice(0, 450)
             : "";
           showTrustError("Promotion to " + state.selectedPromoTier + " blocked", errMsg, extraInfo);
           showErrorToast("Promotion blocked", errMsg, extraInfo); renderTrustLatch(); return;
         }
         clearTrustError(); setTrustLevelState(state.selectedPromoTier);
-        state.trustExpiryTs = state.trustTier === "L0_OBSERVE" ? null : (Date.now() + state.selectedTtlMin * 60000); closeTrustPopover();
+        state.trustExpiryTs = state.trustTier === "L0_OBSERVE" ? null : (Date.now() + state.selectedTtlMin * 60000);
+        if (serverLevel === "L3_FROZEN") state.l3LastHbTs = Date.now();
+        syncL3HeartbeatLoop();
+        closeTrustPopover();
         renderTopBar(); renderBobControls(); renderPreviewBanner();
-        showToast("Trust tier set to " + state.trustTier + (state.trustExpiryTs ? " (" + state.selectedTtlMin + "m lease)" : ""));
+        showToast("Trust tier set to " + (state.trustTier === "L3_FROZEN" ? "L3_AUTONOMOUS" : state.trustTier) + (state.trustExpiryTs ? " (" + state.selectedTtlMin + "m lease" + (serverLevel === "L3_FROZEN" ? ", 30s HB" : "") + ")" : ""));
         bridge.updateModelContext({ event: "trust_tier_changed", trustTier: state.trustTier, ttlMinutes: state.selectedTtlMin });
       } catch (err) {
         const errMsg = String(err && err.message ? err.message : err); showTrustError("Promotion error", errMsg, "");
@@ -11231,6 +11409,8 @@
     }
     const btnWsScanNow = $("btnWsScanNow");
     if (btnWsScanNow) { btnWsScanNow.addEventListener("click", async () => { await runWatchSpaceScanNow(false); }); }
+    const btnWsWiggleScan = $("btnWsWiggleScan");
+    if (btnWsWiggleScan) { btnWsWiggleScan.addEventListener("click", async () => { await runWatchSpaceWigglePreview(); }); }
     const btnWsAutoScan = $("btnWsAutoScan");
     if (btnWsAutoScan) {
       btnWsAutoScan.addEventListener("click", () => {

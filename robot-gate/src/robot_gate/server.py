@@ -3642,10 +3642,12 @@ class RobotGateRuntime:
                         "resistance_detected": bool(jcr.get("resistance_detected", False)),
                     }
                 )
+            cur_joint_map = {str(row["name"]): float(row["position_deg"]) for row in joints_view}
             return {
                 "embodiment": rid,
                 "active_pose": self.simulated_arm_pose,
                 "joints": joints_view,
+                "physical_bench_pose": self._bob_physical_bench_pose(cur_joint_map),
                 "contact_resistance": contact_resistance,
                 "named_poses": {
                     k: {
@@ -3690,6 +3692,35 @@ class RobotGateRuntime:
             - BOB_KIN_L3_M * math.sin(t123)
         )
         return (round(r * math.cos(pan), 4), round(r * math.sin(pan), 4), round(z, 4))
+
+    @staticmethod
+    def _bob_physical_bench_pose(joints_deg: dict[str, float]) -> dict[str, float]:
+        """Calibrated physical SO-ARM101 bench-frame pose (0 PL/SIL read-only telemetry).
+
+        Empirically calibrated on Bob: shoulder_lift=0 points vertical up (+Z),
+        elbow_flex=0 is 90 deg forward from upper arm, positive pan moves left (+left_mm),
+        and vertical_pitch_deg=180 points dead-vertical downward.
+        """
+        pan_rad = math.radians(float(joints_deg.get("shoulder_pan", 0.0)))
+        lift = float(joints_deg.get("shoulder_lift", 0.0))
+        elbow = float(joints_deg.get("elbow_flex", 0.0))
+        wrist = float(joints_deg.get("wrist_flex", 0.0))
+        t1 = math.radians(lift)
+        t2 = math.radians(lift + 90.0 + elbow)
+        t3 = math.radians(lift + 90.0 + elbow + wrist)
+        l1_mm = BOB_KIN_L1_M * 1000.0
+        l2_mm = BOB_KIN_L2_M * 1000.0
+        l3_mm = 90.0
+        d1_mm = BOB_KIN_D1_M * 1000.0
+        radial_mm = l1_mm * math.sin(t1) + l2_mm * math.sin(t2) + l3_mm * math.sin(t3)
+        height_rel_mm = d1_mm + l1_mm * math.cos(t1) + l2_mm * math.cos(t2) + l3_mm * math.cos(t3)
+        return {
+            "forward_mm": round(radial_mm * math.cos(pan_rad), 2),
+            "left_mm": round(radial_mm * math.sin(pan_rad), 2),
+            "height_rel_mm": round(height_rel_mm, 2),
+            "radial_mm": round(radial_mm, 2),
+            "vertical_pitch_deg": round(lift + 90.0 + elbow + wrist, 2),
+        }
 
     @staticmethod
     def _bob_ik_joints_deg(xyz_m: tuple[float, float, float]) -> dict[str, float]:

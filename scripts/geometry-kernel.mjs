@@ -58,9 +58,9 @@ export const TRUST_TIERS = Object.freeze({
     description: "Human approves bounded multi-step sequences with active heartbeat.",
   }),
   L3_FROZEN: Object.freeze({
-    level: "L3_FROZEN", levelNumber: 3, label: "L3 Frozen Skills (100% Within Signed Limits)",
+    level: "L3_FROZEN", levelNumber: 3, label: "L3 Autonomous (2FA Leased Within Signed Limits)",
     motionAllowed: true, speedScale: 1.0, forceScale: 1.0, requiredCleanRuns: 5,
-    description: "Only hash-pinned frozen YAML skills execute; auto-demotes on any drift or widening.",
+    description: "2FA-unlocked bounded autonomy (60m default / 4h max TTL, 30s heartbeat); auto-demotes to L0 on any fault or drift.",
   }),
 });
 
@@ -68,7 +68,7 @@ const TRUST_LEVEL_ALIASES = Object.freeze({
   "0": "L0_OBSERVE", l0: "L0_OBSERVE", l0_observe: "L0_OBSERVE",
   "1": "L1_ATOMIC", l1: "L1_ATOMIC", l1_atomic: "L1_ATOMIC", l1_atomic_assist: "L1_ATOMIC",
   "2": "L2_SUPERVISED", l2: "L2_SUPERVISED", l2_supervised: "L2_SUPERVISED", l2_skill: "L2_SUPERVISED",
-  "3": "L3_FROZEN", l3: "L3_FROZEN", l3_frozen: "L3_FROZEN",
+  "3": "L3_FROZEN", l3: "L3_FROZEN", l3_frozen: "L3_FROZEN", l3_auto: "L3_FROZEN", l3_autonomous: "L3_FROZEN", l3_autonomous_frozen: "L3_FROZEN",
 });
 
 export function normalizeTrustLevel(input) {
@@ -740,6 +740,209 @@ export function solveArmIK3D(presetId = "so-arm101", targetM = null, opts = {}) 
     gripperPct: armLinks3D.gripperPct, jointLimitsDeg: armLinks3D.jointLimitsDeg, jointHeadroom: armLinks3D.jointHeadroom,
     allWithinSafeLimits: armLinks3D.allWithinSafeLimits, minJointHeadroomDeg: armLinks3D.minJointHeadroomDeg, armLinks3D,
   };
+}
+
+/**
+ * Calibrated physical bench-frame FK for SO-ARM101 (and generic arm presets).
+ * Empirically verified on Bob: shoulder_lift=0 is vertical up (+Z), elbow_flex=0 is 90 deg
+ * forward from upper arm, positive pan rotates left (+leftMm), and verticalPitchDeg=180 is
+ * dead-vertical downward. Preserves signed ROBOT.md DH FK separately via computeArmLinks3D.
+ * 0 PL/SIL software kinematics helper; never widens signed Envelope 0.2 bounds.
+ */
+export function computePhysicalBenchPose(presetId = "so-arm101", jointsInput = null, opts = {}) {
+  const kin = getPresetKinematics(presetId);
+  const { jointsDeg, gripperPct } = extractCanonicalArmJoints(jointsInput, kin, opts?.gripperPct);
+  const L1 = kin.L1 * 1000;
+  const L2 = kin.L2 * 1000;
+  const L3 = (kin.presetId === "so-arm101" ? 0.090 : kin.L3) * 1000;
+  const D1 = kin.d1 * 1000;
+  const panRad = (jointsDeg.shoulder_pan * Math.PI) / 180;
+  const t1 = (jointsDeg.shoulder_lift * Math.PI) / 180;
+  const t2 = ((jointsDeg.shoulder_lift + 90 + jointsDeg.elbow_flex) * Math.PI) / 180;
+  const t3 = ((jointsDeg.shoulder_lift + 90 + jointsDeg.elbow_flex + jointsDeg.wrist_flex) * Math.PI) / 180;
+  const radialMm = L1 * Math.sin(t1) + L2 * Math.sin(t2) + L3 * Math.sin(t3);
+  const heightRelMm = D1 + L1 * Math.cos(t1) + L2 * Math.cos(t2) + L3 * Math.cos(t3);
+  const forwardMm = radialMm * Math.cos(panRad);
+  const leftMm = radialMm * Math.sin(panRad);
+  const verticalPitchDeg = jointsDeg.shoulder_lift + 90 + jointsDeg.elbow_flex + jointsDeg.wrist_flex;
+  const gateLinks = computeArmLinks3D(kin.presetId, jointsDeg, { gripperPct });
+  return {
+    presetId: kin.presetId,
+    forwardMm: r2(forwardMm),
+    leftMm: r2(leftMm),
+    heightRelMm: r2(heightRelMm),
+    radialMm: r2(radialMm),
+    verticalPitchDeg: r2(verticalPitchDeg),
+    jointsDeg,
+    gripperPct,
+    gateTcpM: gateLinks.tcp_m,
+    allWithinSafeLimits: gateLinks.allWithinSafeLimits,
+  };
+}
+
+/**
+ * Solve a bounded physical bench-frame relative move [dForwardMm, dLeftMm, dUpMm] from
+ * currentJointsInput while staying strictly inside preset safe joint stops (0 PL/SIL).
+ */
+export function solvePhysicalBenchDelta(
+  presetId = "so-arm101",
+  currentJointsInput = null,
+  { dForwardMm = 0, dLeftMm = 0, dUpMm = 0, targetVerticalPitchDeg = null, gripperPct = null } = {},
+) {
+  const kin = getPresetKinematics(presetId);
+  const resolvedGripper = gripperPct !== null && gripperPct !== undefined && Number.isFinite(Number(gripperPct))
+    ? Number(gripperPct)
+    : undefined;
+  const before = computePhysicalBenchPose(kin.presetId, currentJointsInput, { gripperPct: resolvedGripper });
+  const lim = kin.jointLimitsDeg;
+  const tgtFwd = before.forwardMm + Number(dForwardMm || 0);
+  const tgtLeft = before.leftMm + Number(dLeftMm || 0);
+  const tgtZ = before.heightRelMm + Number(dUpMm || 0);
+  const panRad = Math.atan2(tgtLeft, Math.max(20, tgtFwd));
+  const panDeg = clampFinite((panRad * 180) / Math.PI, lim.shoulder_pan.min, lim.shoulder_pan.max, before.jointsDeg.shoulder_pan);
+  const tgtRadial = Math.hypot(tgtFwd, tgtLeft);
+  const pitchGoal =
+    targetVerticalPitchDeg !== null && targetVerticalPitchDeg !== undefined && Number.isFinite(Number(targetVerticalPitchDeg))
+      ? Number(targetVerticalPitchDeg)
+      : before.verticalPitchDeg;
+
+  const L1 = kin.L1 * 1000;
+  const L2 = kin.L2 * 1000;
+  const L3 = (kin.presetId === "so-arm101" ? 0.090 : kin.L3) * 1000;
+  const D1 = kin.d1 * 1000;
+
+  let best = null;
+  for (let pOff = 0; pOff <= 24; pOff += 2) {
+    const cands = pOff === 0 ? [pitchGoal] : [pitchGoal - pOff, pitchGoal + pOff];
+    for (const pitchDeg of cands) {
+      const pRad = (pitchDeg * Math.PI) / 180;
+      const rw = tgtRadial - L3 * Math.sin(pRad);
+      const zw = tgtZ - D1 - L3 * Math.cos(pRad);
+      const d2 = rw * rw + zw * zw;
+      if (d2 < 1e-4) continue;
+      // Physical elbow angle: t2 = t1 + 90 + e => angle between L1 and L2 is (90 + e)
+      const cosA = (d2 - L1 * L1 - L2 * L2) / (2 * L1 * L2);
+      if (cosA < -1.001 || cosA > 1.001) continue;
+      const a = Math.acos(Math.max(-1, Math.min(1, cosA)));
+      for (const s of [1, -1]) {
+        const ang12 = s * a;
+        const eDeg = (ang12 * 180) / Math.PI - 90;
+        const t1 = Math.atan2(rw, zw) - Math.atan2(L2 * Math.sin(ang12), L1 + L2 * Math.cos(ang12));
+        const lDeg = (t1 * 180) / Math.PI;
+        const wDeg = pitchDeg - lDeg - 90 - eDeg;
+        if (lDeg < lim.shoulder_lift.min || lDeg > lim.shoulder_lift.max) continue;
+        if (eDeg < lim.elbow_flex.min || eDeg > lim.elbow_flex.max) continue;
+        if (wDeg < lim.wrist_flex.min || wDeg > lim.wrist_flex.max) continue;
+        const j = {
+          shoulder_pan: r2(panDeg),
+          shoulder_lift: r2(lDeg),
+          elbow_flex: r2(eDeg),
+          wrist_flex: r2(wDeg),
+          wrist_roll: before.jointsDeg.wrist_roll,
+        };
+        const after = computePhysicalBenchPose(kin.presetId, j, { gripperPct: before.gripperPct });
+        const errMm = Math.hypot(after.forwardMm - tgtFwd, after.leftMm - tgtLeft, after.heightRelMm - tgtZ);
+        const jump = Math.abs(lDeg - before.jointsDeg.shoulder_lift) + Math.abs(eDeg - before.jointsDeg.elbow_flex) + 0.5 * Math.abs(wDeg - before.jointsDeg.wrist_flex);
+        const score = errMm * 10 + Math.abs(pitchDeg - pitchGoal) * 0.6 + jump * 0.08;
+        if (!best || score < best.score) best = { score, errMm, after };
+      }
+    }
+    if (best && best.errMm <= 1.0) break;
+  }
+
+  if (!best) {
+    return {
+      ok: false,
+      error: `No safe physical bench IK solution within joint stops for delta [${dForwardMm}, ${dLeftMm}, ${dUpMm}] mm`,
+      beforePose: before,
+      afterPose: before,
+      jointsDeg: before.jointsDeg,
+      gateTcpM: before.gateTcpM,
+      residualMm: null,
+    };
+  }
+  return {
+    ok: true,
+    jointsDeg: best.after.jointsDeg,
+    beforePose: before,
+    afterPose: best.after,
+    gateTcpM: best.after.gateTcpM,
+    residualMm: r2(best.errMm),
+    allWithinSafeLimits: best.after.allWithinSafeLimits,
+  };
+}
+
+/**
+ * Build a 3-step box-safe high-arch trajectory (Lift clear -> Glide high -> Drop vertical)
+ * so horizontal transits never sweep cardboard boxes or rims (0 PL/SIL).
+ */
+export function buildHighArchBenchSteps({
+  presetId = "so-arm101",
+  startJointsDeg,
+  targetJointsDeg,
+  archLiftDeg = 34,
+  gripperPct = 90,
+  velocityMps = 0.06,
+  approachVelocityMps = 0.05,
+  labelPrefix = "High-arch",
+} = {}) {
+  const kin = getPresetKinematics(presetId);
+  const s = extractCanonicalArmJoints(startJointsDeg, kin, gripperPct).jointsDeg;
+  const t = extractCanonicalArmJoints(targetJointsDeg, kin, gripperPct).jointsDeg;
+  const safeLift = clampFinite(
+    Math.min(archLiftDeg, s.shoulder_lift - 14, t.shoulder_lift - 14),
+    kin.jointLimitsDeg.shoulder_lift.min,
+    kin.jointLimitsDeg.shoulder_lift.max,
+    30,
+  );
+  const wp1 = { ...s, shoulder_lift: r2(safeLift) };
+  const wp2 = { ...t, shoulder_lift: r2(safeLift) };
+  const mk = (label, joints, vel) => ({
+    label,
+    joints_deg: joints,
+    target_m: computeArmLinks3D(kin.presetId, joints, { gripperPct }).tcp_m,
+    gripper_pct: gripperPct,
+    ...(gripperPct >= 70 ? { gripper_open: true } : gripperPct <= 20 ? { gripper_close: true } : {}),
+    velocity_mps: vel,
+  });
+  return [
+    mk(`${labelPrefix}: lift straight up clear`, wp1, velocityMps),
+    mk(`${labelPrefix}: glide high over obstacles`, wp2, velocityMps),
+    mk(`${labelPrefix}: descend vertically to target`, t, approachVelocityMps),
+  ];
+}
+
+/**
+ * Build a gated 3-pose active-perception "wiggle" scan trajectory (high clear fold +
+ * left/right parallax pan sweep) to clear OAK-D/LiDAR arm occlusion shadows (0 PL/SIL).
+ */
+export function buildActiveWiggleScanSteps({
+  presetId = "so-arm101",
+  panSweepDeg = [-14, 0, 14],
+  liftDeg = 12,
+  elbowDeg = 48,
+  wristDeg = 20,
+  gripperPct = 90,
+  velocityMps = 0.07,
+} = {}) {
+  const kin = getPresetKinematics(presetId);
+  const lim = kin.jointLimitsDeg;
+  const clampedLift = clampFinite(liftDeg, lim.shoulder_lift.min, lim.shoulder_lift.max, 12);
+  const clampedElbow = clampFinite(elbowDeg, lim.elbow_flex.min, lim.elbow_flex.max, 48);
+  const clampedWrist = clampFinite(wristDeg, lim.wrist_flex.min, lim.wrist_flex.max, 20);
+  const pans = (Array.isArray(panSweepDeg) && panSweepDeg.length ? panSweepDeg : [-14, 0, 14]).slice(0, 5);
+  return pans.map((rawPan, idx) => {
+    const pan = r2(clampFinite(rawPan, lim.shoulder_pan.min, lim.shoulder_pan.max, 0));
+    const joints = { shoulder_pan: pan, shoulder_lift: r2(clampedLift), elbow_flex: r2(clampedElbow), wrist_flex: r2(clampedWrist), wrist_roll: 0 };
+    return {
+      label: `Wiggle scan ${idx + 1}/${pans.length} (pan ${pan >= 0 ? "+" : ""}${pan} deg clear)`,
+      joints_deg: joints,
+      target_m: computeArmLinks3D(kin.presetId, joints, { gripperPct }).tcp_m,
+      gripper_open: true,
+      gripper_pct: gripperPct,
+      velocity_mps: velocityMps,
+    };
+  });
 }
 
 export function computeAnalyticalJoints(presetId, tcp_m, existingJoints = null) {

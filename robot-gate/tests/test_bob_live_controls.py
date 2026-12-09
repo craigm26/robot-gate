@@ -1178,3 +1178,42 @@ def test_contact_resistance_and_gripper_object_heuristics(tmp_path: Path, monkey
     assert cr_off["resistance_detected"] is False
     assert cr_off["gripper_object_detected"] is False
     assert "0 PL/SIL" in cr_off["safety_notice"]
+
+
+def test_bob_physical_bench_pose_telemetry(tmp_path: Path, monkeypatch) -> None:
+    """Verify calibrated read-only physical_bench_pose FK parity and /v1/bob/status exposure (0 PL/SIL)."""
+    monkeypatch.setenv("BOB_CAMERA_DISABLED", "1")
+    grasp = {
+        "shoulder_pan": -11.3,
+        "shoulder_lift": 60.1,
+        "elbow_flex": 20.0,
+        "wrist_flex": 5.3,
+        "wrist_roll": 0.0,
+    }
+    lifted = {**grasp, "shoulder_lift": 36.4}
+    drop = {
+        "shoulder_pan": 6.7,
+        "shoulder_lift": 54.4,
+        "elbow_flex": 26.0,
+        "wrist_flex": -5.7,
+        "wrist_roll": 0.0,
+    }
+
+    p_grasp = RobotGateRuntime._bob_physical_bench_pose(grasp)
+    p_lift = RobotGateRuntime._bob_physical_bench_pose(lifted)
+    p_drop = RobotGateRuntime._bob_physical_bench_pose(drop)
+
+    assert p_lift["height_rel_mm"] > p_grasp["height_rel_mm"] + 35.0
+    assert p_grasp["left_mm"] < 0.0
+    assert p_drop["left_mm"] > 0.0
+    assert abs(p_grasp["vertical_pitch_deg"] - 175.4) < 0.2
+
+    cfg = _make_bob_workspace(tmp_path)
+    app = create_app(tmp_path, cfg)
+    client = TestClient(app)
+    status = client.get("/v1/bob/status").json()
+    pbp = status.get("physical_bench_pose")
+    assert isinstance(pbp, dict)
+    for key in ("forward_mm", "left_mm", "height_rel_mm", "radial_mm", "vertical_pitch_deg"):
+        assert isinstance(pbp[key], (int, float))
+

@@ -7,25 +7,34 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { verifyAutonomyLease } from "./autonomy-lease.mjs";
+import { normalizeTrustLevel } from "./geometry-kernel.mjs";
+
 const ALWAYS_FORCE_ASK = new Set(["execute_verified_motion", "robot_execute_plan"]);
 const CONDITIONAL_FORCE_ASK = new Set(["app_set_trust_tier", "app_bob_move_pose", "app_command_gripper", "app_arm_hardware"]);
 const FORCE_ASK_TOOLS = new Set([...ALWAYS_FORCE_ASK, ...CONDITIONAL_FORCE_ASK]);
-const CLAUDE_DIRECT_TOOLS = new Set(["Bash", "Write", "Edit", "MultiEdit"]);
+const CLAUDE_DIRECT_TOOLS = new Set(["Bash", "Write", "Edit", "MultiEdit", "Read"]);
 const SHELL_TOOLS = new Set(["run_command", "bash", "execute_command", "Bash"]);
+const FILE_READ_TOOLS = new Set(["Read", "read_file", "view_file", "view_file_outline", "view_code_item"]);
 const FILE_EDIT_TOOLS = new Set(["Write", "Edit", "MultiEdit", "write_file", "edit_file"]);
 const PROTECTED_MANIFESTS = new Set(["robot.md", "envelope.json", "foreseen_changes.yaml", "hardware_safety_boundary.json"]);
+const PROTECTED_2FA_SECRETS = new Set(["autonomy_challenge.json", "autonomy_totp.key"]);
 
 const TIER_MAP = {
   "0": "L0_OBSERVE", l0: "L0_OBSERVE", l0_observe: "L0_OBSERVE",
   "1": "L1_ATOMIC", l1: "L1_ATOMIC", l1_atomic: "L1_ATOMIC", l1_atomic_assist: "L1_ATOMIC",
   "2": "L2_SUPERVISED", l2: "L2_SUPERVISED", l2_supervised: "L2_SUPERVISED", l2_skill: "L2_SUPERVISED",
-  "3": "L3_FROZEN", l3: "L3_FROZEN", l3_frozen: "L3_FROZEN",
+  "3": "L3_FROZEN", l3: "L3_FROZEN", l3_frozen: "L3_FROZEN", l3_auto: "L3_FROZEN", l3_autonomous: "L3_FROZEN", l3_autonomous_frozen: "L3_FROZEN",
 };
 
 const SHELL_DENY_RULES = [
   {
     re: /(?:^|[\s"'=])(--(?:skip|no|disable|bypass)-(?:safety|gate|preflight|envelope|verify(?:-signature)?)|--unsafe-direct|--ignore-envelope|--force-actuate)\b|\b(?:ROBOT_GATE_BYPASS|GRAFT_SKIP_SAFETY|SKIP_SAFETY_GATE)\s*=\s*(?:1|true|yes)\b/i,
     reason: "Paused: command attempts to bypass pre-flight safety checks. Use propose_motion or robot-gate with safety checks enabled.",
+  },
+  {
+    re: /\bautonomy_(?:challenge\.json|totp\.key)\b|\bautonomy-lease-cli\.mjs\b[^\n;|&]*\b(?:challenge|enroll-totp)\b/i,
+    reason: "Paused: Tier 3 2FA challenge and TOTP secret operations are strictly out-of-band operator actions and cannot be executed or inspected by the LLM agent (0 PL/SIL).",
   },
   {
     re: /\b(?:ros2\s+topic\s+pub|rostopic\s+pub)\b[^\n;|&]*(?:\/joint_trajectory\b|\/cmd_vel\b|\/follow_joint_trajectory\b|\/arm_controller\b|\/gripper[^\s]*\/(?:command|cmd)|\/(?:position|velocity|effort)_controller\b|\/servo_node\/delta)/i,
@@ -105,13 +114,13 @@ function normalizeTargetTier(raw) {
   return TIER_MAP[String(raw).trim().toLowerCase()] || null;
 }
 
-function extractEditedFilePaths(args) {
+function extractReferencedFilePaths(args) {
   const found = [];
   if (!args || typeof args !== "object") return found;
   const pushIfStr = (v) => {
     if (typeof v === "string" && v.trim()) found.push(v.trim());
   };
-  for (const k of ["file_path", "filePath", "path", "Path", "target_file", "TargetFile"]) pushIfStr(args[k]);
+  for (const k of ["file_path", "filePath", "path", "Path", "target_file", "TargetFile", "AbsolutePath"]) pushIfStr(args[k]);
   if (Array.isArray(args.edits)) {
     for (const e of args.edits) if (e && typeof e === "object") pushIfStr(e.file_path || e.filePath || e.path);
   }
@@ -121,8 +130,18 @@ function extractEditedFilePaths(args) {
   return found;
 }
 
+function checkProtected2faSecretAccess(args) {
+  for (const rawPath of extractReferencedFilePaths(args)) {
+    const base = path.posix.basename(rawPath.replace(/\\/g, "/")).toLowerCase();
+    if (PROTECTED_2FA_SECRETS.has(base)) {
+      return `Paused: ${base} is an out-of-band operator 2FA credential and cannot be read or modified by the agent (0 PL/SIL).`;
+    }
+  }
+  return null;
+}
+
 function checkProtectedManifestEdit(args) {
-  for (const rawPath of extractEditedFilePaths(args)) {
+  for (const rawPath of extractReferencedFilePaths(args)) {
     const base = path.posix.basename(rawPath.replace(/\\/g, "/"));
     if (PROTECTED_MANIFESTS.has(base.toLowerCase())) {
       return `Confirm direct edit to ${base} (${rawPath}). Direct edits invalidate its signature (ML-DSA-65 + Ed25519) and lock out motion until re-signed via open_workbench(tab="bounds") or robot-gate sign (0 PL/SIL; physical ISO 13850 E-stop required).`;
@@ -142,11 +161,74 @@ function extractMcpTargetTool(toolName, args) {
   return { matched: null, nestedArgs: null };
 }
 
+function readJsonQuiet(filePath) {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function resolveMotionWorkspaceDir(nestedArgs, payload) {
+  const a = nestedArgs && typeof nestedArgs === "object" ? nestedArgs : {};
+  const candidates = [
+    a.workspaceDir,
+    a.workspace_dir,
+    payload?.cwd,
+    payload?.workspaceDir,
+    payload?.workspacePath,
+    Array.isArray(payload?.workspacePaths) ? payload.workspacePaths[0] : null,
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim()) {
+      const abs = path.resolve(c.trim());
+      if (fs.existsSync(path.join(abs, ".robot-gate"))) return abs;
+    }
+  }
+  return null;
+}
+
+/**
+ * Evaluate Tier 3 (L3_AUTONOMOUS / L3_FROZEN) signed lease gating for execute_verified_motion.
+ * - Not in Tier 3 -> returns null (caller falls through to normal force_ask).
+ * - In Tier 3 with valid pqc-hybrid-v1 lease, <= 30s heartbeat, clean watchdogs & matching pre-verified planHash -> allow.
+ * - In Tier 3 with expired/revoked/stale/tampered lease or unverified planHash -> HARD deny (blocks even under --dangerously-skip-permissions).
+ */
+function evaluateTier3LeaseForMotion(matchedTool, nestedArgs, payload) {
+  if (!ALWAYS_FORCE_ASK.has(matchedTool)) return null;
+  const wsDir = resolveMotionWorkspaceDir(nestedArgs, payload);
+  if (!wsDir) return null;
+
+  const ladder = readJsonQuiet(path.join(wsDir, ".robot-gate", "trust_ladder.json"));
+  const level = normalizeTrustLevel(ladder?.level);
+  if (level !== "L3_FROZEN") return null;
+
+  const a = nestedArgs && typeof nestedArgs === "object" ? nestedArgs : {};
+  const planHash = String(a.planHash || a.plan_hash || a.plan_id || a.planId || "").trim();
+  const check = verifyAutonomyLease(wsDir, {
+    requireTrustTier3: true,
+    checkWatchdogs: true,
+    pendingPlanHash: planHash || "__missing_plan_hash__",
+  });
+
+  if (check.valid) {
+    return {
+      decision: "allow",
+      reason: `Allowed under active 2FA-signed L3 autonomy lease ${check.leaseId} (${Math.ceil(check.remainingSeconds / 60)}m left, HB ${check.heartbeatRemainingSeconds}s remaining; bounded by signed ROBOT.md + Envelope 0.2; 0 PL/SIL; hardwired ISO 13850 E-stop required).`,
+    };
+  }
+  return {
+    decision: "deny",
+    reason: `Blocked Tier 3 motion (${check.code}): ${check.reason} Refresh heartbeat or re-unlock Tier 3 with out-of-band 2FA in Workbench (0 PL/SIL; hardwired ISO 13850 E-stop required).`,
+  };
+}
+
 function shouldForceAsk(matchedTool, nestedArgs) {
   if (!matchedTool) return false;
   if (ALWAYS_FORCE_ASK.has(matchedTool)) return true;
   const a = nestedArgs && typeof nestedArgs === "object" ? nestedArgs : {};
   if (matchedTool === "app_set_trust_tier") {
+    if (a.heartbeatOnly === true || a.revokeLease === true) return false;
     const tier = normalizeTargetTier(a.level ?? a.tier ?? a.target_tier ?? a.targetTier ?? a.trust_tier ?? a.targetLevel);
     return tier !== "L0_OBSERVE";
   }
@@ -215,9 +297,18 @@ function main() {
   const toolName = String(toolCall.name || payload.tool_name || payload.toolName || "").trim();
   const args = toolCall.args || toolCall.arguments || toolCall.input || payload.tool_input || payload.toolInput || {};
 
+  if (FILE_READ_TOOLS.has(toolName) || FILE_EDIT_TOOLS.has(toolName)) {
+    const secretDeny = checkProtected2faSecretAccess(args);
+    if (secretDeny) return emitDecision(claudeMode, "deny", secretDeny);
+  }
+
   const { matched, nestedArgs } = extractMcpTargetTool(toolName, args);
-  if (matched && shouldForceAsk(matched, nestedArgs)) {
-    return emitDecision(claudeMode, "force_ask", formatForceAskReason(matched, nestedArgs));
+  if (matched) {
+    const l3Decision = evaluateTier3LeaseForMotion(matched, nestedArgs, payload);
+    if (l3Decision) return emitDecision(claudeMode, l3Decision.decision, l3Decision.reason);
+    if (shouldForceAsk(matched, nestedArgs)) {
+      return emitDecision(claudeMode, "force_ask", formatForceAskReason(matched, nestedArgs));
+    }
   }
   if (FILE_EDIT_TOOLS.has(toolName)) {
     const editAsk = checkProtectedManifestEdit(args);
