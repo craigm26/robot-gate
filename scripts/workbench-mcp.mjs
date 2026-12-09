@@ -135,10 +135,23 @@ import {
   verifyCellMemory,
 } from "./cell-memory.mjs";
 
+import {
+  buildCellProfileSummary,
+  clearDefaultProfileCell,
+  discoverLocalRealCells,
+  hasCellCharterOnDisk as hasProfileCellCharterOnDisk,
+  isEphemeralTestPath,
+  isIsolatedDataDir,
+  readCellProfile,
+  recordCellActivity,
+  resolveInitialCellWorkspace,
+  setDefaultProfileCell,
+} from "./cell-profile.mjs";
+
 const execFileAsync = promisify(execFile);
 
 const SERVER_NAME = "graft-robotics-workbench";
-const SERVER_VERSION = "0.6.2";
+const SERVER_VERSION = "0.6.3";
 const MCP_APP_MIME = "text/html;profile=mcp-app";
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.resolve(SCRIPT_DIR, "../ui");
@@ -148,6 +161,16 @@ function resolveDefaultDataBaseDir() {
   try {
     const agyDataDir = path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "graft-robotics");
     if (fs.existsSync(agyDataDir)) return agyDataDir;
+  } catch {
+    // ignore
+  }
+  try {
+    const xdg = process.env.XDG_CONFIG_HOME
+      ? path.resolve(process.env.XDG_CONFIG_HOME)
+      : path.join(os.homedir(), ".config");
+    const sharedDir = path.join(xdg, "graft-robotics");
+    fs.mkdirSync(sharedDir, { recursive: true, mode: 0o700 });
+    return sharedDir;
   } catch {
     // ignore
   }
@@ -1044,30 +1067,47 @@ async function launchAntigravitySshWindow(rawTarget) {
 /* -------------------------------------------------------------------------- */
 
 function getActiveWorkspaceDir() {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(ACTIVE_WORKSPACE_FILE, "utf8"));
-    if (parsed && typeof parsed.workspaceDir === "string" && parsed.workspaceDir.trim()) return path.resolve(parsed.workspaceDir);
-  } catch {
-    // fallback below
-  }
-  return path.resolve(process.env.GRAFT_WORKSPACE_DIR || process.cwd());
+  return resolveInitialCellWorkspace({
+    activeWorkspaceFile: ACTIVE_WORKSPACE_FILE,
+    cwd: process.cwd(),
+  }).workspaceDir;
 }
 
-function setActiveWorkspaceDir(workspaceDir) {
+function setActiveWorkspaceDir(workspaceDir, { cellName = null, preset = null, connected = false, setAsDefault = false } = {}) {
   if (!workspaceDir || typeof workspaceDir !== "string") return getActiveWorkspaceDir();
   const abs = path.resolve(workspaceDir);
-  try {
-    fs.mkdirSync(STATE_DIR, { recursive: true });
-    fs.writeFileSync(ACTIVE_WORKSPACE_FILE, JSON.stringify({ workspaceDir: abs, updatedAt: new Date().toISOString() }, null, 2) + "\n", { mode: 0o600 });
-  } catch {
-    // non-fatal
+  const isolated = isIsolatedDataDir();
+  const allowPersistActive = isolated || !isEphemeralTestPath(abs);
+  if (allowPersistActive) {
+    try {
+      fs.mkdirSync(STATE_DIR, { recursive: true });
+      fs.writeFileSync(ACTIVE_WORKSPACE_FILE, JSON.stringify({ workspaceDir: abs, updatedAt: new Date().toISOString() }, null, 2) + "\n", { mode: 0o600 });
+    } catch {
+      // non-fatal
+    }
+  }
+  if (hasProfileCellCharterOnDisk(abs)) {
+    recordCellActivity(abs, { cellName, preset, connected, setAsDefault });
   }
   return abs;
 }
 
-function resolveWorkspaceDir(args) {
+function resolveWorkspaceContext(args) {
   const raw = args?.workspaceDir || args?.workspace_dir || (args?.filePath ? path.dirname(path.resolve(args.filePath)) : null);
-  return raw && typeof raw === "string" && raw.trim() ? setActiveWorkspaceDir(raw.trim()) : getActiveWorkspaceDir();
+  const explicitDir = raw && typeof raw === "string" && raw.trim() ? raw.trim() : null;
+  const ctx = resolveInitialCellWorkspace({
+    explicitDir,
+    activeWorkspaceFile: ACTIVE_WORKSPACE_FILE,
+    cwd: process.cwd(),
+  });
+  if (explicitDir) {
+    setActiveWorkspaceDir(ctx.workspaceDir);
+  }
+  return ctx;
+}
+
+function resolveWorkspaceDir(args) {
+  return resolveWorkspaceContext(args).workspaceDir;
 }
 
 function pushRuntimeReceipt(workspaceDir, receipt) {
@@ -1743,10 +1783,13 @@ function isTempTestDir(dirPath) {
   }
 }
 
-function canAutoBindToLiveCell(effectiveDir, baseState, liveCellDir, allowAutoBind, { forceOnLiveCheck = false } = {}) {
-  if (!liveCellDir || path.resolve(liveCellDir) === path.resolve(effectiveDir) || baseState?.initialized) return false;
-  if (hasCellCharterOnDisk(effectiveDir) || fs.existsSync(path.join(effectiveDir, "gate.yaml"))) return false;
-  if (isTempTestDir(effectiveDir) && !forceOnLiveCheck) return false;
+function canAutoBindToLiveCell(effectiveDir, baseState, liveCellDir, allowAutoBind, { forceOnLiveCheck = false, hasExplicitWorkspace = false } = {}) {
+  if (!liveCellDir || path.resolve(liveCellDir) === path.resolve(effectiveDir)) return false;
+  if (hasExplicitWorkspace && !forceOnLiveCheck) {
+    if (baseState?.initialized || hasCellCharterOnDisk(effectiveDir) || fs.existsSync(path.join(effectiveDir, "gate.yaml"))) return false;
+    if (isTempTestDir(effectiveDir)) return false;
+  }
+  if (isIsolatedDataDir() && isTempTestDir(effectiveDir) && !forceOnLiveCheck) return false;
   return Boolean(allowAutoBind || forceOnLiveCheck);
 }
 
@@ -1760,7 +1803,19 @@ function resolveLiveCellDir(probeResult) {
   const liveEmb = typeof probeResult.activeEmbodiment === "string" ? probeResult.activeEmbodiment.trim().toLowerCase() : "";
   if (!liveEmb) return null;
 
-  const candidates = [process.env.GRAFT_LIVE_CELL_DIR, path.join(os.homedir(), "bob"), path.join(os.homedir(), "robot"), path.join(os.homedir(), "cell")];
+  const profile = readCellProfile();
+  const discovered = discoverLocalRealCells().map((c) => c.workspaceDir);
+  const candidates = [
+    process.env.GRAFT_LIVE_CELL_DIR,
+    profile.defaultCellDir,
+    profile.lastConnectedCellDir,
+    profile.lastOpenedCellDir,
+    ...profile.recentCells.map((c) => c.workspaceDir),
+    ...discovered,
+    path.join(os.homedir(), "bob"),
+    path.join(os.homedir(), "robot"),
+    path.join(os.homedir(), "cell"),
+  ];
   const seen = new Set();
   for (const cand of candidates) {
     if (!cand) continue;
@@ -2106,7 +2161,7 @@ function buildNextBridgePatch(baseState, probeResult, liveCellDir, overheadHealt
 function enrichCellState(
   workspaceDir,
   baseState,
-  { probeResult = null, liveServos = null, localDev = null, overheadHealth = null, lidarHealth = null, liveCellDir = undefined, autoBoundLiveCell = false } = {},
+  { probeResult = null, liveServos = null, localDev = null, overheadHealth = null, lidarHealth = null, liveCellDir = undefined, autoBoundLiveCell = false, resolvedFrom = null } = {},
 ) {
   const runtime = readRuntimeState(workspaceDir, STATE_DIR);
   const bridgeReachable = probeResult ? Boolean(probeResult.bridgeReachable) : Boolean(runtime.bridge?.reachable ?? baseState.hardware?.bridgeReachable);
@@ -2339,14 +2394,22 @@ function enrichCellState(
     joints,
     robotVisual: getRobotVisual(baseState.preset),
     integratorCatalog: buildIntegratorSummary(workspaceDir),
+    cellProfile: buildCellProfileSummary(workspaceDir, {
+      resolvedFrom: autoBoundLiveCell ? "live_bridge" : resolvedFrom,
+      liveCellDir: resolvedLiveCellDir,
+    }),
   };
 }
 
-async function loadEnrichedCellState(workspaceDir, { probeLive = false, readServos = false, allowAutoBind = false } = {}) {
+async function loadEnrichedCellState(
+  workspaceDir,
+  { probeLive = false, readServos = false, allowAutoBind = false, resolvedFrom = null, hasExplicitWorkspace = false } = {},
+) {
   let effectiveDir = workspaceDir;
+  let effectiveResolvedFrom = resolvedFrom;
   let baseState = loadCellState(effectiveDir, STATE_DIR);
   const localDev = scanLocalDevDevices();
-  if (!probeLive) return enrichCellState(effectiveDir, baseState, { localDev });
+  if (!probeLive) return enrichCellState(effectiveDir, baseState, { localDev, resolvedFrom: effectiveResolvedFrom });
 
   let bridge = createBridgeForState(effectiveDir, baseState);
   const [probeResult, overheadHealth, lidarHealth] = await Promise.all([
@@ -2357,14 +2420,28 @@ async function loadEnrichedCellState(workspaceDir, { probeLive = false, readServ
   const liveCellDir = resolveLiveCellDir(probeResult);
 
   let autoBoundLiveCell = false;
-  if (canAutoBindToLiveCell(effectiveDir, baseState, liveCellDir, allowAutoBind)) {
-    effectiveDir = setActiveWorkspaceDir(liveCellDir);
+  if (canAutoBindToLiveCell(effectiveDir, baseState, liveCellDir, allowAutoBind, { hasExplicitWorkspace })) {
+    effectiveDir = setActiveWorkspaceDir(liveCellDir, { connected: true });
     baseState = loadCellState(effectiveDir, STATE_DIR);
     bridge = createBridgeForState(effectiveDir, baseState);
     autoBoundLiveCell = true;
+    effectiveResolvedFrom = "live_bridge";
   }
 
   const bridgeMatchesEffectiveDir = !liveCellDir || path.resolve(liveCellDir) === path.resolve(effectiveDir);
+  if (probeResult.bridgeReachable && bridgeMatchesEffectiveDir && hasCellCharterOnDisk(effectiveDir)) {
+    recordCellActivity(effectiveDir, {
+      cellName: baseState.cellName,
+      preset: baseState.preset,
+      connected: true,
+    });
+  } else if (hasCellCharterOnDisk(effectiveDir)) {
+    recordCellActivity(effectiveDir, {
+      cellName: baseState.cellName,
+      preset: baseState.preset,
+      connected: false,
+    });
+  }
   const liveServos = probeResult.bridgeReachable && bridgeMatchesEffectiveDir && readServos ? await bridge.readLiveServos() : null;
 
   const rt = readRuntimeState(effectiveDir, STATE_DIR);
@@ -2406,6 +2483,7 @@ async function loadEnrichedCellState(workspaceDir, { probeLive = false, readServ
     lidarHealth,
     liveCellDir,
     autoBoundLiveCell,
+    resolvedFrom: effectiveResolvedFrom,
   });
 }
 
@@ -2448,8 +2526,9 @@ function formatStateSummary(state, { compact = false } = {}) {
   const srvBrief = formatServoBrief(state.servoTelemetry);
 
   if (compact) {
+    const srcTag = state.cellProfile?.resolvedLabel ? ` · ${state.cellProfile.resolvedLabel}` : "";
     return [
-      `Cell: ${state.cellName} (${state.preset}, ${state.initialized ? "signed" : "demo"}) · ${modeLabel}`,
+      `Cell: ${state.cellName} (${state.preset}, ${state.initialized ? "signed" : "demo"}${srcTag}) · ${modeLabel}`,
       `Trust: ${formatTrustBrief(state.trust)} · ${holdSummary}`,
       `TCP: [${tcp}] · Keep-outs: ${koNames} · Servos: ${srvBrief} · iPhone: ${ipBrief}`,
       SHORT_SAFETY_NOTE,
@@ -3010,8 +3089,17 @@ const TOOL_DEFINITIONS = [
   /* --- 21 App-Only Tools (_meta.ui.visibility: ["app"]) --- */
   {
     name: "app_get_state",
-    description: "App-only: retrieve current CellState (with optional demo preset switch).",
-    inputSchema: { type: "object", properties: { workspaceDir: { type: "string" }, preset: { type: "string" } }, additionalProperties: true },
+    description: "App-only: retrieve current CellState (with optional demo preset switch, cell switch, or cross-client default profile cell pin).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceDir: { type: "string" },
+        preset: { type: "string" },
+        setDefaultCell: { type: "boolean" },
+        clearDefaultCell: { type: "boolean" },
+      },
+      additionalProperties: true,
+    },
     _meta: APP_ONLY_META,
   },
   {
@@ -4463,7 +4551,12 @@ function writeScaffoldedCellAndReset(workspaceDir, args) {
       // non-fatal
     }
   }
-  return { presetId, result, state: enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR)) };
+  setActiveWorkspaceDir(result.workspaceDir, {
+    cellName: result.cellName,
+    preset: presetId,
+    setAsDefault: Boolean(args.setAsDefault ?? args.set_as_default),
+  });
+  return { presetId, result, state: enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR), { resolvedFrom: "explicit" }) };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -4548,14 +4641,21 @@ async function handleToolCall(name, rawArgs) {
     (typeof args.workspace_dir === "string" && args.workspace_dir.trim()) ||
     (typeof args.filePath === "string" && args.filePath.trim()),
   );
-  const workspaceDir = resolveWorkspaceDir(args);
+  const wsCtx = resolveWorkspaceContext(args);
+  const workspaceDir = wsCtx.workspaceDir;
 
   switch (name) {
     /* -------------------- Model-Callable Tools -------------------- */
     case "open_workbench": {
       const tab = normalizeTabName(args.tab);
       const openTrust = typeof args.openTrust === "string" && args.openTrust.trim() ? args.openTrust.trim() : null;
-      const state = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: true, allowAutoBind: true });
+      const state = await loadEnrichedCellState(workspaceDir, {
+        probeLive: true,
+        readServos: true,
+        allowAutoBind: !hasExplicitWorkspace,
+        hasExplicitWorkspace,
+        resolvedFrom: wsCtx.resolvedFrom,
+      });
       return {
         content: [{ type: "text", text: `Opened Graft Robotics Workbench (tab: ${tab}).\n${formatStateSummary(state, { compact: true })}` }],
         structuredContent: {
@@ -4573,7 +4673,13 @@ async function handleToolCall(name, rawArgs) {
     }
 
     case "open_charter_viewer": {
-      const state = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: true, allowAutoBind: true });
+      const state = await loadEnrichedCellState(workspaceDir, {
+        probeLive: true,
+        readServos: true,
+        allowAutoBind: !hasExplicitWorkspace,
+        hasExplicitWorkspace,
+        resolvedFrom: wsCtx.resolvedFrom,
+      });
       return {
         content: [{ type: "text", text: `Opened ROBOT.md Charter v1.1 viewer.\n${formatStateSummary(state, { compact: true })}` }],
         structuredContent: {
@@ -4589,7 +4695,13 @@ async function handleToolCall(name, rawArgs) {
 
     case "get_cell_status": {
       const [state, driverScan] = await Promise.all([
-        loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: true, allowAutoBind: !hasExplicitWorkspace }),
+        loadEnrichedCellState(workspaceDir, {
+          probeLive: true,
+          readServos: true,
+          allowAutoBind: !hasExplicitWorkspace,
+          hasExplicitWorkspace,
+          resolvedFrom: wsCtx.resolvedFrom,
+        }),
         probeLocalDriverMatches(),
       ]);
       const driverSummary = driverScan.recommendedDrivers.length
@@ -4651,6 +4763,13 @@ async function handleToolCall(name, rawArgs) {
 
     /* -------------------- App-Only Tools -------------------- */
     case "app_get_state": {
+      if (Boolean(args.clearDefaultCell)) {
+        clearDefaultProfileCell();
+      }
+      if (Boolean(args.setDefaultCell) && hasProfileCellCharterOnDisk(workspaceDir)) {
+        const cur = loadCellState(workspaceDir, STATE_DIR);
+        setDefaultProfileCell(workspaceDir, { cellName: cur.cellName, preset: cur.preset });
+      }
       if (args.preset) {
         const cur = loadCellState(workspaceDir, STATE_DIR);
         if (!cur.initialized) {
@@ -4669,7 +4788,13 @@ async function handleToolCall(name, rawArgs) {
         }
       }
       const [state, driverScan] = await Promise.all([
-        loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: true, allowAutoBind: !args.preset }),
+        loadEnrichedCellState(workspaceDir, {
+          probeLive: true,
+          readServos: true,
+          allowAutoBind: !hasExplicitWorkspace && !args.preset && !args.setDefaultCell && !args.clearDefaultCell,
+          hasExplicitWorkspace,
+          resolvedFrom: args.setDefaultCell ? "profile_default" : wsCtx.resolvedFrom,
+        }),
         probeLocalDriverMatches(),
       ]);
       return {
@@ -4722,8 +4847,8 @@ async function handleToolCall(name, rawArgs) {
 
       const liveCellDir = resolveLiveCellDir(bridgeProbe);
       let autoBoundLiveCell = false;
-      if (canAutoBindToLiveCell(effectiveDir, stateBefore, liveCellDir, true, { forceOnLiveCheck: runLiveCheckFlag })) {
-        effectiveDir = setActiveWorkspaceDir(liveCellDir);
+      if (canAutoBindToLiveCell(effectiveDir, stateBefore, liveCellDir, !hasExplicitWorkspace, { forceOnLiveCheck: runLiveCheckFlag, hasExplicitWorkspace })) {
+        effectiveDir = setActiveWorkspaceDir(liveCellDir, { connected: true });
         stateBefore = loadCellState(effectiveDir, STATE_DIR);
         bridge = createBridgeForState(effectiveDir, stateBefore);
         autoBoundLiveCell = true;
@@ -4744,6 +4869,13 @@ async function handleToolCall(name, rawArgs) {
         const probedArmed = resolveBridgeArmed(bridgeProbe, stateBefore.estop?.softwareHold);
         if (probedArmed !== undefined) patch.armed = probedArmed;
         if (Number.isFinite(Number(bridgeProbe.bobStatus?.gripper_pct))) patch.gripperPct = clampPct(bridgeProbe.bobStatus.gripper_pct, rt.gripperPct ?? 50);
+        if (bridgeMatchesEffectiveDir && hasCellCharterOnDisk(effectiveDir)) {
+          recordCellActivity(effectiveDir, {
+            cellName: stateBefore.cellName,
+            preset: stateBefore.preset,
+            connected: true,
+          });
+        }
       }
       patchRuntimeState(effectiveDir, STATE_DIR, patch);
 

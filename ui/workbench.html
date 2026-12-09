@@ -61,13 +61,38 @@
   .main-nav { order: 2; }
   .topbar-right { order: 3; }
   .brand-logo { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; flex-shrink: 0; }
+  .cell-title-wrap { position: relative; min-width: 0; }
   .cell-title {
-    display: inline-flex; align-items: baseline; gap: 5px; min-width: 0; white-space: nowrap; overflow: hidden;
-    text-overflow: ellipsis;
+    display: inline-flex; align-items: center; gap: 5px; min-width: 0; white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; height: 26px; padding: 0 7px; border-radius: var(--radius-sm);
+    border: 1px solid transparent; background: transparent; cursor: pointer; color: inherit;
+    transition: background 120ms ease, border-color 120ms ease;
+  }
+  .cell-title:hover, .cell-title[aria-expanded="true"] {
+    background: var(--bg-elevated); border-color: var(--border);
   }
   .cell-name { font-size: 12px; font-weight: 600; color: var(--text-primary); letter-spacing: -0.01em; }
   .cell-sep { color: var(--text-muted); font-size: 11px; }
   .cell-preset { color: var(--text-muted); font-size: 11px; font-weight: 400; }
+  .cell-src-tag {
+    font-family: var(--font-mono); font-size: 9.5px; font-weight: 600; padding: 1px 5px;
+    border-radius: 999px; border: 1px solid var(--border); color: var(--text-secondary);
+    background: var(--bg-elevated); letter-spacing: 0.02em;
+  }
+  .cell-src-tag[data-src="live_bridge"] { color: var(--c-allow); border-color: var(--c-allow); }
+  .cell-src-tag[data-src="profile_default"] { color: var(--accent); border-color: var(--accent); }
+  .cell-src-tag[data-src="last_connected"] { color: var(--c-l0); border-color: var(--c-l0-bd); }
+  .cell-profile-list { display: flex; flex-direction: column; gap: 5px; max-height: 210px; overflow-y: auto; margin: 8px 0; }
+  .cell-profile-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%;
+    text-align: left; padding: 7px 8px; border-radius: var(--radius-sm);
+    border: 1px solid var(--border); background: var(--bg-elevated); color: var(--text-primary);
+    cursor: pointer; font-size: 11px;
+  }
+  .cell-profile-item:hover { border-color: var(--accent); }
+  .cell-profile-item.active { border-color: var(--accent); box-shadow: inset 2px 0 0 var(--accent); }
+  .cell-profile-meta { font-family: var(--font-mono); font-size: 9.5px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 195px; }
+  .cell-profile-badges { display: inline-flex; gap: 4px; flex-shrink: 0; }
   .trust-wrap { position: relative; flex-shrink: 0; }
   .trust-pill {
     display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 9px; border-radius: var(--radius-sm);
@@ -1418,10 +1443,23 @@
 <circle cx="107" cy="34" r="2.2" fill="#14B8A6"/>
 </svg>
         </span>
-        <div class="cell-title">
-          <span class="cell-name mono" id="cellNameBadge">bench-cell-01</span>
-          <span class="cell-sep" aria-hidden="true">·</span>
-          <span class="cell-preset mono" id="cellPresetBadge">demo-arm</span>
+        <div class="cell-title-wrap" id="cellProfileWrap">
+          <button type="button" class="cell-title" id="cellProfileBtn" aria-haspopup="true" aria-expanded="false" title="Switch active robot cell or pin your cross-client profile default (shared by Antigravity and Claude)">
+            <span class="cell-name mono" id="cellNameBadge">bench-cell-01</span>
+            <span class="cell-sep" aria-hidden="true">·</span>
+            <span class="cell-preset mono" id="cellPresetBadge">demo-arm</span>
+            <span class="cell-src-tag" id="cellSrcTag" data-src="new_user_demo">DEMO</span>
+            <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 6.2L8 10.2L12 6.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <div class="popover" id="cellProfilePopover" role="dialog" aria-label="Active cell and profile default" style="left:0;right:auto;min-width:296px">
+            <div class="popover-title"><span>Active Cell &amp; Profile Default</span><span class="mono" style="font-size:10px;color:var(--text-secondary)" id="cellProfileResolvedLabel">Startup</span></div>
+            <div class="popover-sub" id="cellProfilePathLabel">Shared across Antigravity and Claude. Live connected cells resume first, then your pinned default or last connected cell.</div>
+            <div class="cell-profile-list" id="cellProfileList"></div>
+            <div class="popover-actions">
+              <button type="button" class="btn btn-sm" id="btnUnpinDefaultCell" style="display:none">Unpin Default</button>
+              <button type="button" class="btn btn-sm btn-accent" id="btnPinDefaultCell">Pin as Default Cell</button>
+            </div>
+          </div>
         </div>
                 <div class="trust-wrap" id="trustWrap">
           <button type="button" class="trust-pill" id="trustPillBtn" data-tier="L0_OBSERVE" aria-haspopup="true" aria-expanded="false">
@@ -4724,8 +4762,60 @@
 
   /* ==================== UI RENDERERS ==================== */
   let syncBenchLivePopover = null;
+  function renderCellProfilePopover() {
+    const cp = state.cellProfile;
+    const tag = $("cellSrcTag");
+    if (tag) {
+      const src = cp?.resolvedFrom || (state.initialized ? "explicit" : "new_user_demo");
+      const shortTags = {
+        live_bridge: "LIVE",
+        profile_default: "DEFAULT",
+        last_connected: "LAST",
+        last_opened: "RECENT",
+        discovered_local: "LOCAL",
+        cwd_cell: "CELL",
+        explicit: state.initialized ? "CELL" : "DEMO",
+        new_user_demo: "DEMO"
+      };
+      tag.setAttribute("data-src", src);
+      tag.textContent = cp?.isDefaultProfileCell && src !== "live_bridge" ? "DEFAULT" : (shortTags[src] || "CELL");
+    }
+    const resEl = $("cellProfileResolvedLabel");
+    if (resEl) resEl.textContent = cp?.resolvedLabel || (state.initialized ? "Signed cell" : "New user demo");
+    const pathEl = $("cellProfilePathLabel");
+    if (pathEl) pathEl.textContent = state.workspaceDir ? ("Workspace: " + state.workspaceDir) : "No signed cell yet; scaffold one to save as your default.";
+    const pinBtn = $("btnPinDefaultCell");
+    const unpinBtn = $("btnUnpinDefaultCell");
+    if (pinBtn) {
+      pinBtn.disabled = !state.initialized || Boolean(cp?.isDefaultProfileCell);
+      pinBtn.textContent = cp?.isDefaultProfileCell ? "Pinned as Default" : "Pin as Default Cell";
+    }
+    if (unpinBtn) {
+      unpinBtn.style.display = cp?.defaultCellDir ? "" : "none";
+    }
+    const listEl = $("cellProfileList");
+    if (!listEl) return;
+    const known = Array.isArray(cp?.knownCells) ? cp.knownCells : [];
+    if (!known.length) {
+      listEl.innerHTML = '<div style="font-size:11px;color:var(--text-muted);padding:6px 2px">No signed cells saved yet. Scaffold a cell to stop opening in demo-arm.</div>';
+      return;
+    }
+    listEl.innerHTML = known.map((c) => {
+      const badges = [
+        c.isLiveConnected ? '<span class="cell-src-tag" data-src="live_bridge">LIVE</span>' : "",
+        c.isDefault ? '<span class="cell-src-tag" data-src="profile_default">DEFAULT</span>' : "",
+        !c.isLiveConnected && !c.isDefault && c.isLastConnected ? '<span class="cell-src-tag" data-src="last_connected">LAST</span>' : ""
+      ].filter(Boolean).join("");
+      return '<button type="button" class="cell-profile-item' + (c.isActive ? ' active' : '') + '" data-switch-cell="' + escapeHtml(c.workspaceDir) + '">' +
+        '<div style="min-width:0"><div style="font-weight:600">' + escapeHtml(c.cellName || c.preset || "cell") + ' <span style="font-weight:400;color:var(--text-muted)">(' + escapeHtml(c.preset || "arm") + ')</span></div>' +
+        '<div class="cell-profile-meta">' + escapeHtml(c.workspaceDir) + '</div></div>' +
+        '<div class="cell-profile-badges">' + badges + '</div></button>';
+    }).join("");
+  }
+
   function renderTopBar() {
     $("cellNameBadge").textContent = state.cellName; $("cellPresetBadge").textContent = state.presetId;
+    renderCellProfilePopover();
     const pill = $("trustPillBtn"); pill.setAttribute("data-tier", state.trustTier);
     const shortMap = {
       "L0_OBSERVE": "L0 · OBSERVE",
@@ -7416,6 +7506,9 @@
     if (data.integratorCatalog && typeof data.integratorCatalog === "object") {
       state.integratorCatalog = data.integratorCatalog;
     }
+    if (data.cellProfile && typeof data.cellProfile === "object") {
+      state.cellProfile = data.cellProfile;
+    }
     if (data.memoryState && typeof data.memoryState === "object") {
       applyMemoryStatePayload(data.memoryState, true);
     }
@@ -9982,8 +10075,68 @@
   }
   function wireEvents() {
     const pop = $("trustPopover"); const pill = $("trustPillBtn");
+    const cellPop = $("cellProfilePopover"); const cellBtn = $("cellProfileBtn");
+    function closeCellProfilePopover() {
+      if (cellPop) cellPop.classList.remove("open");
+      if (cellBtn) cellBtn.setAttribute("aria-expanded", "false");
+    }
+    if (cellBtn && cellPop) {
+      cellBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const opening = !cellPop.classList.contains("open");
+        closeTrustPopover(); closeBenchLivePopover();
+        if (opening) {
+          renderCellProfilePopover();
+          cellPop.classList.add("open");
+          cellBtn.setAttribute("aria-expanded", "true");
+        } else {
+          closeCellProfilePopover();
+        }
+      });
+      cellPop.addEventListener("click", (e) => e.stopPropagation());
+      document.addEventListener("click", () => closeCellProfilePopover());
+    }
+    const cellProfileList = $("cellProfileList");
+    if (cellProfileList) {
+      cellProfileList.addEventListener("click", async (e) => {
+        const btn = e.target.closest("[data-switch-cell]");
+        if (!btn) return;
+        const targetDir = btn.getAttribute("data-switch-cell");
+        if (!targetDir) return;
+        closeCellProfilePopover();
+        try {
+          const res = await bridge.callTool("app_get_state", { workspaceDir: targetDir });
+          if (res) { applyState(res); showToast("Switched cell to " + (res.cellName || targetDir)); }
+        } catch (err) {
+          showToast("Cell switch failed: " + String(err?.message || err));
+        }
+      });
+    }
+    const btnPinDefaultCell = $("btnPinDefaultCell");
+    if (btnPinDefaultCell) {
+      btnPinDefaultCell.addEventListener("click", async () => {
+        if (!state.workspaceDir) return;
+        try {
+          const res = await bridge.callTool("app_get_state", { workspaceDir: state.workspaceDir, setDefaultCell: true });
+          if (res) { applyState(res); showToast("Pinned " + (res.cellName || "cell") + " as default profile cell"); }
+        } catch (err) {
+          showToast("Failed to pin default cell: " + String(err?.message || err));
+        }
+      });
+    }
+    const btnUnpinDefaultCell = $("btnUnpinDefaultCell");
+    if (btnUnpinDefaultCell) {
+      btnUnpinDefaultCell.addEventListener("click", async () => {
+        try {
+          const res = await bridge.callTool("app_get_state", { workspaceDir: state.workspaceDir || undefined, clearDefaultCell: true });
+          if (res) { applyState(res); showToast("Cleared pinned default cell"); }
+        } catch (err) {
+          showToast("Failed to clear default cell: " + String(err?.message || err));
+        }
+      });
+    }
     function openTrustPopover(preselectTier) {
-      closeBenchLivePopover(); pop.classList.add("open");
+      closeBenchLivePopover(); closeCellProfilePopover(); pop.classList.add("open");
       pill.setAttribute("aria-expanded", "true"); const fallbackTier = state.trustTier === "L2_SUPERVISED" ? "L2_SKILL" : state.trustTier;
       state.selectedPromoTier = preselectTier || fallbackTier;
       document.querySelectorAll(".tier-opt").forEach((b) => b.classList.toggle("selected", b.getAttribute("data-val") === state.selectedPromoTier));
