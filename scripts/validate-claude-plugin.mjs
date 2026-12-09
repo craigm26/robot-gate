@@ -248,7 +248,7 @@ async function main() {
     /* ==================== 1. MANIFESTS & STATIC CONFIG ==================== */
     console.log("1. Claude Code Plugin Manifests & Configuration");
 
-    await check("manifests", ".claude-plugin/plugin.json valid JSON, name graft-robotics, version 0.6.3, paths exist", () => {
+    await check("manifests", ".claude-plugin/plugin.json valid JSON, name graft-robotics, version 0.6.4, paths exist", () => {
       const pPath = path.join(PLUGIN_ROOT, ".claude-plugin/plugin.json");
       assert(fs.existsSync(pPath), "Missing .claude-plugin/plugin.json");
       const raw = fs.readFileSync(pPath, "utf8");
@@ -257,7 +257,7 @@ async function main() {
 
       assert.equal(manifest.name, "graft-robotics", `Expected name 'graft-robotics', got '${manifest.name}'`);
       assert(/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(manifest.name), `name must be kebab-case: '${manifest.name}'`);
-      assert.equal(manifest.version, "0.6.3", `Expected version '0.6.3', got '${manifest.version}'`);
+      assert.equal(manifest.version, "0.6.4", `Expected version '0.6.4', got '${manifest.version}'`);
 
       const pathFields = ["mcpServers", "hooks", "skills", "agents", "commands"];
       const verifiedPaths = [];

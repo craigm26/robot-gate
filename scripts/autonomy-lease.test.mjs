@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import readline from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -15,10 +16,12 @@ import {
   PENDING_PROPOSAL_REL,
   createLocalChallenge,
   enrollTotp,
+  enrollTotpWithQrSvg,
   generateTotpCode,
   get2faStatus,
   heartbeatAutonomyLease,
   mintAutonomyLease,
+  readAutonomyLeaseSummary,
   revokeAutonomyLease,
   verify2faCode,
   verifyAutonomyLease,
@@ -26,6 +29,7 @@ import {
   verifyTotp,
 } from "./autonomy-lease.mjs";
 import { scaffoldCell, setTrustTierOnDisk } from "./cell-scaffolder.mjs";
+import { generateQrMatrix, renderQrSvg } from "./qr-svg.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SAFETY_GATE_PATH = path.join(__dirname, "safety-gate.mjs");
@@ -285,7 +289,235 @@ test("safety-gate.mjs enforces hard DENY on 2FA secrets, stale L3 leases & shell
     const cliSt = spawnSync(process.execPath, [LEASE_CLI_PATH, "status", "--workspace", wsDir, "--json"], { encoding: "utf8" });
     assert.equal(cliSt.status, 0, cliSt.stderr);
     assert(!cliSt.stdout.includes(parsedCh.code), "status output must never leak plaintext challenge code");
+
+    // 9. Enrolling offline TOTP via app_set_trust_tier requires operator confirmation (force_ask)
+    const enrollAsk = runSafetyGate({
+      toolCall: {
+        name: "mcp_graft-robotics_app_set_trust_tier",
+        args: { workspaceDir: wsDir, enrollTotp: true },
+      },
+    });
+    assert.equal(enrollAsk.decision, "force_ask");
   } finally {
     fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test("qr-svg.mjs: generateQrMatrix & renderQrSvg produce valid ISO/IEC 18004 square matrices and CSP-safe inline SVG for otpauth URIs", () => {
+  const uris = [
+    "otpauth://totp/Graft-Robotics:bob?secret=JBSWY3DPEHPK3PXP&issuer=Graft-Robotics",
+    "otpauth://totp/Graft-Robotics:bob-bench-01?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=Graft-Robotics&algorithm=SHA1&digits=6&period=30",
+    `otpauth://totp/Graft-Robotics:${"line-a-cell-04-".repeat(4)}?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=Graft-Robotics&algorithm=SHA1&digits=6&period=30`,
+  ];
+
+  for (const uri of uris) {
+    const qr = generateQrMatrix(uri);
+    assert(qr.version >= 1 && qr.version <= 10, `Expected version 1-10, got ${qr.version}`);
+    assert.equal(qr.ecLevel, "M");
+    assert(qr.mask >= 0 && qr.mask <= 7, `Expected mask 0-7, got ${qr.mask}`);
+    assert.equal(qr.size, 17 + 4 * qr.version);
+    assert.equal(qr.modules.length, qr.size);
+    for (const row of qr.modules) {
+      assert.equal(row.length, qr.size);
+      for (const cell of row) assert(cell === 0 || cell === 1);
+    }
+
+    // Verify all 3 standard 7x7 finder patterns (top-left, top-right, bottom-left)
+    const finderOrigins = [
+      [0, 0],
+      [0, qr.size - 7],
+      [qr.size - 7, 0],
+    ];
+    for (const [r0, c0] of finderOrigins) {
+      for (let dr = 0; dr < 7; dr += 1) {
+        for (let dc = 0; dc < 7; dc += 1) {
+          const expected =
+            dr === 0 || dr === 6 || dc === 0 || dc === 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4) ? 1 : 0;
+          assert.equal(
+            qr.modules[r0 + dr][c0 + dc],
+            expected,
+            `Finder pattern mismatch at (${r0 + dr},${c0 + dc}) for v${qr.version}`,
+          );
+        }
+      }
+    }
+
+    // Verify fixed dark module & timing alternation
+    assert.equal(qr.modules[qr.size - 8][8], 1, "Fixed dark module must be dark");
+    for (let i = 8; i < qr.size - 8; i += 1) {
+      const expected = i % 2 === 0 ? 1 : 0;
+      assert.equal(qr.modules[6][i], expected, `Horizontal timing mismatch at col ${i}`);
+      assert.equal(qr.modules[i][6], expected, `Vertical timing mismatch at row ${i}`);
+    }
+
+    const svg = renderQrSvg(uri);
+    assert(svg.startsWith("<svg ") && svg.endsWith("</svg>"), "Expected clean inline <svg>...</svg>");
+    assert(svg.includes("<rect ") && svg.includes("<path d=\"M"), "Expected background <rect> and module <path>");
+    assert(!/https?:\/\//i.test(svg), "Inline QR <svg> must contain zero http(s) URLs");
+    const expectedDim = (qr.size + 8) * 4;
+    assert(svg.includes(`viewBox="0 0 ${expectedDim} ${expectedDim}"`), "Unexpected default SVG viewBox dimensions");
+  }
+
+  // Verify custom options including quietZone=0
+  const compactSvg = renderQrSvg(uris[0], { moduleSize: 3, quietZone: 0, dark: "#000000", light: "#fefefe" });
+  const m0 = generateQrMatrix(uris[0]);
+  assert(compactSvg.includes(`viewBox="0 0 ${m0.size * 3} ${m0.size * 3}"`), "quietZone=0 must not fall back to 4");
+  assert(compactSvg.includes('fill="#000000"') && compactSvg.includes('fill="#fefefe"'));
+  assert(!/https?:\/\//i.test(compactSvg));
+});
+
+test("enrollTotpWithQrSvg: persists 0600 key, returns valid CSP-safe qrSvg, verifies TOTP, and leaks zero secrets", () => {
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), "graft-totp-qr-"));
+  try {
+    scaffoldCell({ workspaceDir: wsDir, cellName: "bob-totp-qr", preset: "so-arm101" });
+    const t0 = 1_750_000_050_000;
+    const enrolled = enrollTotpWithQrSvg(wsDir, { accountName: "bob-totp-qr", nowMs: t0 });
+
+    assert.equal(enrolled.ok, true);
+    assert.equal(enrolled.issuer, "Graft-Robotics");
+    assert.equal(enrolled.accountName, "bob-totp-qr");
+    assert(enrolled.otpauthUri.startsWith("otpauth://totp/Graft-Robotics:bob-totp-qr?secret="));
+    assert(typeof enrolled.qrSvg === "string" && enrolled.qrSvg.startsWith("<svg ") && enrolled.qrSvg.endsWith("</svg>"));
+    assert(!/https?:\/\//i.test(enrolled.qrSvg), "Enrolled QR SVG must contain zero external http(s) links");
+
+    // Key file permissions MUST be 0600
+    const mode = fs.statSync(path.join(wsDir, AUTONOMY_TOTP_REL)).mode & 0o777;
+    assert.equal(mode, 0o600, `Expected 0600 permissions on autonomy_totp.key, got 0${mode.toString(8)}`);
+
+    // TOTP code generated from enrolled secret verifies cleanly
+    const code = generateTotpCode(enrolled.secretBase32, { timestampMs: t0 });
+    const ver = verify2faCode(wsDir, code, { nowMs: t0 });
+    assert.equal(ver.ok, true);
+    assert.equal(ver.factor, "totp_rfc6238");
+
+    // get2faStatus, readAutonomyLeaseSummary, and audit_log.jsonl MUST NEVER leak secretBase32 or otpauthUri
+    const st = get2faStatus(wsDir, { nowMs: t0 });
+    const summary = readAutonomyLeaseSummary(wsDir, { nowMs: t0 });
+    const auditRaw = fs.readFileSync(path.join(wsDir, ".robot-gate", "audit_log.jsonl"), "utf8");
+    for (const [label, text] of [
+      ["get2faStatus", JSON.stringify(st)],
+      ["readAutonomyLeaseSummary", JSON.stringify(summary)],
+      ["audit_log.jsonl", auditRaw],
+    ]) {
+      assert(!text.includes(enrolled.secretBase32), `${label} must never leak secretBase32`);
+      assert(!text.includes(enrolled.otpauthUri), `${label} must never leak otpauthUri`);
+      assert(!text.includes("otpauth://"), `${label} must never leak otpauth:// URI`);
+    }
+    assert.equal(st.totpEnrolled, true);
+    assert.equal(summary.twoFa.totpEnrolled, true);
+  } finally {
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test("workbench-mcp.mjs: reports 0.6.4, enrolls offline TOTP QR via app_set_trust_tier, and unlocks L3 with enrolled TOTP code", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "graft-mcp-totp-"));
+  const wsDir = path.join(tmpRoot, "bob-cell");
+  const dataDir = path.join(tmpRoot, "data");
+  fs.mkdirSync(wsDir, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+  scaffoldCell({ workspaceDir: wsDir, cellName: "bob-cell", preset: "so-arm101" });
+
+  const mcpPath = path.join(__dirname, "workbench-mcp.mjs");
+  const proc = spawn(process.execPath, [mcpPath], {
+    cwd: wsDir,
+    env: {
+      ...process.env,
+      GRAFT_DATA_DIR: dataDir,
+      GRAFT_WORKSPACE_DIR: wsDir,
+      GRAFT_CELL_URL: "http://127.0.0.1:18785",
+      GRAFT_GATEWAY_URL: "http://127.0.0.1:18080",
+      GRAFT_DEPTH_URL: "http://127.0.0.1:18787",
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  let nextId = 1;
+  const pending = new Map();
+  const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    const t = line.trim();
+    if (!t) return;
+    let msg;
+    try {
+      msg = JSON.parse(t);
+    } catch {
+      return;
+    }
+    if (msg.id !== undefined && pending.has(msg.id)) {
+      const entry = pending.get(msg.id);
+      clearTimeout(entry.timer);
+      pending.delete(msg.id);
+      if (msg.error) entry.reject(new Error(msg.error.message));
+      else entry.resolve(msg.result);
+    }
+  });
+
+  const rpc = (method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const id = nextId++;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`Timeout waiting for ${method}`));
+      }, 10000);
+      pending.set(id, { resolve, reject, timer });
+      proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    });
+
+  try {
+    const init = await rpc("initialize", {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "totp-test", version: "1.0.0" },
+    });
+    assert.equal(init.serverInfo.name, "graft-robotics-workbench");
+    assert.equal(init.serverInfo.version, "0.6.4");
+    proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} })}\n`);
+
+    const enrollRes = await rpc("tools/call", {
+      name: "app_set_trust_tier",
+      arguments: { workspaceDir: wsDir, enrollTotp: true },
+    });
+    assert(!enrollRes.isError, "app_set_trust_tier({ enrollTotp: true }) must succeed");
+    const sc = enrollRes.structuredContent;
+    assert.equal(sc.ok, true);
+    assert(sc.totpEnrollment && sc.totpEnrollment.qrSvg.startsWith("<svg "));
+    assert(!/https?:\/\//i.test(sc.totpEnrollment.qrSvg));
+    assert.equal(sc.totpEnrollment.accountName, "bob-cell");
+    assert.equal(sc.autonomyLease.twoFa.totpEnrolled, true);
+    assert(!JSON.stringify(sc.autonomyLease).includes(sc.totpEnrollment.secretBase32));
+    assert(!String(enrollRes.content?.[0]?.text || "").includes(sc.totpEnrollment.secretBase32));
+
+    // Plaintext secret must never be written to audit_log.jsonl
+    const auditText = fs.readFileSync(path.join(wsDir, ".robot-gate", "audit_log.jsonl"), "utf8");
+    assert(!auditText.includes(sc.totpEnrollment.secretBase32));
+    assert(!auditText.includes("otpauth://"));
+
+    // Unlock L3_FROZEN using a 6-digit TOTP code generated from the enrolled secret
+    const code = generateTotpCode(sc.totpEnrollment.secretBase32);
+    const l3Res = await rpc("tools/call", {
+      name: "app_set_trust_tier",
+      arguments: {
+        workspaceDir: wsDir,
+        level: "L3_FROZEN",
+        humanConfirmed: true,
+        workspaceClear: true,
+        estopVerified: true,
+        authCode: code,
+        leaseMinutes: 60,
+        heartbeatTimeoutS: 30,
+      },
+    });
+    assert(!l3Res.isError, `L3 unlock with enrolled TOTP failed: ${l3Res.content?.[0]?.text}`);
+    assert.equal(l3Res.structuredContent.trustTier, "L3_FROZEN");
+    assert.equal(l3Res.structuredContent.trustChange.authFactor, "totp_rfc6238");
+  } finally {
+    try {
+      proc.stdin.end();
+      proc.kill("SIGKILL");
+    } catch {
+      // ignore
+    }
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

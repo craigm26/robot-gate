@@ -1,6 +1,6 @@
 {
   "name": "graft-robotics",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "description": "2D/3D robot workbench MCP App (36 MCP tools + 3 strict-CSP ui:// apps), cross-client connected/default cell auto-resume, zero-IK pre-flight checks, 4-tier Latency Cascade with signed .graftmem Cell Swap Memory, Watch Space, iPhone LiDAR sensing, ROBOT.md cells signed with ML-DSA-65 and Ed25519, and offline compliance starting in L0_OBSERVE (0 PL/SIL; hardwired ISO 13850 E-stop required).",
   "author": {
     "name": "Graft Robotics",

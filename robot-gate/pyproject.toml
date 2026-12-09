@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "robot-gate"
-version = "0.7.2"
+version = "0.7.3"
 description = "Deterministic on-robot deployment harness, ROS 2 pre-flight boundary interceptor, ISO 10218:2025 / EU 2023/1230 compliance pack generator, and change-triggered regression test gate."
 readme = "README.md"
 requires-python = ">=3.11"

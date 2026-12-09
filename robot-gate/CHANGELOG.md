@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.7.3] - 2026-12-08
+
+### Added
+
+- **Tier 3 Bounded Autonomy (`L3_AUTONOMOUS` / `L3_FROZEN`), Out-of-Band 2FA Leases & 30s Dead-Man Heartbeat:**
+  Mints short-lived `pqc-hybrid-v1` (ML-DSA-65 + Ed25519) signed `.robot-gate/autonomy_lease.json`
+  leases (60m default, 4h hard cap) unlocked via out-of-band 6-digit 2FA (local single-use salted
+  terminal challenge or offline RFC 6238 TOTP authenticator, `0600` credentials hard-denied to LLM
+  hooks). Enforces a 30-second dead-man heartbeat and fails closed to `L0_OBSERVE` on stale
+  heartbeat, lease expiry, SW HOLD, `ROBOT.md` digest change, hand intrusion, iPhone stand drift
+  `> 15 mm`, arm load guard (`>= 35%` load or `>= 8 deg` following error), or 3 grasp retries.
+- **Phase 2 Local Watch Space Autonomy Runner (`GET`/`POST /v1/autonomy/runner` on `:8785`):**
+  Adds `LocalAutonomyRunner` in Python `robot-gate` (`robot_gate/autonomy_runner.py`) with offline
+  `pqc-hybrid-v1` lease and digest verification, default `dry_run=True` (0 torque), deterministic
+  5-stage Watch Space execution (`status`, `start`, `step`, `stop`, `heartbeat`), and RFC 8785
+  SHA-256 audit logging (0 PL/SIL credit; hardwired ISO 13850 E-stop required).
+- **Workbench Plugin `0.6.4` (1-Click Offline TOTP QR, Active Perception & 5-Stage Watch Space):**
+  Adds zero-dependency inline SVG QR enrollment (`scripts/qr-svg.mjs`, strict default-deny CSP)
+  inside the Workbench L3 AUTO Trust Popover ("Enroll TOTP QR") with secret-clearing "Hide QR"
+  control, calibrated physical bench kinematics (`computePhysicalBenchPose` / `solvePhysicalBenchDelta`),
+  auto-refreshing OAK-D and iPhone Pro LiDAR 3D depth with 3-pose active-perception wiggle scans
+  (`wiggle_scan_plan`), high-arch obstacle-clearing transits (`buildHighArchBenchSteps`), STS3215
+  tactile grasp verification + load guards, and the 5-stage Watch Space autonomy state machine
+  (`autonomy_step`) ratcheting verified grasps into signed `.graftmem.json` memory.
+- **Post-Run Live Bench Proof Publisher (`scripts/publish-live-bench-proof.mjs`):**
+  Offline-verifies `pqc-hybrid-v1` / Ed25519 `bench-record.json` signatures and SHA-256 hashes of
+  all recorded media, enforces `0 PL/SIL` and `ISO 13850` boundary notices, refuses simulated or
+  tampered runs, and outputs a ready-to-drop verified JSON + HTML snippet after an operator runs
+  hardware live at the bench.
+
 ## [0.7.2] - 2026-12-08
 
 ### Added

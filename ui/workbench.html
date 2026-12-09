@@ -114,9 +114,16 @@
   .trust-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
   .popover {
     position: absolute; top: calc(100% + 6px); left: 0; z-index: 120; width: 340px; max-width: calc(100vw - 24px);
+    max-height: calc(100dvh - 60px); overflow-y: auto;
     padding: 12px; border-radius: var(--radius-lg); background: var(--bg-elevated); border: 1px solid var(--border-focus);
     box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42); display: none;
   }
+  #trustPopover { width: 384px; padding: 10px 12px; }
+  #trustPopover .popover-sub { margin-bottom: 7px; }
+  #trustPopover .latch-box, #trustPopover .tier-options, #trustPopover .checklist, #trustPopover .ttl-row, #trustPopover .l3-auth-box {
+    margin-bottom: 7px;
+  }
+  #trustPopover .checklist { gap: 5px; padding: 7px 9px; }
   .popover.open { display: block; }
   .popover-title {
     font-size: 12px; font-weight: 600; color: var(--text-primary); margin-bottom: 4px; display: flex;
@@ -152,6 +159,37 @@
     font-family: var(--font-mono); font-size: 13px; letter-spacing: 0.18em; text-align: center;
   }
   .l3-auth-note { font-size: 10px; line-height: 1.35; color: var(--text-muted); }
+  .l3-auth-cmd .btn-sm { height: 22px; padding: 0 7px; font-size: 10px; flex-shrink: 0; }
+  .l3-totp-enroll-btn { white-space: nowrap; }
+  .l3-totp-qr-box {
+    display: flex; flex-direction: column; gap: 6px; padding: 7px 8px; border-radius: 6px;
+    background: var(--bg-elevated); border: 1px solid rgba(45, 212, 191, 0.36);
+  }
+  .l3-totp-qr-body { display: flex; align-items: center; gap: 9px; min-width: 0; }
+  .l3-totp-qr-side { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+  .l3-totp-qr-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    font-size: 10.5px; font-weight: 600; color: var(--text-primary);
+  }
+  .l3-totp-qr-head span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .l3-totp-qr-head .btn-sm { height: 22px; padding: 0 7px; font-size: 10px; flex-shrink: 0; }
+  .l3-totp-qr-frame {
+    display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+    padding: 4px; border-radius: 6px; background: #ffffff; border: 1px solid var(--border);
+    width: 148px; height: 148px;
+  }
+  .l3-totp-qr-frame svg { width: 140px; height: 140px; display: block; }
+  .l3-totp-qr-meta { font-size: 10px; line-height: 1.32; color: var(--text-secondary); }
+  .l3-totp-secret-row {
+    display: flex; align-items: center; gap: 5px; padding: 4px 6px; border-radius: 5px;
+    background: var(--bg-control); border: 1px solid var(--border); min-width: 0;
+  }
+  .l3-totp-secret-row code {
+    flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-family: var(--font-mono); font-size: 9.5px; letter-spacing: 0.04em; color: var(--text-primary);
+    user-select: all;
+  }
+  .l3-totp-secret-row .btn-sm { height: 22px; padding: 0 6px; font-size: 10px; flex-shrink: 0; }
   .l3-hb-pill {
     font-size: 9.5px; padding: 1px 5px; border-radius: 999px; border: 1px solid rgba(168, 85, 247, 0.45);
     background: rgba(168, 85, 247, 0.14); color: #c084fc; white-space: nowrap;
@@ -1076,7 +1114,7 @@
     }
     .main-nav::-webkit-scrollbar { display: none; }
     .main-nav .nav-tab { height: 36px; min-height: 36px; padding: 0 10px; flex-shrink: 0; }
-    .popover {
+    .popover, #trustPopover {
       position: fixed; left: 12px; right: 12px; width: auto; max-width: none;
       top: calc(56px + env(safe-area-inset-top, 0px)); max-height: calc(100dvh - 76px); overflow-y: auto;
     }
@@ -1539,6 +1577,23 @@
               <div class="l3-auth-cmd">
                 <code id="l3ChallengeCmd">node scripts/autonomy-lease-cli.mjs challenge --workspace .</code>
                 <button type="button" class="btn btn-sm" id="btnCopyL3Cmd">Copy</button>
+                <button type="button" class="btn btn-sm btn-accent l3-totp-enroll-btn" id="btnEnrollTotpQr" title="Enroll an offline RFC 6238 TOTP authenticator for this cell and display a one-time inline SVG QR code">Enroll TOTP QR</button>
+              </div>
+              <div class="l3-totp-qr-box" id="l3TotpQrBox" style="display:none">
+                <div class="l3-totp-qr-head">
+                  <span id="l3TotpQrTitle">Offline RFC 6238 TOTP QR</span>
+                  <button type="button" class="btn btn-sm" id="btnHideTotpQr">Hide QR</button>
+                </div>
+                <div class="l3-totp-qr-body">
+                  <div class="l3-totp-qr-frame" id="l3TotpQrSvgWrap" aria-label="Offline TOTP enrollment QR code"></div>
+                  <div class="l3-totp-qr-side">
+                    <div class="l3-totp-qr-meta" id="l3TotpQrMeta">Scan with Apple Passwords, 1Password, or Authenticator. Saved 0600 locally.</div>
+                    <div class="l3-totp-secret-row">
+                      <code id="l3TotpSecretCode"></code>
+                      <button type="button" class="btn btn-sm" id="btnCopyTotpSecret">Copy</button>
+                    </div>
+                  </div>
+                </div>
               </div>
               <input type="text" class="l3-auth-input" id="l3AuthCodeInput" maxlength="6" inputmode="numeric" autocomplete="one-time-code" placeholder="Enter 6-digit 2FA code" aria-label="Tier 3 out-of-band 6-digit 2FA code">
               <div class="l3-auth-note">60m default (max 4h) pqc-hybrid-v1 signed lease + 30s dead-man heartbeat. Autonomous host modes (including --dangerously-skip-permissions) remain bounded by signed ROBOT.md, robot-gate :8785, bounded-embodiment, and hard-deny safety hooks (0 PL/SIL; ISO 13850 E-stop required).</div>
@@ -3143,6 +3198,7 @@
     trust: { level: "L0_OBSERVE", levelNumber: 0 },
     trustExpiryTs: null,
     autonomyLease: null,
+    activeTotpSecret: null,
     l3LastHbTs: null,
     l3HbTimeoutS: 30,
     l3HeartbeatTimer: null,
@@ -7854,6 +7910,30 @@
         cameras: [{ path: "/dev/video0", desc: "Overhead 1080p" }, { path: "/dev/video2", desc: "Wrist RGB" }],...extra
       };
     }
+    if (name === "app_set_trust_tier" && args && args.enrollTotp === true) {
+      const acct = state.cellName || "bench-cell-01";
+      const demoSecret = "JBSWY3DPEHPK3PXP";
+      const demoUri = "otpauth://totp/Graft-Robotics:demo?secret=" + demoSecret + "&issuer=Graft-Robotics";
+      const demoQrSvg = '<svg viewBox="0 0 45 45" width="45" height="45" role="img" aria-label="Offline TOTP enrollment QR code" shape-rendering="crispEdges"><rect width="45" height="45" fill="#ffffff"/><path d="M4 4h7v1h-7zM15 4h1v1h-1zM17 4h1v1h-1zM19 4h3v1h-3zM23 4h2v1h-2zM26 4h2v1h-2zM34 4h7v1h-7zM4 5h1v1h-1zM10 5h1v1h-1zM13 5h1v1h-1zM15 5h1v1h-1zM18 5h1v1h-1zM21 5h1v1h-1zM24 5h1v1h-1zM26 5h1v1h-1zM29 5h3v1h-3zM34 5h1v1h-1zM40 5h1v1h-1zM4 6h1v1h-1zM6 6h3v1h-3zM10 6h1v1h-1zM12 6h2v1h-2zM17 6h1v1h-1zM20 6h1v1h-1zM23 6h5v1h-5zM30 6h2v1h-2zM34 6h1v1h-1zM36 6h3v1h-3zM40 6h1v1h-1zM4 7h1v1h-1zM6 7h3v1h-3zM10 7h1v1h-1zM12 7h3v1h-3zM16 7h1v1h-1zM19 7h5v1h-5zM26 7h1v1h-1zM28 7h4v1h-4zM34 7h1v1h-1zM36 7h3v1h-3zM40 7h1v1h-1zM4 8h1v1h-1zM6 8h3v1h-3zM10 8h1v1h-1zM12 8h1v1h-1zM15 8h6v1h-6zM23 8h5v1h-5zM30 8h3v1h-3zM34 8h1v1h-1zM36 8h3v1h-3zM40 8h1v1h-1zM4 9h1v1h-1zM10 9h1v1h-1zM12 9h1v1h-1zM16 9h1v1h-1zM20 9h1v1h-1zM24 9h1v1h-1zM28 9h5v1h-5zM34 9h1v1h-1zM40 9h1v1h-1zM4 10h7v1h-7zM12 10h1v1h-1zM14 10h1v1h-1zM16 10h1v1h-1zM18 10h1v1h-1zM20 10h1v1h-1zM22 10h1v1h-1zM24 10h1v1h-1zM26 10h1v1h-1zM28 10h1v1h-1zM30 10h1v1h-1zM32 10h1v1h-1zM34 10h7v1h-7zM12 11h1v1h-1zM16 11h1v1h-1zM18 11h3v1h-3zM22 11h1v1h-1zM24 11h2v1h-2zM27 11h2v1h-2zM32 11h1v1h-1zM4 12h1v1h-1zM6 12h5v1h-5zM14 12h1v1h-1zM19 12h3v1h-3zM23 12h1v1h-1zM26 12h1v1h-1zM28 12h3v1h-3zM32 12h1v1h-1zM34 12h5v1h-5zM7 13h1v1h-1zM13 13h2v1h-2zM16 13h1v1h-1zM18 13h2v1h-2zM21 13h5v1h-5zM31 13h2v1h-2zM34 13h2v1h-2zM37 13h1v1h-1zM39 13h1v1h-1zM4 14h1v1h-1zM6 14h1v1h-1zM8 14h3v1h-3zM13 14h3v1h-3zM19 14h3v1h-3zM25 14h2v1h-2zM29 14h1v1h-1zM31 14h1v1h-1zM33 14h1v1h-1zM35 14h1v1h-1zM38 14h3v1h-3zM4 15h2v1h-2zM7 15h3v1h-3zM13 15h1v1h-1zM15 15h2v1h-2zM19 15h1v1h-1zM23 15h1v1h-1zM25 15h1v1h-1zM31 15h1v1h-1zM33 15h1v1h-1zM35 15h1v1h-1zM40 15h1v1h-1zM5 16h1v1h-1zM7 16h2v1h-2zM10 16h1v1h-1zM12 16h4v1h-4zM17 16h5v1h-5zM26 16h5v1h-5zM34 16h1v1h-1zM36 16h1v1h-1zM39 16h2v1h-2zM5 17h1v1h-1zM7 17h1v1h-1zM12 17h1v1h-1zM14 17h1v1h-1zM16 17h1v1h-1zM18 17h1v1h-1zM21 17h1v1h-1zM23 17h3v1h-3zM27 17h1v1h-1zM29 17h1v1h-1zM37 17h1v1h-1zM39 17h2v1h-2zM4 18h2v1h-2zM7 18h2v1h-2zM10 18h4v1h-4zM16 18h1v1h-1zM19 18h1v1h-1zM22 18h1v1h-1zM24 18h2v1h-2zM31 18h1v1h-1zM36 18h2v1h-2zM39 18h2v1h-2zM4 19h2v1h-2zM9 19h1v1h-1zM11 19h6v1h-6zM18 19h3v1h-3zM24 19h4v1h-4zM30 19h2v1h-2zM34 19h1v1h-1zM36 19h1v1h-1zM4 20h1v1h-1zM6 20h2v1h-2zM10 20h1v1h-1zM12 20h4v1h-4zM17 20h3v1h-3zM21 20h1v1h-1zM26 20h2v1h-2zM29 20h6v1h-6zM37 20h2v1h-2zM40 20h1v1h-1zM7 21h1v1h-1zM12 21h1v1h-1zM15 21h1v1h-1zM19 21h2v1h-2zM22 21h3v1h-3zM27 21h2v1h-2zM30 21h6v1h-6zM39 21h1v1h-1zM4 22h1v1h-1zM6 22h1v1h-1zM8 22h1v1h-1zM10 22h1v1h-1zM12 22h1v1h-1zM21 22h2v1h-2zM24 22h2v1h-2zM28 22h1v1h-1zM31 22h1v1h-1zM33 22h1v1h-1zM38 22h3v1h-3zM4 23h3v1h-3zM11 23h2v1h-2zM14 23h2v1h-2zM17 23h1v1h-1zM20 23h1v1h-1zM23 23h6v1h-6zM30 23h2v1h-2zM33 23h1v1h-1zM39 23h1v1h-1zM5 24h2v1h-2zM8 24h1v1h-1zM10 24h1v1h-1zM12 24h2v1h-2zM18 24h1v1h-1zM20 24h2v1h-2zM23 24h1v1h-1zM26 24h1v1h-1zM28 24h9v1h-9zM39 24h1v1h-1zM4 25h2v1h-2zM9 25h1v1h-1zM12 25h2v1h-2zM15 25h2v1h-2zM18 25h1v1h-1zM20 25h1v1h-1zM22 25h4v1h-4zM27 25h1v1h-1zM32 25h2v1h-2zM37 25h1v1h-1zM40 25h1v1h-1zM4 26h1v1h-1zM7 26h1v1h-1zM10 26h2v1h-2zM13 26h1v1h-1zM18 26h5v1h-5zM26 26h1v1h-1zM28 26h2v1h-2zM31 26h1v1h-1zM34 26h1v1h-1zM39 26h2v1h-2zM4 27h1v1h-1zM7 27h1v1h-1zM9 27h1v1h-1zM12 27h2v1h-2zM16 27h5v1h-5zM24 27h2v1h-2zM27 27h2v1h-2zM30 27h3v1h-3zM34 27h1v1h-1zM36 27h1v1h-1zM6 28h1v1h-1zM9 28h2v1h-2zM12 28h5v1h-5zM19 28h3v1h-3zM26 28h1v1h-1zM29 28h7v1h-7zM38 28h1v1h-1zM4 29h2v1h-2zM7 29h3v1h-3zM12 29h1v1h-1zM16 29h2v1h-2zM19 29h1v1h-1zM23 29h5v1h-5zM30 29h3v1h-3zM34 29h2v1h-2zM37 29h2v1h-2zM4 30h1v1h-1zM6 30h3v1h-3zM10 30h1v1h-1zM12 30h4v1h-4zM19 30h2v1h-2zM29 30h6v1h-6zM39 30h2v1h-2zM4 31h1v1h-1zM7 31h1v1h-1zM11 31h1v1h-1zM15 31h1v1h-1zM18 31h2v1h-2zM23 31h1v1h-1zM25 31h2v1h-2zM34 31h2v1h-2zM37 31h1v1h-1zM40 31h1v1h-1zM4 32h1v1h-1zM6 32h2v1h-2zM10 32h1v1h-1zM13 32h1v1h-1zM15 32h2v1h-2zM19 32h1v1h-1zM21 32h1v1h-1zM26 32h1v1h-1zM29 32h8v1h-8zM38 32h1v1h-1zM40 32h1v1h-1zM12 33h3v1h-3zM20 33h1v1h-1zM22 33h5v1h-5zM30 33h1v1h-1zM32 33h1v1h-1zM36 33h1v1h-1zM40 33h1v1h-1zM4 34h7v1h-7zM17 34h3v1h-3zM21 34h2v1h-2zM25 34h2v1h-2zM29 34h1v1h-1zM32 34h1v1h-1zM34 34h1v1h-1zM36 34h1v1h-1zM39 34h2v1h-2zM4 35h1v1h-1zM10 35h1v1h-1zM12 35h4v1h-4zM17 35h2v1h-2zM23 35h1v1h-1zM25 35h1v1h-1zM30 35h1v1h-1zM32 35h1v1h-1zM36 35h1v1h-1zM39 35h2v1h-2zM4 36h1v1h-1zM6 36h3v1h-3zM10 36h1v1h-1zM12 36h1v1h-1zM14 36h1v1h-1zM16 36h1v1h-1zM18 36h2v1h-2zM22 36h3v1h-3zM27 36h10v1h-10zM38 36h2v1h-2zM4 37h1v1h-1zM6 37h3v1h-3zM10 37h1v1h-1zM12 37h2v1h-2zM17 37h4v1h-4zM22 37h1v1h-1zM24 37h2v1h-2zM27 37h1v1h-1zM30 37h1v1h-1zM32 37h3v1h-3zM36 37h2v1h-2zM39 37h2v1h-2zM4 38h1v1h-1zM6 38h3v1h-3zM10 38h1v1h-1zM12 38h1v1h-1zM17 38h2v1h-2zM21 38h2v1h-2zM24 38h1v1h-1zM30 38h1v1h-1zM32 38h1v1h-1zM35 38h1v1h-1zM38 38h3v1h-3zM4 39h1v1h-1zM10 39h1v1h-1zM13 39h1v1h-1zM15 39h2v1h-2zM20 39h1v1h-1zM24 39h3v1h-3zM32 39h1v1h-1zM40 39h1v1h-1zM4 40h7v1h-7zM12 40h3v1h-3zM16 40h3v1h-3zM20 40h2v1h-2zM23 40h2v1h-2zM28 40h2v1h-2zM31 40h1v1h-1zM33 40h1v1h-1zM35 40h1v1h-1zM37 40h1v1h-1zM39 40h2v1h-2z" fill="#111827"/></svg>';
+      return {
+        ok: true,
+        totpEnrollment: {
+          issuer: "Graft-Robotics",
+          accountName: acct,
+          otpauthUri: demoUri,
+          secretBase32: demoSecret,
+          qrSvg: demoQrSvg,
+          path: ".robot-gate/autonomy_totp.key",
+          standalonePreview: true
+        },
+        autonomyLease: Object.assign({}, state.autonomyLease || {}, {
+          twoFa: Object.assign({}, (state.autonomyLease && state.autonomyLease.twoFa) || {}, {
+            totpEnrolled: true,
+            preferredMode: "totp_rfc6238"
+          })
+        })
+      };
+    }
     if (name === "workbench_memory_state") {
       return clone(ensureStandaloneMemoryState());
     }
@@ -10290,6 +10370,61 @@
         }
       });
     }
+    function mountSafeQrSvg(container, svgMarkup) {
+      if (!container) return false;
+      container.textContent = "";
+      const raw = String(svgMarkup || "").trim();
+      if (!raw || !/^<svg\b/i.test(raw) || /https?:\/\//i.test(raw)) return false;
+      const doc = new DOMParser().parseFromString(raw, "text/html");
+      const srcSvg = doc.querySelector("svg");
+      if (!srcSvg) return false;
+      const ns = srcSvg.namespaceURI;
+      const cleanSvg = document.createElementNS(ns, "svg");
+      for (const attr of ["viewBox", "width", "height", "role", "aria-label", "shape-rendering"]) {
+        const v = srcSvg.getAttribute(attr);
+        if (v) cleanSvg.setAttribute(attr, v);
+      }
+      srcSvg.querySelectorAll("rect, path").forEach((el) => {
+        const tag = el.tagName.toLowerCase();
+        const node = document.createElementNS(ns, tag);
+        const allowed = tag === "rect" ? ["x", "y", "width", "height", "fill"] : ["d", "fill"];
+        for (const a of allowed) {
+          const v = el.getAttribute(a);
+          if (v !== null) node.setAttribute(a, v);
+        }
+        cleanSvg.appendChild(node);
+      });
+      container.appendChild(cleanSvg);
+      return true;
+    }
+    function clearTotpEnrollmentDom() {
+      state.activeTotpSecret = null;
+      const box = $("l3TotpQrBox");
+      const wrap = $("l3TotpQrSvgWrap");
+      const codeEl = $("l3TotpSecretCode");
+      if (wrap) wrap.textContent = "";
+      if (codeEl) codeEl.textContent = "";
+      if (box) box.style.display = "none";
+    }
+    function showTotpEnrollmentDom(enr) {
+      const box = $("l3TotpQrBox");
+      const wrap = $("l3TotpQrSvgWrap");
+      const codeEl = $("l3TotpSecretCode");
+      const titleEl = $("l3TotpQrTitle");
+      const metaEl = $("l3TotpQrMeta");
+      if (!box || !wrap || !codeEl || !enr) return false;
+      if (!mountSafeQrSvg(wrap, enr.qrSvg)) return false;
+      state.activeTotpSecret = String(enr.secretBase32 || "");
+      codeEl.textContent = state.activeTotpSecret;
+      if (titleEl) titleEl.textContent = "Offline TOTP QR (" + (enr.accountName || state.cellName || "cell") + ")";
+      if (metaEl) {
+        metaEl.textContent = enr.standalonePreview
+          ? "Standalone preview QR (connect Workbench MCP to persist 0600 key on disk). Click Hide QR after review."
+          : "Scan with Apple Passwords, 1Password, or Google Authenticator. Saved 0600 locally; click Hide QR after scanning.";
+      }
+      box.style.display = "flex";
+      return true;
+    }
     function openTrustPopover(preselectTier) {
       closeBenchLivePopover(); closeCellProfilePopover(); pop.classList.add("open");
       pill.setAttribute("aria-expanded", "true"); const fallbackTier = state.trustTier === "L2_SUPERVISED" ? "L2_SKILL" : state.trustTier;
@@ -10297,7 +10432,7 @@
       document.querySelectorAll(".tier-opt").forEach((b) => b.classList.toggle("selected", b.getAttribute("data-val") === state.selectedPromoTier));
       document.querySelectorAll(".promo-chk").forEach((c) => { c.checked = false; }); renderTrustLatch(); updatePromoButtonState();
     }
-    function closeTrustPopover() { pop.classList.remove("open"); pill.setAttribute("aria-expanded", "false"); }
+    function closeTrustPopover() { clearTotpEnrollmentDom(); pop.classList.remove("open"); pill.setAttribute("aria-expanded", "false"); }
     async function engageSwHold(reason) {
       cancelAnimationFrame(animFrame); state.swHold = true; state.inMotion = false; state.armed = false;
       state.speedMmS = 0; closeTrustPopover(); closeBenchLivePopover(); renderTopBar(); renderTelemetry();
@@ -10732,6 +10867,7 @@
     document.querySelectorAll(".tier-opt").forEach((b) => {
       b.addEventListener("click", () => {
         state.selectedPromoTier = b.getAttribute("data-val");
+        if (state.selectedPromoTier !== "L3_FROZEN") clearTotpEnrollmentDom();
         if (state.selectedPromoTier === "L3_FROZEN" && Number(state.selectedTtlMin) < 60) {
           state.selectedTtlMin = 60;
           document.querySelectorAll("#ttlPills .ttl-btn").forEach((t) => t.classList.toggle("selected", Number(t.getAttribute("data-min")) === 60));
@@ -10746,6 +10882,55 @@
       btnCopyL3Cmd.addEventListener("click", () => {
         const el = $("l3ChallengeCmd");
         if (el) copyText(el.textContent.trim(), "Tier 3 2FA challenge command");
+      });
+    }
+    const btnEnrollTotpQr = $("btnEnrollTotpQr");
+    if (btnEnrollTotpQr) {
+      btnEnrollTotpQr.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const prevLabel = btnEnrollTotpQr.textContent;
+        btnEnrollTotpQr.disabled = true;
+        btnEnrollTotpQr.textContent = "Enrolling...";
+        try {
+          const res = await bridge.callTool("app_set_trust_tier", withWorkspace({ enrollTotp: true }));
+          if (res && res.autonomyLease && typeof res.autonomyLease === "object") {
+            state.autonomyLease = res.autonomyLease;
+          }
+          const enr = res && res.totpEnrollment;
+          if (!res || res.ok === false || !enr || !enr.qrSvg || !enr.secretBase32) {
+            const errMsg = (res && (res.error || (res.trustChange && res.trustChange.error))) || "Offline TOTP QR enrollment failed or was cancelled.";
+            showTrustError("TOTP enrollment blocked", errMsg, "");
+            showErrorToast("TOTP enrollment blocked", errMsg, "");
+            return;
+          }
+          clearTrustError();
+          showTotpEnrollmentDom(enr);
+          updatePromoButtonState();
+          showToast("Offline TOTP QR ready. Scan with your authenticator app, then click Hide QR.");
+        } catch (err) {
+          const errMsg = String(err && err.message ? err.message : err);
+          showTrustError("TOTP enrollment error", errMsg, "");
+          showErrorToast("TOTP enrollment error", errMsg, "");
+        } finally {
+          btnEnrollTotpQr.disabled = false;
+          btnEnrollTotpQr.textContent = prevLabel;
+        }
+      });
+    }
+    const btnCopyTotpSecret = $("btnCopyTotpSecret");
+    if (btnCopyTotpSecret) {
+      btnCopyTotpSecret.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const secret = state.activeTotpSecret || ($("l3TotpSecretCode") ? $("l3TotpSecretCode").textContent.trim() : "");
+        if (secret) copyText(secret, "TOTP Base32 setup key");
+      });
+    }
+    const btnHideTotpQr = $("btnHideTotpQr");
+    if (btnHideTotpQr) {
+      btnHideTotpQr.addEventListener("click", (e) => {
+        e.stopPropagation();
+        clearTotpEnrollmentDom();
+        showToast("Cleared TOTP QR and setup key from view");
       });
     }
     document.querySelectorAll(".ttl-btn").forEach((b) => {

@@ -44,6 +44,7 @@ except ImportError:  # pragma: no cover - optional server extra
 
 from . import SAFETY_BOUNDARY_STATEMENT, __version__
 from .audit import append_audit_record, verify_audit_chain
+from .autonomy_runner import LocalAutonomyRunner
 from .bounded_bridge import (
     bounded_embodiment_version,
     build_envelope_doc,
@@ -1547,6 +1548,7 @@ class RobotGateRuntime:
         self.sensor_fabric = SensorFabric()
         self.zone_lease_manager = ZoneLeaseManager(audit_chain=self.root / self.config.audit_path)
         self.delegation_gate = self._init_delegation_gate()
+        self.autonomy_runner = LocalAutonomyRunner(self)
 
         # Optional background WatchdogHeartbeatPusher daemon (ONLY when configured + opted in)
         if self.enable_watchdog_pusher and self.watchdog_url:
@@ -2295,6 +2297,8 @@ class RobotGateRuntime:
             else:
                 watchdog_notified = False
             self.zone_lease_manager.revoke_holder(self._active_robot_id(), reason=f"estop:{reason}")
+            if getattr(self, "autonomy_runner", None) is not None:
+                self.autonomy_runner.on_software_hold(reason=reason)
             rec = append_audit_record(
                 self.root / self.config.audit_path,
                 event="harness.estop",
@@ -6265,6 +6269,17 @@ def create_app(
             skill_hash=payload.get("skill_hash"),
             port=payload.get("port"),
         )
+        return JSONResponse(status_code=status_code, content=body)
+
+    @app.get("/v1/autonomy/runner")
+    def get_autonomy_runner() -> dict[str, Any]:
+        """Read Phase 2 local Watch Space autonomy runner status, lease validity, and 30s heartbeat remaining (0 PL/SIL)."""
+        return runtime.autonomy_runner.status()
+
+    @app.post("/v1/autonomy/runner")
+    def post_autonomy_runner(payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
+        """Control Phase 2 local Watch Space autonomy runner (status, start, step, stop, heartbeat; 0 PL/SIL)."""
+        status_code, body = runtime.autonomy_runner.handle_action(payload)
         return JSONResponse(status_code=status_code, content=body)
 
     @app.get("/v1/gripper/status")

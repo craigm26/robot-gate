@@ -121,6 +121,7 @@ import {
   DEFAULT_L3_LEASE_MIN,
   MAX_L3_LEASE_MIN,
   PENDING_PROPOSAL_REL,
+  enrollTotpWithQrSvg,
   heartbeatAutonomyLease,
   mintAutonomyLease,
   readAutonomyLeaseSummary,
@@ -165,7 +166,7 @@ import {
 const execFileAsync = promisify(execFile);
 
 const SERVER_NAME = "graft-robotics-workbench";
-const SERVER_VERSION = "0.6.3";
+const SERVER_VERSION = "0.6.4";
 const MCP_APP_MIME = "text/html;profile=mcp-app";
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.resolve(SCRIPT_DIR, "../ui");
@@ -3346,6 +3347,7 @@ const TOOL_DEFINITIONS = [
         authCode: { type: "string", description: "Out-of-band 6-digit 2FA code (terminal challenge or offline RFC 6238 TOTP) required to unlock Tier 3 L3_AUTONOMOUS." },
         heartbeatOnly: { type: "boolean", description: "Refresh the 30s L3 dead-man heartbeat without changing trust tier; auto-demotes to L0_OBSERVE if expired." },
         revokeLease: { type: "boolean", description: "Immediately revoke any active L3 signed autonomy lease." },
+        enrollTotp: { type: "boolean", description: "Enroll offline RFC 6238 TOTP authenticator for this cell and return one-time inline SVG QR for operator scan (app-only UI)." },
         heartbeatTimeoutS: { type: "number", description: "L3 dead-man heartbeat timeout in seconds (10-60, default 30)." },
         reason: { type: "string" },
         leaseMinutes: { type: "number", description: "Lease TTL in minutes (default 60 for L3, max 240 / 4h)." },
@@ -5255,6 +5257,35 @@ async function handleToolCall(name, rawArgs) {
     case "app_set_trust_tier": {
       const stateBefore = await loadEnrichedCellState(workspaceDir, { probeLive: !Boolean(args.heartbeatOnly), readServos: false, allowAutoBind: true });
       const effectiveDir = stateBefore.workspaceDir || workspaceDir;
+
+      if (args.enrollTotp === true) {
+        const enrolled = enrollTotpWithQrSvg(effectiveDir, {
+          accountName: stateBefore.cellName || path.basename(effectiveDir),
+        });
+        const autonomyLease = readAutonomyLeaseSummary(effectiveDir, {
+          softwareHoldOverride: Boolean(stateBefore.estop?.softwareHold),
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Offline RFC 6238 TOTP authenticator enrolled for ${enrolled.accountName} (saved 0600 at ${enrolled.path}; scan inline SVG QR in Workbench; 0 PL/SIL).`,
+            },
+          ],
+          structuredContent: {
+            ok: true,
+            totpEnrollment: {
+              issuer: enrolled.issuer,
+              accountName: enrolled.accountName,
+              otpauthUri: enrolled.otpauthUri,
+              secretBase32: enrolled.secretBase32,
+              qrSvg: enrolled.qrSvg,
+              path: enrolled.path,
+            },
+            autonomyLease,
+          },
+        };
+      }
 
       if (Boolean(args.heartbeatOnly)) {
         const hb = heartbeatAutonomyLease(effectiveDir, { softwareHoldOverride: Boolean(stateBefore.estop?.softwareHold) });

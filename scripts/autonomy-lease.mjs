@@ -28,6 +28,7 @@ import {
   tryLoadPublicKey,
   verifySignature,
 } from "./pqsig.mjs";
+import { renderQrSvg } from "./qr-svg.mjs";
 
 export const AUTONOMY_LEASE_SCHEMA = "graft.autonomy_lease/0.1";
 export const AUTONOMY_CHALLENGE_REL = ".robot-gate/autonomy_challenge.json";
@@ -318,6 +319,16 @@ export function enrollTotp(workspaceDir, { issuer = "Graft-Robotics", accountNam
     otpauthUri,
     currentCode: generateTotpCode(secretBuf, { timestampMs: nowMs }),
     path: filePath,
+  };
+}
+
+export function enrollTotpWithQrSvg(workspaceDir, opts = {}) {
+  const { moduleSize, quietZone, dark, light, ...enrollOpts } = opts && typeof opts === "object" ? opts : {};
+  const res = enrollTotp(workspaceDir, enrollOpts);
+  const qrSvg = renderQrSvg(res.otpauthUri, { moduleSize, quietZone, dark, light });
+  return {
+    ...res,
+    qrSvg,
   };
 }
 
