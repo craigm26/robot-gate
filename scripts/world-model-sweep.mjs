@@ -1012,6 +1012,11 @@ export function buildWorldModelSweepBundle({
       position_provenance: positionProvenance,
       fusedDepth: ent.fusedDepth || null,
       wristAlignment: ent.wristAlignment || null,
+      // Declared or measured sizes travel with the entity, so the MuJoCo and Blender scenes
+      // use them instead of a fallback box (they were dropped here before 0.1 consumers read them).
+      ...(Array.isArray(ent.dimensions_m) ? { dimensions_m: ent.dimensions_m.slice(0, 3) } : {}),
+      ...(Array.isArray(ent.interiorMm) ? { interiorMm: ent.interiorMm.slice(0, 3) } : {}),
+      ...(Array.isArray(ent.size_m) ? { size_m: ent.size_m.slice(0, 3) } : {}),
       summary: ent.summary || null,
     };
   });

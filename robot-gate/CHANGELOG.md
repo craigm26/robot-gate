@@ -4,6 +4,12 @@
 
 ### Added
 
+- **World-Model Sweep -> glTF scene for Blender (`scripts/world-model-blender.mjs`, schema `graft.world_model_blender/0.1`):**
+  Writes `.robot-gate/world_model_sweep/scene.gltf` from the same resolvers as the MuJoCo bridge
+  (keep-in, signed keep-outs, correlated entities, posed cameras, optional `.obj` live meshes), with
+  per-object `extras` and fallback-filled entities named "(guessed)" in their own material. View only:
+  writes no other file and changes no bound or plan. Passes the Khronos glTF validator with 0 issues.
+  See [docs/BLENDER.md](../docs/BLENDER.md) (`0 PL/SIL`; hardwired ISO 13850 E-stop required).
 - **World-Model Sweep -> MuJoCo MJCF & Sim-Perturbation Rehearsal Bridge (`scripts/world-model-sim.mjs`, schema `graft.world_model_sim_rehearsal/0.1`):**
   Converts exported `.robot-gate/world_model_sweep.json` + `transforms.json` bundles into
   contact-enabled MuJoCo MJCF scenes (`.robot-gate/world_model_sweep/scene.xml` with `implicitfast` /
@@ -28,6 +34,11 @@
   `robotec_ai`, `world_labs_atlas_3d`). Wired into `scripts/workbench-mcp.mjs` (preserving 15 model +
   21 app-only = 36 MCP tools) with read-only `worldModelSweep` metadata in CellState (`0 PL/SIL`;
   hardwired ISO 13850 E-stop required).
+
+### Fixed
+
+- **World-Model Sweep dropped entity sizes:** `dimensions_m`, `interiorMm` and `size_m` now travel
+  with each correlated entity, so the MuJoCo scene uses a declared size instead of a fallback box.
 
 ## [0.7.3] - 2026-12-08
 

@@ -214,7 +214,7 @@ function allocateMjcfName(raw, fallback, usedNames) {
   return candidate;
 }
 
-function normalizeSweepInput(sweepBundle) {
+export function normalizeSweepInput(sweepBundle) {
   if (!sweepBundle || typeof sweepBundle !== "object") {
     return buildWorldModelSweepBundle().sweep;
   }
@@ -245,7 +245,7 @@ function normalizeBoxBounds(box) {
   return { min_m: lo, max_m: hi };
 }
 
-function resolveEnvelopeAndLimits(sweep, envelopeOverride = null, limitsOverride = null, presetOverride = null) {
+export function resolveEnvelopeAndLimits(sweep, envelopeOverride = null, limitsOverride = null, presetOverride = null) {
   const presetId = normalizePresetId(
     presetOverride ||
       sweep?.cell?.preset ||
@@ -311,7 +311,7 @@ function resolveEnvelopeAndLimits(sweep, envelopeOverride = null, limitsOverride
   };
 }
 
-function resolveTabletopZ(workspace, keepOuts, options = {}) {
+export function resolveTabletopZ(workspace, keepOuts, options = {}) {
   if (options.tabletopZ !== undefined && options.tabletopZ !== null && Number.isFinite(Number(options.tabletopZ))) {
     return r4(Number(options.tabletopZ));
   }
@@ -380,7 +380,7 @@ function extractEntityMetricDimensions(entity) {
   return null;
 }
 
-function classifyCorrelatedEntity(entity, index, { workspace, keepOuts, tabletopZ }) {
+export function classifyCorrelatedEntity(entity, index, { workspace, keepOuts, tabletopZ }) {
   const entityId = String(entity?.entityId || entity?.id || entity?.label || `entity_${index + 1}`);
   const label = String(entity?.label || entityId);
   const role = String(entity?.role || "unknown").toLowerCase();
@@ -496,7 +496,7 @@ function classifyCorrelatedEntity(entity, index, { workspace, keepOuts, tabletop
   };
 }
 
-function resolveSweepCameras(sweep) {
+export function resolveSweepCameras(sweep) {
   if (Array.isArray(sweep?.cameras) && sweep.cameras.length > 0) {
     return sweep.cameras;
   }
@@ -1546,7 +1546,7 @@ function writeJsonAtomic(filePath, obj, mode = 0o600) {
   writeTextAtomic(filePath, `${JSON.stringify(obj, null, 2)}\n`, mode);
 }
 
-function loadOrBuildSweepForWorkspace(workspaceDir, { sweepBundle = null, sweepPath = null, envelope = null } = {}) {
+export function loadOrBuildSweepForWorkspace(workspaceDir, { sweepBundle = null, sweepPath = null, envelope = null } = {}) {
   if (sweepBundle) return normalizeSweepInput(sweepBundle);
   const absWs = path.resolve(workspaceDir);
   const explicitSweepAbs = sweepPath ? path.resolve(sweepPath) : path.join(absWs, ".robot-gate", "world_model_sweep.json");
