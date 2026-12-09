@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **Posed Multi-Camera World-Model Sweep Exporter (`scripts/world-model-sweep.mjs`, schema `graft.world_model_sweep/0.1`):**
+  Exports deterministic posed multi-camera bundles from OAK-D Lite stereo mast, eye-in-hand Wrist FK,
+  and iPhone Pro LiDAR (`:8788`) captures and Learning Sweeps to `.robot-gate/world_model_sweep.json`
+  and NeRF / 3DGS / COLMAP `.robot-gate/world_model_sweep/transforms.json`, with right-handed SE(3)
+  camera-to-robot-base transforms, RICE-ready pairwise relative SE(3) transforms, honest `CAL` /
+  `OAK-D LOC` / `EST` extrinsics provenance, correlated 3D entities, signed keep-in / keep-out AABBs,
+  non-breaking `.robot-gate/sim_handoff.json` linkage, and target consumers (`3dgs`, `mujoco`,
+  `robotec_ai`, `world_labs_atlas_3d`). Wired into `scripts/workbench-mcp.mjs` (preserving 15 model +
+  21 app-only = 36 MCP tools) with read-only `worldModelSweep` metadata in CellState (`0 PL/SIL`;
+  hardwired ISO 13850 E-stop required).
+
 ## [0.7.3] - 2026-12-08
 
 ### Added

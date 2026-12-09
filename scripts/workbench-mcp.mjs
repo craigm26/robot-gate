@@ -146,6 +146,11 @@ import {
   pickPhoneAddress,
 } from "./lidar-sensor-bridge.mjs";
 import { renderQrSvg } from "./qr-svg.mjs";
+import {
+  buildWorldModelSweepBundle,
+  readWorldModelSweepSummary,
+  writeWorldModelSweep,
+} from "./world-model-sweep.mjs";
 
 import {
   CELL_MEMORY_SAFETY_NOTICE,
@@ -2242,6 +2247,7 @@ function detectRoboticsEcosystem(workspaceDir) {
 
   const handoffPath = workspaceDir ? path.join(workspaceDir, ".robot-gate", "sim_handoff.json") : null;
   const handoffDoc = handoffPath ? safeReadJsonFile(handoffPath) : null;
+  const worldModelSweep = readWorldModelSweepSummary(workspaceDir);
 
   return {
     optIn: true,
@@ -2260,7 +2266,148 @@ function detectRoboticsEcosystem(workspaceDir) {
     mujocoStudio: { active: studioActive, sessionFile, statusFile, workspaceDir: studioWorkspace, controlPort, ok: studioOk, sidecarUrl: "sidecar://robotics/mujoco_studio/" },
     workspaceCalibration: { present: calPresent, path: calPresent ? calPath : null, updatedAt: calUpdatedAt, ageHours: calAgeHours, stale: calStale, keys: calKeys, surfaceZ: calSurfaceZ },
     simHandoff: { present: Boolean(handoffDoc), path: handoffDoc ? handoffPath : null, exportedAt: handoffDoc?.exportedAt || null },
+    worldModelSweep,
   };
+}
+
+function discoverSavedSweepFrames(workspaceDir) {
+  if (!workspaceDir) return {};
+  const rgDir = path.join(workspaceDir, ".robot-gate");
+  const framesDir = path.join(rgDir, "frames");
+  const out = {};
+  const pick = (key, candidate) => {
+    try {
+      if (fs.existsSync(candidate)) out[key] = candidate;
+    } catch {
+      // ignore
+    }
+  };
+  pick("overhead", path.join(framesDir, "overhead_latest.jpg"));
+  if (!out.overhead) pick("overhead", path.join(rgDir, "scene_frame.jpg"));
+  pick("overheadDepth", path.join(rgDir, "scene_depth_vis.jpg"));
+  pick("wrist", path.join(framesDir, "wrist_latest.jpg"));
+  pick("side", path.join(framesDir, "side_latest.jpg"));
+  pick("sideDepth", path.join(framesDir, "side_depth_vis.png"));
+  return out;
+}
+
+function exportWorkspaceWorldModelSweep(
+  workspaceDir,
+  {
+    state = null,
+    sceneDoc = null,
+    capturedCameras = null,
+    correlations = null,
+    iphoneParticipant = null,
+    liveServos = null,
+    learningSweep = null,
+    trigger = "manual",
+    createSimHandoffIfMissing = true,
+  } = {},
+) {
+  const effectiveState = state || enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+  const effectiveScene = sceneDoc || readSceneMarks(workspaceDir);
+  const marks = Array.isArray(effectiveScene?.marks) ? effectiveScene.marks : [];
+  const effectiveIphone = iphoneParticipant || effectiveState.iphoneParticipant || null;
+  const savedFrames = discoverSavedSweepFrames(workspaceDir);
+  const activeJoints =
+    liveServos?.connected && Array.isArray(liveServos.joints) && liveServos.joints.length > 0
+      ? liveServos.joints
+      : effectiveState.kinematics?.armLinks3D?.jointsDeg || effectiveState.joints || null;
+
+  const exportedAt = new Date().toISOString();
+  let frames = null;
+
+  if (Array.isArray(capturedCameras) && capturedCameras.some((c) => c && c.connected)) {
+    frames = [];
+    const includedIds = new Set();
+    for (const cap of capturedCameras) {
+      if (!cap || !cap.connected) continue;
+      const camId =
+        cap.role === "overhead" ? "oakd_overhead" : cap.role === "side" ? "iphone_lidar" : "wrist_fk";
+      includedIds.add(camId);
+      frames.push({
+        camera_id: camId,
+        file_path: cap.savedPath || savedFrames[cap.role] || null,
+        image_captured: Boolean(cap.savedPath),
+        depth_file_path:
+          camId === "oakd_overhead"
+            ? savedFrames.overheadDepth || null
+            : camId === "iphone_lidar"
+              ? cap.depthSavedPath || savedFrames.sideDepth || null
+              : null,
+        depth_m:
+          camId === "iphone_lidar" && Number.isFinite(Number(cap.centerDepthMm))
+            ? Number((Number(cap.centerDepthMm) / 1000).toFixed(4))
+            : null,
+        joint_deg: activeJoints,
+        online: true,
+        timestamp: exportedAt,
+        pose_label: `Live ${cap.role} capture (${cap.device || camId})`,
+      });
+    }
+    for (const [camId, roleKey] of [
+      ["oakd_overhead", "overhead"],
+      ["wrist_fk", "wrist"],
+      ["iphone_lidar", "side"],
+    ]) {
+      if (includedIds.has(camId)) continue;
+      const rigCam =
+        camId === "oakd_overhead"
+          ? effectiveState.sensorRig?.oakd
+          : camId === "wrist_fk"
+            ? effectiveState.sensorRig?.wrist
+            : effectiveState.sensorRig?.helper;
+      if (savedFrames[roleKey] || rigCam?.online) {
+        frames.push({
+          camera_id: camId,
+          file_path: savedFrames[roleKey] || null,
+          image_captured: Boolean(savedFrames[roleKey]),
+          depth_file_path:
+            camId === "oakd_overhead"
+              ? savedFrames.overheadDepth || null
+              : camId === "iphone_lidar"
+                ? savedFrames.sideDepth || null
+                : null,
+          depth_m:
+            camId === "iphone_lidar" && Number.isFinite(Number(effectiveIphone?.centerDepthMm))
+              ? Number((Number(effectiveIphone.centerDepthMm) / 1000).toFixed(4))
+              : null,
+          joint_deg: activeJoints,
+          online: Boolean(rigCam?.online),
+          timestamp: exportedAt,
+          pose_label: `Rig reference (${camId})`,
+        });
+      }
+    }
+  }
+
+  const bundle = buildWorldModelSweepBundle({
+    workspaceDir,
+    cellState: { ...effectiveState, iphoneParticipant: effectiveIphone },
+    sensorRig3D: effectiveState.sensorRig || null,
+    frames,
+    sceneMarks: marks,
+    correlatedEntities: correlations || null,
+    envelope: effectiveState.envelope || null,
+    sweepMetadata: {
+      exportedAt,
+      trigger,
+      kind: learningSweep?.steps?.length ? "learning_sweep" : frames ? "live_multi_camera_capture" : "multi_camera_snapshot",
+      planHash: learningSweep?.planHash || null,
+      learningSweepSteps: Array.isArray(learningSweep?.steps) ? learningSweep.steps : null,
+      joint_deg: activeJoints,
+      iphoneParticipant: effectiveIphone,
+      cameras: effectiveState.cameras || null,
+      cameraCalibration: effectiveState.cameraCalibration || null,
+      savedFrames,
+    },
+  });
+
+  return writeWorldModelSweep(workspaceDir, bundle, {
+    linkSimHandoff: true,
+    createSimHandoffIfMissing,
+  });
 }
 
 function resolveBridgeArmed(probeResult, softwareHold) {
@@ -2533,6 +2680,8 @@ function enrichCellState(
     cellState: { ...baseState, workbenchContext },
   });
 
+  const roboticsEcosystem = detectRoboticsEcosystem(workspaceDir);
+
   return {
     ...baseState,
     mode,
@@ -2542,12 +2691,13 @@ function enrichCellState(
     mount,
     cameraPrefs: workbenchContext?.cameraPrefs && typeof workbenchContext.cameraPrefs === "object" ? workbenchContext.cameraPrefs : {},
     sensorRig,
+    worldModelSweep: roboticsEcosystem.worldModelSweep,
     bridgeService,
     watchSpace,
     cellMemory,
     autonomyLease,
     kinematics,
-    roboticsEcosystem: detectRoboticsEcosystem(workspaceDir),
+    roboticsEcosystem,
     cameras: camerasStatus,
     iphoneParticipant,
     servoTelemetry,
@@ -3068,6 +3218,7 @@ const TOOL_DEFINITIONS = [
           properties: { a: { type: "array", items: { type: "number" } }, b: { type: "array", items: { type: "number" } } },
         },
         includeServos: { type: "boolean", description: "Include live read-only STS3215 servo angles, loadPct, and contact-resistance telemetry." },
+        exportWorldModelSweep: { type: "boolean", description: "Export posed multi-camera world-model sweep (.robot-gate/world_model_sweep.json + transforms.json) alongside scene marks (0 PL/SIL)." },
         workspaceDir: WS_PROP,
       },
       additionalProperties: false,
@@ -3179,6 +3330,7 @@ const TOOL_DEFINITIONS = [
         placeJointsDeg: { type: "object", additionalProperties: true, description: "Optional target place joint angles for high-arch transit preview." },
         servoTelemetry: { type: "object", additionalProperties: true, description: "Optional STS3215 servo telemetry snapshot override for action='autonomy_step'." },
         note: { type: "string", description: "Optional note recorded when ratcheting a verified grasp into signed T1 memory." },
+        exportWorldModelSweep: { type: "boolean", description: "Export posed multi-camera Learning Sweep bundle (.robot-gate/world_model_sweep.json + transforms.json, 0 PL/SIL)." },
         workspaceDir: WS_PROP,
       },
       additionalProperties: false,
@@ -3305,6 +3457,7 @@ const TOOL_DEFINITIONS = [
         runLiveCheck: { type: "boolean" },
         rebaseline: { type: "boolean" },
         optIn: { type: "object" },
+        exportWorldModelSweep: { type: "boolean", description: "Opt-in: export posed multi-camera world-model sweep (.robot-gate/world_model_sweep.json + transforms.json, 0 PL/SIL)." },
       },
       additionalProperties: true,
     },
@@ -3641,6 +3794,7 @@ const TOOL_DEFINITIONS = [
       properties: {
         workspaceDir: WS_PROP,
         includeSceneMarks: { type: "boolean", default: true },
+        includeWorldModelSweep: { type: "boolean", default: true },
         targetWorkspace: { type: "string" },
       },
       additionalProperties: false,
@@ -5100,7 +5254,8 @@ async function handleToolCall(name, rawArgs) {
       const hasSaveContext = args.saveContext && typeof args.saveContext === "object" && !Array.isArray(args.saveContext);
       const hasCameraCalibration = args.cameraCalibration !== undefined;
       const runLiveCheckFlag = Boolean(args.runLiveCheck);
-      const saveOnly = (hasSaveContext || hasCameraCalibration) && !runLiveCheckFlag && !args.includeNetwork && !args.probeSshHost && !args.openSshHost;
+      const exportWorldModelSweepFlag = Boolean(args.exportWorldModelSweep);
+      const saveOnly = (hasSaveContext || hasCameraCalibration) && !runLiveCheckFlag && !exportWorldModelSweepFlag && !args.includeNetwork && !args.probeSshHost && !args.openSshHost;
 
       if (saveOnly) {
         if (hasSaveContext) writeWorkbenchContext(workspaceDir, args.saveContext);
@@ -5225,6 +5380,23 @@ async function handleToolCall(name, rawArgs) {
       });
       if (liveCheckResult?.receiptSummary) state.gateReceiptStages = liveCheckResult.receiptSummary;
 
+      let worldModelSweepExport = null;
+      if (exportWorldModelSweepFlag) {
+        try {
+          worldModelSweepExport = exportWorkspaceWorldModelSweep(effectiveDir, {
+            state,
+            iphoneParticipant: state.iphoneParticipant,
+            liveServos: liveServos?.ok ? { connected: true, joints: liveServos.joints } : null,
+            trigger: "app_probe_hardware",
+            createSimHandoffIfMissing: true,
+          });
+          state.worldModelSweep = readWorldModelSweepSummary(effectiveDir);
+          state.roboticsEcosystem = detectRoboticsEcosystem(effectiveDir);
+        } catch {
+          // non-fatal on read-only workspace
+        }
+      }
+
       return {
         content: [{
           type: "text",
@@ -5239,6 +5411,7 @@ async function handleToolCall(name, rawArgs) {
             sshProbe && `  SSH (${sshProbe.target}): ${sshProbe.reachable ? `ONLINE (agy=${sshProbe.hasAgy ? "yes" : "missing"}, robot-gate=${sshProbe.hasRobotGate ? "yes" : "missing"})` : `UNREACHABLE (${sshProbe.error})`}`,
             sshLaunch && `  SSH Launch (${sshLaunch.target}): ${sshLaunch.launched ? "opened window" : sshLaunch.reason || sshLaunch.error || "command ready"}`,
             liveCheckResult && `  Live Check (L0): ${liveCheckResult.passed ? "PASS" : "FAIL"} (hardware_drift=${state.gateReceiptStages?.hardware_drift || "NOT_MEASURED"})`,
+            worldModelSweepExport && `  World-Model Sweep: exported ${worldModelSweepExport.summary.frameCount} posed frame(s), ${worldModelSweepExport.summary.relativeTransformCount} relative transform(s) to ${worldModelSweepExport.sweepPath} (0 PL/SIL; ISO 13850 E-stop required).`,
           ].filter(Boolean).join("\n"),
         }],
         structuredContent: {
@@ -5261,6 +5434,7 @@ async function handleToolCall(name, rawArgs) {
           ...(sshProbe ? { sshProbe } : {}),
           ...(sshLaunch ? { sshLaunch } : {}),
           ...(liveCheckResult ? { liveCheckResult } : {}),
+          ...(worldModelSweepExport ? { worldModelSweepExport } : {}),
         },
       };
     }
@@ -6441,7 +6615,19 @@ async function handleToolCall(name, rawArgs) {
             });
             if (args.includeSideDepth && (ipSide.hasLidar || sRes.hasLidar)) {
               const dVis = await lc.depthVisPng();
-              if (dVis?.ok && dVis.buffer) content.push({ type: "image", data: dVis.buffer.toString("base64"), mimeType: "image/png" });
+              if (dVis?.ok && dVis.buffer) {
+                content.push({ type: "image", data: dVis.buffer.toString("base64"), mimeType: "image/png" });
+                try {
+                  if (fs.existsSync(path.join(workspaceDir, ".robot-gate"))) {
+                    fs.mkdirSync(framesDir, { recursive: true });
+                    const dp = path.join(framesDir, "side_depth_vis.png");
+                    fs.writeFileSync(dp, dVis.buffer);
+                    capturedCameras[capturedCameras.length - 1].depthSavedPath = dp;
+                  }
+                } catch {
+                  // non-writable workspace
+                }
+              }
             }
           } else {
             capturedCameras.push({ role: "side", connected: false, error: sRes?.error || lh?.error || "iPhone LiDAR side camera (:8788) unreachable" });
@@ -6554,6 +6740,33 @@ async function handleToolCall(name, rawArgs) {
           correlations.commonReferences.map((e) => `  * ${e.summary}`).join("\n");
       }
 
+      const shouldAutoExportSweep =
+        args.exportWorldModelSweep === true ||
+        (args.exportWorldModelSweep !== false &&
+          captureMode !== "none" &&
+          capturedCameras.some((c) => c.connected) &&
+          fs.existsSync(path.join(workspaceDir, ".robot-gate")));
+      let worldModelSweep = null;
+      if (shouldAutoExportSweep) {
+        try {
+          const swept = exportWorkspaceWorldModelSweep(workspaceDir, {
+            sceneDoc: doc,
+            capturedCameras,
+            correlations,
+            iphoneParticipant,
+            liveServos,
+            trigger: captureMode !== "none" ? `get_scene_marks:${captureMode}` : "get_scene_marks",
+            createSimHandoffIfMissing: args.exportWorldModelSweep === true,
+          });
+          worldModelSweep = swept.summary;
+          content[0].text += `\nWorld-Model Sweep exported: ${swept.summary.frameCount} posed frame(s), ${swept.summary.relativeTransformCount} relative transform(s) (.robot-gate/world_model_sweep.json + transforms.json; 0 PL/SIL; ISO 13850 E-stop required).`;
+        } catch {
+          worldModelSweep = readWorldModelSweepSummary(workspaceDir);
+        }
+      } else {
+        worldModelSweep = readWorldModelSweepSummary(workspaceDir);
+      }
+
       return {
         content,
         structuredContent: {
@@ -6565,6 +6778,7 @@ async function handleToolCall(name, rawArgs) {
           sideGapMeasurement,
           liveServos,
           iphoneParticipant,
+          worldModelSweep,
           cameraPrefs: wbCtx?.cameraPrefs || {},
           notice: SCENE_INFO_NOTICE,
         },
@@ -6893,6 +7107,24 @@ async function handleToolCall(name, rawArgs) {
           wristDeg: args.wristDeg !== undefined && args.wristDeg !== null && Number.isFinite(Number(args.wristDeg)) ? Number(args.wristDeg) : 18,
         });
         const ws = mergeParticipant(readWatchSpaceState(workspaceDir, cellState.preset));
+        let worldModelSweep = null;
+        if (args.exportWorldModelSweep === true || (args.exportWorldModelSweep !== false && fs.existsSync(path.join(workspaceDir, ".robot-gate")))) {
+          try {
+            const swept = exportWorkspaceWorldModelSweep(workspaceDir, {
+              state: cellState,
+              sceneDoc: marksDoc,
+              iphoneParticipant,
+              learningSweep,
+              trigger: "watch_space:learning_sweep_plan",
+              createSimHandoffIfMissing: args.exportWorldModelSweep === true,
+            });
+            worldModelSweep = swept.summary;
+          } catch {
+            worldModelSweep = readWorldModelSweepSummary(workspaceDir);
+          }
+        } else {
+          worldModelSweep = readWorldModelSweepSummary(workspaceDir);
+        }
         if (cellState.initialized) {
           try {
             appendAuditEntry(workspaceDir, {
@@ -6918,6 +7150,7 @@ async function handleToolCall(name, rawArgs) {
             action,
             iphoneParticipant,
             worldModel: learningSweep.worldModel,
+            worldModelSweep,
             helperSensorPair: buildHelperSensorPairing(workspaceDir),
             watchSpace: ws,
             learningSweep,
@@ -7518,12 +7751,29 @@ async function handleToolCall(name, rawArgs) {
       fs.writeFileSync(tmpPath, `${JSON.stringify(handoff, null, 2)}\n`, { mode: 0o600 });
       fs.renameSync(tmpPath, handoffPath);
 
+      let worldModelSweep = null;
+      if (args.includeWorldModelSweep !== false) {
+        try {
+          const swept = exportWorkspaceWorldModelSweep(workspaceDir, {
+            state,
+            sceneDoc,
+            trigger: "app_export_sim_handoff",
+            createSimHandoffIfMissing: true,
+          });
+          worldModelSweep = swept.summary;
+          const linkedDoc = safeReadJsonFile(handoffPath);
+          if (linkedDoc?.worldModelSweep) handoff.worldModelSweep = linkedDoc.worldModelSweep;
+        } catch {
+          worldModelSweep = readWorldModelSweepSummary(workspaceDir);
+        }
+      }
+
       return {
         content: [{
           type: "text",
-          text: `Exported Real-to-Sim handoff to ${handoffPath} (${state.preset}, ${handoff.envelope.keepOuts.length} keep-out(s), ${handoff.sceneMarks.marks.length} mark(s)). Rehearse in [MuJoCo Studio](sidecar://robotics/mujoco_studio/), then run propose_motion -> execute_verified_motion.`,
+          text: `Exported Real-to-Sim handoff to ${handoffPath} (${state.preset}, ${handoff.envelope.keepOuts.length} keep-out(s), ${handoff.sceneMarks.marks.length} mark(s)${worldModelSweep?.present ? `, ${worldModelSweep.frameCount} posed sweep frame(s)` : ""}). Rehearse in [MuJoCo Studio](sidecar://robotics/mujoco_studio/), then run propose_motion -> execute_verified_motion.`,
         }],
-        structuredContent: { ok: true, handoffPath, schema: handoff.schema, exportedAt, handoff, roboticsEcosystem: detectRoboticsEcosystem(workspaceDir), safetyNotice: SAFETY_NOTICE },
+        structuredContent: { ok: true, handoffPath, schema: handoff.schema, exportedAt, handoff, worldModelSweep, roboticsEcosystem: detectRoboticsEcosystem(workspaceDir), safetyNotice: SAFETY_NOTICE },
       };
     }
 
