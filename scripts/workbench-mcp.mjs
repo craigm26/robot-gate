@@ -151,6 +151,10 @@ import {
   readWorldModelSweepSummary,
   writeWorldModelSweep,
 } from "./world-model-sweep.mjs";
+import {
+  exportWorldModelSimArtifacts,
+  readWorldModelSimSummary,
+} from "./world-model-sim.mjs";
 
 import {
   CELL_MEMORY_SAFETY_NOTICE,
@@ -2248,6 +2252,7 @@ function detectRoboticsEcosystem(workspaceDir) {
   const handoffPath = workspaceDir ? path.join(workspaceDir, ".robot-gate", "sim_handoff.json") : null;
   const handoffDoc = handoffPath ? safeReadJsonFile(handoffPath) : null;
   const worldModelSweep = readWorldModelSweepSummary(workspaceDir);
+  const worldModelSim = readWorldModelSimSummary(workspaceDir);
 
   return {
     optIn: true,
@@ -2267,6 +2272,7 @@ function detectRoboticsEcosystem(workspaceDir) {
     workspaceCalibration: { present: calPresent, path: calPresent ? calPath : null, updatedAt: calUpdatedAt, ageHours: calAgeHours, stale: calStale, keys: calKeys, surfaceZ: calSurfaceZ },
     simHandoff: { present: Boolean(handoffDoc), path: handoffDoc ? handoffPath : null, exportedAt: handoffDoc?.exportedAt || null },
     worldModelSweep,
+    worldModelSim,
   };
 }
 
@@ -3795,6 +3801,8 @@ const TOOL_DEFINITIONS = [
         workspaceDir: WS_PROP,
         includeSceneMarks: { type: "boolean", default: true },
         includeWorldModelSweep: { type: "boolean", default: true },
+        includeSimRehearsal: { type: "boolean", default: true },
+        runMujocoPhysics: { type: "boolean", default: true },
         targetWorkspace: { type: "string" },
       },
       additionalProperties: false,
@@ -7768,12 +7776,35 @@ async function handleToolCall(name, rawArgs) {
         }
       }
 
+      let simRehearsal = null;
+      if (args.includeSimRehearsal !== false) {
+        try {
+          const simRes = exportWorldModelSimArtifacts(workspaceDir, {
+            envelope: {
+              workspace: state.envelope.workspace,
+              keepOuts: state.envelope.keepOuts,
+              signed: Boolean(state.charter?.signed),
+              charter_kid: state.charter?.kid || null,
+              limits: state.limits,
+            },
+            presetId: state.preset,
+            runMujocoPhysics: args.runMujocoPhysics !== false,
+            createSimHandoffIfMissing: true,
+          });
+          simRehearsal = simRes.simRehearsal;
+          const linkedDoc = safeReadJsonFile(handoffPath);
+          if (linkedDoc?.simRehearsal) handoff.simRehearsal = linkedDoc.simRehearsal;
+        } catch {
+          simRehearsal = readWorldModelSimSummary(workspaceDir);
+        }
+      }
+
       return {
         content: [{
           type: "text",
-          text: `Exported Real-to-Sim handoff to ${handoffPath} (${state.preset}, ${handoff.envelope.keepOuts.length} keep-out(s), ${handoff.sceneMarks.marks.length} mark(s)${worldModelSweep?.present ? `, ${worldModelSweep.frameCount} posed sweep frame(s)` : ""}). Rehearse in [MuJoCo Studio](sidecar://robotics/mujoco_studio/), then run propose_motion -> execute_verified_motion.`,
+          text: `Exported Real-to-Sim handoff to ${handoffPath} (${state.preset}, ${handoff.envelope.keepOuts.length} keep-out(s), ${handoff.sceneMarks.marks.length} mark(s)${worldModelSweep?.present ? `, ${worldModelSweep.frameCount} posed sweep frame(s)` : ""}${simRehearsal?.scenePath ? `, MuJoCo scene + T0-T4 rehearsal (${simRehearsal.mujocoPhysicsCheck || "checked"})` : ""}). Rehearse in [MuJoCo Studio](sidecar://robotics/mujoco_studio/), then run propose_motion -> execute_verified_motion.`,
         }],
-        structuredContent: { ok: true, handoffPath, schema: handoff.schema, exportedAt, handoff, worldModelSweep, roboticsEcosystem: detectRoboticsEcosystem(workspaceDir), safetyNotice: SAFETY_NOTICE },
+        structuredContent: { ok: true, handoffPath, schema: handoff.schema, exportedAt, handoff, worldModelSweep, simRehearsal, roboticsEcosystem: detectRoboticsEcosystem(workspaceDir), safetyNotice: SAFETY_NOTICE },
       };
     }
 

@@ -4,6 +4,20 @@
 
 ### Added
 
+- **World-Model Sweep -> MuJoCo MJCF & Sim-Perturbation Rehearsal Bridge (`scripts/world-model-sim.mjs`, schema `graft.world_model_sim_rehearsal/0.1`):**
+  Converts exported `.robot-gate/world_model_sweep.json` + `transforms.json` bundles into
+  contact-enabled MuJoCo MJCF scenes (`.robot-gate/world_model_sweep/scene.xml` with `implicitfast` /
+  `elliptic` / `condim="3"` tabletop physics, visual-only `contype="0" conaffinity="0"` keep-in
+  wireframe bounds and SE(3) OAK-D / Wrist FK / iPhone LiDAR camera mounts, and real collision-enabled
+  `contype="1" conaffinity="1"` keep-out AABBs and correlated 3D entities including `build_hat_box`,
+  hollow `open_box` rim walls, and dynamic `freejoint` `red_block` bodies), executes deterministic
+  T0-T4 Envelope 0.2 pre-flight perturbation rehearsals (nominal ALLOW, +/- 5 mm / +/- 12 mm jitter,
+  100% fail-closed DENY on T3 injected closed-box intrusion and T4 out-of-bounds breach) to
+  `.robot-gate/world_model_sweep/sim_rehearsal_report.json` with optional honest local MuJoCo Python
+  50-step settle verification (`passed` or `skipped_not_installed`), links a non-breaking
+  `simRehearsal` pointer into `.robot-gate/sim_handoff.json`, and exposes a direct CLI
+  (`node scripts/world-model-sim.mjs --workspace <dir>`) plus `app_export_sim_handoff` integration
+  while preserving 15 model + 21 app-only = 36 MCP tools (`0 PL/SIL`; hardwired ISO 13850 E-stop required).
 - **Posed Multi-Camera World-Model Sweep Exporter (`scripts/world-model-sweep.mjs`, schema `graft.world_model_sweep/0.1`):**
   Exports deterministic posed multi-camera bundles from OAK-D Lite stereo mast, eye-in-hand Wrist FK,
   and iPhone Pro LiDAR (`:8788`) captures and Learning Sweeps to `.robot-gate/world_model_sweep.json`
