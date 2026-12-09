@@ -16,14 +16,21 @@
   `pqc-hybrid-v1` lease and digest verification, default `dry_run=True` (0 torque), deterministic
   5-stage Watch Space execution (`status`, `start`, `step`, `stop`, `heartbeat`), and RFC 8785
   SHA-256 audit logging (0 PL/SIL credit; hardwired ISO 13850 E-stop required).
-- **Workbench Plugin `0.6.4` (1-Click Offline TOTP QR, Active Perception & 5-Stage Watch Space):**
+- **Workbench Plugin `0.6.4` (Remembered TOTP + Auth via QR, Native Helper Sensor QR, Cross-Camera Correlation, 3D Multi-Sensor Rig & 5-Stage Watch Space):**
   Adds zero-dependency inline SVG QR enrollment (`scripts/qr-svg.mjs`, strict default-deny CSP)
-  inside the Workbench L3 AUTO Trust Popover ("Enroll TOTP QR") with secret-clearing "Hide QR"
-  control, calibrated physical bench kinematics (`computePhysicalBenchPose` / `solvePhysicalBenchDelta`),
-  auto-refreshing OAK-D and iPhone Pro LiDAR 3D depth with 3-pose active-perception wiggle scans
-  (`wiggle_scan_plan`), high-arch obstacle-clearing transits (`buildHighArchBenchSteps`), STS3215
-  tactile grasp verification + load guards, and the 5-stage Watch Space autonomy state machine
-  (`autonomy_step`) ratcheting verified grasps into signed `.graftmem.json` memory.
+  inside the Workbench L3 AUTO Trust Popover with remembered-device protection (`forceRotate`
+  2-click key rotation guard) and single-use 120s LAN **Auth via QR** (`:8789/auth` with
+  `one-time-code` autofill), native **Pair QR** Helper Sensor popover (`graft.helper_sensor/0.1`,
+  Browser Cam RGB vs. Graft Eye LiDAR toggle), calibrated physical bench kinematics
+  (`computePhysicalBenchPose` / `solvePhysicalBenchDelta`), wide parallax **Learning Sweep**
+  (`learning_sweep_plan` + automatic high-clear return to unobstructed `WATCHING_IDLE`),
+  **Cross-Camera Reference-Point Correlation** (`correlateMultiCameraEntities`, per-camera mark
+  overlay filtering, `entityId`/`cameraSource`, wrist eye-in-hand alignment & metric depth fusion),
+  **3D Multi-Sensor Rig** (`resolveSensorRig3D` rendering OAK-D mast, live Wrist FK pod, honest
+  iPhone `CAL`/`OAK-D LOC`/`EST` placement, live mm baselines, triangulation rays, and `Sensors`
+  placement popover), continuous `WATCHING_IDLE` / `CONTAINER_OPEN_CHECK` / `BOX_CLOSED_STOP`
+  standing-order Watch Space loop, high-arch obstacle-clearing transits (`buildHighArchBenchSteps`),
+  STS3215 tactile grasp verification + load guards, and signed `.graftmem.json` memory ratcheting.
 - **Post-Run Live Bench Proof Publisher (`scripts/publish-live-bench-proof.mjs`):**
   Offline-verifies `pqc-hybrid-v1` / Ed25519 `bench-record.json` signatures and SHA-256 hashes of
   all recorded media, enforces `0 PL/SIL` and `ISO 13850` boundary notices, refuses simulated or

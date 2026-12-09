@@ -758,3 +758,75 @@ def test_live_dispatch_requires_dry_run_false_valid_lease_armed_and_estop_clear(
 
     assert verify_audit_chain(tmp_path / cfg.audit_path).valid is True
     assert "\u2014" not in AUTONOMY_RUNNER_SAFETY_NOTICE
+
+
+def test_standing_order_container_open_check_box_closed_stop_and_watching_idle_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _runtime, clock, cfg, _ = _setup_l3_app(tmp_path, monkeypatch)
+    calm = {"connected": True, "gripperPct": 89.0, "servos": [{"name": "shoulder_lift", "loadPct": 10.0}, {"name": "gripper", "loadPct": 3.0}]}
+    held = {"connected": True, "gripperPct": 66.8, "servos": [{"name": "shoulder_lift", "loadPct": 14.0}, {"name": "gripper", "loadPct": 20.0}]}
+
+    # Enter WATCHING_IDLE with continuous_loop=True
+    r = client.post(
+        "/v1/autonomy/runner",
+        json={"action": "step", "event": "watch", "continuous_loop": True, "servo_telemetry": calm},
+    ).json()
+    assert r["ok"] is True
+    assert r["stage"] == "WATCHING_IDLE"
+    assert r["continuous_loop"] is True
+    assert r["executed_on_hardware"] is False
+
+    # Brick placed on white box -> CONTAINER_OPEN_CHECK
+    clock.advance(2.0)
+    r = client.post(
+        "/v1/autonomy/runner",
+        json={"action": "step", "event": "brick_detected", "target_present": True, "servo_telemetry": calm},
+    ).json()
+    assert r["ok"] is True
+    assert r["stage"] == "CONTAINER_OPEN_CHECK"
+
+    # Box is closed -> polite BOX_CLOSED_STOP with operator_alert & zero hardware dispatch
+    clock.advance(2.0)
+    r = client.post(
+        "/v1/autonomy/runner",
+        json={"action": "step", "container_state": "closed", "servo_telemetry": calm},
+    ).json()
+    assert r["ok"] is False
+    assert r["decision"] == "HOLD"
+    assert r["code"] == "BOX_CLOSED_STOP"
+    assert r["stage"] == "BOX_CLOSED_STOP"
+    assert r["executed_on_hardware"] is False
+    assert r["operator_alert"] and "closed" in r["operator_alert"]
+    assert r["recommended_action"] == "notify_box_closed_stop"
+
+    # Box opened -> resumes SCAN_WIGGLE and completes cycle back to WATCHING_IDLE
+    clock.advance(2.0)
+    r = client.post(
+        "/v1/autonomy/runner",
+        json={"action": "step", "event": "container_open", "container_state": "open", "servo_telemetry": calm},
+    ).json()
+    assert r["ok"] is True
+    assert r["stage"] == "SCAN_WIGGLE"
+
+    for payload in (
+        {"action": "step", "servo_telemetry": calm},
+        {"action": "step", "verified_visual": True, "servo_telemetry": calm},
+        {"action": "step", "servo_telemetry": calm},
+        {"action": "step", "servo_telemetry": held},
+        {"action": "step", "verified_visual": True, "servo_telemetry": held},
+        {"action": "step", "verified_visual": True, "servo_telemetry": held},
+        {"action": "step", "verified_visual": True, "servo_telemetry": calm},
+    ):
+        clock.advance(1.0)
+        r = client.post("/v1/autonomy/runner", json=payload).json()
+        assert r["ok"] is True
+    assert r["stage"] == "RATCHET_MEMORY"
+
+    clock.advance(1.0)
+    r = client.post("/v1/autonomy/runner", json={"action": "step", "servo_telemetry": calm}).json()
+    assert r["ok"] is True
+    assert r["stage"] == "WATCHING_IDLE"
+    assert r["recommended_action"] == "park_clear_and_watch"
+    assert verify_audit_chain(tmp_path / cfg.audit_path).valid is True

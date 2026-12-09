@@ -945,6 +945,63 @@ export function buildActiveWiggleScanSteps({
   });
 }
 
+/**
+ * Build a bold, multi-pose "Learning Sweep" trajectory (wide parallax left/center/right +
+ * elevation shift + automatic return to unobstructed high-clear Home) so multi-camera vision
+ * can calibrate its empirical visual Jacobian and build a full world model without occluding
+ * the overhead OAK-D camera (0 PL/SIL).
+ */
+export function buildLearningSweepSteps({
+  presetId = "so-arm101",
+  panSweepDeg = [-24, 0, 24],
+  midLiftDeg = -42,
+  elbowDeg = 48,
+  wristDeg = 18,
+  homeLiftDeg = -48,
+  homeElbowDeg = 38,
+  homeWristDeg = 5,
+  gripperPct = 90,
+  velocityMps = 0.08,
+} = {}) {
+  const kin = getPresetKinematics(presetId);
+  const lim = kin.jointLimitsDeg;
+  const cMidLift = clampFinite(midLiftDeg, lim.shoulder_lift.min, lim.shoulder_lift.max, -42);
+  const cElbow = clampFinite(elbowDeg, lim.elbow_flex.min, lim.elbow_flex.max, 48);
+  const cWrist = clampFinite(wristDeg, lim.wrist_flex.min, lim.wrist_flex.max, 18);
+  const cHomeLift = clampFinite(homeLiftDeg, lim.shoulder_lift.min, lim.shoulder_lift.max, -48);
+  const cHomeElbow = clampFinite(homeElbowDeg, lim.elbow_flex.min, lim.elbow_flex.max, 38);
+  const cHomeWrist = clampFinite(homeWristDeg, lim.wrist_flex.min, lim.wrist_flex.max, 5);
+  const pans = (Array.isArray(panSweepDeg) && panSweepDeg.length ? panSweepDeg : [-24, 0, 24]).slice(0, 5);
+  const sweepSteps = pans.map((rawPan, idx) => {
+    const pan = r2(clampFinite(rawPan, lim.shoulder_pan.min, lim.shoulder_pan.max, 0));
+    const joints = { shoulder_pan: pan, shoulder_lift: r2(cMidLift), elbow_flex: r2(cElbow), wrist_flex: r2(cWrist), wrist_roll: 0 };
+    return {
+      label: `Learning sweep ${idx + 1}/${pans.length} (wide parallax pan ${pan >= 0 ? "+" : ""}${pan} deg)`,
+      joints_deg: joints,
+      target_m: computeArmLinks3D(kin.presetId, joints, { gripperPct }).tcp_m,
+      gripper_open: true,
+      gripper_pct: gripperPct,
+      velocity_mps: velocityMps,
+    };
+  });
+  const homeJoints = {
+    shoulder_pan: 0,
+    shoulder_lift: r2(cHomeLift),
+    elbow_flex: r2(cHomeElbow),
+    wrist_flex: r2(cHomeWrist),
+    wrist_roll: 0,
+  };
+  sweepSteps.push({
+    label: "Auto-home to unobstructed WATCHING_IDLE pose",
+    joints_deg: homeJoints,
+    target_m: computeArmLinks3D(kin.presetId, homeJoints, { gripperPct }).tcp_m,
+    gripper_open: true,
+    gripper_pct: gripperPct,
+    velocity_mps: velocityMps,
+  });
+  return sweepSteps;
+}
+
 export function computeAnalyticalJoints(presetId, tcp_m, existingJoints = null) {
   const norm = normalizePresetId(presetId);
   const preset = getPreset(norm);

@@ -109,10 +109,19 @@ import {
 
 import {
   advanceAutonomyStage,
+  buildLearningSweepPlan,
   buildSimulatedScenarioObjects,
   buildWiggleScanPlan,
+  buildWorldModelSummary,
+  cameraSourceLabel,
   configureWatchSpace,
+  correlateMultiCameraEntities,
+  inferMarkCameraSource,
+  inferMarkEntityId,
+  normalizeCameraSource,
+  normalizeEntityId,
   readWatchSpaceState,
+  resolveSensorRig3D,
   runWatchSpaceTick,
   saveWatchSpaceState,
 } from "./watch-space.mjs";
@@ -121,6 +130,8 @@ import {
   DEFAULT_L3_LEASE_MIN,
   MAX_L3_LEASE_MIN,
   PENDING_PROPOSAL_REL,
+  consumeAuthQrSession,
+  createAuthQrSession,
   enrollTotpWithQrSvg,
   heartbeatAutonomyLease,
   mintAutonomyLease,
@@ -129,6 +140,12 @@ import {
   verify2faCode,
   verifyAutonomyLease,
 } from "./autonomy-lease.mjs";
+import {
+  getLanAddresses,
+  loadOrCreateSensorToken,
+  pickPhoneAddress,
+} from "./lidar-sensor-bridge.mjs";
+import { renderQrSvg } from "./qr-svg.mjs";
 
 import {
   CELL_MEMORY_SAFETY_NOTICE,
@@ -1596,6 +1613,13 @@ function normalizeSceneMark(input, source) {
   }
   const note = String(m.note ?? "").trim().slice(0, 400);
   if (note) out.note = note;
+  const entityId = normalizeEntityId(m.entityId || m.entity_id);
+  if (entityId) out.entityId = entityId;
+  const camSrc = normalizeCameraSource(m.cameraSource || m.camera_source);
+  if (camSrc) out.cameraSource = camSrc;
+  if (m.cameraPoseAtMark && typeof m.cameraPoseAtMark === "object") {
+    out.cameraPoseAtMark = m.cameraPoseAtMark;
+  }
   out.source = source === "model" ? "model" : "operator";
   return { mark: out };
 }
@@ -1609,25 +1633,61 @@ function upsertSceneMark(workspaceDir, input, source, extra = {}) {
   if (res.error) return { ok: false, error: res.error };
   const doc = readSceneMarks(workspaceDir);
   const now = new Date().toISOString();
+  const resolvedCam =
+    res.mark.cameraSource ||
+    normalizeCameraSource(extra.cameraSource) ||
+    normalizeCameraSource(extra.depth?.source) ||
+    normalizeCameraSource(doc.frame?.source) ||
+    "oakd-lite";
   const wantId = typeof input?.id === "string" && input.id.trim() ? input.id.trim() : null;
   let idx = wantId ? doc.marks.findIndex((m) => m.id === wantId) : -1;
   if (wantId && idx < 0) return { ok: false, error: `no mark with id '${wantId}'` };
   if (idx < 0 && source === "model") {
-    idx = doc.marks.findIndex((m) => m.source === "model" && String(m.label).toLowerCase() === res.mark.label.toLowerCase());
+    idx = doc.marks.findIndex(
+      (m) =>
+        m.source === "model" &&
+        String(m.label).toLowerCase() === res.mark.label.toLowerCase() &&
+        inferMarkCameraSource(m, doc.frame?.source) === resolvedCam,
+    );
   }
   let mark;
   if (idx >= 0) {
     const prev = doc.marks[idx];
-    mark = { ...res.mark, id: prev.id, source: prev.source || res.mark.source, createdAt: prev.createdAt || now, updatedAt: now, lastEditedBy: source };
+    const finalCam = res.mark.cameraSource || normalizeCameraSource(extra.cameraSource) || prev.cameraSource || resolvedCam;
+    const finalEntityId =
+      res.mark.entityId ||
+      (input?.entityId === "" ? null : prev.entityId) ||
+      inferMarkEntityId({ ...res.mark, id: prev.id }, doc.marks);
+    mark = {
+      ...res.mark,
+      id: prev.id,
+      cameraSource: finalCam,
+      ...(finalEntityId ? { entityId: finalEntityId } : {}),
+      source: prev.source || res.mark.source,
+      createdAt: prev.createdAt || now,
+      updatedAt: now,
+      lastEditedBy: source,
+    };
     if (res.mark.kind === "point") { delete mark.w; delete mark.h; }
     if (input?.note === undefined && prev.note && !mark.note) mark.note = prev.note;
+    if (extra.cameraPoseAtMark && !mark.cameraPoseAtMark) mark.cameraPoseAtMark = extra.cameraPoseAtMark;
+    else if (prev.cameraPoseAtMark && !mark.cameraPoseAtMark) mark.cameraPoseAtMark = prev.cameraPoseAtMark;
     const measured = extra.depth && extra.depth.median_m !== null && extra.depth.median_m !== undefined;
     if (measured || (extra.depth && !(sameMarkGeometry(prev, mark) && prev.depth?.median_m))) mark.depth = extra.depth;
     else if (sameMarkGeometry(prev, mark) && prev.depth) mark.depth = prev.depth;
     doc.marks[idx] = mark;
   } else {
     if (doc.marks.length >= SCENE_MARKS_MAX) return { ok: false, error: `at most ${SCENE_MARKS_MAX} marks; delete some first` };
-    mark = { ...res.mark, id: `m-${sha256Hex(`${now}:${Math.random()}:${res.mark.label}`).slice(0, 8)}`, createdAt: now, updatedAt: now };
+    const finalEntityId = res.mark.entityId || inferMarkEntityId(res.mark, doc.marks);
+    mark = {
+      ...res.mark,
+      cameraSource: resolvedCam,
+      ...(finalEntityId ? { entityId: finalEntityId } : {}),
+      id: `m-${sha256Hex(`${now}:${Math.random()}:${res.mark.label}`).slice(0, 8)}`,
+      createdAt: now,
+      updatedAt: now,
+    };
+    if (extra.cameraPoseAtMark && !mark.cameraPoseAtMark) mark.cameraPoseAtMark = extra.cameraPoseAtMark;
     if (extra.depth) mark.depth = extra.depth;
     doc.marks.push(mark);
   }
@@ -1660,7 +1720,7 @@ function writeSceneImages(workspaceDir, args) {
   return { ok: true, written };
 }
 
-function formatSceneMarksText(doc) {
+function formatSceneMarksText(doc, correlations = null) {
   const lines = [];
   if (!doc.marks.length) {
     lines.push("No scene marks yet (mark objects on Workbench camera or call annotate_scene).");
@@ -1668,7 +1728,18 @@ function formatSceneMarksText(doc) {
     lines.push(`${doc.marks.length} scene mark(s) (normalized 0..1, x right, y down):`);
     for (const m of doc.marks) {
       const geom = m.kind === "box" ? `box x=${m.x} y=${m.y} w=${m.w} h=${m.h}` : `point x=${m.x} y=${m.y}`;
-      lines.push(`- [${m.id}] "${m.label}" role=${m.role} ${geom} by ${m.source}${m.note ? ` note: ${m.note}` : ""}${formatMarkDepth(m.depth)}`);
+      const cam = inferMarkCameraSource(m, doc.frame?.source);
+      const eid = inferMarkEntityId(m, doc.marks);
+      lines.push(
+        `- [${m.id}] "${m.label}" role=${m.role} cam=${cameraSourceLabel(cam)}${eid ? ` entity=${eid}` : ""} ${geom} by ${m.source}${m.note ? ` note: ${m.note}` : ""}${formatMarkDepth(m.depth)}`,
+      );
+    }
+  }
+  const corr = correlations || correlateMultiCameraEntities({ sceneMarks: doc.marks, frameSource: doc.frame?.source });
+  if (corr.commonReferences.length > 0) {
+    lines.push(`Correlated multi-camera reference points (${corr.commonReferences.length}, 0 PL/SIL):`);
+    for (const e of corr.commonReferences) {
+      lines.push(`  * ${e.summary}`);
     }
   }
   if (doc.frame) {
@@ -2453,6 +2524,14 @@ function enrichCellState(
   const autonomyLease = readAutonomyLeaseSummary(workspaceDir, {
     softwareHoldOverride: Boolean(baseState.estop?.softwareHold),
   });
+  const sceneDocForRig = readSceneMarks(workspaceDir);
+  const sensorRig = resolveSensorRig3D({
+    sensorRig: workbenchContext?.sensorRig || null,
+    sceneMarks: sceneDocForRig?.marks || [],
+    iphoneParticipant,
+    cameras: camerasStatus,
+    cellState: { ...baseState, workbenchContext },
+  });
 
   return {
     ...baseState,
@@ -2462,6 +2541,7 @@ function enrichCellState(
     namedPoses: BOB_NAMED_POSES,
     mount,
     cameraPrefs: workbenchContext?.cameraPrefs && typeof workbenchContext.cameraPrefs === "object" ? workbenchContext.cameraPrefs : {},
+    sensorRig,
     bridgeService,
     watchSpace,
     cellMemory,
@@ -3009,6 +3089,8 @@ const TOOL_DEFINITIONS = [
         h: { type: "number", minimum: 0, maximum: 1 },
         note: { type: "string" },
         id: { type: "string" },
+        entityId: { type: "string", description: "Canonical physical object id shared across cameras (e.g. 'red_block') to correlate OAK-D, Wrist, and Side LiDAR sightings (0 PL/SIL)." },
+        cameraSource: { type: "string", enum: ["oakd-lite", "usb-webcam", "iphone-lidar", "iphone-rgb"], description: "Camera view where this mark was drawn so overlays stay per-camera and correlate across views." },
         trayGrid: {
           type: "object",
           description: "Generate rows x cols named tray slot marks from 3 corners (origin, colEnd, rowEnd) plus optional perspective 4th corner (diagEnd) in normalized 0..1 camera coordinates. 0 PL/SIL information only.",
@@ -3046,7 +3128,7 @@ const TOOL_DEFINITIONS = [
     inputSchema: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["status", "configure", "tick", "simulate", "wiggle_scan_plan", "autonomy_step"] },
+        action: { type: "string", enum: ["status", "configure", "tick", "simulate", "wiggle_scan_plan", "learning_sweep_plan", "autonomy_step"] },
         enabled: { type: "boolean" },
         mode: { type: "string", enum: ["shadow_l0", "assist_l1", "autonomous_l3"] },
         goal: { type: "string" },
@@ -3084,10 +3166,13 @@ const TOOL_DEFINITIONS = [
         liftDeg: { type: "number", description: "Optional high-clear shoulder_lift angle in degrees for wiggle_scan_plan (default 12)." },
         elbowDeg: { type: "number", description: "Optional elbow_flex angle in degrees for wiggle_scan_plan (default 48)." },
         wristDeg: { type: "number", description: "Optional wrist_flex angle in degrees for wiggle_scan_plan (default 20)." },
-        autonomyEvent: { type: "string", enum: ["step", "aligned", "airborne", "over_box", "released", "reset"], description: "Event trigger for action='autonomy_step'." },
+        autonomyEvent: { type: "string", enum: ["step", "watch", "brick_detected", "container_open", "container_closed", "container_unclear", "parked_clear", "aligned", "airborne", "over_box", "released", "reset"], description: "Event trigger for action='autonomy_step'." },
         verifiedVisual: { type: "boolean", description: "Visual verification confirmation flag for action='autonomy_step'." },
         targetLabel: { type: "string", description: "Target object label for action='autonomy_step'." },
         containerLabel: { type: "string", description: "Target container label for action='autonomy_step'." },
+        containerState: { type: "string", enum: ["open", "closed", "blocked", "unknown"], description: "Observed target container state (0 PL/SIL). Closed/blocked/unknown halts in BOX_CLOSED_STOP and alerts the operator." },
+        targetPresent: { type: "boolean", description: "Whether the target object is settled on the pickup surface for standing-order WATCHING_IDLE trigger." },
+        continuousLoop: { type: "boolean", description: "When true, completed cycles return to high-clear WATCHING_IDLE ready for the next object." },
         sizeMm: { type: "array", items: { type: "number" }, description: "Target object dimensions [L, W, H] in mm for memory ratcheting." },
         graspXyzM: { type: "array", items: { type: "number" }, description: "Verified grasp XYZ in metres for memory ratcheting." },
         graspJointsDeg: { type: "object", additionalProperties: true, description: "Optional grasp joint angles for high-arch transit preview." },
@@ -3348,6 +3433,9 @@ const TOOL_DEFINITIONS = [
         heartbeatOnly: { type: "boolean", description: "Refresh the 30s L3 dead-man heartbeat without changing trust tier; auto-demotes to L0_OBSERVE if expired." },
         revokeLease: { type: "boolean", description: "Immediately revoke any active L3 signed autonomy lease." },
         enrollTotp: { type: "boolean", description: "Enroll offline RFC 6238 TOTP authenticator for this cell and return one-time inline SVG QR for operator scan (app-only UI)." },
+        forceRotate: { type: "boolean", description: "Explicit confirmation to rotate/replace an already-registered TOTP authenticator key (default false; protects remembered devices)." },
+        authQr: { type: "boolean", description: "Generate a single-use 120s Auth QR SVG for an already-registered authenticator device to unlock L3 via iPhone scan (app-only UI)." },
+        pollAuthSession: { type: "string", description: "Poll/consume a single-use Auth QR session ID after the operator approves on their registered phone (app-only UI)." },
         heartbeatTimeoutS: { type: "number", description: "L3 dead-man heartbeat timeout in seconds (10-60, default 30)." },
         reason: { type: "string" },
         leaseMinutes: { type: "number", description: "Lease TTL in minutes (default 60 for L3, max 240 / 4h)." },
@@ -4722,6 +4810,41 @@ function writeScaffoldedCellAndReset(workspaceDir, args) {
   return { presetId, result, state: enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR), { resolvedFrom: "explicit" }) };
 }
 
+function buildHelperSensorPairing(workspaceDir) {
+  try {
+    const lanAddresses = getLanAddresses();
+    const lanHost = pickPhoneAddress(lanAddresses);
+    const httpPort = Number(process.env.GRAFT_LIDAR_PORT || 8788) || 8788;
+    const httpsPort = Number(process.env.GRAFT_LIDAR_HTTPS_PORT || 8789) || 8789;
+    const tokInfo = loadOrCreateSensorToken(workspaceDir);
+    const httpUrl = `http://${lanHost}:${httpPort}`;
+    const httpsBaseUrl = `https://${lanHost}:${httpsPort}`;
+    const browserUrl = `${httpsBaseUrl}/?token=${encodeURIComponent(tokInfo.token)}`;
+    const appUri = `graft-lidar://pair?url=${encodeURIComponent(httpUrl)}&token=${encodeURIComponent(tokInfo.token)}`;
+    const browserQrSvg = renderQrSvg(browserUrl, { moduleSize: 4, quietZone: 4, dark: "#000000", light: "#ffffff" });
+    const appQrSvg = renderQrSvg(appUri, { moduleSize: 4, quietZone: 4, dark: "#000000", light: "#ffffff" });
+    return {
+      ok: true,
+      lanHost,
+      lanAddresses,
+      httpUrl,
+      httpsBaseUrl,
+      browserUrl,
+      appUri,
+      token: tokInfo.token,
+      browserQrSvg,
+      appQrSvg,
+      modes: {
+        browser: "Any iPhone, iPad, or Android browser (RGB + IMU; Safari does not expose ARKit LiDAR).",
+        app: "Native Graft Eye app on iPhone Pro or iPad Pro (RGB + metric ToF LiDAR depth + 6-DoF ARKit pose).",
+      },
+      safetyNotice: "0 PL/SIL ephemeral helper sensor only; zero actuation or L3 unlock authority.",
+    };
+  } catch {
+    return null;
+  }
+}
+
 /* -------------------------------------------------------------------------- */
 /*  Tool Dispatcher                                                           */
 /* -------------------------------------------------------------------------- */
@@ -4829,6 +4952,7 @@ async function handleToolCall(name, rawArgs) {
           trustTier: state.trust.level,
           tcp: state.tcp_m,
           bounds: buildBoundsSummary(state),
+          helperSensorPair: buildHelperSensorPairing(state.workspaceDir || workspaceDir),
           presets: PRESET_LIST,
           demoMoves: DEMO_MOVES,
         },
@@ -4962,7 +5086,13 @@ async function handleToolCall(name, rawArgs) {
       ]);
       return {
         content: [{ type: "text", text: formatStateSummary(state, { compact: true }) }],
-        structuredContent: { ...state, recommendedDrivers: driverScan.recommendedDrivers, presets: PRESET_LIST, demoMoves: DEMO_MOVES },
+        structuredContent: {
+          ...state,
+          helperSensorPair: buildHelperSensorPairing(state.workspaceDir || workspaceDir),
+          recommendedDrivers: driverScan.recommendedDrivers,
+          presets: PRESET_LIST,
+          demoMoves: DEMO_MOVES,
+        },
       };
     }
 
@@ -5261,15 +5391,29 @@ async function handleToolCall(name, rawArgs) {
       if (args.enrollTotp === true) {
         const enrolled = enrollTotpWithQrSvg(effectiveDir, {
           accountName: stateBefore.cellName || path.basename(effectiveDir),
+          forceRotate: Boolean(args.forceRotate),
         });
         const autonomyLease = readAutonomyLeaseSummary(effectiveDir, {
           softwareHoldOverride: Boolean(stateBefore.estop?.softwareHold),
         });
+        if (!enrolled.ok) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: enrolled.error || "TOTP enrollment blocked (device already registered)." }],
+            structuredContent: {
+              ok: false,
+              alreadyEnrolled: Boolean(enrolled.alreadyEnrolled),
+              code: enrolled.code || "TOTP_ALREADY_ENROLLED",
+              error: enrolled.error,
+              autonomyLease,
+            },
+          };
+        }
         return {
           content: [
             {
               type: "text",
-              text: `Offline RFC 6238 TOTP authenticator enrolled for ${enrolled.accountName} (saved 0600 at ${enrolled.path}; scan inline SVG QR in Workbench; 0 PL/SIL).`,
+              text: `Offline RFC 6238 TOTP authenticator ${enrolled.rotated ? "rotated" : "registered"} for ${enrolled.accountName} (saved 0600 at ${enrolled.path}; scan inline SVG QR in Workbench; 0 PL/SIL).`,
             },
           ],
           structuredContent: {
@@ -5277,6 +5421,8 @@ async function handleToolCall(name, rawArgs) {
             totpEnrollment: {
               issuer: enrolled.issuer,
               accountName: enrolled.accountName,
+              enrolledAtUtc: enrolled.enrolledAtUtc,
+              rotated: Boolean(enrolled.rotated),
               otpauthUri: enrolled.otpauthUri,
               secretBase32: enrolled.secretBase32,
               qrSvg: enrolled.qrSvg,
@@ -5285,6 +5431,54 @@ async function handleToolCall(name, rawArgs) {
             autonomyLease,
           },
         };
+      }
+
+      if (args.authQr === true) {
+        const pairInfo = buildHelperSensorPairing(effectiveDir);
+        const sess = createAuthQrSession(effectiveDir, {
+          ttlMinutes: Number(args.leaseMinutes ?? args.ttlMinutes ?? DEFAULT_L3_LEASE_MIN) || DEFAULT_L3_LEASE_MIN,
+          approveBaseUrl: pairInfo?.httpsBaseUrl || null,
+        });
+        const autonomyLease = readAutonomyLeaseSummary(effectiveDir, {
+          softwareHoldOverride: Boolean(stateBefore.estop?.softwareHold),
+        });
+        if (!sess.ok) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: sess.error || "Auth QR could not be generated." }],
+            structuredContent: { ok: false, code: sess.code, error: sess.error, autonomyLease },
+          };
+        }
+        return {
+          content: [{ type: "text", text: `Single-use Auth QR ready (${sess.ttlSeconds}s TTL). Scan with your registered iPhone to approve L3 AUTO (0 PL/SIL).` }],
+          structuredContent: {
+            ok: true,
+            authQrSession: sess,
+            autonomyLease,
+          },
+        };
+      }
+
+      let qrSessionApproved = null;
+      if (typeof args.pollAuthSession === "string" && args.pollAuthSession.trim()) {
+        const poll = consumeAuthQrSession(effectiveDir, args.pollAuthSession.trim());
+        const autonomyLease = readAutonomyLeaseSummary(effectiveDir, {
+          softwareHoldOverride: Boolean(stateBefore.estop?.softwareHold),
+        });
+        if (!poll.ok) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: poll.error || "Auth QR session invalid or expired." }],
+            structuredContent: { ok: false, authSessionStatus: poll.status || "invalid", code: poll.code, error: poll.error, autonomyLease },
+          };
+        }
+        if (poll.status === "pending") {
+          return {
+            content: [{ type: "text", text: "Waiting for operator approval on registered phone (0 PL/SIL)." }],
+            structuredContent: { ok: true, authSessionStatus: "pending", sessionId: poll.sessionId, expiresAtUtc: poll.expiresAtUtc, autonomyLease },
+          };
+        }
+        qrSessionApproved = poll;
       }
 
       if (Boolean(args.heartbeatOnly)) {
@@ -5342,7 +5536,7 @@ async function handleToolCall(name, rawArgs) {
         };
       }
 
-      const targetLevel = normalizeTrustLevel(args.level ?? args.tier ?? args.targetLevel);
+      const targetLevel = qrSessionApproved ? "L3_FROZEN" : normalizeTrustLevel(args.level ?? args.tier ?? args.targetLevel);
       if (!targetLevel || !TRUST_ORDER.includes(targetLevel)) {
         return { isError: true, content: [{ type: "text", text: `Invalid trust level '${String(args.level ?? "")}'. Expected: ${TRUST_ORDER.join(", ")} (0-3).` }], structuredContent: { ...stateBefore, trustChange: { ok: false, error: "Invalid trust level" } } };
       }
@@ -5381,7 +5575,9 @@ async function handleToolCall(name, rawArgs) {
             "Requires humanConfirmed, estopVerified, and 6-digit 2FA authCode",
           );
         }
-        twoFaVerification = verify2faCode(effectiveDir, args.authCode);
+        twoFaVerification = qrSessionApproved
+          ? { ok: true, factor: qrSessionApproved.factor || "totp_rfc6238", detail: "Approved via registered iPhone Auth QR" }
+          : verify2faCode(effectiveDir, args.authCode);
         if (!twoFaVerification.ok) {
           return denyTrust(
             `DENY (${twoFaVerification.code || "L3_2FA_REQUIRED"}): ${twoFaVerification.error}`,
@@ -5422,7 +5618,7 @@ async function handleToolCall(name, rawArgs) {
         }
       }
 
-      const defaultMin = targetLevel === "L3_FROZEN" ? DEFAULT_L3_LEASE_MIN : 30;
+      const defaultMin = targetLevel === "L3_FROZEN" ? (qrSessionApproved?.ttlMinutes || DEFAULT_L3_LEASE_MIN) : 30;
       const leaseMinutes = Math.max(1, Math.min(MAX_L3_LEASE_MIN, Math.round(Number(args.leaseMinutes ?? args.ttlMinutes ?? defaultMin) || defaultMin)));
       const leaseExpiresAt = targetLevel === "L0_OBSERVE" ? null : new Date(Date.now() + leaseMinutes * 60_000).toISOString();
       const rt = readRuntimeState(effectiveDir, STATE_DIR);
@@ -5456,6 +5652,7 @@ async function handleToolCall(name, rawArgs) {
         structuredContent: {
           ...state,
           trustTier: state.trust.level,
+          ...(qrSessionApproved ? { authQrUnlocked: true, authSessionStatus: "approved" } : {}),
           trustChange: {
             ok: true,
             from: stateBefore.trust.level,
@@ -5463,6 +5660,7 @@ async function handleToolCall(name, rawArgs) {
             reason,
             leaseExpiresAt: mintedLease?.expiresAtUtc || leaseExpiresAt,
             ...(mintedLease ? { leaseId: mintedLease.leaseId, authFactor: mintedLease.authFactor, heartbeatTimeoutS: mintedLease.heartbeatTimeoutS } : {}),
+            ...(qrSessionApproved ? { authQrSessionId: qrSessionApproved.sessionId } : {}),
             bridgeForwarded,
             ...(bridgeResponse ? { bridgeResponse } : {}),
           },
@@ -6345,10 +6543,22 @@ async function handleToolCall(name, rawArgs) {
         }
       }
 
+      const correlations = correlateMultiCameraEntities({
+        sceneMarks: doc.marks,
+        cellState: loadCellState(workspaceDir, STATE_DIR),
+        iphoneParticipant,
+        frameSource: doc.frame?.source,
+      });
+      if (correlations.commonReferences.length > 0 && !String(content[0]?.text || "").includes("Correlated multi-camera reference")) {
+        content[0].text += `\nCorrelated multi-camera reference points (${correlations.commonReferences.length}, 0 PL/SIL):\n` +
+          correlations.commonReferences.map((e) => `  * ${e.summary}`).join("\n");
+      }
+
       return {
         content,
         structuredContent: {
           ...doc,
+          correlations,
           image: imageKind,
           depthImage,
           capturedCameras,
@@ -6443,20 +6653,32 @@ async function handleToolCall(name, rawArgs) {
       }
       const pre = normalizeSceneMark(args, "model");
       if (pre.error) return { isError: true, content: [{ type: "text", text: `annotate_scene: ${pre.error}` }], structuredContent: { ok: false, error: pre.error } };
-      const depth = await measureMarkDepth(pre.mark, readSceneMarks(workspaceDir).frame, workspaceDir);
-      const res = upsertSceneMark(workspaceDir, args, "model", { depth });
+      const curDoc = readSceneMarks(workspaceDir);
+      const effectiveCam = pre.mark.cameraSource || curDoc.frame?.source || "oakd-lite";
+      const depth = await measureMarkDepth(pre.mark, effectiveCam === curDoc.frame?.source ? curDoc.frame : { source: effectiveCam }, workspaceDir);
+      const baseCell = loadCellState(workspaceDir, STATE_DIR);
+      const cameraPoseAtMark = effectiveCam === "usb-webcam" && Array.isArray(baseCell?.tcp_m)
+        ? { tcp_m: baseCell.tcp_m, capturedAt: new Date().toISOString() }
+        : null;
+      const res = upsertSceneMark(workspaceDir, args, "model", { depth, cameraSource: effectiveCam, cameraPoseAtMark });
       if (!res.ok) return { isError: true, content: [{ type: "text", text: `annotate_scene: ${res.error}` }], structuredContent: res };
       const m = res.mark;
+      const correlations = correlateMultiCameraEntities({ sceneMarks: res.doc.marks, cellState: baseCell, frameSource: res.doc.frame?.source });
+      const linkedEntity = correlations.commonReferences.find((e) => e.entityId === m.entityId);
       return {
-        content: [{ type: "text", text: `Saved mark ${m.id} "${m.label}" (${m.role}, ${m.kind})${formatMarkDepth(m.depth)}. ${m.depth ? `${DEPTH_NOTICE} ` : ""}${SCENE_INFO_NOTICE}` }],
-        structuredContent: { ok: true, mark: m, count: res.doc.marks.length },
+        content: [{
+          type: "text",
+          text: `Saved mark ${m.id} "${m.label}" (${m.role}, ${m.kind}, cam=${cameraSourceLabel(m.cameraSource || effectiveCam)}${m.entityId ? `, entity=${m.entityId}` : ""})${formatMarkDepth(m.depth)}.${linkedEntity ? ` ${linkedEntity.summary}.` : ""} ${m.depth ? `${DEPTH_NOTICE} ` : ""}${SCENE_INFO_NOTICE}`,
+        }],
+        structuredContent: { ok: true, mark: m, count: res.doc.marks.length, correlations },
       };
     }
 
     case "watch_space": {
       const action = String(args.action || "status").trim().toLowerCase();
+      const wantLiveProbe = action === "autonomy_step" && args.useLiveCamera !== false;
       const [cellState, lidarH] = await Promise.all([
-        loadEnrichedCellState(workspaceDir, { probeLive: false }),
+        loadEnrichedCellState(workspaceDir, { probeLive: wantLiveProbe, readServos: wantLiveProbe }),
         lidarClientFromEnv().health().catch(() => ({ ok: false, connected: false })),
       ]);
       const iphoneParticipant = normalizeIphoneParticipant(lidarH);
@@ -6655,6 +6877,54 @@ async function handleToolCall(name, rawArgs) {
         };
       }
 
+      if (action === "learning_sweep_plan") {
+        const panSweepDeg = Array.isArray(args.panSweepDeg) && args.panSweepDeg.length > 0
+          ? args.panSweepDeg.map(Number).filter(Number.isFinite)
+          : [-24, 0, 24];
+        const marksDoc = readSceneMarks(workspaceDir);
+        const learningSweep = buildLearningSweepPlan({
+          cellState,
+          sceneMarks: marksDoc?.marks || [],
+          iphoneParticipant,
+          cameras: cellState.cameras || null,
+          panSweepDeg: panSweepDeg.length > 0 ? panSweepDeg : [-24, 0, 24],
+          midLiftDeg: args.liftDeg !== undefined && args.liftDeg !== null && Number.isFinite(Number(args.liftDeg)) ? Number(args.liftDeg) : -42,
+          elbowDeg: args.elbowDeg !== undefined && args.elbowDeg !== null && Number.isFinite(Number(args.elbowDeg)) ? Number(args.elbowDeg) : 48,
+          wristDeg: args.wristDeg !== undefined && args.wristDeg !== null && Number.isFinite(Number(args.wristDeg)) ? Number(args.wristDeg) : 18,
+        });
+        const ws = mergeParticipant(readWatchSpaceState(workspaceDir, cellState.preset));
+        if (cellState.initialized) {
+          try {
+            appendAuditEntry(workspaceDir, {
+              event: "WATCH_SPACE_LEARNING_SWEEP_PLAN",
+              approved: learningSweep.ok,
+              planHash: learningSweep.planHash,
+              minMarginMm: learningSweep.minMarginMm,
+              steps: learningSweep.steps.length,
+              marksCount: learningSweep.worldModel.totalMarks,
+            });
+          } catch { /* non-fatal */ }
+        }
+        const sugg = learningSweep.worldModel.sensorSuggestions.length
+          ? ` Sensor note: ${learningSweep.worldModel.sensorSuggestions[0]}`
+          : "";
+        return {
+          content: [{
+            type: "text",
+            text: `Watch Space learning sweep (${learningSweep.ok ? "GATE ALLOW" : "GATE DENY"}, ${learningSweep.steps.length} poses incl. auto-home, min margin ${learningSweep.minMarginMm}mm, ${learningSweep.worldModel.totalMarks} marks, ${learningSweep.worldModel.accessories.length} accessories): 0 torque preview only.${sugg} (0 PL/SIL; ISO 13850 E-stop required.)`,
+          }],
+          structuredContent: {
+            ok: learningSweep.ok,
+            action,
+            iphoneParticipant,
+            worldModel: learningSweep.worldModel,
+            helperSensorPair: buildHelperSensorPairing(workspaceDir),
+            watchSpace: ws,
+            learningSweep,
+          },
+        };
+      }
+
       if (action === "wiggle_scan_plan") {
         const panSweepDeg = Array.isArray(args.panSweepDeg) && args.panSweepDeg.length > 0
           ? args.panSweepDeg.map(Number).filter(Number.isFinite)
@@ -6713,6 +6983,9 @@ async function handleToolCall(name, rawArgs) {
           iphoneParticipant,
           targetLabel: args.targetLabel || null,
           containerLabel: args.containerLabel || null,
+          containerState: typeof args.containerState === "string" ? args.containerState : null,
+          targetPresent: typeof args.targetPresent === "boolean" ? args.targetPresent : null,
+          continuousLoop: typeof args.continuousLoop === "boolean" ? args.continuousLoop : null,
           sizeMm: Array.isArray(args.sizeMm) && args.sizeMm.length === 3 ? args.sizeMm.map(Number) : [32, 16, 10],
           graspXyzM: Array.isArray(args.graspXyzM) && args.graspXyzM.length === 3 ? args.graspXyzM.map(Number) : null,
           graspJointsDeg: args.graspJointsDeg && typeof args.graspJointsDeg === "object" ? args.graspJointsDeg : null,
@@ -6720,6 +6993,11 @@ async function handleToolCall(name, rawArgs) {
           note: typeof args.note === "string" ? args.note : "",
         });
         const ws = mergeParticipant(stepRes.watchSpace);
+        if (stepRes.autonomy.stage === "BOX_CLOSED_STOP" && stepRes.autonomy.operatorAlert) {
+          try {
+            appendChatMessage(workspaceDir, { role: "assistant", text: stepRes.autonomy.operatorAlert });
+          } catch { /* non-fatal */ }
+        }
         if (cellState.initialized) {
           try {
             appendAuditEntry(workspaceDir, {
@@ -6756,7 +7034,8 @@ async function handleToolCall(name, rawArgs) {
 
       if (action === "list") {
         const doc = readSceneMarks(workspaceDir);
-        return { content: [{ type: "text", text: `${doc.marks.length} scene mark(s).` }], structuredContent: { ok: true, ...doc } };
+        const correlations = correlateMultiCameraEntities({ sceneMarks: doc.marks, cellState: loadCellState(workspaceDir, STATE_DIR), frameSource: doc.frame?.source });
+        return { content: [{ type: "text", text: `${doc.marks.length} scene mark(s).` }], structuredContent: { ok: true, ...doc, correlations } };
       }
 
       if (action === "measure_side_gap") {
@@ -6829,8 +7108,13 @@ async function handleToolCall(name, rawArgs) {
         let mark = null;
         if (hasMark) {
           const pre = normalizeSceneMark(args.mark, "operator");
-          const depth = await measureMarkDepth(pre.mark, frameForDepth, workspaceDir);
-          const res = upsertSceneMark(workspaceDir, args.mark, "operator", { depth });
+          const markCam = pre.mark.cameraSource || frameForDepth?.source || preDoc.frame?.source || "oakd-lite";
+          const depth = await measureMarkDepth(pre.mark, markCam === frameForDepth?.source ? frameForDepth : { source: markCam }, workspaceDir);
+          const baseCell = loadCellState(workspaceDir, STATE_DIR);
+          const cameraPoseAtMark = markCam === "usb-webcam" && Array.isArray(baseCell?.tcp_m)
+            ? { tcp_m: baseCell.tcp_m, capturedAt: new Date().toISOString() }
+            : null;
+          const res = upsertSceneMark(workspaceDir, args.mark, "operator", { depth, cameraSource: markCam, cameraPoseAtMark });
           if (!res.ok) return { isError: true, content: [{ type: "text", text: `app_scene_marks: ${res.error}` }], structuredContent: res };
           mark = res.mark;
         }
@@ -6852,6 +7136,7 @@ async function handleToolCall(name, rawArgs) {
           }
           doc = writeSceneMarks(workspaceDir, { ...doc, frame });
         }
+        const correlations = correlateMultiCameraEntities({ sceneMarks: doc.marks, cellState: loadCellState(workspaceDir, STATE_DIR), frameSource: doc.frame?.source });
         return {
           content: [{
             type: "text",
@@ -6859,7 +7144,7 @@ async function handleToolCall(name, rawArgs) {
               ? `Skipped stale composite (rev ${requestedMarkedRev} vs ${doc.revision}).`
               : mark ? `Saved mark ${mark.id} "${mark.label}"${formatMarkDepth(mark.depth)}.` : "Saved scene images.",
           }],
-          structuredContent: { ok: true, stale: compositeStale, mark, ...doc },
+          structuredContent: { ok: true, stale: compositeStale, mark, ...doc, correlations },
         };
       }
 
@@ -6880,7 +7165,8 @@ async function handleToolCall(name, rawArgs) {
         if (args.markedDataUri !== undefined && !compositeStale && writeSceneImages(workspaceDir, { markedDataUri: args.markedDataUri }).ok) {
           saved = writeSceneMarks(workspaceDir, { ...saved, frame: { ...(saved.frame || {}), markedFile: "scene_marked.jpg", markedRevision: saved.revision } });
         }
-        return { content: [{ type: "text", text: `Deleted mark ${id}.` }], structuredContent: { ok: true, stale: compositeStale, ...saved } };
+        const correlations = correlateMultiCameraEntities({ sceneMarks: saved.marks, cellState: loadCellState(workspaceDir, STATE_DIR), frameSource: saved.frame?.source });
+        return { content: [{ type: "text", text: `Deleted mark ${id}.` }], structuredContent: { ok: true, stale: compositeStale, ...saved, correlations } };
       }
 
       if (action === "pin") {

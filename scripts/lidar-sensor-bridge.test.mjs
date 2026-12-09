@@ -1,7 +1,11 @@
 // node --test scripts/lidar-sensor-bridge.test.mjs
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { after, before, test } from "node:test";
 
+import { createAuthQrSession, consumeAuthQrSession, enrollTotp, generateTotpCode } from "./autonomy-lease.mjs";
 import { createLidarSensorBridge, measureDepthRegion, normalizePhoneMeasurement, pickPhoneAddress } from "./lidar-sensor-bridge.mjs";
 
 const TOKEN = "test-token-0123456789";
@@ -144,4 +148,75 @@ test("Safari GET / requires valid token and never embeds the server token in HTM
   const okBody = await ok.text();
   assert.equal(okBody.includes(TOKEN), false);
   assert.equal(okBody.includes("history.replaceState"), true);
+});
+
+test("Generic ephemeral helper device (iPad / Android) declares capabilities with zero actuation authority", async () => {
+  const rgbBase64 = Buffer.alloc(128, 0xaa).toString("base64");
+  const ing = await fetch(base + "/v1/ingest/rgbd", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Graft-Sensor-Token": TOKEN },
+    body: JSON.stringify({
+      rgbBase64,
+      rgbWidth: 640,
+      rgbHeight: 480,
+      hasLidar: false,
+      deviceName: "iPad Pro Bench Helper",
+      deviceType: "ipad",
+      capabilities: ["rgb", "imu", "wide_rgb"],
+    }),
+  });
+  assert.equal(ing.status, 200);
+  const h = await (await fetch(base + "/health")).json();
+  assert.equal(h.helperSchema, "graft.helper_sensor/0.1");
+  assert.equal(h.ephemeral, true);
+  assert.equal(h.authority, "none");
+  assert.equal(h.deviceType, "ipad");
+  assert.equal(h.sourceTag, "[iPAD]");
+  assert.deepEqual(h.capabilities, ["imu", "rgb", "wide_rgb"]);
+});
+
+test("LAN Auth QR endpoints (/auth and /v1/auth/approve) approve remembered TOTP device cleanly", async () => {
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), "graft-bridge-auth-"));
+  const authBridge = createLidarSensorBridge({ host: "127.0.0.1", port: 0, httpsPort: null, token: TOKEN, workspaceDir: wsDir });
+  const info = await authBridge.start();
+  const authBase = `http://127.0.0.1:${info.port}`;
+  try {
+    const enrolled = enrollTotp(wsDir, { accountName: "bob-bridge" });
+    assert.equal(enrolled.ok, true);
+    const sess = createAuthQrSession(wsDir, { approveBaseUrl: authBase, ttlMinutes: 60 });
+    assert.equal(sess.ok, true);
+
+    // Missing session param -> 400
+    const missing = await fetch(authBase + "/auth");
+    assert.equal(missing.status, 400);
+
+    // Valid session param -> 200 mobile approval page with no-store & one-time-code autofill
+    const page = await fetch(authBase + `/auth?session=${encodeURIComponent(sess.sessionId)}`);
+    assert.equal(page.status, 200);
+    assert.equal(page.headers.get("cache-control"), "no-store");
+    assert.equal(page.headers.get("referrer-policy"), "no-referrer");
+    const html = await page.text();
+    assert(html.includes('autocomplete="one-time-code"'));
+    assert(!html.includes(enrolled.secretBase32), "Auth page must never leak TOTP secret");
+
+    // Submitting valid 6-digit TOTP approves session
+    const code = generateTotpCode(enrolled.secretBase32);
+    const approveRes = await fetch(authBase + "/v1/auth/approve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId: sess.sessionId, totpCode: code }),
+    });
+    assert.equal(approveRes.status, 200);
+    const approveJson = await approveRes.json();
+    assert.equal(approveJson.ok, true);
+    assert.equal(approveJson.status, "approved");
+
+    // Session is now consumable by Workbench polling
+    const consumed = consumeAuthQrSession(wsDir, sess.sessionId);
+    assert.equal(consumed.ok, true);
+    assert.equal(consumed.status, "approved");
+  } finally {
+    await authBridge.close();
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
 });

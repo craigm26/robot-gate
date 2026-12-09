@@ -7,6 +7,7 @@ import test from "node:test";
 import {
   buildActiveWiggleScanSteps,
   buildHighArchBenchSteps,
+  buildLearningSweepSteps,
   computePhysicalBenchPose,
   solvePhysicalBenchDelta,
 } from "./geometry-kernel.mjs";
@@ -16,10 +17,17 @@ import {
   AUTONOMY_STAGES,
   MAX_GRASP_RETRIES,
   advanceAutonomyStage,
+  buildLearningSweepPlan,
   buildWiggleScanPlan,
+  buildWorldModelSummary,
   checkCompliantLoadGuard,
   configureWatchSpace,
+  correlateMultiCameraEntities,
+  inferMarkCameraSource,
+  inferMarkEntityId,
+  resolveSensorRig3D,
   runWatchSpaceTick,
+  transformCameraPointToRobotBase,
   verifyTactileGrasp,
 } from "./watch-space.mjs";
 
@@ -109,6 +117,169 @@ test("buildHighArchBenchSteps and buildWiggleScanPlan stay inside Envelope 0.2 a
   assert(/^[0-9a-f]{64}$/.test(wigglePlan.planHash), "Expected 64-hex planHash");
   assert.equal(wigglePlan.steps.length, 3);
   assert(wigglePlan.safetyNotice.includes("0 PL/SIL"));
+
+  // Dramatic Learning Sweep + Auto-Home + unified World Model inventory
+  const sweepSteps = buildLearningSweepSteps({ presetId: "so-arm101" });
+  assert.equal(sweepSteps.length, 4);
+  assert.deepEqual(sweepSteps.slice(0, 3).map((s) => s.joints_deg.shoulder_pan), [-24, 0, 24]);
+  assert.equal(sweepSteps[3].joints_deg.shoulder_pan, 0);
+  assert(sweepSteps[3].joints_deg.shoulder_lift <= -30, "Final Learning Sweep step must auto-home to unobstructed WATCHING_IDLE");
+  assert(sweepSteps[3].label.toLowerCase().includes("auto-home"));
+
+  const world = buildWorldModelSummary({
+    sceneMarks: [
+      { id: "m-1", label: "red_block", role: "object", x: 0.61, y: 0.71, w: 0.04, h: 0.09 },
+      { id: "m-2", label: "open_box", role: "target", x: 0.46, y: 0.78, w: 0.14, h: 0.16 },
+      { id: "m-3", label: "build_hat_box", role: "landmark", x: 0.63, y: 0.7, w: 0.15, h: 0.22 },
+      { id: "m-4", label: "OAK-D Mast Depth Camera", role: "tool", x: 0.65, y: 0.18, w: 0.16, h: 0.05, depth: { median_m: 0.658, source: "oakd" } },
+    ],
+    iphoneParticipant: { connected: true, hasLidar: false, mode: "rgb", deviceName: "iPhone Safari", deviceType: "iphone" },
+  });
+  assert.equal(world.objects.length, 1);
+  assert.equal(world.targets.length, 1);
+  assert.equal(world.landmarks.length, 1);
+  assert.equal(world.accessories.length, 4);
+  assert(world.sensorSuggestions.some((s) => s.includes("Graft Eye")), "RGB-only helper must suggest Graft Eye LiDAR upgrade");
+
+  const sweepPlan = buildLearningSweepPlan({
+    cellState: makeCellState(),
+    sceneMarks: [{ id: "m-1", label: "red_block", role: "object", x: 0.61, y: 0.71, w: 0.04, h: 0.09 }],
+    iphoneParticipant: { connected: false },
+  });
+  assert.equal(sweepPlan.ok, true, `Learning sweep denied: ${JSON.stringify(sweepPlan.denyCodes)}`);
+  assert.equal(sweepPlan.steps.length, 4);
+  assert(/^[0-9a-f]{64}$/.test(sweepPlan.planHash));
+  assert(sweepPlan.worldModel.sensorSuggestions.some((s) => s.includes("Helper Sensor QR")));
+});
+
+test("correlateMultiCameraEntities links same red_block across OAK-D, Wrist, and Side LiDAR into common reference points", () => {
+  const marks = [
+    {
+      id: "m-oakd-red",
+      label: "red_block",
+      role: "object",
+      source: "model",
+      kind: "box",
+      x: 0.611,
+      y: 0.714,
+      w: 0.039,
+      h: 0.092,
+      note: "red 2x4 LEGO brick (32x16x10mm) on Build HAT box (0 PL/SIL)",
+      depth: { source: "oakd-lite", median_m: 0.562, valid_pct: 84, cam_xyz_m: [0.09, 0.14, 0.562] },
+    },
+    {
+      id: "m-wrist-red",
+      label: "red block - same red_block detected by the OAK-D",
+      role: "object",
+      source: "operator",
+      kind: "box",
+      x: 0.1,
+      y: 0.0556,
+      w: 0.3438,
+      h: 0.6,
+      note: "Auto-detected (color, info only)",
+    },
+    {
+      id: "m-side-red",
+      label: "red_block",
+      entityId: "red_block",
+      cameraSource: "iphone-lidar",
+      role: "object",
+      source: "operator",
+      kind: "box",
+      x: 0.48,
+      y: 0.62,
+      w: 0.08,
+      h: 0.06,
+      depth: { source: "iphone-lidar", median_m: 0.548, valid_pct: 95 },
+    },
+    {
+      id: "m-open-box",
+      label: "open_box",
+      role: "target",
+      source: "model",
+      kind: "box",
+      x: 0.46,
+      y: 0.78,
+      w: 0.14,
+      h: 0.16,
+      depth: { source: "oakd-lite", median_m: 0.57, valid_pct: 78 },
+    },
+  ];
+
+  // Auto-inference recognizes Craig's operator wrist mark as usb-webcam + entityId='red_block'
+  assert.equal(inferMarkCameraSource(marks[1]), "usb-webcam");
+  assert.equal(inferMarkEntityId(marks[1], marks), "red_block");
+
+  const corr = correlateMultiCameraEntities({ sceneMarks: marks, cellState: makeCellState() });
+  assert.equal(corr.multiCameraReady, true);
+  assert.equal(corr.correlatedCount, 1);
+  assert.equal(corr.commonReferences[0].entityId, "red_block");
+  assert.equal(corr.commonReferences[0].cameraCount, 3);
+  assert.deepEqual(corr.commonReferences[0].cameras.sort(), ["iphone-lidar", "oakd-lite", "usb-webcam"]);
+  assert.equal(corr.commonReferences[0].handEyeCalibrationReady, true);
+  assert.equal(corr.commonReferences[0].agreementStatus, "multi_camera_metric_correlated");
+  assert.equal(corr.commonReferences[0].fusedDepth.primaryDepthM, 0.562);
+  assert.equal(corr.commonReferences[0].fusedDepth.depthSpreadMm, 14);
+  assert(corr.commonReferences[0].wristAlignment, "Expected wrist eye-in-hand alignment metrics");
+  assert(corr.commonReferences[0].wristAlignment.offsetFromCenterNorm[0] < 0, "Wrist box center x=0.272 should be left of center");
+  assert(corr.commonReferences[0].wristAlignment.estimatedWristRangeMm > 10, "Expected positive pinhole range estimate from 32mm brick width");
+
+  // World model carries commonReferences and flags expired OAK-D depth cleanly
+  const expiredWorld = buildWorldModelSummary({
+    sceneMarks: [
+      { ...marks[0], depth: { source: "oakd-lite", median_m: null, reason: "depth snapshot expired; re-freeze and mark again" } },
+      marks[1],
+    ],
+  });
+  assert.equal(expiredWorld.correlatedCount, 1);
+  assert.equal(expiredWorld.commonReferences[0].needsFreshDepth, true);
+  assert(expiredWorld.sensorSuggestions.some((s) => s.includes("re-freeze OAK-D")));
+});
+
+test("resolveSensorRig3D locates OAK-D, Wrist FK, and iPhone in robot-base coordinates with real baselines and OAK-D auto-location", () => {
+  // 1. Optical transform: point along OAK-D aim vector at distance d lands right on aimPos
+  const oakdPos = [-0.08, 0.0, 0.42];
+  const oakdAim = [0.16, 0.0, 0.0];
+  const dAim = Math.hypot(0.24, 0, -0.42);
+  const onAim = transformCameraPointToRobotBase(oakdPos, oakdAim, [0, 0, dAim]);
+  assert(Math.abs(onAim[0] - 0.16) < 0.002 && Math.abs(onAim[1]) < 0.002 && Math.abs(onAim[2]) < 0.002);
+
+  // 2. Uncalibrated fallback is honest (calibrated=false) and never mistakes ARKit origin for robot base
+  const uncal = resolveSensorRig3D({
+    cellState: makeCellState(),
+    iphoneParticipant: { connected: true, hasLidar: true, mode: "lidar", cameraPose4x4: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.01, 0.01, 0.01, 1] },
+  });
+  assert.equal(uncal.helper.calibrated, false);
+  assert.equal(uncal.helper.source, "uncalibrated_estimate");
+  assert(uncal.baselines.oakdToHelperMm > 200);
+  assert(uncal.baselines.armToOakdMm > 400);
+
+  // 3. Marking the iPhone in an OAK-D depth frame auto-locates it in robot-base 3D coordinates!
+  const oakdLocated = resolveSensorRig3D({
+    cellState: makeCellState(),
+    sceneMarks: [
+      { id: "m-ph", label: "iPhone Pro stand", role: "tool", depth: { source: "oakd-lite", median_m: 0.52, cam_xyz_m: [0.22, -0.05, 0.52] } },
+    ],
+  });
+  assert.equal(oakdLocated.helper.calibrated, true);
+  assert.equal(oakdLocated.helper.source, "oakd_observed");
+  assert.equal(oakdLocated.helper.observedMarkId, "m-ph");
+  assert(oakdLocated.helper.pos_m[1] < -0.15, "Positive x_cam (right in OAK-D) must project to negative Y (right of robot arm)");
+
+  // 4. Explicit saved sensorRig overrides estimates and reports exact baselines between arm, OAK-D, and iPhone
+  const cal = resolveSensorRig3D({
+    cellState: makeCellState(),
+    sensorRig: {
+      oakd: { pos_m: [-0.1, 0.0, 0.45], aim_m: [0.16, 0.0, 0.0], calibrated: true },
+      helper: { pos_m: [0.2, -0.35, 0.18], aim_m: [0.14, 0.0, 0.04], calibrated: true },
+    },
+  });
+  assert.equal(cal.allExternalSensorsCalibrated, true);
+  assert.equal(cal.helper.source, "calibrated_rig");
+  assert.equal(cal.oakd.source, "calibrated_rig");
+  assert(Math.abs(cal.baselines.oakdToHelperMm - Math.hypot(0.3, -0.35, -0.27) * 1000) < 1.0);
+  assert(Math.abs(cal.baselines.armToHelperMm - Math.hypot(0.2, -0.35, 0.18) * 1000) < 1.0);
 });
 
 test("verifyTactileGrasp and checkCompliantLoadGuard separate valid grasp clamp from arm collisions", () => {
@@ -330,6 +501,46 @@ test("advanceAutonomyStage executes full 5-stage pick-place -> signed T1 memory 
     });
     assert.equal(r.autonomy.stage, "HOLD_WATCHDOG");
     assert(r.autonomy.watchdogReason.includes("19.5"));
+
+    // 5. Continuous standing-order loop: WATCHING_IDLE -> CONTAINER_OPEN_CHECK -> BOX_CLOSED_STOP -> resume -> WATCHING_IDLE
+    assert(AUTONOMY_STAGES.includes("WATCHING_IDLE") && AUTONOMY_STAGES.includes("CONTAINER_OPEN_CHECK") && AUTONOMY_STAGES.includes("BOX_CLOSED_STOP"));
+    advanceAutonomyStage(wsDir, { cellState: cell, event: "reset" });
+    r = advanceAutonomyStage(wsDir, { cellState: cell, event: "watch", continuousLoop: true, servoTelemetry: calmServos, targetLabel: "red_block", containerLabel: "open_box" });
+    assert.equal(r.autonomy.stage, "WATCHING_IDLE");
+    assert.equal(r.autonomy.continuousLoop, true);
+
+    // No brick yet -> stays in WATCHING_IDLE
+    r = advanceAutonomyStage(wsDir, { cellState: cell, targetPresent: false, servoTelemetry: calmServos });
+    assert.equal(r.autonomy.stage, "WATCHING_IDLE");
+
+    // Brick placed on white box without container status -> checks container open first
+    r = advanceAutonomyStage(wsDir, { cellState: cell, event: "brick_detected", targetPresent: true, servoTelemetry: calmServos });
+    assert.equal(r.autonomy.stage, "CONTAINER_OPEN_CHECK");
+
+    // Box is closed -> halts in BOX_CLOSED_STOP with clear operatorAlert
+    r = advanceAutonomyStage(wsDir, { cellState: cell, containerState: "closed", servoTelemetry: calmServos });
+    assert.equal(r.autonomy.stage, "BOX_CLOSED_STOP");
+    assert.equal(r.ok, false);
+    assert(r.autonomy.operatorAlert && r.autonomy.operatorAlert.includes("closed"));
+    assert.equal(r.autonomy.recommendedAction, "notify_box_closed_stop");
+
+    // Box opened -> resumes SCAN_WIGGLE
+    r = advanceAutonomyStage(wsDir, { cellState: cell, event: "container_open", containerState: "open", servoTelemetry: calmServos });
+    assert.equal(r.autonomy.stage, "SCAN_WIGGLE");
+    assert.equal(r.ok, true);
+
+    // Complete cycle with continuousLoop=true -> RATCHET_MEMORY parks back into WATCHING_IDLE
+    advanceAutonomyStage(wsDir, { cellState: cell, servoTelemetry: calmServos }); // ALIGN_HOVER
+    advanceAutonomyStage(wsDir, { cellState: cell, servoTelemetry: calmServos, verifiedVisual: true }); // COMPLIANT_DESCEND
+    advanceAutonomyStage(wsDir, { cellState: cell, servoTelemetry: calmServos }); // CLAMP_VERIFY
+    advanceAutonomyStage(wsDir, { cellState: cell, servoTelemetry: heldServos }); // TEST_LIFT
+    advanceAutonomyStage(wsDir, { cellState: cell, servoTelemetry: heldServos, verifiedVisual: true }); // TRANSIT_PLACE
+    advanceAutonomyStage(wsDir, { cellState: cell, servoTelemetry: heldServos, verifiedVisual: true }); // RELEASE_VERIFY
+    r = advanceAutonomyStage(wsDir, { cellState: cell, servoTelemetry: calmServos, verifiedVisual: true }); // RATCHET_MEMORY
+    assert.equal(r.autonomy.stage, "RATCHET_MEMORY");
+    r = advanceAutonomyStage(wsDir, { cellState: cell, servoTelemetry: calmServos }); // continuousLoop -> WATCHING_IDLE
+    assert.equal(r.autonomy.stage, "WATCHING_IDLE");
+    assert.equal(r.autonomy.recommendedAction, "park_clear_and_watch");
   } finally {
     fs.rmSync(wsDir, { recursive: true, force: true });
   }

@@ -34,7 +34,9 @@ export const AUTONOMY_LEASE_SCHEMA = "graft.autonomy_lease/0.1";
 export const AUTONOMY_CHALLENGE_REL = ".robot-gate/autonomy_challenge.json";
 export const AUTONOMY_TOTP_REL = ".robot-gate/autonomy_totp.key";
 export const AUTONOMY_LEASE_REL = ".robot-gate/autonomy_lease.json";
+export const AUTONOMY_AUTH_SESSION_REL = ".robot-gate/autonomy_auth_session.json";
 export const PENDING_PROPOSAL_REL = ".robot-gate/pending_proposal.json";
+const AUTH_SESSION_TTL_S = 120;
 
 export const DEFAULT_L3_LEASE_MIN = 60;
 export const MAX_L3_LEASE_MIN = 240; // 4 hours hard ceiling
@@ -282,9 +284,24 @@ export function verifyLocalChallenge(workspaceDir, rawCode, { nowMs = Date.now()
 /*  Stage 2: Offline RFC 6238 TOTP Enrollment & Verification                  */
 /* -------------------------------------------------------------------------- */
 
-export function enrollTotp(workspaceDir, { issuer = "Graft-Robotics", accountName = null, nowMs = Date.now() } = {}) {
+export function enrollTotp(
+  workspaceDir,
+  { issuer = "Graft-Robotics", accountName = null, forceRotate = false, nowMs = Date.now() } = {},
+) {
   const absDir = path.resolve(workspaceDir || process.cwd());
   const filePath = path.join(absDir, AUTONOMY_TOTP_REL);
+  const existing = safeReadJson(filePath);
+  if (existing && existing.secretBase32 && forceRotate !== true) {
+    return {
+      ok: false,
+      alreadyEnrolled: true,
+      code: "TOTP_ALREADY_ENROLLED",
+      issuer: existing.issuer || issuer,
+      accountName: existing.accountName || accountName || path.basename(absDir) || "robot-cell",
+      enrolledAtUtc: existing.enrolledAtUtc || null,
+      error: "Authenticator device is already registered for this cell. Use your registered phone or Auth via QR to unlock, or pass forceRotate=true to rotate the key.",
+    };
+  }
   const acct = String(accountName || path.basename(absDir) || "robot-cell").trim();
   const secretBuf = crypto.randomBytes(20);
   const secretBase32 = base32Encode(secretBuf);
@@ -307,14 +324,16 @@ export function enrollTotp(workspaceDir, { issuer = "Graft-Robotics", accountNam
   };
   writeJsonAtomic(filePath, rec, 0o600);
   try {
-    appendAuditEntry(absDir, "L3_TOTP_ENROLLED", { issuer, accountName: acct }, "autonomy-lease-cli");
+    appendAuditEntry(absDir, "L3_TOTP_ENROLLED", { issuer, accountName: acct, rotated: Boolean(existing?.secretBase32) }, "autonomy-lease-cli");
   } catch {
     // non-fatal
   }
   return {
     ok: true,
+    rotated: Boolean(existing?.secretBase32),
     issuer,
     accountName: acct,
+    enrolledAtUtc: rec.enrolledAtUtc,
     secretBase32,
     otpauthUri,
     currentCode: generateTotpCode(secretBuf, { timestampMs: nowMs }),
@@ -323,13 +342,130 @@ export function enrollTotp(workspaceDir, { issuer = "Graft-Robotics", accountNam
 }
 
 export function enrollTotpWithQrSvg(workspaceDir, opts = {}) {
-  const { moduleSize, quietZone, dark, light, ...enrollOpts } = opts && typeof opts === "object" ? opts : {};
+  const { moduleSize, quietZone, dark = "#000000", light = "#ffffff", ...enrollOpts } = opts && typeof opts === "object" ? opts : {};
   const res = enrollTotp(workspaceDir, enrollOpts);
+  if (!res.ok) return res;
   const qrSvg = renderQrSvg(res.otpauthUri, { moduleSize, quietZone, dark, light });
   return {
     ...res,
     qrSvg,
   };
+}
+
+/**
+ * Mint a short-lived (120s), single-use Auth QR session for an already-registered
+ * authenticator device so the operator can scan with their iPhone and approve via
+ * 1-tap Apple Passwords / TOTP auto-fill without re-enrolling or typing on desktop.
+ */
+export function createAuthQrSession(
+  workspaceDir,
+  { ttlMinutes = DEFAULT_L3_LEASE_MIN, approveBaseUrl = null, nowMs = Date.now() } = {},
+) {
+  const absDir = path.resolve(workspaceDir || process.cwd());
+  const totpRec = safeReadJson(path.join(absDir, AUTONOMY_TOTP_REL));
+  if (!totpRec || !totpRec.secretBase32) {
+    return {
+      ok: false,
+      code: "TOTP_NOT_ENROLLED",
+      error: "Register your authenticator device once via Setup Authenticator QR before using Auth via QR.",
+    };
+  }
+  const base = String(approveBaseUrl || "").replace(/\/+$/, "");
+  if (!base) {
+    return { ok: false, code: "AUTH_QR_URL_MISSING", error: "Local LAN HTTPS bridge URL is required for Auth via QR." };
+  }
+  const sessionId = `auth-${crypto.randomBytes(12).toString("base64url")}`;
+  const clampedTtlMin = Math.max(5, Math.min(MAX_L3_LEASE_MIN, Math.round(Number(ttlMinutes) || DEFAULT_L3_LEASE_MIN)));
+  const createdAtUtc = utcIso(nowMs);
+  const expiresAtUtc = utcIso(nowMs + AUTH_SESSION_TTL_S * 1000);
+  const authUrl = `${base}/auth?session=${encodeURIComponent(sessionId)}`;
+  const rec = {
+    schema: "graft.autonomy_auth_session/0.1",
+    sessionId,
+    accountName: totpRec.accountName || path.basename(absDir),
+    issuer: totpRec.issuer || "Graft-Robotics",
+    ttlMinutes: clampedTtlMin,
+    status: "pending",
+    createdAtUtc,
+    expiresAtUtc,
+    approvedAtUtc: null,
+    consumedAtUtc: null,
+    factor: null,
+    safetyNotice: LEASE_SAFETY_NOTICE,
+  };
+  writeJsonAtomic(path.join(absDir, AUTONOMY_AUTH_SESSION_REL), rec, 0o600);
+  const qrSvg = renderQrSvg(authUrl, { moduleSize: 4, quietZone: 4, dark: "#000000", light: "#ffffff" });
+  return {
+    ok: true,
+    sessionId,
+    authUrl,
+    qrSvg,
+    accountName: rec.accountName,
+    issuer: rec.issuer,
+    ttlMinutes: clampedTtlMin,
+    createdAtUtc,
+    expiresAtUtc,
+    ttlSeconds: AUTH_SESSION_TTL_S,
+  };
+}
+
+export function approveAuthQrSession(workspaceDir, { sessionId, totpCode, nowMs = Date.now() } = {}) {
+  const absDir = path.resolve(workspaceDir || process.cwd());
+  const sessPath = path.join(absDir, AUTONOMY_AUTH_SESSION_REL);
+  const rec = safeReadJson(sessPath);
+  const cleanId = String(sessionId || "").trim();
+  if (!rec || !cleanId || !constantTimeStrEqual(cleanId, String(rec.sessionId || ""))) {
+    return { ok: false, code: "AUTH_SESSION_NOT_FOUND", error: "Auth QR session not found. Generate a fresh Auth QR in Workbench." };
+  }
+  if (rec.status !== "pending") {
+    return { ok: false, code: "AUTH_SESSION_USED", error: `Auth QR session already ${rec.status}. Generate a fresh Auth QR.` };
+  }
+  if (!rec.expiresAtUtc || Date.parse(rec.expiresAtUtc) <= nowMs) {
+    writeJsonAtomic(sessPath, { ...rec, status: "expired" }, 0o600);
+    return { ok: false, code: "AUTH_SESSION_EXPIRED", error: "Auth QR session expired (120s window). Click Auth via QR again." };
+  }
+  const ver = verifyTotp(absDir, totpCode, { nowMs });
+  if (!ver.ok) return ver;
+  const approvedAtUtc = utcIso(nowMs);
+  writeJsonAtomic(sessPath, { ...rec, status: "approved", approvedAtUtc, factor: ver.factor }, 0o600);
+  try {
+    appendAuditEntry(absDir, "L3_AUTH_QR_APPROVED", { sessionId: rec.sessionId, factor: ver.factor, ttlMinutes: rec.ttlMinutes }, "operator-phone");
+  } catch {
+    // non-fatal
+  }
+  return { ok: true, status: "approved", sessionId: rec.sessionId, approvedAtUtc, factor: ver.factor, ttlMinutes: rec.ttlMinutes };
+}
+
+export function consumeAuthQrSession(workspaceDir, sessionId, { nowMs = Date.now() } = {}) {
+  const absDir = path.resolve(workspaceDir || process.cwd());
+  const sessPath = path.join(absDir, AUTONOMY_AUTH_SESSION_REL);
+  const rec = safeReadJson(sessPath);
+  const cleanId = String(sessionId || "").trim();
+  if (!rec || !cleanId || !constantTimeStrEqual(cleanId, String(rec.sessionId || ""))) {
+    return { ok: false, status: "missing", code: "AUTH_SESSION_NOT_FOUND", error: "Auth QR session not found." };
+  }
+  if (rec.status === "consumed") {
+    return { ok: false, status: "consumed", code: "AUTH_SESSION_USED", error: "Auth QR session already consumed." };
+  }
+  if (!rec.expiresAtUtc || Date.parse(rec.expiresAtUtc) <= nowMs) {
+    writeJsonAtomic(sessPath, { ...rec, status: "expired" }, 0o600);
+    return { ok: false, status: "expired", code: "AUTH_SESSION_EXPIRED", error: "Auth QR session expired." };
+  }
+  if (rec.status === "pending") {
+    return { ok: true, status: "pending", sessionId: rec.sessionId, expiresAtUtc: rec.expiresAtUtc };
+  }
+  if (rec.status === "approved") {
+    writeJsonAtomic(sessPath, { ...rec, status: "consumed", consumedAtUtc: utcIso(nowMs) }, 0o600);
+    return {
+      ok: true,
+      status: "approved",
+      sessionId: rec.sessionId,
+      factor: rec.factor || "totp_rfc6238",
+      ttlMinutes: rec.ttlMinutes || DEFAULT_L3_LEASE_MIN,
+      approvedAtUtc: rec.approvedAtUtc,
+    };
+  }
+  return { ok: false, status: String(rec.status || "invalid"), code: "AUTH_SESSION_INVALID", error: "Auth QR session is no longer valid." };
 }
 
 export function verifyTotp(workspaceDir, rawCode, { nowMs = Date.now(), windowSteps = 1 } = {}) {
@@ -466,6 +602,9 @@ export function get2faStatus(workspaceDir, { nowMs = Date.now() } = {}) {
     null;
   return {
     totpEnrolled,
+    totpEnrolledAtUtc: totpEnrolled ? (totpRec.enrolledAtUtc || null) : null,
+    totpAccountName: totpEnrolled ? (totpRec.accountName || null) : null,
+    totpIssuer: totpEnrolled ? (totpRec.issuer || "Graft-Robotics") : null,
     hasActiveChallenge,
     challengeExpiresAtUtc: hasActiveChallenge ? chRec.expiresAtUtc : null,
     lockedUntilUtc,

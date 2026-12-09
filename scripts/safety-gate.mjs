@@ -18,7 +18,7 @@ const SHELL_TOOLS = new Set(["run_command", "bash", "execute_command", "Bash"]);
 const FILE_READ_TOOLS = new Set(["Read", "read_file", "view_file", "view_file_outline", "view_code_item"]);
 const FILE_EDIT_TOOLS = new Set(["Write", "Edit", "MultiEdit", "write_file", "edit_file"]);
 const PROTECTED_MANIFESTS = new Set(["robot.md", "envelope.json", "foreseen_changes.yaml", "hardware_safety_boundary.json"]);
-const PROTECTED_2FA_SECRETS = new Set(["autonomy_challenge.json", "autonomy_totp.key"]);
+const PROTECTED_2FA_SECRETS = new Set(["autonomy_challenge.json", "autonomy_totp.key", "autonomy_auth_session.json"]);
 
 const TIER_MAP = {
   "0": "L0_OBSERVE", l0: "L0_OBSERVE", l0_observe: "L0_OBSERVE",
@@ -228,7 +228,7 @@ function shouldForceAsk(matchedTool, nestedArgs) {
   if (ALWAYS_FORCE_ASK.has(matchedTool)) return true;
   const a = nestedArgs && typeof nestedArgs === "object" ? nestedArgs : {};
   if (matchedTool === "app_set_trust_tier") {
-    if (a.heartbeatOnly === true || a.revokeLease === true) return false;
+    if (a.heartbeatOnly === true || a.revokeLease === true || a.authQr === true) return false;
     const tier = normalizeTargetTier(a.level ?? a.tier ?? a.target_tier ?? a.targetTier ?? a.trust_tier ?? a.targetLevel);
     return tier !== "L0_OBSERVE";
   }

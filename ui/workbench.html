@@ -161,6 +161,40 @@
   .l3-auth-note { font-size: 10px; line-height: 1.35; color: var(--text-muted); }
   .l3-auth-cmd .btn-sm { height: 22px; padding: 0 7px; font-size: 10px; flex-shrink: 0; }
   .l3-totp-enroll-btn { white-space: nowrap; }
+  .l3-registered-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+    padding: 5px 7px; border-radius: 6px;
+    background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.32);
+  }
+  .l3-reg-pill { font-size: 10.5px; font-weight: 600; color: #34d399; }
+  .l3-reg-actions { display: flex; align-items: center; gap: 5px; }
+  .helper-qr-wrap { position: relative; display: inline-flex; align-items: center; }
+  .helper-qr-popover {
+    display: none; position: absolute; top: calc(100% + 6px); left: 0; z-index: 60;
+    width: min(310px, calc(100vw - 24px)); padding: 10px; border-radius: 10px;
+    background: var(--bg-panel); border: 1px solid var(--border-focus);
+    box-shadow: 0 14px 32px rgba(0, 0, 0, 0.45);
+    flex-direction: column; gap: 8px;
+  }
+  .helper-qr-popover.open { display: flex; }
+  .helper-qr-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; font-weight: 600; }
+  .helper-qr-tabs { display: flex; gap: 4px; }
+  .helper-qr-tab {
+    flex: 1; height: 24px; border-radius: 6px; border: 1px solid var(--border);
+    background: var(--bg-control); color: var(--text-muted); font-size: 10.5px; font-weight: 600; cursor: pointer;
+  }
+  .helper-qr-tab.active { background: var(--accent); color: #041311; border-color: transparent; }
+  .helper-qr-frame {
+    align-self: center; padding: 10px; border-radius: 8px; background: #ffffff;
+    border: 1px solid rgba(15, 23, 42, 0.16); line-height: 0;
+  }
+  .helper-qr-frame svg { display: block; width: 184px; height: 184px; }
+  .helper-qr-meta { font-size: 10.5px; color: var(--text-muted); line-height: 1.4; }
+  .helper-qr-uri {
+    font-family: var(--font-mono); font-size: 10px; padding: 5px 6px; border-radius: 5px;
+    background: var(--bg-control); color: var(--text-primary); word-break: break-all;
+  }
+  .helper-qr-actions { display: flex; gap: 6px; }
   .l3-totp-qr-box {
     display: flex; flex-direction: column; gap: 6px; padding: 7px 8px; border-radius: 6px;
     background: var(--bg-elevated); border: 1px solid rgba(45, 212, 191, 0.36);
@@ -1574,10 +1608,17 @@
                 <span>Out-of-Band 2FA Unlock</span>
                 <span class="mono" id="l3AuthModeBadge" style="font-size:10px;color:#c084fc">Terminal Challenge</span>
               </div>
-              <div class="l3-auth-cmd">
+              <div class="l3-registered-row" id="l3RegisteredRow" style="display:none">
+                <span class="l3-reg-pill" id="l3RegPillText">Device Registered</span>
+                <div class="l3-reg-actions">
+                  <button type="button" class="btn btn-sm btn-accent" id="btnAuthQr" title="Show single-use Auth QR to unlock L3 from your registered iPhone (1-tap Apple Passwords auto-fill)">Auth via QR</button>
+                  <button type="button" class="btn btn-sm" id="btnRotateTotpQr" title="Replace your registered authenticator secret (requires a second click to confirm)">Rotate Key</button>
+                </div>
+              </div>
+              <div class="l3-auth-cmd" id="l3SetupRow">
                 <code id="l3ChallengeCmd">node scripts/autonomy-lease-cli.mjs challenge --workspace .</code>
                 <button type="button" class="btn btn-sm" id="btnCopyL3Cmd">Copy</button>
-                <button type="button" class="btn btn-sm btn-accent l3-totp-enroll-btn" id="btnEnrollTotpQr" title="Enroll an offline RFC 6238 TOTP authenticator for this cell and display a one-time inline SVG QR code">Enroll TOTP QR</button>
+                <button type="button" class="btn btn-sm btn-accent l3-totp-enroll-btn" id="btnEnrollTotpQr" title="Register your authenticator device once via offline RFC 6238 TOTP QR">Setup Authenticator QR</button>
               </div>
               <div class="l3-totp-qr-box" id="l3TotpQrBox" style="display:none">
                 <div class="l3-totp-qr-head">
@@ -1588,7 +1629,7 @@
                   <div class="l3-totp-qr-frame" id="l3TotpQrSvgWrap" aria-label="Offline TOTP enrollment QR code"></div>
                   <div class="l3-totp-qr-side">
                     <div class="l3-totp-qr-meta" id="l3TotpQrMeta">Scan with Apple Passwords, 1Password, or Authenticator. Saved 0600 locally.</div>
-                    <div class="l3-totp-secret-row">
+                    <div class="l3-totp-secret-row" id="l3TotpSecretRow">
                       <code id="l3TotpSecretCode"></code>
                       <button type="button" class="btn btn-sm" id="btnCopyTotpSecret">Copy</button>
                     </div>
@@ -1760,12 +1801,32 @@
             <button type="button" class="exp-seg active" data-exp="operator" title="Operator: swept-path viewport + compact Watch Space, Joint Jog, Camera PiP, and Servo Load drawers">Operator</button>
             <button type="button" class="exp-seg" data-exp="engineer" title="Engineer: full bounds, ML-DSA-65 + Ed25519 charter, SHA-256 receipts, compliance, and live servo telemetry">Engineer</button>
           </div>
-          <button type="button" class="iphone-pill" id="iphoneParticipantPill" title="iPhone LiDAR / Side Cam (:8788/:8789) active perception participant (0 PL/SIL). Click to open Side LiDAR PiP.">
+          <button type="button" class="iphone-pill" id="iphoneParticipantPill" title="Helper Sensor (:8788/:8789) ephemeral perception participant (0 PL/SIL). Click to open Side Camera PiP.">
             <span class="iphone-dot" aria-hidden="true"></span>
-            <span id="iphonePillName">iPhone LiDAR</span>
+            <span id="iphonePillName">Helper Sensor</span>
             <span class="iphone-pill-tag" id="iphonePillState">OFFLINE</span>
             <span class="iphone-pill-meta" id="iphonePillMeta">:8788</span>
           </button>
+          <div class="helper-qr-wrap" id="helperQrWrap">
+            <button type="button" class="btn btn-sm" id="btnPairHelperQr" title="Show scannable QR code to pair any iPhone, iPad, or tablet as an ephemeral 0 PL/SIL helper sensor">Pair QR</button>
+            <div class="helper-qr-popover" id="helperQrPopover" role="dialog" aria-label="Pair Helper Sensor QR">
+              <div class="helper-qr-head">
+                <span>Pair Helper Sensor (0 PL/SIL)</span>
+                <button type="button" class="btn btn-sm" id="btnCloseHelperQr">Close</button>
+              </div>
+              <div class="helper-qr-tabs">
+                <button type="button" class="helper-qr-tab active" id="tabHelperBrowser">Browser Cam</button>
+                <button type="button" class="helper-qr-tab" id="tabHelperApp">Graft Eye LiDAR</button>
+              </div>
+              <div class="helper-qr-frame" id="helperQrSvgWrap" aria-label="Helper sensor pairing QR code"></div>
+              <div class="helper-qr-meta" id="helperQrMeta">Scan with any iPhone, iPad, or Android camera for RGB + IMU (:8789). Safari does not expose ARKit LiDAR; use Graft Eye tab for metric ToF LiDAR.</div>
+              <div class="helper-qr-uri" id="helperQrUri"></div>
+              <div class="helper-qr-actions">
+                <button type="button" class="btn btn-sm btn-accent" id="btnCopyHelperUri" style="flex:1">Copy URL</button>
+                <button type="button" class="btn btn-sm" id="btnCopyHelperTok">Copy Token</button>
+              </div>
+            </div>
+          </div>
         </div>
         <div class="sim-real-strip" id="simRealStrip" aria-label="Real to Sim to Live status">
           <div class="eco-pills" id="ecoPills">
@@ -1870,7 +1931,7 @@
                   <div class="ortho-cap"><span class="ortho-cap-title">Side YZ <span class="ortho-cap-unit">(mm · lateral)</span></span><span class="ortho-cap-coord mono" id="coordHoverYZ">Y: --  Z: --</span></div>
                   <canvas class="ortho-canvas" id="cellCanvasYZ"></canvas>
                 </div>
-                <div class="ortho-frame" data-plane="MESH">
+                <div class="ortho-frame" data-plane="MESH" style="position:relative">
                   <div class="ortho-cap">
                     <span class="ortho-cap-title">3D World Mesh <span class="ortho-cap-unit">(click mark/plane · 0 PL/SIL)</span></span>
                     <div class="mesh-cap-ctrls">
@@ -1880,9 +1941,41 @@
                       <button type="button" class="mesh-mini-btn" data-mesh-cam="top" title="Top-down 3D view">Top</button>
                       <button type="button" class="mesh-mini-btn" data-mesh-cam="front" title="Front 3D view">Front</button>
                       <button type="button" class="mesh-mini-btn" data-mesh-cam="side" title="Side 3D view">Side</button>
+                      <button type="button" class="mesh-mini-btn" id="btnMeshSensorRig" title="Place iPhone/Helper stand and OAK-D mast in 3D relative to Bob's base (0 PL/SIL)">Sensors</button>
                     </div>
                   </div>
                   <canvas class="world-mesh-canvas" id="worldMeshCanvas" aria-label="3D runtime world model and articulated arm (click to target, drag to orbit)"></canvas>
+                  <div id="meshSensorRigPopover" style="display:none;position:absolute;top:30px;right:8px;z-index:25;width:278px;padding:10px;border-radius:10px;border:1px solid var(--border-strong);background:var(--bg-surface);box-shadow:0 12px 28px rgba(0,0,0,.45);font-size:11px;color:var(--text-primary)">
+                    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+                      <strong style="font-size:11.5px">3D Sensor Rig (cm from Arm Base)</strong>
+                      <button type="button" class="mesh-mini-btn" id="btnMeshSensorRigClose" aria-label="Close">x</button>
+                    </div>
+                    <div id="meshRigBaselines" class="mono" style="font-size:9.5px;color:var(--c-l0);margin-bottom:6px;line-height:1.45"></div>
+                    <div style="font-size:10px;font-weight:700;color:var(--text-secondary);margin-bottom:3px">iPhone / Helper Stand quick place</div>
+                    <div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:6px">
+                      <button type="button" class="mesh-mini-btn" data-rig-preset="right">Right</button>
+                      <button type="button" class="mesh-mini-btn" data-rig-preset="left">Left</button>
+                      <button type="button" class="mesh-mini-btn" data-rig-preset="front_right">Front-R</button>
+                      <button type="button" class="mesh-mini-btn" data-rig-preset="front_left">Front-L</button>
+                      <button type="button" class="mesh-mini-btn" data-rig-preset="front">Opposite OAK-D</button>
+                    </div>
+                    <div style="font-size:10px;font-weight:700;color:#38BDF8;margin-bottom:2px">iPhone Stand (X fwd, Y left, Z up cm)</div>
+                    <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:4px;margin-bottom:6px">
+                      <input type="number" class="wb-input mono" id="rigHelperX" step="1" style="padding:3px 5px;font-size:10.5px" aria-label="iPhone X cm">
+                      <input type="number" class="wb-input mono" id="rigHelperY" step="1" style="padding:3px 5px;font-size:10.5px" aria-label="iPhone Y cm">
+                      <input type="number" class="wb-input mono" id="rigHelperZ" step="1" style="padding:3px 5px;font-size:10.5px" aria-label="iPhone Z cm">
+                    </div>
+                    <div style="font-size:10px;font-weight:700;color:#2DD4BF;margin-bottom:2px">OAK-D Mast (X fwd, Y left, Z up cm)</div>
+                    <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:4px;margin-bottom:6px">
+                      <input type="number" class="wb-input mono" id="rigOakdX" step="1" style="padding:3px 5px;font-size:10.5px" aria-label="OAK-D X cm">
+                      <input type="number" class="wb-input mono" id="rigOakdY" step="1" style="padding:3px 5px;font-size:10.5px" aria-label="OAK-D Y cm">
+                      <input type="number" class="wb-input mono" id="rigOakdZ" step="1" style="padding:3px 5px;font-size:10.5px" aria-label="OAK-D Z cm">
+                    </div>
+                    <div style="font-size:9.5px;color:var(--text-muted);margin-bottom:6px;line-height:1.35">0 PL/SIL visual rig only. Tip: marking the iPhone in an OAK-D depth frame also auto-locates it.</div>
+                    <div style="display:flex;gap:6px;justify-content:flex-end">
+                      <button type="button" class="btn btn-sm btn-accent" id="btnMeshSensorRigSave">Save Rig</button>
+                    </div>
+                  </div>
                 </div>
               </div>
                             <div class="cam-pip-panel" id="camPipPanel" role="region" aria-label="Live camera picture-in-picture">
@@ -2493,6 +2586,11 @@
                     <option value="tool">tool</option>
                     <option value="landmark">landmark</option>
                     <option value="unknown">unknown / ask</option>
+                  </select>
+                </div>
+                <div class="row">
+                  <select class="wb-input" id="markEntitySelect" aria-label="Link to same object in another camera" title="Link this mark to the same physical object seen in another camera so OAK-D, Wrist, and Side cameras correlate measurements (0 PL/SIL)">
+                    <option value="">Same object link: Auto / New object</option>
                   </select>
                 </div>
                 <div class="row">
@@ -3327,6 +3425,7 @@
     kinematics: null,
     mount: null,
     cameraPrefs: {},
+    sensorRig: null,
     bridgeService: null,
     roboticsEcosystem: {
       optIn: true,
@@ -5330,9 +5429,14 @@
       ); ctx.font = '9.5px "JetBrains Mono", ui-monospace, monospace';
       ctx.fillStyle = "rgba(96, 165, 250, 0.95)"; ctx.fillText(d.label || "object", pts[4][0] + 4, pts[4][1] - 4);
     }); ctx.font = '600 10px "JetBrains Mono", ui-monospace, monospace';
-    (scene.marks || []).slice(0, 12).forEach((m) => {
+    const seenEntity3D = new Set();
+    const entityCamMap3D = typeof computeEntityCamMap === "function" ? computeEntityCamMap() : {};
+    (scene.marks || []).slice(0, 16).forEach((m) => {
+      const eid3 = typeof inferMarkEntityUi === "function" ? inferMarkEntityUi(m) : null;
+      if (eid3 && seenEntity3D.has(eid3)) return;
       const wPos = resolveMarkWorldM(m);
       if (!wPos) return;
+      if (eid3) seenEntity3D.add(eid3);
       const half = 0.024; const zTop = Math.max(0.045, wPos[2] + 0.02); const col = typeof markColor === "function" ? markColor(m) : cAllow;
       const isSelMk = state.selectedMark && (state.selectedMark.id === m.id || state.selectedMark.label === m.label);
       const pts = drawBox3D(
@@ -5342,12 +5446,14 @@
         isSelMk ? "rgba(45, 212, 191, 0.30)" : "rgba(16, 185, 129, 0.18)",
         isSelMk ? 2.0 : 1.3
       ); const topCenter = [(pts[4][0] + pts[6][0]) * 0.5, (pts[4][1] + pts[6][1]) * 0.5]; ctx.save(); ctx.fillStyle = col;
-      ctx.beginPath(); ctx.arc(topCenter[0], topCenter[1], isSelMk ? 5.2 : 3.8, 0, Math.PI * 2); ctx.fill(); const lbl = m.label;
+      ctx.beginPath(); ctx.arc(topCenter[0], topCenter[1], isSelMk ? 5.2 : 3.8, 0, Math.PI * 2); ctx.fill();
+      const linkedCams3 = eid3 && entityCamMap3D[eid3] ? entityCamMap3D[eid3] : [];
+      const lbl = (eid3 && linkedCams3.length >= 2) ? (eid3 + " · " + linkedCams3.length + " cams") : m.label;
       const tw = ctx.measureText(lbl).width + 10; const lx = Math.max(6, Math.min(W - tw - 6, topCenter[0] + 7));
       const ly = Math.max(28, Math.min(H - 36, topCenter[1] - 11)); ctx.fillStyle = isLight ? "rgba(255,255,255,0.92)" : "rgba(11,15,24,0.88)";
       ctx.strokeStyle = col; ctx.lineWidth = isSelMk ? 1.6 : 1.0; ctx.fillRect(lx, ly, tw, 15); ctx.strokeRect(lx, ly, tw, 15);
       ctx.fillStyle = col; ctx.fillText(lbl, lx + 5, ly + 11);
-      ctx.restore(); rendered3D.push({ mark: m, world_m: wPos, px: topCenter[0], py: topCenter[1], lx, ly, tw, th: 15 });
+      ctx.restore(); rendered3D.push({ mark: m, entityId: eid3, linkedCams: linkedCams3, world_m: wPos, px: topCenter[0], py: topCenter[1], lx, ly, tw, th: 15 });
     }); state.renderedMarks3D = rendered3D; const ws3 = state.watchSpace;
     if (ws3 && (ws3.enabled || (Array.isArray(ws3.trackedObjects) && ws3.trackedObjects.length > 0))) {
       const tc = ws3.standingOrder && ws3.standingOrder.targetContainer;
@@ -5507,52 +5613,155 @@
       ctx.fillText(cText, mx - cw * 0.5 + 5, my); ctx.restore();
     }
     const ip3 = state.iphoneParticipant;
-    if (ip3 && (ip3.active || ip3.connected)) {
-      const standStable = ip3.standStable !== false; const ipCol = standStable ? (ip3.hasLidar ? "#38BDF8" : "#A78BFA") : "#F59E0B";
-      let oPos = [cx + 0.02, ws.min[1] - 0.13, Math.max(floorZ3D + 0.14, 0.14)]; let aimPos = [cx, cy, Math.max(floorZ3D + 0.08, 0.08)];
-      if (Array.isArray(ip3.cameraPose4x4) && ip3.cameraPose4x4.length === 16 && ip3.cameraPose4x4.every((v) => Number.isFinite(Number(v)))) {
-        const m4 = ip3.cameraPose4x4.map(Number); const px4 = Math.max(ws.min[0] - 0.35, Math.min(ws.max[0] + 0.35, m4[12]));
-        const py4 = Math.max(ws.min[1] - 0.35, Math.min(ws.max[1] + 0.35, m4[13]));
-        const pz4 = Math.max(floorZ3D + 0.04, Math.min(ws.max[2] + 0.35, m4[14]));
-        if (Math.hypot(px4, py4, pz4) > 0.05) { oPos = [px4, py4, pz4]; aimPos = [px4 - m4[8] * 0.25, py4 - m4[9] * 0.25, pz4 - m4[10] * 0.25]; }
-      }
-      const fVec = [aimPos[0] - oPos[0], aimPos[1] - oPos[1], aimPos[2] - oPos[2]]; const fLen = Math.hypot(fVec[0], fVec[1], fVec[2]) || 1;
-      const fn = [fVec[0] / fLen, fVec[1] / fLen, fVec[2] / fLen]; const upRef = [0, 0, 1];
+    const getRigUiLocal = () => {
+      const sr = state.sensorRig && typeof state.sensorRig === "object" ? state.sensorRig : {};
+      const okVec = (v) => Array.isArray(v) && v.length === 3 && v.every((n) => n !== null && n !== undefined && Number.isFinite(Number(n)));
+      const oakdPos = okVec(sr.oakd && sr.oakd.pos_m) ? sr.oakd.pos_m.map(Number) : [-0.08, 0.0, 0.42];
+      const oakdAim = okVec(sr.oakd && sr.oakd.aim_m) ? sr.oakd.aim_m.map(Number) : [0.16, 0.0, 0.0];
+      const helperPos = okVec(sr.helper && sr.helper.pos_m) ? sr.helper.pos_m.map(Number) : [cx + 0.02, ws.min[1] - 0.10, Math.max(floorZ3D + 0.16, 0.16)];
+      const helperAim = okVec(sr.helper && sr.helper.aim_m) ? sr.helper.aim_m.map(Number) : [cx, cy, Math.max(floorZ3D + 0.04, 0.04)];
+      return {
+        oakd: { pos_m: oakdPos, aim_m: oakdAim, calibrated: Boolean(sr.oakd && sr.oakd.calibrated) },
+        helper: { pos_m: helperPos, aim_m: helperAim, calibrated: Boolean(sr.helper && sr.helper.calibrated), source: (sr.helper && sr.helper.source) || "uncalibrated_estimate" }
+      };
+    };
+    const rig3 = getRigUiLocal();
+    const drawSensorFrustum3D = (oPos, aimPos, farM, col, dashedBody, tagText, opts) => {
+      const fVec = [aimPos[0] - oPos[0], aimPos[1] - oPos[1], aimPos[2] - oPos[2]];
+      const fLen = Math.hypot(fVec[0], fVec[1], fVec[2]) || 1;
+      const fn = [fVec[0] / fLen, fVec[1] / fLen, fVec[2] / fLen];
+      const upRef = Math.abs(fn[2]) > 0.94 ? [1, 0, 0] : [0, 0, 1];
       let rn = [fn[1] * upRef[2] - fn[2] * upRef[1], fn[2] * upRef[0] - fn[0] * upRef[2], fn[0] * upRef[1] - fn[1] * upRef[0]];
       const rLen = Math.hypot(rn[0], rn[1], rn[2]) || 1; rn = [rn[0] / rLen, rn[1] / rLen, rn[2] / rLen];
       const un = [rn[1] * fn[2] - rn[2] * fn[1], rn[2] * fn[0] - rn[0] * fn[2], rn[0] * fn[1] - rn[1] * fn[0]];
-      const farM = Math.min(0.24, Math.max(0.11, (Number(ip3.centerDepthMm) || 380) / 2200)); const hw3 = farM * 0.44, hh3 = hw3 * 0.72;
-      const fc3 = [oPos[0] + fn[0] * farM, oPos[1] + fn[1] * farM, oPos[2] + fn[2] * farM]; const pCam = proj(oPos[0], oPos[1], oPos[2]);
+      const hw3 = farM * (opts && opts.wide ? 0.52 : 0.42), hh3 = hw3 * 0.7;
+      const fc3 = [oPos[0] + fn[0] * farM, oPos[1] + fn[1] * farM, oPos[2] + fn[2] * farM];
+      const pCam = proj(oPos[0], oPos[1], oPos[2]);
       const pBase3 = proj(oPos[0], oPos[1], floorZ3D);
       const frPts = [
         proj(fc3[0] + rn[0] * hw3 + un[0] * hh3, fc3[1] + rn[1] * hw3 + un[1] * hh3, fc3[2] + rn[2] * hw3 + un[2] * hh3),
         proj(fc3[0] - rn[0] * hw3 + un[0] * hh3, fc3[1] - rn[1] * hw3 + un[1] * hh3, fc3[2] - rn[2] * hw3 + un[2] * hh3),
         proj(fc3[0] - rn[0] * hw3 - un[0] * hh3, fc3[1] - rn[1] * hw3 - un[1] * hh3, fc3[2] - rn[2] * hw3 - un[2] * hh3),
         proj(fc3[0] + rn[0] * hw3 - un[0] * hh3, fc3[1] + rn[1] * hw3 - un[1] * hh3, fc3[2] + rn[2] * hw3 - un[2] * hh3)
-      ]; ctx.save(); ctx.strokeStyle = ipCol; ctx.globalAlpha = 0.72; ctx.lineWidth = 1.6;
-      ctx.beginPath(); ctx.moveTo(pBase3[0], pBase3[1]); ctx.lineTo(pCam[0], pCam[1]); ctx.stroke();
-      ctx.beginPath(); ctx.arc(pBase3[0], pBase3[1], 5.5, 0, Math.PI * 2); ctx.stroke();
-      ctx.fillStyle = isLight ? "#0F172A" : "#1E293B"; ctx.strokeStyle = ipCol; ctx.lineWidth = 1.6; ctx.globalAlpha = 0.96;
-      ctx.fillRect(pCam[0] - 5, pCam[1] - 8, 10, 16); ctx.strokeRect(pCam[0] - 5, pCam[1] - 8, 10, 16);
-      ctx.fillStyle = ipCol; ctx.beginPath(); ctx.arc(pCam[0], pCam[1] - 3, 2, 0, Math.PI * 2); ctx.fill();
-      ctx.strokeStyle = ipCol; ctx.globalAlpha = 0.56; ctx.lineWidth = 1.05; ctx.setLineDash([3, 2]); ctx.beginPath();
+      ];
+      ctx.save();
+      if (opts && opts.alpha) ctx.globalAlpha = opts.alpha;
+      if (!opts || opts.showStand !== false) {
+        ctx.strokeStyle = col; ctx.globalAlpha = (opts && opts.alpha ? opts.alpha : 1) * 0.6; ctx.lineWidth = 1.6;
+        if (dashedBody) ctx.setLineDash([4, 3]);
+        ctx.beginPath(); ctx.moveTo(pBase3[0], pBase3[1]); ctx.lineTo(pCam[0], pCam[1]); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.beginPath(); ctx.arc(pBase3[0], pBase3[1], 4.8, 0, Math.PI * 2); ctx.stroke();
+      }
+      ctx.globalAlpha = (opts && opts.alpha ? opts.alpha : 1) * 0.96;
+      ctx.fillStyle = isLight ? "#0F172A" : "#1E293B"; ctx.strokeStyle = col; ctx.lineWidth = 1.6;
+      if (dashedBody) ctx.setLineDash([3, 2]);
+      if (opts && opts.stereoBar) {
+        ctx.fillRect(pCam[0] - 11, pCam[1] - 4, 22, 8); ctx.strokeRect(pCam[0] - 11, pCam[1] - 4, 22, 8);
+        ctx.setLineDash([]); ctx.fillStyle = col;
+        ctx.beginPath(); ctx.arc(pCam[0] - 5, pCam[1], 1.8, 0, Math.PI * 2); ctx.arc(pCam[0] + 5, pCam[1], 1.8, 0, Math.PI * 2); ctx.fill();
+      } else {
+        ctx.fillRect(pCam[0] - 5, pCam[1] - 8, 10, 16); ctx.strokeRect(pCam[0] - 5, pCam[1] - 8, 10, 16);
+        ctx.setLineDash([]); ctx.fillStyle = col;
+        ctx.beginPath(); ctx.arc(pCam[0], pCam[1] - 3, 2, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.strokeStyle = col; ctx.globalAlpha = (opts && opts.alpha ? opts.alpha : 1) * 0.5; ctx.lineWidth = 1.0; ctx.setLineDash([3, 2]);
+      ctx.beginPath();
       for (let i = 0; i < 4; i++) {
         ctx.moveTo(pCam[0], pCam[1]); ctx.lineTo(frPts[i][0], frPts[i][1]);
         ctx.moveTo(frPts[i][0], frPts[i][1]); ctx.lineTo(frPts[(i + 1) % 4][0], frPts[(i + 1) % 4][1]);
       }
-      ctx.stroke(); ctx.setLineDash([]); ctx.fillStyle = ipCol; ctx.globalAlpha = 0.08;
+      ctx.stroke(); ctx.setLineDash([]); ctx.fillStyle = col; ctx.globalAlpha = (opts && opts.alpha ? opts.alpha : 1) * 0.07;
       ctx.beginPath(); frPts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p[0], p[1]) : ctx.lineTo(p[0], p[1])));
-      ctx.closePath(); ctx.fill(); ctx.globalAlpha = 1;
-      const ipTag = (ip3.sourceTag || (ip3.hasLidar ? "[LiDAR]" : "[iPHONE]")) + (Number.isFinite(Number(ip3.centerDepthMm)) ? (" " + Math.round(Number(ip3.centerDepthMm)) + "mm") : "") + (!standStable ? " MOVED" : "");
-      ctx.font = '700 9px "JetBrains Mono", ui-monospace, monospace'; const iw3 = ctx.measureText(ipTag).width + 8;
-      const ilx = Math.max(6, Math.min(W - iw3 - 6, pCam[0] - iw3 * 0.5)); const ily = Math.max(28, Math.min(H - 36, pCam[1] - 24));
-      ctx.fillStyle = isLight ? "rgba(255,255,255,0.92)" : "rgba(11,15,24,0.90)"; ctx.strokeStyle = ipCol; ctx.lineWidth = 1.1;
-      ctx.fillRect(ilx, ily, iw3, 14); ctx.strokeRect(ilx, ily, iw3, 14); ctx.fillStyle = ipCol; ctx.fillText(ipTag, ilx + 4, ily + 10);
+      ctx.closePath(); ctx.fill(); ctx.globalAlpha = opts && opts.alpha ? opts.alpha : 1;
+      if (tagText) {
+        ctx.font = '700 9px "JetBrains Mono", ui-monospace, monospace'; const iw3 = ctx.measureText(tagText).width + 8;
+        const ilx = Math.max(6, Math.min(W - iw3 - 6, pCam[0] - iw3 * 0.5)); const ily = Math.max(28, Math.min(H - 36, pCam[1] - 22));
+        ctx.fillStyle = isLight ? "rgba(255,255,255,0.92)" : "rgba(11,15,24,0.90)"; ctx.strokeStyle = col; ctx.lineWidth = 1.1;
+        ctx.fillRect(ilx, ily, iw3, 14); ctx.strokeRect(ilx, ily, iw3, 14); ctx.fillStyle = col; ctx.fillText(tagText, ilx + 4, ily + 10);
+      }
+      ctx.restore();
+      return { pCam, pBase3 };
+    };
+
+    // 1. Render mounted OAK-D Lite Mast Stereo Depth Unit in robot-base frame
+    const oakdPos3 = rig3.oakd.pos_m;
+    const oakdAim3 = rig3.oakd.aim_m;
+    const oakdTag = "[OAK-D] " + (rig3.oakd.calibrated ? "CAL" : "MAST") + " " + Math.round(oakdPos3[2] * 100) + "cm";
+    const oakdScreen = drawSensorFrustum3D(oakdPos3, oakdAim3, 0.19, "#2DD4BF", !rig3.oakd.calibrated, oakdTag, { stereoBar: true, wide: true, alpha: 0.92 });
+
+    // 2. Render Eye-in-Hand Wrist Camera pod directly on Bob's live wrist link (FK exact)
+    const wrPos3 = realArm.joints.wrist;
+    const pWrCam = proj(wrPos3[0], wrPos3[1], wrPos3[2]);
+    ctx.save();
+    ctx.fillStyle = "#A78BFA"; ctx.strokeStyle = "#F5F3FF"; ctx.lineWidth = 1.1;
+    ctx.beginPath(); ctx.arc(pWrCam[0], pWrCam[1] - 6, 3.2, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.strokeStyle = "rgba(167,139,250,0.55)"; ctx.setLineDash([2, 2]); ctx.beginPath();
+    ctx.moveTo(pWrCam[0], pWrCam[1] - 6); ctx.lineTo(tcp3[0], tcp3[1]); ctx.stroke(); ctx.setLineDash([]);
+    ctx.restore();
+
+    // 3. Render Helper iPhone / iPad Side LiDAR at honest robot-base extrinsic (never faking ARKit origin)
+    const helperOnline3 = Boolean(ip3 && (ip3.active || ip3.connected));
+    const showHelper3 = helperOnline3 || rig3.helper.calibrated;
+    let helperScreen = null;
+    if (showHelper3) {
+      const standStable = !helperOnline3 || ip3.standStable !== false;
+      const isCalHelper = Boolean(rig3.helper.calibrated);
+      const ipCol = !standStable ? "#F59E0B" : (!isCalHelper ? "#F59E0B" : (ip3 && ip3.hasLidar ? "#38BDF8" : "#A78BFA"));
+      const hPos = rig3.helper.pos_m;
+      const hAim = rig3.helper.aim_m;
+      const farM = Math.min(0.24, Math.max(0.11, (Number(ip3 && ip3.centerDepthMm) || 360) / 2200));
+      const baseTag = (ip3 && ip3.sourceTag) || (ip3 && ip3.hasLidar ? "[LiDAR]" : "[iPHONE]");
+      const posBadge = isCalHelper ? (rig3.helper.source === "oakd_observed" ? "OAK-D LOC" : "CAL") : "EST · click Sensors";
+      const ipTag = baseTag + " " + posBadge + (helperOnline3 && Number.isFinite(Number(ip3.centerDepthMm)) ? (" · " + Math.round(Number(ip3.centerDepthMm)) + "mm") : "") + (!standStable ? " MOVED" : "");
+      helperScreen = drawSensorFrustum3D(hPos, hAim, farM, ipCol, !isCalHelper, ipTag, { alpha: helperOnline3 ? 1 : 0.58 });
+
+      // 4. Draw exact 3D spatial baseline vectors: OAK-D <-> iPhone and Arm Base <-> iPhone
+      const pArmBase0 = proj(0, 0, floorZ3D);
+      const dOakdHelperMm = Math.round(Math.hypot(oakdPos3[0] - hPos[0], oakdPos3[1] - hPos[1], oakdPos3[2] - hPos[2]) * 1000);
+      const dArmHelperMm = Math.round(Math.hypot(hPos[0], hPos[1], hPos[2]) * 1000);
+      ctx.save();
+      ctx.font = '600 8.5px "JetBrains Mono", ui-monospace, monospace';
+      ctx.strokeStyle = isCalHelper ? "rgba(56,189,248,0.58)" : "rgba(245,158,11,0.45)";
+      ctx.lineWidth = 1.1; ctx.setLineDash([4, 4]);
+      ctx.beginPath(); ctx.moveTo(oakdScreen.pCam[0], oakdScreen.pCam[1]); ctx.lineTo(helperScreen.pCam[0], helperScreen.pCam[1]); ctx.stroke();
+      const bMx = (oakdScreen.pCam[0] + helperScreen.pCam[0]) * 0.5;
+      const bMy = (oakdScreen.pCam[1] + helperScreen.pCam[1]) * 0.5 - 6;
+      const bTxt = "OAK-D<->Phone " + dOakdHelperMm + "mm" + (isCalHelper ? "" : "?");
+      const bTw = ctx.measureText(bTxt).width + 6;
+      ctx.fillStyle = isLight ? "rgba(255,255,255,0.86)" : "rgba(11,15,24,0.82)";
+      ctx.fillRect(bMx - bTw * 0.5, bMy - 9, bTw, 12);
+      ctx.fillStyle = isCalHelper ? "#38BDF8" : "#F59E0B";
+      ctx.fillText(bTxt, bMx - bTw * 0.5 + 3, bMy);
+      ctx.strokeStyle = "rgba(148,163,184,0.5)";
+      ctx.beginPath(); ctx.moveTo(pArmBase0[0], pArmBase0[1]); ctx.lineTo(helperScreen.pBase3[0], helperScreen.pBase3[1]); ctx.stroke();
+      ctx.setLineDash([]);
+      const aMx = (pArmBase0[0] + helperScreen.pBase3[0]) * 0.5;
+      const aMy = (pArmBase0[1] + helperScreen.pBase3[1]) * 0.5 + 10;
+      ctx.fillStyle = isLight ? "#475569" : "#94A3B8";
+      ctx.fillText("Base<->Phone " + dArmHelperMm + "mm", aMx - 34, aMy);
       ctx.restore();
     }
+
+    // 5. Draw triangulation sightlines from sensors to correlated common reference points (e.g. red_block)
+    for (const rItem of rendered3D) {
+      if (!rItem.linkedCams || rItem.linkedCams.length < 2) continue;
+      ctx.save(); ctx.setLineDash([2, 3]); ctx.lineWidth = 1.0;
+      if (rItem.linkedCams.includes("oakd-lite")) {
+        ctx.strokeStyle = "rgba(45,212,191,0.55)"; ctx.beginPath(); ctx.moveTo(oakdScreen.pCam[0], oakdScreen.pCam[1]); ctx.lineTo(rItem.px, rItem.py); ctx.stroke();
+      }
+      if (rItem.linkedCams.includes("usb-webcam")) {
+        ctx.strokeStyle = "rgba(167,139,250,0.6)"; ctx.beginPath(); ctx.moveTo(pWrCam[0], pWrCam[1] - 6); ctx.lineTo(rItem.px, rItem.py); ctx.stroke();
+      }
+      if (helperScreen && (rItem.linkedCams.includes("iphone-lidar") || rItem.linkedCams.includes("iphone-rgb"))) {
+        ctx.strokeStyle = "rgba(56,189,248,0.6)"; ctx.beginPath(); ctx.moveTo(helperScreen.pCam[0], helperScreen.pCam[1]); ctx.lineTo(rItem.px, rItem.py); ctx.stroke();
+      }
+      ctx.restore();
+    }
+
     ctx.save(); ctx.font = '600 9.5px "JetBrains Mono", ui-monospace, monospace';
-    const ipHud = (ip3 && (ip3.active || ip3.connected)) ? (" · " + (ip3.sourceTag || (ip3.hasLidar ? "[LiDAR]" : "[iPHONE]"))) : "";
-    const hudTxt = "3D WORLD · " + (depthGrid ? "OAK-D RELIEF" : "METRIC") + ipHud + " · " + (rendered3D.length) + " marks · Pitch " + (realArm.toolPitchDeg ?? 0).toFixed(1) + "°";
+    const ipHud = helperOnline3 ? (" · " + ((ip3.sourceTag || (ip3.hasLidar ? "[LiDAR]" : "[iPHONE]")) + (rig3.helper.calibrated ? " CAL" : " EST"))) : (rig3.helper.calibrated ? " · [iPHONE] CAL" : "");
+    const hudTxt = "3D WORLD · [OAK-D]+[WRIST]" + ipHud + " · " + (rendered3D.length) + " obj · Pitch " + (realArm.toolPitchDeg ?? 0).toFixed(1) + "°";
     const hw = Math.min(W - 16, ctx.measureText(hudTxt).width + 14);
     ctx.fillStyle = isLight ? "rgba(255,255,255,0.86)" : "rgba(15, 23, 42, 0.78)"; ctx.fillRect(8, 8, hw, 19);
     ctx.fillStyle = isLight ? "#0F172A" : "#E2E8F0"; ctx.fillText(hudTxt, 14, 20.5);
@@ -6437,6 +6646,44 @@
     if (scene.frozen && scene.frozenUri) return scene.frozenSource;
     return state.camera.connected ? state.camera.cameraSource : null;
   }
+  function camShortBadge(src) {
+    if (src === "oakd-lite") return "OAK-D";
+    if (src === "usb-webcam") return "Wrist";
+    if (src === "iphone-lidar") return "Side LiDAR";
+    if (src === "iphone-rgb") return "Side Cam";
+    return "Cam";
+  }
+  function inferMarkCamUi(m) {
+    if (m && m.cameraSource) return m.cameraSource;
+    if (m && m.depth && m.depth.source) return m.depth.source;
+    const lbl = String((m && m.label) || "").toLowerCase();
+    if (lbl.includes("same ") && lbl.includes("oak-d")) return "usb-webcam";
+    return (scene.frame && scene.frame.source) || "oakd-lite";
+  }
+  function slugEntityUi(raw) {
+    return String(raw || "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 48);
+  }
+  function inferMarkEntityUi(m) {
+    if (m && m.entityId) return m.entityId;
+    const head = String((m && m.label) || "").split(/\s+[-:]\s+|\s*\(/)[0];
+    return slugEntityUi(head || (m && m.label) || "");
+  }
+  function computeEntityCamMap() {
+    const map = {};
+    for (const m of scene.marks) {
+      const eid = inferMarkEntityUi(m);
+      if (!eid) continue;
+      if (!map[eid]) map[eid] = [];
+      const c = inferMarkCamUi(m);
+      if (!map[eid].includes(c)) map[eid].push(c);
+    }
+    return map;
+  }
+  function marksForCurrentCamera() {
+    const cur = sceneShownSource();
+    if (!cur) return scene.marks.slice();
+    return scene.marks.filter((m) => inferMarkCamUi(m) === cur);
+  }
   /** Depth picture that belongs to the shown frame (the frozen one while frozen). */
   function sceneShownDepthUri() {
     if (scene.frozen && scene.frozenUri) return scene.frozenDepthUri;
@@ -6659,7 +6906,8 @@
     const szTxt = Array.isArray(d.size_m) && d.size_m.length === 2 ? (" ~" + Math.round(d.size_m[0] * 100) + "x" + Math.round(d.size_m[1] * 100) + "cm")
       : "";
     const note = "Auto-detected (" + (d.cue || "vision") + szTxt + ", info only)";
-    const mark = { label: d.label, role, note, kind: "box", x: round4(d.x), y: round4(d.y), w: round4(d.w), h: round4(d.h) };
+    const markCam = sceneShownSource() || "usb-webcam";
+    const mark = { label: d.label, role, note, kind: "box", cameraSource: markCam, x: round4(d.x), y: round4(d.y), w: round4(d.w), h: round4(d.h) };
     const payload = { action: "save", mark }; const frameUri = scene.frozenUri || sceneShownUri();
     const frameKey = scene.frozen ? ("frozen:" + scene.frozenAt) : ("live:" + state.camera.fetchedAt);
     if (frameUri && frameKey !== scene.savedFrameKey) {
@@ -6778,7 +7026,11 @@
         ctx.beginPath(); ctx.arc(x, y, 2 * scale, 0, Math.PI * 2); ctx.fillStyle = col; ctx.fill();
       }
       ctx.setLineDash([]); const dTxt = markDepthText(m, false);
-      const tag = String(m.label || "") + (m.role ? " · " + m.role : "") + (dTxt ? " · " + dTxt : ""); const pad = 3 * scale;
+      const camMap = o.entityCamMap || {};
+      const eid = inferMarkEntityUi(m);
+      const linkedN = eid && camMap[eid] ? camMap[eid].length : 0;
+      const linkTxt = linkedN >= 2 ? (" · " + linkedN + " cams") : "";
+      const tag = String(m.label || "") + (m.role ? " · " + m.role : "") + linkTxt + (dTxt ? " · " + dTxt : ""); const pad = 3 * scale;
       const tw = ctx.measureText(tag).width + pad * 2; const th = 15 * scale;
       const rawTx = m.kind === "box" ? x : x + 8 * scale; const rawTy = m.kind === "box" ? y - th - 2 * scale : y - th / 2;
       const pos = placeLabelRect(placed, rect, rawTx, rawTy, tw, th, 2 * scale); ctx.fillStyle = "rgba(11,11,14,0.88)";
@@ -6831,12 +7083,12 @@
     if (state.camera.showHud) { drawCameraHud(ctx, rect, metrics, dets.length); }
     if (state.camera.showArOverlay) { drawCameraArOverlay(ctx, rect); }
     if (dets.length) { drawDetectionsOn(ctx, rect, dets, placed); }
-    const marks = scene.marks.slice();
+    const marks = marksForCurrentCamera();
     if (scene.pending) marks.push(Object.assign({ label: scene.pending.label || "new mark", role: "", source: "operator" }, scene.pending));
     if (scene.drag && scene.drag.cur) {
       const d = normDragBox(scene.drag); marks.push({ kind: "box", x: d.x, y: d.y, w: d.w, h: d.h, label: "", role: "", source: "operator" });
     }
-    drawMarksOn(ctx, rect, marks, { font: cssVar("--font-sans", "system-ui, sans-serif"), placed });
+    drawMarksOn(ctx, rect, marks, { font: cssVar("--font-sans", "system-ui, sans-serif"), placed, entityCamMap: computeEntityCamMap() });
   }
   function normDragBox(drag) {
     const x0 = Math.min(drag.start.x, drag.cur.x); const y0 = Math.min(drag.start.y, drag.cur.y);
@@ -6881,14 +7133,44 @@
     const list = document.getElementById("camMarkList");
     if (!list) return;
     list.textContent = "";
+    const camMap = computeEntityCamMap();
+    const curCam = sceneShownSource();
+    const corrRefs = (scene.correlations && Array.isArray(scene.correlations.commonReferences) && scene.correlations.commonReferences.length)
+      ? scene.correlations.commonReferences
+      : Object.keys(camMap).filter((k) => camMap[k].length >= 2).map((k) => ({
+          entityId: k,
+          cameras: camMap[k],
+          summary: "Common reference '" + k + "' linked across " + camMap[k].length + " cameras (" + camMap[k].map(camShortBadge).join(" + ") + ")",
+        }));
+    if (corrRefs.length) {
+      const bar = document.createElement("div");
+      bar.style.cssText = "margin-bottom:6px;padding:6px 8px;border-radius:8px;border:1px solid rgba(56,189,248,.35);background:rgba(14,116,144,.12);font-size:11px;line-height:1.4;color:var(--text-primary);";
+      const head = document.createElement("div");
+      head.className = "mono";
+      head.style.cssText = "font-size:10px;font-weight:700;color:#38BDF8;margin-bottom:2px;";
+      head.textContent = "CORRELATED REFERENCE POINTS (" + corrRefs.length + " · 0 PL/SIL)";
+      bar.appendChild(head);
+      for (const ref of corrRefs) {
+        const line = document.createElement("div");
+        line.style.cssText = "color:var(--text-secondary);";
+        line.textContent = ref.summary || (ref.entityId + " (" + (ref.cameras || []).map(camShortBadge).join(" + ") + ")");
+        bar.appendChild(line);
+      }
+      list.appendChild(bar);
+    }
     for (const m of scene.marks) {
+      const mCam = inferMarkCamUi(m);
+      const eid = inferMarkEntityUi(m);
+      const linkedCams = eid && camMap[eid] ? camMap[eid] : [mCam];
       const row = document.createElement("div"); row.className = "cam-mark-item";
+      if (curCam && mCam !== curCam) row.style.opacity = "0.72";
       const sw = document.createElement("span"); sw.className = "cam-mark-swatch";
       sw.style.background = markColor(m); const txt = document.createElement("span");
       txt.className = "cam-mark-text"; const name = document.createElement("strong");
       name.textContent = m.label; const meta = document.createElement("span"); meta.className = "meta mono";
-      meta.textContent = m.role + " · " + m.kind + " · " + (m.source === "model" ? "model" : "you") + (m.note ? " · " + m.note : "");
-      const dTxt = markDepthText(m, true); txt.title = m.label + " (" + m.role + ")" + (m.note ? ": " + m.note : "") + (dTxt ? " | " + dTxt : "");
+      const linkBadge = linkedCams.length >= 2 ? (" · linked:" + eid + " (" + linkedCams.length + " cams)") : "";
+      meta.textContent = "[" + camShortBadge(mCam) + "] " + m.role + " · " + m.kind + linkBadge + " · " + (m.source === "model" ? "model" : "you") + (m.note ? " · " + m.note : "");
+      const dTxt = markDepthText(m, true); txt.title = m.label + " [" + camShortBadge(mCam) + "] (" + m.role + ")" + (m.note ? ": " + m.note : "") + (dTxt ? " | " + dTxt : "");
       txt.appendChild(name);
       if (dTxt) {
         const dep = document.createElement("span"); dep.className = "cam-mark-depth mono" + (m.depth && m.depth.median_m != null ? "" : " none");
@@ -6911,9 +7193,10 @@
   }
   function applyMarksDoc(doc) {
     if (!doc || !Array.isArray(doc.marks)) return false;
-    const rev = Number(doc.revision); const changed = rev !== scene.revision || doc.marks.length !== scene.marks.length;
+    const rev = Number(doc.revision); const changed = rev !== scene.revision || doc.marks.length !== scene.marks.length || Boolean(doc.correlations && !scene.correlations);
     scene.marks = doc.marks.filter((m) => m && typeof m.label === "string" && Number.isFinite(Number(m.x)) && Number.isFinite(Number(m.y)));
     scene.revision = Number.isFinite(rev) ? rev : scene.revision; scene.frame = doc.frame || null;
+    if (doc.correlations) scene.correlations = doc.correlations;
     if (changed) renderScene();
     return changed;
   }
@@ -6957,7 +7240,7 @@
     const tries = Number(attempt) || 0; const hasSavedFrame = Boolean(scene.frame && scene.frame.file);
     const uri = scene.annotatedUri || (hasSavedFrame ? null : (scene.frozenUri || sceneShownUri()));
     if (!uri) return false;
-    const rev = scene.revision; const marksSnapshot = scene.marks.slice();
+    const rev = scene.revision; const marksSnapshot = marksForCurrentCamera();
     try {
       const marked = await renderSceneJpeg(uri, marksSnapshot); const payload = { action: "save", markedDataUri: marked, markedRevision: rev };
       if (!hasSavedFrame) {
@@ -6986,9 +7269,24 @@
   function openMarkForm(pending) {
     scene.pending = pending; const form = document.getElementById("camMarkForm");
     const lab = document.getElementById("markLabelInput"); const role = document.getElementById("markRoleSelect");
+    const entSel = document.getElementById("markEntitySelect");
     const note = document.getElementById("markNoteInput"); const err = document.getElementById("markFormError");
     lab.value = pending.label || ""; role.value = MARK_ROLES.includes(pending.role) ? pending.role : "object";
     note.value = pending.note || ""; err.textContent = "";
+    if (entSel) {
+      entSel.textContent = "";
+      const optAuto = document.createElement("option");
+      optAuto.value = ""; optAuto.textContent = "Same object link: Auto / New object";
+      entSel.appendChild(optAuto);
+      const camMap = computeEntityCamMap();
+      for (const eid of Object.keys(camMap).sort()) {
+        const opt = document.createElement("option");
+        opt.value = eid;
+        opt.textContent = "Same as: " + eid + " (" + camMap[eid].map(camShortBadge).join(" + ") + ")";
+        entSel.appendChild(opt);
+      }
+      entSel.value = pending.entityId && camMap[pending.entityId] ? pending.entityId : "";
+    }
     document.getElementById("btnMarkSave").textContent = pending.id ? "Update mark" : "Save mark"; form.classList.add("show");
     renderSceneOverlay(); setTimeout(() => lab.focus(), 0);
   }
@@ -6998,14 +7296,19 @@
     if (!p) return;
     const label = document.getElementById("markLabelInput").value.trim(); const err = document.getElementById("markFormError");
     if (!label) { err.textContent = "Label is required."; document.getElementById("markLabelInput").focus(); return; }
+    const entSel = document.getElementById("markEntitySelect");
+    const chosenEntity = entSel ? entSel.value.trim() : "";
+    const markCam = p.cameraSource || sceneShownSource() || "usb-webcam";
     const mark = {
       label,
       role: document.getElementById("markRoleSelect").value,
       note: document.getElementById("markNoteInput").value.trim(),
+      cameraSource: markCam,
       kind: p.kind,
       x: p.x,
       y: p.y
     };
+    if (chosenEntity) mark.entityId = chosenEntity;
     if (p.kind === "box") { mark.w = p.w; mark.h = p.h; }
     if (p.id) mark.id = p.id;
     const payload = { action: "save", mark }; const shouldCaptureFrame = !p.id || !scene.annotatedUri;
@@ -7050,7 +7353,9 @@
   function describeMarksLine(m) {
     const geom = m.kind === "box" ? ("box x=" + m.x + " y=" + m.y + " w=" + m.w + " h=" + m.h) : ("point x=" + m.x + " y=" + m.y);
     const dt = markDepthText(m, true);
-    return "- \"" + m.label + "\" (" + m.role + ", " + geom + ", by " + (m.source === "model" ? "model" : "operator") + ")" + (m.note ? " note: " + m.note : "") + (dt ? " [depth estimate: " + dt + "]" : "");
+    const camTag = camShortBadge(inferMarkCamUi(m));
+    const eid = inferMarkEntityUi(m);
+    return "- \"" + m.label + "\" [" + camTag + (eid ? ", entity=" + eid : "") + "] (" + m.role + ", " + geom + ", by " + (m.source === "model" ? "model" : "operator") + ")" + (m.note ? " note: " + m.note : "") + (dt ? " [depth estimate: " + dt + "]" : "");
   }
   function buildChatSuffix() {
     const lines = [
@@ -7284,6 +7589,85 @@
         renderWorldMesh3D();
       });
     });
+    const rigPop = $("meshSensorRigPopover");
+    const readRigDefaults = () => {
+      const sr = state.sensorRig && typeof state.sensorRig === "object" ? state.sensorRig : {};
+      const okV = (v) => Array.isArray(v) && v.length === 3 && v.every((n) => n !== null && n !== undefined && Number.isFinite(Number(n)));
+      return {
+        oakd: { pos_m: okV(sr.oakd && sr.oakd.pos_m) ? sr.oakd.pos_m.map(Number) : [-0.08, 0.0, 0.42], calibrated: Boolean(sr.oakd && sr.oakd.calibrated) },
+        helper: { pos_m: okV(sr.helper && sr.helper.pos_m) ? sr.helper.pos_m.map(Number) : [0.14, -0.34, 0.16], calibrated: Boolean(sr.helper && sr.helper.calibrated) }
+      };
+    };
+    const syncRigPopoverInputs = () => {
+      const r = readRigDefaults();
+      if ($("rigHelperX")) $("rigHelperX").value = Math.round(r.helper.pos_m[0] * 100);
+      if ($("rigHelperY")) $("rigHelperY").value = Math.round(r.helper.pos_m[1] * 100);
+      if ($("rigHelperZ")) $("rigHelperZ").value = Math.round(r.helper.pos_m[2] * 100);
+      if ($("rigOakdX")) $("rigOakdX").value = Math.round(r.oakd.pos_m[0] * 100);
+      if ($("rigOakdY")) $("rigOakdY").value = Math.round(r.oakd.pos_m[1] * 100);
+      if ($("rigOakdZ")) $("rigOakdZ").value = Math.round(r.oakd.pos_m[2] * 100);
+      const bl = $("meshRigBaselines");
+      if (bl) {
+        const dArmOak = Math.round(Math.hypot(r.oakd.pos_m[0], r.oakd.pos_m[1], r.oakd.pos_m[2]) * 1000);
+        const dArmPh = Math.round(Math.hypot(r.helper.pos_m[0], r.helper.pos_m[1], r.helper.pos_m[2]) * 1000);
+        const dOakPh = Math.round(Math.hypot(r.oakd.pos_m[0] - r.helper.pos_m[0], r.oakd.pos_m[1] - r.helper.pos_m[1], r.oakd.pos_m[2] - r.helper.pos_m[2]) * 1000);
+        bl.textContent = "Arm<->OAK-D: " + dArmOak + "mm · Arm<->Phone: " + dArmPh + "mm · OAK-D<->Phone: " + dOakPh + "mm (" + (r.helper.calibrated ? "CALIBRATED" : "EST") + ")";
+      }
+    };
+    if ($("btnMeshSensorRig") && rigPop) {
+      $("btnMeshSensorRig").addEventListener("click", (e) => {
+        e.stopPropagation();
+        const open = rigPop.style.display === "block";
+        rigPop.style.display = open ? "none" : "block";
+        if (!open) syncRigPopoverInputs();
+      });
+    }
+    if ($("btnMeshSensorRigClose") && rigPop) {
+      $("btnMeshSensorRigClose").addEventListener("click", () => { rigPop.style.display = "none"; });
+    }
+    document.querySelectorAll("[data-rig-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const k = btn.getAttribute("data-rig-preset");
+        const presets = {
+          right: [14, -34, 18],
+          left: [14, 34, 18],
+          front_right: [36, -24, 18],
+          front_left: [36, 24, 18],
+          front: [42, 0, 20]
+        };
+        const p = presets[k] || [14, -34, 18];
+        if ($("rigHelperX")) $("rigHelperX").value = p[0];
+        if ($("rigHelperY")) $("rigHelperY").value = p[1];
+        if ($("rigHelperZ")) $("rigHelperZ").value = p[2];
+      });
+    });
+    if ($("btnMeshSensorRigSave")) {
+      $("btnMeshSensorRigSave").addEventListener("click", async () => {
+        const hx = Number($("rigHelperX").value || 0) / 100;
+        const hy = Number($("rigHelperY").value || 0) / 100;
+        const hz = Number($("rigHelperZ").value || 0) / 100;
+        const ox = Number($("rigOakdX").value || 0) / 100;
+        const oy = Number($("rigOakdY").value || 0) / 100;
+        const oz = Number($("rigOakdZ").value || 0) / 100;
+        const nextRig = {
+          oakd: { pos_m: [ox, oy, oz], aim_m: [0.16, 0, 0], calibrated: true },
+          helper: { pos_m: [hx, hy, hz], aim_m: [0.14, 0, 0.04], calibrated: true },
+          updatedAt: new Date().toISOString()
+        };
+        state.sensorRig = nextRig;
+        syncRigPopoverInputs();
+        renderWorldMesh3D();
+        try {
+          const res = await bridge.callTool("app_probe_hardware", withWorkspace({ saveContext: { sensorRig: nextRig } }));
+          if (res && res.sensorRig) state.sensorRig = res.sensorRig;
+          syncRigPopoverInputs();
+          renderWorldMesh3D();
+          showToast("Saved 3D sensor rig positions relative to arm base (0 PL/SIL).");
+        } catch (_e) {
+          showToast("Updated 3D sensor rig preview locally.");
+        }
+      });
+    }
     $("btnDetectOverlay").addEventListener("click", () => {
       state.camera.showDetect = !state.camera.showDetect; renderCameraFeed();
       if (state.camera.showDetect && state.camera.connected) {
@@ -7355,6 +7739,15 @@
 
   /* ==================== TOOL BRIDGE INTEGRATION ==================== */
   let hydratedOnce = false; let serverCharterDocs = null;
+  function normalizeOpenTrustHint(raw) {
+    const k = String(raw || "").trim().toUpperCase().replace(/[^A-Z0-9]+/g, "_");
+    if (!k) return null;
+    if (k === "L0" || k === "L0_OBSERVE") return "L0_OBSERVE";
+    if (k === "L1" || k === "L1_ATOMIC" || k === "L1_ATOMIC_ASSIST") return "L1_ATOMIC";
+    if (k === "L2" || k === "L2_SKILL" || k === "L2_SUPERVISED") return "L2_SKILL";
+    if (k === "L3" || k === "L3_AUTO" || k === "L3_FROZEN" || k === "L3_AUTONOMOUS" || k === "L3_AUTONOMOUS_BOUNDED") return "L3_FROZEN";
+    return null;
+  }
   function normalizeBoxMinMax(b) {
     if (!b) return null;
     const mn = b.min || b.min_m; const mx = b.max || b.max_m;
@@ -7599,6 +7992,11 @@
     } else if (data.workbenchContext && data.workbenchContext.cameraPrefs && typeof data.workbenchContext.cameraPrefs === "object") {
       state.cameraPrefs = Object.assign({}, state.cameraPrefs, data.workbenchContext.cameraPrefs);
     }
+    if (data.sensorRig && typeof data.sensorRig === "object") {
+      state.sensorRig = Object.assign({}, data.sensorRig);
+    } else if (data.workbenchContext && data.workbenchContext.sensorRig && typeof data.workbenchContext.sensorRig === "object") {
+      state.sensorRig = Object.assign({}, data.workbenchContext.sensorRig);
+    }
     if (data.bridgeService && typeof data.bridgeService === "object") { state.bridgeService = Object.assign({}, data.bridgeService); }
     if (data.watchSpace && typeof data.watchSpace === "object") {
       state.watchSpace = Object.assign({}, data.watchSpace);
@@ -7632,12 +8030,24 @@
       if (data.cameras.side && typeof data.cameras.side === "object") { applyIphoneParticipant(data.cameras.side, true); }
     }
     if (data.iphoneParticipant && typeof data.iphoneParticipant === "object") { applyIphoneParticipant(data.iphoneParticipant, true); }
+    if (data.helperSensorPair && typeof data.helperSensorPair === "object") {
+      state.helperSensorPair = data.helperSensorPair;
+      if (typeof renderHelperQrPopover === "function") renderHelperQrPopover();
+    }
     if (Array.isArray(data.sceneMarks) && data.sceneMarks.length > 0 && typeof scene !== "undefined") {
       const validMarks = data.sceneMarks.filter((m) => m && typeof m.label === "string");
       if (validMarks.length > 0 && scene.marks.length === 0) { scene.marks = validMarks; }
     }
     if (data.verdict && (data.target || data.target_xyz || data.target_m || data.tcp_m)) { state.preview = normalizePreview(data); }
     renderAll();
+    const openTrustHint = normalizeOpenTrustHint(data.openTrust || data.open_trust);
+    if (openTrustHint && openTrustHint !== state.appliedOpenTrustHint && typeof openTrustPopover === "function") {
+      state.appliedOpenTrustHint = openTrustHint;
+      requestAnimationFrame(() => openTrustPopover(openTrustHint));
+    } else if (typeof pop !== "undefined" && pop && pop.classList.contains("open") && typeof renderTrustLatch === "function") {
+      renderTrustLatch();
+      if (typeof updatePromoButtonState === "function") updatePromoButtonState();
+    }
     if (pendingTcpAnim) { animateTcpTo(pendingTcpAnim, 600); }
   }
   function normalizePreview(res, fallbackStart, fallbackTarget) {
@@ -8352,7 +8762,12 @@
     const pill = $("iphoneParticipantPill"); const nameEl = $("iphonePillName");
     const stEl = $("iphonePillState"); const metaEl = $("iphonePillMeta");
     if (pill) { pill.classList.toggle("is-live", live && !unstable); pill.classList.toggle("is-warn", unstable); }
-    if (nameEl) nameEl.textContent = hasLidar ? "iPhone LiDAR" : "iPhone Side Cam";
+    if (nameEl) {
+      const dt = String(ip.deviceType || "").toLowerCase();
+      nameEl.textContent = hasLidar
+        ? (dt === "ipad" ? "iPad LiDAR" : "iPhone LiDAR")
+        : (live ? (dt === "ipad" ? "iPad Cam" : (dt === "android" ? "Android Cam" : (dt === "iphone" ? "iPhone Cam" : "Helper Cam"))) : "Helper Sensor");
+    }
     if (stEl) {
       stEl.textContent = unstable ? "MOVED" : (live ? ("LIVE" + (Number(ip.fps) > 0 ? (" " + Number(ip.fps).toFixed(1) + "fps") : "")) : "OFFLINE");
     }
@@ -10299,8 +10714,20 @@
       const cmdEl = $("l3ChallengeCmd");
       const modeEl = $("l3AuthModeBadge");
       const twoFa = state.autonomyLease && state.autonomyLease.twoFa;
+      const isEnrolled = Boolean(twoFa && twoFa.totpEnrolled);
       if (cmdEl) cmdEl.textContent = (twoFa && twoFa.challengeCmd) || ('node scripts/autonomy-lease-cli.mjs challenge --workspace "' + wsDir + '"');
-      if (modeEl) modeEl.textContent = (twoFa && twoFa.totpEnrolled) ? "TOTP / Challenge" : "Terminal Challenge";
+      if (modeEl) {
+        modeEl.textContent = isEnrolled ? "Registered Device (TOTP)" : "Setup Required";
+        modeEl.style.color = isEnrolled ? "#34d399" : "#c084fc";
+      }
+      const regRow = $("l3RegisteredRow");
+      const enrollBtn = $("btnEnrollTotpQr");
+      const regPill = $("l3RegPillText");
+      if (regRow) regRow.style.display = isEnrolled ? "flex" : "none";
+      if (enrollBtn) enrollBtn.style.display = isEnrolled ? "none" : "";
+      if (regPill && isEnrolled) {
+        regPill.textContent = "Device Registered (" + (twoFa.totpAccountName || state.cellName || "cell") + ")";
+      }
     }
     const allChecked = Array.from(document.querySelectorAll(".promo-chk")).every((c) => c.checked);
     const codeInp = $("l3AuthCodeInput");
@@ -10397,14 +10824,54 @@
       container.appendChild(cleanSvg);
       return true;
     }
+    let authQrPollTimer = null;
+    let rotateConfirmTimer = null;
+    let rotateArmed = false;
+    function stopAuthQrPoll() {
+      if (authQrPollTimer) { clearInterval(authQrPollTimer); authQrPollTimer = null; }
+      state.activeAuthSessionId = null;
+    }
     function clearTotpEnrollmentDom() {
+      stopAuthQrPoll();
       state.activeTotpSecret = null;
       const box = $("l3TotpQrBox");
       const wrap = $("l3TotpQrSvgWrap");
       const codeEl = $("l3TotpSecretCode");
+      const secRow = $("l3TotpSecretRow");
       if (wrap) wrap.textContent = "";
       if (codeEl) codeEl.textContent = "";
+      if (secRow) secRow.style.display = "flex";
       if (box) box.style.display = "none";
+    }
+    function showAuthQrDom(sess) {
+      const box = $("l3TotpQrBox");
+      const wrap = $("l3TotpQrSvgWrap");
+      const titleEl = $("l3TotpQrTitle");
+      const metaEl = $("l3TotpQrMeta");
+      const secRow = $("l3TotpSecretRow");
+      if (!box || !wrap || !sess) return false;
+      if (!mountSafeQrSvg(wrap, sess.qrSvg)) return false;
+      state.activeAuthSessionId = sess.sessionId;
+      if (titleEl) titleEl.textContent = "Auth via QR (" + (sess.ttlSeconds || 120) + "s)";
+      if (metaEl) metaEl.textContent = "Scan with your registered iPhone -> tap Apple Passwords auto-fill -> Approve. Check the 3 boxes above to auto-unlock L3.";
+      if (secRow) secRow.style.display = "none";
+      box.style.display = "flex";
+      return true;
+    }
+    function renderHelperQrPopover() {
+      const pair = state.helperSensorPair;
+      const wrap = $("helperQrSvgWrap");
+      const metaEl = $("helperQrMeta");
+      const uriEl = $("helperQrUri");
+      const tabB = $("tabHelperBrowser");
+      const tabA = $("tabHelperApp");
+      if (!pair || !wrap) return;
+      const mode = state.helperQrMode === "app" ? "app" : "browser";
+      if (tabB) tabB.classList.toggle("active", mode === "browser");
+      if (tabA) tabA.classList.toggle("active", mode === "app");
+      mountSafeQrSvg(wrap, mode === "app" ? pair.appQrSvg : pair.browserQrSvg);
+      if (metaEl) metaEl.textContent = (pair.modes && pair.modes[mode]) || (mode === "app" ? "Scan inside Graft Eye app (RGB + ToF LiDAR)." : "Scan with any phone/iPad camera (RGB + IMU).");
+      if (uriEl) uriEl.textContent = mode === "app" ? (pair.appUri || "") : (pair.browserUrl || "");
     }
     function showTotpEnrollmentDom(enr) {
       const box = $("l3TotpQrBox");
@@ -10884,37 +11351,140 @@
         if (el) copyText(el.textContent.trim(), "Tier 3 2FA challenge command");
       });
     }
+    async function runTotpEnrollment(forceRotate) {
+      const targetBtn = forceRotate ? $("btnRotateTotpQr") : $("btnEnrollTotpQr");
+      const prevLabel = targetBtn ? targetBtn.textContent : "";
+      if (targetBtn) { targetBtn.disabled = true; targetBtn.textContent = forceRotate ? "Rotating..." : "Setting up..."; }
+      try {
+        const res = await bridge.callTool("app_set_trust_tier", withWorkspace({ enrollTotp: true, forceRotate: Boolean(forceRotate) }));
+        if (res && res.autonomyLease && typeof res.autonomyLease === "object") {
+          state.autonomyLease = res.autonomyLease;
+        }
+        const enr = res && res.totpEnrollment;
+        if (!res || res.ok === false || !enr || !enr.qrSvg || !enr.secretBase32) {
+          const errMsg = (res && (res.error || (res.trustChange && res.trustChange.error))) || "Offline TOTP QR setup blocked.";
+          showTrustError("Authenticator setup blocked", errMsg, "");
+          showErrorToast("Authenticator setup blocked", errMsg, "");
+          return;
+        }
+        clearTrustError();
+        showTotpEnrollmentDom(enr);
+        updatePromoButtonState();
+        showToast(forceRotate ? "Rotated TOTP key. Re-scan with your phone, then click Hide QR." : "Authenticator QR ready. Scan once to save on your phone, then click Hide QR.");
+      } catch (err) {
+        const errMsg = String(err && err.message ? err.message : err);
+        showTrustError("Authenticator setup error", errMsg, "");
+        showErrorToast("Authenticator setup error", errMsg, "");
+      } finally {
+        if (targetBtn) { targetBtn.disabled = false; targetBtn.textContent = prevLabel; }
+      }
+    }
     const btnEnrollTotpQr = $("btnEnrollTotpQr");
     if (btnEnrollTotpQr) {
-      btnEnrollTotpQr.addEventListener("click", async (e) => {
+      btnEnrollTotpQr.addEventListener("click", (e) => { e.stopPropagation(); runTotpEnrollment(false); });
+    }
+    const btnRotateTotpQr = $("btnRotateTotpQr");
+    if (btnRotateTotpQr) {
+      btnRotateTotpQr.addEventListener("click", (e) => {
         e.stopPropagation();
-        const prevLabel = btnEnrollTotpQr.textContent;
-        btnEnrollTotpQr.disabled = true;
-        btnEnrollTotpQr.textContent = "Enrolling...";
+        if (!rotateArmed) {
+          rotateArmed = true;
+          btnRotateTotpQr.textContent = "Confirm Replace?";
+          if (rotateConfirmTimer) clearTimeout(rotateConfirmTimer);
+          rotateConfirmTimer = setTimeout(() => { rotateArmed = false; btnRotateTotpQr.textContent = "Rotate Key"; }, 5000);
+          return;
+        }
+        rotateArmed = false;
+        if (rotateConfirmTimer) { clearTimeout(rotateConfirmTimer); rotateConfirmTimer = null; }
+        btnRotateTotpQr.textContent = "Rotate Key";
+        runTotpEnrollment(true);
+      });
+    }
+    const btnAuthQr = $("btnAuthQr");
+    if (btnAuthQr) {
+      btnAuthQr.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        stopAuthQrPoll();
+        btnAuthQr.disabled = true;
+        btnAuthQr.textContent = "Generating...";
         try {
-          const res = await bridge.callTool("app_set_trust_tier", withWorkspace({ enrollTotp: true }));
-          if (res && res.autonomyLease && typeof res.autonomyLease === "object") {
-            state.autonomyLease = res.autonomyLease;
-          }
-          const enr = res && res.totpEnrollment;
-          if (!res || res.ok === false || !enr || !enr.qrSvg || !enr.secretBase32) {
-            const errMsg = (res && (res.error || (res.trustChange && res.trustChange.error))) || "Offline TOTP QR enrollment failed or was cancelled.";
-            showTrustError("TOTP enrollment blocked", errMsg, "");
-            showErrorToast("TOTP enrollment blocked", errMsg, "");
+          const res = await bridge.callTool("app_set_trust_tier", withWorkspace({ authQr: true, leaseMinutes: Number(state.selectedTtlMin) || 60 }));
+          const sess = res && res.authQrSession;
+          if (!res || res.ok === false || !sess || !sess.qrSvg) {
+            const errMsg = (res && res.error) || "Could not generate Auth QR.";
+            showTrustError("Auth QR unavailable", errMsg, "");
             return;
           }
           clearTrustError();
-          showTotpEnrollmentDom(enr);
-          updatePromoButtonState();
-          showToast("Offline TOTP QR ready. Scan with your authenticator app, then click Hide QR.");
+          showAuthQrDom(sess);
+          showToast("Scan Auth QR with your registered iPhone and check the 3 readiness boxes to unlock L3.");
+          authQrPollTimer = setInterval(async () => {
+            const allChecked = Array.from(document.querySelectorAll(".promo-chk")).every((c) => c.checked);
+            if (!allChecked || !state.activeAuthSessionId) return;
+            try {
+              const pr = await bridge.callTool("app_set_trust_tier", withWorkspace({
+                pollAuthSession: state.activeAuthSessionId,
+                level: "L3_FROZEN",
+                humanConfirmed: true,
+                workspaceClear: true,
+                estopVerified: true,
+                leaseMinutes: Number(state.selectedTtlMin) || 60,
+              }));
+              if (pr && pr.authSessionStatus === "pending") return;
+              if (pr && pr.trustChange && pr.trustChange.ok) {
+                stopAuthQrPoll();
+                clearTotpEnrollmentDom();
+                hydrateFromStructured(pr, { skipTcp: true });
+                closeTrustPopover();
+                showToast("L3 AUTO unlocked via registered iPhone Auth QR (0 PL/SIL).");
+              } else if (pr && pr.ok === false) {
+                stopAuthQrPoll();
+                showTrustError("Auth QR session ended", pr.error || "Session expired", "");
+              }
+            } catch (_err) { /* keep polling until expiry */ }
+          }, 2000);
         } catch (err) {
-          const errMsg = String(err && err.message ? err.message : err);
-          showTrustError("TOTP enrollment error", errMsg, "");
-          showErrorToast("TOTP enrollment error", errMsg, "");
+          showTrustError("Auth QR error", String(err && err.message ? err.message : err), "");
         } finally {
-          btnEnrollTotpQr.disabled = false;
-          btnEnrollTotpQr.textContent = prevLabel;
+          btnAuthQr.disabled = false;
+          btnAuthQr.textContent = "Auth via QR";
         }
+      });
+    }
+    const btnPairHelperQr = $("btnPairHelperQr");
+    const helperQrPopover = $("helperQrPopover");
+    if (btnPairHelperQr && helperQrPopover) {
+      btnPairHelperQr.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const willOpen = !helperQrPopover.classList.contains("open");
+        helperQrPopover.classList.toggle("open", willOpen);
+        if (willOpen) renderHelperQrPopover();
+      });
+      document.addEventListener("click", (e) => {
+        if ($("helperQrWrap") && !$("helperQrWrap").contains(e.target)) helperQrPopover.classList.remove("open");
+      });
+    }
+    const btnCloseHelperQr = $("btnCloseHelperQr");
+    if (btnCloseHelperQr && helperQrPopover) {
+      btnCloseHelperQr.addEventListener("click", (e) => { e.stopPropagation(); helperQrPopover.classList.remove("open"); });
+    }
+    const tabHelperBrowser = $("tabHelperBrowser");
+    const tabHelperApp = $("tabHelperApp");
+    if (tabHelperBrowser) tabHelperBrowser.addEventListener("click", (e) => { e.stopPropagation(); state.helperQrMode = "browser"; renderHelperQrPopover(); });
+    if (tabHelperApp) tabHelperApp.addEventListener("click", (e) => { e.stopPropagation(); state.helperQrMode = "app"; renderHelperQrPopover(); });
+    const btnCopyHelperUri = $("btnCopyHelperUri");
+    if (btnCopyHelperUri) {
+      btnCopyHelperUri.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const el = $("helperQrUri");
+        if (el && el.textContent.trim()) copyText(el.textContent.trim(), "Helper sensor pairing URL");
+      });
+    }
+    const btnCopyHelperTok = $("btnCopyHelperTok");
+    if (btnCopyHelperTok) {
+      btnCopyHelperTok.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (state.helperSensorPair && state.helperSensorPair.token) copyText(state.helperSensorPair.token, "Helper sensor token");
       });
     }
     const btnCopyTotpSecret = $("btnCopyTotpSecret");

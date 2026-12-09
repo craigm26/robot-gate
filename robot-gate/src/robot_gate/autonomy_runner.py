@@ -64,6 +64,8 @@ MAX_HEARTBEAT_TIMEOUT_S = 60
 
 AUTONOMY_STAGES: tuple[str, ...] = (
     "IDLE",
+    "WATCHING_IDLE",
+    "CONTAINER_OPEN_CHECK",
     "SCAN_WIGGLE",
     "ALIGN_HOVER",
     "COMPLIANT_DESCEND",
@@ -72,6 +74,7 @@ AUTONOMY_STAGES: tuple[str, ...] = (
     "TRANSIT_PLACE",
     "RELEASE_VERIFY",
     "RATCHET_MEMORY",
+    "BOX_CLOSED_STOP",
     "HOLD_WATCHDOG",
 )
 
@@ -1058,6 +1061,9 @@ class LocalAutonomyRunner:
         self.max_retries: int = MAX_GRASP_RETRIES
         self.target_label: str = "red_block"
         self.container_label: str = "open_box"
+        self.container_state: str | None = None
+        self.continuous_loop: bool = False
+        self.operator_alert: str | None = None
         self.last_reason: str = "Idle in L0 Shadow default; zero direct motor actuation."
         self.watchdog_reason: str | None = None
         self.watchdog_code: str | None = None
@@ -1393,6 +1399,9 @@ class LocalAutonomyRunner:
             "max_retries": self.max_retries,
             "target_label": self.target_label,
             "container_label": self.container_label,
+            "container_state": self.container_state,
+            "continuous_loop": self.continuous_loop,
+            "operator_alert": self.operator_alert,
             "recommended_action": self.recommended_action,
             "watchdog_code": self.watchdog_code,
             "watchdog_reason": self.watchdog_reason,
@@ -1701,6 +1710,9 @@ class LocalAutonomyRunner:
         hand_intrusion: bool | None = None,
         target_label: str | None = None,
         container_label: str | None = None,
+        container_state: str | None = None,
+        target_present: bool | None = None,
+        continuous_loop: bool | None = None,
         size_mm: Sequence[Any] | None = None,
         grasp_xyz_m: Sequence[Any] | None = None,
         place_xyz_m: Sequence[Any] | None = None,
@@ -1729,6 +1741,8 @@ class LocalAutonomyRunner:
                 self.retries = 0
                 self.watchdog_code = None
                 self.watchdog_reason = None
+                self.operator_alert = None
+                self.container_state = None
                 self.recommended_action = None
                 reason = "Autonomy state machine reset to IDLE (0 torque)."
                 self._record_transition(prev_stage, "IDLE", "reset", reason, now_iso)
@@ -1860,17 +1874,114 @@ class LocalAutonomyRunner:
                         lease_before=lease,
                     )
 
-            # 5) Deterministic 5-stage state machine transition (parity with scripts/watch-space.mjs)
+            # 5) Deterministic Watch Space state machine transition (parity with scripts/watch-space.mjs)
             prev_stage = self.stage
             next_stage = prev_stage
             reason = ""
             recommended: str | None = None
+            raw_cstate = (
+                str(container_state).strip().lower()
+                if isinstance(container_state, str) and container_state.strip()
+                else ("open" if ev == "container_open" else ("closed" if ev == "container_closed" else ("unknown" if ev == "container_unclear" else None)))
+            )
+            norm_cstate = raw_cstate if raw_cstate in ("open", "closed", "blocked", "unknown") else None
+            container_blocked = (
+                norm_cstate in ("closed", "blocked", "unknown")
+                or ev in ("container_closed", "container_unclear")
+            )
+            if isinstance(continuous_loop, bool):
+                self.continuous_loop = continuous_loop
+            self.operator_alert = None
 
-            if prev_stage in ("IDLE", "RATCHET_MEMORY"):
-                next_stage = "SCAN_WIGGLE"
+            if ev in ("watch", "parked_clear"):
+                next_stage = "WATCHING_IDLE"
                 self.retries = 0
-                reason = "Start active-perception wiggle scan to clear arm shadow and refresh 3D World Mesh."
-                recommended = "wiggle_scan_plan"
+                self.container_state = None
+                reason = (
+                    f"Arm parked high and clear; watching workspace for settled '{self.target_label}' "
+                    f"and verifying '{self.container_label}' is open."
+                )
+                recommended = "watch_workspace"
+            elif container_blocked:
+                next_stage = "BOX_CLOSED_STOP"
+                self.container_state = norm_cstate or "closed"
+                self.operator_alert = (
+                    f"Target container '{self.container_label}' appears {self.container_state}; "
+                    f"stopping and holding clear (0 PL/SIL). Open '{self.container_label}' and resume when ready."
+                )
+                reason = self.operator_alert
+                recommended = "notify_box_closed_stop"
+            elif prev_stage == "WATCHING_IDLE":
+                if target_present is True or ev == "brick_detected":
+                    if norm_cstate == "open":
+                        next_stage = "SCAN_WIGGLE"
+                        self.retries = 0
+                        self.container_state = "open"
+                        reason = (
+                            f"Settled '{self.target_label}' detected and '{self.container_label}' confirmed open; "
+                            "starting active-perception wiggle scan."
+                        )
+                        recommended = "wiggle_scan_plan"
+                    else:
+                        next_stage = "CONTAINER_OPEN_CHECK"
+                        self.retries = 0
+                        reason = (
+                            f"Settled '{self.target_label}' detected; checking whether '{self.container_label}' "
+                            "is open and unobstructed before descending."
+                        )
+                        recommended = "verify_container_open"
+                else:
+                    next_stage = "WATCHING_IDLE"
+                    reason = f"Watching workspace (arm parked clear); no settled '{self.target_label}' waiting on pedestal."
+                    recommended = "watch_workspace"
+            elif prev_stage == "CONTAINER_OPEN_CHECK":
+                if norm_cstate == "open" or verified_visual or ev == "container_open":
+                    next_stage = "SCAN_WIGGLE"
+                    self.retries = 0
+                    self.container_state = "open"
+                    reason = f"Target container '{self.container_label}' confirmed open and clear; starting active-perception wiggle scan."
+                    recommended = "wiggle_scan_plan"
+                else:
+                    next_stage = "CONTAINER_OPEN_CHECK"
+                    reason = f"Awaiting visual confirmation that '{self.container_label}' is open (pass container_state='open' or 'closed')."
+                    recommended = "verify_container_open"
+            elif prev_stage == "BOX_CLOSED_STOP":
+                if norm_cstate == "open" or ev == "container_open":
+                    next_stage = "SCAN_WIGGLE"
+                    self.retries = 0
+                    self.container_state = "open"
+                    reason = f"Target container '{self.container_label}' confirmed open; resuming active-perception wiggle scan."
+                    recommended = "wiggle_scan_plan"
+                else:
+                    next_stage = "BOX_CLOSED_STOP"
+                    self.operator_alert = (
+                        f"Target container '{self.container_label}' is closed or blocked; holding clear until opened."
+                    )
+                    reason = self.operator_alert
+                    recommended = "notify_box_closed_stop"
+            elif prev_stage == "IDLE":
+                if self.continuous_loop and target_present is False:
+                    next_stage = "WATCHING_IDLE"
+                    self.retries = 0
+                    reason = f"Standing order armed; arm parked clear watching for settled '{self.target_label}'."
+                    recommended = "watch_workspace"
+                else:
+                    next_stage = "SCAN_WIGGLE"
+                    self.retries = 0
+                    reason = "Start active-perception wiggle scan to clear arm shadow and refresh 3D World Mesh."
+                    recommended = "wiggle_scan_plan"
+            elif prev_stage == "RATCHET_MEMORY":
+                if self.continuous_loop:
+                    next_stage = "WATCHING_IDLE"
+                    self.retries = 0
+                    self.container_state = None
+                    reason = f"Cycle completed and ratcheted; returning arm to high-clear WATCHING_IDLE for next '{self.target_label}'."
+                    recommended = "park_clear_and_watch"
+                else:
+                    next_stage = "SCAN_WIGGLE"
+                    self.retries = 0
+                    reason = "Start active-perception wiggle scan to clear arm shadow and refresh 3D World Mesh."
+                    recommended = "wiggle_scan_plan"
             elif prev_stage == "SCAN_WIGGLE":
                 next_stage = "ALIGN_HOVER"
                 reason = "3D World Mesh refreshed; propose high-arch hover above target object."
@@ -1985,7 +2096,14 @@ class LocalAutonomyRunner:
             # 6) Live dispatch ONLY if dry_run=False AND all live preconditions passed AND stage expects motion
             executed_on_hardware = False
             dispatch_body: dict[str, Any] | None = None
-            if (not effective_dry_run) and next_stage not in ("IDLE", "RATCHET_MEMORY", "HOLD_WATCHDOG"):
+            if (not effective_dry_run) and next_stage not in (
+                "IDLE",
+                "WATCHING_IDLE",
+                "CONTAINER_OPEN_CHECK",
+                "BOX_CLOSED_STOP",
+                "RATCHET_MEMORY",
+                "HOLD_WATCHDOG",
+            ):
                 allowed_live, did_exec, dispatch_body, disp_reason = self._dispatch_live_stage_motion(
                     stage=next_stage,
                     pose=pose,
@@ -2012,16 +2130,17 @@ class LocalAutonomyRunner:
                 executed_on_hardware = did_exec
                 self.last_dispatch = dispatch_body
 
-            self.running = next_stage not in ("IDLE", "HOLD_WATCHDOG")
+            self.running = next_stage not in ("IDLE", "BOX_CLOSED_STOP", "HOLD_WATCHDOG")
             self.recommended_action = recommended
             self.last_heartbeat_check_at_utc = now_iso
             self._record_transition(prev_stage, next_stage, ev, reason, now_iso)
             self._sync_watch_space_disk(now_iso=now_iso)
 
+            is_box_stop = next_stage == "BOX_CLOSED_STOP"
             rec = append_audit_record(
                 self._audit_path(),
                 event="autonomy.runner.step",
-                decision="ALLOW",
+                decision="HOLD" if is_box_stop else "ALLOW",
                 details={
                     "event": ev,
                     "from_stage": prev_stage,
@@ -2029,16 +2148,18 @@ class LocalAutonomyRunner:
                     "retries": self.retries,
                     "dry_run": effective_dry_run,
                     "executed_on_hardware": executed_on_hardware,
+                    "container_state": self.container_state,
+                    "operator_alert": self.operator_alert,
                     "lease_id": lease["lease_id"],
                     "heartbeat_remaining_s": lease["heartbeat_remaining_s"],
                     "ratcheted_entry_id": self.ratcheted_entry_id,
                 },
             )
             return 200, self._build_response(
-                ok=True,
-                decision="ALLOW",
+                ok=not is_box_stop,
+                decision="HOLD" if is_box_stop else "ALLOW",
                 action="step",
-                code=f"STAGE_{next_stage}",
+                code="BOX_CLOSED_STOP" if is_box_stop else f"STAGE_{next_stage}",
                 reason=reason,
                 lease=lease,
                 executed_on_hardware=executed_on_hardware,
@@ -2304,6 +2425,9 @@ class LocalAutonomyRunner:
             hand_intrusion=data.get("hand_intrusion") if "hand_intrusion" in data else data.get("handIntrusion"),
             target_label=data.get("target_label") or data.get("targetLabel"),
             container_label=data.get("container_label") or data.get("containerLabel"),
+            container_state=data.get("container_state") if "container_state" in data else data.get("containerState"),
+            target_present=data.get("target_present") if "target_present" in data else data.get("targetPresent"),
+            continuous_loop=data.get("continuous_loop") if "continuous_loop" in data else data.get("continuousLoop"),
             size_mm=data.get("size_mm") or data.get("sizeMm"),
             grasp_xyz_m=data.get("grasp_xyz_m") or data.get("graspXyzM"),
             place_xyz_m=data.get("place_xyz_m") or data.get("placeXyzM"),

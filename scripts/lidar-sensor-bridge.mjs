@@ -22,10 +22,42 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
+import { approveAuthQrSession } from "./autonomy-lease.mjs";
 
 export const LIDAR_SENSOR_SCHEMA = "graft.lidar_sensor/0.1";
+export const HELPER_SENSOR_SCHEMA = "graft.helper_sensor/0.1";
 export const SAFETY_NOTICE =
   "0 PL/SIL software perception and depth estimate only; never commands motion and never replaces a hardwired ISO 13850 E-stop.";
+
+const ALLOWED_DEVICE_TYPES = new Set(["iphone", "ipad", "android", "tablet", "desktop", "camera", "helper"]);
+const CAPABILITY_RE = /^[a-z0-9_]{2,24}$/;
+
+export function normalizeHelperDeviceType(rawType, deviceName = "") {
+  const explicit = String(rawType || "").trim().toLowerCase();
+  if (ALLOWED_DEVICE_TYPES.has(explicit)) return explicit;
+  const nm = String(deviceName || "").toLowerCase();
+  if (nm.includes("ipad")) return "ipad";
+  if (nm.includes("iphone")) return "iphone";
+  if (nm.includes("android") || nm.includes("pixel") || nm.includes("galaxy")) return "android";
+  if (nm.includes("tablet")) return "tablet";
+  if (nm.includes("mac") || nm.includes("linux") || nm.includes("desktop") || nm.includes("laptop")) return "desktop";
+  if (nm.includes("oak") || nm.includes("cam")) return "camera";
+  return "helper";
+}
+
+export function normalizeHelperCapabilities(rawCaps, { hasRgb = false, hasLidar = false, hasPose = false } = {}) {
+  const out = new Set();
+  if (hasRgb) out.add("rgb");
+  if (hasLidar) out.add("lidar_depth");
+  if (hasPose) out.add("arkit_pose");
+  if (Array.isArray(rawCaps)) {
+    for (const item of rawCaps.slice(0, 12)) {
+      const k = String(item || "").trim().toLowerCase().replace(/[^a-z0-9_]+/g, "_");
+      if (CAPABILITY_RE.test(k)) out.add(k);
+    }
+  }
+  return Array.from(out).sort();
+}
 
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
 const STAND_STABLE_MM = 15;
@@ -273,7 +305,7 @@ function renderSafariAuthGateHtml({ invalid = false } = {}) {
 }
 
 function renderMobileSafariHtml() {
-  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><title>Graft Eye · iPhone Side Sensor</title><style>body{margin:0;font-family:-apple-system,system-ui,sans-serif;background:#0b0f18;color:#e5e7eb;display:flex;flex-direction:column;min-height:100vh}header{padding:12px 16px;border-bottom:1px solid #1f2937;display:flex;justify-content:space-between;align-items:center}.pill{font-size:11px;padding:3px 8px;border-radius:999px;background:#1e293b;color:#38bdf8;font-weight:600}.pill.live{background:#064e3b;color:#34d399}main{flex:1;padding:12px 16px;display:flex;flex-direction:column;gap:12px}video{width:100%;max-height:48vh;border-radius:12px;background:#000;object-fit:cover}.row{display:flex;gap:8px;flex-wrap:wrap}button{flex:1;min-width:120px;padding:12px;border-radius:10px;border:none;font-size:15px;font-weight:600;cursor:pointer}.primary{background:#10b981;color:#042f2e}.stop{background:#ef4444;color:#fff}.card{background:#111827;border:1px solid #1f2937;border-radius:10px;padding:10px 12px;font-size:12px;line-height:1.45}code{font-family:ui-monospace,monospace;font-size:11px;color:#93c5fd;word-break:break-all}</style></head><body><header><strong>Graft Eye · Side Sensor</strong><span class="pill" id="statusPill">STANDBY</span></header><main><video id="vid" autoplay playsinline muted></video><div class="row"><button class="primary" id="btnStart">Start Side Stream (2 Hz)</button><button class="stop" id="btnStop" style="display:none">Stop</button></div><div class="card" id="telemetry">Safari streams RGB side-profile frames immediately. For true ARKit ToF LiDAR metric depth, run the native <strong>GraftEye</strong> iOS app paired via the host terminal QR.</div><div class="card"><strong>Session:</strong> <code id="tokText">Paired (token masked)</code></div><div class="card" style="color:#9ca3af">0 PL/SIL visual reference only. Never commands robot motion and never replaces a hardwired ISO 13850 E-stop.</div></main><script>(function(){const qs=new URLSearchParams(location.search);const token=(qs.get("token")||"").trim();if(location.search&&history.replaceState)history.replaceState(null,"",location.pathname);document.getElementById("tokText").textContent=token?"Paired (token held in memory only)":"Missing token in URL; reopen pairing link";const vid=document.getElementById("vid"),pill=document.getElementById("statusPill"),tel=document.getElementById("telemetry"),btnStart=document.getElementById("btnStart"),btnStop=document.getElementById("btnStop"),canvas=document.createElement("canvas");let timer=null,stream=null,sent=0;async function pushFrame(){if(!vid.videoWidth||!vid.videoHeight)return;const targetW=640,targetH=Math.round((vid.videoHeight/vid.videoWidth)*targetW);canvas.width=targetW;canvas.height=targetH;canvas.getContext("2d").drawImage(vid,0,0,targetW,targetH);const t0=performance.now();try{const res=await fetch("/v1/ingest/rgbd",{method:"POST",headers:{"Content-Type":"application/json","X-Graft-Sensor-Token":token},body:JSON.stringify({rgbBase64:canvas.toDataURL("image/jpeg",0.78),rgbWidth:targetW,rgbHeight:targetH,hasLidar:false,deviceName:"iPhone Safari Side Cam",tsUtc:new Date().toISOString()})});const ms=Math.round(performance.now()-t0);if(res.ok){sent+=1;pill.textContent="LIVE "+ms+"ms";pill.className="pill live";tel.textContent="Streaming RGB ("+targetW+"x"+targetH+") · frames="+sent+" · last RTT="+ms+" ms";}else{tel.textContent="Ingest HTTP "+res.status;}}catch(e){tel.textContent="Upload error: "+e.message;}}btnStart.addEventListener("click",async()=>{if(!token){tel.textContent="No sensor token loaded; reopen the pairing URL.";return;}try{stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:"environment"},width:{ideal:1280}},audio:false});vid.srcObject=stream;btnStart.style.display="none";btnStop.style.display="block";timer=setInterval(pushFrame,500);}catch(e){tel.textContent="Camera permission error (use HTTPS on iOS Safari): "+e.message;}});btnStop.addEventListener("click",()=>{if(timer)clearInterval(timer);timer=null;if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;pill.textContent="PAUSED";pill.className="pill";btnStop.style.display="none";btnStart.style.display="block";});})();</script></body></html>`;
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><title>Graft Eye · Helper Sensor</title><style>body{margin:0;font-family:-apple-system,system-ui,sans-serif;background:#0b0f18;color:#e5e7eb;display:flex;flex-direction:column;min-height:100vh}header{padding:12px 16px;border-bottom:1px solid #1f2937;display:flex;justify-content:space-between;align-items:center}.pill{font-size:11px;padding:3px 8px;border-radius:999px;background:#1e293b;color:#38bdf8;font-weight:600}.pill.live{background:#064e3b;color:#34d399}main{flex:1;padding:12px 16px;display:flex;flex-direction:column;gap:12px}video{width:100%;max-height:48vh;border-radius:12px;background:#000;object-fit:cover}.row{display:flex;gap:8px;flex-wrap:wrap}button{flex:1;min-width:120px;padding:12px;border-radius:10px;border:none;font-size:15px;font-weight:600;cursor:pointer}.primary{background:#10b981;color:#042f2e}.stop{background:#ef4444;color:#fff}.card{background:#111827;border:1px solid #1f2937;border-radius:10px;padding:10px 12px;font-size:12px;line-height:1.45}code{font-family:ui-monospace,monospace;font-size:11px;color:#93c5fd;word-break:break-all}</style></head><body><header><strong>Graft Eye · Helper Sensor</strong><span class="pill" id="statusPill">STANDBY</span></header><main><video id="vid" autoplay playsinline muted></video><div class="row"><button class="primary" id="btnStart">Start Helper Stream (2 Hz)</button><button class="stop" id="btnStop" style="display:none">Stop</button></div><div class="card" id="telemetry">Any iPhone, iPad, or tablet browser streams live RGB frames ephemerally (zero actuation authority). For ARKit ToF LiDAR metric depth, run the native <strong>GraftEye</strong> app paired via QR.</div><div class="card"><strong>Session:</strong> <code id="tokText">Paired (token masked)</code></div><div class="card" style="color:#9ca3af">0 PL/SIL ephemeral helper sensor only. Never authorizes L3 autonomy, never commands motion, and never replaces a hardwired ISO 13850 E-stop.</div></main><script>(function(){const qs=new URLSearchParams(location.search);const token=(qs.get("token")||"").trim();if(location.search&&history.replaceState)history.replaceState(null,"",location.pathname);document.getElementById("tokText").textContent=token?"Paired (token held in memory only)":"Missing token in URL; reopen pairing link";const ua=navigator.userAgent||"";const isIpad=/iPad/i.test(ua)||(/Macintosh/i.test(ua)&&navigator.maxTouchPoints>1);const isIphone=/iPhone/i.test(ua);const isAndroid=/Android/i.test(ua);const deviceType=isIpad?"ipad":(isIphone?"iphone":(isAndroid?"android":"helper"));const deviceName=isIpad?"iPad Helper Browser Cam":(isIphone?"iPhone Helper Browser Cam":(isAndroid?"Android Helper Browser Cam":"Helper Browser Cam"));const caps=["rgb"];if("DeviceOrientationEvent"in window)caps.push("imu");const vid=document.getElementById("vid"),pill=document.getElementById("statusPill"),tel=document.getElementById("telemetry"),btnStart=document.getElementById("btnStart"),btnStop=document.getElementById("btnStop"),canvas=document.createElement("canvas");let timer=null,stream=null,sent=0;async function pushFrame(){if(!vid.videoWidth||!vid.videoHeight)return;const targetW=640,targetH=Math.round((vid.videoHeight/vid.videoWidth)*targetW);canvas.width=targetW;canvas.height=targetH;canvas.getContext("2d").drawImage(vid,0,0,targetW,targetH);const t0=performance.now();try{const res=await fetch("/v1/ingest/rgbd",{method:"POST",headers:{"Content-Type":"application/json","X-Graft-Sensor-Token":token},body:JSON.stringify({rgbBase64:canvas.toDataURL("image/jpeg",0.78),rgbWidth:targetW,rgbHeight:targetH,hasLidar:false,deviceName,deviceType,capabilities:caps,tsUtc:new Date().toISOString()})});const ms=Math.round(performance.now()-t0);if(res.ok){sent+=1;pill.textContent="LIVE "+ms+"ms";pill.className="pill live";tel.textContent="Streaming "+deviceName+" ("+targetW+"x"+targetH+") · caps="+caps.join(",")+" · frames="+sent+" · RTT="+ms+" ms";}else{tel.textContent="Ingest HTTP "+res.status;}}catch(e){tel.textContent="Upload error: "+e.message;}}btnStart.addEventListener("click",async()=>{if(!token){tel.textContent="No sensor token loaded; reopen the pairing URL.";return;}try{stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:"environment"},width:{ideal:1280}},audio:false});vid.srcObject=stream;btnStart.style.display="none";btnStop.style.display="block";timer=setInterval(pushFrame,500);}catch(e){tel.textContent="Camera permission error (use HTTPS on iOS/iPadOS Safari): "+e.message;}});btnStop.addEventListener("click",()=>{if(timer)clearInterval(timer);timer=null;if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;pill.textContent="PAUSED";pill.className="pill";btnStop.style.display="none";btnStart.style.display="block";});})();</script></body></html>`;
 }
 
 /* Unified HTTP (+ Optional HTTPS) LiDAR Sensor Bridge */
@@ -360,6 +392,11 @@ export function normalizePhoneMeasurement(body) {
   };
 }
 
+function renderAuthApproveHtml(sessionId) {
+  const safeSess = String(sessionId || "").replace(/[^a-zA-Z0-9_-]/g, "");
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1"><title>Graft Robotics · Approve L3 AUTO</title><style>body{margin:0;font-family:-apple-system,system-ui,sans-serif;background:#0b0f18;color:#e5e7eb;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:18px;box-sizing:border-box}.card{width:100%;max-width:380px;background:#111827;border:1px solid #1f2937;border-radius:14px;padding:18px;display:flex;flex-direction:column;gap:12px}h1{margin:0;font-size:17px}p{margin:0;font-size:13px;color:#9ca3af;line-height:1.45}input{width:100%;box-sizing:border-box;padding:14px;border-radius:10px;border:1px solid #374151;background:#0b0f18;color:#f9fafb;font-family:ui-monospace,monospace;font-size:24px;letter-spacing:0.25em;text-align:center}button{padding:13px;border-radius:10px;border:none;background:#8b5cf6;color:#fff;font-size:15px;font-weight:700;cursor:pointer}button:disabled{opacity:0.5}.status{font-size:13px;padding:10px 12px;border-radius:8px;background:#1f2937;color:#cbd5e1;display:none}.status.ok{background:#064e3b;color:#6ee7b7;display:block}.status.err{background:#7f1d1d;color:#fecaca;display:block}.note{font-size:11px;color:#9ca3af;line-height:1.4}</style></head><body><main class="card"><h1>Approve L3 · AUTO Unlock</h1><p>Tap the box below to auto-fill your saved 6-digit code from Apple Passwords / Authenticator, then approve.</p><input id="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000" autofocus><button id="btn">Approve L3 Unlock</button><div id="st" class="status"></div><div class="note">0 PL/SIL software authorization only. Verify physical workspace clearance and reachable hardwired ISO 13850 E-stop before approving.</div></main><script>(function(){const sessionId=${JSON.stringify(safeSess)};const inp=document.getElementById("code"),btn=document.getElementById("btn"),st=document.getElementById("st");function show(cls,msg){st.className="status "+cls;st.textContent=msg;}async function submit(){const clean=(inp.value||"").replace(/\\D/g,"").slice(0,6);if(clean.length!==6){show("err","Enter the 6-digit code from your authenticator.");return;}btn.disabled=true;show("","Verifying...");try{const res=await fetch("/v1/auth/approve",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionId,totpCode:clean})});const j=await res.json();if(res.ok&&j.ok){show("ok","Approved. Workbench is unlocking L3 AUTO now.");btn.textContent="Approved";}else{show("err",(j&&j.error)||"Verification failed.");btn.disabled=false;}}catch(e){show("err","Connection error: "+e.message);btn.disabled=false;}}btn.addEventListener("click",submit);inp.addEventListener("keydown",(e)=>{if(e.key==="Enter")submit();});})();</script></body></html>`;
+}
+
 export function createLidarSensorBridge({
   host = "127.0.0.1",
   port = 8788,
@@ -374,6 +411,8 @@ export function createLidarSensorBridge({
     snapshotSeq: 0,
     snapshotId: null,
     deviceName: null,
+    deviceType: "helper",
+    declaredCapabilities: [],
     hasLidar: false,
     rgbBuffer: null,
     rgbWidth: 0,
@@ -412,16 +451,30 @@ export function createLidarSensorBridge({
     const hasLidar = Boolean(state.hasLidar && state.depthU16);
     const standMovedMm = round1(state.standMovedMm);
     const centerSample = state.depthU16 ? measureDepthRegion(state, { x: 0.5, y: 0.5, w: 0.06, h: 0.06 }) : null;
+    const capabilities = normalizeHelperCapabilities(state.declaredCapabilities, {
+      hasRgb: Boolean(state.rgbBuffer),
+      hasLidar,
+      hasPose: Boolean(state.cameraPose4x4),
+    });
+    const deviceType = normalizeHelperDeviceType(state.deviceType, state.deviceName || "");
+    const sourceTag = connected
+      ? (hasLidar ? "[LiDAR]" : (deviceType === "ipad" ? "[iPAD]" : (deviceType === "iphone" ? "[iPHONE]" : "[HELPER]")))
+      : null;
     return {
       ok: true,
       schema: LIDAR_SENSOR_SCHEMA,
+      helperSchema: HELPER_SENSOR_SCHEMA,
       connected,
       active: connected,
+      ephemeral: true,
+      authority: "none",
       hasFrame: Boolean(state.rgbBuffer),
       hasLidar,
       mode: connected ? (hasLidar ? "lidar" : "rgb") : "offline",
-      sourceTag: connected ? (hasLidar ? "[LiDAR]" : "[iPHONE]") : null,
-      deviceName: state.deviceName || "iPhone LiDAR Side Cam",
+      sourceTag,
+      deviceName: state.deviceName || "Helper Sensor Cam",
+      deviceType,
+      capabilities,
       snapshot: state.snapshotId,
       ageMs,
       fps: computeFps(nowMs),
@@ -467,6 +520,31 @@ export function createLidarSensorBridge({
       res.end(ok ? renderMobileSafariHtml() : renderSafariAuthGateHtml({ invalid: Boolean(providedToken) }));
       return;
     }
+    if (req.method === "GET" && pathname === "/auth") {
+      const sid = String(urlObj.searchParams.get("session") || "").trim();
+      res.writeHead(sid ? 200 : 400, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+      });
+      res.end(sid ? renderAuthApproveHtml(sid) : "Missing auth session parameter.");
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/v1/auth/approve") {
+      if (!workspaceDir) return sendJson(res, 503, { ok: false, error: "Bridge workspace not configured for Auth QR" });
+      try {
+        const body = await readJsonBody(req);
+        const out = approveAuthQrSession(workspaceDir, {
+          sessionId: body.sessionId,
+          totpCode: body.totpCode || body.code,
+        });
+        return sendJson(res, out.ok ? 200 : 403, out);
+      } catch (err) {
+        return sendJson(res, 400, { ok: false, error: err.message });
+      }
+    }
+
     if (req.method === "GET" && pathname === "/health") return sendJson(res, 200, buildHealth());
 
     if (req.method === "POST" && pathname === "/v1/ingest/rgbd") {
@@ -481,7 +559,30 @@ export function createLidarSensorBridge({
         state.rgbBuffer = rgbBuf;
         state.rgbWidth = Number(body.rgbWidth) || state.rgbWidth || 640;
         state.rgbHeight = Number(body.rgbHeight) || state.rgbHeight || 480;
-        state.deviceName = body.deviceName ? String(body.deviceName).slice(0, 80) : state.deviceName || "iPhone Pro LiDAR";
+        const nextDeviceName = body.deviceName ? String(body.deviceName).slice(0, 80) : state.deviceName || "Helper Sensor Cam";
+        const nextDeviceType = normalizeHelperDeviceType(body.deviceType, nextDeviceName);
+        const deviceChanged = Boolean(
+          (state.deviceName && nextDeviceName !== state.deviceName) ||
+          (state.deviceType && nextDeviceType !== state.deviceType),
+        );
+        if (deviceChanged) {
+          state.depthU16 = null;
+          state.confidenceU8 = null;
+          state.depthWidth = 0;
+          state.depthHeight = 0;
+          state.depthVisPng = null;
+          state.hasLidar = false;
+          state.cameraPose4x4 = null;
+          state.anchorPose4x4 = null;
+          state.standMovedMm = 0;
+          state.trackingState = null;
+          state.declaredCapabilities = [];
+        }
+        state.deviceName = nextDeviceName;
+        state.deviceType = nextDeviceType;
+        if (Array.isArray(body.capabilities)) {
+          state.declaredCapabilities = normalizeHelperCapabilities(body.capabilities);
+        }
 
         if (Array.isArray(body.intrinsics) && body.intrinsics.length === 4 && body.intrinsics.every((n) => Number.isFinite(Number(n)))) {
           state.intrinsics = body.intrinsics.map((n) => round4(Number(n)));

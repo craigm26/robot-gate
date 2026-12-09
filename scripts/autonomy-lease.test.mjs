@@ -8,12 +8,16 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  AUTONOMY_AUTH_SESSION_REL,
   AUTONOMY_CHALLENGE_REL,
   AUTONOMY_LEASE_REL,
   AUTONOMY_TOTP_REL,
   DEFAULT_L3_LEASE_MIN,
   MAX_L3_LEASE_MIN,
   PENDING_PROPOSAL_REL,
+  approveAuthQrSession,
+  consumeAuthQrSession,
+  createAuthQrSession,
   createLocalChallenge,
   enrollTotp,
   enrollTotpWithQrSvg,
@@ -298,6 +302,16 @@ test("safety-gate.mjs enforces hard DENY on 2FA secrets, stale L3 leases & shell
       },
     });
     assert.equal(enrollAsk.decision, "force_ask");
+
+    // 10. Reading autonomy_auth_session.json -> HARD DENY; requesting Auth QR display (unapproved) -> ALLOW
+    const authSessDeny = runSafetyGate({
+      toolCall: { name: "read_file", args: { Path: path.join(wsDir, AUTONOMY_AUTH_SESSION_REL) } },
+    });
+    assert.equal(authSessDeny.decision, "deny");
+    const authQrAllow = runSafetyGate({
+      toolCall: { name: "mcp_graft-robotics_app_set_trust_tier", args: { workspaceDir: wsDir, authQr: true } },
+    });
+    assert.equal(authQrAllow.decision, "allow");
   } finally {
     fs.rmSync(wsDir, { recursive: true, force: true });
   }
@@ -410,6 +424,82 @@ test("enrollTotpWithQrSvg: persists 0600 key, returns valid CSP-safe qrSvg, veri
   }
 });
 
+test("Remembered TOTP device protection (forceRotate guard) and single-use LAN Auth QR session flow", () => {
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), "graft-auth-qr-"));
+  try {
+    scaffoldCell({ workspaceDir: wsDir, cellName: "bob-auth-qr", preset: "so-arm101" });
+    const t0 = 1_750_001_000_000;
+
+    // Auth QR refuses before device registration
+    const preEnroll = createAuthQrSession(wsDir, { approveBaseUrl: "https://192.168.68.94:8789", nowMs: t0 });
+    assert.equal(preEnroll.ok, false);
+    assert.equal(preEnroll.code, "TOTP_NOT_ENROLLED");
+
+    // First setup succeeds with crisp #000000-on-white QR SVG
+    const first = enrollTotpWithQrSvg(wsDir, { accountName: "bob-auth-qr", nowMs: t0 });
+    assert.equal(first.ok, true);
+    assert(first.qrSvg.includes('fill="#000000"') && first.qrSvg.includes('fill="#ffffff"'));
+
+    // Accidental second setup call MUST NOT overwrite existing key
+    const dup = enrollTotpWithQrSvg(wsDir, { accountName: "bob-auth-qr", nowMs: t0 + 1_000 });
+    assert.equal(dup.ok, false);
+    assert.equal(dup.alreadyEnrolled, true);
+    assert.equal(dup.code, "TOTP_ALREADY_ENROLLED");
+
+    // Original key still works and is intact
+    const st = get2faStatus(wsDir, { nowMs: t0 + 1_000 });
+    assert.equal(st.totpEnrolled, true);
+    assert.equal(st.totpAccountName, "bob-auth-qr");
+    assert(st.totpEnrolledAtUtc);
+
+    // Create single-use 120s Auth QR session
+    const sess = createAuthQrSession(wsDir, {
+      approveBaseUrl: "https://192.168.68.94:8789",
+      ttlMinutes: 120,
+      nowMs: t0 + 2_000,
+    });
+    assert.equal(sess.ok, true);
+    assert(sess.sessionId.startsWith("auth-"));
+    assert(sess.authUrl.startsWith("https://192.168.68.94:8789/auth?session="));
+    assert(sess.qrSvg.startsWith("<svg ") && sess.qrSvg.includes('fill="#000000"'));
+    const sessMode = fs.statSync(path.join(wsDir, AUTONOMY_AUTH_SESSION_REL)).mode & 0o777;
+    assert.equal(sessMode, 0o600);
+
+    // Polling before phone approval stays pending
+    const pend = consumeAuthQrSession(wsDir, sess.sessionId, { nowMs: t0 + 5_000 });
+    assert.equal(pend.ok, true);
+    assert.equal(pend.status, "pending");
+
+    // Wrong 6-digit code fails closed
+    const badCode = first.currentCode === "000000" ? "999999" : "000000";
+    const badApprove = approveAuthQrSession(wsDir, { sessionId: sess.sessionId, totpCode: badCode, nowMs: t0 + 6_000 });
+    assert.equal(badApprove.ok, false);
+
+    // Valid TOTP approves the Auth QR session
+    const goodCode = generateTotpCode(first.secretBase32, { timestampMs: t0 + 7_000 });
+    const approved = approveAuthQrSession(wsDir, { sessionId: sess.sessionId, totpCode: goodCode, nowMs: t0 + 7_000 });
+    assert.equal(approved.ok, true);
+    assert.equal(approved.status, "approved");
+    assert.equal(approved.factor, "totp_rfc6238");
+
+    // Consuming approved session succeeds once, then rejects replay
+    const consumed = consumeAuthQrSession(wsDir, sess.sessionId, { nowMs: t0 + 8_000 });
+    assert.equal(consumed.ok, true);
+    assert.equal(consumed.status, "approved");
+    assert.equal(consumed.ttlMinutes, 120);
+    const replay = consumeAuthQrSession(wsDir, sess.sessionId, { nowMs: t0 + 9_000 });
+    assert.equal(replay.ok, false);
+    assert.equal(replay.code, "AUTH_SESSION_USED");
+
+    // Explicit forceRotate=true replaces the key cleanly
+    const rotated = enrollTotpWithQrSvg(wsDir, { accountName: "bob-auth-qr", forceRotate: true, nowMs: t0 + 40_000 });
+    assert.equal(rotated.ok, true);
+    assert.notEqual(rotated.secretBase32, first.secretBase32);
+  } finally {
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
 test("workbench-mcp.mjs: reports 0.6.4, enrolls offline TOTP QR via app_set_trust_tier, and unlocks L3 with enrolled TOTP code", async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "graft-mcp-totp-"));
   const wsDir = path.join(tmpRoot, "bob-cell");
@@ -511,6 +601,104 @@ test("workbench-mcp.mjs: reports 0.6.4, enrolls offline TOTP QR via app_set_trus
     assert(!l3Res.isError, `L3 unlock with enrolled TOTP failed: ${l3Res.content?.[0]?.text}`);
     assert.equal(l3Res.structuredContent.trustTier, "L3_FROZEN");
     assert.equal(l3Res.structuredContent.trustChange.authFactor, "totp_rfc6238");
+
+    // Second enrollTotp without forceRotate refuses to overwrite remembered device
+    const dupEnroll = await rpc("tools/call", {
+      name: "app_set_trust_tier",
+      arguments: { workspaceDir: wsDir, enrollTotp: true },
+    });
+    assert.equal(dupEnroll.isError, true);
+    assert.equal(dupEnroll.structuredContent.code, "TOTP_ALREADY_ENROLLED");
+
+    // Request Auth via QR, approve on phone side, then pollAuthSession unlocks L3 cleanly
+    const authQrRes = await rpc("tools/call", {
+      name: "app_set_trust_tier",
+      arguments: { workspaceDir: wsDir, authQr: true, leaseMinutes: 90 },
+    });
+    assert(!authQrRes.isError, `authQr failed: ${authQrRes.content?.[0]?.text}`);
+    const authSessionId = authQrRes.structuredContent.authQrSession.sessionId;
+    assert(authSessionId && authQrRes.structuredContent.authQrSession.qrSvg.startsWith("<svg "));
+
+    const nextStepMs = Date.now() + 31_000;
+    const nextCode = generateTotpCode(sc.totpEnrollment.secretBase32, { timestampMs: nextStepMs });
+    const phoneOk = approveAuthQrSession(wsDir, { sessionId: authSessionId, totpCode: nextCode, nowMs: nextStepMs });
+    assert.equal(phoneOk.ok, true, `phone approval failed: ${JSON.stringify(phoneOk)}`);
+
+    const pollUnlock = await rpc("tools/call", {
+      name: "app_set_trust_tier",
+      arguments: {
+        workspaceDir: wsDir,
+        level: "L3_FROZEN",
+        humanConfirmed: true,
+        workspaceClear: true,
+        estopVerified: true,
+        pollAuthSession: authSessionId,
+      },
+    });
+    assert(!pollUnlock.isError, `pollAuthSession unlock failed: ${pollUnlock.content?.[0]?.text}`);
+    assert.equal(pollUnlock.structuredContent.trustTier, "L3_FROZEN");
+    assert.equal(pollUnlock.structuredContent.authQrUnlocked, true);
+
+    // open_workbench includes crisp native helperSensorPair QRs & watch_space learning_sweep_plan succeeds
+    const wbRes = await rpc("tools/call", {
+      name: "open_workbench",
+      arguments: { tab: "cell", workspaceDir: wsDir },
+    });
+    assert(!wbRes.isError);
+    assert(wbRes.structuredContent.helperSensorPair?.browserQrSvg?.startsWith("<svg "));
+    assert(wbRes.structuredContent.helperSensorPair?.appQrSvg?.startsWith("<svg "));
+
+    const sweepRes = await rpc("tools/call", {
+      name: "watch_space",
+      arguments: { action: "learning_sweep_plan", workspaceDir: wsDir },
+    });
+    assert(!sweepRes.isError, `learning_sweep_plan failed: ${sweepRes.content?.[0]?.text}`);
+    assert.equal(sweepRes.structuredContent.learningSweep.ok, true);
+    assert(sweepRes.structuredContent.worldModel.accessories.length >= 3);
+    assert(sweepRes.structuredContent.helperSensorPair?.browserQrSvg?.startsWith("<svg "));
+
+    // Multi-camera annotate_scene + get_scene_marks correlates the same physical object across OAK-D & Wrist
+    const mOakd = await rpc("tools/call", {
+      name: "annotate_scene",
+      arguments: {
+        workspaceDir: wsDir,
+        label: "red_block",
+        entityId: "red_block",
+        cameraSource: "oakd-lite",
+        role: "object",
+        kind: "box",
+        x: 0.61,
+        y: 0.71,
+        w: 0.04,
+        h: 0.09,
+        note: "32x16x10mm LEGO brick",
+      },
+    });
+    assert(!mOakd.isError, `annotate_scene oakd failed: ${mOakd.content?.[0]?.text}`);
+    const mWrist = await rpc("tools/call", {
+      name: "annotate_scene",
+      arguments: {
+        workspaceDir: wsDir,
+        label: "red block - same red_block detected by the OAK-D",
+        cameraSource: "usb-webcam",
+        role: "object",
+        kind: "box",
+        x: 0.1,
+        y: 0.06,
+        w: 0.34,
+        h: 0.6,
+      },
+    });
+    assert(!mWrist.isError, `annotate_scene wrist failed: ${mWrist.content?.[0]?.text}`);
+    assert.equal(mWrist.structuredContent.mark.entityId, "red_block");
+    assert.equal(mWrist.structuredContent.correlations.correlatedCount, 1);
+    const getMarks = await rpc("tools/call", {
+      name: "get_scene_marks",
+      arguments: { workspaceDir: wsDir },
+    });
+    assert(!getMarks.isError);
+    assert.equal(getMarks.structuredContent.correlations.correlatedCount, 1);
+    assert.equal(getMarks.structuredContent.correlations.commonReferences[0].cameraCount, 2);
   } finally {
     try {
       proc.stdin.end();

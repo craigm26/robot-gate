@@ -20,6 +20,7 @@ import {
   SAFETY_NOTICE,
   buildActiveWiggleScanSteps,
   buildHighArchBenchSteps,
+  buildLearningSweepSteps,
   computeArmLinks3D,
   evaluateSweptPlan,
   normalizeTrustLevel,
@@ -43,6 +44,8 @@ export const WATCH_SPACE_SCHEMA = "graft.watch_space/0.1";
 
 export const AUTONOMY_STAGES = Object.freeze([
   "IDLE",
+  "WATCHING_IDLE",
+  "CONTAINER_OPEN_CHECK",
   "SCAN_WIGGLE",
   "ALIGN_HOVER",
   "COMPLIANT_DESCEND",
@@ -51,6 +54,7 @@ export const AUTONOMY_STAGES = Object.freeze([
   "TRANSIT_PLACE",
   "RELEASE_VERIFY",
   "RATCHET_MEMORY",
+  "BOX_CLOSED_STOP",
   "HOLD_WATCHDOG",
 ]);
 
@@ -170,6 +174,631 @@ export function buildWiggleScanPlan({ cellState, panSweepDeg = [-14, 0, 14], lif
     denyCodes: evalRes.denyCodes || [],
     goal: evalRes.goal,
     steps,
+    safetyNotice: SAFETY_NOTICE,
+  };
+}
+
+const VALID_CAMERA_SOURCES = new Set(["oakd-lite", "usb-webcam", "iphone-lidar", "iphone-rgb"]);
+
+export function normalizeEntityId(raw) {
+  const s = String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 48);
+  return s || null;
+}
+
+export function normalizeCameraSource(raw, fallback = null) {
+  const v = String(raw || "").trim().toLowerCase();
+  if (VALID_CAMERA_SOURCES.has(v)) return v;
+  if (v === "overhead" || v === "oakd" || v === "oak-d" || v === "oakd_lite") return "oakd-lite";
+  if (v === "wrist" || v === "usb" || v === "usb_webcam" || v === "webcam") return "usb-webcam";
+  if (v === "side-lidar" || v === "lidar" || v === "iphone_lidar") return "iphone-lidar";
+  if (v === "side" || v === "side-rgb" || v === "helper" || v === "iphone" || v === "iphone_rgb") return "iphone-rgb";
+  return fallback && VALID_CAMERA_SOURCES.has(fallback) ? fallback : null;
+}
+
+export function cameraSourceToRole(camSrc) {
+  if (camSrc === "oakd-lite") return "overhead";
+  if (camSrc === "usb-webcam") return "wrist";
+  if (camSrc === "iphone-lidar" || camSrc === "iphone-rgb") return "side";
+  return "overhead";
+}
+
+export function cameraSourceLabel(camSrc) {
+  if (camSrc === "oakd-lite") return "OAK-D overhead";
+  if (camSrc === "usb-webcam") return "Wrist cam";
+  if (camSrc === "iphone-lidar") return "Side LiDAR";
+  if (camSrc === "iphone-rgb") return "Side helper RGB";
+  return String(camSrc || "camera");
+}
+
+export function inferMarkCameraSource(mark, fallbackSource = null) {
+  const explicit = normalizeCameraSource(mark?.cameraSource || mark?.camera_source);
+  if (explicit) return explicit;
+  const depthSrc = normalizeCameraSource(mark?.depth?.source);
+  if (depthSrc) return depthSrc;
+  const note = String(mark?.note || "").toLowerCase();
+  const label = String(mark?.label || "").toLowerCase();
+  if (note.includes("wrist") && !note.includes("oak-d") && !note.includes("fused")) return "usb-webcam";
+  if (note.includes("iphone lidar") || note.includes("side lidar")) return "iphone-lidar";
+  if (label.includes("same ") && label.includes("oak-d")) return "usb-webcam";
+  const fb = normalizeCameraSource(fallbackSource);
+  return fb || "oakd-lite";
+}
+
+export function inferMarkEntityId(mark, existingMarks = []) {
+  const explicit = normalizeEntityId(mark?.entityId || mark?.entity_id);
+  if (explicit) return explicit;
+  const rawLabel = String(mark?.label || "").trim();
+  const fullSlug = normalizeEntityId(rawLabel);
+  const headPart = rawLabel.split(/\s+[-:]\s+|\s*\(/)[0] || rawLabel;
+  const headSlug = normalizeEntityId(headPart);
+
+  // Check if this mark explicitly links to an existing canonical entity across cameras
+  const knownIds = [];
+  for (const em of Array.isArray(existingMarks) ? existingMarks : []) {
+    if (!em || em.id === mark?.id) continue;
+    const eid = normalizeEntityId(em.entityId || em.entity_id) || normalizeEntityId(String(em.label || "").split(/\s+[-:]\s+|\s*\(/)[0]);
+    if (eid && !knownIds.includes(eid)) knownIds.push(eid);
+  }
+  const lowerLabel = rawLabel.toLowerCase();
+  const lowerSlug = fullSlug || "";
+  for (const eid of knownIds) {
+    if (eid === fullSlug || eid === headSlug) return eid;
+    const spaced = eid.replace(/_/g, " ");
+    if (eid.length >= 4 && (lowerLabel.includes(eid) || lowerLabel.includes(spaced) || lowerSlug.includes(eid))) {
+      return eid;
+    }
+  }
+  return headSlug || fullSlug || null;
+}
+
+function parseNoteWidthMm(note) {
+  const m = String(note || "").match(/(\d+(?:\.\d+)?)\s*x\s*(\d+(?:\.\d+)?)(?:\s*x\s*(\d+(?:\.\d+)?))?\s*mm/i);
+  if (!m) return null;
+  const vals = [Number(m[1]), Number(m[2])].filter((n) => Number.isFinite(n) && n > 1 && n < 500);
+  if (!vals.length) return null;
+  return Math.max(...vals);
+}
+
+/**
+ * Correlate sightings of the same physical object (entityId) across multiple cameras
+ * (OAK-D overhead stereo, eye-in-hand Wrist USB cam, and Side Helper / iPhone LiDAR).
+ * Returns fused 0 PL/SIL multi-view measurements, eye-in-hand alignment offsets, and
+ * common reference-point calibration anchors.
+ */
+export function correlateMultiCameraEntities({
+  sceneMarks = [],
+  cellState = null,
+  iphoneParticipant = null,
+  frameSource = null,
+} = {}) {
+  const marks = Array.isArray(sceneMarks) ? sceneMarks : [];
+  // Pass 1: resolve canonical entityId & cameraSource deterministically
+  const resolved = [];
+  for (const m of marks) {
+    if (!m || typeof m !== "object") continue;
+    const cameraSource = inferMarkCameraSource(m, frameSource);
+    const entityId = inferMarkEntityId(m, marks) || normalizeEntityId(m.label) || `mark_${m.id || resolved.length}`;
+    resolved.push({ mark: m, cameraSource, entityId });
+  }
+
+  const byEntity = new Map();
+  for (const item of resolved) {
+    if (!byEntity.has(item.entityId)) byEntity.set(item.entityId, []);
+    byEntity.get(item.entityId).push(item);
+  }
+
+  const entities = [];
+  for (const [entityId, items] of byEntity.entries()) {
+    const sightings = items.map(({ mark, cameraSource }) => {
+      const cx = mark.kind === "box" ? Number(mark.x) + Number(mark.w || 0) / 2 : Number(mark.x);
+      const cy = mark.kind === "box" ? Number(mark.y) + Number(mark.h || 0) / 2 : Number(mark.y);
+      const rawMed = mark.depth?.median_m;
+      const depthM = rawMed !== null && rawMed !== undefined && Number.isFinite(Number(rawMed)) ? round4(Number(rawMed)) : null;
+      const depthReason = mark.depth?.reason ? String(mark.depth.reason) : null;
+      const depthExpired = Boolean(depthM === null && depthReason && /expired|re-freeze/i.test(depthReason));
+      const camXyzM = Array.isArray(mark.depth?.cam_xyz_m) && mark.depth.cam_xyz_m.length === 3
+        ? mark.depth.cam_xyz_m.map((v) => round4(Number(v)))
+        : null;
+      const sizeM = Array.isArray(mark.depth?.size_m) && mark.depth.size_m.length === 2
+        ? mark.depth.size_m.map((v) => round4(Number(v)))
+        : null;
+      return {
+        markId: mark.id || null,
+        label: mark.label || entityId,
+        role: mark.role || "unknown",
+        source: mark.source || "unknown",
+        cameraSource,
+        cameraRole: cameraSourceToRole(cameraSource),
+        cameraLabel: cameraSourceLabel(cameraSource),
+        kind: mark.kind || "box",
+        centerNorm: [round4(cx), round4(cy)],
+        boxNorm: mark.kind === "box"
+          ? { x: round4(mark.x), y: round4(mark.y), w: round4(mark.w || 0), h: round4(mark.h || 0) }
+          : null,
+        depthM,
+        depthValidPct: mark.depth?.valid_pct !== null && mark.depth?.valid_pct !== undefined && Number.isFinite(Number(mark.depth.valid_pct)) ? round1(Number(mark.depth.valid_pct)) : null,
+        depthExpired,
+        depthReason,
+        camXyzM,
+        sizeM,
+        note: mark.note || "",
+        cameraPoseAtMark: mark.cameraPoseAtMark || null,
+      };
+    });
+
+    const cameras = [...new Set(sightings.map((s) => s.cameraSource))];
+    const cameraRoles = [...new Set(sightings.map((s) => s.cameraRole))];
+    const isCommonReference = cameras.length >= 2;
+
+    const oakdSighting = sightings.find((s) => s.cameraSource === "oakd-lite") || null;
+    const wristSighting = sightings.find((s) => s.cameraSource === "usb-webcam") || null;
+    const sideSighting = sightings.find((s) => s.cameraSource === "iphone-lidar" || s.cameraSource === "iphone-rgb") || null;
+
+    // Known physical span (mm) from OAK-D metric size_m or mark note (e.g. 32x16x10mm)
+    let knownPhysicalSpanMm = null;
+    for (const s of sightings) {
+      if (s.sizeM && Math.max(s.sizeM[0], s.sizeM[1]) > 0.005) {
+        knownPhysicalSpanMm = round1(Math.max(s.sizeM[0], s.sizeM[1]) * 1000);
+        break;
+      }
+      const fromNote = parseNoteWidthMm(s.note);
+      if (fromNote) {
+        knownPhysicalSpanMm = round1(fromNote);
+        break;
+      }
+    }
+
+    // Eye-in-hand wrist alignment error & pinhole range estimate (0 PL/SIL)
+    let wristAlignment = null;
+    if (wristSighting) {
+      const dx = round4(wristSighting.centerNorm[0] - 0.5);
+      const dy = round4(wristSighting.centerNorm[1] - 0.5);
+      const radial = round4(Math.hypot(dx, dy));
+      const horiz = Math.abs(dx) < 0.05 ? "centered horizontally" : dx < 0 ? `left ${round1(Math.abs(dx) * 100)}%` : `right ${round1(Math.abs(dx) * 100)}%`;
+      const vert = Math.abs(dy) < 0.05 ? "centered vertically" : dy < 0 ? `upper ${round1(Math.abs(dy) * 100)}%` : `lower ${round1(Math.abs(dy) * 100)}%`;
+      const steeringHint = radial < 0.06 ? "centered in wrist view" : `${horiz}, ${vert} of wrist optical center`;
+      const boxW = wristSighting.boxNorm?.w || 0;
+      const boxH = wristSighting.boxNorm?.h || 0;
+      const boxAreaPct = round1(boxW * boxH * 100);
+      // Approximate pinhole distance along wrist optical axis (~62 deg HFOV) when physical span is known
+      const spanFrac = Math.max(boxW, boxH);
+      const estimatedWristRangeMm = knownPhysicalSpanMm && spanFrac >= 0.02 && spanFrac <= 0.95
+        ? round1(knownPhysicalSpanMm / (2 * spanFrac * Math.tan((31 * Math.PI) / 180)))
+        : null;
+      wristAlignment = {
+        centerNorm: wristSighting.centerNorm,
+        offsetFromCenterNorm: [dx, dy],
+        radialOffsetNorm: radial,
+        boxAreaPct,
+        knownPhysicalSpanMm,
+        estimatedWristRangeMm,
+        steeringHint,
+        robotTcpAtMarkM: wristSighting.cameraPoseAtMark?.tcp_m || cellState?.tcp_m || null,
+        robotJointsAtMarkDeg: wristSighting.cameraPoseAtMark?.joints_deg || null,
+      };
+    }
+
+    // Fused metric depth across OAK-D & Side LiDAR (0 PL/SIL)
+    const depthReadings = sightings
+      .filter((s) => s.depthM !== null)
+      .map((s) => ({ cameraSource: s.cameraSource, cameraLabel: s.cameraLabel, depthM: s.depthM, camXyzM: s.camXyzM, validPct: s.depthValidPct }));
+    const needsFreshDepth = sightings.some((s) => s.depthExpired) || (isCommonReference && depthReadings.length === 0);
+    const primaryDepth = depthReadings[0] || null;
+    const depthSpreadMm = depthReadings.length >= 2
+      ? round1(Math.abs(depthReadings[0].depthM - depthReadings[1].depthM) * 1000)
+      : null;
+
+    const handEyeCalibrationReady = Boolean(wristSighting && (oakdSighting || sideSighting));
+    const agreementStatus = isCommonReference
+      ? (depthReadings.length > 0 ? "multi_camera_metric_correlated" : "multi_camera_linked_needs_fresh_depth")
+      : (depthReadings.length > 0 ? "single_camera_metric" : "single_camera_rgb_only");
+
+    const camNames = cameras.map(cameraSourceLabel).join(" + ");
+    let summary = `${entityId} seen on ${camNames}`;
+    if (isCommonReference) {
+      summary = `Common reference '${entityId}' linked across ${cameras.length} cameras (${camNames})`;
+      if (wristAlignment) {
+        summary += ` · wrist: ${wristAlignment.steeringHint}`;
+        if (wristAlignment.estimatedWristRangeMm) summary += ` (~${wristAlignment.estimatedWristRangeMm}mm scale est)`;
+      }
+      if (primaryDepth) {
+        summary += ` · depth ${primaryDepth.depthM.toFixed(3)}m (${primaryDepth.cameraLabel})`;
+      } else if (needsFreshDepth) {
+        summary += " · re-freeze OAK-D or pair Graft Eye LiDAR to refresh metric depth lock";
+      }
+    }
+
+    const primaryRole = sightings.find((s) => s.role && s.role !== "unknown")?.role || sightings[0]?.role || "unknown";
+    const displayLabel = sightings.find((s) => normalizeEntityId(s.label) === entityId)?.label || sightings[0]?.label || entityId;
+
+    entities.push({
+      entityId,
+      label: displayLabel,
+      role: primaryRole,
+      isCommonReference,
+      cameraCount: cameras.length,
+      cameras,
+      cameraRoles,
+      agreementStatus,
+      handEyeCalibrationReady,
+      needsFreshDepth,
+      fusedDepth: {
+        primaryDepthM: primaryDepth ? primaryDepth.depthM : null,
+        primarySource: primaryDepth ? primaryDepth.cameraSource : null,
+        camXyzM: primaryDepth ? primaryDepth.camXyzM : null,
+        depthSpreadMm,
+        readings: depthReadings,
+      },
+      wristAlignment,
+      sightings,
+      summary,
+    });
+  }
+
+  entities.sort((a, b) => Number(b.isCommonReference) - Number(a.isCommonReference) || b.cameraCount - a.cameraCount || a.entityId.localeCompare(b.entityId));
+  const commonReferences = entities.filter((e) => e.isCommonReference);
+
+  return {
+    entities,
+    commonReferences,
+    correlatedCount: commonReferences.length,
+    totalEntities: entities.length,
+    multiCameraReady: commonReferences.length > 0,
+    helperOnline: Boolean(iphoneParticipant && (iphoneParticipant.connected || iphoneParticipant.active)),
+    safetyNotice: SAFETY_NOTICE,
+  };
+}
+
+function vec3Valid(v) {
+  return Array.isArray(v) && v.length === 3 && v.every((n) => n !== null && n !== undefined && Number.isFinite(Number(n)));
+}
+
+function vec3DistMm(a, b) {
+  if (!vec3Valid(a) || !vec3Valid(b)) return null;
+  return round1(Math.hypot(Number(a[0]) - Number(b[0]), Number(a[1]) - Number(b[1]), Number(a[2]) - Number(b[2])) * 1000);
+}
+
+/**
+ * Transform an OpenCV/OAK-D optical-frame point [x_right, y_down, z_forward] (m)
+ * into robot-base 3D coordinates [X_fwd, Y_left, Z_up] (m) given camera pos + look-at aim.
+ */
+export function transformCameraPointToRobotBase(camPosM, aimPosM, camXyzM) {
+  if (!vec3Valid(camPosM) || !vec3Valid(aimPosM) || !vec3Valid(camXyzM)) return null;
+  const o = camPosM.map(Number);
+  const a = aimPosM.map(Number);
+  const fx = a[0] - o[0];
+  const fy = a[1] - o[1];
+  const fz = a[2] - o[2];
+  const fLen = Math.hypot(fx, fy, fz);
+  if (fLen < 1e-6) return null;
+  const f = [fx / fLen, fy / fLen, fz / fLen];
+  const upRef = Math.abs(f[2]) > 0.96 ? [1, 0, 0] : [0, 0, 1];
+  let rx = f[1] * upRef[2] - f[2] * upRef[1];
+  let ry = f[2] * upRef[0] - f[0] * upRef[2];
+  let rz = f[0] * upRef[1] - f[1] * upRef[0];
+  const rLen = Math.hypot(rx, ry, rz) || 1;
+  const r = [rx / rLen, ry / rLen, rz / rLen];
+  // Down axis in OpenCV camera frame = cross(f, r)
+  let dx = f[1] * r[2] - f[2] * r[1];
+  let dy = f[2] * r[0] - f[0] * r[2];
+  let dz = f[0] * r[1] - f[1] * r[0];
+  const dLen = Math.hypot(dx, dy, dz) || 1;
+  const d = [dx / dLen, dy / dLen, dz / dLen];
+  const xc = Number(camXyzM[0]);
+  const yc = Number(camXyzM[1]);
+  const zc = Number(camXyzM[2]);
+  return [
+    round4(o[0] + xc * r[0] + yc * d[0] + zc * f[0]),
+    round4(o[1] + xc * r[1] + yc * d[1] + zc * f[1]),
+    round4(o[2] + xc * r[2] + yc * d[2] + zc * f[2]),
+  ];
+}
+
+/**
+ * Resolve exact 0 PL/SIL 3D sensor extrinsics in robot-base coordinates (X fwd, Y left, Z up)
+ * for all 3 optical units: OAK-D Lite mast stereo camera, eye-in-hand Wrist camera (FK),
+ * and Helper iPhone / iPad Side LiDAR. Never mistakes raw ARKit origin [0,0,0] for robot base.
+ */
+export function resolveSensorRig3D({
+  sensorRig = null,
+  sceneMarks = [],
+  iphoneParticipant = null,
+  cameras = null,
+  cellState = null,
+} = {}) {
+  const saved = sensorRig && typeof sensorRig === "object"
+    ? sensorRig
+    : (cellState?.workbenchContext?.sensorRig && typeof cellState.workbenchContext.sensorRig === "object"
+        ? cellState.workbenchContext.sensorRig
+        : {});
+  const marks = Array.isArray(sceneMarks) ? sceneMarks : [];
+  const ip = iphoneParticipant || cellState?.iphoneParticipant || null;
+  const helperConnected = Boolean(ip && (ip.connected || ip.active));
+  const helperHasLidar = Boolean(helperConnected && (ip.hasLidar || ip.mode === "lidar"));
+
+  // 1. OAK-D Lite overhead mast depth camera
+  const oakdSaved = saved.oakd && typeof saved.oakd === "object" ? saved.oakd : {};
+  const oakdPosM = vec3Valid(oakdSaved.pos_m) ? oakdSaved.pos_m.map((v) => round4(Number(v))) : [-0.08, 0.0, 0.42];
+  const oakdAimM = vec3Valid(oakdSaved.aim_m) ? oakdSaved.aim_m.map((v) => round4(Number(v))) : [0.16, 0.0, 0.0];
+  const oakdCalibrated = Boolean(oakdSaved.calibrated && vec3Valid(oakdSaved.pos_m));
+  const oakd = {
+    id: "oakd_overhead",
+    label: oakdSaved.label || "OAK-D Lite Mast",
+    online: Boolean(cameras?.overhead?.available ?? cameras?.overhead?.live ?? true),
+    pos_m: oakdPosM,
+    aim_m: oakdAimM,
+    calibrated: oakdCalibrated,
+    source: oakdCalibrated ? "calibrated_rig" : "default_mast_estimate",
+    capabilities: ["rgb", "stereo_depth"],
+  };
+
+  // 2. Eye-in-hand Wrist USB camera (follows robot arm FK exactly)
+  const tcp = vec3Valid(cellState?.tcp_m) ? cellState.tcp_m.map((v) => round4(Number(v))) : [0.08, 0.0, 0.16];
+  const wrist = {
+    id: "wrist_usb_cam",
+    label: "Wrist USB Cam (/dev/video0)",
+    online: Boolean(cameras?.wrist?.available ?? cameras?.wrist?.live ?? true),
+    pos_m: tcp,
+    calibrated: true,
+    source: "robot_fk",
+    capabilities: ["rgb"],
+  };
+
+  // 3. Helper iPhone / iPad Side LiDAR or RGB camera (strict 3-tier extrinsic priority)
+  const helperSaved = saved.helper && typeof saved.helper === "object" ? saved.helper : {};
+  let helperPosM = null;
+  let helperAimM = vec3Valid(helperSaved.aim_m) ? helperSaved.aim_m.map((v) => round4(Number(v))) : [0.14, 0.0, 0.04];
+  let helperCalibrated = false;
+  let helperSource = "uncalibrated_estimate";
+  let observedMarkId = null;
+
+  if (helperSaved.calibrated && vec3Valid(helperSaved.pos_m)) {
+    helperPosM = helperSaved.pos_m.map((v) => round4(Number(v)));
+    helperCalibrated = true;
+    helperSource = "calibrated_rig";
+  } else {
+    // Tier 2: Check if OAK-D observed a marked iPhone / helper device with 3D cam_xyz_m
+    const helperMark = marks.find((m) => {
+      if (!m || !vec3Valid(m.depth?.cam_xyz_m)) return false;
+      const txt = `${m.label || ""} ${m.note || ""}`.toLowerCase();
+      return (m.role === "tool" || m.role === "landmark") &&
+        /\b(iphone|ipad|phone|helper|side\s*lidar)\b/i.test(txt) &&
+        !/oak-?d\s*mast/i.test(String(m.label || ""));
+    });
+    if (helperMark) {
+      const worldPt = transformCameraPointToRobotBase(oakdPosM, oakdAimM, helperMark.depth.cam_xyz_m);
+      if (worldPt) {
+        helperPosM = worldPt;
+        helperCalibrated = true;
+        helperSource = "oakd_observed";
+        observedMarkId = helperMark.id || null;
+      }
+    }
+  }
+
+  if (!helperPosM) {
+    helperPosM = vec3Valid(helperSaved.pos_m) ? helperSaved.pos_m.map((v) => round4(Number(v))) : [0.14, -0.34, 0.16];
+  }
+
+  const helper = {
+    id: "helper_sensor_device",
+    label: ip?.deviceName || helperSaved.label || "iPhone / Helper Sensor",
+    deviceType: ip?.deviceType || "iphone",
+    online: helperConnected,
+    hasLidar: helperHasLidar,
+    mode: helperConnected ? (helperHasLidar ? "lidar" : "rgb") : "offline",
+    pos_m: helperPosM,
+    aim_m: helperAimM,
+    calibrated: helperCalibrated,
+    source: helperSource,
+    observedMarkId,
+    standStable: ip?.standStable ?? null,
+    standMovedMm: Number.isFinite(Number(ip?.standMovedMm)) ? round1(Number(ip.standMovedMm)) : 0,
+    centerDepthMm: ip?.centerDepthMm !== null && ip?.centerDepthMm !== undefined && Number.isFinite(Number(ip.centerDepthMm))
+      ? round1(Number(ip.centerDepthMm))
+      : null,
+  };
+
+  const armBaseM = [0, 0, 0];
+  const baselines = {
+    armToOakdMm: vec3DistMm(armBaseM, oakd.pos_m),
+    armToHelperMm: vec3DistMm(armBaseM, helper.pos_m),
+    oakdToHelperMm: vec3DistMm(oakd.pos_m, helper.pos_m),
+    helperToTcpMm: vec3DistMm(helper.pos_m, wrist.pos_m),
+  };
+
+  return {
+    schema: "graft.sensor_rig/0.1",
+    frame: "robot_base_xyz_m (X forward, Y left, Z up)",
+    armBase_m: armBaseM,
+    oakd,
+    wrist,
+    helper,
+    baselines,
+    allExternalSensorsCalibrated: Boolean(oakd.calibrated && helper.calibrated),
+    updatedAt: saved.updatedAt || null,
+    safetyNotice: SAFETY_NOTICE,
+  };
+}
+
+/**
+ * Build a unified 0 PL/SIL World Model inventory of all labeled scene objects, targets,
+ * landmarks, and mounted/helper sensor accessories (OAK-D, wrist cam, helper iPhone/iPad),
+ * plus cross-camera entity correlation, 3D sensor rig extrinsics, and sensor suggestions.
+ */
+export function buildWorldModelSummary({
+  sceneMarks = [],
+  iphoneParticipant = null,
+  cameras = null,
+  cellState = null,
+  frameSource = null,
+  sensorRig = null,
+} = {}) {
+  const marks = Array.isArray(sceneMarks) ? sceneMarks : [];
+  const correlations = correlateMultiCameraEntities({ sceneMarks: marks, cellState, iphoneParticipant, frameSource });
+  const rig3D = resolveSensorRig3D({ sensorRig, sceneMarks: marks, iphoneParticipant, cameras, cellState });
+  const summarizeMark = (m) => ({
+    id: m.id || null,
+    entityId: inferMarkEntityId(m, marks),
+    cameraSource: inferMarkCameraSource(m, frameSource),
+    label: m.label || "unlabeled",
+    role: m.role || "unknown",
+    source: m.source || "unknown",
+    box: Number.isFinite(Number(m.x)) && Number.isFinite(Number(m.y))
+      ? { x: round4(m.x), y: round4(m.y), w: round4(m.w || 0), h: round4(m.h || 0) }
+      : null,
+    depthM: m.depth?.median_m !== null && m.depth?.median_m !== undefined && Number.isFinite(Number(m.depth.median_m)) ? round4(m.depth.median_m) : null,
+    depthSource: m.depth?.source || null,
+    note: m.note || "",
+  });
+
+  const objects = marks.filter((m) => m?.role === "object").map(summarizeMark);
+  const targets = marks.filter((m) => m?.role === "target").map(summarizeMark);
+  const landmarks = marks.filter((m) => m?.role === "landmark").map(summarizeMark);
+  const labeledTools = marks.filter((m) => m?.role === "tool").map(summarizeMark);
+
+  const ip = iphoneParticipant || cellState?.iphoneParticipant || null;
+  const helperConnected = Boolean(ip && (ip.connected || ip.active));
+  const helperHasLidar = Boolean(helperConnected && (ip.hasLidar || ip.mode === "lidar"));
+  const accessories = [
+    {
+      id: "oakd_overhead",
+      kind: "overhead_stereo_depth",
+      label: "Luxonis OAK-D Lite Mast Camera",
+      online: Boolean(cameras?.overhead?.available ?? cameras?.overhead?.live ?? true),
+      capabilities: ["rgb", "stereo_depth"],
+      authority: "none",
+    },
+    {
+      id: "wrist_usb_cam",
+      kind: "eye_in_hand_rgb",
+      label: "Wrist USB Camera (/dev/video0)",
+      online: Boolean(cameras?.wrist?.available ?? cameras?.wrist?.live ?? true),
+      capabilities: ["rgb"],
+      authority: "none",
+    },
+    {
+      id: "helper_sensor_device",
+      kind: "ephemeral_helper_device",
+      label: ip?.deviceName || "Helper Sensor Device (:8788/:8789)",
+      deviceType: ip?.deviceType || "helper",
+      online: helperConnected,
+      mode: helperConnected ? (helperHasLidar ? "lidar" : "rgb") : "offline",
+      hasLidar: helperHasLidar,
+      capabilities: Array.isArray(ip?.capabilities) && ip.capabilities.length
+        ? ip.capabilities
+        : (helperConnected ? (helperHasLidar ? ["arkit_pose", "lidar_depth", "rgb"] : ["rgb"]) : []),
+      authority: "none",
+    },
+    ...labeledTools.map((t) => ({
+      id: t.id || `tool_${t.label}`,
+      kind: "operator_labeled_accessory",
+      label: t.label,
+      online: true,
+      depthM: t.depthM,
+      note: t.note,
+      authority: "none",
+    })),
+  ];
+
+  const sensorSuggestions = [];
+  if (!helperConnected) {
+    sensorSuggestions.push(
+      "Pair a temporary helper device (iPhone, iPad, or tablet) using the Helper Sensor QR (:8789 Browser RGB or :8788 Graft Eye LiDAR) to eliminate arm occlusion and check side clearance.",
+    );
+  } else if (!helperHasLidar) {
+    sensorSuggestions.push(
+      "Helper device is streaming Browser RGB-only (Safari does not expose ARKit LiDAR). Switch to the native Graft Eye App QR (:8788) on an iPhone Pro or iPad Pro for metric ToF LiDAR depth and 6-DoF ARKit pose.",
+    );
+  }
+  if (correlations.commonReferences.some((e) => e.needsFreshDepth)) {
+    const names = correlations.commonReferences.filter((e) => e.needsFreshDepth).map((e) => e.entityId).join(", ");
+    sensorSuggestions.push(
+      `Common reference(s) [${names}] are linked across cameras, but OAK-D depth snapshot expired: re-freeze OAK-D once to lock fresh 3D metric correlation.`,
+    );
+  }
+  if (objects.length === 0) {
+    sensorSuggestions.push("Run a Learning Sweep (auto-home + wide parallax) and mark target objects so the world model tracks all bench items.");
+  }
+  if (!rig3D.helper.calibrated) {
+    sensorSuggestions.push(
+      "iPhone/Helper 3D stand pose is currently an uncalibrated estimate: open 'Sensors' in the 3D World Mesh (or mark the iPhone on OAK-D depth) to lock its exact position relative to Bob and OAK-D.",
+    );
+  }
+
+  return {
+    objects,
+    targets,
+    landmarks,
+    accessories,
+    sensorRig: rig3D,
+    correlatedEntities: correlations.entities,
+    commonReferences: correlations.commonReferences,
+    correlatedCount: correlations.correlatedCount,
+    sensorSuggestions,
+    totalMarks: marks.length,
+    safetyNotice: SAFETY_NOTICE,
+  };
+}
+
+/**
+ * Evaluate a bold multi-pose Learning Sweep + Auto-Home plan through T0 Envelope 0.2 (0 torque).
+ */
+export function buildLearningSweepPlan({
+  cellState,
+  sceneMarks = [],
+  iphoneParticipant = null,
+  cameras = null,
+  panSweepDeg = [-24, 0, 24],
+  midLiftDeg = -42,
+  elbowDeg = 48,
+  wristDeg = 18,
+  homeLiftDeg = -48,
+  homeElbowDeg = 38,
+  homeWristDeg = 5,
+} = {}) {
+  const presetId = cellState?.preset || "so-arm101";
+  const workspace = cellState?.envelope?.workspace || cellState?.workspace || { min_m: [-0.25, -0.25, -0.3], max_m: [0.34, 0.34, 0.25] };
+  const keepOuts = cellState?.envelope?.keepOuts || cellState?.keepOuts || [];
+  const steps = buildLearningSweepSteps({
+    presetId,
+    panSweepDeg,
+    midLiftDeg,
+    elbowDeg,
+    wristDeg,
+    homeLiftDeg,
+    homeElbowDeg,
+    homeWristDeg,
+    gripperPct: 90,
+    velocityMps: 0.08,
+  });
+  const evalRes = evaluateSweptPlan({
+    goal: "Learning sweep: wide left/center/right parallax scan + auto-home to unobstructed WATCHING_IDLE",
+    steps,
+    startTcp_m: cellState?.tcp_m || [0.04, 0.0, 0.18],
+    envelope: { workspace, keepOuts },
+    limits: cellState?.limits,
+    trustLevel: cellState?.trust?.level || "L0_OBSERVE",
+    signatureValid: cellState?.charter?.signed !== false,
+    softwareHold: Boolean(cellState?.estop?.softwareHold),
+    mode: "preview",
+    initialized: cellState?.initialized !== false,
+    presetId,
+  });
+  const worldModel = buildWorldModelSummary({ sceneMarks, iphoneParticipant, cameras, cellState });
+  return {
+    ok: evalRes.approved,
+    planHash: evalRes.planHash,
+    minMarginMm: round1(evalRes.minMarginMm),
+    denyCodes: evalRes.denyCodes || [],
+    goal: evalRes.goal,
+    steps,
+    worldModel,
     safetyNotice: SAFETY_NOTICE,
   };
 }
@@ -1819,6 +2448,9 @@ export function advanceAutonomyStage(
     iphoneParticipant = null,
     targetLabel = null,
     containerLabel = null,
+    containerState = null,
+    targetPresent = null,
+    continuousLoop = null,
     sizeMm = [32, 16, 10],
     graspXyzM = null,
     graspJointsDeg = null,
@@ -1841,11 +2473,26 @@ export function advanceAutonomyStage(
   const swHold = Boolean(cellState?.estop?.softwareHold);
   const handIntrusion = Boolean(wsState.handIntrusion);
   const ev = String(event || "step").trim().toLowerCase();
+  const resolvedTarget = targetLabel || prev.targetLabel || wsState.decisions?.[0]?.label || "red_block";
+  const resolvedContainer = containerLabel || prev.containerLabel || wsState.standingOrder?.targetContainer?.label || "open_box";
+  const rawCState = typeof containerState === "string" && containerState.trim()
+    ? containerState.trim().toLowerCase()
+    : (ev === "container_open" ? "open" : (ev === "container_closed" ? "closed" : (ev === "container_unclear" ? "unknown" : null)));
+  const normalizedContainerState = ["open", "closed", "blocked", "unknown"].includes(rawCState) ? rawCState : null;
+  const containerBlockedOrClosed = Boolean(
+    normalizedContainerState === "closed" ||
+    normalizedContainerState === "blocked" ||
+    normalizedContainerState === "unknown" ||
+    ev === "container_closed" ||
+    ev === "container_unclear",
+  );
+  const effectiveContinuousLoop = typeof continuousLoop === "boolean" ? continuousLoop : Boolean(prev.continuousLoop);
 
   let nextStage = prev.stage || "IDLE";
   let retries = Number(prev.retries) || 0;
   let reason = "";
   let watchdogReason = null;
+  let operatorAlert = null;
   let ratchetedEntryId = prev.ratchetedEntryId || null;
   let recommendedAction = null;
 
@@ -1853,25 +2500,99 @@ export function advanceAutonomyStage(
     nextStage = "IDLE";
     retries = 0;
     reason = "Autonomy state machine reset to IDLE (0 torque).";
-  } else if (swHold || handIntrusion || standDrift || (loadGuard.tripped && !["IDLE", "RELEASE_VERIFY", "RATCHET_MEMORY"].includes(prev.stage))) {
+  } else if (swHold || handIntrusion || standDrift || (loadGuard.tripped && !["IDLE", "WATCHING_IDLE", "CONTAINER_OPEN_CHECK", "BOX_CLOSED_STOP", "RELEASE_VERIFY", "RATCHET_MEMORY"].includes(prev.stage))) {
     nextStage = "HOLD_WATCHDOG";
     watchdogReason = swHold
       ? "Software HOLD latched"
       : handIntrusion
         ? wsState.handIntrusionDetail || "Human hand intrusion detected"
         : standDrift
-          ? `iPhone LiDAR stand moved ${ip.standMovedMm} mm (> ${DEFAULT_STAND_DRIFT_LIMIT_MM} mm)`
+          ? `Helper sensor stand moved ${ip.standMovedMm} mm (> ${DEFAULT_STAND_DRIFT_LIMIT_MM} mm)`
           : loadGuard.reason;
     reason = `Fail-closed HOLD_WATCHDOG: ${watchdogReason}. Engage/verify hardwired ISO 13850 E-stop and clear fault before resetting.`;
     recommendedAction = "software_hold";
+  } else if (ev === "watch" || ev === "parked_clear") {
+    nextStage = "WATCHING_IDLE";
+    retries = 0;
+    reason = `Arm parked high and clear; watching workspace for settled '${resolvedTarget}' and verifying '${resolvedContainer}' is open.`;
+    recommendedAction = "watch_workspace";
+  } else if (containerBlockedOrClosed && prev.stage !== "HOLD_WATCHDOG") {
+    nextStage = "BOX_CLOSED_STOP";
+    const statusWord = normalizedContainerState || "closed";
+    operatorAlert = `Target container '${resolvedContainer}' appears ${statusWord}; stopping and holding clear (0 PL/SIL). Open '${resolvedContainer}' and resume when ready.`;
+    reason = operatorAlert;
+    recommendedAction = "notify_box_closed_stop";
   } else {
     switch (prev.stage) {
+      case "WATCHING_IDLE":
+        if (targetPresent === true || ev === "brick_detected") {
+          if (normalizedContainerState === "open") {
+            nextStage = "SCAN_WIGGLE";
+            retries = 0;
+            reason = `Settled '${resolvedTarget}' detected and '${resolvedContainer}' confirmed open; starting active-perception wiggle scan.`;
+            recommendedAction = "wiggle_scan_plan";
+          } else {
+            nextStage = "CONTAINER_OPEN_CHECK";
+            retries = 0;
+            reason = `Settled '${resolvedTarget}' detected; checking whether '${resolvedContainer}' is open and unobstructed before descending.`;
+            recommendedAction = "verify_container_open";
+          }
+        } else {
+          nextStage = "WATCHING_IDLE";
+          reason = `Watching workspace (arm parked clear); no settled '${resolvedTarget}' waiting on pedestal.`;
+          recommendedAction = "watch_workspace";
+        }
+        break;
+      case "CONTAINER_OPEN_CHECK":
+        if (normalizedContainerState === "open" || verifiedVisual || ev === "container_open") {
+          nextStage = "SCAN_WIGGLE";
+          retries = 0;
+          reason = `Target container '${resolvedContainer}' confirmed open and clear; starting active-perception wiggle scan.`;
+          recommendedAction = "wiggle_scan_plan";
+        } else {
+          nextStage = "CONTAINER_OPEN_CHECK";
+          reason = `Awaiting visual confirmation that '${resolvedContainer}' is open (pass containerState='open' or 'closed').`;
+          recommendedAction = "verify_container_open";
+        }
+        break;
+      case "BOX_CLOSED_STOP":
+        if (normalizedContainerState === "open" || ev === "container_open") {
+          nextStage = "SCAN_WIGGLE";
+          retries = 0;
+          reason = `Target container '${resolvedContainer}' confirmed open; resuming active-perception wiggle scan.`;
+          recommendedAction = "wiggle_scan_plan";
+        } else {
+          nextStage = "BOX_CLOSED_STOP";
+          operatorAlert = prev.operatorAlert || `Target container '${resolvedContainer}' is closed or blocked; holding clear until opened.`;
+          reason = operatorAlert;
+          recommendedAction = "notify_box_closed_stop";
+        }
+        break;
       case "IDLE":
+        if (effectiveContinuousLoop && targetPresent === false) {
+          nextStage = "WATCHING_IDLE";
+          retries = 0;
+          reason = `Standing order armed; arm parked clear watching for settled '${resolvedTarget}'.`;
+          recommendedAction = "watch_workspace";
+        } else {
+          nextStage = "SCAN_WIGGLE";
+          retries = 0;
+          reason = "Start active-perception wiggle scan to clear arm shadow and refresh 3D World Mesh.";
+          recommendedAction = "wiggle_scan_plan";
+        }
+        break;
       case "RATCHET_MEMORY":
-        nextStage = "SCAN_WIGGLE";
-        retries = 0;
-        reason = "Start active-perception wiggle scan to clear arm shadow and refresh 3D World Mesh.";
-        recommendedAction = "wiggle_scan_plan";
+        if (effectiveContinuousLoop) {
+          nextStage = "WATCHING_IDLE";
+          retries = 0;
+          reason = `Cycle completed and ratcheted; returning arm to high-clear WATCHING_IDLE for next '${resolvedTarget}'.`;
+          recommendedAction = "park_clear_and_watch";
+        } else {
+          nextStage = "SCAN_WIGGLE";
+          retries = 0;
+          reason = "Start active-perception wiggle scan to clear arm shadow and refresh 3D World Mesh.";
+          recommendedAction = "wiggle_scan_plan";
+        }
         break;
       case "SCAN_WIGGLE":
         nextStage = "ALIGN_HOVER";
@@ -1997,8 +2718,11 @@ export function advanceAutonomyStage(
     stage: nextStage,
     retries,
     maxRetries: MAX_GRASP_RETRIES,
-    targetLabel: targetLabel || prev.targetLabel || wsState.decisions?.[0]?.label || "red_block",
-    containerLabel: containerLabel || prev.containerLabel || wsState.standingOrder?.targetContainer?.label || "open_box",
+    targetLabel: resolvedTarget,
+    containerLabel: resolvedContainer,
+    containerState: normalizedContainerState || (nextStage === "WATCHING_IDLE" || nextStage === "IDLE" ? null : prev.containerState || null),
+    continuousLoop: effectiveContinuousLoop,
+    operatorAlert,
     lastTransitionAt: nowIso,
     lastReason: reason,
     watchdogReason,
@@ -2018,5 +2742,5 @@ export function advanceAutonomyStage(
       // non-fatal
     }
   }
-  return { ok: nextStage !== "HOLD_WATCHDOG", autonomy: nextAutonomy, watchSpace: saved, safetyNotice: SAFETY_NOTICE };
+  return { ok: !["HOLD_WATCHDOG", "BOX_CLOSED_STOP"].includes(nextStage), autonomy: nextAutonomy, watchSpace: saved, safetyNotice: SAFETY_NOTICE };
 }
