@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Plugin 0.6.5: `safety-gate.mjs` no longer approves unflagged Claude Code tool calls.**
+  When nothing is flagged, the PreToolUse hook now prints nothing under Claude Code instead of
+  `permissionDecision: "allow"`. Before, that allow skipped the user's permission rules, the
+  permission prompt and any PermissionRequest hook for every Bash, Write and Edit call. Every
+  deny and ask is unchanged, and so is the explicit allow under an active L3 lease. Other hosts
+  still get `{ "decision": "allow" }`.
+
 ### Added
 
 - **World-Model Sweep -> MuJoCo MJCF & Sim-Perturbation Rehearsal Bridge (`scripts/world-model-sim.mjs`, schema `graft.world_model_sim_rehearsal/0.1`):**

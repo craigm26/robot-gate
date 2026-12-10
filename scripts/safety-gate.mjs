@@ -84,6 +84,14 @@ function emitDecision(claudeMode, decision, reason) {
   process.stdout.write(`${JSON.stringify(out)}\n`);
 }
 
+// Nothing flagged. Under Claude Code, say nothing: an explicit "allow" here would
+// skip the user's permission rules, the permission prompt and any PermissionRequest
+// hook for every tool call. Other hosts still get an explicit allow.
+function passThrough(claudeMode) {
+  if (claudeMode) return;
+  emitDecision(false, "allow");
+}
+
 function isClaudeCodeToolName(name) {
   if (typeof name !== "string") return false;
   const t = name.trim();
@@ -289,7 +297,7 @@ function main() {
     if (/\b(?:execute_verified_motion|robot_execute_plan|app_set_trust_tier|app_bob_move_pose|app_command_gripper|app_arm_hardware)\b/.test(raw)) {
       return emitDecision(rawLooksClaude, "force_ask", "Confirm physical robot action (unparseable hook payload). Verify workspace clearance and physical ISO 13850 E-stop (0 PL/SIL).");
     }
-    return emitDecision(rawLooksClaude, "allow");
+    return passThrough(rawLooksClaude);
   }
 
   const claudeMode = isClaudeCodePayload(payload);
@@ -319,7 +327,7 @@ function main() {
     const denyReason = checkRunCommandViolation(cmd);
     if (denyReason) return emitDecision(claudeMode, "deny", denyReason);
   }
-  return emitDecision(claudeMode, "allow");
+  return passThrough(claudeMode);
 }
 
 main();
