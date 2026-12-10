@@ -500,7 +500,7 @@ test("Remembered TOTP device protection (forceRotate guard) and single-use LAN A
   }
 });
 
-test("workbench-mcp.mjs: reports 0.6.4, enrolls offline TOTP QR via app_set_trust_tier, and unlocks L3 with enrolled TOTP code", async () => {
+test("workbench-mcp.mjs: reports 0.6.5, enrolls offline TOTP QR via app_set_trust_tier, and unlocks L3 with enrolled TOTP code", async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "graft-mcp-totp-"));
   const wsDir = path.join(tmpRoot, "bob-cell");
   const dataDir = path.join(tmpRoot, "data");
@@ -561,7 +561,7 @@ test("workbench-mcp.mjs: reports 0.6.4, enrolls offline TOTP QR via app_set_trus
       clientInfo: { name: "totp-test", version: "1.0.0" },
     });
     assert.equal(init.serverInfo.name, "graft-robotics-workbench");
-    assert.equal(init.serverInfo.version, "0.6.4");
+    assert.equal(init.serverInfo.version, "0.6.5");
     proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} })}\n`);
 
     const enrollRes = await rpc("tools/call", {
