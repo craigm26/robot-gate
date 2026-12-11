@@ -406,8 +406,15 @@ def mint_autonomy_lease(
     private_key_path: Path | str | None = None,
     manifest_path: str = "ROBOT.md",
     envelope_path: str = "envelope.json",
+    extra_fields: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Mint and persist a `pqc-hybrid-v1` signed `.robot-gate/autonomy_lease.json`."""
+    """Mint and persist a `pqc-hybrid-v1` signed `.robot-gate/autonomy_lease.json`.
+
+    ``extra_fields`` adds optional members to the same `graft.autonomy_lease/0.1` body (for a
+    lease robot-gate issues on a signed RCAN AUTHORIZE: ``robotId``, ``frozenSkillHashes``,
+    ``authority``, ``principal``, ``heartbeatKey``). They are covered by the signature; the
+    core members below cannot be overridden by them.
+    """
     root = Path(workspace_root).resolve()
     key_pair = resolve_cell_signing_key(root, private_key_path=private_key_path)
     if key_pair is None:
@@ -447,6 +454,9 @@ def mint_autonomy_lease(
         "revokeReason": None,
         "safetyNotice": AUTONOMY_RUNNER_SAFETY_NOTICE,
     }
+    for k, v in (extra_fields or {}).items():
+        if k not in unsigned and k != "signature":
+            unsigned[k] = v
     signed = sign_autonomy_lease_doc(unsigned, signing_key, now_s=ts_now)
     _atomic_write_json(root / AUTONOMY_LEASE_REL, signed, mode=0o644)
     return signed
@@ -486,6 +496,34 @@ def revoke_autonomy_lease(
 
     _atomic_write_json(lease_path, next_doc, mode=0o644)
     return {"ok": True, "existed": True, "revoked": True, "lease": next_doc}
+
+
+def refresh_autonomy_lease_heartbeat(
+    workspace_root: Path | str,
+    *,
+    now_s: float | None = None,
+    private_key_path: Path | str | None = None,
+) -> bool:
+    """Re-sign the lease with ``lastHeartbeatAtUtc = now``. Returns False when it cannot."""
+    root = Path(workspace_root).resolve()
+    lease_path = root / AUTONOMY_LEASE_REL
+    existing = _safe_read_json(lease_path)
+    key_pair = resolve_cell_signing_key(root, private_key_path=private_key_path)
+    if existing is None or key_pair is None or existing.get("revoked") is True:
+        return False
+    ts_now = time.time() if now_s is None else float(now_s)
+    unsigned = {k: v for k, v in existing.items() if k != "signature"}
+    unsigned["lastHeartbeatAtUtc"] = _utc_iso(ts_now)
+    prev_kid = (existing.get("signature") or {}).get("kid") if isinstance(existing.get("signature"), dict) else None
+    signed = sign_autonomy_lease_doc(unsigned, key_pair[1], kid=prev_kid, now_s=ts_now)
+    _atomic_write_json(lease_path, signed, mode=0o644)
+    return True
+
+
+#: ``authFactor`` of a lease robot-gate issued on a signed RCAN AUTHORIZE (full auto). Only such a
+#: lease lets moves inside its frozen skills run without a per-move signature, and only the phone's
+#: signed heartbeat keeps it alive (the runner's own heartbeat action does not).
+FULL_AUTO_AUTH_FACTOR = "rcan_authorize"
 
 
 def verify_autonomy_lease(
@@ -1115,11 +1153,8 @@ class LocalAutonomyRunner:
 
     def _current_trust_level_name(self) -> str:
         rid = self._robot_id()
-        disk_raw = _safe_read_json(self.root / TRUST_LADDER_REL)
-        # If JS wrote `.robot-gate/trust_ladder.json` (top-level `level`, no `robots` map),
-        # honor it so Workbench JS 2FA L3 unlocks work seamlessly with Python :8785.
-        if isinstance(disk_raw, dict) and "level" in disk_raw and not isinstance(disk_raw.get("robots"), dict):
-            return _normalize_trust_name(disk_raw.get("level"))
+        # The gate's Trust Ladder is the one authoritative store (it adopts demotions written to
+        # disk and ignores raised tiers). A Workbench-written tier counts only in standalone mode.
         if self.trust_ladder is not None:
             return self.trust_ladder.get(rid).level.name
         disk_level = _read_disk_trust_level(self.root, robot_id=rid)
@@ -1503,6 +1538,7 @@ class LocalAutonomyRunner:
                 confirm_hardware_estop=bool(confirm_hardware_estop),
                 force_n=force_n,
                 port=port,
+                skill_hash=skill_hash,
             )
             allowed = http_code == 200 and body.get("decision") == "ALLOW" and bool(body.get("allowed"))
             return allowed, bool(body.get("executed_on_hardware")), body, str(body.get("reason") or "")
@@ -2261,6 +2297,11 @@ class LocalAutonomyRunner:
                 )
 
             lease_refreshed = False
+            current_doc = _safe_read_json(self.root / AUTONOMY_LEASE_REL) or {}
+            if refresh_lease and current_doc.get("authFactor") == FULL_AUTO_AUTH_FACTOR:
+                # Full auto: the phone is the dead-man. Only its signed heartbeat
+                # (POST /v1/autonomy/full-auto/heartbeat) refreshes this lease.
+                refresh_lease = False
             if refresh_lease:
                 lease_path = self.root / AUTONOMY_LEASE_REL
                 existing = _safe_read_json(lease_path)
@@ -2456,6 +2497,7 @@ __all__ = [
     "DEFAULT_HEARTBEAT_TIMEOUT_S",
     "DEFAULT_L3_LEASE_MIN",
     "DEFAULT_STAND_DRIFT_LIMIT_MM",
+    "FULL_AUTO_AUTH_FACTOR",
     "LocalAutonomyRunner",
     "MAX_GRASP_RETRIES",
     "MAX_L3_LEASE_MIN",
@@ -2465,6 +2507,7 @@ __all__ = [
     "check_compliant_load_guard",
     "check_stand_drift",
     "mint_autonomy_lease",
+    "refresh_autonomy_lease_heartbeat",
     "resolve_cell_public_keys",
     "resolve_cell_signing_key",
     "revoke_autonomy_lease",

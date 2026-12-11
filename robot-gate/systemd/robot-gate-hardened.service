@@ -1,0 +1,58 @@
+# robot-gate as its own system user (RG-5). A FILE to review and install by hand; robot-gate never
+# installs it. See docs/GATE_HOST_HARDENING.md for the one-time setup (user, group, file modes).
+#
+# Why: an agent that can run shell commands as the user that owns the cell signing key, the clear
+# token and the approver list can enroll its own approver and re-sign ROBOT.md. Running the gate as
+# a separate user, with those files readable only by it, is what stops that. Hooks cannot, because
+# not every agent host runs them and `python -c` bypasses them.
+#
+# Software boundary only (0 PL/SIL). It never replaces the hardwired ISO 13850 emergency stop.
+
+[Unit]
+Description=Graft Robotics robot-gate cell console (dedicated robot-gate user)
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=robot-gate
+Group=robot-gate
+# The serial adapter's group (often dialout). Only this service's user should be in it.
+SupplementaryGroups=dialout
+WorkingDirectory=/opt/robot-gate/cell
+# The per-boot clear token is written to $XDG_RUNTIME_DIR/graft-clear.token (0600, owned by
+# robot-gate). A person reads it at the console (sudo cat) and types it into the console page.
+Environment=XDG_RUNTIME_DIR=/run/robot-gate
+RuntimeDirectory=robot-gate
+RuntimeDirectoryMode=0700
+UMask=0077
+# Fails closed when any pre-flight check fails.
+ExecStartPre=/usr/bin/env robot-gate check --dir /opt/robot-gate/cell --sim-only
+# serve refuses to start while a key file is group- or world-readable. --tls makes a self-signed
+# certificate on first run and prints its fingerprint to this journal only.
+ExecStart=/usr/bin/env robot-gate serve --dir /opt/robot-gate/cell --host 0.0.0.0 --port 8785 --tls
+EnvironmentFile=-/etc/robot-gate/robot-gate.env
+Restart=on-failure
+RestartSec=3
+
+# Sandboxing. The cell directory is the only writable path besides the runtime directory.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/robot-gate/cell
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+# Serial adapters only; add the camera device if the cell uses one.
+DevicePolicy=closed
+DeviceAllow=char-ttyACM rw
+DeviceAllow=char-ttyUSB rw
+
+[Install]
+WantedBy=multi-user.target

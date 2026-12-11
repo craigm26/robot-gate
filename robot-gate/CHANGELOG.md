@@ -4,6 +4,62 @@
 
 ### Changed
 
+- **A signed RCAN AUTHORIZE now decides every real move, arming and live trust promotion.**
+  robot-gate checks it itself, inside `move_bob`, `command_gripper`, the intent plan executor
+  (when armed), `arm` and `trust_promote`; chat commands and the autonomy runner reach the bus only
+  through those. The AUTHORIZE (RCAN message type 45) must come from an approver pinned in the signed
+  ROBOT.md `safety.hitl_approvers`, name the gate's own pending item through `invoke_thought_id`
+  (plan hash, trust tier, ROBOT.md and envelope hashes, E-stop attestation id, all recomputed at the
+  moment of use), be at most 30 s old for a move, and is single use. Spent approvals are written to
+  the audit chain first and rebuilt from it on start. The servo bus write methods refuse unless an
+  accepted approval is being dispatched. `confirm_hardware_estop`, `hardware_estop_verified` and the
+  bench override booleans no longer grant live motion, arming or a live promotion; a promotion
+  without an AUTHORIZE is accepted only as a `sim_only` rehearsal, which is a dry verdict that never
+  changes the persisted tier and disarms armed motors. The bus guard also refuses a write while a
+  HOLD is latched or the motors are not armed, checking and writing under the runtime lock, so a
+  HOLD that lands during the servo preflight stops the write and uses up the approval.
+  Simulation is unchanged, and `/v1/hold` and `/v1/estop` need no approval. Every refusal body
+  carries `decision`, `allowed` and `code`. Needs `rcan>=3.11` (`rcan.hitl`). See
+  [docs/HITL_APPROVALS.md](../docs/HITL_APPROVALS.md). 0 PL/SIL; never replaces the hardwired
+  ISO 13850 E-stop.
+
+- **Full auto (L3) unlocks from the phone with a fresh Face ID AUTHORIZE.** The existing
+  `graft.autonomy_lease/0.1` is now issued only by `POST /v1/autonomy/full-auto/activate` with a
+  signed AUTHORIZE (tool `autonomy.lease`, scope `admin`, at most 30 s old, single use) for a lease
+  card the gate offers only once the Trust Ladder has earned it (L2 with 5 clean runs, frozen skills
+  on disk, armed, current E-stop attestation, a signed ROBOT.md and an envelope, no hold). Inside the lease, live `bob.move` and gripper
+  commands with a leased `skill_hash` run without a per-move signature only when the motion is one
+  step of that frozen skill, and within every signed bound; anything else is refused. Only a paired
+  phone's device bearer may request the lease, and the card shows the heartbeat key fingerprint. The phone is the dead-man: a signed `PENDANT_HEARTBEAT` (robot-md-pendant
+  shape plus `lease_id` and `seq`, proposed to RRF) at least every 30 s, made with a per-lease session
+  key bound into the unlock. A missed heartbeat ends it with HOLD_WATCHDOG and L0; any HOLD, fault,
+  expiry or restart ends it, and so does the bound E-stop attestation lapsing
+  (`L3_ESTOP_ATTESTATION_LAPSED`, at most 30 minutes after it was signed); re-entry needs a new
+  AUTHORIZE. Heartbeats follow the closed P8 profile: `seq` starts at 1, unknown members and a
+  non-string `fw_version` are refused. `GET /v1/autonomy/full-auto` gives
+  the state for every surface. Glasses and the Watch can show it and HOLD, never unlock.
+
+- **E-stop device ids are read from `safety.estop.devices[].id`** in the signed ROBOT.md (robot-md),
+  so RCAN's `hardware_safety.physical_estop` stays a boolean. The `autonomy.lease` scope (admin) now
+  comes from `rcan.hitl`; the gate no longer rewrites the PENDING_AUTH scope and refuses if an
+  older rcan disagrees. Approver enrollment accepts only the RCAN `key_storage` values
+  (`software`, `keychain-biometric-current-set`, `secure-enclave`, `tpm`, `hsm`, `hardware-token`,
+  `x-...`) and is tested against robot-md's shared enrollment vectors
+  (`tests/fixtures/robot_md/approver-enrollment-v0.1.json`).
+
+- **Pairing, device bearers, TLS and stops (RG-4, RG-5).** `robot-gate serve --tls` makes a
+  self-signed certificate on first run and prints its fingerprint on the console only. Console
+  pairing (`/v1/pair/begin`, loopback plus the clear token) shows a QR with a one-time code; the phone
+  completes it and gets its own scoped bearer (phone, glasses, watch and agent scopes; stored as
+  SHA-256; revocable). Approver enrollment pins the phone's key in `safety.hitl_approvers` only after
+  a person compares the fingerprint at the console, then re-signs ROBOT.md and drops to L0.
+  `/v1/hold` and `/v1/estop` need no bearer, skip the CSRF check, accept any body, are rate-limited
+  per source, and the first stop is always honoured. `serve` refuses to start while a key file is group- or world-readable. The live bridge and
+  `execute_verified_motion` forward an `authorization` field unchanged. The safety hook also guards
+  the cell signing key, approver key files, the TLS key, the bearer store and the clear token. See
+  [docs/GATE_HOST_HARDENING.md](../docs/GATE_HOST_HARDENING.md) and
+  `robot-gate/systemd/robot-gate-hardened.service` (a file to review; never installed by robot-gate).
+
 - **Plugin 0.6.5: `safety-gate.mjs` no longer approves unflagged Claude Code tool calls.**
   When nothing is flagged, the PreToolUse hook now prints nothing under Claude Code instead of
   `permissionDecision: "allow"`. Before, that allow skipped the user's permission rules, the
@@ -11,7 +67,37 @@
   deny and ask is unchanged, and so is the explicit allow under an active L3 lease. Other hosts
   still get `{ "decision": "allow" }`.
 
+- **`POST /v1/trust/record-run` is gate-internal.** External posts get 403
+  (`TRUST_RECORD_RUN_GATE_INTERNAL`). The gate records clean runs from its own receipts: one
+  allowed dry run at L0, and at L1 and above each live move or chain it dispatched under a signed
+  approval. The console button now explains this instead of posting.
+- **The signed E-stop attestation replaces the booleans in promotion and arm records.** Live
+  promotion and arm records carry `estop_basis: signed_estop_attestation` and the
+  `estop_attest_id`, and no longer claim `hardware_estop_verified` or `confirm_hardware_estop`.
+- **One authoritative Trust Ladder.** `.robot-gate/trust_ladder.json` is robot-gate's own store
+  (`schema: robot-gate.trust_ladder/1`, `authority: robot-gate`) with a top-level mirror of this
+  cell's record for the Workbench and hooks. A demotion written to the file by another process is
+  adopted; a raised tier is ignored and overwritten. The autonomy runner and the Workbench no longer
+  treat a Workbench-written tier as authoritative once robot-gate owns the cell.
+- Requires `bounded-embodiment>=0.2.0`.
+
 ### Added
+
+- **Bounded Embodiment `gate-decision-0.1` records.** Every decision on a live move, arming, a trust
+  promotion or an E-stop attestation, and every software hold, writes a `gate-decision-0.1` record
+  (principal = approver `principal_id`, authority = AUTHORIZE `message_id`, `model_id` and
+  `plan_hash` in `cmd`) to `.robot-gate/gate_decisions.jsonl`. A record with a null authority is
+  never `allow`. Served at `GET /v1/audit/gate-decisions` and included, with its chain check, in the
+  EV-03 export (`gate_decisions`).
+- **PENDING_AUTH from `POST /v1/plan/dry-run`.** An allowed dry run (intent plan, `bob.move` or
+  `gripper.command`) becomes the cell's one pending item: an RCAN PENDING_AUTH (type 10,
+  `requires_auth_from_role: 3`) signed by the cell key, plus `canonical_plan_bytes`, the exact bytes
+  `plan_hash` covers. A newer proposal replaces the older one. New routes: `GET /v1/pending`,
+  `POST /v1/pending/reject`, `POST /v1/trust/request-promotion`, `POST /v1/hitl/estop-attest/request`
+  and `POST /v1/hitl/estop-attest` (a signed human statement about the hardwired E-stop, not machine
+  verification). `POST /v1/plan/execute` accepts `{plan_hash, authorization}`. After 3 DENYs in a row
+  one proposer's proposals pause for 60 s.
+- Test-wide guard (`tests/conftest.py`): no test can open a `/dev/tty*` or `/dev/serial*` device.
 
 - **World-Model Sweep -> glTF scene for Blender (`scripts/world-model-blender.mjs`, schema `graft.world_model_blender/0.1`):**
   Writes `.robot-gate/world_model_sweep/scene.gltf` from the same resolvers as the MuJoCo bridge

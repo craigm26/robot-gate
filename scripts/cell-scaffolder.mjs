@@ -14,7 +14,7 @@ import path from "node:path";
 import {
   ALLOWED_TOOLS, SAFETY_NOTICE, TRUST_ORDER,
   canonicalizeJcs, computeAnalyticalJoints, deriveKidFromPublicKey, evaluateSweptPlan,
-  generateCellKeypair, getPreset, getTrustTier, isValidBox, normalizePresetId,
+  generateCellKeypair, getPreset, getTrustTier, isValidBox, normalizePresetId, normalizeTrustLevel,
   sha256Hex, signCanonicalObject, signRecord, verifyCanonicalObject, verifyRecord,
 } from "./geometry-kernel.mjs";
 import { PROFILE_ED25519, PROFILE_HYBRID, describeProfile, generateHybridKeypair, tryLoadPublicKey } from "./pqsig.mjs";
@@ -1575,8 +1575,10 @@ export function updateBoundsAndResign({ workspaceDir, workspace, keepOuts, limit
   let demotedToL0 = false;
   if (diff.widened) {
     demotedToL0 = true;
-    trustLadder = appendTrustLadderTransition(trustLadder, "L0_OBSERVE", "bounds_widened_auto_demote", { resetCleanRuns: true, leaseExpiresAt: null });
-    writeJsonAtomic(trustLadderPath, trustLadder, 0o644);
+    trustLadder = isGateTrustFile(trustLadder)
+      ? demoteGateTrustFile(trustLadderPath, trustLadder, "L0_OBSERVE", "bounds_widened_auto_demote")
+      : appendTrustLadderTransition(trustLadder, "L0_OBSERVE", "bounds_widened_auto_demote", { resetCleanRuns: true, leaseExpiresAt: null });
+    if (!isGateTrustFile(trustLadder)) writeJsonAtomic(trustLadderPath, trustLadder, 0o644);
   }
 
   const surgicalBody = patchExistingRobotMdBounds(existingRobotMd, normalizedWs);
@@ -1620,11 +1622,96 @@ export function updateBoundsAndResign({ workspaceDir, workspace, keepOuts, limit
   };
 }
 
+/* Gate-authoritative trust file (robot-gate.trust_ladder/1)
+ *
+ * Once robot-gate has served a cell, `.robot-gate/trust_ladder.json` is the gate's own Trust
+ * Ladder and the one authoritative store. The Workbench reads it (top-level mirror `level`,
+ * `levelNumber`, `cleanRuns`), may write a demotion into it in the gate's own format (demotion
+ * is always allowed), and never raises a tier in it: promotion goes through robot-gate with a
+ * signed approval. robot-gate adopts only lower tiers from disk.
+ */
+export const GATE_TRUST_AUTHORITY = "robot-gate";
+
+export function isGateTrustFile(ladder) {
+  return Boolean(
+    ladder && typeof ladder === "object" &&
+      (ladder.authority === GATE_TRUST_AUTHORITY || (ladder.robots && typeof ladder.robots === "object" && !Array.isArray(ladder.robots))),
+  );
+}
+
+export function isGateTrustAuthoritative(workspaceDir) {
+  return isGateTrustFile(safeReadJson(path.join(path.resolve(workspaceDir), ".robot-gate", "trust_ladder.json")));
+}
+
+function gateTrustRobotId(ladder) {
+  if (typeof ladder.robot_id === "string" && ladder.robot_id) return ladder.robot_id;
+  const ids = Object.keys(ladder.robots || {});
+  return ids.length ? ids[0] : null;
+}
+
+function gateTrustLevelNumber(ladder) {
+  const rid = gateTrustRobotId(ladder);
+  const rec = rid ? ladder.robots?.[rid] : null;
+  const fromRobot = rec ? normalizeTrustLevel(rec.level) : null;
+  const fromMirror = normalizeTrustLevel(ladder.level);
+  const nums = [fromRobot, fromMirror].filter(Boolean).map((l) => TRUST_ORDER.indexOf(l));
+  return nums.length ? Math.min(...nums) : 0;
+}
+
+/** Write a demotion into the gate's trust file in the gate's own format. Never raises a tier. */
+function demoteGateTrustFile(trustLadderPath, ladder, level, reason) {
+  const target = normalizeTrustLevel(level) || "L0_OBSERVE";
+  const targetNum = TRUST_ORDER.indexOf(target);
+  const curNum = gateTrustLevelNumber(ladder);
+  if (targetNum >= curNum) {
+    return { ...ladder, refused: targetNum > curNum, code: targetNum > curNum ? "TRUST_GATE_AUTHORITATIVE" : undefined };
+  }
+  const next = structuredClone(ladder);
+  const rid = gateTrustRobotId(next);
+  const ts = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+  if (rid) {
+    next.robots = next.robots || {};
+    const rec = next.robots[rid] || { robot_id: rid, demotions: 0 };
+    rec.level = targetNum;
+    rec.clean_runs_at_level = 0;
+    rec.demotions = Number(rec.demotions || 0) + 1;
+    rec.last_event = `demoted:${TRUST_ORDER[curNum]}->${target} (${reason})`;
+    rec.updated_at = Date.now() / 1000;
+    next.robots[rid] = rec;
+    const entry = {
+      ts,
+      robot_id: rid,
+      event: "trust.auto_demote",
+      details: { from: TRUST_ORDER[curNum], to: target, reason, source: "graft-workbench" },
+      prev_sha256: next.head_sha256 || ZERO_HASH,
+    };
+    const sha = sha256Hex(canonicalizeJcs(entry));
+    next.history = [...(Array.isArray(next.history) ? next.history : []), { ...entry, sha256: sha }].slice(-100);
+    next.head_sha256 = sha;
+  }
+  next.level = target;
+  next.levelNumber = targetNum;
+  next.cleanRuns = 0;
+  next.leaseExpiresAt = null;
+  next.updatedAt = ts;
+  writeJsonAtomic(trustLadderPath, next, 0o644);
+  return next;
+}
+
 /* On-Disk Trust Tier & Receipt Helpers */
 export function setTrustTierOnDisk({ workspaceDir, level, reason = "operator_change", leaseExpiresAt = null, cleanRuns = undefined }) {
   const absDir = path.resolve(workspaceDir);
   const trustLadderPath = path.join(absDir, ".robot-gate", "trust_ladder.json");
-  const existing = safeReadJson(trustLadderPath) || buildTrustLadderInit("recovered_init");
+  const onDisk = safeReadJson(trustLadderPath);
+  if (isGateTrustFile(onDisk)) {
+    const prevLevel = TRUST_ORDER[gateTrustLevelNumber(onDisk)];
+    const res = demoteGateTrustFile(trustLadderPath, onDisk, level, reason);
+    if (!res.refused && res.level !== prevLevel) {
+      appendAuditEntry(absDir, "TRUST_TIER_CHANGED", { from: prevLevel, to: res.level, reason, authority: GATE_TRUST_AUTHORITY }, "graft-workbench");
+    }
+    return res;
+  }
+  const existing = onDisk || buildTrustLadderInit("recovered_init");
   const prevLevel = existing.level;
   const updated = appendTrustLadderTransition(existing, level, reason, { leaseExpiresAt, cleanRuns });
   writeJsonAtomic(trustLadderPath, updated, 0o644);
@@ -1638,6 +1725,8 @@ export function incrementCleanRunsOnDisk(workspaceDir) {
   const trustLadderPath = path.join(path.resolve(workspaceDir), ".robot-gate", "trust_ladder.json");
   const existing = safeReadJson(trustLadderPath);
   if (!existing) return null;
+  // robot-gate records clean runs itself from its own receipts; never add one to its file.
+  if (isGateTrustFile(existing)) return existing;
   existing.cleanRuns = (existing.cleanRuns || 0) + 1;
   existing.updatedAt = new Date().toISOString();
   writeJsonAtomic(trustLadderPath, existing, 0o644);
@@ -1914,6 +2003,8 @@ export function loadCellState(workspaceDir, fallbackDataDir) {
     leaseExpiresAt: diskTrust?.leaseExpiresAt ?? null,
     cleanRuns: diskTrust?.cleanRuns ?? pyRobotTrust?.clean_runs_at_level ?? 0,
   });
+  // Which store this tier came from: robot-gate's own ladder (authoritative) or a Workbench-only cell.
+  trust.authority = isGateTrustFile(diskTrust) ? GATE_TRUST_AUTHORITY : "workbench-local";
 
   const diskReceipt = safeReadJson(receiptPath);
   const receipts = Array.isArray(runtime.receipts) ? [...runtime.receipts] : [];

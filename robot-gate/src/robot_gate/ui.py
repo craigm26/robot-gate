@@ -1069,7 +1069,7 @@ MISSION_CONTROL_HTML = r"""<!DOCTYPE html>
             <span>Physical 12V Kill Switch / ISO 13850 E-Stop Verified</span>
           </label>
           <input id="frozenSkillHashInput" type="text" value="" aria-label="Frozen YAML skill hash for L3" placeholder="L3 frozen skill hash (optional)" style="width:190px"/>
-          <button onclick="recordCleanRun()">Log Clean Run</button>
+          <button onclick="recordCleanRun()" title="The gate records clean runs itself from its own dry-run and execute receipts">How Runs Are Recorded</button>
           <button class="primary" id="promoteBtn" onclick="promoteTrust()">Promote +1</button>
           <button onclick="promoteBobToLevel(1)">Bench Promote L1 (30%)</button>
           <button class="danger" onclick="demoteBobToL0()">Demote to L0</button>
@@ -1102,6 +1102,35 @@ MISSION_CONTROL_HTML = r"""<!DOCTYPE html>
             <div class="muted" style="font-size:12px">No frozen YAML skills in workspace <code>skills/</code> yet.</div>
           </div>
         </div>
+      </div>
+    </section>
+
+    <!-- Pair a phone, enroll an approver (RG-5), and full-auto state. Console only. -->
+    <section class="card" id="pairingCard" aria-label="Pair a phone and enroll an approver">
+      <div class="card-head">
+        <div class="title-with-help">
+          <h2>Pair a Phone &amp; Enroll an Approver</h2>
+        </div>
+        <div class="actions">
+          <button type="button" class="primary" id="pairBeginBtn" onclick="pairBegin()">Show Pairing QR</button>
+          <button type="button" id="tlsFpBtn" onclick="showTlsFingerprint()">Show TLS Fingerprint</button>
+        </div>
+      </div>
+      <div class="dryrun-grid">
+        <div>
+          <div class="subhead-row"><span>PAIRING QR (120 s, ONE USE · CLEAR TOKEN REQUIRED)</span></div>
+          <div id="pairQrBox" class="invoke-out">Enter the clear token to show a pairing QR. Scan it with the HearAura cockpit on the phone that will approve moves.</div>
+        </div>
+        <div>
+          <div class="subhead-row"><span>FINGERPRINTS TO COMPARE</span></div>
+          <div id="enrollList" class="skill-list"><div class="muted" style="font-size:12px">No phone is waiting.</div></div>
+        </div>
+      </div>
+      <div class="subhead-row" style="margin-top:10px"><span>FULL AUTO (L3 LEASE · 0 PL/SIL · NOT AN E-STOP)</span><span id="fullAutoPill" class="badge PENDING">OFF</span></div>
+      <div id="fullAutoOut" class="invoke-out">Full auto is off.</div>
+      <div class="actions" style="margin-top:6px">
+        <button type="button" class="danger" id="fullAutoHoldBtn" onclick="fullAutoHold()">HOLD (ends full auto)</button>
+        <button type="button" id="fullAutoEndBtn" onclick="fullAutoEnd()">Turn Off Full Auto</button>
       </div>
     </section>
 
@@ -4305,8 +4334,9 @@ async function toggleSoftwareHold() {
 }
 
 async function recordCleanRun() {
-  const r = await api('/v1/trust/record-run', { method: 'POST', body: JSON.stringify({ skill_name: 'console_verified_dry_run' }) });
-  if (r.ok) toast(`Logged clean run (${r.data.clean_runs_at_level}/${r.data.runs_needed} at ${r.data.level})`);
+  // Clean runs are gate-internal: an allowed dry run at L0, and a live move the gate dispatched
+  // under a signed approval at L1+. Nobody can log one by hand (POST /v1/trust/record-run is 403).
+  toast('robot-gate records clean runs itself: one allowed dry run at L0, then live moves it ran under a signed approval.', 6000);
   await refreshAll();
 }
 
@@ -4455,6 +4485,104 @@ async function tamperDryRun() {
   const r = await api('/v1/audit/tamper-dry-run', { method: 'POST' });
   toast(`Dry-run 1-byte tamper detected: valid=${r.data.valid} (${r.data.error})`, 5200);
 }
+
+// --- Pairing, approver enrollment and full auto (console only) -------------
+function escapeText(v) {
+  return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function pairBegin() {
+  const token = getSessionClearToken(false);
+  if (!token) { toast('Pairing needs the clear token typed here at the console.', 4200); return; }
+  const r = await api('/v1/pair/begin', { method: 'POST', headers: { 'X-Graft-Clear-Token': token }, body: '{}' });
+  const box = document.getElementById('pairQrBox');
+  if (!r.ok) {
+    if (r.status === 401) { try { sessionStorage.removeItem('graft_clear_token'); } catch (_) {} }
+    box.textContent = 'Pairing refused (' + r.status + '): ' + (r.data.detail || r.data.reason || '');
+    return;
+  }
+  const d = r.data;
+  const img = d.qr_svg_data_uri ? '<img alt="Pairing QR" style="width:220px;height:220px;background:#fff" src="' + escapeText(d.qr_svg_data_uri) + '">' : '';
+  box.innerHTML = img +
+    '<div style="margin-top:6px;font-size:12px">Gate: ' + escapeText(d.qr.gate_url) +
+    '<br>TLS pin: ' + escapeText(d.qr.tls_sha256 || 'none (loopback only)') +
+    '<br>Auth QR session: ' + escapeText(d.qr.auth_qr_session_id) +
+    '<br>Expires in 120 s. One use.' +
+    (d.warning ? '<br><b>' + escapeText(d.warning) + '</b>' : '') + '</div>';
+}
+
+async function showTlsFingerprint() {
+  const token = getSessionClearToken(false);
+  if (!token) return;
+  const r = await api('/v1/console/tls', { headers: { 'X-Graft-Clear-Token': token } });
+  toast(r.ok ? (r.data.tls ? 'TLS SHA-256: ' + r.data.display : 'This gate is not serving TLS (serve --tls).') : 'Refused (' + r.status + ')', 9000);
+}
+
+async function refreshEnrollments() {
+  const r = await api('/v1/pair/enrollments');
+  const list = document.getElementById('enrollList');
+  if (!list || !r.ok) return;
+  const rows = r.data.enrollments || [];
+  if (!rows.length) { list.innerHTML = '<div class="muted" style="font-size:12px">No phone is waiting.</div>'; return; }
+  list.innerHTML = rows.map(e =>
+    '<div style="margin-bottom:8px"><b>' + escapeText(e.device_label || e.principal_id) + '</b> (' + escapeText(e.key_storage) + ')' +
+    '<div style="font-family:monospace;font-size:14px;letter-spacing:1px">' + escapeText(e.fingerprint_display) + '</div>' +
+    '<button type="button" class="primary" data-pid="' + escapeText(e.pairing_id) + '" data-fp="' + escapeText(e.fingerprint) + '" onclick="enrollConfirm(this)">Fingerprints match: enroll</button></div>'
+  ).join('');
+}
+
+async function enrollConfirm(btn) {
+  const pid = btn.getAttribute('data-pid');
+  const fp = btn.getAttribute('data-fp');
+  const ok = window.confirm('Compare every group of the fingerprint on the phone with the one on this screen.\n\nThey match exactly?');
+  if (!ok) { toast('Enrollment cancelled. Nothing was written.', 4000); return; }
+  const token = getSessionClearToken(false);
+  if (!token) return;
+  const opEl = document.getElementById('operatorInput');
+  const operator = opEl ? (opEl.value || '').trim() : '';
+  const r = await api('/v1/approvers/enroll', {
+    method: 'POST',
+    headers: { 'X-Graft-Clear-Token': token },
+    body: JSON.stringify({ pairing_id: pid, fingerprint: fp, tier: 'commission', operator: operator || 'console' }),
+  });
+  toast(r.ok ? 'Approver enrolled. ROBOT.md re-signed; the cell is at L0.' : 'Enrollment refused: ' + (r.data.reason || r.data.detail || r.status), 6000);
+  refreshEnrollments();
+}
+
+async function refreshFullAuto() {
+  const r = await api('/v1/autonomy/full-auto');
+  if (!r.ok) return;
+  const d = r.data;
+  const pill = document.getElementById('fullAutoPill');
+  const out = document.getElementById('fullAutoOut');
+  if (!pill || !out) return;
+  pill.textContent = d.full_auto_on ? 'FULL AUTO ON' : 'OFF';
+  pill.className = 'badge ' + (d.full_auto_on ? 'DENY' : 'PENDING');
+  if (d.full_auto_on) {
+    out.textContent = d.display_line + '\nTime left: ' + Math.round(d.time_left_s / 60) + ' min · phone heartbeat ' +
+      d.heartbeat_age_s + ' s ago (limit ' + d.heartbeat_timeout_s + ' s) · approver ' + d.principal_id;
+  } else {
+    const why = (d.offer_blockers || []).join('; ');
+    out.textContent = 'Full auto is off.' + (d.last_end ? ' Last end: ' + d.last_end.code + ' (' + d.last_end.reason + ').' : '') +
+      (d.offered ? ' Offered: the approver can turn it on from the phone with Face ID.' : (why ? ' Not offered: ' + why + '.' : ''));
+  }
+}
+
+async function fullAutoHold() {
+  const r = await api('/v1/hold', { method: 'POST', body: JSON.stringify({ reason: 'console_full_auto_hold' }) });
+  toast(r.ok ? 'Software HOLD latched. Full auto ended. Use the red E-stop for emergencies.' : 'HOLD FAILED: use the red E-stop.', 6000);
+  refreshFullAuto();
+}
+
+async function fullAutoEnd() {
+  const r = await api('/v1/autonomy/full-auto/end', { method: 'POST', body: JSON.stringify({ reason: 'console_turned_off' }) });
+  toast(r.ok ? 'Full auto turned off.' : 'Refused (' + r.status + ')', 4000);
+  refreshFullAuto();
+}
+
+setInterval(() => { if (!document.hidden) { refreshFullAuto(); refreshEnrollments(); } }, 2000);
+refreshFullAuto();
+refreshEnrollments();
 
 initTheme();
 refreshAll().then(() => {

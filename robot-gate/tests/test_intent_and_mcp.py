@@ -75,7 +75,10 @@ def test_swept_path_collision_blocked_even_when_endpoints_are_safe(tmp_path: Pat
 def test_postcondition_retry_and_recovery_then_skill_freeze(tmp_path: Path) -> None:
     cfg = _make_fairino_workspace(tmp_path)
     rt = RobotGateRuntime(tmp_path, cfg)
-    assert rt.arm()[0] is True
+    # Arming needs a signed AUTHORIZE (covered in test_hitl_authorize.py); the retry and recovery
+    # logic under test runs the same way in simulation.
+    armed, arm_msg = rt.arm()
+    assert armed is False and "HITL_AUTHORIZATION_REQUIRED" in arm_msg
 
     plan = IntentPlan(
         goal="Pick aluminum blank and seat in vise",

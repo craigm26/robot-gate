@@ -76,6 +76,7 @@ import {
   computeBoundsDiff,
   getDefaultStateDir,
   incrementCleanRunsOnDisk,
+  isGateTrustAuthoritative,
   loadCellState,
   normalizeOptInConfig,
   patchRuntimeState,
@@ -3068,7 +3069,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "execute_verified_motion",
-    description: "Execute an ALLOW-verified proposal by exact planHash. Fails closed unless humanConfirmed=true, estopVerified=true, softwareHold is clear, trust >= L1_ATOMIC, and live bridge motors are armed.",
+    description: "Execute an ALLOW-verified proposal by exact planHash. Fails closed unless humanConfirmed=true, estopVerified=true, softwareHold is clear, trust >= L1_ATOMIC, and live bridge motors are armed. On a robot-gate cell a live move also needs `authorization`: the signed RCAN AUTHORIZE a pinned approver made on their phone for this move's pending item. This tool only forwards it; it never creates or changes one.",
     inputSchema: {
       type: "object",
       required: ["planHash", "humanConfirmed", "estopVerified"],
@@ -3076,6 +3077,10 @@ const TOOL_DEFINITIONS = [
         planHash: { type: "string", description: "Exact SHA-256 planHash from propose_motion." },
         humanConfirmed: { type: "boolean", description: "Explicit human operator confirmation." },
         estopVerified: { type: "boolean", description: "Hardwired ISO 13850 E-stop confirmed within reach." },
+        authorization: {
+          type: "object",
+          description: "Signed RCAN AUTHORIZE (message type 45) from the approver's phone, forwarded to robot-gate unchanged. robot-gate verifies it; the Workbench never makes one.",
+        },
         workspaceDir: WS_PROP,
       },
       additionalProperties: true,
@@ -4533,8 +4538,10 @@ function extractBridgeError(res, fallback) {
 const isBridgeMotionRejected = (res) =>
   !res || !res.ok || res.data?.ok === false || res.data?.allowed === false || res.data?.decision === "DENY";
 
-async function dispatchSegmentsViaBobMove(bridge, segs, state, proposal, resolveStepGripperPct) {
+async function dispatchSegmentsViaBobMove(bridge, segs, state, proposal, resolveStepGripperPct, authorization = null) {
   let res = null;
+  // An AUTHORIZE is single use and names one move, so it rides on the first segment only.
+  let pendingAuthorization = authorization && typeof authorization === "object" ? authorization : null;
   for (const seg of segs) {
     const speedPct = clampPct(((seg?.velocity_mps ?? 0.15) / Math.max(0.01, state.limits.maxVelocityMps)) * 100, 30);
     const segJoints = seg?.joints_deg || (segs.length === 1 && proposal.motionKind === "joints" ? proposal.targetJointsDeg : undefined);
@@ -4545,7 +4552,9 @@ async function dispatchSegmentsViaBobMove(bridge, segs, state, proposal, resolve
       force_n: seg?.force_n ?? 5.0,
       live_hardware: true,
       confirm_hardware_estop: true,
+      ...(pendingAuthorization ? { authorization: pendingAuthorization } : {}),
     });
+    pendingAuthorization = null;
     if (isBridgeMotionRejected(res)) break;
   }
   return res;
@@ -4558,6 +4567,8 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
   const holdMs = Number(args?.hold_ms || 0);
   const humanConfirmed = Boolean(args?.humanConfirmed ?? args?.human_confirmed ?? (allowUiDryRun && holdMs >= 500));
   const estopVerified = Boolean(args?.estopVerified ?? args?.estop_verified ?? (allowUiDryRun && (dryRunRequested || state.estop.hardwareStatus === "VERIFIED_OPERATOR")));
+  // Forwarded unchanged to robot-gate, which verifies it. Never built or edited here.
+  const forwardedAuthorization = args?.authorization && typeof args.authorization === "object" && !Array.isArray(args.authorization) ? args.authorization : null;
 
   const proposal = state.lastProposal;
   if (!planHash || !proposal || proposal.planHash !== planHash) {
@@ -4704,6 +4715,7 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
       human_confirmed: true,
       confirm_hardware_estop: true,
       live_hardware: true,
+      ...(forwardedAuthorization ? { authorization: forwardedAuthorization } : {}),
     };
     const segs = recheck.segments.length > 0 ? recheck.segments : [{ to_m: nextTcp, velocity_mps: 0.15, force_n: 5.0 }];
     const resolveStepGripperPct = (seg) => {
@@ -4715,11 +4727,11 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
 
     let res;
     if (state.preset === "so-arm101") {
-      res = await dispatchSegmentsViaBobMove(bridge, segs, state, proposal, resolveStepGripperPct);
+      res = await dispatchSegmentsViaBobMove(bridge, segs, state, proposal, resolveStepGripperPct, forwardedAuthorization);
     } else {
       res = await bridge.executePlan(planPayload);
       if (!res.ok && (res.status === 404 || res.status === 422)) {
-        res = await dispatchSegmentsViaBobMove(bridge, segs, state, proposal, resolveStepGripperPct);
+        res = await dispatchSegmentsViaBobMove(bridge, segs, state, proposal, resolveStepGripperPct, forwardedAuthorization);
       }
     }
 
@@ -5747,6 +5759,23 @@ async function handleToolCall(name, rawArgs) {
         }
       }
 
+      // robot-gate's Trust Ladder is the one authoritative store once the gate has served this
+      // cell: the Workbench reads it and never raises a tier on its own. A promotion goes to
+      // robot-gate, which needs a signed approval from a pinned approver (Face ID on the phone).
+      const gateTrust = Boolean(stateBefore.initialized && isGateTrustAuthoritative(effectiveDir));
+      if (gateTrust && targetLevel === "L3_FROZEN") {
+        return denyTrust(
+          "DENY (TRUST_GATE_AUTHORITATIVE): robot-gate owns this cell's Trust Ladder and does not offer L3 through approvals. The cell stays at L2 or below (0 PL/SIL).",
+          "TRUST_GATE_AUTHORITATIVE",
+        );
+      }
+      if (gateTrust && isPromotion && !isBridgeBoundToWorkspace(effectiveDir, stateBefore)) {
+        return denyTrust(
+          "DENY (TRUST_GATE_AUTHORITATIVE): robot-gate owns this cell's Trust Ladder. Promote through robot-gate (POST /v1/trust/request-promotion, then a pinned approver signs the AUTHORIZE on their phone); the Workbench only reads the tier.",
+          "TRUST_GATE_AUTHORITATIVE",
+        );
+      }
+
       let twoFaVerification = null;
       if (targetLevel === "L3_FROZEN") {
         if (stateBefore.estop.softwareHold) return denyTrust("DENY (SOFTWARE_ESTOP_LATCHED): Cannot unlock Tier 3 while software HOLD is active.", "SOFTWARE_ESTOP_LATCHED");
@@ -6355,6 +6384,12 @@ async function handleToolCall(name, rawArgs) {
           }
         }
 
+        if (canAutoPromote && !boundToBridge && stateBefore.initialized && isGateTrustAuthoritative(effectiveDir)) {
+          return denyArm(
+            "DENY (TRUST_GATE_AUTHORITATIVE): robot-gate owns this cell's Trust Ladder. Arm and promote through robot-gate with a signed approval; the Workbench only reads the tier.",
+            { needsPromotion: true, code: "TRUST_GATE_AUTHORITATIVE" },
+          );
+        }
         if (canAutoPromote) {
           const leaseMinutes = Number(args.leaseMinutes ?? 30);
           const leaseExpiresAt = new Date(Date.now() + Math.max(1, Math.min(240, leaseMinutes)) * 60_000).toISOString();

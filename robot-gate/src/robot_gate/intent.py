@@ -90,13 +90,19 @@ class IntentPlan:
     goal: str
     steps: list[PlanStep]
 
-    def plan_hash(self) -> str:
-        payload = {
+    def canonical_payload(self) -> dict[str, Any]:
+        return {
             "goal": self.goal,
             "steps": [asdict(s) for s in self.steps],
         }
-        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        return hashlib.sha256(raw).hexdigest()
+
+    def canonical_bytes(self) -> bytes:
+        """The exact bytes `plan_hash` is taken over. Clients hash these bytes and draw the
+        approval card from them; they never re-serialize the plan."""
+        return json.dumps(self.canonical_payload(), sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    def plan_hash(self) -> str:
+        return hashlib.sha256(self.canonical_bytes()).hexdigest()
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> IntentPlan:
@@ -158,9 +164,13 @@ class PlanExecutionResult:
     step_records: list[StepExecutionRecord] = field(default_factory=list)
     error: str | None = None
     recovery_hint: str = ""
+    code: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "decision": "ALLOW" if self.succeeded else "DENY",
+            "allowed": self.succeeded,
+            "code": self.code,
             "succeeded": self.succeeded,
             "plan_hash": self.plan_hash,
             "goal": self.goal,
@@ -414,8 +424,14 @@ def execute_verified_plan(
     *,
     dry_run: DryRunResult,
     sensor_observer: SensorObserver | None = None,
+    authorization: Any = None,
 ) -> PlanExecutionResult:
-    """Execute a dry-run-approved plan step-by-step with postcondition checks & retries."""
+    """Execute a dry-run-approved plan step-by-step with postcondition checks & retries.
+
+    While the runtime is armed (live), the plan runs only with `authorization`: a signed RCAN
+    AUTHORIZE for the pending `intent.plan` item of exactly this plan. In simulation nothing
+    changes.
+    """
     p_hash = plan.plan_hash()
     audit_path = runtime.root / runtime.config.audit_path
 
@@ -436,6 +452,34 @@ def execute_verified_plan(
             error=err,
             recovery_hint="Run robot_dry_run_plan on the current plan and resolve any collisions first.",
         )
+
+    approval = None
+    if runtime.mode == "armed":
+        from .hitl import PLAN_KIND_INTENT, HitlDenied
+
+        try:
+            approval = runtime.hitl.check_plan(
+                authorization, plan_kind=PLAN_KIND_INTENT, plan_bytes=plan.canonical_bytes()
+            )
+            runtime.hitl.spend(approval)
+        except HitlDenied as exc:
+            err = f"{exc.code}: {exc.reason}"
+            append_audit_record(
+                audit_path,
+                event="intent.execute",
+                decision="DENY",
+                details={"goal": plan.goal, "plan_hash": p_hash[:16], "reason": err, "code": exc.code},
+            )
+            return PlanExecutionResult(
+                succeeded=False,
+                plan_hash=p_hash,
+                goal=plan.goal,
+                completed_steps=0,
+                total_steps=len(plan.steps),
+                error=err,
+                recovery_hint="Live plans need a signed AUTHORIZE for the pending item from POST /v1/plan/dry-run.",
+                code=exc.code,
+            )
 
     observer = sensor_observer or _default_sim_observer
     records: list[StepExecutionRecord] = []
@@ -506,12 +550,23 @@ def execute_verified_plan(
             )
         completed += 1
 
-    append_audit_record(
+    done = append_audit_record(
         audit_path,
         event="intent.complete",
         decision="ALLOW",
         details={"goal": plan.goal, "plan_hash": p_hash[:16], "steps": completed},
     )
+    if approval is not None and hasattr(runtime, "record_gate_run"):
+        # A live chain the gate dispatched under a signed approval is a gate execute receipt.
+        runtime.record_gate_run(
+            "execute_receipt",
+            {
+                "audit_hash": done["hash"],
+                "plan_kind": PLAN_KIND_INTENT,
+                "plan_hash": p_hash,
+                "authority": approval.message_id,
+            },
+        )
     return PlanExecutionResult(
         succeeded=True,
         plan_hash=p_hash,

@@ -5,6 +5,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from robot_gate.bounded_bridge import sha256_canonical
+from hitl_support import Cockpit, Phone, enroll, record_gate_run
 from robot_gate.gate import GateConfig
 from robot_gate.manifest import (
     generate_ed25519_keypair,
@@ -16,6 +17,11 @@ from robot_gate.semantic_guard import SemanticActionProposal
 from robot_gate.server import BOB_STS3215_JOINTS, create_app
 from robot_gate.telemetry import HardwareSnapshot, StaticBaselineProvider
 
+
+
+# Live moves, arming and promotions need a signed RCAN AUTHORIZE; this throwaway approver is pinned
+# in the test workspaces and the Cockpit helper drives the approval flows for it.
+TEST_PHONE = Phone("test-approver-phone")
 
 def _mock_healthy_servos(*, port=None, min_voltage_v=10.5, max_temp_c=65.0):
     servos = [
@@ -60,6 +66,7 @@ def _make_workspace(root: Path) -> GateConfig:
     priv = root / cfg.private_key_path  # type: ignore[operator]
     pub = root / cfg.public_key_path  # type: ignore[operator]
     generate_ed25519_keypair(priv, pub)
+    enroll(m_path, [TEST_PHONE])
     sign_manifest(m_path, priv, cfg.signing_kid)
     cfg.save(root / "gate.yaml")
     emb = load_manifest(m_path).get_embodiment(cfg.embodiment)
@@ -79,6 +86,7 @@ def test_console_state_and_html_ui(tmp_path: Path) -> None:
     cfg = _make_workspace(tmp_path)
     app = create_app(tmp_path, cfg)
     client = TestClient(app)
+    ck = Cockpit(client, TEST_PHONE)
 
     # 1. Unified console state snapshot
     resp = client.get("/v1/console/state")
@@ -160,32 +168,33 @@ def test_console_state_and_html_ui(tmp_path: Path) -> None:
 def test_trust_ladder_promote_and_demote_with_audit_chain(tmp_path: Path) -> None:
     cfg = _make_workspace(tmp_path)
     client = TestClient(create_app(tmp_path, cfg))
+    ck = Cockpit(client, TEST_PHONE)
 
-    # Promote without physical ISO 13850 E-stop verification -> refused (412)
+    # A sim_only rehearsal without the E-stop boolean -> refused (412)
     r_no_estop = client.post(
-        "/v1/trust/promote",
-        json={"operator": "craig", "hardware_estop_verified": False},
+        "/v1/trust/promote", json={"operator": "craig", "hardware_estop_verified": False, "sim_only": True}
     )
     assert r_no_estop.status_code == 412
     assert "HARDWARE_ESTOP_UNVERIFIED" in r_no_estop.json()["detail"]
 
-    # Promote with E-stop verified but 0 clean runs -> refused (412)
-    r_no_runs = client.post(
-        "/v1/trust/promote",
-        json={"operator": "craig", "hardware_estop_verified": True},
-    )
+    # 0 clean runs -> refused (412) even with a signed AUTHORIZE
+    r_no_runs = ck.promote(**{"operator": "craig", "check_servo_health": False})
     assert r_no_runs.status_code == 412
     assert "EVIDENCE_INCOMPLETE" in r_no_runs.json()["detail"]
 
-    # Record 1 verified clean run at L0 -> now promotion to L1 succeeds
-    run_res = client.post("/v1/trust/record-run", json={"skill_name": "shadow_mesh_scan"})
-    assert run_res.status_code == 200
-    assert run_res.json()["ready_for_promotion"] is True
+    # Record 1 verified clean run at L0
+    # External posts are refused: the gate records clean runs itself from its own receipts.
+    assert client.post("/v1/trust/record-run", json={"skill_name": "shadow_mesh_scan"}).status_code == 403
+    assert record_gate_run(client)["ready_for_promotion"] is True
 
-    prom = client.post(
-        "/v1/trust/promote",
-        json={"operator": "craig", "hardware_estop_verified": True},
+    # The booleans alone no longer promote: a live promotion needs a signed AUTHORIZE (403)
+    r_bool = client.post(
+        "/v1/trust/promote", json={"operator": "craig", "hardware_estop_verified": True, "check_servo_health": False}
     )
+    assert r_bool.status_code == 403
+    assert r_bool.json()["code"] == "HITL_AUTHORIZATION_REQUIRED"
+
+    prom = ck.promote(**{"operator": "craig", "check_servo_health": False})
     assert prom.status_code == 200
     pdata = prom.json()
     assert pdata["from"] == "L0_OBSERVE"
@@ -215,6 +224,7 @@ def test_semantic_ratchet_inbox_approve_and_dismiss(tmp_path: Path) -> None:
     cfg = _make_workspace(tmp_path)
     app = create_app(tmp_path, cfg)
     client = TestClient(app)
+    ck = Cockpit(client, TEST_PHONE)
 
     inbox = client.get("/v1/ratchet/inbox").json()
     assert inbox["pending_count"] >= 2
@@ -263,12 +273,13 @@ def test_software_hold_release_and_ev03_export(tmp_path: Path, monkeypatch) -> N
     app = create_app(tmp_path, cfg)
     monkeypatch.setattr(app.state.runtime.servo_bus, "read_all_servos", _mock_healthy_servos)
     client = TestClient(app)
+    ck = Cockpit(client, TEST_PHONE)
     clear_hdrs = {"X-Graft-Clear-Token": app.state.clear_token}
 
     # Run LIVE gate check and verify console mutations under .robot-gate/ do NOT break workspace latch
     chk = client.post("/v1/check", json={"live": True})
     assert chk.status_code == 200 and chk.json()["passed"] is True
-    assert client.post("/v1/arm").status_code == 200
+    assert ck.arm().status_code == 200
 
     # Engage deterministic software HOLD latch
     hold = client.post("/v1/hold", json={"reason": "operator_console_test"})

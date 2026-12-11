@@ -11,6 +11,8 @@ Key properties:
 
 from __future__ import annotations
 
+import base64
+from urllib.parse import urlparse
 import hmac
 import io
 import json
@@ -45,6 +47,24 @@ except ImportError:  # pragma: no cover - optional server extra
 from . import SAFETY_BOUNDARY_STATEMENT, __version__
 from .audit import append_audit_record, verify_audit_chain
 from .autonomy_runner import LocalAutonomyRunner
+from .device_auth import (
+    DEVICE_BEARERS_REL,
+    PAIRING_COMPLETE_ROUTE,
+    SCOPE_AUTHORIZE,
+    STOP_ROUTES,
+    DeviceBearerStore,
+    HoldRateLimiter,
+    required_scope,
+)
+from .device_auth import format_fingerprint as format_tls_fingerprint
+from .full_auto import FullAutoController
+from .pairing import (
+    PairingError,
+    PairingManager,
+    add_approver_to_manifest_text,
+    decode_enrollment,
+    entry_from_enrollment,
+)
 from .bounded_bridge import (
     bounded_embodiment_version,
     build_envelope_doc,
@@ -56,6 +76,23 @@ from .bounded_bridge import (
     verify_envelope_signature,
 )
 from .fingerprint import compute_fingerprint
+from .hitl import (
+    CODE_PLAN_MISMATCH,
+    CODE_REQUIRED,
+    DEFAULT_PROPOSER,
+    PLAN_KIND_BOB_MOVE,
+    PLAN_KIND_GRIPPER,
+    PLAN_KIND_INTENT,
+    HitlDenied,
+    HitlGate,
+    bob_move_kwargs,
+    canonical_bob_move,
+    canonical_bytes,
+    canonical_gripper_command,
+    deny_body,
+    gripper_kwargs,
+    plan_hash_of,
+)
 from .gate import resolve_key_file as _rkf
 from .gate import (
     GateConfig,
@@ -84,7 +121,7 @@ from .interop import (
     parse_trusted_peer,
     upsert_trusted_peer_file,
 )
-from .manifest import EmbodimentSpec, load_manifest, verify_manifest_signature
+from .manifest import EmbodimentSpec, load_manifest, sign_manifest, verify_manifest_signature
 from .mechanics import EndEffectorConfig, GraspIntent, evaluate_grasp_intent
 from .semantic_guard import (
     RuleBasedVLMStubCritic,
@@ -1199,6 +1236,29 @@ def _default_ratchet_inbox() -> list[dict[str, Any]]:
     ]
 
 
+def _authority_details(approval: Any, lease_ticket: Any, plan_hash: str) -> dict[str, Any]:
+    """Who authorized a live write: a per-move AUTHORIZE, or the AUTHORIZE that issued the
+    full-auto lease the move ran inside."""
+    if approval is not None:
+        return {
+            "principal": approval.principal_id,
+            "authority": approval.message_id,
+            "plan_hash": approval.pending.plan_hash,
+            "model_id": approval.pending.model_id,
+            "estop_attest_id": approval.pending.tool_args.get("estop_attest_id"),
+        }
+    sess = lease_ticket.session
+    return {
+        "principal": sess.principal_id,
+        "authority": sess.authority,
+        "plan_hash": plan_hash,
+        "model_id": "none",
+        "estop_attest_id": None,
+        "full_auto_lease_id": sess.lease_id,
+        "skill_hash": lease_ticket.skill_hash,
+    }
+
+
 def _write_ephemeral_clear_token(token: str) -> Path | None:
     """Persist ephemeral clear token with 0600 mode outside the workspace (NEVER inside .robot-gate/)."""
     xdg_dir = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
@@ -1452,7 +1512,7 @@ class RobotGateRuntime:
         self.root = workspace_root.resolve()
         self.config = config
         self._lock = threading.RLock()
-        self.mode: str = "sim"  # "sim" | "armed"
+        self._mode: str = "sim"  # "sim" | "armed" (see the `mode` property)
         self.estop_latched: bool = False
         self.estop_reason: str | None = None
         resolved_wd_url = (
@@ -1480,6 +1540,9 @@ class RobotGateRuntime:
             self.trust_ladder.state_path = trust_path
         else:
             self.trust_ladder = TrustLadder(state_path=trust_path)
+        # The server ladder is the one authoritative trust store (RG-6); its record for this cell
+        # is mirrored at the top of trust_ladder.json for the Workbench and hooks to read.
+        self.trust_ladder.primary_robot_id = self._active_robot_id()
         self.semantic_registry = SemanticWorldRegistry()
         self._inbox_path = state_dir / "ratchet_inbox.json"
         self.ratchet_inbox: list[dict[str, Any]] = self._load_or_init_inbox()
@@ -1527,6 +1590,9 @@ class RobotGateRuntime:
         self.live_meshes: dict[str, dict[str, Any]] = {}
 
         # Bob hardware live bus, gripper camera cache, simulated arm/gripper state, & local Ollama URL
+        # Human approvals (RCAN AUTHORIZE) checked at the bus choke point. The bus write
+        # methods are wrapped so they refuse unless an accepted approval is being dispatched.
+        self.hitl = HitlGate(self)
         self.servo_bus = FeetechSTS3215Bus(
             default_port=(os.environ.get("BOB_SERIAL_PORT") or "/dev/ttyACM0").strip() or "/dev/ttyACM0"
         )
@@ -1549,6 +1615,14 @@ class RobotGateRuntime:
         self.zone_lease_manager = ZoneLeaseManager(audit_chain=self.root / self.config.audit_path)
         self.delegation_gate = self._init_delegation_gate()
         self.autonomy_runner = LocalAutonomyRunner(self)
+        # Full auto: the existing autonomy lease, issued only on a fresh signed AUTHORIZE and kept
+        # alive only by the phone's signed heartbeat. A lease from an earlier run never resumes.
+        self.full_auto = FullAutoController(self)
+        self.full_auto.retire_stale_lease()
+        # RG-4 / RG-5: per-device bearers (transport only, never authority), console pairing.
+        self.device_bearers = DeviceBearerStore(self.root / DEVICE_BEARERS_REL)
+        self.pairing = PairingManager()
+        self.hold_limiter = HoldRateLimiter()
 
         # Optional background WatchdogHeartbeatPusher daemon (ONLY when configured + opted in)
         if self.enable_watchdog_pusher and self.watchdog_url:
@@ -1557,6 +1631,31 @@ class RobotGateRuntime:
                 interval_s=watchdog_heartbeat_interval_s,
             )
             self.watchdog_pusher.start()
+
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    @mode.setter
+    def mode(self, value: str) -> None:
+        prev = getattr(self, "_mode", "sim")
+        self._mode = value
+        # Leaving armed mode for any reason (disarm, hold, fault, latch failure) voids the
+        # E-stop attestation: the person must attest again before the next arm.
+        if prev == "armed" and value != "armed":
+            hitl = getattr(self, "hitl", None)
+            if hitl is not None:
+                hitl.void_attestation(f"left_armed_mode:{value}")
+
+    @property
+    def servo_bus(self) -> Any:
+        return self._servo_bus
+
+    @servo_bus.setter
+    def servo_bus(self, bus: Any) -> None:
+        # Whatever bus object is installed, its write methods only run inside an approved dispatch.
+        self.hitl.guard_bus(bus)
+        self._servo_bus = bus
 
     def shutdown(self) -> None:
         """Cleanly stop background daemon helpers (e.g., WatchdogHeartbeatPusher)."""
@@ -2248,32 +2347,110 @@ class RobotGateRuntime:
             return True, "latch_sim_only_verified", receipt
         return True, "latch_verified", receipt
 
-    def arm(self) -> tuple[bool, str]:
+    def _arm_preconditions(self) -> tuple[bool, str, GateReceipt | None]:
+        """Hold, watchdog and Hard Receipt Latch checks shared by arming paths (caller holds the lock)."""
+        if self.estop_latched:
+            return False, f"cannot arm while software gateway hold is latched ({self.estop_reason or 'estop'})", None
+        wd_blocked, wd_reason, _ = self._watchdog_blocks_motion()
+        if wd_blocked:
+            self.mode = "sim"
+            return False, f"cannot arm while graft-watchdog is tripped/unavailable ({wd_reason})", None
+        ok, msg, receipt = self.validate_latch()
+        if not ok:
+            self.mode = "sim"
+            return False, msg, receipt
+        return True, "ok", receipt
+
+    def arm(self, authorization: Any = None) -> tuple[bool, str]:
+        """Arm the motors. Needs a signed RCAN AUTHORIZE for the pending arm request
+        (`POST /v1/trust/request-promotion` with `arm: true` at the current tier). No boolean arms."""
         with self._lock:
             audit_path = self.root / self.config.audit_path
-            if self.estop_latched:
-                reason = f"cannot arm while software gateway hold is latched ({self.estop_reason or 'estop'})"
-                append_audit_record(audit_path, event="harness.arm", decision="DENY", details={"reason": reason})
-                return False, reason
-            wd_blocked, wd_reason, _ = self._watchdog_blocks_motion()
-            if wd_blocked:
-                self.mode = "sim"
-                reason = f"cannot arm while graft-watchdog is tripped/unavailable ({wd_reason})"
-                append_audit_record(audit_path, event="harness.arm", decision="DENY", details={"reason": reason})
-                return False, reason
-            ok, msg, receipt = self.validate_latch()
+            ok, msg, receipt = self._arm_preconditions()
             if not ok:
-                self.mode = "sim"
                 append_audit_record(audit_path, event="harness.arm", decision="DENY", details={"reason": msg})
+                self.hitl.record_refusal("trust.promote", "ARM_PRECONDITIONS_FAILED", msg, authorization, extra={"arm": True})
                 return False, msg
+            try:
+                approval = self.hitl.check_promotion(authorization, arm_only=True)
+                self.hitl.spend(approval)
+            except HitlDenied as exc:
+                reason = f"{exc.code}: {exc.reason}"
+                append_audit_record(
+                    audit_path,
+                    event="harness.arm",
+                    decision="DENY",
+                    details={"reason": reason, "code": exc.code},
+                )
+                return False, reason
             self.mode = "armed"
             append_audit_record(
                 audit_path,
                 event="harness.arm",
                 decision="ALLOW",
-                details={"fingerprint": receipt.fingerprint[:16] if receipt else ""},
+                details={
+                    "fingerprint": receipt.fingerprint[:16] if receipt else "",
+                    "principal": approval.principal_id,
+                    "authority": approval.message_id,
+                    "tier": self.hitl.trust_tier_name(),
+                    "estop_basis": "signed_estop_attestation",
+                    "estop_attest_id": approval.pending.tool_args.get("estop_attest_id"),
+                },
             )
             return True, "armed"
+
+    def enroll_approver(self, *, pairing_id: str, fingerprint: str, operator: str) -> tuple[bool, dict[str, Any]]:
+        """Pin a paired phone's approver key after the console fingerprint compare (RG-5).
+
+        Writes ``safety.hitl_approvers``, re-signs ROBOT.md with the cell key and drops the cell
+        to L0 (disarmed, E-stop attestation void). Raises :class:`PairingError`."""
+        from .gate import _resolve_signing_key_path
+
+        with self._lock:
+            key_path, _src = _resolve_signing_key_path(self.root, self.config.private_key_path)
+            if key_path is None or not Path(key_path).exists():
+                raise PairingError("CELL_KEY_UNAVAILABLE", "no cell signing key to re-sign ROBOT.md", 409)
+            pe = self.pairing.confirm(pairing_id, fingerprint)
+            md_path = self.root / self.config.manifest_path
+            try:
+                new_text = add_approver_to_manifest_text(md_path.read_text(encoding="utf-8"), pe.entry)
+            except ValueError as exc:
+                raise PairingError("ENROLLMENT_REFUSED", str(exc), 409) from exc
+            md_path.write_text(new_text, encoding="utf-8")
+            sign_manifest(md_path, Path(key_path), self.config.signing_kid)
+            rid = self._active_robot_id()
+            if self.mode == "armed":
+                self.disarm()
+            dem = None
+            if self.trust_ladder.get(rid).level > TrustLevel.L0_OBSERVE:
+                dem = self.trust_ladder.demote_on_fault(rid, reason="approvers_changed", target_level=TrustLevel.L0_OBSERVE)
+            self.hitl.void_attestation("approvers_changed")
+            self.device_bearers.set_principal(pe.device_id, pe.entry["principal_id"])
+            rec = append_audit_record(
+                self.root / self.config.audit_path,
+                event="approvers.enroll",
+                decision="ALLOW",
+                details={
+                    "pairing_id": pe.pairing_id,
+                    "device_id": pe.device_id,
+                    "principal_id": pe.entry["principal_id"],
+                    "fingerprint": pe.fingerprint,
+                    "key_storage": pe.entry.get("key_storage"),
+                    "operator": operator[:80],
+                    "manifest_resigned": True,
+                    "demoted_to": TrustLevel.L0_OBSERVE.name if dem else None,
+                },
+            )
+            return True, {
+                "enrolled": True,
+                "principal_id": pe.entry["principal_id"],
+                "fingerprint": pe.fingerprint,
+                "manifest_resigned": True,
+                "trust_level": self.trust_ladder.get(rid).level.name,
+                "mode": self.mode,
+                "audit_hash": rec["hash"],
+                "note": "ROBOT.md was re-signed; run POST /v1/check before arming again.",
+            }
 
     def disarm(self) -> None:
         with self._lock:
@@ -2290,6 +2467,8 @@ class RobotGateRuntime:
             self.estop_latched = True
             self.estop_reason = reason
             self.mode = "sim"
+            self.hitl.void_attestation(f"hold:{reason}")
+            self.hitl.record_stop(reason)
             if self.watchdog_pusher is not None:
                 watchdog_notified = self.watchdog_pusher.notify_stop(reason=reason)
             elif self.watchdog_url:
@@ -2299,6 +2478,8 @@ class RobotGateRuntime:
             self.zone_lease_manager.revoke_holder(self._active_robot_id(), reason=f"estop:{reason}")
             if getattr(self, "autonomy_runner", None) is not None:
                 self.autonomy_runner.on_software_hold(reason=reason)
+            if getattr(self, "full_auto", None) is not None:
+                self.full_auto.on_hold(reason)
             rec = append_audit_record(
                 self.root / self.config.audit_path,
                 event="harness.estop",
@@ -2486,6 +2667,7 @@ class RobotGateRuntime:
                 reason=reason,
                 target_level=TrustLevel.L1_ATOMIC_ASSIST,
             )
+            self.hitl.void_attestation(f"demotion:{reason}")
             audit = append_audit_record(
                 self.root / self.config.audit_path,
                 event="trust.auto_demote",
@@ -2575,7 +2757,17 @@ class RobotGateRuntime:
             }
             return ok, payload
 
-    def trust_record_run(self, *, robot_id: str | None = None, skill_name: str = "verified_dry_run") -> dict[str, Any]:
+    def trust_record_run(
+        self,
+        *,
+        robot_id: str | None = None,
+        skill_name: str = "verified_dry_run",
+        source: str = "gate",
+        evidence: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Record one clean run on the Trust Ladder. Gate-internal: HTTP callers get 403
+        (`POST /v1/trust/record-run`); the gate records runs from its own receipts through
+        :meth:`record_gate_run`."""
         with self._lock:
             rid = robot_id or self._active_robot_id()
             res = self.trust_ladder.record_verified_run(rid, skill_name)
@@ -2589,9 +2781,106 @@ class RobotGateRuntime:
                     "level": res["level"],
                     "clean_runs_at_level": res["clean_runs_at_level"],
                     "trust_sha256": res["sha256"],
+                    "source": source,
+                    **({"evidence": evidence} if evidence else {}),
                 },
             )
             return {**res, "audit_hash": rec["hash"], "trust": self.trust_ladder.snapshot()}
+
+    def record_gate_run(self, kind: str, evidence: dict[str, Any]) -> dict[str, Any] | None:
+        """Record a clean run from the gate's own receipts (the only way runs are recorded).
+
+        * ``dry_run``: an allowed dry run, counted only at L0_OBSERVE and only until the cell has
+          the evidence it needs for L1 (the design: one gate-recorded clean dry run).
+        * ``execute_receipt``: a live move or chain that the gate itself dispatched under a
+          signed approval, counted at L1 and above.
+        Returns the recorded run, or None when this receipt does not count.
+        """
+        with self._lock:
+            rid = self._active_robot_id()
+            rec = self.trust_ladder.get(rid)
+            if kind == "dry_run":
+                if rec.level != TrustLevel.L0_OBSERVE:
+                    return None
+                if rec.clean_runs_at_level >= TRUST_POLICIES[rec.level].runs_needed_to_graduate:
+                    return None
+            elif kind == "execute_receipt":
+                if rec.level < TrustLevel.L1_ATOMIC_ASSIST:
+                    return None
+            else:
+                raise ValueError(f"unknown gate run kind {kind!r}")
+            return self.trust_record_run(
+                robot_id=rid,
+                skill_name=f"gate_{kind}",
+                source=f"gate:{kind}",
+                evidence=evidence,
+            )
+
+    def _trust_promote_rehearsal(
+        self,
+        *,
+        rid: str,
+        op: str,
+        cur_rec: Any,
+        next_lvl: int,
+        estop_ok: bool,
+        latch_status: str,
+        resolved_skill_hash: str | None,
+        resolved_skill_name: str | None,
+        servo_preflight: dict[str, Any] | None,
+        ignored_overrides: bool,
+        audit_path: Path,
+    ) -> tuple[bool, int, dict[str, Any]]:
+        """Dry verdict for a sim_only promotion without an AUTHORIZE (caller holds the lock).
+
+        Reports whether the gate-recorded evidence would allow the step. The persisted tier does
+        not change. Armed motors are disarmed, as before, so a rehearsal never runs next to them.
+        """
+        pol = TRUST_POLICIES[cur_rec.level]
+        evidence_ok = cur_rec.clean_runs_at_level >= pol.runs_needed_to_graduate
+        disarmed = False
+        if self.mode == "armed":
+            self.mode = "sim"
+            disarmed = True
+        would = TrustLevel(next_lvl).name
+        details = {
+            "robot_id": rid,
+            "from": cur_rec.level.name,
+            "would_promote_to": would,
+            "tier_changed": False,
+            "operator": op,
+            "sim_only": True,
+            "bench_rehearsal_mode": True,
+            "evidence_ok": evidence_ok,
+            "clean_runs_at_level": cur_rec.clean_runs_at_level,
+            "runs_needed": pol.runs_needed_to_graduate,
+            "overrides_ignored": ignored_overrides,
+            "latch_status": latch_status,
+            "frozen_skill_hash": resolved_skill_hash,
+            "frozen_skill_name": resolved_skill_name,
+            "estop_basis": "operator_boolean_sim_only",
+            "hardware_estop_verified": bool(estop_ok),
+            "hitl_authorized": False,
+            "disarmed_unapproved_promotion": disarmed,
+        }
+        rec = append_audit_record(audit_path, event="trust.promote.rehearsal", decision="ALLOW", details=details)
+        return True, 200, {
+            "ok": True,
+            "decision": "ALLOW",
+            "allowed": True,
+            **details,
+            "principal": None,
+            "authority": None,
+            "armed": False,
+            "servo_preflight": servo_preflight,
+            "message": (
+                f"Rehearsal only: {rid} stays at {cur_rec.level.name}. A real promotion to {would} "
+                "needs a signed RCAN AUTHORIZE (POST /v1/trust/request-promotion)."
+            ),
+            "audit_hash": rec["hash"],
+            "trust": self.trust_ladder.snapshot(),
+            "is_hardware_estop": False,
+        }
 
     def trust_promote(
         self,
@@ -2608,11 +2897,21 @@ class RobotGateRuntime:
         frozen_skill_name: str | None = None,
         check_servo_health: bool | None = None,
         port: str | None = None,
+        authorization: Any = None,
     ) -> tuple[bool, int, dict[str, Any]]:
+        """Promote the Trust Ladder one step.
+
+        A live promotion needs a signed RCAN AUTHORIZE for the pending `trust.promote` item
+        (`POST /v1/trust/request-promotion`); the E-stop booleans and the bench override are then
+        ignored and the bound E-stop attestation stands in for them. Without an AUTHORIZE only a
+        `sim_only` bench rehearsal is accepted: it returns a dry verdict, never changes the
+        persisted tier, ignores the bench override and sign-off, and disarms armed motors.
+        """
         with self._lock:
             rid = robot_id or self._active_robot_id()
             audit_path = self.root / self.config.audit_path
             op = operator.strip() or "shop_operator"
+            hitl_path = authorization is not None
             estop_ok = bool(hardware_estop_verified or confirm_hardware_estop)
 
             def _deny(
@@ -2621,14 +2920,37 @@ class RobotGateRuntime:
                 *,
                 audit_extra: dict[str, Any] | None = None,
                 resp_extra: dict[str, Any] | None = None,
+                code: str | None = None,
+                recorded: bool = False,
             ) -> tuple[bool, int, dict[str, Any]]:
+                if not recorded:
+                    self.hitl.record_refusal(
+                        "trust.promote",
+                        code or msg.split(":", 1)[0].strip() or "TRUST_PROMOTE_REFUSED",
+                        msg,
+                        authorization,
+                        extra={"robot_id": rid, "sim_only": bool(sim_only)},
+                    )
                 rec = append_audit_record(
                     audit_path,
                     event="trust.promote",
                     decision="DENY",
-                    details={"robot_id": rid, "operator": op, **(audit_extra or {}), "reason": msg},
+                    details={
+                        "robot_id": rid,
+                        "operator": op,
+                        **(audit_extra or {}),
+                        "reason": msg,
+                        **({"code": code} if code else {}),
+                    },
                 )
-                return False, http_code, {"error": msg, **(resp_extra or {}), "audit_hash": rec["hash"]}
+                return False, http_code, {
+                    "error": msg,
+                    "decision": "DENY",
+                    "allowed": False,
+                    **({"code": code} if code else {}),
+                    **(resp_extra or {}),
+                    "audit_hash": rec["hash"],
+                }
 
             if self.estop_latched:
                 return _deny(
@@ -2637,7 +2959,26 @@ class RobotGateRuntime:
                     "before promoting Trust Ladder level.",
                 )
 
-            if not estop_ok:
+            approval = None
+            if hitl_path:
+                try:
+                    approval = self.hitl.check_promotion(authorization, arm_only=False)
+                except HitlDenied as exc:
+                    return _deny(403, f"{exc.code}: {exc.reason}", code=exc.code, recorded=True)
+                # Booleans are ignored: the bound E-stop attestation replaces them, and the
+                # bench override cannot stand in for gate-recorded evidence.
+                estop_ok = True
+                operator_override_for_bench_test = False
+                operator_signoff = False
+                sim_only = False
+                op = approval.principal_id or op
+                if check_servo_health is None:
+                    check_servo_health = True
+
+            # Without an AUTHORIZE the booleans only gate a sim_only rehearsal; a live promotion is
+            # refused with HITL_AUTHORIZATION_REQUIRED below, after the structural checks, so the
+            # caller sees a hold, a broken latch or hot servos first.
+            if sim_only and not estop_ok:
                 return _deny(
                     412,
                     "HARDWARE_ESTOP_UNVERIFIED: operator must confirm physical hardwired 12V kill switch / "
@@ -2790,6 +3131,36 @@ class RobotGateRuntime:
                     else ("sim_only_bench_rehearsal" if sim_only else "manifest_provenance_verified")
                 )
 
+            if approval is None and not sim_only:
+                return _deny(
+                    403,
+                    f"{CODE_REQUIRED}: a live trust promotion needs a signed RCAN AUTHORIZE from a pinned "
+                    "approver (POST /v1/trust/request-promotion, then send `authorization`). "
+                    "Without one only a sim_only bench rehearsal is accepted.",
+                    code=CODE_REQUIRED,
+                )
+            if approval is None:
+                # sim_only bench rehearsal without an AUTHORIZE: a dry verdict only. It never
+                # changes the persisted Trust Ladder (live caps, arm cards and full-auto offers
+                # read that ladder), and the bench override / sign-off booleans count for nothing.
+                return self._trust_promote_rehearsal(
+                    rid=rid,
+                    op=op,
+                    cur_rec=cur_rec,
+                    next_lvl=next_lvl,
+                    estop_ok=estop_ok,
+                    latch_status=latch_status,
+                    resolved_skill_hash=resolved_skill_hash,
+                    resolved_skill_name=resolved_skill_name,
+                    servo_preflight=servo_preflight,
+                    ignored_overrides=bool(operator_override_for_bench_test or operator_signoff),
+                    audit_path=audit_path,
+                )
+            try:
+                self.hitl.spend(approval)
+            except HitlDenied as exc:
+                return _deny(403, f"{exc.code}: {exc.reason}", code=exc.code, recorded=True)
+
             ok, res = self.trust_ladder.promote(rid, operator=op, force_demo=allow_override)
             if not ok:
                 rec = append_audit_record(
@@ -2811,6 +3182,59 @@ class RobotGateRuntime:
                 self.active_frozen_skill_hash = resolved_skill_hash
                 self.active_frozen_skill_name = resolved_skill_name
 
+            disarmed_unapproved = False  # only a sim_only rehearsal disarms, and it returned above
+
+            armed_now = False
+            arm_error: str | None = None
+            if approval is not None and bool(approval.pending.tool_args.get("arm")):
+                arm_ok, arm_msg, arm_receipt = self._arm_preconditions()
+                if arm_ok:
+                    self.mode = "armed"
+                    armed_now = True
+                    append_audit_record(
+                        audit_path,
+                        event="harness.arm",
+                        decision="ALLOW",
+                        details={
+                            "fingerprint": arm_receipt.fingerprint[:16] if arm_receipt else "",
+                            "principal": approval.principal_id,
+                            "authority": approval.message_id,
+                            "tier": res["to"],
+                            "with_promotion": True,
+                        },
+                    )
+                else:
+                    arm_error = arm_msg
+                    append_audit_record(
+                        audit_path,
+                        event="harness.arm",
+                        decision="DENY",
+                        details={"reason": arm_msg, "with_promotion": True},
+                    )
+            # What stood in for the hardwired E-stop check. Live: the signed E-stop attestation bound
+            # into the approval (a person's statement, not machine verification). Sim rehearsal:
+            # the operator booleans, which grant nothing live.
+            if approval is not None:
+                estop_fields: dict[str, Any] = {
+                    "estop_basis": "signed_estop_attestation",
+                    "estop_attest_id": approval.pending.tool_args.get("estop_attest_id"),
+                }
+            else:
+                estop_fields = {
+                    "estop_basis": "operator_boolean_sim_only",
+                    "hardware_estop_verified": bool(estop_ok),
+                    "confirm_hardware_estop": bool(estop_ok),
+                }
+            hitl_fields: dict[str, Any] = {
+                **estop_fields,
+                "hitl_authorized": approval is not None,
+                "principal": approval.principal_id if approval else None,
+                "authority": approval.message_id if approval else None,
+                "armed": armed_now,
+                "arm_error": arm_error,
+                "disarmed_unapproved_promotion": disarmed_unapproved,
+            }
+
             rec = append_audit_record(
                 audit_path,
                 event="trust.promote",
@@ -2820,8 +3244,6 @@ class RobotGateRuntime:
                     "from": res["from"],
                     "to": res["to"],
                     "operator": op,
-                    "hardware_estop_verified": True,
-                    "confirm_hardware_estop": True,
                     "operator_override_for_bench_test": bool(operator_override_for_bench_test),
                     "operator_signoff": bool(operator_signoff),
                     "sim_only": bool(sim_only),
@@ -2833,14 +3255,16 @@ class RobotGateRuntime:
                     "servo_min_v": servo_preflight.get("min_voltage_v") if servo_preflight else None,
                     "servo_max_t": servo_preflight.get("max_temp_c") if servo_preflight else None,
                     "trust_sha256": res["sha256"],
+                    **hitl_fields,
                 },
             )
             return True, 200, {
                 "ok": True,
+                "decision": "ALLOW",
+                "allowed": True,
+                **hitl_fields,
                 **res,
                 "operator": op,
-                "hardware_estop_verified": True,
-                "confirm_hardware_estop": True,
                 "operator_override_for_bench_test": bool(operator_override_for_bench_test),
                 "operator_signoff": bool(operator_signoff),
                 "sim_only": bool(sim_only),
@@ -2874,6 +3298,7 @@ class RobotGateRuntime:
                 clamped = max(0, min(int(TrustLevel.L3_AUTONOMOUS_FROZEN), int(target_level)))
                 lvl = TrustLevel(clamped)
             res = self.trust_ladder.demote_on_fault(rid, reason=reason, target_level=lvl)
+            self.hitl.void_attestation(f"demotion:{reason}")
             rec = append_audit_record(
                 self.root / self.config.audit_path,
                 event="trust.demote",
@@ -3124,6 +3549,27 @@ class RobotGateRuntime:
                 "receipts": records[-max(1, int(limit)):],
             }
 
+    def _gate_decisions_export(self) -> dict[str, Any]:
+        """The Bounded Embodiment ``gate-decision-0.1`` chain, as exported in EV-03 bundles."""
+        from .gate_decisions import SCHEMA_ID, SCHEMA_NAME, verify_gate_decisions
+
+        try:
+            rows = self.hitl.decisions.read()
+        except (OSError, ValueError) as exc:
+            return {
+                "schema": SCHEMA_NAME,
+                "schema_id": SCHEMA_ID,
+                "chain": {"valid": False, "record_count": 0, "head_hash": None, "errors": [f"unreadable: {exc}"]},
+                "records": [],
+            }
+        return {
+            "schema": SCHEMA_NAME,
+            "schema_id": SCHEMA_ID,
+            "verifier": f"bounded-embodiment {bounded_embodiment_version()} schema + robot-gate chain check",
+            "chain": verify_gate_decisions(rows).as_dict(),
+            "records": rows,
+        }
+
     def export_ev03_bundle(self) -> dict[str, Any]:
         """Build an offline-verifiable RFC 8785 JSON receipt summary bundle (EV-03)."""
         with self._lock:
@@ -3177,6 +3623,7 @@ class RobotGateRuntime:
                     "error": ver.error,
                 },
                 "audit_records": all_records,
+                "gate_decisions": self._gate_decisions_export(),
                 "gate_receipt": latest_gate,
                 "trust_ladder": {
                     **self.trust_ladder.snapshot(),
@@ -3830,10 +4277,20 @@ class RobotGateRuntime:
         confirm_hardware_estop: bool = False,
         skill_hash: str | None = None,
         port: str | None = None,
+        authorization: Any = None,
+        preview_only: bool = False,
     ) -> tuple[int, dict[str, Any]]:
-        """Safe bounded Bob (SO-ARM101) arm execution with Envelope 0.2, 6/6 servo pre-flight, and L1/L2/L3 caps."""
+        """Safe bounded Bob (SO-ARM101) arm execution with Envelope 0.2, 6/6 servo pre-flight, and L1/L2/L3 caps.
+
+        Live hardware needs `authorization`: a signed RCAN AUTHORIZE for the pending `bob.move` plan
+        with these exact arguments (`POST /v1/plan/dry-run` with `kind: "bob.move"`).
+        `confirm_hardware_estop` is ignored; the bound E-stop attestation replaces it.
+        `preview_only` runs every check up to dispatch and changes no state (used by dry-run).
+        """
         audit_path = self.root / self.config.audit_path
         active_rid = self._active_robot_id()
+        if preview_only:
+            live_hardware = False
 
         # Pre-parse Hard Receipt Latch verification when armed + live_hardware=True so even
         # YAML-corrupting ROBOT.md tampering cleanly auto-disarms and fails closed!
@@ -3900,6 +4357,7 @@ class RobotGateRuntime:
             resolved_xyz: list[float] | None = None,
             margin_m: float | None = None,
             auto_dem: dict[str, Any] | None = None,
+            code: str | None = None,
         ) -> tuple[int, dict[str, Any]]:
             rec = append_audit_record(
                 audit_path,
@@ -3913,11 +4371,22 @@ class RobotGateRuntime:
                     "margin_m": margin_m,
                     "auto_demoted": auto_dem is not None,
                     "reason": reason[:240],
+                    **({"code": code} if code else {}),
                 },
             )
+            if live_hardware and not preview_only and not str(code or "").startswith("HITL_"):
+                # HITL refusals already wrote their gate-decision record in the verifier.
+                self.hitl.record_refusal(
+                    "plan.execute",
+                    code or reason.split(":", 1)[0].strip() or "LIVE_MOVE_REFUSED",
+                    reason,
+                    authorization,
+                    extra={"plan_kind": "bob.move"},
+                )
             cur_trust = self.trust_ladder.get(emb.name)
             return http_code, {
                 "detail": reason if http_code >= 400 else None,
+                **({"code": code} if code else {}),
                 "decision": "DENY",
                 "allowed": False,
                 "mode": "blocked",
@@ -4178,7 +4647,29 @@ class RobotGateRuntime:
             margin_m = round(min(float(margin_m), float(swept_margin)), 4)
 
         want_live = bool(live_hardware)
-        estop_confirmed = bool(confirm_hardware_estop)
+
+        if preview_only:
+            return 200, {
+                "decision": "ALLOW",
+                "allowed": True,
+                "mode": "preview",
+                "pose": resolved_pose or "custom",
+                "joints_deg": resolved_joints,
+                "gripper_pct": resolved_gripper_pct,
+                "target_xyz_m": resolved_xyz_list,
+                "margin_m": margin_m,
+                "swept_path_checked": prev_bob_pose is not None,
+                "swept_kernel": swept_kernel,
+                "speed_cap_pct": speed_cap_pct,
+                "effective_speed_pct": round(eff_speed_pct, 1),
+                "torque_cap_pct": torque_cap_pct,
+                "trust_level": trust_lvl,
+                "trust_level_name": trust_name,
+                "executed_on_hardware": False,
+                "reason": f"PREVIEW_ALLOW: Envelope 0.2 passed (h={margin_m}m); nothing was moved or changed.",
+                "is_hardware_estop": False,
+                "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
+            }
 
         # 5) Simulation-only path (when live_hardware=False)
         if not want_live:
@@ -4239,7 +4730,7 @@ class RobotGateRuntime:
                 "auto_demoted": False,
                 "auto_demote": None,
                 "reason": reason,
-                "next_step_hint": "Promote to L1+ and confirm Hardwired 12V Kill Switch (`confirm_hardware_estop=true`, `live_hardware=true`) to execute on Bob.",
+                "next_step_hint": "Live motion: promote to L1+, arm with a signed approval, dry-run this move, and send the approver's AUTHORIZE with `live_hardware=true`.",
                 "audit_hash": rec["hash"],
                 "is_hardware_estop": False,
                 "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
@@ -4253,7 +4744,7 @@ class RobotGateRuntime:
                     f"L0_OBSERVE_LIVE_REFUSED: Bob is in {trust_name} (motion_allowed=false). "
                     "Live STS3215 arm actuation is hard-refused with zero serial writes."
                 ),
-                hint="Promote Trust Ladder to L1_ATOMIC_ASSIST (30% speed) with confirm_hardware_estop=true and passing 6/6 servo health.",
+                hint="Promote Trust Ladder to L1_ATOMIC_ASSIST (30% speed) with a signed approval and passing 6/6 servo health.",
                 resolved_pose=resolved_pose,
                 resolved_joints=resolved_joints,
                 resolved_xyz=resolved_xyz_list,
@@ -4295,18 +4786,45 @@ class RobotGateRuntime:
                 auto_dem=auto_dem,
             )
 
-        if not estop_confirmed:
+        # Human second factor: a signed RCAN AUTHORIZE bound to exactly this move. The old
+        # `confirm_hardware_estop` boolean is ignored; the bound E-stop attestation replaces it.
+        try:
+            move_plan = canonical_bob_move(
+                pose=pose,
+                joints_deg=joints_deg,
+                xyz_m=xyz_m,
+                gripper_pct=gripper_pct,
+                speed_pct=speed_pct,
+                force_n=force_n,
+                skill_hash=skill_hash,
+                port=port,
+            )
+            move_bytes = canonical_bytes(move_plan)
+            approval = None
+            lease_ticket = None
+            if authorization is None or authorization == {}:
+                # Full auto: inside an active lease a move that is one step of the leased frozen
+                # skill needs no per-move signature. The lease checks the motion, not the label.
+                lease_ticket = self.full_auto.lease_ticket(
+                    skill_hash, action="plan.execute", motion=(PLAN_KIND_BOB_MOVE, move_plan["args"])
+                )
+            if lease_ticket is None:
+                approval = self.hitl.check_plan(authorization, plan_kind=PLAN_KIND_BOB_MOVE, plan_bytes=move_bytes)
+        except (HitlDenied, ValueError) as exc:
+            h_code = exc.code if isinstance(exc, HitlDenied) else CODE_PLAN_MISMATCH
+            h_reason = exc.reason if isinstance(exc, HitlDenied) else str(exc)
             return _err_resp(
                 200,
-                reason=(
-                    "HARDWARE_ESTOP_UNCONFIRMED: live Bob arm motion requires explicit confirmation of the "
-                    "physical hardwired 12V kill switch / ISO 13850 stop (`confirm_hardware_estop=true`)."
+                reason=f"{h_code}: {h_reason}",
+                hint=(
+                    "Dry-run this exact move (POST /v1/plan/dry-run with kind 'bob.move'), have a pinned "
+                    "approver sign the PENDING_AUTH on their phone, and send the AUTHORIZE as `authorization`."
                 ),
-                hint="Verify physical hardwired 12V power cutoff is within reach and pass confirm_hardware_estop=true.",
                 resolved_pose=resolved_pose,
                 resolved_joints=resolved_joints,
                 resolved_xyz=resolved_xyz_list,
                 margin_m=margin_m,
+                code=h_code,
             )
 
         # L3_AUTONOMOUS_FROZEN requires a matching frozen YAML skill hash verified against skills/*.yaml on disk!
@@ -4373,14 +4891,32 @@ class RobotGateRuntime:
             max(60, int(round(caps["max_speed_steps_s"] * (capped_speed_pct / max(1.0, float(speed_cap_pct)))))),
         )
         try:
-            hw_res = self.servo_bus.write_arm_goal_positions(
-                joints_deg=resolved_joints,
-                gripper_pct=resolved_gripper_pct,
-                speed_cap_pct=capped_speed_pct,
-                torque_cap_pct=torque_cap_pct,
-                speed_steps_s=target_speed_steps_s,
-                torque_limit_raw=caps["torque_limit_raw"],
-                port=port,
+            with (
+                self.hitl.dispatch(approval)
+                if approval is not None
+                else self.full_auto.dispatch(
+                    lease_ticket, {"plan_kind": PLAN_KIND_BOB_MOVE, "plan_hash": plan_hash_of(move_bytes)}
+                )
+            ):
+                hw_res = self.servo_bus.write_arm_goal_positions(
+                    joints_deg=resolved_joints,
+                    gripper_pct=resolved_gripper_pct,
+                    speed_cap_pct=capped_speed_pct,
+                    torque_cap_pct=torque_cap_pct,
+                    speed_steps_s=target_speed_steps_s,
+                    torque_limit_raw=caps["torque_limit_raw"],
+                    port=port,
+                )
+        except HitlDenied as exc:
+            return _err_resp(
+                200,
+                reason=f"{exc.code}: {exc.reason}",
+                hint="Ask the approver for a fresh AUTHORIZE for a new dry-run of this move.",
+                resolved_pose=resolved_pose,
+                resolved_joints=resolved_joints,
+                resolved_xyz=resolved_xyz_list,
+                margin_m=margin_m,
+                code=exc.code,
             )
         except Exception as exc:
             return _err_resp(
@@ -4408,6 +4944,7 @@ class RobotGateRuntime:
             if isinstance(hw_res.get("readback_servos"), list) and self.latest_servo_telemetry is not None:
                 self.latest_servo_telemetry["servos"] = hw_res["readback_servos"]
 
+        auth_info = _authority_details(approval, lease_ticket, plan_hash_of(move_bytes))
         reason = (
             f"LIVE_ARM_EXECUTED: Bob moved to {resolved_pose or resolved_xyz_list} at {trust_name} "
             f"(speed<={capped_speed_pct}% [{hw_res['speed_steps_s']} steps/s], torque<={torque_cap_pct}%, "
@@ -4430,9 +4967,18 @@ class RobotGateRuntime:
                 "torque_cap_pct": torque_cap_pct,
                 "torque_limit_raw": hw_res["torque_limit_raw"],
                 "trust_level": trust_name,
-                "confirm_hardware_estop": True,
                 "skill_hash": skill_hash,
                 "executed_on_hardware": True,
+                **auth_info,
+            },
+        )
+        self.record_gate_run(
+            "execute_receipt",
+            {
+                "audit_hash": rec["hash"],
+                "plan_kind": "bob.move",
+                "plan_hash": auth_info["plan_hash"],
+                "authority": auth_info["authority"],
             },
         )
         with self._lock:
@@ -4486,10 +5032,20 @@ class RobotGateRuntime:
         material: str = "hdpe_shop_tote",
         mass_kg: Any = 0.10,
         port: str | None = None,
+        authorization: Any = None,
+        preview_only: bool = False,
+        skill_hash: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        """Safe, bounded manual gripper control with fail-closed validation, Hand HAL, and L1 guard."""
+        """Safe, bounded manual gripper control with fail-closed validation, Hand HAL, and L1 guard.
+
+        Live hardware needs `authorization`: a signed RCAN AUTHORIZE for the pending
+        `gripper.command` plan with these exact arguments. `confirm_hardware_estop` is ignored.
+        `preview_only` runs the checks up to dispatch and changes no state.
+        """
         audit_path = self.root / self.config.audit_path
         active_rid = self._active_robot_id()
+        if preview_only:
+            live_hardware = False
 
         def _grip_resp(
             http_code: int,
@@ -4514,13 +5070,27 @@ class RobotGateRuntime:
             audit_details: dict[str, Any],
             include_auto_dem: bool = False,
             auto_dem: dict[str, Any] | None = None,
+            code: str | None = None,
         ) -> tuple[int, dict[str, Any]]:
             rec = append_audit_record(
                 audit_path,
                 event="gripper.command",
                 decision=decision,
-                details=audit_details,
+                details={**audit_details, **({"code": code} if code else {})},
             )
+            if (
+                decision != "ALLOW"
+                and live_hardware
+                and not preview_only
+                and not str(code or "").startswith("HITL_")
+            ):
+                self.hitl.record_refusal(
+                    "plan.execute",
+                    code or reason.split(":", 1)[0].strip() or "LIVE_GRIPPER_REFUSED",
+                    reason,
+                    authorization,
+                    extra={"plan_kind": "gripper.command"},
+                )
             tr = trust_rec_override if trust_rec_override is not None else self.trust_ladder.get(active_rid)
             body: dict[str, Any] = {
                 "decision": decision,
@@ -4548,6 +5118,8 @@ class RobotGateRuntime:
             }
             if http_code >= 400:
                 body["detail"] = reason
+            if code:
+                body["code"] = code
             if include_auto_dem:
                 body["auto_demoted"] = auto_dem is not None
                 body["auto_demote"] = auto_dem
@@ -4703,9 +5275,26 @@ class RobotGateRuntime:
                 },
             )
 
+        if preview_only:
+            return 200, {
+                "decision": "ALLOW",
+                "allowed": True,
+                "mode": "preview",
+                "action": act,
+                "position_pct": pct,
+                "target_steps": target_steps,
+                "jaw_width_mm": jaw_width_mm,
+                "trust_level": trust_lvl,
+                "trust_level_name": trust_name,
+                "hand_hal": hal_dict,
+                "executed_on_hardware": False,
+                "reason": f"PREVIEW_ALLOW: Hand HAL passed for {pct:.1f}%; nothing was moved or changed.",
+                "is_hardware_estop": False,
+                "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
+            }
+
         # 3) Trust Ladder & Hardware E-Stop Gate
         want_live = bool(live_hardware)
-        estop_confirmed = bool(confirm_hardware_estop)
 
         # Case A: L0_OBSERVE or sim-only requested -> safe simulation, zero hardware writes!
         if (not want_live) or (trust_lvl < int(TrustLevel.L1_ATOMIC_ASSIST)):
@@ -4721,7 +5310,7 @@ class RobotGateRuntime:
                 )
                 hint = (
                     "To enable live Servo ID 6 motion: promote Trust Ladder to L1_ATOMIC_ASSIST (30% speed) "
-                    "with passing 6/6 servo health and check 'Hardwired 12V Kill Switch Confirmed' (`confirm_hardware_estop=true`)."
+                    "with passing 6/6 servo health and a signed approval, then send the approver's AUTHORIZE for this command."
                 )
             else:
                 decision = "ALLOW"
@@ -4731,8 +5320,8 @@ class RobotGateRuntime:
                     f"({jaw_width_mm:.1f}mm, target={target_steps} steps, Hand HAL SF={hal_verdict.safety_factor})."
                 )
                 hint = (
-                    "Running safely in simulation. Promote to L1_ATOMIC_ASSIST + set live_hardware=true + "
-                    "confirm_hardware_estop=true to command physical Servo ID 6."
+                    "Running safely in simulation. Live Servo ID 6 needs L1_ATOMIC_ASSIST, armed motors and "
+                    "a signed AUTHORIZE for this exact command (live_hardware=true, authorization)."
                 )
 
             code, payload = _grip_resp(
@@ -4836,12 +5425,30 @@ class RobotGateRuntime:
                 auto_dem=auto_dem,
             )
 
-        # Case B: L1+ live hardware requested WITHOUT hardwired 12V kill-switch confirmation -> fail-closed DENY
-        if not estop_confirmed:
-            reason = (
-                "HARDWARE_ESTOP_UNCONFIRMED: live Servo ID 6 motion requires explicit operator confirmation "
-                "of physical hardwired 12V ISO 13850 kill switch (`confirm_hardware_estop=true`)."
+        # Case B: human second factor. A signed RCAN AUTHORIZE bound to exactly this command;
+        # `confirm_hardware_estop` is ignored (the bound E-stop attestation replaces it).
+        try:
+            grip_plan = canonical_gripper_command(
+                action=action,
+                position_pct=position_pct,
+                force_n=force_n,
+                material=material,
+                mass_kg=mass_kg,
+                port=port,
             )
+            grip_bytes = canonical_bytes(grip_plan)
+            approval = None
+            lease_ticket = None
+            if authorization is None or authorization == {}:
+                lease_ticket = self.full_auto.lease_ticket(
+                    skill_hash, action="plan.execute", motion=(PLAN_KIND_GRIPPER, grip_plan["args"])
+                )
+            if lease_ticket is None:
+                approval = self.hitl.check_plan(authorization, plan_kind=PLAN_KIND_GRIPPER, plan_bytes=grip_bytes)
+        except (HitlDenied, ValueError) as exc:
+            h_code = exc.code if isinstance(exc, HitlDenied) else CODE_PLAN_MISMATCH
+            h_reason = exc.reason if isinstance(exc, HitlDenied) else str(exc)
+            reason = f"{h_code}: {h_reason}"
             return _grip_resp(
                 200,
                 act_val=act,
@@ -4852,7 +5459,10 @@ class RobotGateRuntime:
                 hw_eligible=True,
                 hand_hal_val=hal_dict,
                 reason=reason,
-                hint="Verify physical hardwired 12V power cutoff / ISO 13850 E-stop is within reach and pass confirm_hardware_estop=true.",
+                hint=(
+                    "Dry-run this exact command (POST /v1/plan/dry-run with kind 'gripper.command'), have a "
+                    "pinned approver sign it on their phone, and send the AUTHORIZE as `authorization`."
+                ),
                 audit_details={
                     "mode": "blocked",
                     "action": act,
@@ -4860,9 +5470,10 @@ class RobotGateRuntime:
                     "trust_level": trust_name,
                     "reason": reason,
                 },
+                code=h_code,
             )
 
-        # Case C: L1+ live hardware WITH confirm_hardware_estop=True -> Pre-flight ALL 6 servos first!
+        # Case C: L1+ live hardware with an accepted AUTHORIZE -> Pre-flight ALL 6 servos first!
         preflight = self.servo_bus.read_all_servos(
             port=port,
             min_voltage_v=BOB_LIVE_PREFLIGHT_MIN_V,
@@ -4918,11 +5529,34 @@ class RobotGateRuntime:
         eff_grip_speed_cap = caps["speed_cap_pct"]
         eff_grip_steps_s = GRIPPER_DEFAULT_SPEED_STEPS_S if trust_lvl == 1 else min(GRIPPER_MAX_SPEED_STEPS_S, 500)
         try:
-            hw_res = self.servo_bus.write_gripper_goal_position(
-                target_steps=target_steps,
-                port=port,
-                speed_steps_s=eff_grip_steps_s,
-                torque_limit=GRIPPER_TORQUE_LIMIT_RAW,
+            with (
+                self.hitl.dispatch(approval)
+                if approval is not None
+                else self.full_auto.dispatch(
+                    lease_ticket, {"plan_kind": PLAN_KIND_GRIPPER, "plan_hash": plan_hash_of(grip_bytes)}
+                )
+            ):
+                hw_res = self.servo_bus.write_gripper_goal_position(
+                    target_steps=target_steps,
+                    port=port,
+                    speed_steps_s=eff_grip_steps_s,
+                    torque_limit=GRIPPER_TORQUE_LIMIT_RAW,
+                )
+        except HitlDenied as exc:
+            reason = f"{exc.code}: {exc.reason}"
+            return _grip_resp(
+                200,
+                act_val=act,
+                req_pct=pct,
+                t_steps=target_steps,
+                j_width=jaw_width_mm,
+                trust_rec_override=trust_rec,
+                hw_eligible=True,
+                hand_hal_val=hal_dict,
+                reason=reason,
+                hint="Ask the approver for a fresh AUTHORIZE for a new dry-run of this command.",
+                audit_details={"mode": "blocked", "action": act, "position_pct": pct, "reason": reason},
+                code=exc.code,
             )
         except Exception as exc:
             reason = f"HARDWARE_WRITE_ERROR: {type(exc).__name__}: {exc}"
@@ -4956,6 +5590,7 @@ class RobotGateRuntime:
             f"(speed<={eff_grip_speed_cap}%, torque<=40%); readback={readback['position_steps']} steps ({actual_pct:.1f}%), "
             f"load={readback['load_pct']}%, V={readback['voltage_v']}V, T={readback['temp_c']}C."
         )
+        grip_auth = _authority_details(approval, lease_ticket, plan_hash_of(grip_bytes))
         code, payload = _grip_resp(
             200,
             decision="ALLOW",
@@ -4988,9 +5623,18 @@ class RobotGateRuntime:
                 "readback_pct": actual_pct,
                 "readback_load_pct": readback["load_pct"],
                 "trust_level": trust_name,
-                "confirm_hardware_estop": True,
                 "executed_on_hardware": True,
                 "hand_hal_sha256": hal_verdict.verdict_sha256,
+                **grip_auth,
+            },
+        )
+        self.record_gate_run(
+            "execute_receipt",
+            {
+                "audit_hash": payload["audit_hash"],
+                "plan_kind": "gripper.command",
+                "plan_hash": grip_auth["plan_hash"],
+                "authority": grip_auth["authority"],
             },
         )
         with self._lock:
@@ -5218,8 +5862,13 @@ class RobotGateRuntime:
         provider: str = "auto",
         execute_if_approved: bool = False,
         confirm_hardware_estop: bool = False,
+        authorization: Any = None,
     ) -> dict[str, Any]:
-        """Natural-language LLM command planner routed through Rust graft-core + Hand HAL + Semantic Guard + Trust Ladder."""
+        """Natural-language LLM command planner routed through Rust graft-core + Hand HAL + Semantic Guard + Trust Ladder.
+
+        A live move from chat goes through `move_bob` / `command_gripper` and needs `authorization`
+        (a signed AUTHORIZE for the dry-run of that exact move); the boolean alone never moves anything.
+        """
         text = str(message or "").strip()
         manifest = load_manifest(self.root / self.config.manifest_path)
         emb = manifest.get_embodiment(self.config.embodiment)
@@ -5369,7 +6018,7 @@ class RobotGateRuntime:
             # Evaluate through command_gripper: ALWAYS sim-only in L0_OBSERVE or when execute_if_approved is False!
             allow_live_exec = bool(
                 execute_if_approved
-                and confirm_hardware_estop
+                and (confirm_hardware_estop or authorization is not None)
                 and trust_lvl >= int(TrustLevel.L1_ATOMIC_ASSIST)
             )
             http_status, g_res = self.command_gripper(
@@ -5378,6 +6027,7 @@ class RobotGateRuntime:
                 live_hardware=allow_live_exec,
                 confirm_hardware_estop=confirm_hardware_estop,
                 force_n=force_n,
+                authorization=authorization,
             )
             gripper_result = g_res
             executed_on_hardware = bool(g_res.get("executed_on_hardware", False))
@@ -5410,7 +6060,7 @@ class RobotGateRuntime:
                 else:
                     reason = (
                         f"parallel_2f Hand HAL passed ({g_res['jaw_width_mm']}mm) at {trust_name}; "
-                        "awaiting operator click on Approve & Execute with confirm_hardware_estop=true."
+                        "awaiting a signed approval from a pinned approver for this exact command."
                     )
                     assistant_reply = (
                         f"Gripper proposal ({act} -> {g_res['position_pct']:.1f}%) passed Hand HAL checks at {trust_name}. "
@@ -5467,7 +6117,7 @@ class RobotGateRuntime:
                 else:
                     allow_live_arm = bool(
                         execute_if_approved
-                        and confirm_hardware_estop
+                        and (confirm_hardware_estop or authorization is not None)
                         and trust_lvl >= int(TrustLevel.L1_ATOMIC_ASSIST)
                     )
                     if allow_live_arm:
@@ -5476,8 +6126,8 @@ class RobotGateRuntime:
                             xyz_m=None if pose_name else list(xyz_tuple),
                             force_n=force_n,
                             live_hardware=True,
-                            confirm_hardware_estop=True,
                             skill_hash=self.active_frozen_skill_hash,
+                            authorization=authorization,
                         )
                         arm_result = m_res
                         executed_on_hardware = bool(m_res.get("executed_on_hardware", False))
@@ -5508,7 +6158,7 @@ class RobotGateRuntime:
                         else:
                             reason = (
                                 f"Envelope 0.2 PASS (h={margin_m}m) at {trust_name}; "
-                                "awaiting operator Approve & Execute with confirm_hardware_estop=true."
+                                "awaiting a signed approval from a pinned approver for this exact move."
                             )
                             assistant_reply = (
                                 f"{target_lbl} passed Rust graft-core Envelope 0.2 (margin h={margin_m}m) at {trust_name}. "
@@ -5559,7 +6209,14 @@ class RobotGateRuntime:
             },
         )
 
+        hitl_code = None
+        for sub in (arm_result, gripper_result):
+            if isinstance(sub, dict) and sub.get("code"):
+                hitl_code = sub.get("code")
         return {
+            "decision": gate_verdict,
+            "allowed": gate_verdict == "ALLOW",
+            "code": hitl_code,
             "assistant_reply": assistant_reply,
             "llm_backend": llm_backend,
             "intent": intent,
@@ -5587,6 +6244,27 @@ _ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _SIMPLE_CSRF_CONTENT_TYPES = frozenset(
     {"text/plain", "application/x-www-form-urlencoded", "multipart/form-data"}
 )
+
+
+_BOB_MOVE_ARG_KEYS = ("pose", "joints_deg", "xyz_m", "gripper_pct", "speed_pct", "force_n", "skill_hash", "port")
+_GRIPPER_ARG_KEYS = ("action", "position_pct", "force_n", "material", "mass_kg", "port")
+
+
+def _proposer_id(request: Any, payload: dict[str, Any]) -> str:
+    """Who proposed an action, for the card and the DENY throttle (never an authority)."""
+    raw = payload.get("proposer_id") if isinstance(payload, dict) else None
+    if not raw and request is not None:
+        raw = request.headers.get("x-graft-agent")
+        if not raw and getattr(request, "client", None) is not None:
+            raw = f"agent:{request.client.host}"
+    text = str(raw or DEFAULT_PROPOSER).strip()[:128]
+    return text or DEFAULT_PROPOSER
+
+
+def _confidence(raw: Any) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
+        return 0.0
+    return max(0.0, min(1.0, float(raw)))
 
 
 def _is_loopback_host(host: str | None) -> bool:
@@ -5673,13 +6351,20 @@ def create_app(
     watchdog_url: str | None = None,
     enable_watchdog_pusher: bool = False,
     watchdog_heartbeat_interval_s: float = 0.1,
+    tls_sha256: str | None = None,
+    full_auto_watchdog_interval_s: float | None = None,
 ):
-    """Build the FastAPI app for `robot-gate serve` (API + Offline Graft Cell Console UI)."""
+    """Build the FastAPI app for `robot-gate serve` (API + Offline Graft Cell Console UI).
+
+    ``tls_sha256``: fingerprint of the serving certificate (``serve --tls``), shown on the console
+    and put in the pairing QR. ``full_auto_watchdog_interval_s``: run the full-auto dead-man check
+    in the background at this interval (``serve`` uses 1 s; status reads and moves also check)."""
     import tempfile
 
     from fastapi import Body, FastAPI, HTTPException, Request
     from fastapi.middleware.cors import CORSMiddleware
     from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+    from starlette.concurrency import run_in_threadpool
 
     from .compliance_pack import generate_compliance_pack, verify_compliance_pack
     from .telemetry import ActuatorReading, HardwareSnapshot, evaluate_hardware_drift
@@ -5696,11 +6381,15 @@ def create_app(
     if api_token is not None and api_token.strip():
         runtime._configured_api_token = api_token.strip()
 
+    if full_auto_watchdog_interval_s is not None and full_auto_watchdog_interval_s > 0:
+        runtime.full_auto.start_watchdog(float(full_auto_watchdog_interval_s))
+
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
         try:
             yield
         finally:
+            runtime.full_auto.stop_watchdog()
             runtime.shutdown()
 
     import inspect
@@ -5740,6 +6429,7 @@ def create_app(
     app.state.runtime = runtime
     app.state.bind_host = bind_host
     app.state.clear_token = _resolve_clear_token(runtime)
+    app.state.tls_sha256 = tls_sha256
 
     def _audit_clear_denial(path: str, reason: str, details: dict[str, Any] | None = None) -> None:
         if path == "/v1/release":
@@ -5815,8 +6505,48 @@ def create_app(
                 api_token if api_token is not None else (os.environ.get("GRAFT_API_TOKEN") or "")
             ).strip()
             non_loopback = not _is_loopback_host(bind_host)
+            path = request.url.path
+            auth_header = (request.headers.get("authorization") or "").strip()
+            _scheme, _, presented = auth_header.partition(" ")
+            presented = presented.strip() if _scheme.lower() == "bearer" else ""
+            device = runtime.device_bearers.verify(presented) if presented.startswith("rgd_") else None
+            request.state.device = None
+            bearer_checked = False
 
-            if request.url.path.startswith("/v1/") and (configured or non_loopback):
+            if path in STOP_ROUTES or path == PAIRING_COMPLETE_ROUTE:
+                # A stop never needs a bearer (rate-limited and audited in the route). Pairing
+                # completion is gated by the one-time code from the console QR.
+                bearer_checked = True
+            elif path.startswith("/v1/") and presented.startswith("rgd_"):
+                # A per-device bearer: transport only, limited to its scopes, never authority.
+                need = required_scope(method, path)
+                if device is None or need is None or need not in device.scopes:
+                    code = "DEVICE_BEARER_INVALID" if device is None else "DEVICE_SCOPE_DENIED"
+                    append_audit_record(
+                        workspace_root / config.audit_path,
+                        event="device.bearer",
+                        decision="DENY",
+                        details={
+                            "endpoint": path,
+                            "code": code,
+                            "device_id": device.device_id if device else None,
+                            "scope_needed": need,
+                        },
+                    )
+                    return JSONResponse(
+                        status_code=401 if device is None else 403,
+                        content=deny_body(
+                            code,
+                            "unknown or revoked device bearer"
+                            if device is None
+                            else f"this device bearer has no '{need or 'console'}' scope for {path}",
+                        ),
+                        headers={"WWW-Authenticate": "Bearer"} if device is None else None,
+                    )
+                request.state.device = device
+                bearer_checked = True
+
+            if not bearer_checked and path.startswith("/v1/") and (configured or non_loopback):
                 if not configured:
                     if request.url.path in ("/v1/estop/clear", "/v1/release", "/v1/interop/peers"):
                         _audit_clear_denial(request.url.path, "GRAFT_API_TOKEN_REQUIRED")
@@ -5849,7 +6579,9 @@ def create_app(
                         headers={"WWW-Authenticate": "Bearer"},
                     )
 
-            csrf_err = _validate_loopback_csrf(
+            # Stops skip the CSRF guard too: the worst a forged stop can do is stop the robot,
+            # so a cross-origin, sendBeacon or text/plain HOLD is honoured, never refused.
+            csrf_err = None if path in STOP_ROUTES else _validate_loopback_csrf(
                 method=method,
                 headers=request.headers,
                 require_loopback_origin=(not non_loopback) or (not configured),
@@ -5869,10 +6601,27 @@ def create_app(
         return runtime.console_state()
 
     @app.post("/v1/trust/record-run")
-    def post_trust_record_run(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-        return runtime.trust_record_run(
-            robot_id=payload.get("robot_id"),
-            skill_name=str(payload.get("skill_name") or "verified_dry_run"),
+    def post_trust_record_run(payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
+        """Refused. Clean runs are gate-internal: the gate records them from its own dry-run and
+        execute receipts, so no caller can manufacture promotion evidence."""
+        msg = (
+            "TRUST_RECORD_RUN_GATE_INTERNAL: robot-gate records clean runs itself from its own "
+            "dry-run (L0) and execute (L1+) receipts; external posts are refused."
+        )
+        append_audit_record(
+            workspace_root / config.audit_path,
+            event="trust.record_run",
+            decision="DENY",
+            details={"reason": msg, "skill_name": str(payload.get("skill_name") or "")[:80]},
+        )
+        return JSONResponse(
+            status_code=403,
+            content={
+                "detail": msg,
+                "decision": "DENY",
+                "allowed": False,
+                "code": "TRUST_RECORD_RUN_GATE_INTERNAL",
+            },
         )
 
     @app.post("/v1/trust/promote")
@@ -5910,10 +6659,78 @@ def create_app(
             frozen_skill_name=payload.get("frozen_skill_name"),
             check_servo_health=check_servos,
             port=payload.get("port"),
+            authorization=payload.get("authorization"),
         )
         if not ok:
-            raise HTTPException(status_code=status_code, detail=res.get("error", "trust promotion refused"))
+            body = {"detail": res.get("error", "trust promotion refused"), "decision": "DENY", "allowed": False, **res}
+            return JSONResponse(status_code=status_code, content=body)
         return res
+
+    @app.post("/v1/trust/request-promotion")
+    def post_trust_request_promotion(
+        request: Request, payload: dict[str, Any] = Body(default_factory=dict)
+    ) -> JSONResponse:
+        """Hold a promotion (or, with `to_level` equal to the current tier and `arm: true`, an arm)
+        as the cell's one pending item. A person approves it with a signed AUTHORIZE."""
+        raw_to = payload.get("to_level")
+        to_level: int | None = None
+        if raw_to is not None:
+            try:
+                to_level = (
+                    int(str(raw_to).strip().upper().lstrip("L")[0])
+                    if isinstance(raw_to, str)
+                    else int(raw_to)
+                )
+            except (ValueError, IndexError):
+                return JSONResponse(status_code=422, content=deny_body("HITL_BAD_REQUEST", "to_level must be 0-3 or L0-L3"))
+        try:
+            item = runtime.hitl.request_promotion(
+                arm=bool(payload.get("arm", False)),
+                to_level=to_level,
+                auth_qr_session_id=payload.get("auth_qr_session_id"),
+                proposer_id=_proposer_id(request, payload),
+            )
+        except HitlDenied as exc:
+            return JSONResponse(status_code=412, content=deny_body(exc.code, exc.reason))
+        return JSONResponse(status_code=200, content={"decision": "PENDING", **item.public_view()})
+
+    @app.get("/v1/pending")
+    def get_pending() -> dict[str, Any]:
+        """The cell's one pending item (if any), the E-stop attestation state, and the cell key
+        the phone checks PENDING_AUTH signatures against."""
+        return runtime.hitl.status()
+
+    @app.post("/v1/pending/reject")
+    def post_pending_reject(payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
+        """A person's signed REJECT of the pending item. Drops it and counts toward the agent throttle."""
+        try:
+            return JSONResponse(status_code=200, content=runtime.hitl.reject(payload.get("authorization")))
+        except HitlDenied as exc:
+            return JSONResponse(status_code=403, content=deny_body(exc.code, exc.reason))
+
+    @app.post("/v1/hitl/estop-attest/request")
+    def post_estop_attest_request(payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
+        """Ask a person to press, watch and release the hardwired E-stop and sign the statement."""
+        try:
+            item = runtime.hitl.request_estop_attestation(
+                stop_device_id=payload.get("stop_device_id"),
+                auth_qr_session_id=payload.get("auth_qr_session_id"),
+            )
+        except HitlDenied as exc:
+            return JSONResponse(status_code=412, content=deny_body(exc.code, exc.reason))
+        return JSONResponse(status_code=200, content={"decision": "PENDING", **item.public_view()})
+
+    @app.post("/v1/hitl/estop-attest")
+    def post_estop_attest(payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
+        """Record a signed E-stop attestation (a human statement, not machine verification)."""
+        try:
+            att = runtime.hitl.submit_estop_attestation(payload.get("authorization"))
+        except HitlDenied as exc:
+            return JSONResponse(status_code=403, content=deny_body(exc.code, exc.reason))
+        return JSONResponse(
+            status_code=200,
+            content={"decision": "ALLOW", "allowed": True, **att.public_view(), "is_hardware_estop": False},
+        )
 
     @app.post("/v1/trust/demote")
     def post_trust_demote(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
@@ -5972,9 +6789,50 @@ def create_app(
             raise HTTPException(status_code=status_code, detail=res.get("error", "ratchet dismiss failed"))
         return res
 
+    def _stop_source(request: Request) -> str:
+        host = (request.client.host if request.client else "") or "unknown"
+        return host
+
+    def _rate_limited_stop(request: Request, kind: str, reason: str, run: Any) -> dict[str, Any]:
+        """Stops need no bearer and are never refused. Over the per-source limit, a stop that
+        would not change the latch (it is already latched) skips its repeat work and audit row."""
+        source = _stop_source(request)
+        process, suppressed = runtime.hold_limiter.admit(source, latch_clear=not runtime.estop_latched)
+        if not process:
+            return {
+                "hold_latched": True,
+                "estop_latched": True,
+                "rate_limited": True,
+                "already_latched": True,
+                "reason": runtime.estop_reason,
+                "is_hardware_estop": False,
+                "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
+            }
+        if suppressed:
+            append_audit_record(
+                workspace_root / config.audit_path,
+                event=f"{kind}.rate_limited",
+                decision="LATCHED",
+                details={"source": source, "suppressed": suppressed},
+            )
+        out = run(reason)
+        return {**out, "rate_limited": False}
+
+    async def _lenient_stop_reason(request: Request, default: str) -> str:
+        """Read a stop's optional reason without ever failing: any body (none, not JSON, not an
+        object, any Content-Type) still stops the robot, with the default reason."""
+        try:
+            raw = await request.body()
+            data = json.loads(raw) if raw else None
+        except Exception:
+            data = None
+        reason = data.get("reason") if isinstance(data, dict) else None
+        return str(reason)[:500] if reason else default
+
     @app.post("/v1/hold")
-    def post_hold(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-        return runtime.engage_hold(str(payload.get("reason") or "operator_software_hold"))
+    async def post_hold(request: Request) -> dict[str, Any]:
+        reason = await _lenient_stop_reason(request, "operator_software_hold")
+        return await run_in_threadpool(_rate_limited_stop, request, "hold", reason, runtime.engage_hold)
 
     @app.post("/v1/release")
     def post_release(
@@ -6268,8 +7126,227 @@ def create_app(
             confirm_hardware_estop=bool(payload.get("confirm_hardware_estop", False)),
             skill_hash=payload.get("skill_hash"),
             port=payload.get("port"),
+            authorization=payload.get("authorization"),
         )
         return JSONResponse(status_code=status_code, content=body)
+
+    # ------------------------------------------------------------------
+    # Full auto (L3_AUTONOMOUS_FROZEN) from the phone: a fresh signed AUTHORIZE activates the
+    # existing autonomy lease; the phone's signed heartbeat is the dead-man; HOLD always ends it.
+    # ------------------------------------------------------------------
+    @app.get("/v1/autonomy/full-auto")
+    def get_full_auto() -> dict[str, Any]:
+        """Full-auto state for the phone, glasses and Watch: on/off, time left, heartbeat age."""
+        runtime.full_auto.tick()
+        return runtime.full_auto.status()
+
+    @app.post("/v1/autonomy/full-auto/request")
+    def post_full_auto_request(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
+        """Hold the full-auto unlock card (`autonomy.lease`) for the named approver's Face ID.
+
+        Only a paired phone may ask: a device bearer with the authorize scope. The heartbeat
+        device id is that bearer's device id; a `device_id` in the body is ignored."""
+        device = getattr(request.state, "device", None)
+        if device is None or SCOPE_AUTHORIZE not in device.scopes:
+            reason = (
+                "full auto is requested from a paired phone: send its device bearer "
+                "(Authorization: Bearer rgd_...) with the authorize scope"
+            )
+            append_audit_record(
+                workspace_root / config.audit_path,
+                event="autonomy.full_auto.request",
+                decision="DENY",
+                details={"code": "FULL_AUTO_DEVICE_REQUIRED", "device_id": device.device_id if device else None},
+            )
+            return JSONResponse(status_code=403, content=deny_body("FULL_AUTO_DEVICE_REQUIRED", reason))
+        try:
+            item = runtime.full_auto.request(
+                payload,
+                proposer_id=_proposer_id(request, payload),
+                device_id=device.device_id,
+                device_principal_id=device.principal_id,
+            )
+        except HitlDenied as exc:
+            status = 409 if exc.code == "FULL_AUTO_REQUEST_HELD_BY_ANOTHER_DEVICE" else 412
+            return JSONResponse(status_code=status, content=deny_body(exc.code, exc.reason))
+        return JSONResponse(status_code=200, content={"decision": "PENDING", **item.public_view()})
+
+    @app.post("/v1/autonomy/full-auto/activate")
+    def post_full_auto_activate(payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
+        """Turn full auto on with the fresh AUTHORIZE for the pending `autonomy.lease` card."""
+        try:
+            body = runtime.full_auto.activate(payload.get("authorization"))
+        except HitlDenied as exc:
+            return JSONResponse(status_code=403, content=deny_body(exc.code, exc.reason))
+        return JSONResponse(status_code=200, content=body)
+
+    @app.post("/v1/autonomy/full-auto/heartbeat")
+    def post_full_auto_heartbeat(payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
+        """The phone's signed dead-man heartbeat (PENDANT_HEARTBEAT shape + lease_id, seq)."""
+        try:
+            body = runtime.full_auto.heartbeat(payload.get("heartbeat", payload))
+        except HitlDenied as exc:
+            return JSONResponse(status_code=403, content=deny_body(exc.code, exc.reason))
+        return JSONResponse(status_code=200, content=body)
+
+    @app.post("/v1/autonomy/full-auto/end")
+    def post_full_auto_end(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        """Turn full auto off (back to L2). Needs no approval; HOLD also ends it."""
+        return runtime.full_auto.end(str(payload.get("reason") or "operator_ended")[:120])
+
+    # ------------------------------------------------------------------
+    # RG-4 / RG-5: console pairing, approver enrollment, per-device bearers. The console routes
+    # answer only on loopback and only with the clear token a person types at the console.
+    # ------------------------------------------------------------------
+    def _require_console(request: Request, *, action_label: str) -> None:
+        host = (request.client.host if request.client else "") or ""
+        if not _is_loopback_host(host):
+            append_audit_record(
+                workspace_root / config.audit_path,
+                event="console.denied",
+                decision="DENY",
+                details={"endpoint": str(request.url.path), "reason": "CONSOLE_LOOPBACK_ONLY"},
+            )
+            raise HTTPException(status_code=403, detail=f"CONSOLE_LOOPBACK_ONLY: {action_label} only at the cell console")
+        _verify_admin_clear_token(request, action_label=action_label)
+
+    @app.get("/v1/console/tls")
+    def get_console_tls(request: Request) -> dict[str, Any]:
+        """The TLS certificate fingerprint, for the console screen only (the phone pins it from the QR)."""
+        _require_console(request, action_label="read the TLS fingerprint")
+        fp = getattr(app.state, "tls_sha256", None)
+        return {"tls": bool(fp), "sha256": fp, "display": format_tls_fingerprint(fp) if fp else None}
+
+    @app.post("/v1/pair/begin")
+    def post_pair_begin(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        """Start a pairing session and return its QR (gate URL, TLS pin, RURI, cell key, one-time
+        code, Auth QR session). Console only."""
+        _require_console(request, action_label="start pairing")
+        gate_url = str(payload.get("gate_url") or "").strip() or str(request.base_url).rstrip("/")
+        tls_sha = getattr(app.state, "tls_sha256", None)
+        sess, _code = runtime.pairing.begin(
+            gate_url=gate_url, tls_sha256=tls_sha, ruri=runtime.hitl.ruri(), cell_key=runtime.hitl.cell_public()
+        )
+        qr_text = base64.urlsafe_b64encode(json.dumps(sess.qr, separators=(",", ":")).encode()).decode().rstrip("=")
+        qr_svg = None
+        try:
+            import segno
+
+            qr_svg = segno.make(qr_text, error="m").svg_data_uri(scale=4)
+        except Exception:  # noqa: BLE001 - the text form still works
+            qr_svg = None
+        append_audit_record(
+            workspace_root / config.audit_path,
+            event="pair.begin",
+            decision="ALLOW",
+            details={"pairing_id": sess.pairing_id, "tls": bool(tls_sha), "gate_url": gate_url},
+        )
+        warn = None
+        if not tls_sha and not _is_loopback_host(urlparse(gate_url).hostname or ""):
+            warn = "This gate has no TLS. The phone refuses to pair with a non-loopback gate without TLS (serve --tls)."
+        return {
+            "pairing_id": sess.pairing_id,
+            "qr": sess.qr,
+            "qr_text": qr_text,
+            "qr_svg_data_uri": qr_svg,
+            "expires_at_ms": sess.qr["expires_at_ms"],
+            "warning": warn,
+        }
+
+    @app.post("/v1/pair/complete")
+    def post_pair_complete(payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
+        """The phone finishes pairing with the one-time code. Returns its device bearer once and
+        holds its approver enrollment until a person confirms the fingerprint at the console."""
+        try:
+            sess = runtime.pairing.take(str(payload.get("one_time_code") or ""))
+        except PairingError as exc:
+            append_audit_record(
+                workspace_root / config.audit_path, event="pair.complete", decision="DENY", details={"code": exc.code}
+            )
+            return JSONResponse(status_code=exc.status, content=deny_body(exc.code, exc.reason))
+        kind = str(payload.get("kind") or "phone")
+        enrollment_view = None
+        entry = fp = None
+        if payload.get("enrollment") is not None:
+            try:
+                entry, fp = entry_from_enrollment(decode_enrollment(payload["enrollment"]))
+            except Exception as exc:  # noqa: BLE001 - any malformed payload is a refusal
+                return JSONResponse(status_code=422, content=deny_body("ENROLLMENT_INVALID", str(exc)[:240]))
+        try:
+            rec, token = runtime.device_bearers.issue(
+                label=str(payload.get("device_label") or kind), kind=kind, principal_id=entry["principal_id"] if entry else None
+            )
+        except ValueError as exc:
+            return JSONResponse(status_code=422, content=deny_body("PAIRING_BAD_REQUEST", str(exc)))
+        if entry is not None and fp is not None:
+            enrollment_view = runtime.pairing.hold_enrollment(sess, rec.device_id, entry, fp).public_view()
+        append_audit_record(
+            workspace_root / config.audit_path,
+            event="pair.complete",
+            decision="ALLOW",
+            details={
+                "pairing_id": sess.pairing_id,
+                "device_id": rec.device_id,
+                "kind": kind,
+                "scopes": list(rec.scopes),
+                "enrollment_fingerprint": fp,
+            },
+        )
+        return JSONResponse(
+            status_code=200,
+            content={
+                "device_id": rec.device_id,
+                "bearer": token,
+                "scopes": list(rec.scopes),
+                "auth_qr_session_id": sess.auth_qr_session_id,
+                "enrollment": enrollment_view,
+                "note": "The bearer is shown once. It lets the device in; it never approves anything.",
+            },
+        )
+
+    @app.get("/v1/pair/enrollments")
+    def get_pair_enrollments() -> dict[str, Any]:
+        """Enrollments waiting for a person to compare fingerprints at the console (public keys only)."""
+        return {"enrollments": [e.public_view() for e in runtime.pairing.pending_enrollments()]}
+
+    @app.get("/v1/pair/devices")
+    def get_pair_devices() -> dict[str, Any]:
+        return {"devices": runtime.device_bearers.devices()}
+
+    @app.post("/v1/pair/revoke")
+    def post_pair_revoke(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
+        """Revoke a device bearer. Console only."""
+        _require_console(request, action_label="revoke a device")
+        rec = runtime.device_bearers.revoke(str(payload.get("device_id") or ""), reason=str(payload.get("reason") or "revoked_at_console"))
+        if rec is None:
+            return JSONResponse(status_code=404, content=deny_body("DEVICE_NOT_FOUND", "no such device"))
+        append_audit_record(
+            workspace_root / config.audit_path, event="pair.revoke", decision="ALLOW", details={"device_id": rec.device_id}
+        )
+        return JSONResponse(status_code=200, content={"revoked": True, **rec.public_view()})
+
+    @app.post("/v1/approvers/enroll")
+    def post_approvers_enroll(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
+        """A person at the console confirms the fingerprint (clear token, tier=commission). The gate
+        pins the key in ROBOT.md safety.hitl_approvers, re-signs ROBOT.md, and drops the cell to L0."""
+        _require_console(request, action_label="enroll an approver")
+        if str(payload.get("tier") or "") != "commission":
+            return JSONResponse(status_code=403, content=deny_body("COMMISSION_TIER_REQUIRED", "enrollment requires tier='commission'"))
+        try:
+            ok, body = runtime.enroll_approver(
+                pairing_id=str(payload.get("pairing_id") or ""),
+                fingerprint=str(payload.get("fingerprint") or ""),
+                operator=str(payload.get("operator") or "console"),
+            )
+        except PairingError as exc:
+            append_audit_record(
+                workspace_root / config.audit_path,
+                event="approvers.enroll",
+                decision="DENY",
+                details={"code": exc.code, "pairing_id": str(payload.get("pairing_id") or "")[:40]},
+            )
+            return JSONResponse(status_code=exc.status, content=deny_body(exc.code, exc.reason))
+        return JSONResponse(status_code=200 if ok else 409, content=body)
 
     @app.get("/v1/autonomy/runner")
     def get_autonomy_runner() -> dict[str, Any]:
@@ -6299,6 +7376,8 @@ def create_app(
             material=str(payload.get("material") or "hdpe_shop_tote"),
             mass_kg=payload.get("mass_kg", 0.10),
             port=payload.get("port"),
+            authorization=payload.get("authorization"),
+            skill_hash=payload.get("skill_hash"),
         )
         return JSONResponse(status_code=status_code, content=body)
 
@@ -6313,6 +7392,7 @@ def create_app(
             provider=str(payload.get("provider") or "auto"),
             execute_if_approved=bool(payload.get("execute_if_approved", False)),
             confirm_hardware_estop=bool(payload.get("confirm_hardware_estop", False)),
+            authorization=payload.get("authorization"),
         )
 
     @app.post("/v1/check")
@@ -6414,11 +7494,19 @@ def create_app(
         }
 
     @app.post("/v1/arm")
-    def post_arm() -> dict[str, Any]:
-        ok, msg = runtime.arm()
+    def post_arm(payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
+        """Arm the motors. Needs `authorization`: a signed AUTHORIZE for the pending arm request."""
+        ok, msg = runtime.arm(authorization=(payload or {}).get("authorization"))
         if not ok:
-            raise HTTPException(status_code=412, detail=msg)
-        return {"armed": True, "mode": runtime.mode, "message": msg}
+            code = msg.split(":", 1)[0] if msg.startswith("HITL_") else None
+            return JSONResponse(
+                status_code=403 if code else 412,
+                content={"detail": msg, "decision": "DENY", "allowed": False, "code": code, "armed": False},
+            )
+        return JSONResponse(
+            status_code=200,
+            content={"armed": True, "mode": runtime.mode, "message": msg, "decision": "ALLOW", "allowed": True},
+        )
 
     @app.post("/v1/disarm")
     def post_disarm() -> dict[str, Any]:
@@ -6426,8 +7514,9 @@ def create_app(
         return {"armed": False, "mode": runtime.mode}
 
     @app.post("/v1/estop")
-    def post_estop(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-        return runtime.latch_estop(str(payload.get("reason", "operator_estop")))
+    async def post_estop(request: Request) -> dict[str, Any]:
+        reason = await _lenient_stop_reason(request, "operator_estop")
+        return await run_in_threadpool(_rate_limited_stop, request, "estop", reason, runtime.latch_estop)
 
     @app.post("/v1/estop/clear")
     def post_clear_estop(
@@ -6464,6 +7553,11 @@ def create_app(
         lines = [ln for ln in audit_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
         return {"records": [json.loads(ln) for ln in lines[-limit:]]}
 
+    @app.get("/v1/audit/gate-decisions")
+    def get_gate_decisions() -> dict[str, Any]:
+        """The Bounded Embodiment gate-decision-0.1 records and their chain check."""
+        return runtime._gate_decisions_export()
+
     @app.get("/v1/audit/verify")
     def get_audit_verify() -> dict[str, Any]:
         res = verify_audit_chain(workspace_root / config.audit_path)
@@ -6486,19 +7580,149 @@ def create_app(
     approved_dry_runs: dict[str, DryRunResult] = {}
     last_verified_state: dict[str, Any] = {}
 
+    def _hold_for_approval(
+        request: Request,
+        payload: dict[str, Any],
+        *,
+        plan_kind: str,
+        plan: dict[str, Any],
+        plan_bytes: bytes,
+        display: dict[str, Any],
+        extras: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Issue the signed PENDING_AUTH for an allowed dry run (the cell's one pending item)."""
+        try:
+            item = runtime.hitl.propose_plan(
+                plan_kind=plan_kind,
+                plan=plan,
+                plan_bytes=plan_bytes,
+                proposer_id=_proposer_id(request, payload),
+                model_id=str(payload.get("model_id") or "unknown"),
+                confidence=_confidence(payload.get("confidence")),
+                display=display,
+                extras=extras,
+            )
+        except HitlDenied as exc:
+            return {
+                "pending_auth": None,
+                "pending_auth_error": f"{exc.code}: {exc.reason}",
+                "canonical_plan_bytes": base64.b64encode(plan_bytes).decode("ascii"),
+                "plan_kind": plan_kind,
+            }
+        return item.public_view()
+
     @app.post("/v1/plan/dry-run")
-    def post_plan_dry_run(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    def post_plan_dry_run(request: Request, payload: dict[str, Any] = Body(...)) -> JSONResponse:
+        """Dry-run a plan. An allowed dry run becomes the cell's one pending item: a PENDING_AUTH
+        signed by the cell key plus `canonical_plan_bytes` (the exact bytes `plan_hash` covers).
+
+        Plans: an intent plan (`goal`, `steps`), or `{"kind": "bob.move", "args": {...}}`, or
+        `{"kind": "gripper.command", "args": {...}}`. Nothing moves here.
+        """
+        proposer = _proposer_id(request, payload)
+        try:
+            runtime.hitl.throttle_check(proposer)
+        except HitlDenied as exc:
+            return JSONResponse(status_code=429, content=deny_body(exc.code, exc.reason, approved=False))
+        kind = str(payload.get("kind") or PLAN_KIND_INTENT)
+        if kind in (PLAN_KIND_BOB_MOVE, PLAN_KIND_GRIPPER):
+            args = dict(payload.get("args")) if isinstance(payload.get("args"), dict) else {}
+            if "xyz_m" not in args and "target_xyz_m" in args:
+                args["xyz_m"] = args["target_xyz_m"]
+            # No approval card is ever drawn against a ROBOT.md or envelope that no longer verifies.
+            prov_ok, prov_msg = runtime._verify_manifest_and_envelope_provenance()
+            if not prov_ok:
+                runtime.hitl.record_outcome(proposer, denied=True)
+                return JSONResponse(
+                    status_code=200,
+                    content=deny_body("MANIFEST_PROVENANCE_INVALID", str(prov_msg), approved=False),
+                )
+            try:
+                if kind == PLAN_KIND_BOB_MOVE:
+                    plan_doc = canonical_bob_move(**{k: args.get(k) for k in _BOB_MOVE_ARG_KEYS if k in args})
+                    code, verdict = runtime.move_bob(**bob_move_kwargs(plan_doc), preview_only=True)
+                else:
+                    plan_doc = canonical_gripper_command(**{k: args.get(k) for k in _GRIPPER_ARG_KEYS if k in args})
+                    code, verdict = runtime.command_gripper(**gripper_kwargs(plan_doc), preview_only=True)
+                plan_bytes = canonical_bytes(plan_doc)
+            except (TypeError, ValueError) as exc:
+                return JSONResponse(status_code=422, content=deny_body("PLAN_INVALID", str(exc), approved=False))
+            approved = code == 200 and verdict.get("decision") == "ALLOW"
+            runtime.hitl.record_outcome(proposer, denied=not approved)
+            body: dict[str, Any] = {
+                "approved": approved,
+                "decision": "ALLOW" if approved else "DENY",
+                "plan_kind": kind,
+                "plan_hash": plan_hash_of(plan_bytes),
+                "verdict": verdict,
+                "failures": [] if approved else [str(verdict.get("reason") or "denied")],
+            }
+            if approved:
+                runtime.record_gate_run("dry_run", {"plan_kind": kind, "plan_hash": plan_hash_of(plan_bytes)})
+                body.update(
+                    _hold_for_approval(
+                        request,
+                        payload,
+                        plan_kind=kind,
+                        plan=plan_doc,
+                        plan_bytes=plan_bytes,
+                        display={
+                            "verdict": "ALLOW",
+                            "margin_m": verdict.get("margin_m"),
+                            "trust_tier": verdict.get("trust_level_name"),
+                            "speed_cap_pct": verdict.get("speed_cap_pct"),
+                            "torque_cap_pct": verdict.get("torque_cap_pct"),
+                        },
+                    )
+                )
+            return JSONResponse(status_code=code if code >= 400 else 200, content=body)
         try:
             plan = IntentPlan.from_dict(payload)
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         res = dry_run_plan(workspace_root, config, plan)
+        runtime.hitl.record_outcome(proposer, denied=not res.approved)
+        out: dict[str, Any] = {**res.to_dict(), "decision": "ALLOW" if res.approved else "DENY", "plan_kind": PLAN_KIND_INTENT}
         if res.approved:
             approved_dry_runs[res.plan_hash] = res
-        return res.to_dict()
+            runtime.record_gate_run("dry_run", {"plan_kind": PLAN_KIND_INTENT, "plan_hash": res.plan_hash})
+            out.update(
+                _hold_for_approval(
+                    request,
+                    payload,
+                    plan_kind=PLAN_KIND_INTENT,
+                    plan=plan.canonical_payload(),
+                    plan_bytes=plan.canonical_bytes(),
+                    display={"verdict": "ALLOW", "min_cbf_margin_m": res.min_cbf_margin_m, "trust_tier": runtime.hitl.trust_tier_name()},
+                )
+            )
+        return JSONResponse(status_code=200, content=out)
 
     @app.post("/v1/plan/execute")
-    def post_plan_execute(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    def post_plan_execute(payload: dict[str, Any] = Body(...)) -> JSONResponse:
+        """Run a dry-run-approved plan. `{plan_hash, authorization}` runs the pending item; a full
+        intent plan body still works in simulation. Live runs always need `authorization`."""
+        authorization = payload.get("authorization")
+        if "steps" not in payload and payload.get("plan_hash"):
+            item = runtime.hitl.current_pending()
+            if item is None or item.plan_hash != str(payload.get("plan_hash")) or item.plan is None:
+                return JSONResponse(
+                    status_code=200,
+                    content=deny_body(
+                        "HITL_NO_PENDING_ITEM", "no pending plan with that plan_hash (dry-run it first)", succeeded=False
+                    ),
+                )
+            if item.plan_kind == PLAN_KIND_BOB_MOVE:
+                code, body = runtime.move_bob(
+                    **bob_move_kwargs(item.plan), live_hardware=True, authorization=authorization
+                )
+                return JSONResponse(status_code=code, content={**body, "plan_hash": item.plan_hash})
+            if item.plan_kind == PLAN_KIND_GRIPPER:
+                code, body = runtime.command_gripper(
+                    **gripper_kwargs(item.plan), live_hardware=True, authorization=authorization
+                )
+                return JSONResponse(status_code=code, content={**body, "plan_hash": item.plan_hash})
+            payload = dict(item.plan)
         try:
             plan = IntentPlan.from_dict(payload)
         except Exception as exc:
@@ -6513,11 +7737,11 @@ def create_app(
                 swept_samples_checked=0,
                 failures=["plan has not been dry-run approved"],
             )
-        res = execute_verified_plan(runtime, plan, dry_run=dry)
+        res = execute_verified_plan(runtime, plan, dry_run=dry, authorization=authorization)
         if res.succeeded:
             last_verified_state["plan"] = plan
             last_verified_state["exec"] = res
-        return res.to_dict()
+        return JSONResponse(status_code=200, content=res.to_dict())
 
     @app.post("/v1/skills/freeze")
     def post_freeze_skill(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
