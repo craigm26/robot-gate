@@ -29,7 +29,7 @@ from fastapi.testclient import TestClient
 
 from robot_gate.audit import GENESIS_HASH, verify_audit_chain
 from robot_gate.bounded_bridge import build_envelope_doc, sign_envelope_doc
-from hitl_support import Cockpit, Phone, enroll
+from hitl_support import Cockpit, Phone, enroll, record_gate_run
 from robot_gate.gate import GateConfig, run_gate_check
 from robot_gate.manifest import (
     generate_ed25519_keypair,
@@ -339,7 +339,7 @@ def test_trust_promote_refuses_tampered_robot_md_and_envelope_and_logs_audit(
     client = TestClient(app)
     ck = Cockpit(client, TEST_PHONE)
 
-    assert client.post("/v1/trust/record-run", json={"skill_name": "l0_clean"}).status_code == 200
+    record_gate_run(client)
 
     # Tamper ROBOT.md on disk after signing & live check
     m_path = ws_live / "ROBOT.md"
@@ -401,7 +401,7 @@ def test_trust_promote_refuses_tampered_robot_md_and_envelope_and_logs_audit(
     app_sim = create_app(ws_sim, cfg_sim)
     client_sim = TestClient(app_sim)
     ck_sim = Cockpit(client_sim, TEST_PHONE)
-    assert client_sim.post("/v1/trust/record-run", json={"skill_name": "sim_rehearsal"}).status_code == 200
+    record_gate_run(client_sim)
 
     r_sim_blocked = client_sim.post(
         "/v1/trust/promote",

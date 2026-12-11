@@ -1069,7 +1069,7 @@ MISSION_CONTROL_HTML = r"""<!DOCTYPE html>
             <span>Physical 12V Kill Switch / ISO 13850 E-Stop Verified</span>
           </label>
           <input id="frozenSkillHashInput" type="text" value="" aria-label="Frozen YAML skill hash for L3" placeholder="L3 frozen skill hash (optional)" style="width:190px"/>
-          <button onclick="recordCleanRun()">Log Clean Run</button>
+          <button onclick="recordCleanRun()" title="The gate records clean runs itself from its own dry-run and execute receipts">How Runs Are Recorded</button>
           <button class="primary" id="promoteBtn" onclick="promoteTrust()">Promote +1</button>
           <button onclick="promoteBobToLevel(1)">Bench Promote L1 (30%)</button>
           <button class="danger" onclick="demoteBobToL0()">Demote to L0</button>
@@ -4305,8 +4305,9 @@ async function toggleSoftwareHold() {
 }
 
 async function recordCleanRun() {
-  const r = await api('/v1/trust/record-run', { method: 'POST', body: JSON.stringify({ skill_name: 'console_verified_dry_run' }) });
-  if (r.ok) toast(`Logged clean run (${r.data.clean_runs_at_level}/${r.data.runs_needed} at ${r.data.level})`);
+  // Clean runs are gate-internal: an allowed dry run at L0, and a live move the gate dispatched
+  // under a signed approval at L1+. Nobody can log one by hand (POST /v1/trust/record-run is 403).
+  toast('robot-gate records clean runs itself: one allowed dry run at L0, then live moves it ran under a signed approval.', 6000);
   await refreshAll();
 }
 

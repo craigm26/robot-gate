@@ -1115,11 +1115,8 @@ class LocalAutonomyRunner:
 
     def _current_trust_level_name(self) -> str:
         rid = self._robot_id()
-        disk_raw = _safe_read_json(self.root / TRUST_LADDER_REL)
-        # If JS wrote `.robot-gate/trust_ladder.json` (top-level `level`, no `robots` map),
-        # honor it so Workbench JS 2FA L3 unlocks work seamlessly with Python :8785.
-        if isinstance(disk_raw, dict) and "level" in disk_raw and not isinstance(disk_raw.get("robots"), dict):
-            return _normalize_trust_name(disk_raw.get("level"))
+        # The gate's Trust Ladder is the one authoritative store (it adopts demotions written to
+        # disk and ignores raised tiers). A Workbench-written tier counts only in standalone mode.
         if self.trust_ladder is not None:
             return self.trust_ladder.get(rid).level.name
         disk_level = _read_disk_trust_level(self.root, robot_id=rid)

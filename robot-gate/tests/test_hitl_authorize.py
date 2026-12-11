@@ -21,7 +21,7 @@ rh = pytest.importorskip("rcan.hitl")
 from fastapi.routing import APIRoute  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-from hitl_support import Cockpit, Phone, enroll  # noqa: E402
+from hitl_support import Cockpit, Phone, enroll, gate_clean_dry_run  # noqa: E402
 from robot_gate.gate import GateConfig  # noqa: E402
 from robot_gate.hitl import (  # noqa: E402
     CODE_ESTOP_ATTESTATION_REQUIRED,
@@ -112,6 +112,12 @@ def _make_workspace(root: Path, phones: list[Phone]) -> GateConfig:
 
 @pytest.fixture()
 def cell(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    return make_cell(tmp_path, monkeypatch)
+
+
+def make_cell(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """An in-process gate with a mock servo writer, two pinned throwaway approvers and a signed
+    so-arm101 cell (also used by test_gate_decisions_and_trust_authority.py)."""
     monkeypatch.setenv("BOB_CAMERA_DISABLED", "1")
     monkeypatch.setenv("GRAFT_OLLAMA_URL", "http://127.0.0.1:9")
     for var in ("GRAFT_VAULT_API_KEY", "GRAFT_WATCHDOG_URL", "GRAFT_API_TOKEN", "GRAFT_SIGNING_KEY_PATH"):
@@ -180,7 +186,7 @@ def cell(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 def _go_live(cell: SimpleNamespace) -> None:
     """L0 -> L1 with an approved promotion, then a live check, then an approved arm."""
     c = cell.client
-    assert c.post("/v1/trust/record-run", json={"skill_name": "l0_dry_run"}).status_code == 200
+    gate_clean_dry_run(c)
     prom = cell.cockpit.promote()
     assert prom.status_code == 200, prom.json()
     assert prom.json()["to"] == "L1_ATOMIC_ASSIST"
@@ -486,7 +492,7 @@ def test_bus_guard_refuses_a_direct_write(cell: SimpleNamespace) -> None:
 
 def test_arm_and_promote_need_authorize(cell: SimpleNamespace) -> None:
     c = cell.client
-    assert c.post("/v1/trust/record-run", json={"skill_name": "l0"}).status_code == 200
+    gate_clean_dry_run(c)
     legacy = c.post("/v1/trust/promote", json={"hardware_estop_verified": True, "confirm_hardware_estop": True})
     assert legacy.status_code == 403
     assert legacy.json()["decision"] == "DENY" and legacy.json()["code"] == CODE_REQUIRED
@@ -504,7 +510,7 @@ def test_arm_and_promote_need_authorize(cell: SimpleNamespace) -> None:
 
 def test_promote_and_arm_in_one_card(cell: SimpleNamespace) -> None:
     c = cell.client
-    assert c.post("/v1/trust/record-run", json={"skill_name": "l0"}).status_code == 200
+    gate_clean_dry_run(c)
     assert c.post("/v1/check", json={"live": True}).json()["passed"] is True
     r = cell.cockpit.promote(arm=True)
     assert r.status_code == 200, r.json()
@@ -513,8 +519,8 @@ def test_promote_and_arm_in_one_card(cell: SimpleNamespace) -> None:
 
 def test_sim_only_promotion_without_authorize_disarms(cell: SimpleNamespace) -> None:
     _go_live(cell)
-    for _ in range(3):
-        cell.client.post("/v1/trust/record-run", json={"skill_name": "l1"})
+    for _ in range(3):  # three gate-recorded execute receipts at L1
+        assert cell.cockpit.live_move({"pose": "ready"}).json()["decision"] == "ALLOW"
     r = cell.client.post("/v1/trust/promote", json={"sim_only": True, "hardware_estop_verified": True})
     assert r.status_code == 200
     assert r.json()["hitl_authorized"] is False

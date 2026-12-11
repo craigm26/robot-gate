@@ -27,8 +27,28 @@
   deny and ask is unchanged, and so is the explicit allow under an active L3 lease. Other hosts
   still get `{ "decision": "allow" }`.
 
+- **`POST /v1/trust/record-run` is gate-internal.** External posts get 403
+  (`TRUST_RECORD_RUN_GATE_INTERNAL`). The gate records clean runs from its own receipts: one
+  allowed dry run at L0, and at L1 and above each live move or chain it dispatched under a signed
+  approval. The console button now explains this instead of posting.
+- **The signed E-stop attestation replaces the booleans in promotion and arm records.** Live
+  promotion and arm records carry `estop_basis: signed_estop_attestation` and the
+  `estop_attest_id`, and no longer claim `hardware_estop_verified` or `confirm_hardware_estop`.
+- **One authoritative Trust Ladder.** `.robot-gate/trust_ladder.json` is robot-gate's own store
+  (`schema: robot-gate.trust_ladder/1`, `authority: robot-gate`) with a top-level mirror of this
+  cell's record for the Workbench and hooks. A demotion written to the file by another process is
+  adopted; a raised tier is ignored and overwritten. The autonomy runner and the Workbench no longer
+  treat a Workbench-written tier as authoritative once robot-gate owns the cell.
+- Requires `bounded-embodiment>=0.2.0`.
+
 ### Added
 
+- **Bounded Embodiment `gate-decision-0.1` records.** Every decision on a live move, arming, a trust
+  promotion or an E-stop attestation, and every software hold, writes a `gate-decision-0.1` record
+  (principal = approver `principal_id`, authority = AUTHORIZE `message_id`, `model_id` and
+  `plan_hash` in `cmd`) to `.robot-gate/gate_decisions.jsonl`. A record with a null authority is
+  never `allow`. Served at `GET /v1/audit/gate-decisions` and included, with its chain check, in the
+  EV-03 export (`gate_decisions`).
 - **PENDING_AUTH from `POST /v1/plan/dry-run`.** An allowed dry run (intent plan, `bob.move` or
   `gripper.command`) becomes the cell's one pending item: an RCAN PENDING_AUTH (type 10,
   `requires_auth_from_role: 3`) signed by the cell key, plus `canonical_plan_bytes`, the exact bytes

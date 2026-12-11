@@ -4,7 +4,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from hitl_support import Cockpit, Phone, enroll
+from hitl_support import Cockpit, Phone, enroll, record_gate_run
 from robot_gate.gate import GateConfig, GateReceipt, StageReport, run_gate_check, sign_receipt
 from robot_gate.manifest import (
     generate_ed25519_keypair,
@@ -238,7 +238,7 @@ def test_p0_security_regressions_hard_latch_auth_tier_and_telemetry(tmp_path: Pa
     monkeypatch.setattr(runtime.servo_bus, "write_gripper_goal_position", fail_if_called)
 
     # Promote L0 -> L1, run check + arm
-    assert client.post("/v1/trust/record-run", json={"skill_name": "p0_run"}).status_code == 200
+    record_gate_run(client)
     assert (
         ck.promote(**{"operator": "craig", "hardware_estop_verified": True, "check_servo_health": False}).status_code
         == 200

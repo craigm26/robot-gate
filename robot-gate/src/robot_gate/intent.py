@@ -453,6 +453,7 @@ def execute_verified_plan(
             recovery_hint="Run robot_dry_run_plan on the current plan and resolve any collisions first.",
         )
 
+    approval = None
     if runtime.mode == "armed":
         from .hitl import PLAN_KIND_INTENT, HitlDenied
 
@@ -549,12 +550,23 @@ def execute_verified_plan(
             )
         completed += 1
 
-    append_audit_record(
+    done = append_audit_record(
         audit_path,
         event="intent.complete",
         decision="ALLOW",
         details={"goal": plan.goal, "plan_hash": p_hash[:16], "steps": completed},
     )
+    if approval is not None and hasattr(runtime, "record_gate_run"):
+        # A live chain the gate dispatched under a signed approval is a gate execute receipt.
+        runtime.record_gate_run(
+            "execute_receipt",
+            {
+                "audit_hash": done["hash"],
+                "plan_kind": PLAN_KIND_INTENT,
+                "plan_hash": p_hash,
+                "authority": approval.message_id,
+            },
+        )
     return PlanExecutionResult(
         succeeded=True,
         plan_hash=p_hash,

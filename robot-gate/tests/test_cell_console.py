@@ -5,7 +5,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from robot_gate.bounded_bridge import sha256_canonical
-from hitl_support import Cockpit, Phone, enroll
+from hitl_support import Cockpit, Phone, enroll, record_gate_run
 from robot_gate.gate import GateConfig
 from robot_gate.manifest import (
     generate_ed25519_keypair,
@@ -183,9 +183,9 @@ def test_trust_ladder_promote_and_demote_with_audit_chain(tmp_path: Path) -> Non
     assert "EVIDENCE_INCOMPLETE" in r_no_runs.json()["detail"]
 
     # Record 1 verified clean run at L0
-    run_res = client.post("/v1/trust/record-run", json={"skill_name": "shadow_mesh_scan"})
-    assert run_res.status_code == 200
-    assert run_res.json()["ready_for_promotion"] is True
+    # External posts are refused: the gate records clean runs itself from its own receipts.
+    assert client.post("/v1/trust/record-run", json={"skill_name": "shadow_mesh_scan"}).status_code == 403
+    assert record_gate_run(client)["ready_for_promotion"] is True
 
     # The booleans alone no longer promote: a live promotion needs a signed AUTHORIZE (403)
     r_bool = client.post(

@@ -45,6 +45,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping
 
 from .audit import append_audit_record
+from .gate_decisions import (
+    ALLOW as _GD_ALLOW,
+    DEFAULT_LOG_REL as _GD_LOG_REL,
+    GATE_PRINCIPAL_BUS_GUARD,
+    GATE_PRINCIPAL_HOLD,
+    REJECT as _GD_REJECT,
+    STOP as _GD_STOP,
+    UNAUTHENTICATED_PRINCIPAL,
+    GateDecisionLog,
+)
 
 try:  # rcan>=3.11 ships rcan.hitl; robot-gate keeps working (fail closed) without it.
     from rcan import hitl as _rh
@@ -71,6 +81,7 @@ CODE_SPENT_JOURNAL = "HITL_SPENT_JOURNAL_FAILED"
 CODE_BUS_GUARD = "HITL_BUS_GUARD"
 CODE_CELL_KEY = "HITL_CELL_KEY_UNAVAILABLE"
 CODE_L3_NOT_OFFERED = "HITL_L3_NOT_OFFERED"
+CODE_DECISION_LOG = "HITL_DECISION_LOG_FAILED"
 
 # --- Plan kinds the gate can hold for approval --------------------------------
 PLAN_KIND_INTENT = "intent.plan"
@@ -317,6 +328,21 @@ class Approval:
         return getattr(self.result, "thought_id", None)
 
 
+def _jsonable(value: Any) -> Any:
+    """A JSON value RFC 8785 can canonicalize: mappings with string keys, lists, finite numbers."""
+    if isinstance(value, Mapping):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, bool) or value is None or isinstance(value, (str, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, bytes):
+        return base64.b64encode(value).decode("ascii")
+    return str(value)
+
+
 def deny_body(code: str, reason: str, **extra: Any) -> dict[str, Any]:
     """The body every HITL refusal carries: clients read ``decision``, never only the HTTP status."""
     return {
@@ -349,6 +375,7 @@ class HitlGate:
         self._throttle: dict[str, dict[str, float]] = {}
         self.spent_error: str | None = None
         self.spent: Any = None
+        self.decisions = GateDecisionLog(runtime.root / _GD_LOG_REL)
         self._load_spent()
 
     # --- basics ----------------------------------------------------------
@@ -409,6 +436,130 @@ class HitlGate:
 
     def trust_tier(self) -> int:
         return int(self.runtime.trust_ladder.get(self.cell_id()).level)
+
+    # --- Bounded Embodiment gate-decision-0.1 records --------------------
+    def envelope_digest(self) -> str:
+        """BE ``envelope``: sha256 of the envelope's canonical JSON with ``signature`` removed
+        (of JSON ``null`` when the cell has no readable envelope)."""
+        from bounded_embodiment.canonical import sha256_jcs
+
+        for env_path in (self.runtime.root / "envelope.json", self.runtime.root / ".robot-gate" / "envelope.json"):
+            if env_path.exists():
+                try:
+                    doc = json.loads(env_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    break
+                if isinstance(doc, dict):
+                    doc = {k: v for k, v in doc.items() if k != "signature"}
+                try:
+                    return sha256_jcs(doc)
+                except Exception:  # noqa: BLE001 - a non-canonicalizable envelope is "unreadable"
+                    break
+        return sha256_jcs(None)
+
+    def state_digest(self) -> str:
+        """BE ``state_digest``: the gate state this decision was made on."""
+        from bounded_embodiment.canonical import sha256_jcs
+
+        md_sha, env_sha = self.manifest_hashes()
+        with self._lock:
+            pending = self._pending.get(self.cell_id())
+            att = self._attestation.get(self.cell_id())
+        return sha256_jcs(
+            {
+                "robot_id": self.cell_id(),
+                "trust_tier": self.trust_tier_name(),
+                "mode": str(getattr(self.runtime, "mode", "")),
+                "software_hold": bool(getattr(self.runtime, "estop_latched", False)),
+                "robot_md_sha256": md_sha,
+                "envelope_sha256": env_sha,
+                "pending_message_id": pending.message_id if pending else None,
+                "estop_attest_id": att.attest_id if att and att.voided_reason is None else None,
+            }
+        )
+
+    def record_decision(
+        self,
+        *,
+        principal: str | None,
+        authority: str | None,
+        cmd: Mapping[str, Any] | None,
+        decision: str,
+        applied: Mapping[str, Any] | None = None,
+        reason: str | None = None,
+        strict: bool = False,
+    ) -> dict[str, Any] | None:
+        """Write one BE ``gate-decision-0.1`` record. With ``strict`` a failed write raises
+        :class:`HitlDenied` (used for allows: no allow without its record); otherwise a failed
+        write is audited and the refusal or stop it describes goes ahead."""
+        try:
+            return self.decisions.append(
+                principal=principal or UNAUTHENTICATED_PRINCIPAL,
+                authority=authority,
+                cmd=_jsonable(cmd) if cmd is not None else None,
+                decision=decision,
+                applied=_jsonable(applied) if applied is not None else None,
+                reason=reason,
+                envelope=self.envelope_digest(),
+                state_digest=self.state_digest(),
+                t_ms=self.now_ms(),
+            )
+        except Exception as exc:  # noqa: BLE001 - a hold or refusal must never fail on its record
+            try:
+                self._audit("gate_decision.write", "ERROR", {"decision": decision, "error": str(exc)[:240]})
+            except Exception:  # noqa: BLE001 - never mask the original decision
+                pass
+            if strict:
+                raise HitlDenied(CODE_DECISION_LOG, f"gate-decision record not written: {exc}") from exc
+            return None
+
+    def record_refusal(
+        self,
+        action: str,
+        code: str,
+        reason: str,
+        authorization: Any = None,
+        *,
+        extra: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """A ``reject`` record for an authority-gated action. ``authority`` is the message_id of
+        whatever AUTHORIZE was presented (null when none was)."""
+        auth = authorization if isinstance(authorization, Mapping) else {}
+        mid = auth.get("message_id") if isinstance(auth.get("message_id"), str) and auth.get("message_id") else None
+        pid = auth.get("principal_id") if isinstance(auth.get("principal_id"), str) and auth.get("principal_id") else None
+        item = self.current_pending()
+        cmd: dict[str, Any] = {"tool_name": action, "code": code}
+        if item is not None:
+            cmd.update(
+                {
+                    "pending_message_id": item.message_id,
+                    "pending_tool_name": item.tool_name,
+                    "plan_hash": item.plan_hash,
+                    "model_id": item.model_id,
+                    "proposer_id": item.proposer_id,
+                }
+            )
+        if extra:
+            cmd.update(dict(extra))
+        return self.record_decision(
+            principal=pid,
+            authority=mid,
+            cmd=cmd,
+            decision=_GD_REJECT,
+            applied=None,
+            reason=f"{code}: {reason}",
+        )
+
+    def record_stop(self, reason: str, *, kind: str = "software_hold") -> dict[str, Any] | None:
+        """A ``stop`` record for a software hold. A stop needs no authority and is never refused."""
+        return self.record_decision(
+            principal=GATE_PRINCIPAL_HOLD,
+            authority=None,
+            cmd=None,
+            decision=_GD_STOP,
+            applied={"action": kind, "mode": "sim", "is_hardware_estop": False},
+            reason=reason or kind,
+        )
 
     # --- approvers and keys ---------------------------------------------
     def approvers(self) -> tuple[Any, ...]:
@@ -636,6 +787,15 @@ class HitlGate:
             if not res.accepted:
                 raise HitlDenied(self._code_for(res.reason), res.reason)
             self._consume(res)
+            att_cmd = {"tool_name": TOOL_ESTOP_ATTEST, "pending_message_id": item.message_id, "tool_args": item.tool_args}
+            self.record_decision(
+                principal=str(res.principal_id),
+                authority=str(res.message_id),
+                cmd=att_cmd,
+                decision=_GD_ALLOW,
+                applied={**att_cmd, "record": "self-attested"},
+                strict=True,
+            )
         except HitlDenied as exc:
             self._audit_deny("safety.estop_attest", exc, authorization)
             raise
@@ -878,6 +1038,7 @@ class HitlGate:
 
     def _audit_deny(self, action: str, exc: HitlDenied, authorization: Any) -> dict[str, Any]:
         auth = authorization if isinstance(authorization, Mapping) else {}
+        self.record_refusal(action, exc.code, exc.reason, authorization)
         return self._audit(
             "hitl.verify",
             "DENY",
@@ -976,10 +1137,33 @@ class HitlGate:
 
     def spend(self, approval: Approval) -> None:
         """Spend an accepted approval (write-ahead to the audit chain) and retire its pending item."""
+        cmd = {
+            "tool_name": approval.pending.tool_name,
+            "thought_id": approval.thought_id,
+            "pending_message_id": approval.pending.message_id,
+            "plan_kind": approval.pending.plan_kind,
+            "plan_hash": approval.pending.plan_hash,
+            "model_id": approval.pending.model_id,
+            "proposer_id": approval.pending.proposer_id,
+            "tool_args": approval.pending.tool_args,
+        }
         try:
             self._consume(approval.result)
+            # No allow without its gate-decision record (principal + authority).
+            self.record_decision(
+                principal=approval.principal_id,
+                authority=approval.message_id,
+                cmd=cmd,
+                decision=_GD_ALLOW,
+                applied=cmd,
+                strict=True,
+            )
         except HitlDenied as exc:
-            self._audit_deny(approval.pending.tool_name, exc, {"message_id": approval.message_id})
+            self._audit_deny(
+                approval.pending.tool_name,
+                exc,
+                {"message_id": approval.message_id, "principal_id": approval.principal_id},
+            )
             raise
         with self._lock:
             cur = self._pending.get(self.cell_id())
@@ -1047,6 +1231,19 @@ class HitlGate:
             if self._pending.get(self.cell_id()) is item:
                 self._pending.pop(self.cell_id(), None)
         self.record_outcome(item.proposer_id, denied=True)
+        self.record_decision(
+            principal=approver.principal_id if approver else None,
+            authority=str(authorization.get("message_id") or "") or None,
+            cmd={
+                "tool_name": item.tool_name,
+                "pending_message_id": item.message_id,
+                "plan_hash": item.plan_hash,
+                "model_id": item.model_id,
+                "proposer_id": item.proposer_id,
+            },
+            decision=_GD_REJECT,
+            reason="rejected by the approver",
+        )
         rec = self._audit(
             "hitl.reject",
             "DENY",
@@ -1072,6 +1269,13 @@ class HitlGate:
         def guarded(*args: Any, **kwargs: Any) -> Any:
             if not self.dispatch_active():
                 self._audit("hitl.bus_guard", "DENY", {"method": name, "code": CODE_BUS_GUARD})
+                self.record_decision(
+                    principal=GATE_PRINCIPAL_BUS_GUARD,
+                    authority=None,
+                    cmd={"bus_method": name},
+                    decision=_GD_REJECT,
+                    reason=f"{CODE_BUS_GUARD}: no accepted AUTHORIZE is being dispatched",
+                )
                 raise HitlBusGuardError(
                     f"{CODE_BUS_GUARD}: {name} refused: no accepted AUTHORIZE is being dispatched"
                 )

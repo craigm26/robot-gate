@@ -169,3 +169,31 @@ class Cockpit:
 
 def _current_level(client: Any) -> int:
     return int(client.get("/v1/pending").json()["trust_level"])
+
+
+# A small intent plan the gate's own dry run allows on the demo cells. At L0_OBSERVE an allowed
+# dry run is the gate-recorded clean run that counts toward L1 (POST /v1/trust/record-run is
+# gate-internal and refuses external posts).
+CLEAN_DRY_RUN_PLAN = {"goal": "hover over the mat", "steps": [{"name": "s1", "target_xyz_m": [0.10, 0.0, 0.12]}]}
+
+
+def gate_clean_dry_run(client: Any) -> dict[str, Any]:
+    """Earn the L0 evidence the way the gate records it: one allowed dry run."""
+    r = client.post("/v1/plan/dry-run", json=CLEAN_DRY_RUN_PLAN)
+    assert r.status_code == 200 and r.json().get("approved") is True, r.json()
+    return r.json()
+
+
+def record_gate_run(client: Any, kind: str = "dry_run") -> dict[str, Any]:
+    """Record a clean run the way the gate does internally (``runtime.record_gate_run``), for
+    tests whose subject is not the evidence path itself. ``kind`` is ``dry_run`` (counts at L0)
+    or ``execute_receipt`` (counts at L1 and above)."""
+    rt = client.app.state.runtime
+    res = rt.record_gate_run(kind, {"source": "test"})
+    if res is None and kind == "dry_run":
+        # The gate already holds the one L0 run it counts (an earlier allowed dry run).
+        snap = rt.trust_ladder.snapshot()["robots"][rt._active_robot_id()]
+        assert snap["level"] == 0 and snap["ready_for_promotion"], snap
+        return snap
+    assert res is not None, f"a {kind} receipt does not count at this tier"
+    return res

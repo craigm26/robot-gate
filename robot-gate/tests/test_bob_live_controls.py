@@ -10,7 +10,7 @@ from typing import Any
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from hitl_support import Cockpit, Phone, enroll
+from hitl_support import Cockpit, Phone, enroll, record_gate_run
 from robot_gate.gate import GateConfig
 from robot_gate.manifest import (
     generate_ed25519_keypair,
@@ -351,7 +351,7 @@ def test_gripper_fail_closed_l0_guard_clamping_and_l1_live_write(tmp_path: Path,
     )
 
     # 5. Promote Trust Ladder to L1_ATOMIC_ASSIST (record 1 run + verify physical E-stop)
-    assert client.post("/v1/trust/record-run", json={"skill_name": "l0_observe_check"}).status_code == 200
+    record_gate_run(client)
     prom = ck.promote(**{"operator": "craig", "hardware_estop_verified": True})
     assert prom.status_code == 200
     assert prom.json()["to"] == "L1_ATOMIC_ASSIST"
@@ -636,7 +636,7 @@ def test_bob_l0_to_l3_progression_live_arm_speed_caps_and_autodemote(tmp_path: P
     # Restore healthy 6/6 servos -> L0 -> L1 with a signed AUTHORIZE. The bench override no longer
     # stands in for gate-recorded evidence, so one clean run is recorded first.
     servo_state["temp_c"] = 29.0
-    assert client.post("/v1/trust/record-run", json={"skill_name": "l0_observe_check"}).status_code == 200
+    record_gate_run(client)
     p1 = ck.promote(**{
             "operator": "craig",
             "confirm_hardware_estop": True,
@@ -716,7 +716,7 @@ def test_bob_l0_to_l3_progression_live_arm_speed_caps_and_autodemote(tmp_path: P
 
     # 4. Promote L1 -> L2 (60% speed) after 3 clean verified runs
     for i in range(3):
-        assert client.post("/v1/trust/record-run", json={"skill_name": f"l1_run_{i}"}).status_code == 200
+        record_gate_run(client, "execute_receipt")
     p2 = ck.promote(**{"operator": "craig", "confirm_hardware_estop": True, "target_level": 2})
     assert p2.status_code == 200
     assert p2.json()["to"] == "L2_SUPERVISED_CHAIN"
@@ -737,7 +737,7 @@ def test_bob_l0_to_l3_progression_live_arm_speed_caps_and_autodemote(tmp_path: P
 
     # 5. L2 -> L3 requires >= 5 clean verified runs AND an actual frozen YAML skill hash verified on disk
     for i in range(5):
-        assert client.post("/v1/trust/record-run", json={"skill_name": f"l2_run_{i}"}).status_code == 200
+        record_gate_run(client, "execute_receipt")
     p3_no_hash = client.post(
         "/v1/trust/promote", json={"operator": "craig", "confirm_hardware_estop": True, "target_level": 3}
     )
@@ -1035,7 +1035,7 @@ def test_contact_resistance_and_gripper_object_heuristics(tmp_path: Path, monkey
 
     # 3. Following error vs last commanded joint target (arm promoted to L1, checked + armed, live move to ready)
     state["loads_pct"] = {}
-    assert client.post("/v1/trust/record-run", json={"skill_name": "l0_observe_check"}).status_code == 200
+    record_gate_run(client)
     assert ck.promote(**{"operator": "tester", "confirm_hardware_estop": True}).status_code == 200
     assert client.post("/v1/check", json={"live": True}).json()["passed"] is True
     assert ck.arm().json()["mode"] == "armed"

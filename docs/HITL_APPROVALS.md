@@ -123,6 +123,68 @@ arming and promotion. It does not replace `physical_estop_verified` on
 `/v1/release` and `/v1/estop/clear`, which stay at the console with the clear token
 and `tier=commission`.
 
+## Decision records (Bounded Embodiment gate-decision-0.1)
+
+Every decision on an authority-gated action (a live move, arming, a trust promotion, an E-stop
+attestation) and every software hold writes, next to the robot-gate audit row, one record in the
+Bounded Embodiment `gate-decision-0.1` format (the schema `bounded-embodiment>=0.2.0` ships; no
+members added). The records are in `.robot-gate/gate_decisions.jsonl`, form their own chain
+(`seq` from 0, `prev`, `hash` = `sha256:` + SHA-256 of the RFC 8785 canonical JSON without
+`hash`), and are served at `GET /v1/audit/gate-decisions` and in the EV-03 export
+(`GET /v1/audit/export-ev03`, member `gate_decisions`, with the chain check).
+
+| Field | Value |
+|---|---|
+| `principal` | the approver's `principal_id` (`gate:hold` for a hold, `gate:bus-guard` for a guarded write, `unauthenticated` when nothing verifiable was presented) |
+| `authority` | the AUTHORIZE `message_id`; null when no AUTHORIZE was presented |
+| `cmd` | the tool name (`plan.execute`, `trust.promote`, `safety.estop_attest`), the pending item, `plan_hash`, `model_id`, proposer and bound `tool_args` |
+| `decision` | `allow` when an approval is spent, `reject` for a refusal, `stop` for a hold |
+| `applied` | equal to `cmd` for `allow`; null for `reject`; the hold for `stop` |
+| `envelope` | SHA-256 of the envelope's canonical JSON with `signature` removed |
+| `state_digest` | SHA-256 of tier, mode, hold, ROBOT.md and envelope hashes, pending item and attestation id |
+
+A record with a null `authority` is never `allow` or `clamp`: the writer refuses it, and the
+verifier reports it. An allow is spent only once its record is written; if the write fails, the
+action is refused (`HITL_DECISION_LOG_FAILED`).
+
+## Clean runs are gate-internal
+
+`POST /v1/trust/record-run` refuses every external post (403,
+`TRUST_RECORD_RUN_GATE_INTERNAL`). The gate records clean runs itself:
+
+- at L0_OBSERVE, an allowed dry run (`POST /v1/plan/dry-run`), until the cell has the one run
+  L1 needs;
+- at L1 and above, a live move, gripper command or intent chain that the gate dispatched under a
+  signed approval, with the audit hash of that execute receipt as evidence.
+
+These are the `evidence_audit_hashes` a `trust.promote` approval binds.
+
+## The E-stop attestation in place of the booleans
+
+For live promotion, arming and execution the signed E-stop attestation is what stands in for the
+hardwired E-stop check. `confirm_hardware_estop`, `hardware_estop_verified` and
+`physical_estop_verified` grant none of these. Promotion and arm records say
+`estop_basis: signed_estop_attestation` and carry the `estop_attest_id`; they no longer claim
+`hardware_estop_verified`. A `sim_only` rehearsal still takes the operator booleans and says
+`estop_basis: operator_boolean_sim_only`; it grants nothing live. `physical_estop_verified` keeps
+its meaning on `/v1/release` and `/v1/estop/clear`, which stay at the console with the clear token
+and `tier=commission`.
+
+## One Trust Ladder
+
+robot-gate's Trust Ladder is the one authoritative trust store. Its file,
+`.robot-gate/trust_ladder.json` (`schema: robot-gate.trust_ladder/1`, `authority: robot-gate`),
+keeps every robot's record and mirrors this cell's record at the top level (`level` in Workbench
+names, `levelNumber`, `cleanRuns`) for the Workbench, the hooks and the lease verifier to read.
+
+- The Workbench never raises a tier in this file. A promotion goes to robot-gate, which needs a
+  signed approval; without a bound gate the Workbench refuses with `TRUST_GATE_AUTHORITATIVE`.
+- Anyone may demote. A demotion the Workbench or the standalone autonomy runner writes to the file
+  is adopted by the running gate. A raised tier written to the file is ignored and overwritten.
+- robot-gate does not offer L3 through approvals, so the Workbench refuses an L3 unlock on a cell
+  robot-gate owns. A Workbench-only cell (one robot-gate has never served) keeps its own file
+  format and behaviour.
+
 ## Known limits in this version
 
 - The approver key on the phone is a biometric-gated Keychain item
@@ -139,3 +201,7 @@ and `tier=commission`.
 - An agent that can run shell commands as the same user that owns the cell signing
   key can enroll its own approver and re-sign. Run robot-gate as its own system user
   and keep agent sessions on the gate host without passwordless sudo.
+- `bounded-embodiment` has no verifier for a `gate-decision-0.1` chain. robot-gate checks each
+  record against the BE schema and checks the chain itself, with BE's canonical JSON.
+- The record file and the trust file can be edited by whoever owns them. Run robot-gate as its own
+  system user so agents cannot write them.

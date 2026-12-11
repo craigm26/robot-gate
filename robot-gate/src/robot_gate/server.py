@@ -1498,6 +1498,9 @@ class RobotGateRuntime:
             self.trust_ladder.state_path = trust_path
         else:
             self.trust_ladder = TrustLadder(state_path=trust_path)
+        # The server ladder is the one authoritative trust store (RG-6); its record for this cell
+        # is mirrored at the top of trust_ladder.json for the Workbench and hooks to read.
+        self.trust_ladder.primary_robot_id = self._active_robot_id()
         self.semantic_registry = SemanticWorldRegistry()
         self._inbox_path = state_dir / "ratchet_inbox.json"
         self.ratchet_inbox: list[dict[str, Any]] = self._load_or_init_inbox()
@@ -2316,6 +2319,7 @@ class RobotGateRuntime:
             ok, msg, receipt = self._arm_preconditions()
             if not ok:
                 append_audit_record(audit_path, event="harness.arm", decision="DENY", details={"reason": msg})
+                self.hitl.record_refusal("trust.promote", "ARM_PRECONDITIONS_FAILED", msg, authorization, extra={"arm": True})
                 return False, msg
             try:
                 approval = self.hitl.check_promotion(authorization, arm_only=True)
@@ -2339,6 +2343,8 @@ class RobotGateRuntime:
                     "principal": approval.principal_id,
                     "authority": approval.message_id,
                     "tier": self.hitl.trust_tier_name(),
+                    "estop_basis": "signed_estop_attestation",
+                    "estop_attest_id": approval.pending.tool_args.get("estop_attest_id"),
                 },
             )
             return True, "armed"
@@ -2359,6 +2365,7 @@ class RobotGateRuntime:
             self.estop_reason = reason
             self.mode = "sim"
             self.hitl.void_attestation(f"hold:{reason}")
+            self.hitl.record_stop(reason)
             if self.watchdog_pusher is not None:
                 watchdog_notified = self.watchdog_pusher.notify_stop(reason=reason)
             elif self.watchdog_url:
@@ -2645,7 +2652,17 @@ class RobotGateRuntime:
             }
             return ok, payload
 
-    def trust_record_run(self, *, robot_id: str | None = None, skill_name: str = "verified_dry_run") -> dict[str, Any]:
+    def trust_record_run(
+        self,
+        *,
+        robot_id: str | None = None,
+        skill_name: str = "verified_dry_run",
+        source: str = "gate",
+        evidence: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Record one clean run on the Trust Ladder. Gate-internal: HTTP callers get 403
+        (`POST /v1/trust/record-run`); the gate records runs from its own receipts through
+        :meth:`record_gate_run`."""
         with self._lock:
             rid = robot_id or self._active_robot_id()
             res = self.trust_ladder.record_verified_run(rid, skill_name)
@@ -2659,9 +2676,40 @@ class RobotGateRuntime:
                     "level": res["level"],
                     "clean_runs_at_level": res["clean_runs_at_level"],
                     "trust_sha256": res["sha256"],
+                    "source": source,
+                    **({"evidence": evidence} if evidence else {}),
                 },
             )
             return {**res, "audit_hash": rec["hash"], "trust": self.trust_ladder.snapshot()}
+
+    def record_gate_run(self, kind: str, evidence: dict[str, Any]) -> dict[str, Any] | None:
+        """Record a clean run from the gate's own receipts (the only way runs are recorded).
+
+        * ``dry_run``: an allowed dry run, counted only at L0_OBSERVE and only until the cell has
+          the evidence it needs for L1 (the design: one gate-recorded clean dry run).
+        * ``execute_receipt``: a live move or chain that the gate itself dispatched under a
+          signed approval, counted at L1 and above.
+        Returns the recorded run, or None when this receipt does not count.
+        """
+        with self._lock:
+            rid = self._active_robot_id()
+            rec = self.trust_ladder.get(rid)
+            if kind == "dry_run":
+                if rec.level != TrustLevel.L0_OBSERVE:
+                    return None
+                if rec.clean_runs_at_level >= TRUST_POLICIES[rec.level].runs_needed_to_graduate:
+                    return None
+            elif kind == "execute_receipt":
+                if rec.level < TrustLevel.L1_ATOMIC_ASSIST:
+                    return None
+            else:
+                raise ValueError(f"unknown gate run kind {kind!r}")
+            return self.trust_record_run(
+                robot_id=rid,
+                skill_name=f"gate_{kind}",
+                source=f"gate:{kind}",
+                evidence=evidence,
+            )
 
     def trust_promote(
         self,
@@ -2701,7 +2749,16 @@ class RobotGateRuntime:
                 audit_extra: dict[str, Any] | None = None,
                 resp_extra: dict[str, Any] | None = None,
                 code: str | None = None,
+                recorded: bool = False,
             ) -> tuple[bool, int, dict[str, Any]]:
+                if not recorded:
+                    self.hitl.record_refusal(
+                        "trust.promote",
+                        code or msg.split(":", 1)[0].strip() or "TRUST_PROMOTE_REFUSED",
+                        msg,
+                        authorization,
+                        extra={"robot_id": rid, "sim_only": bool(sim_only)},
+                    )
                 rec = append_audit_record(
                     audit_path,
                     event="trust.promote",
@@ -2735,7 +2792,7 @@ class RobotGateRuntime:
                 try:
                     approval = self.hitl.check_promotion(authorization, arm_only=False)
                 except HitlDenied as exc:
-                    return _deny(403, f"{exc.code}: {exc.reason}", code=exc.code)
+                    return _deny(403, f"{exc.code}: {exc.reason}", code=exc.code, recorded=True)
                 # Booleans are ignored: the bound E-stop attestation replaces them, and the
                 # bench override cannot stand in for gate-recorded evidence.
                 estop_ok = True
@@ -2914,7 +2971,7 @@ class RobotGateRuntime:
                 try:
                     self.hitl.spend(approval)
                 except HitlDenied as exc:
-                    return _deny(403, f"{exc.code}: {exc.reason}", code=exc.code)
+                    return _deny(403, f"{exc.code}: {exc.reason}", code=exc.code, recorded=True)
 
             ok, res = self.trust_ladder.promote(rid, operator=op, force_demo=allow_override)
             if not ok:
@@ -2970,7 +3027,22 @@ class RobotGateRuntime:
                         decision="DENY",
                         details={"reason": arm_msg, "with_promotion": True},
                     )
+            # What stood in for the hardwired E-stop check. Live: the signed E-stop attestation bound
+            # into the approval (a person's statement, not machine verification). Sim rehearsal:
+            # the operator booleans, which grant nothing live.
+            if approval is not None:
+                estop_fields: dict[str, Any] = {
+                    "estop_basis": "signed_estop_attestation",
+                    "estop_attest_id": approval.pending.tool_args.get("estop_attest_id"),
+                }
+            else:
+                estop_fields = {
+                    "estop_basis": "operator_boolean_sim_only",
+                    "hardware_estop_verified": bool(estop_ok),
+                    "confirm_hardware_estop": bool(estop_ok),
+                }
             hitl_fields: dict[str, Any] = {
+                **estop_fields,
                 "hitl_authorized": approval is not None,
                 "principal": approval.principal_id if approval else None,
                 "authority": approval.message_id if approval else None,
@@ -2988,8 +3060,6 @@ class RobotGateRuntime:
                     "from": res["from"],
                     "to": res["to"],
                     "operator": op,
-                    "hardware_estop_verified": True,
-                    "confirm_hardware_estop": True,
                     "operator_override_for_bench_test": bool(operator_override_for_bench_test),
                     "operator_signoff": bool(operator_signoff),
                     "sim_only": bool(sim_only),
@@ -3011,8 +3081,6 @@ class RobotGateRuntime:
                 **hitl_fields,
                 **res,
                 "operator": op,
-                "hardware_estop_verified": True,
-                "confirm_hardware_estop": True,
                 "operator_override_for_bench_test": bool(operator_override_for_bench_test),
                 "operator_signoff": bool(operator_signoff),
                 "sim_only": bool(sim_only),
@@ -3297,6 +3365,27 @@ class RobotGateRuntime:
                 "receipts": records[-max(1, int(limit)):],
             }
 
+    def _gate_decisions_export(self) -> dict[str, Any]:
+        """The Bounded Embodiment ``gate-decision-0.1`` chain, as exported in EV-03 bundles."""
+        from .gate_decisions import SCHEMA_ID, SCHEMA_NAME, verify_gate_decisions
+
+        try:
+            rows = self.hitl.decisions.read()
+        except (OSError, ValueError) as exc:
+            return {
+                "schema": SCHEMA_NAME,
+                "schema_id": SCHEMA_ID,
+                "chain": {"valid": False, "record_count": 0, "head_hash": None, "errors": [f"unreadable: {exc}"]},
+                "records": [],
+            }
+        return {
+            "schema": SCHEMA_NAME,
+            "schema_id": SCHEMA_ID,
+            "verifier": f"bounded-embodiment {bounded_embodiment_version()} schema + robot-gate chain check",
+            "chain": verify_gate_decisions(rows).as_dict(),
+            "records": rows,
+        }
+
     def export_ev03_bundle(self) -> dict[str, Any]:
         """Build an offline-verifiable RFC 8785 JSON receipt summary bundle (EV-03)."""
         with self._lock:
@@ -3350,6 +3439,7 @@ class RobotGateRuntime:
                     "error": ver.error,
                 },
                 "audit_records": all_records,
+                "gate_decisions": self._gate_decisions_export(),
                 "gate_receipt": latest_gate,
                 "trust_ladder": {
                     **self.trust_ladder.snapshot(),
@@ -4100,6 +4190,15 @@ class RobotGateRuntime:
                     **({"code": code} if code else {}),
                 },
             )
+            if live_hardware and not preview_only and not str(code or "").startswith("HITL_"):
+                # HITL refusals already wrote their gate-decision record in the verifier.
+                self.hitl.record_refusal(
+                    "plan.execute",
+                    code or reason.split(":", 1)[0].strip() or "LIVE_MOVE_REFUSED",
+                    reason,
+                    authorization,
+                    extra={"plan_kind": "bob.move"},
+                )
             cur_trust = self.trust_ladder.get(emb.name)
             return http_code, {
                 "detail": reason if http_code >= 400 else None,
@@ -4678,6 +4777,15 @@ class RobotGateRuntime:
                 "estop_attest_id": approval.pending.tool_args.get("estop_attest_id"),
             },
         )
+        self.record_gate_run(
+            "execute_receipt",
+            {
+                "audit_hash": rec["hash"],
+                "plan_kind": "bob.move",
+                "plan_hash": approval.pending.plan_hash,
+                "authority": approval.message_id,
+            },
+        )
         with self._lock:
             self.last_arm_move = {
                 "ts_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -4774,6 +4882,19 @@ class RobotGateRuntime:
                 decision=decision,
                 details={**audit_details, **({"code": code} if code else {})},
             )
+            if (
+                decision != "ALLOW"
+                and live_hardware
+                and not preview_only
+                and not str(code or "").startswith("HITL_")
+            ):
+                self.hitl.record_refusal(
+                    "plan.execute",
+                    code or reason.split(":", 1)[0].strip() or "LIVE_GRIPPER_REFUSED",
+                    reason,
+                    authorization,
+                    extra={"plan_kind": "gripper.command"},
+                )
             tr = trust_rec_override if trust_rec_override is not None else self.trust_ladder.get(active_rid)
             body: dict[str, Any] = {
                 "decision": decision,
@@ -5300,6 +5421,15 @@ class RobotGateRuntime:
                 "plan_hash": approval.pending.plan_hash,
                 "model_id": approval.pending.model_id,
                 "estop_attest_id": approval.pending.tool_args.get("estop_attest_id"),
+            },
+        )
+        self.record_gate_run(
+            "execute_receipt",
+            {
+                "audit_hash": payload["audit_hash"],
+                "plan_kind": "gripper.command",
+                "plan_hash": approval.pending.plan_hash,
+                "authority": approval.message_id,
             },
         )
         with self._lock:
@@ -6212,10 +6342,27 @@ def create_app(
         return runtime.console_state()
 
     @app.post("/v1/trust/record-run")
-    def post_trust_record_run(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-        return runtime.trust_record_run(
-            robot_id=payload.get("robot_id"),
-            skill_name=str(payload.get("skill_name") or "verified_dry_run"),
+    def post_trust_record_run(payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
+        """Refused. Clean runs are gate-internal: the gate records them from its own dry-run and
+        execute receipts, so no caller can manufacture promotion evidence."""
+        msg = (
+            "TRUST_RECORD_RUN_GATE_INTERNAL: robot-gate records clean runs itself from its own "
+            "dry-run (L0) and execute (L1+) receipts; external posts are refused."
+        )
+        append_audit_record(
+            workspace_root / config.audit_path,
+            event="trust.record_run",
+            decision="DENY",
+            details={"reason": msg, "skill_name": str(payload.get("skill_name") or "")[:80]},
+        )
+        return JSONResponse(
+            status_code=403,
+            content={
+                "detail": msg,
+                "decision": "DENY",
+                "allowed": False,
+                "code": "TRUST_RECORD_RUN_GATE_INTERNAL",
+            },
         )
 
     @app.post("/v1/trust/promote")
@@ -6886,6 +7033,11 @@ def create_app(
         lines = [ln for ln in audit_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
         return {"records": [json.loads(ln) for ln in lines[-limit:]]}
 
+    @app.get("/v1/audit/gate-decisions")
+    def get_gate_decisions() -> dict[str, Any]:
+        """The Bounded Embodiment gate-decision-0.1 records and their chain check."""
+        return runtime._gate_decisions_export()
+
     @app.get("/v1/audit/verify")
     def get_audit_verify() -> dict[str, Any]:
         res = verify_audit_chain(workspace_root / config.audit_path)
@@ -6986,6 +7138,7 @@ def create_app(
                 "failures": [] if approved else [str(verdict.get("reason") or "denied")],
             }
             if approved:
+                runtime.record_gate_run("dry_run", {"plan_kind": kind, "plan_hash": plan_hash_of(plan_bytes)})
                 body.update(
                     _hold_for_approval(
                         request,
@@ -7012,6 +7165,7 @@ def create_app(
         out: dict[str, Any] = {**res.to_dict(), "decision": "ALLOW" if res.approved else "DENY", "plan_kind": PLAN_KIND_INTENT}
         if res.approved:
             approved_dry_runs[res.plan_hash] = res
+            runtime.record_gate_run("dry_run", {"plan_kind": PLAN_KIND_INTENT, "plan_hash": res.plan_hash})
             out.update(
                 _hold_for_approval(
                     request,
