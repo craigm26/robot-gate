@@ -67,7 +67,7 @@ export const TRUST_TIERS = Object.freeze({
 const TRUST_LEVEL_ALIASES = Object.freeze({
   "0": "L0_OBSERVE", l0: "L0_OBSERVE", l0_observe: "L0_OBSERVE",
   "1": "L1_ATOMIC", l1: "L1_ATOMIC", l1_atomic: "L1_ATOMIC", l1_atomic_assist: "L1_ATOMIC",
-  "2": "L2_SUPERVISED", l2: "L2_SUPERVISED", l2_supervised: "L2_SUPERVISED", l2_skill: "L2_SUPERVISED",
+  "2": "L2_SUPERVISED", l2: "L2_SUPERVISED", l2_supervised: "L2_SUPERVISED", l2_supervised_chain: "L2_SUPERVISED", l2_skill: "L2_SUPERVISED",
   "3": "L3_FROZEN", l3: "L3_FROZEN", l3_frozen: "L3_FROZEN", l3_auto: "L3_FROZEN", l3_autonomous: "L3_FROZEN", l3_autonomous_frozen: "L3_FROZEN",
 });
 

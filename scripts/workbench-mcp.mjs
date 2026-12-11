@@ -76,6 +76,7 @@ import {
   computeBoundsDiff,
   getDefaultStateDir,
   incrementCleanRunsOnDisk,
+  isGateTrustAuthoritative,
   loadCellState,
   normalizeOptInConfig,
   patchRuntimeState,
@@ -5747,6 +5748,23 @@ async function handleToolCall(name, rawArgs) {
         }
       }
 
+      // robot-gate's Trust Ladder is the one authoritative store once the gate has served this
+      // cell: the Workbench reads it and never raises a tier on its own. A promotion goes to
+      // robot-gate, which needs a signed approval from a pinned approver (Face ID on the phone).
+      const gateTrust = Boolean(stateBefore.initialized && isGateTrustAuthoritative(effectiveDir));
+      if (gateTrust && targetLevel === "L3_FROZEN") {
+        return denyTrust(
+          "DENY (TRUST_GATE_AUTHORITATIVE): robot-gate owns this cell's Trust Ladder and does not offer L3 through approvals. The cell stays at L2 or below (0 PL/SIL).",
+          "TRUST_GATE_AUTHORITATIVE",
+        );
+      }
+      if (gateTrust && isPromotion && !isBridgeBoundToWorkspace(effectiveDir, stateBefore)) {
+        return denyTrust(
+          "DENY (TRUST_GATE_AUTHORITATIVE): robot-gate owns this cell's Trust Ladder. Promote through robot-gate (POST /v1/trust/request-promotion, then a pinned approver signs the AUTHORIZE on their phone); the Workbench only reads the tier.",
+          "TRUST_GATE_AUTHORITATIVE",
+        );
+      }
+
       let twoFaVerification = null;
       if (targetLevel === "L3_FROZEN") {
         if (stateBefore.estop.softwareHold) return denyTrust("DENY (SOFTWARE_ESTOP_LATCHED): Cannot unlock Tier 3 while software HOLD is active.", "SOFTWARE_ESTOP_LATCHED");
@@ -6355,6 +6373,12 @@ async function handleToolCall(name, rawArgs) {
           }
         }
 
+        if (canAutoPromote && !boundToBridge && stateBefore.initialized && isGateTrustAuthoritative(effectiveDir)) {
+          return denyArm(
+            "DENY (TRUST_GATE_AUTHORITATIVE): robot-gate owns this cell's Trust Ladder. Arm and promote through robot-gate with a signed approval; the Workbench only reads the tier.",
+            { needsPromotion: true, code: "TRUST_GATE_AUTHORITATIVE" },
+          );
+        }
         if (canAutoPromote) {
           const leaseMinutes = Number(args.leaseMinutes ?? 30);
           const leaseExpiresAt = new Date(Date.now() + Math.max(1, Math.min(240, leaseMinutes)) * 60_000).toISOString();
