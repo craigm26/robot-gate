@@ -661,23 +661,25 @@ export function createLiveBridge({
     requestJson(resolvedCellUrl, p, { method: "POST", body, headers, timeoutMs });
   const optBool = (v) => (v !== undefined ? Boolean(v) : undefined);
 
-  const moveBob = ({ pose, xyz_m, joints_deg, gripper_pct, speed_pct, force_n, live_hardware, confirm_hardware_estop, port } = {}) =>
+  // `authorization` (a signed RCAN AUTHORIZE from the approver's phone) and `skill_hash` are
+  // forwarded unchanged; robot-gate verifies them. The bridge never builds an approval.
+  const moveBob = ({ pose, xyz_m, joints_deg, gripper_pct, speed_pct, force_n, live_hardware, confirm_hardware_estop, port, authorization, skill_hash } = {}) =>
     postCell(
       "/v1/bob/move",
       stripUndefined({
         pose, xyz_m, joints_deg, gripper_pct, speed_pct, force_n,
         live_hardware: optBool(live_hardware),
         confirm_hardware_estop: optBool(confirm_hardware_estop),
-        port,
+        port, authorization, skill_hash,
       }),
       effectiveMotionTimeoutMs,
     );
 
-  const commandGripper = ({ action, position_pct, live_hardware, confirm_hardware_estop, force_n, port } = {}) =>
+  const commandGripper = ({ action, position_pct, live_hardware, confirm_hardware_estop, force_n, port, authorization, skill_hash } = {}) =>
     postCell(
       "/v1/gripper/command",
       stripUndefined({
-        action, position_pct, force_n, port,
+        action, position_pct, force_n, port, authorization, skill_hash,
         live_hardware: optBool(live_hardware),
         confirm_hardware_estop: optBool(confirm_hardware_estop),
       }),

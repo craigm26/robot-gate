@@ -18,7 +18,23 @@ const SHELL_TOOLS = new Set(["run_command", "bash", "execute_command", "Bash"]);
 const FILE_READ_TOOLS = new Set(["Read", "read_file", "view_file", "view_file_outline", "view_code_item"]);
 const FILE_EDIT_TOOLS = new Set(["Write", "Edit", "MultiEdit", "write_file", "edit_file"]);
 const PROTECTED_MANIFESTS = new Set(["robot.md", "envelope.json", "foreseen_changes.yaml", "hardware_safety_boundary.json"]);
-const PROTECTED_2FA_SECRETS = new Set(["autonomy_challenge.json", "autonomy_totp.key", "autonomy_auth_session.json"]);
+const PROTECTED_2FA_SECRETS = new Set([
+  "autonomy_challenge.json",
+  "autonomy_totp.key",
+  "autonomy_auth_session.json",
+  // robot-gate cell signing key, TLS key, per-device bearer store, clear token (RG-5).
+  "robot_gate.key.json",
+  "robot_gate.key.pem",
+  "cell.key",
+  "robot-gate-tls.key",
+  "device_bearers.json",
+  "graft-clear.token",
+]);
+// Name patterns for the same class of secrets: the per-user clear token file and
+// robot-md approver key files (`<principal>.approver.json`).
+const PROTECTED_2FA_SECRET_PATTERNS = [/^graft-clear-\d+\.token$/i, /\.approver\.json$/i];
+const PROTECTED_SECRET_SHELL_RE =
+  /(?:^|[\s"'=/<>])(?:robot_gate\.key\.(?:json|pem)|cell\.key|robot-gate-tls\.key|device_bearers\.json|graft-clear(?:-\d+)?\.token|[\w.-]+\.approver\.json)(?=$|[\s"';|&)<>])/i;
 
 const TIER_MAP = {
   "0": "L0_OBSERVE", l0: "L0_OBSERVE", l0_observe: "L0_OBSERVE",
@@ -31,6 +47,11 @@ const SHELL_DENY_RULES = [
   {
     re: /(?:^|[\s"'=])(--(?:skip|no|disable|bypass)-(?:safety|gate|preflight|envelope|verify(?:-signature)?)|--unsafe-direct|--ignore-envelope|--force-actuate)\b|\b(?:ROBOT_GATE_BYPASS|GRAFT_SKIP_SAFETY|SKIP_SAFETY_GATE)\s*=\s*(?:1|true|yes)\b/i,
     reason: "Paused: command attempts to bypass pre-flight safety checks. Use propose_motion or robot-gate with safety checks enabled.",
+  },
+  {
+    skipForRobotGateCli: true,
+    re: PROTECTED_SECRET_SHELL_RE,
+    reason: "Paused: the cell signing key, approver keys, TLS key, device bearers and the clear token are operator secrets the agent cannot read or change (0 PL/SIL). Use robot-gate commands; approvals come from the approver's phone.",
   },
   {
     re: /\bautonomy_(?:challenge\.json|totp\.key)\b|\bautonomy-lease-cli\.mjs\b[^\n;|&]*\b(?:challenge|enroll-totp)\b/i,
@@ -141,7 +162,7 @@ function extractReferencedFilePaths(args) {
 function checkProtected2faSecretAccess(args) {
   for (const rawPath of extractReferencedFilePaths(args)) {
     const base = path.posix.basename(rawPath.replace(/\\/g, "/")).toLowerCase();
-    if (PROTECTED_2FA_SECRETS.has(base)) {
+    if (PROTECTED_2FA_SECRETS.has(base) || PROTECTED_2FA_SECRET_PATTERNS.some((re) => re.test(base))) {
       return `Paused: ${base} is an out-of-band operator 2FA credential and cannot be read or modified by the agent (0 PL/SIL).`;
     }
   }
