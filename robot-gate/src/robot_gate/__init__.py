@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.7.3"
+__version__ = "0.8.0"
 
 SAFETY_BOUNDARY_STATEMENT = (
     "robot-gate and robot-md-gateway provide a deterministic, default-deny software "

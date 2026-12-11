@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "robot-gate"
-version = "0.7.3"
+version = "0.8.0"
 description = "Deterministic on-robot deployment harness, ROS 2 pre-flight boundary interceptor, ISO 10218:2025 / EU 2023/1230 compliance pack generator, and change-triggered regression test gate."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -68,11 +68,11 @@ server = [
     "Pillow>=10.0",
 ]
 gateway = [
-    "robot-md-gateway>=0.5.0a11",
+    "robot-md-gateway>=0.5.0a17",
 ]
 robot-md = [
-    "robot-md>=2.2.0",
-    "robot-md-gateway>=0.5.0a11",
+    "robot-md>=2.6.0",
+    "robot-md-gateway>=0.5.0a17",
     # Signs with robot-md key files that store ML-DSA-65 as a 4032-byte expanded key (no seed).
     "dilithium-py>=1.1",
 ]

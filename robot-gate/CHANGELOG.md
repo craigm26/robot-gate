@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-10
+
 ### Changed
 
 - **A signed RCAN AUTHORIZE now decides every real move, arming and live trust promotion.**
