@@ -1,4 +1,4 @@
-"""Autonomous Segmented Building Mapper & Dual Sim/Real Recording Kit for Pollen Robotics Open Duck Mini ("MicroDuck").
+"""Autonomous Segmented Building Mapper & Dual Sim/Real Recording Kit for the Pollen Robotics Microduck.
 
 Architecture & Safety Guarantees:
   - 2D metric occupancy grid (`UNKNOWN=0`, `FREE=1`, `OBSTACLE=2`, `KEEPOUT=3`) updated via
@@ -9,9 +9,9 @@ Architecture & Safety Guarantees:
   - Segmented frontier exploration prioritizing `information_gain / distance` inside the robot's
     active zone first, hard-gating EVERY candidate swept path through Rust `graft-core`
     `check_swept_path_fast` (rejecting any path crossing stairwell/drop-off/no-go keep-outs).
-  - Bipedal safety interlocks (`check_biped_health`) enforcing fail-closed HOLD on 2S LiPo battery
-    sag (`< 7.0 V`), excessive IMU roll/pitch tilt (`> 22.0 deg`), stale camera feed (`> 1.5 s`),
-    or human proximity.
+  - Bipedal safety interlocks (`check_biped_health`) enforcing fail-closed HOLD on battery
+    sag (below the `microduck_facts` battery floor), excessive IMU roll/pitch tilt (`> 22.0 deg`),
+    stale camera feed (`> 1.5 s`), or human proximity.
   - Unified RFC 8785 JCS SHA-256 hash-chained `DualDemoRecorder` + `EnvironmentFactorManifest`
     tagged explicitly as `mode: "simulation"` OR `mode: "physical_hardware"` with structured
     `known_factors` vs `unknown_factors`.
@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import SAFETY_BOUNDARY_STATEMENT
+from . import SAFETY_BOUNDARY_STATEMENT, microduck_facts
 from .audit import GENESIS_HASH
 from .bounded_bridge import (
     check_swept_path_fast,
@@ -54,12 +54,13 @@ KNOWN_SEMANTIC_TAGS: tuple[str, ...] = (
     "crate",
 )
 
-# Default MicroDuck (Pollen Robotics Open Duck Mini) safety thresholds
-DEFAULT_MIN_BATTERY_V: float = 7.0  # 2S LiPo fail-closed sag floor (nominal 7.4-8.4V)
+# Default Microduck safety thresholds. Battery floor and servo family come from microduck_facts.
+DEFAULT_MIN_BATTERY_V: float = microduck_facts.MIN_BATTERY_V  # fail-closed sag floor (see microduck_facts)
 DEFAULT_MAX_TILT_DEG: float = 22.0  # Roll/pitch fall-risk fail-closed ceiling
 DEFAULT_MAX_CAMERA_AGE_S: float = 1.5  # Camera freshness TTL
 DEFAULT_MIN_HUMAN_DISTANCE_M: float = 0.65  # Conservative bipedal human-proximity HOLD radius
-DEFAULT_MAX_SERVO_TEMP_C: float = 65.0  # Dynamixel XL330-M288-T thermal fail-closed ceiling (5.0V bus regulated from 2S LiPo)
+DEFAULT_MAX_SERVO_TEMP_C: float = 65.0  # thermal fail-closed ceiling for the microduck_facts servo family
+DEFAULT_SERVO_FAMILY: str = microduck_facts.SERVO
 DEFAULT_OPERATING_Z_M: float = 0.20  # Nominal torso/CoM Z height above floor
 
 
@@ -230,7 +231,7 @@ def check_biped_health(
     Enforces HOLD on:
       - Any non-finite (`NaN`/`Inf`/bool) sensor reading
       - Hardware E-stop engaged (`estop_ok=False`)
-      - 2S LiPo battery sag (`battery_v < min_battery_v`, default `7.0 V`)
+      - battery sag (`battery_v < min_battery_v`, default `microduck_facts.MIN_BATTERY_V`)
       - Excessive IMU roll/pitch tilt (`|roll|` or `|pitch| > max_tilt_deg`, default `22.0 deg`)
       - Stale camera feed (`camera_age_s > max_camera_age_s` or `< 0`, default `1.5 s`)
       - Human proximity (`human_distance_m < min_human_distance_m`, default `0.65 m`)

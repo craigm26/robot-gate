@@ -28,7 +28,7 @@ from typing import Any
 
 import yaml
 
-from . import SAFETY_BOUNDARY_STATEMENT, pqsig
+from . import SAFETY_BOUNDARY_STATEMENT, microduck_facts, pqsig
 from .bounded_bridge import (
     box_signed_distance_inside,
     build_envelope_doc,
@@ -609,15 +609,15 @@ PRESET_EMBODIMENTS: dict[str, dict[str, Any]] = {
     },
     "microduck": {
         "hal_driver": "castor.drivers.microduck_driver",
-        "dof": 14,
+        "dof": microduck_facts.DOF_COUNT,
         "workspace_box_m": {"x": [-0.60, 0.60], "y": [-0.60, 0.60], "z": [0.00, 0.35]},
         "exclusion_boxes_m": [
             {"name": "floor_plane", "min": [-0.65, -0.65, -0.05], "max": [0.65, 0.65, 0.00]},
             {"name": "bench_edge", "min": [0.55, -0.65, -0.05], "max": [0.75, 0.65, 0.35]},
         ],
-        "max_tcp_velocity_mps": 0.20,
+        "max_tcp_velocity_mps": microduck_facts.MAX_VX_MPS,
         "max_contact_force_n": 8.0,
-        "min_bus_voltage_v": 6.6,
+        "min_bus_voltage_v": microduck_facts.MIN_BATTERY_V,
         "max_temp_c": 55.0,
         "max_joint_drift_rad": 0.05,
         "max_tcp_drift_mm": 2.0,

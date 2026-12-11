@@ -1,4 +1,4 @@
-"""Comprehensive test suite for Pollen Robotics Open Duck Mini ("MicroDuck") mapper & live runner."""
+"""Comprehensive test suite for the Pollen Robotics Microduck mapper & live runner."""
 
 from __future__ import annotations
 

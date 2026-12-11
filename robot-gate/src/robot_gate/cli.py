@@ -114,7 +114,7 @@ def _schedule_browser_open(host: str, port: int, delay_s: float = 0.6) -> thread
     timer.start()
     return timer
 
-from . import SAFETY_BOUNDARY_STATEMENT, __version__
+from . import SAFETY_BOUNDARY_STATEMENT, __version__, microduck_facts
 from .audit import verify_audit_chain
 from .bounded_bridge import (
     build_envelope_doc,
@@ -2610,7 +2610,7 @@ _CONNECT_ROBOTS: dict[str, dict[str, object]] = {
         "persona": "oem",
     },
     "microduck": {
-        "label": "Pollen Robotics MicroDuck (Open Duck Mini 14-DoF Biped)",
+        "label": microduck_facts.CONNECT_LABEL,
         "embodiment": "microduck",
         "preset": "microduck",
         "hal_driver": "castor.drivers.microduck_driver",
