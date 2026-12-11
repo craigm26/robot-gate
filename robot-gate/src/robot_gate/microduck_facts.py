@@ -74,7 +74,7 @@ MAX_VX = Fact(
     key="max_vx",
     value=0.20,
     unit="m/s",
-    source="robotd robot.move clamp as mirrored by the OpenCastor microduck_bridge; conservative until the operator confirms production limits",
+    source="OpenCastor castor/drivers/microduck_driver.py DEFAULT_MAX_VX (assumed to match robotd's robot.move clamp); conservative until the operator confirms production limits",
     verified=False,
 )
 
@@ -82,7 +82,7 @@ MAX_VY = Fact(
     key="max_vy",
     value=0.10,
     unit="m/s",
-    source="robotd robot.move clamp as mirrored by the OpenCastor microduck_bridge; conservative until the operator confirms production limits",
+    source="OpenCastor castor/drivers/microduck_driver.py DEFAULT_MAX_VY (assumed to match robotd's robot.move clamp); conservative until the operator confirms production limits",
     verified=False,
 )
 
@@ -90,7 +90,7 @@ MAX_VYAW = Fact(
     key="max_vyaw",
     value=1.0,
     unit="rad/s",
-    source="robotd robot.move clamp as mirrored by the OpenCastor microduck_bridge; conservative until the operator confirms production limits",
+    source="OpenCastor castor/drivers/microduck_driver.py DEFAULT_MAX_VYAW (assumed to match robotd's robot.move clamp); conservative until the operator confirms production limits",
     verified=False,
 )
 

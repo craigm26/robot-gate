@@ -101,3 +101,14 @@ def test_no_open_duck_mini_in_user_facing_labels() -> None:
         text = (SRC / name).read_text(encoding="utf-8")
         hits = [ln for ln in text.splitlines() if "Open Duck Mini" in ln and "replaces the older" not in ln]
         assert not hits, (name, hits)
+
+
+def test_live_runner_operator_text_names_no_power_switch_or_battery_chemistry():
+    """D3: until the physical stop is confirmed, operator-facing text says 'pick the duck up'."""
+    import re
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[1] / "scripts" / "run_microduck_live.py").read_text()
+    assert "pick the duck up" in text
+    for pattern in (r"cutoff", r"power switch", r"XT30", r"XT60", r"LiPo"):
+        assert not re.search(pattern, text, re.IGNORECASE), f"runner still says {pattern!r}"

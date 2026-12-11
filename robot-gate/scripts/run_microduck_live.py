@@ -142,7 +142,7 @@ def build_microduck_manifest_v1_1_yaml(
                 "max_tcp_drift_mm": 5.0,
                 "allowed_tools": list(MICRODUCK_ALLOWED_TOOLS),
                 "biped_interlocks": {
-                    "battery_chemistry": "2S_LiPo",
+                    "battery_chemistry": "unconfirmed",
                     "min_battery_v": DEFAULT_MIN_BATTERY_V,
                     "max_imu_roll_deg": DEFAULT_MAX_TILT_DEG,
                     "max_imu_pitch_deg": DEFAULT_MAX_TILT_DEG,
@@ -334,15 +334,15 @@ def run_microduck_live(
     # ------------------------------------------------------------------
     if mode == "live-l1" and not confirm_hardware_estop:
         print("=" * 78, file=sys.stderr)
-        print("REFUSED [FAIL-CLOSED · ISO 13850 HARDWARE E-STOP INTERLOCK]", file=sys.stderr)
+        print("REFUSED [FAIL-CLOSED · OPERATOR WITHIN REACH INTERLOCK]", file=sys.stderr)
         print("=" * 78, file=sys.stderr)
         print(
             "  --mode live-l1 REFUSES to enable Microduck leg actuation without --confirm-hardware-estop.",
             file=sys.stderr,
         )
         print(
-            "  Confirm a physical 2S LiPo XT30/XT60 power cutoff switch / ISO 13850 E-stop is\n"
-            "  within immediate reach AND stairwell drop-off keep-out zones are tape-verified.",
+            "  Pass it only when the operator stays within reach to pick the duck up AND\n"
+            "  stairwell drop-off keep-out zones are tape-verified. Software HOLD is 0 PL/SIL.",
             file=sys.stderr,
         )
         print(f"  Boundary: {SAFETY_BOUNDARY_STATEMENT}", file=sys.stderr)
@@ -683,7 +683,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--confirm-hardware-estop",
         action="store_true",
-        help="Required for --mode live-l1: confirms hardwired 2S LiPo cutoff / ISO 13850 E-stop within reach",
+        help="Required for --mode live-l1: confirms the operator stays within reach to pick the duck up",
     )
     parser.add_argument(
         "--provenance-mode",
@@ -699,7 +699,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--camera-device", default="/dev/video0", help="Camera device path for read-only probe")
     parser.add_argument("--imu-i2c-device", default="/dev/i2c-1", help="IMU I2C device path for read-only probe")
     parser.add_argument("--skip-probe", action="store_true", help="Skip read-only hardware device probe")
-    parser.add_argument("--battery-v", type=float, default=7.95, help="Current 2S LiPo voltage reading (V)")
+    parser.add_argument("--battery-v", type=float, default=7.95, help="Current battery voltage reading (V); chemistry not yet confirmed")
     parser.add_argument("--roll-deg", type=float, default=1.4, help="Current IMU roll reading (deg)")
     parser.add_argument("--pitch-deg", type=float, default=-0.8, help="Current IMU pitch reading (deg)")
     parser.add_argument("--camera-age-s", type=float, default=0.12, help="Age of latest camera frame (s)")
