@@ -4,6 +4,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from hitl_support import Cockpit, Phone, enroll
 from robot_gate.gate import GateConfig, GateReceipt, StageReport, run_gate_check, sign_receipt
 from robot_gate.manifest import (
     generate_ed25519_keypair,
@@ -14,6 +15,11 @@ from robot_gate.manifest import (
 from robot_gate.server import BOB_STS3215_JOINTS, create_app
 from robot_gate.telemetry import HardwareSnapshot, StaticBaselineProvider
 
+
+
+# Live moves, arming and promotions need a signed RCAN AUTHORIZE; this throwaway approver is pinned
+# in the test workspaces and the Cockpit helper drives the approval flows for it.
+TEST_PHONE = Phone("test-approver-phone")
 
 def _mock_healthy_servos(*, port=None, min_voltage_v=10.5, max_temp_c=65.0):
     servos = [
@@ -66,6 +72,7 @@ def _make_workspace(root: Path) -> GateConfig:
     priv = root / cfg.private_key_path  # type: ignore[operator]
     pub = root / cfg.public_key_path  # type: ignore[operator]
     generate_ed25519_keypair(priv, pub)
+    enroll(m_path, [TEST_PHONE])
     sign_manifest(m_path, priv, cfg.signing_kid)
     cfg.save(root / "gate.yaml")
     emb = load_manifest(m_path).get_embodiment(cfg.embodiment)
@@ -86,16 +93,17 @@ def test_server_hard_latch_auto_disarm_and_estop(tmp_path: Path, monkeypatch) ->
     app = create_app(tmp_path, cfg)
     monkeypatch.setattr(app.state.runtime.servo_bus, "read_all_servos", _mock_healthy_servos)
     client = TestClient(app)
+    ck = Cockpit(client, TEST_PHONE)
 
     # 1. Cannot arm before running gate check (HTTP 412)
-    resp = client.post("/v1/arm")
+    resp = ck.arm()
     assert resp.status_code == 412
     assert "no gate_receipt.json" in resp.json()["detail"]
 
     # 2. Run LIVE gate check -> now arm succeeds
     chk = client.post("/v1/check", json={"live": True})
     assert chk.status_code == 200 and chk.json()["passed"] is True
-    arm = client.post("/v1/arm")
+    arm = ck.arm()
     assert arm.status_code == 200 and arm.json()["mode"] == "armed"
 
     # 3. Valid interior move -> ALLOW; out-of-bounds -> DENY
@@ -185,6 +193,7 @@ def test_p0_security_regressions_hard_latch_auth_tier_and_telemetry(tmp_path: Pa
     runtime = app.state.runtime
     monkeypatch.setattr(runtime.servo_bus, "read_all_servos", _mock_healthy_servos)
     client = TestClient(app)
+    ck = Cockpit(client, TEST_PHONE)
 
     # 1. Unauthenticated loopback AND empty/incomplete payloads on /v1/release & /v1/estop/clear MUST fail closed!
     assert client.post("/v1/hold", json={"reason": "p0_test"}).status_code == 200
@@ -213,10 +222,7 @@ def test_p0_security_regressions_hard_latch_auth_tier_and_telemetry(tmp_path: Pa
     assert runtime.estop_latched is False
 
     # 2. force_demo bypass on HTTP POST /v1/trust/promote MUST be rejected (HTTP 403)
-    r_force = client.post(
-        "/v1/trust/promote",
-        json={"operator": "attacker", "hardware_estop_verified": True, "force_demo": True},
-    )
+    r_force = ck.promote(**{"operator": "attacker", "hardware_estop_verified": True, "force_demo": True})
     assert r_force.status_code == 403
     assert "FORCE_DEMO_DISABLED" in r_force.json()["detail"]
 
@@ -234,14 +240,11 @@ def test_p0_security_regressions_hard_latch_auth_tier_and_telemetry(tmp_path: Pa
     # Promote L0 -> L1, run check + arm
     assert client.post("/v1/trust/record-run", json={"skill_name": "p0_run"}).status_code == 200
     assert (
-        client.post(
-            "/v1/trust/promote",
-            json={"operator": "craig", "hardware_estop_verified": True, "check_servo_health": False},
-        ).status_code
+        ck.promote(**{"operator": "craig", "hardware_estop_verified": True, "check_servo_health": False}).status_code
         == 200
     )
     assert client.post("/v1/check", json={"live": True}).json()["passed"] is True
-    assert client.post("/v1/arm").status_code == 200
+    assert ck.arm().status_code == 200
     assert runtime.mode == "armed"
 
     # Tamper ROBOT.md on disk -> live move_bob MUST auto-disarm and DENY with zero serial writes!
@@ -249,10 +252,7 @@ def test_p0_security_regressions_hard_latch_auth_tier_and_telemetry(tmp_path: Pa
     orig_manifest = m_path.read_text(encoding="utf-8")
     m_path.write_text(orig_manifest + "\n# tampered byte\n", encoding="utf-8")
 
-    r_move_tampered = client.post(
-        "/v1/bob/move",
-        json={"pose": "ready", "live_hardware": True, "confirm_hardware_estop": True},
-    )
+    r_move_tampered = ck.live_move({"pose": "ready", "live_hardware": True, "confirm_hardware_estop": True})
     assert r_move_tampered.status_code == 200
     assert r_move_tampered.json()["decision"] == "DENY"
     assert r_move_tampered.json()["executed_on_hardware"] is False
@@ -263,13 +263,10 @@ def test_p0_security_regressions_hard_latch_auth_tier_and_telemetry(tmp_path: Pa
     # Restore, re-arm, then tamper again and verify command_gripper ALSO auto-disarms & DENYs!
     m_path.write_text(orig_manifest, encoding="utf-8")
     assert client.post("/v1/check", json={"live": True}).json()["passed"] is True
-    assert client.post("/v1/arm").status_code == 200
+    assert ck.arm().status_code == 200
     m_path.write_text(orig_manifest + "\n# tampered byte 2\n", encoding="utf-8")
 
-    r_grip_tampered = client.post(
-        "/v1/gripper/command",
-        json={"action": "set", "position_pct": 50.0, "live_hardware": True, "confirm_hardware_estop": True},
-    )
+    r_grip_tampered = ck.live_grip({"action": "set", "position_pct": 50.0, "live_hardware": True, "confirm_hardware_estop": True})
     assert r_grip_tampered.status_code == 200
     assert r_grip_tampered.json()["decision"] == "DENY"
     assert r_grip_tampered.json()["executed_on_hardware"] is False
@@ -434,11 +431,12 @@ def test_watchdog_tripped_blocks_arm_invoke_bob_gripper_and_release_clears(tmp_p
         app = create_app(tmp_path, cfg)
         monkeypatch.setattr(app.state.runtime.servo_bus, "read_all_servos", _mock_healthy_servos)
         client = TestClient(app)
+        ck = Cockpit(client, TEST_PHONE)
 
         chk = client.post("/v1/check", json={"live": True})
         assert chk.status_code == 200 and chk.json()["passed"] is True
 
-        arm_blocked = client.post("/v1/arm")
+        arm_blocked = ck.arm()
         assert arm_blocked.status_code == 412
         assert "WATCHDOG_TRIPPED" in arm_blocked.json()["detail"]
 
@@ -477,7 +475,7 @@ def test_watchdog_tripped_blocks_arm_invoke_bob_gripper_and_release_clears(tmp_p
         assert rel.json()["watchdog"]["state"] == "ARMED"
 
         # 4. Now that watchdog is ARMED, arm() and invoke() succeed!
-        arm_ok = client.post("/v1/arm")
+        arm_ok = ck.arm()
         assert arm_ok.status_code == 200 and arm_ok.json()["mode"] == "armed"
 
         inv_ok = client.post(
@@ -502,6 +500,7 @@ def test_p0_3_loopback_clear_token_audit_and_stage2_not_measured_arm_refusal(
     app = create_app(tmp_path, cfg)
     runtime = app.state.runtime
     client = TestClient(app)
+    ck = Cockpit(client, TEST_PHONE)
 
     # 1. Always-on ephemeral clear token generated on loopback, NEVER inside .robot-gate/, NEVER in HTML or console_state!
     tok = app.state.clear_token
@@ -636,7 +635,7 @@ def test_p0_3_loopback_clear_token_audit_and_stage2_not_measured_arm_refusal(
 
     monkeypatch.setattr("robot_gate.server.GateReceipt.load", staticmethod(_compat_load))
 
-    arm_nm = client.post("/v1/arm")
+    arm_nm = ck.arm()
     assert arm_nm.status_code == 412
     assert (
         "Stage 2 hardware_drift is NOT_MEASURED — run 'robot-gate check --live' before arming live motion"

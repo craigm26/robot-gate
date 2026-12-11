@@ -10,6 +10,7 @@ from typing import Any
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from hitl_support import Cockpit, Phone, enroll
 from robot_gate.gate import GateConfig
 from robot_gate.manifest import (
     generate_ed25519_keypair,
@@ -31,9 +32,15 @@ from robot_gate.server import (
 from robot_gate.telemetry import HardwareSnapshot, StaticBaselineProvider
 
 
+# Live moves, arming and promotions need a signed RCAN AUTHORIZE; this throwaway approver is pinned
+# in every Bob test workspace and the Cockpit helper drives the approval flows for it.
+BOB_PHONE = Phone("bob-test-phone")
+
+
 def _make_bob_workspace(root: Path) -> GateConfig:
     m_path = root / "ROBOT.md"
     m_path.write_text(render_preset_manifest("so-arm101"), encoding="utf-8")
+    enroll(m_path, [BOB_PHONE])
     cfg = GateConfig(embodiment="so_arm101", require_signed_manifest=True, signing_kid="bob-test-1")
     priv = root / cfg.private_key_path  # type: ignore[operator]
     pub = root / cfg.public_key_path  # type: ignore[operator]
@@ -127,6 +134,7 @@ def test_live_servo_bus_read_thread_safe_and_snapshot_fix(tmp_path: Path, monkey
 
     monkeypatch.setattr(runtime.servo_bus, "read_all_servos", fake_read_all)
     client = TestClient(app)
+    ck = Cockpit(client, BOB_PHONE)
 
     # 1. GET /v1/servos/read returns all 6 servos cleanly and updates console telemetry
     resp = client.get("/v1/servos/read")
@@ -178,6 +186,7 @@ def test_camera_endpoints_offline_placeholder_and_live_cache(tmp_path: Path, mon
     app = create_app(tmp_path, cfg)
     runtime = app.state.runtime
     client = TestClient(app)
+    ck = Cockpit(client, BOB_PHONE)
 
     # 1. Offline camera -> crisp Pillow placeholder JPEG (HTTP 200) + connected=False JSON (never 500!)
     st = client.get("/v1/camera/status")
@@ -272,6 +281,7 @@ def test_gripper_fail_closed_l0_guard_clamping_and_l1_live_write(tmp_path: Path,
         lambda **kw: _fake_servos_payload(voltage_v=11.9, temp_c=29.0),
     )
     client = TestClient(app)
+    ck = Cockpit(client, BOB_PHONE)
 
     # 1. Fail-closed NaN / Inf / bool / out-of-range / invalid action rejection (HTTP 422 + DENY + audit)
     for bad_payload in (
@@ -299,15 +309,12 @@ def test_gripper_fail_closed_l0_guard_clamping_and_l1_live_write(tmp_path: Path,
     assert len(write_calls) == 0
 
     # 2. L0_OBSERVE: EVEN with live_hardware=True & confirm_hardware_estop=True, ZERO hardware writes!
-    r_l0 = client.post(
-        "/v1/gripper/command",
-        json={
+    r_l0 = ck.live_grip({
             "action": "set",
             "position_pct": 75.0,
             "live_hardware": True,
             "confirm_hardware_estop": True,
-        },
-    )
+        })
     assert r_l0.status_code == 200
     d_l0 = r_l0.json()
     assert d_l0["executed_on_hardware"] is False
@@ -345,18 +352,12 @@ def test_gripper_fail_closed_l0_guard_clamping_and_l1_live_write(tmp_path: Path,
 
     # 5. Promote Trust Ladder to L1_ATOMIC_ASSIST (record 1 run + verify physical E-stop)
     assert client.post("/v1/trust/record-run", json={"skill_name": "l0_observe_check"}).status_code == 200
-    prom = client.post(
-        "/v1/trust/promote",
-        json={"operator": "craig", "hardware_estop_verified": True},
-    )
+    prom = ck.promote(**{"operator": "craig", "hardware_estop_verified": True})
     assert prom.status_code == 200
     assert prom.json()["to"] == "L1_ATOMIC_ASSIST"
 
     # L1 live_hardware=True BEFORE check+arm -> HARD_RECEIPT_LATCH_DISARMED (zero hardware writes!)
-    r_unarmed = client.post(
-        "/v1/gripper/command",
-        json={"action": "set", "position_pct": 40.0, "live_hardware": True, "confirm_hardware_estop": True},
-    )
+    r_unarmed = ck.live_grip({"action": "set", "position_pct": 40.0, "live_hardware": True, "confirm_hardware_estop": True})
     assert r_unarmed.status_code == 200
     assert r_unarmed.json()["decision"] == "DENY"
     assert r_unarmed.json()["executed_on_hardware"] is False
@@ -366,7 +367,7 @@ def test_gripper_fail_closed_l0_guard_clamping_and_l1_live_write(tmp_path: Path,
     # Run deterministic 4-stage LIVE gate check + arm hard receipt latch
     chk = client.post("/v1/check", json={"live": True})
     assert chk.status_code == 200 and chk.json()["passed"] is True
-    arm = client.post("/v1/arm")
+    arm = ck.arm()
     assert arm.status_code == 200 and arm.json()["mode"] == "armed"
 
     # L1 live_hardware=True WITHOUT confirm_hardware_estop -> DENY, zero writes!
@@ -385,10 +386,7 @@ def test_gripper_fail_closed_l0_guard_clamping_and_l1_live_write(tmp_path: Path,
         "read_all_servos",
         lambda **kw: _fake_servos_payload(voltage_v=9.4, temp_c=29.0),
     )
-    r_low_v = client.post(
-        "/v1/gripper/command",
-        json={"action": "set", "position_pct": 40.0, "live_hardware": True, "confirm_hardware_estop": True},
-    )
+    r_low_v = ck.live_grip({"action": "set", "position_pct": 40.0, "live_hardware": True, "confirm_hardware_estop": True})
     assert r_low_v.status_code == 200
     assert r_low_v.json()["decision"] == "DENY"
     assert "BUS_PREFLIGHT_FAILED" in r_low_v.json()["reason"]
@@ -400,10 +398,7 @@ def test_gripper_fail_closed_l0_guard_clamping_and_l1_live_write(tmp_path: Path,
         "read_all_servos",
         lambda **kw: _fake_servos_payload(voltage_v=11.9, temp_c=29.0),
     )
-    r_live = client.post(
-        "/v1/gripper/command",
-        json={"action": "set", "position_pct": 60.0, "live_hardware": True, "confirm_hardware_estop": True},
-    )
+    r_live = ck.live_grip({"action": "set", "position_pct": 60.0, "live_hardware": True, "confirm_hardware_estop": True})
     assert r_live.status_code == 200
     d_live = r_live.json()
     assert d_live["decision"] == "ALLOW"
@@ -429,6 +424,7 @@ def test_natural_language_chat_command_and_keepout_deny(tmp_path: Path, monkeypa
         lambda **kw: _fake_servos_payload(voltage_v=12.0, temp_c=26.0, gripper_steps=1450),
     )
     client = TestClient(app)
+    ck = Cockpit(client, BOB_PHONE)
 
     # 1. Read live servos via plain-English chat
     r_servos = client.post(
@@ -530,6 +526,7 @@ def test_bob_l0_to_l3_progression_live_arm_speed_caps_and_autodemote(tmp_path: P
     app = create_app(tmp_path, cfg)
     runtime = app.state.runtime
     client = TestClient(app)
+    ck = Cockpit(client, BOB_PHONE)
 
     arm_writes: list[dict[str, Any]] = []
     grip_writes: list[dict[str, Any]] = []
@@ -614,19 +611,13 @@ def test_bob_l0_to_l3_progression_live_arm_speed_caps_and_autodemote(tmp_path: P
     monkeypatch.setattr(runtime.servo_bus, "write_gripper_goal_position", spy_write_gripper)
 
     # 1. L0_OBSERVE refuses live arm & live gripper writes with DENY (zero hardware writes!)
-    r_l0_arm = client.post(
-        "/v1/bob/move",
-        json={"pose": "ready", "live_hardware": True, "confirm_hardware_estop": True},
-    )
+    r_l0_arm = ck.live_move({"pose": "ready", "live_hardware": True, "confirm_hardware_estop": True})
     assert r_l0_arm.status_code == 200
     assert r_l0_arm.json()["decision"] == "DENY"
     assert r_l0_arm.json()["executed_on_hardware"] is False
     assert "L0_OBSERVE" in r_l0_arm.json()["reason"]
 
-    r_l0_grip = client.post(
-        "/v1/gripper/command",
-        json={"action": "set", "position_pct": 50.0, "live_hardware": True, "confirm_hardware_estop": True},
-    )
+    r_l0_grip = ck.live_grip({"action": "set", "position_pct": 50.0, "live_hardware": True, "confirm_hardware_estop": True})
     assert r_l0_grip.status_code == 200
     assert r_l0_grip.json()["decision"] == "DENY"
     assert r_l0_grip.json()["executed_on_hardware"] is False
@@ -634,38 +625,32 @@ def test_bob_l0_to_l3_progression_live_arm_speed_caps_and_autodemote(tmp_path: P
 
     # 2. L0 -> L1 fails if servo temp spike (>= 60C) or voltage sag (< 10.5V)
     servo_state["temp_c"] = 62.0
-    r_hot = client.post(
-        "/v1/trust/promote",
-        json={
+    r_hot = ck.promote(**{
             "operator": "craig",
             "confirm_hardware_estop": True,
             "operator_override_for_bench_test": True,
-        },
-    )
+        })
     assert r_hot.status_code == 412
     assert "SERVO_HEALTH_PREFLIGHT_FAILED" in r_hot.json()["detail"]
 
-    # Restore healthy 6/6 servos -> L0 -> L1 via operator_override_for_bench_test succeeds!
+    # Restore healthy 6/6 servos -> L0 -> L1 with a signed AUTHORIZE. The bench override no longer
+    # stands in for gate-recorded evidence, so one clean run is recorded first.
     servo_state["temp_c"] = 29.0
-    p1 = client.post(
-        "/v1/trust/promote",
-        json={
+    assert client.post("/v1/trust/record-run", json={"skill_name": "l0_observe_check"}).status_code == 200
+    p1 = ck.promote(**{
             "operator": "craig",
             "confirm_hardware_estop": True,
             "operator_override_for_bench_test": True,
-        },
-    )
-    assert p1.status_code == 200
+        })
+    assert p1.status_code == 200, p1.json()
     assert p1.json()["from"] == "L0_OBSERVE"
     assert p1.json()["to"] == "L1_ATOMIC_ASSIST"
     assert p1.json()["speed_cap_pct"] == 30
-    assert p1.json()["operator_override_for_bench_test"] is True
+    assert p1.json()["operator_override_for_bench_test"] is False
+    assert p1.json()["hitl_authorized"] is True
 
     # 3. L1 live move BEFORE check+arm -> HARD_RECEIPT_LATCH_DISARMED (zero hardware writes!)
-    m_unarmed = client.post(
-        "/v1/bob/move",
-        json={"pose": "ready", "speed_pct": 90, "live_hardware": True, "confirm_hardware_estop": True},
-    )
+    m_unarmed = ck.live_move({"pose": "ready", "speed_pct": 90, "live_hardware": True, "confirm_hardware_estop": True})
     assert m_unarmed.status_code == 200
     assert m_unarmed.json()["decision"] == "DENY"
     assert m_unarmed.json()["executed_on_hardware"] is False
@@ -675,14 +660,11 @@ def test_bob_l0_to_l3_progression_live_arm_speed_caps_and_autodemote(tmp_path: P
     # Run 4-stage LIVE gate check + arm hard receipt latch
     chk = client.post("/v1/check", json={"live": True})
     assert chk.status_code == 200 and chk.json()["passed"] is True
-    arm = client.post("/v1/arm")
+    arm = ck.arm()
     assert arm.status_code == 200 and arm.json()["mode"] == "armed"
 
     # L1 live move enforces <= 30% speed cap even when caller requests 90%!
-    m_l1 = client.post(
-        "/v1/bob/move",
-        json={"pose": "ready", "speed_pct": 90, "live_hardware": True, "confirm_hardware_estop": True},
-    )
+    m_l1 = ck.live_move({"pose": "ready", "speed_pct": 90, "live_hardware": True, "confirm_hardware_estop": True})
     assert m_l1.status_code == 200
     d_l1 = m_l1.json()
     assert d_l1["decision"] == "ALLOW"
@@ -693,44 +675,30 @@ def test_bob_l0_to_l3_progression_live_arm_speed_caps_and_autodemote(tmp_path: P
     assert len(arm_writes) == 1 and arm_writes[0]["speed_cap_pct"] == 30
 
     # Out-of-bounds table move HARD-DENIES at L1!
-    ko_l1 = client.post(
-        "/v1/bob/move",
-        json={"xyz_m": [0.10, 0.0, -0.05], "live_hardware": True, "confirm_hardware_estop": True},
-    )
+    ko_l1 = ck.live_move({"xyz_m": [0.10, 0.0, -0.05], "live_hardware": True, "confirm_hardware_estop": True})
     assert ko_l1.status_code == 200
     assert ko_l1.json()["decision"] == "DENY"
     assert ko_l1.json()["margin_m"] < 0.0
     assert ko_l1.json()["executed_on_hardware"] is False
     assert len(arm_writes) == 1
 
-    # Chat Approve & Execute works at L1 for BOTH gripper AND named pose, while table crash still DENYs!
-    c_grip = client.post(
-        "/v1/chat/command",
-        json={
-            "message": "Open gripper to 50%",
-            "provider": "deterministic",
-            "execute_if_approved": True,
-            "confirm_hardware_estop": True,
-        },
-    )
-    assert c_grip.status_code == 200
-    assert c_grip.json()["gate_verdict"] == "ALLOW"
-    assert c_grip.json()["executed_on_hardware"] is True
-    assert len(grip_writes) == 1
-
-    c_pose = client.post(
-        "/v1/chat/command",
-        json={
-            "message": "Move to inspect mat",
-            "provider": "deterministic",
-            "execute_if_approved": True,
-            "confirm_hardware_estop": True,
-        },
-    )
-    assert c_pose.status_code == 200
-    assert c_pose.json()["gate_verdict"] == "ALLOW"
-    assert c_pose.json()["executed_on_hardware"] is True
-    assert len(arm_writes) == 2
+    # Chat "Approve & Execute" with only the old boolean no longer reaches hardware: a chat command
+    # carries no AUTHORIZE for its move, so live chat is refused (gripper and pose alike).
+    for msg in ("Open gripper to 50%", "Move to inspect mat"):
+        c_live = client.post(
+            "/v1/chat/command",
+            json={
+                "message": msg,
+                "provider": "deterministic",
+                "execute_if_approved": True,
+                "confirm_hardware_estop": True,
+            },
+        )
+        assert c_live.status_code == 200
+        assert c_live.json()["decision"] == "DENY"
+        assert c_live.json()["executed_on_hardware"] is False
+    assert len(grip_writes) == 0
+    assert len(arm_writes) == 1
 
     c_ko = client.post(
         "/v1/chat/command",
@@ -744,34 +712,25 @@ def test_bob_l0_to_l3_progression_live_arm_speed_caps_and_autodemote(tmp_path: P
     assert c_ko.status_code == 200
     assert c_ko.json()["gate_verdict"] == "DENY"
     assert c_ko.json()["executed_on_hardware"] is False
-    assert len(arm_writes) == 2
+    assert len(arm_writes) == 1
 
     # 4. Promote L1 -> L2 (60% speed) after 3 clean verified runs
     for i in range(3):
         assert client.post("/v1/trust/record-run", json={"skill_name": f"l1_run_{i}"}).status_code == 200
-    p2 = client.post(
-        "/v1/trust/promote",
-        json={"operator": "craig", "confirm_hardware_estop": True, "target_level": 2},
-    )
+    p2 = ck.promote(**{"operator": "craig", "confirm_hardware_estop": True, "target_level": 2})
     assert p2.status_code == 200
     assert p2.json()["to"] == "L2_SUPERVISED_CHAIN"
     assert p2.json()["speed_cap_pct"] == 60
 
     # L2 enforces <= 60% speed cap even when caller requests 95%, and table move STILL DENYs!
-    m_l2 = client.post(
-        "/v1/bob/move",
-        json={"pose": "home", "speed_pct": 95, "live_hardware": True, "confirm_hardware_estop": True},
-    )
+    m_l2 = ck.live_move({"pose": "home", "speed_pct": 95, "live_hardware": True, "confirm_hardware_estop": True})
     assert m_l2.status_code == 200
     assert m_l2.json()["decision"] == "ALLOW"
     assert m_l2.json()["speed_cap_pct"] == 60
     assert m_l2.json()["effective_speed_pct"] == 60
     assert m_l2.json()["speed_steps_s"] <= 640
 
-    ko_l2 = client.post(
-        "/v1/bob/move",
-        json={"xyz_m": [0.10, 0.0, -0.05], "live_hardware": True, "confirm_hardware_estop": True},
-    )
+    ko_l2 = ck.live_move({"xyz_m": [0.10, 0.0, -0.05], "live_hardware": True, "confirm_hardware_estop": True})
     assert ko_l2.status_code == 200
     assert ko_l2.json()["decision"] == "DENY"
     assert ko_l2.json()["executed_on_hardware"] is False
@@ -780,8 +739,7 @@ def test_bob_l0_to_l3_progression_live_arm_speed_caps_and_autodemote(tmp_path: P
     for i in range(5):
         assert client.post("/v1/trust/record-run", json={"skill_name": f"l2_run_{i}"}).status_code == 200
     p3_no_hash = client.post(
-        "/v1/trust/promote",
-        json={"operator": "craig", "confirm_hardware_estop": True, "target_level": 3},
+        "/v1/trust/promote", json={"operator": "craig", "confirm_hardware_estop": True, "target_level": 3}
     )
     assert p3_no_hash.status_code == 412
     assert "FROZEN_SKILL_HASH_REQUIRED" in p3_no_hash.json()["detail"]
@@ -814,13 +772,27 @@ def test_bob_l0_to_l3_progression_live_arm_speed_caps_and_autodemote(tmp_path: P
 
     # Re-verify workspace fingerprint (live) and arm after adding skills/desk_pick_v1.yaml
     assert client.post("/v1/check", json={"live": True}).json()["passed"] is True
-    assert client.post("/v1/arm").status_code == 200
+    assert ck.arm().status_code == 200
 
+    # L3 is not offered through approvals: a live L3 promotion without an AUTHORIZE is refused, and
+    # the cockpit cannot request one.
+    p3_live = client.post(
+        "/v1/trust/promote",
+        json={"operator": "craig", "confirm_hardware_estop": True, "target_level": 3, "frozen_skill_hash": skill_hash},
+    )
+    assert p3_live.status_code == 403
+    assert p3_live.json()["code"] == "HITL_AUTHORIZATION_REQUIRED"
+    ck.ensure_attested()
+    req_l3 = client.post("/v1/trust/request-promotion", json={"arm": False, "auth_qr_session_id": "qr-test-1"})
+    assert req_l3.status_code == 412 and req_l3.json()["code"] == "HITL_L3_NOT_OFFERED"
+
+    # A sim_only L3 bench rehearsal still verifies the frozen skill hash, and it disarms the motors.
     p3 = client.post(
         "/v1/trust/promote",
         json={
             "operator": "craig",
             "confirm_hardware_estop": True,
+            "sim_only": True,
             "target_level": 3,
             "frozen_skill_hash": skill_hash,
             "frozen_skill_name": "desk_pick_v1",
@@ -829,66 +801,23 @@ def test_bob_l0_to_l3_progression_live_arm_speed_caps_and_autodemote(tmp_path: P
     assert p3.status_code == 200
     assert p3.json()["to"] == "L3_AUTONOMOUS_FROZEN"
     assert p3.json()["frozen_skill_hash"] == skill_hash
-
-    # L3 refuses live move without matching frozen skill_hash
-    m_l3_no_hash = client.post(
-        "/v1/bob/move",
-        json={"pose": "retract", "live_hardware": True, "confirm_hardware_estop": True},
+    assert p3.json()["disarmed_unapproved_promotion"] is True
+    assert runtime.mode != "armed"
+    # And L3 cannot be armed through approvals, so no live L3 move reaches the bus.
+    req_arm = client.post(
+        "/v1/trust/request-promotion", json={"arm": True, "to_level": 3, "auth_qr_session_id": "qr-test-1"}
     )
-    assert m_l3_no_hash.status_code == 200
-    assert m_l3_no_hash.json()["decision"] == "DENY"
-    assert "L3_FROZEN_SKILL_REQUIRED" in m_l3_no_hash.json()["reason"]
-
-    # L3 with matching frozen skill_hash succeeds, then voltage sag auto-demotes L3 -> L1 immediately!
-    m_l3_ok = client.post(
+    assert req_arm.status_code == 412 and req_arm.json()["code"] == "HITL_L3_NOT_OFFERED"
+    m_l3 = client.post(
         "/v1/bob/move",
         json={"pose": "retract", "live_hardware": True, "confirm_hardware_estop": True, "skill_hash": skill_hash},
     )
-    assert m_l3_ok.status_code == 200
-    assert m_l3_ok.json()["decision"] == "ALLOW"
-    assert m_l3_ok.json()["executed_on_hardware"] is True
-
-    # Voltage sag at L3 -> blocks live move AND auto-demotes L3 -> L1_ATOMIC_ASSIST!
-    servo_state["voltage_v"] = 9.6
-    m_l3_sag = client.post(
-        "/v1/bob/move",
-        json={"pose": "home", "live_hardware": True, "confirm_hardware_estop": True, "skill_hash": skill_hash},
-    )
-    assert m_l3_sag.status_code == 200
-    d_sag = m_l3_sag.json()
-    assert d_sag["decision"] == "DENY"
-    assert d_sag["executed_on_hardware"] is False
-    assert d_sag["auto_demoted"] is True
-    assert d_sag["trust_level_name"] == "L1_ATOMIC_ASSIST"
-
-    # Re-promote to L3, then prove boundary fault (table crash) ALSO hard-DENYs and auto-demotes L3 -> L1!
-    servo_state["voltage_v"] = 12.0
-    assert client.post(
-        "/v1/trust/promote",
-        json={"operator": "craig", "confirm_hardware_estop": True, "operator_signoff": True},
-    ).status_code == 200
-    for i in range(5):
-        assert client.post("/v1/trust/record-run", json={"skill_name": f"l2_re_{i}"}).status_code == 200
-    assert client.post(
-        "/v1/trust/promote",
-        json={"operator": "craig", "confirm_hardware_estop": True, "frozen_skill_hash": skill_hash},
-    ).status_code == 200
-
-    ko_l3 = client.post(
-        "/v1/bob/move",
-        json={"xyz_m": [0.10, 0.0, -0.05], "live_hardware": True, "confirm_hardware_estop": True, "skill_hash": skill_hash},
-    )
-    assert ko_l3.status_code == 200
-    assert ko_l3.json()["decision"] == "DENY"
-    assert ko_l3.json()["auto_demoted"] is True
-    assert ko_l3.json()["trust_level_name"] == "L1_ATOMIC_ASSIST"
+    assert m_l3.json()["decision"] == "DENY" and m_l3.json()["executed_on_hardware"] is False
+    assert len(arm_writes) == 2
 
     # Software HOLD blocks arm move cleanly; Demote to L0 drops immediately to L0_OBSERVE
     assert client.post("/v1/hold", json={"reason": "bench_safety_check"}).status_code == 200
-    m_hold = client.post(
-        "/v1/bob/move",
-        json={"pose": "home", "live_hardware": True, "confirm_hardware_estop": True},
-    )
+    m_hold = ck.live_move({"pose": "home", "live_hardware": True, "confirm_hardware_estop": True})
     assert m_hold.status_code == 200
     assert m_hold.json()["decision"] == "DENY"
     assert "SOFTWARE_HOLD_LATCHED" in m_hold.json()["reason"]
@@ -985,6 +914,7 @@ def test_contact_resistance_and_gripper_object_heuristics(tmp_path: Path, monkey
     app = create_app(tmp_path, cfg)
     runtime = app.state.runtime
     client = TestClient(app)
+    ck = Cockpit(client, BOB_PHONE)
 
     state: dict[str, Any] = {
         "connected": True,
@@ -1105,17 +1035,12 @@ def test_contact_resistance_and_gripper_object_heuristics(tmp_path: Path, monkey
 
     # 3. Following error vs last commanded joint target (arm promoted to L1, checked + armed, live move to ready)
     state["loads_pct"] = {}
-    assert client.post(
-        "/v1/trust/promote",
-        json={"operator": "tester", "confirm_hardware_estop": True, "operator_override_for_bench_test": True},
-    ).status_code == 200
+    assert client.post("/v1/trust/record-run", json={"skill_name": "l0_observe_check"}).status_code == 200
+    assert ck.promote(**{"operator": "tester", "confirm_hardware_estop": True}).status_code == 200
     assert client.post("/v1/check", json={"live": True}).json()["passed"] is True
-    assert client.post("/v1/arm").json()["mode"] == "armed"
+    assert ck.arm().json()["mode"] == "armed"
 
-    mv = client.post(
-        "/v1/bob/move",
-        json={"pose": "ready", "live_hardware": True, "confirm_hardware_estop": True},
-    ).json()
+    mv = ck.live_move({"pose": "ready", "live_hardware": True, "confirm_hardware_estop": True}).json()
     assert mv["decision"] == "ALLOW" and mv["executed_on_hardware"] is True
 
     # Ready pose commands elbow_flex=40.0 deg; simulate physical stall at 28.0 deg (12 deg error) + 24% load
@@ -1145,10 +1070,7 @@ def test_contact_resistance_and_gripper_object_heuristics(tmp_path: Path, monkey
     state["angles_deg"] = dict(BOB_NAMED_POSES["ready"]["joints_deg"])
     state["gripper_steps"] = 1380  # > GRIPPER_CLOSE_STEPS (1200) + 45
     state["loads_pct"] = {"gripper": 28.0}
-    g_close = client.post(
-        "/v1/gripper/command",
-        json={"action": "close", "position_pct": 0.0, "live_hardware": True, "confirm_hardware_estop": True},
-    ).json()
+    g_close = ck.live_grip({"action": "close", "position_pct": 0.0, "live_hardware": True, "confirm_hardware_estop": True}).json()
     assert g_close["decision"] == "ALLOW" and g_close["executed_on_hardware"] is True
 
     r_obj = client.get("/v1/servos/read").json()
@@ -1211,6 +1133,7 @@ def test_bob_physical_bench_pose_telemetry(tmp_path: Path, monkeypatch) -> None:
     cfg = _make_bob_workspace(tmp_path)
     app = create_app(tmp_path, cfg)
     client = TestClient(app)
+    ck = Cockpit(client, BOB_PHONE)
     status = client.get("/v1/bob/status").json()
     pbp = status.get("physical_bench_pose")
     assert isinstance(pbp, dict)

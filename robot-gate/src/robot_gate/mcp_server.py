@@ -1087,6 +1087,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "goal": {"type": "string"},
                 "steps": {"type": "array", "minItems": 1, "items": {"type": "object"}},
+                "authorization": {
+                    "type": "object",
+                    "description": (
+                        "Signed RCAN AUTHORIZE from a pinned approver. Required only when the gate is "
+                        "armed (live); the agent forwards it and cannot create it."
+                    ),
+                },
             },
         },
     },
@@ -2013,7 +2020,9 @@ class RobotGateMCPServer:
                     swept_samples_checked=0,
                     failures=["plan has not been dry-run approved"],
                 )
-            res = execute_verified_plan(self.runtime, plan, dry_run=dry)
+            res = execute_verified_plan(
+                self.runtime, plan, dry_run=dry, authorization=args.get("authorization")
+            )
             if res.succeeded:
                 self._last_verified = (plan, res)
             return res.to_dict()

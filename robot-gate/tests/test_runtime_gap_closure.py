@@ -29,6 +29,7 @@ from fastapi.testclient import TestClient
 
 from robot_gate.audit import GENESIS_HASH, verify_audit_chain
 from robot_gate.bounded_bridge import build_envelope_doc, sign_envelope_doc
+from hitl_support import Cockpit, Phone, enroll
 from robot_gate.gate import GateConfig, run_gate_check
 from robot_gate.manifest import (
     generate_ed25519_keypair,
@@ -54,6 +55,11 @@ class _MockLiveTelemetryProvider(TelemetryProvider):
     def read_snapshot(self, embodiment: Any) -> HardwareSnapshot:
         return replace(self._snap, source="mock_live_bus")
 
+
+
+# Live moves, arming and promotions need a signed RCAN AUTHORIZE; this throwaway approver is pinned
+# in the test workspaces and the Cockpit helper drives the approval flows for it.
+TEST_PHONE = Phone("test-approver-phone")
 
 def _mock_healthy_servos(*, port=None, min_voltage_v=10.5, max_temp_c=65.0) -> dict[str, Any]:
     servos = [
@@ -120,6 +126,7 @@ def _make_workspace(
     priv = root / cfg.private_key_path  # type: ignore[operator]
     pub = root / cfg.public_key_path  # type: ignore[operator]
     generate_ed25519_keypair(priv, pub)
+    enroll(m_path, [TEST_PHONE])
     sign_manifest(m_path, priv, cfg.signing_kid)
     cfg.save(root / "gate.yaml")
 
@@ -330,6 +337,7 @@ def test_trust_promote_refuses_tampered_robot_md_and_envelope_and_logs_audit(
     app = create_app(ws_live, cfg)
     monkeypatch.setattr(app.state.runtime.servo_bus, "read_all_servos", _mock_healthy_servos)
     client = TestClient(app)
+    ck = Cockpit(client, TEST_PHONE)
 
     assert client.post("/v1/trust/record-run", json={"skill_name": "l0_clean"}).status_code == 200
 
@@ -338,10 +346,7 @@ def test_trust_promote_refuses_tampered_robot_md_and_envelope_and_logs_audit(
     orig_md = m_path.read_text(encoding="utf-8")
     m_path.write_text(orig_md + "\n# unauthorized runtime drift\n", encoding="utf-8")
 
-    r_tampered = client.post(
-        "/v1/trust/promote",
-        json={"operator": "craig", "hardware_estop_verified": True, "check_servo_health": False},
-    )
+    r_tampered = ck.promote(**{"operator": "craig", "hardware_estop_verified": True, "check_servo_health": False})
     assert r_tampered.status_code == 412
     assert "HARD_RECEIPT_LATCH_INVALID" in r_tampered.json()["detail"]
     assert app.state.runtime.trust_ladder.get("so_arm101").level == TrustLevel.L0_OBSERVE
@@ -354,20 +359,14 @@ def test_trust_promote_refuses_tampered_robot_md_and_envelope_and_logs_audit(
     tampered_env["machine_id"] = "tampered_robot"
     env_path.write_text(json.dumps(tampered_env, indent=2) + "\n", encoding="utf-8")
 
-    r_env_tampered = client.post(
-        "/v1/trust/promote",
-        json={"operator": "craig", "hardware_estop_verified": True, "check_servo_health": False},
-    )
+    r_env_tampered = ck.promote(**{"operator": "craig", "hardware_estop_verified": True, "check_servo_health": False})
     assert r_env_tampered.status_code == 412
     assert "HARD_RECEIPT_LATCH_INVALID" in r_env_tampered.json()["detail"]
 
     # Restore envelope.json, latch estop -> MUST refuse (412)!
     env_path.write_text(orig_env, encoding="utf-8")
     assert client.post("/v1/estop", json={"reason": "estop_blocks_promote"}).status_code == 200
-    r_estop = client.post(
-        "/v1/trust/promote",
-        json={"operator": "craig", "hardware_estop_verified": True, "check_servo_health": False},
-    )
+    r_estop = ck.promote(**{"operator": "craig", "hardware_estop_verified": True, "check_servo_health": False})
     assert r_estop.status_code == 412
     assert "SOFTWARE_HOLD_LATCHED" in r_estop.json()["detail"]
 
@@ -380,10 +379,7 @@ def test_trust_promote_refuses_tampered_robot_md_and_envelope_and_logs_audit(
         ).status_code
         == 200
     )
-    r_ok = client.post(
-        "/v1/trust/promote",
-        json={"operator": "craig", "hardware_estop_verified": True, "check_servo_health": False},
-    )
+    r_ok = ck.promote(**{"operator": "craig", "hardware_estop_verified": True, "check_servo_health": False})
     assert r_ok.status_code == 200
     assert r_ok.json()["to"] == "L1_ATOMIC_ASSIST"
     assert r_ok.json()["latch_status"] == "latch_verified"
@@ -404,6 +400,7 @@ def test_trust_promote_refuses_tampered_robot_md_and_envelope_and_logs_audit(
     cfg_sim = _make_workspace(ws_sim, run_sim_check=True)
     app_sim = create_app(ws_sim, cfg_sim)
     client_sim = TestClient(app_sim)
+    ck_sim = Cockpit(client_sim, TEST_PHONE)
     assert client_sim.post("/v1/trust/record-run", json={"skill_name": "sim_rehearsal"}).status_code == 200
 
     r_sim_blocked = client_sim.post(

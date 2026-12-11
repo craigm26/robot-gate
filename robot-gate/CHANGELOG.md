@@ -4,6 +4,22 @@
 
 ### Changed
 
+- **A signed RCAN AUTHORIZE now decides every real move, arming and live trust promotion.**
+  robot-gate checks it itself, inside `move_bob`, `command_gripper`, the intent plan executor
+  (when armed), `arm` and `trust_promote`; chat commands and the autonomy runner reach the bus only
+  through those. The AUTHORIZE (RCAN message type 45) must come from an approver pinned in the signed
+  ROBOT.md `safety.hitl_approvers`, name the gate's own pending item through `invoke_thought_id`
+  (plan hash, trust tier, ROBOT.md and envelope hashes, E-stop attestation id, all recomputed at the
+  moment of use), be at most 30 s old for a move, and is single use. Spent approvals are written to
+  the audit chain first and rebuilt from it on start. The servo bus write methods refuse unless an
+  accepted approval is being dispatched. `confirm_hardware_estop`, `hardware_estop_verified` and the
+  bench override booleans no longer grant live motion, arming or a live promotion; a promotion
+  without an AUTHORIZE is accepted only as a `sim_only` rehearsal and disarms armed motors.
+  Simulation is unchanged, and `/v1/hold` and `/v1/estop` need no approval. Every refusal body
+  carries `decision`, `allowed` and `code`. Needs `rcan>=3.11` (`rcan.hitl`). See
+  [docs/HITL_APPROVALS.md](../docs/HITL_APPROVALS.md). 0 PL/SIL; never replaces the hardwired
+  ISO 13850 E-stop.
+
 - **Plugin 0.6.5: `safety-gate.mjs` no longer approves unflagged Claude Code tool calls.**
   When nothing is flagged, the PreToolUse hook now prints nothing under Claude Code instead of
   `permissionDecision: "allow"`. Before, that allow skipped the user's permission rules, the
@@ -12,6 +28,16 @@
   still get `{ "decision": "allow" }`.
 
 ### Added
+
+- **PENDING_AUTH from `POST /v1/plan/dry-run`.** An allowed dry run (intent plan, `bob.move` or
+  `gripper.command`) becomes the cell's one pending item: an RCAN PENDING_AUTH (type 10,
+  `requires_auth_from_role: 3`) signed by the cell key, plus `canonical_plan_bytes`, the exact bytes
+  `plan_hash` covers. A newer proposal replaces the older one. New routes: `GET /v1/pending`,
+  `POST /v1/pending/reject`, `POST /v1/trust/request-promotion`, `POST /v1/hitl/estop-attest/request`
+  and `POST /v1/hitl/estop-attest` (a signed human statement about the hardwired E-stop, not machine
+  verification). `POST /v1/plan/execute` accepts `{plan_hash, authorization}`. After 3 DENYs in a row
+  one proposer's proposals pause for 60 s.
+- Test-wide guard (`tests/conftest.py`): no test can open a `/dev/tty*` or `/dev/serial*` device.
 
 - **World-Model Sweep -> glTF scene for Blender (`scripts/world-model-blender.mjs`, schema `graft.world_model_blender/0.1`):**
   Writes `.robot-gate/world_model_sweep/scene.gltf` from the same resolvers as the MuJoCo bridge

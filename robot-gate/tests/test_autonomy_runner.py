@@ -696,13 +696,14 @@ def test_live_dispatch_requires_dry_run_false_valid_lease_armed_and_estop_clear(
     assert disarmed_start["executed_on_hardware"] is False
     assert len(arm_writes) == 0
 
-    # 2. Run /v1/check (live against mocked servo_bus) + /v1/arm so Hard Receipt Latch is armed
+    # 2. Run /v1/check (live against mocked servo_bus), then arm. Arming needs a signed AUTHORIZE,
+    # which test_hitl_authorize.py covers; here the mode is set directly so the runner is what is tested.
     chk = client.post("/v1/check", json={"live": True})
     assert chk.status_code == 200 and chk.json()["passed"] is True
-    assert client.post("/v1/arm").status_code == 200
-    assert runtime.mode == "armed"
+    assert client.post("/v1/arm").status_code == 403
+    runtime._mode = "armed"
 
-    # 3. dry_run=False + valid L3 lease + armed + estop clear -> start succeeds, step dispatches via move_bob
+    # 3. dry_run=False + valid L3 lease + armed + estop clear -> start succeeds
     live_start = client.post("/v1/autonomy/runner", json={"action": "start", "dry_run": False}).json()
     assert live_start["ok"] is True
     assert live_start["dry_run"] is False
@@ -710,6 +711,8 @@ def test_live_dispatch_requires_dry_run_false_valid_lease_armed_and_estop_clear(
     assert live_start["stage"] == "SCAN_WIGGLE"
     assert len(arm_writes) == 0
 
+    # 4. A live step has no human AUTHORIZE for its move, so move_bob refuses it even with
+    # confirm_hardware_estop=True; the runner fails closed to HOLD_WATCHDOG and L0 with zero writes.
     clock.advance(2.0)
     live_step = client.post(
         "/v1/autonomy/runner",
@@ -720,31 +723,13 @@ def test_live_dispatch_requires_dry_run_false_valid_lease_armed_and_estop_clear(
             "skill_hash": skill_hash,
         },
     ).json()
-    assert live_step["ok"] is True
-    assert live_step["decision"] == "ALLOW"
-    assert live_step["stage"] == "ALIGN_HOVER"
-    assert live_step["executed_on_hardware"] is True
-    assert len(arm_writes) == 1
-
-    # 4. Live step missing confirm_hardware_estop -> move_bob DENY is NEVER overridden; fails closed to HOLD_WATCHDOG & L0
-    clock.advance(2.0)
-    denied_step = client.post(
-        "/v1/autonomy/runner",
-        json={
-            "action": "step",
-            "verified_visual": True,
-            "pose": "inspect_mat",
-            "confirm_hardware_estop": False,
-            "skill_hash": skill_hash,
-        },
-    ).json()
-    assert denied_step["ok"] is False
-    assert denied_step["decision"] == "DENY"
-    assert denied_step["code"] == "LIVE_DISPATCH_DENIED"
-    assert denied_step["stage"] == "HOLD_WATCHDOG"
-    assert denied_step["executed_on_hardware"] is False
-    assert denied_step["trust_level"] == "L0_OBSERVE"
-    assert len(arm_writes) == 1
+    assert live_step["ok"] is False
+    assert live_step["decision"] == "DENY"
+    assert live_step["code"] == "LIVE_DISPATCH_DENIED"
+    assert live_step["stage"] == "HOLD_WATCHDOG"
+    assert live_step["executed_on_hardware"] is False
+    assert live_step["trust_level"] == "L0_OBSERVE"
+    assert len(arm_writes) == 0
 
     # 5. Invalid action & non-finite numeric parameter -> HTTP 422 DENY, audited
     bad_act = client.post("/v1/autonomy/runner", json={"action": "launch_missiles"})

@@ -25,6 +25,7 @@ import yaml
 from fastapi.testclient import TestClient
 
 from robot_gate.compliance_pack import generate_compliance_pack, verify_compliance_pack
+from hitl_support import Cockpit, Phone, enroll
 from robot_gate.gate import GateConfig, _canonical_receipt_bytes, run_gate_check
 from robot_gate.manifest import (
     generate_ed25519_keypair,
@@ -52,6 +53,11 @@ class _MockMeasuredLiveProvider:
     def read_snapshot(self, embodiment: Any) -> Any:
         return self._snapshot
 
+
+
+# Live moves, arming and promotions need a signed RCAN AUTHORIZE; this throwaway approver is pinned
+# in the test workspaces and the Cockpit helper drives the approval flows for it.
+TEST_PHONE = Phone("test-approver-phone")
 
 def _bootstrap_workspace(
     root: Path,
@@ -82,6 +88,7 @@ def _bootstrap_workspace(
     priv = root / cfg.private_key_path  # type: ignore[operator]
     pub = root / cfg.public_key_path  # type: ignore[operator]
     generate_ed25519_keypair(priv, pub)
+    enroll(m_path, [TEST_PHONE])
     sign_manifest(m_path, priv, cfg.signing_kid)
     cfg.save(root / "gate.yaml")
 
@@ -116,6 +123,7 @@ def test_server_drops_null_cors_and_enforces_loopback_csrf_guard(
     cfg = _bootstrap_workspace(tmp_path, preset="so-arm101")
     app = create_app(tmp_path, cfg)
     client = TestClient(app)
+    ck = Cockpit(client, TEST_PHONE)
 
     # 1a. CORSMiddleware allows explicit loopback :8785 and :8788, rejects "null" & external origins
     for allowed_origin in (
@@ -232,6 +240,7 @@ def test_move_bob_swept_path_blocks_2mm_thin_wall_tunneling(
     app = create_app(tmp_path, cfg)
     runtime = app.state.runtime
     client = TestClient(app)
+    ck = Cockpit(client, TEST_PHONE)
 
     assert runtime._last_bob_pose is None
 
@@ -273,11 +282,8 @@ def test_move_bob_swept_path_blocks_2mm_thin_wall_tunneling(
         raise AssertionError("Serial write must NEVER occur when swept path crosses a keep-out wall!")
 
     monkeypatch.setattr(runtime.servo_bus, "write_arm_goal_positions", _forbid_serial_write)
-    assert client.post("/v1/arm").status_code == 200
-    r_live_tunnel = client.post(
-        "/v1/bob/move",
-        json={"xyz_m": [0.17, 0.04, 0.15], "live_hardware": True, "confirm_hardware_estop": True},
-    )
+    assert ck.arm().status_code == 200
+    r_live_tunnel = ck.live_move({"xyz_m": [0.17, 0.04, 0.15], "live_hardware": True, "confirm_hardware_estop": True})
     assert r_live_tunnel.status_code == 200
     assert r_live_tunnel.json()["decision"] == "DENY"
     assert "ENVELOPE_0_2_SWEPT_PATH_DENY" in r_live_tunnel.json()["reason"]

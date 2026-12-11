@@ -1,0 +1,1117 @@
+"""Human approval (RCAN AUTHORIZE) checked inside robot-gate before anything moves.
+
+An agent may do almost everything on its own: read the cell, propose, dry-run,
+hold. Three things need a person's signed decision:
+
+* a real move (anything that writes the servo bus),
+* arming the motors,
+* a trust promotion.
+
+The decision is an RCAN AUTHORIZE (message type 45) signed by an approver key
+pinned in the signed ROBOT.md (``safety.hitl_approvers``). It names one exact
+pending item through ``thought_id`` (robot-md-gateway's ``invoke_thought_id``
+rule, shared through ``rcan.hitl``). The pending item is an RCAN PENDING_AUTH
+(type 10) the gate issued and signed with the cell key. The gate recomputes the
+bound arguments (plan hash, trust tier, ROBOT.md and envelope hashes, E-stop
+attestation id) from its own state at the moment of use, so a demotion, bounds
+change, re-sign or new plan voids the approval. Each approval is single use;
+spent approvals are written to the audit chain before they are accepted and
+rebuilt from it on start, so a restart does not reopen replay.
+
+The checks run at the choke point: inside ``move_bob``, ``command_gripper``,
+the plan executor, arming and promotion. As a backstop the servo bus write
+methods refuse to run unless an accepted approval is being dispatched on the
+same thread.
+
+A software HOLD (``/v1/hold``, ``/v1/estop``) never needs any approval.
+
+Every check here is software with no safety rating (0 PL/SIL). None of it
+replaces the hardwired ISO 13850 emergency stop. The E-stop attestation is a
+signed human statement, not machine verification of the stop.
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import hashlib
+import json
+import math
+import re
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping
+
+from .audit import append_audit_record
+
+try:  # rcan>=3.11 ships rcan.hitl; robot-gate keeps working (fail closed) without it.
+    from rcan import hitl as _rh
+except Exception:  # pragma: no cover - exercised only when rcan is missing
+    _rh = None  # type: ignore[assignment]
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .server import RobotGateRuntime
+
+
+# --- Deny codes (stable strings, also used by clients) -----------------------
+CODE_REQUIRED = "HITL_AUTHORIZATION_REQUIRED"
+CODE_INVALID = "HITL_AUTHORIZATION_INVALID"
+CODE_REPLAYED = "HITL_AUTHORIZATION_REPLAYED"
+CODE_REJECTED = "HITL_AUTHORIZATION_REJECTED"
+CODE_NO_PENDING = "HITL_NO_PENDING_ITEM"
+CODE_PLAN_MISMATCH = "HITL_PLAN_MISMATCH"
+CODE_WRONG_ACTION = "HITL_WRONG_ACTION"
+CODE_ESTOP_ATTESTATION_REQUIRED = "HITL_ESTOP_ATTESTATION_REQUIRED"
+CODE_APPROVERS_UNAVAILABLE = "HITL_APPROVERS_UNAVAILABLE"
+CODE_UNAVAILABLE = "HITL_UNAVAILABLE"
+CODE_THROTTLED = "HITL_PROPOSALS_THROTTLED"
+CODE_SPENT_JOURNAL = "HITL_SPENT_JOURNAL_FAILED"
+CODE_BUS_GUARD = "HITL_BUS_GUARD"
+CODE_CELL_KEY = "HITL_CELL_KEY_UNAVAILABLE"
+CODE_L3_NOT_OFFERED = "HITL_L3_NOT_OFFERED"
+
+# --- Plan kinds the gate can hold for approval --------------------------------
+PLAN_KIND_INTENT = "intent.plan"
+PLAN_KIND_BOB_MOVE = "bob.move"
+PLAN_KIND_GRIPPER = "gripper.command"
+PLAN_KINDS = (PLAN_KIND_INTENT, PLAN_KIND_BOB_MOVE, PLAN_KIND_GRIPPER)
+
+# Same values as rcan.hitl; repeated so this module imports without rcan.
+TOOL_PLAN_EXECUTE = "plan.execute"
+TOOL_TRUST_PROMOTE = "trust.promote"
+TOOL_ESTOP_ATTEST = "safety.estop_attest"
+REQUIRES_AUTH_FROM_ROLE = 3
+
+#: Consecutive DENYs (preflight refusals or human REJECTs) before an agent's
+#: proposals are paused, and for how long. The threshold is a starting value,
+#: not a measured one.
+THROTTLE_DENIES = 3
+THROTTLE_COOLDOWN_S = 60.0
+
+SPENT_AUDIT_EVENT = "hitl.spent"
+DEFAULT_PROPOSER = "agent:unknown"
+
+_RURI_RE = re.compile(
+    r"^rcan://[a-z0-9][a-z0-9.-]*[a-z0-9]/[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9-]*/[0-9a-f-]{8,36}(:[0-9]+)?(/[a-z][a-z0-9/-]*)?$"
+)
+
+
+class HitlDenied(Exception):
+    """An approval was refused. ``code`` is one of the ``CODE_*`` strings."""
+
+    def __init__(self, code: str, reason: str) -> None:
+        super().__init__(f"{code}: {reason}")
+        self.code = code
+        self.reason = reason
+
+
+class HitlBusGuardError(RuntimeError):
+    """A servo bus write was attempted without an accepted approval being dispatched."""
+
+
+# ---------------------------------------------------------------------------
+# Canonical plan bytes
+# ---------------------------------------------------------------------------
+
+
+def canonical_bytes(obj: Any) -> bytes:
+    """The exact bytes a plan hash is taken over: sorted keys, no spaces, no NaN.
+
+    A client never re-serializes: it hashes the ``canonical_plan_bytes`` the gate
+    returns, checks that equals the plan hash, then draws the card from those
+    same bytes.
+    """
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def plan_hash_of(plan_bytes: bytes) -> str:
+    return hashlib.sha256(plan_bytes).hexdigest()
+
+
+def _num(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number")
+    out = float(value)
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be finite")
+    return out
+
+
+def canonical_bob_move(
+    *,
+    pose: Any = None,
+    joints_deg: Any = None,
+    xyz_m: Any = None,
+    gripper_pct: Any = None,
+    speed_pct: Any = None,
+    force_n: Any = 6.0,
+    skill_hash: Any = None,
+    port: Any = None,
+) -> dict[str, Any]:
+    """The plan for one Bob arm move, normalized so the same request always gives the same bytes."""
+    args: dict[str, Any] = {}
+    if pose is not None and str(pose).strip():
+        args["pose"] = str(pose).strip().lower().replace("-", "_").replace(" ", "_")
+    if joints_deg is not None:
+        if isinstance(joints_deg, Mapping):
+            args["joints_deg"] = {str(k): _num(v, f"joints_deg.{k}") for k, v in joints_deg.items()}
+        elif isinstance(joints_deg, (list, tuple)):
+            args["joints_deg"] = [_num(v, "joints_deg[]") for v in joints_deg]
+        else:
+            raise ValueError("joints_deg must be a mapping or a list")
+    if xyz_m is not None:
+        if not isinstance(xyz_m, (list, tuple)) or len(xyz_m) != 3:
+            raise ValueError("xyz_m must be [x, y, z]")
+        args["xyz_m"] = [_num(v, "xyz_m[]") for v in xyz_m]
+    if gripper_pct is not None:
+        args["gripper_pct"] = _num(gripper_pct, "gripper_pct")
+    if speed_pct is not None:
+        args["speed_pct"] = _num(speed_pct, "speed_pct")
+    args["force_n"] = _num(6.0 if force_n is None else force_n, "force_n")
+    if skill_hash:
+        args["skill_hash"] = str(skill_hash)
+    if port:
+        args["port"] = str(port)
+    return {"kind": PLAN_KIND_BOB_MOVE, "args": args}
+
+
+def canonical_gripper_command(
+    *,
+    action: Any = "set",
+    position_pct: Any = None,
+    force_n: Any = 6.0,
+    material: Any = "hdpe_shop_tote",
+    mass_kg: Any = 0.10,
+    port: Any = None,
+) -> dict[str, Any]:
+    """The plan for one gripper command, normalized like :func:`canonical_bob_move`."""
+    act = str(action or "set").strip().lower()
+    args: dict[str, Any] = {"action": act}
+    if position_pct is None:
+        position_pct = 100.0 if act == "open" else (0.0 if act == "close" else None)
+    if position_pct is not None:
+        args["position_pct"] = _num(position_pct, "position_pct")
+    args["force_n"] = _num(6.0 if force_n is None else force_n, "force_n")
+    args["material"] = str(material or "hdpe_shop_tote")
+    args["mass_kg"] = _num(0.10 if mass_kg is None else mass_kg, "mass_kg")
+    if port:
+        args["port"] = str(port)
+    return {"kind": PLAN_KIND_GRIPPER, "args": args}
+
+
+def bob_move_kwargs(plan: Mapping[str, Any]) -> dict[str, Any]:
+    """``move_bob`` keyword arguments from a stored ``bob.move`` plan."""
+    a = dict(plan.get("args") or {})
+    return {
+        "pose": a.get("pose"),
+        "joints_deg": a.get("joints_deg"),
+        "xyz_m": a.get("xyz_m"),
+        "gripper_pct": a.get("gripper_pct"),
+        "speed_pct": a.get("speed_pct"),
+        "force_n": a.get("force_n", 6.0),
+        "skill_hash": a.get("skill_hash"),
+        "port": a.get("port"),
+    }
+
+
+def gripper_kwargs(plan: Mapping[str, Any]) -> dict[str, Any]:
+    """``command_gripper`` keyword arguments from a stored ``gripper.command`` plan."""
+    a = dict(plan.get("args") or {})
+    return {
+        "action": a.get("action", "set"),
+        "position_pct": a.get("position_pct"),
+        "force_n": a.get("force_n", 6.0),
+        "material": a.get("material", "hdpe_shop_tote"),
+        "mass_kg": a.get("mass_kg", 0.10),
+        "port": a.get("port"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# State records
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class PendingItem:
+    """One held action: the signed PENDING_AUTH plus what the gate needs to run it."""
+
+    message: dict[str, Any]
+    tool_name: str
+    tool_args: dict[str, Any]
+    proposer_id: str
+    model_id: str
+    plan_kind: str | None = None
+    plan: dict[str, Any] | None = None
+    plan_bytes: bytes | None = None
+    plan_hash: str | None = None
+    extras: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def message_id(self) -> str:
+        return str(self.message.get("message_id"))
+
+    @property
+    def expires_at_ms(self) -> int:
+        return int(self.message.get("expires_at_ms") or 0)
+
+    def public_view(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "pending_auth": self.message,
+            "tool_name": self.tool_name,
+            "proposer_id": self.proposer_id,
+            "model_id": self.model_id,
+            "expires_at_ms": self.expires_at_ms,
+        }
+        if self.plan_bytes is not None:
+            out["canonical_plan_bytes"] = base64.b64encode(self.plan_bytes).decode("ascii")
+            out["plan_hash"] = self.plan_hash
+            out["plan_kind"] = self.plan_kind
+        return out
+
+
+@dataclass
+class Attestation:
+    """A signed E-stop attestation (``safety.estop_attest``) the gate accepted."""
+
+    attest_id: str
+    principal_id: str
+    stop_device_id: str
+    statement_version: str
+    expires_at_ms: int
+    robot_md_sha256: str
+    accepted_at_ms: int
+    voided_reason: str | None = None
+
+    def public_view(self) -> dict[str, Any]:
+        return {
+            "estop_attest_id": self.attest_id,
+            "principal_id": self.principal_id,
+            "stop_device_id": self.stop_device_id,
+            "statement_version": self.statement_version,
+            "expires_at_ms": self.expires_at_ms,
+            "kind": "signed_human_statement",
+            "note": "A signed statement by a person, not machine verification of the stop.",
+        }
+
+
+@dataclass
+class Approval:
+    """An AUTHORIZE that passed every check and is ready to be spent."""
+
+    result: Any  # rcan.hitl.AuthorizeResult
+    pending: PendingItem
+
+    @property
+    def principal_id(self) -> str | None:
+        return getattr(self.result, "principal_id", None)
+
+    @property
+    def message_id(self) -> str | None:
+        return getattr(self.result, "message_id", None)
+
+    @property
+    def thought_id(self) -> str | None:
+        return getattr(self.result, "thought_id", None)
+
+
+def deny_body(code: str, reason: str, **extra: Any) -> dict[str, Any]:
+    """The body every HITL refusal carries: clients read ``decision``, never only the HTTP status."""
+    return {
+        "decision": "DENY",
+        "allowed": False,
+        "code": code,
+        "reason": f"{code}: {reason}",
+        "detail": f"{code}: {reason}",
+        "executed_on_hardware": False,
+        **extra,
+    }
+
+
+# ---------------------------------------------------------------------------
+# The gate-side verifier
+# ---------------------------------------------------------------------------
+
+
+class HitlGate:
+    """Pending items, E-stop attestation, spent approvals and the bus guard for one runtime."""
+
+    def __init__(self, runtime: "RobotGateRuntime", *, clock_ms: Callable[[], int] | None = None) -> None:
+        self.runtime = runtime
+        self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
+        self._lock = threading.RLock()
+        self._tls = threading.local()
+        self._pending: dict[str, PendingItem] = {}
+        self._estop_request: dict[str, PendingItem] = {}
+        self._attestation: dict[str, Attestation] = {}
+        self._throttle: dict[str, dict[str, float]] = {}
+        self.spent_error: str | None = None
+        self.spent: Any = None
+        self._load_spent()
+
+    # --- basics ----------------------------------------------------------
+    @property
+    def available(self) -> bool:
+        return _rh is not None
+
+    def now_ms(self) -> int:
+        return int(self._clock_ms())
+
+    @property
+    def audit_path(self) -> Path:
+        return self.runtime.root / self.runtime.config.audit_path
+
+    def _audit(self, event: str, decision: str, details: dict[str, Any]) -> dict[str, Any]:
+        return append_audit_record(self.audit_path, event=event, decision=decision, details=details)
+
+    def cell_id(self) -> str:
+        return self.runtime._active_robot_id()
+
+    def _manifest_path(self) -> Path:
+        return self.runtime.root / self.runtime.config.manifest_path
+
+    def _manifest_data(self) -> dict[str, Any]:
+        from .manifest import load_manifest
+
+        return dict(load_manifest(self._manifest_path()).data)
+
+    def ruri(self) -> str:
+        """The cell's RURI: ROBOT.md ``ruri`` / ``metadata.ruri`` / ``network.ruri``, or a local one."""
+        try:
+            data = self._manifest_data()
+        except Exception:
+            data = {}
+        for cand in (
+            data.get("ruri"),
+            (data.get("metadata") or {}).get("ruri") if isinstance(data.get("metadata"), dict) else None,
+            (data.get("network") or {}).get("ruri") if isinstance(data.get("network"), dict) else None,
+        ):
+            if isinstance(cand, str) and _RURI_RE.match(cand):
+                return cand
+        digest = hashlib.sha256(self.cell_id().encode("utf-8")).hexdigest()[:16]
+        return f"rcan://local.rcan/graft/robot-gate/{digest}"
+
+    def manifest_hashes(self) -> tuple[str, str]:
+        """SHA-256 of the ROBOT.md bytes and of the envelope.json bytes ("absent" when none)."""
+        md = self._manifest_path()
+        md_sha = hashlib.sha256(md.read_bytes()).hexdigest() if md.exists() else "absent"
+        env_sha = "absent"
+        for env_path in (self.runtime.root / "envelope.json", self.runtime.root / ".robot-gate" / "envelope.json"):
+            if env_path.exists():
+                env_sha = hashlib.sha256(env_path.read_bytes()).hexdigest()
+                break
+        return md_sha, env_sha
+
+    def trust_tier_name(self) -> str:
+        return self.runtime.trust_ladder.get(self.cell_id()).level.name
+
+    def trust_tier(self) -> int:
+        return int(self.runtime.trust_ladder.get(self.cell_id()).level)
+
+    # --- approvers and keys ---------------------------------------------
+    def approvers(self) -> tuple[Any, ...]:
+        """Approvers pinned in the signed ROBOT.md. Raises :class:`HitlDenied` unless the
+        manifest is signed, its signature verifies, and the envelope has not drifted."""
+        if _rh is None:
+            raise HitlDenied(CODE_UNAVAILABLE, "rcan>=3.11 (rcan.hitl) is not installed; live actions stay refused")
+        from .gate import resolve_key_file
+        from .manifest import load_manifest, verify_manifest_signature
+
+        cfg = self.runtime.config
+        md_path = self._manifest_path()
+        if not md_path.exists():
+            raise HitlDenied(CODE_APPROVERS_UNAVAILABLE, "ROBOT.md not found")
+        pub_path = resolve_key_file(self.runtime.root / cfg.public_key_path) if cfg.public_key_path else None
+        if pub_path is None or not pub_path.exists():
+            raise HitlDenied(
+                CODE_APPROVERS_UNAVAILABLE,
+                "approvers are read only from a signed ROBOT.md, and no public key is configured to check it",
+            )
+        sig = verify_manifest_signature(md_path, pub_path, expected_kid=cfg.signing_kid)
+        if not sig.valid:
+            raise HitlDenied(CODE_APPROVERS_UNAVAILABLE, f"ROBOT.md signature did not verify ({sig.reason})")
+        prov_ok, prov_msg = self.runtime._verify_manifest_and_envelope_provenance()
+        if not prov_ok:
+            raise HitlDenied(CODE_APPROVERS_UNAVAILABLE, prov_msg)
+        try:
+            approvers = _rh.approvers_from_manifest(load_manifest(md_path).data.get("safety"))
+        except ValueError as exc:
+            raise HitlDenied(CODE_APPROVERS_UNAVAILABLE, f"safety.hitl_approvers is malformed ({exc})") from exc
+        if not approvers:
+            raise HitlDenied(CODE_APPROVERS_UNAVAILABLE, "the signed ROBOT.md declares no safety.hitl_approvers")
+        return approvers
+
+    def estop_device_ids(self) -> list[str]:
+        try:
+            data = self._manifest_data()
+        except Exception:
+            return []
+        hs = data.get("hardware_safety")
+        raw = hs.get("physical_estop") if isinstance(hs, dict) else None
+        if not isinstance(raw, list):
+            return []
+        return [str(e["id"]) for e in raw if isinstance(e, dict) and isinstance(e.get("id"), str) and e["id"]]
+
+    def cell_key(self) -> Any:
+        """The cell's signing key as an ``rcan.hitl.HybridKey``. Raises :class:`HitlDenied`."""
+        if _rh is None:
+            raise HitlDenied(CODE_UNAVAILABLE, "rcan>=3.11 (rcan.hitl) is not installed")
+        from . import pqsig
+        from .gate import _resolve_signing_key_path
+
+        path, _src = _resolve_signing_key_path(self.runtime.root, self.runtime.config.private_key_path)
+        if path is None or not path.exists():
+            raise HitlDenied(CODE_CELL_KEY, "no cell signing key is configured to sign PENDING_AUTH")
+        try:
+            key = pqsig.load_signing_key(path)
+        except Exception as exc:
+            raise HitlDenied(CODE_CELL_KEY, f"cell signing key unreadable ({type(exc).__name__})") from exc
+        if key.ml_dsa is None:
+            raise HitlDenied(
+                CODE_CELL_KEY,
+                "the cell key has no ML-DSA-65 seed (Ed25519 only or expanded key); run `robot-gate keys upgrade`",
+            )
+        return _rh.HybridKey.from_seeds(key.ml_dsa.private_bytes_raw(), key.ed25519_raw_secret())
+
+    def cell_public(self) -> dict[str, Any] | None:
+        try:
+            key = self.cell_key()
+        except HitlDenied:
+            return None
+        return {
+            "pq_kid": key.pq_kid,
+            "ed25519_pub": base64.b64encode(key.ed25519_public).decode("ascii"),
+            "ml_dsa_pub": base64.b64encode(key.ml_dsa_public).decode("ascii"),
+            "ml_dsa_pub_sha256": key.pq_pub_sha256,
+        }
+
+    # --- single use ------------------------------------------------------
+    def _journal(self, record: dict[str, Any]) -> None:
+        self._audit(SPENT_AUDIT_EVENT, "SPENT", dict(record))
+
+    def _load_spent(self) -> None:
+        if _rh is None:
+            self.spent_error = "rcan.hitl unavailable"
+            return
+        records: list[dict[str, Any]] = []
+        try:
+            if self.audit_path.exists():
+                for line in self.audit_path.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    rec = json.loads(line)
+                    if rec.get("event") == SPENT_AUDIT_EVENT:
+                        records.append(rec.get("details") or {})
+            self.spent = _rh.SpentApprovals.rebuild(records, now_ms=self.now_ms(), journal=self._journal)
+        except Exception as exc:
+            # Fail closed: with no trustworthy spent set every approval is refused.
+            self.spent = None
+            self.spent_error = f"spent approvals could not be rebuilt from the audit chain ({type(exc).__name__}: {exc})"
+
+    def _is_spent(self, authorization: Any) -> bool:
+        if self.spent is None or not isinstance(authorization, Mapping):
+            return False
+        now = self.now_ms()
+        mid = authorization.get("message_id")
+        tid = authorization.get("thought_id")
+        return bool(
+            (isinstance(mid, str) and self.spent.is_spent(f"authorize:{mid}", now_ms=now))
+            or (isinstance(tid, str) and self.spent.is_spent(f"thought:{tid}", now_ms=now))
+        )
+
+    # --- throttle --------------------------------------------------------
+    def throttle_check(self, proposer_id: str) -> None:
+        with self._lock:
+            st = self._throttle.get(proposer_id)
+            now = self.now_ms()
+            if st and st.get("until_ms", 0) > now:
+                remaining = int((st["until_ms"] - now) / 1000) + 1
+                raise HitlDenied(
+                    CODE_THROTTLED,
+                    f"{THROTTLE_DENIES} DENYs in a row from {proposer_id}; proposals paused for {remaining} s",
+                )
+
+    def record_outcome(self, proposer_id: str, *, denied: bool) -> None:
+        with self._lock:
+            st = self._throttle.setdefault(proposer_id, {"denies": 0, "until_ms": 0})
+            if not denied:
+                st["denies"] = 0
+                return
+            st["denies"] = st.get("denies", 0) + 1
+            if st["denies"] >= THROTTLE_DENIES:
+                st["denies"] = 0
+                st["until_ms"] = self.now_ms() + int(THROTTLE_COOLDOWN_S * 1000)
+                self._audit(
+                    "hitl.throttle",
+                    "DENY",
+                    {"proposer_id": proposer_id, "cooldown_s": THROTTLE_COOLDOWN_S, "threshold": THROTTLE_DENIES},
+                )
+
+    # --- E-stop attestation ----------------------------------------------
+    def current_attestation(self) -> Attestation | None:
+        with self._lock:
+            att = self._attestation.get(self.cell_id())
+            if att is None or att.voided_reason is not None:
+                return None
+            if self.now_ms() > att.expires_at_ms:
+                att.voided_reason = "expired"
+                return None
+            md_sha, _ = self.manifest_hashes()
+            if md_sha != att.robot_md_sha256:
+                att.voided_reason = "robot_md_changed"
+                return None
+            return att
+
+    def current_attestation_id(self) -> str | None:
+        att = self.current_attestation()
+        return att.attest_id if att else None
+
+    def void_attestation(self, reason: str) -> None:
+        with self._lock:
+            att = self._attestation.get(self.cell_id())
+            if att is not None and att.voided_reason is None:
+                att.voided_reason = reason
+                self._audit("hitl.estop_attest.void", "VOID", {"estop_attest_id": att.attest_id, "reason": reason})
+
+    def request_estop_attestation(
+        self, *, stop_device_id: str | None, auth_qr_session_id: str | None
+    ) -> PendingItem:
+        """Issue the gate's PENDING_AUTH asking a person to attest the hardwired E-stop."""
+        if _rh is None:
+            raise HitlDenied(CODE_UNAVAILABLE, "rcan>=3.11 (rcan.hitl) is not installed")
+        ids = self.estop_device_ids()
+        if not ids:
+            raise HitlDenied(
+                CODE_ESTOP_ATTESTATION_REQUIRED,
+                "ROBOT.md declares no hardware_safety.physical_estop; declare the hardwired E-stop and re-sign",
+            )
+        device = stop_device_id or ids[0]
+        if device not in ids:
+            raise HitlDenied(CODE_ESTOP_ATTESTATION_REQUIRED, f"stop_device_id {device!r} is not in ROBOT.md")
+        key = self.cell_key()
+        msg = _rh.build_estop_attestation_pending(
+            ruri=self.ruri(),
+            stop_device_id=device,
+            auth_qr_session_id=auth_qr_session_id,
+            session_token=self._session_token(),
+            timestamp_ms=self.now_ms(),
+        )
+        signed = key.sign(msg)
+        item = PendingItem(
+            message=signed,
+            tool_name=TOOL_ESTOP_ATTEST,
+            tool_args=dict(msg["original_command"]["parameters"]["tool_args"]),
+            proposer_id="gate:robot-gate",
+            model_id="none",
+        )
+        with self._lock:
+            self._estop_request[self.cell_id()] = item
+        self._audit(
+            "hitl.estop_attest.request",
+            "PENDING",
+            {"message_id": item.message_id, "stop_device_id": device, "thought_id": signed["thought_id"]},
+        )
+        return item
+
+    def submit_estop_attestation(self, authorization: Any) -> Attestation:
+        """Check and record a signed E-stop attestation. Raises :class:`HitlDenied`."""
+        cell = self.cell_id()
+        try:
+            self._precheck(authorization)
+            with self._lock:
+                item = self._estop_request.get(cell)
+            if item is None:
+                raise HitlDenied(CODE_NO_PENDING, "no E-stop attestation request is outstanding")
+            approvers = self.approvers()
+            ids = self.estop_device_ids()
+            device = str(item.tool_args.get("stop_device_id") or "")
+            if device not in ids:
+                raise HitlDenied(CODE_INVALID, "the requested E-stop is no longer in ROBOT.md")
+            now = self.now_ms()
+            res = _rh.verify_estop_attestation(
+                authorization, pending=item.message, approvers=approvers, now_ms=now, stop_device_id=device
+            )
+            if not res.accepted:
+                raise HitlDenied(self._code_for(res.reason), res.reason)
+            self._consume(res)
+        except HitlDenied as exc:
+            self._audit_deny("safety.estop_attest", exc, authorization)
+            raise
+        md_sha, _ = self.manifest_hashes()
+        att = Attestation(
+            attest_id=str(res.message_id),
+            principal_id=str(res.principal_id),
+            stop_device_id=str(res.stop_device_id),
+            statement_version=str(res.statement_version),
+            expires_at_ms=int(res.expires_at_ms or 0),
+            robot_md_sha256=md_sha,
+            accepted_at_ms=now,
+        )
+        with self._lock:
+            self._attestation[cell] = att
+            self._estop_request.pop(cell, None)
+        self._audit(
+            "hitl.estop_attest",
+            "ALLOW",
+            {
+                **att.public_view(),
+                "authority": att.attest_id,
+                "observed_stop_circuit": None,
+                "record": "self-attested",
+            },
+        )
+        return att
+
+    # --- pending items ---------------------------------------------------
+    def _session_token(self) -> str:
+        # Opaque, non-secret value required by the COMMAND schema (16-512 chars). Never a bearer.
+        return "robot-gate-hitl-" + hashlib.sha256(self.ruri().encode("utf-8")).hexdigest()[:24]
+
+    def current_pending(self) -> PendingItem | None:
+        with self._lock:
+            item = self._pending.get(self.cell_id())
+            if item is not None and self.now_ms() > item.expires_at_ms:
+                self._pending.pop(self.cell_id(), None)
+                return None
+            return item
+
+    def _issue(
+        self,
+        *,
+        tool_name: str,
+        tool_args: dict[str, Any],
+        proposer_id: str,
+        model_id: str,
+        confidence: float,
+        display: dict[str, Any],
+        plan_kind: str | None = None,
+        plan: dict[str, Any] | None = None,
+        plan_bytes: bytes | None = None,
+        extras: dict[str, Any] | None = None,
+    ) -> PendingItem:
+        key = self.cell_key()
+        msg = _rh.build_pending_auth(
+            ruri=self.ruri(),
+            tool_name=tool_name,
+            tool_args=tool_args,
+            proposer_id=proposer_id,
+            model_id=model_id or "unknown",
+            confidence=max(0.0, min(1.0, float(confidence))),
+            session_token=self._session_token(),
+            display=display,
+            requires_auth_from_role=REQUIRES_AUTH_FROM_ROLE,
+            timestamp_ms=self.now_ms(),
+        )
+        signed = key.sign(msg)
+        item = PendingItem(
+            message=signed,
+            tool_name=tool_name,
+            tool_args=dict(tool_args),
+            proposer_id=proposer_id,
+            model_id=model_id or "unknown",
+            plan_kind=plan_kind,
+            plan=plan,
+            plan_bytes=plan_bytes,
+            plan_hash=plan_hash_of(plan_bytes) if plan_bytes is not None else None,
+            extras=dict(extras or {}),
+        )
+        with self._lock:
+            replaced = self._pending.get(self.cell_id())
+            self._pending[self.cell_id()] = item  # one pending item per cell: newest wins
+        self._audit(
+            "hitl.pending",
+            "PENDING",
+            {
+                "message_id": item.message_id,
+                "thought_id": signed["thought_id"],
+                "tool_name": tool_name,
+                "plan_kind": plan_kind,
+                "plan_hash": item.plan_hash,
+                "proposer_id": proposer_id,
+                "model_id": item.model_id,
+                "replaced_message_id": replaced.message_id if replaced else None,
+                "expires_at_ms": item.expires_at_ms,
+            },
+        )
+        return item
+
+    def plan_tool_args_now(self, plan_hash: str, *, attest_id: str | None) -> dict[str, Any]:
+        md_sha, env_sha = self.manifest_hashes()
+        return _rh.plan_tool_args(
+            plan_hash=plan_hash,
+            robot_id=self.cell_id(),
+            trust_tier=self.trust_tier_name(),
+            robot_md_sha256=md_sha,
+            envelope_sha256=env_sha,
+            estop_attest_id=attest_id,
+        )
+
+    def propose_plan(
+        self,
+        *,
+        plan_kind: str,
+        plan: dict[str, Any],
+        plan_bytes: bytes,
+        proposer_id: str,
+        model_id: str,
+        confidence: float,
+        display: dict[str, Any],
+        extras: dict[str, Any] | None = None,
+    ) -> PendingItem:
+        """Hold a dry-run-approved plan for a person's approval (``plan.execute``)."""
+        if _rh is None:
+            raise HitlDenied(CODE_UNAVAILABLE, "rcan>=3.11 (rcan.hitl) is not installed")
+        p_hash = plan_hash_of(plan_bytes)
+        tool_args = self.plan_tool_args_now(p_hash, attest_id=self.current_attestation_id())
+        return self._issue(
+            tool_name=TOOL_PLAN_EXECUTE,
+            tool_args=tool_args,
+            proposer_id=proposer_id,
+            model_id=model_id,
+            confidence=confidence,
+            display={"plan_kind": plan_kind, "plan_hash": p_hash, "plan": plan, **display},
+            plan_kind=plan_kind,
+            plan=plan,
+            plan_bytes=plan_bytes,
+            extras=extras,
+        )
+
+    def evidence_audit_hashes(self) -> list[str]:
+        """Audit hashes of the gate-recorded clean runs at the current tier (newest last)."""
+        rid = self.cell_id()
+        rec = self.runtime.trust_ladder.get(rid)
+        need = int(rec.clean_runs_at_level)
+        if need <= 0 or not self.audit_path.exists():
+            return []
+        hashes: list[str] = []
+        for line in self.audit_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            d = row.get("details") or {}
+            if row.get("event") == "trust.verified_run" and d.get("robot_id") == rid and d.get("level") == rec.level.name:
+                hashes.append(str(row.get("hash")))
+        return hashes[-need:]
+
+    def request_promotion(
+        self,
+        *,
+        arm: bool,
+        to_level: int | None,
+        auth_qr_session_id: str | None,
+        proposer_id: str,
+    ) -> PendingItem:
+        """Hold a ``trust.promote`` for a person's approval. ``to_level`` equal to the current
+        tier with ``arm=True`` is an arm-only request."""
+        from .trust import TrustLevel
+
+        if _rh is None:
+            raise HitlDenied(CODE_UNAVAILABLE, "rcan>=3.11 (rcan.hitl) is not installed")
+        cur = self.trust_tier()
+        target = cur + 1 if to_level is None else int(to_level)
+        if target not in (cur, cur + 1):
+            raise HitlDenied(CODE_WRONG_ACTION, f"promotion is one step at a time (L{cur} to L{cur + 1})")
+        if target == cur and not arm:
+            raise HitlDenied(CODE_WRONG_ACTION, "a request at the current tier must arm (arm=true)")
+        if target >= int(TrustLevel.L3_AUTONOMOUS_FROZEN):
+            raise HitlDenied(CODE_L3_NOT_OFFERED, "L3 is not offered through approvals; use the Workbench lease")
+        attest = self.current_attestation_id()
+        if attest is None:
+            raise HitlDenied(
+                CODE_ESTOP_ATTESTATION_REQUIRED,
+                "arming and promotion need a current signed E-stop attestation",
+            )
+        tool_args = _rh.promote_tool_args(
+            robot_id=self.cell_id(),
+            from_tier=TrustLevel(cur).name,
+            to_tier=TrustLevel(target).name,
+            arm=bool(arm),
+            evidence_audit_hashes=self.evidence_audit_hashes(),
+            estop_attest_id=attest,
+            auth_qr_session_id=auth_qr_session_id,
+        )
+        caps_note = {
+            1: "30% speed, 50% force, approve each move",
+            2: "60% speed, 75% force, one approval per chain",
+        }.get(target, "")
+        return self._issue(
+            tool_name=TOOL_TRUST_PROMOTE,
+            tool_args=tool_args,
+            proposer_id=proposer_id,
+            model_id="none",
+            confidence=1.0,
+            display={
+                "summary": (
+                    f"{'Arm motors' if arm else 'Promote'} at {TrustLevel(target).name}"
+                    + (f" ({caps_note})" if caps_note else "")
+                ),
+                "is_hardware_estop": False,
+            },
+        )
+
+    # --- verification ----------------------------------------------------
+    @staticmethod
+    def _code_for(reason: str) -> str:
+        low = reason.lower()
+        if "reject" in low:
+            return CODE_REJECTED
+        if "expired" in low or "older than" in low:
+            return CODE_INVALID
+        return CODE_INVALID
+
+    def _precheck(self, authorization: Any) -> None:
+        if _rh is None:
+            raise HitlDenied(CODE_UNAVAILABLE, "rcan>=3.11 (rcan.hitl) is not installed; live actions stay refused")
+        if self.spent is None:
+            raise HitlDenied(CODE_SPENT_JOURNAL, self.spent_error or "spent approvals unavailable")
+        if authorization is None or authorization == {}:
+            raise HitlDenied(CODE_REQUIRED, "a signed RCAN AUTHORIZE from a pinned approver is required")
+        if not isinstance(authorization, Mapping):
+            raise HitlDenied(CODE_INVALID, "authorization must be an RCAN AUTHORIZE object")
+        if self._is_spent(authorization):
+            raise HitlDenied(CODE_REPLAYED, "this AUTHORIZE (or another for the same item) was already used")
+
+    def _audit_deny(self, action: str, exc: HitlDenied, authorization: Any) -> dict[str, Any]:
+        auth = authorization if isinstance(authorization, Mapping) else {}
+        return self._audit(
+            "hitl.verify",
+            "DENY",
+            {
+                "action": action,
+                "code": exc.code,
+                "reason": exc.reason[:240],
+                "authorize_message_id": auth.get("message_id") if isinstance(auth.get("message_id"), str) else None,
+                "principal_id": auth.get("principal_id") if isinstance(auth.get("principal_id"), str) else None,
+                "authority": None,
+            },
+        )
+
+    def check_plan(self, authorization: Any, *, plan_kind: str, plan_bytes: bytes) -> Approval:
+        """Verify an AUTHORIZE for a real move of ``plan_bytes``. Does not spend it.
+        Raises :class:`HitlDenied` (and audits the refusal)."""
+        try:
+            self._precheck(authorization)
+            item = self.current_pending()
+            if item is None:
+                raise HitlDenied(CODE_NO_PENDING, "no pending item is outstanding (dry-run the plan first)")
+            if item.tool_name != TOOL_PLAN_EXECUTE:
+                raise HitlDenied(CODE_WRONG_ACTION, f"the pending item is {item.tool_name!r}, not a move")
+            p_hash = plan_hash_of(plan_bytes)
+            if item.plan_kind != plan_kind or item.plan_hash != p_hash:
+                raise HitlDenied(CODE_PLAN_MISMATCH, "this request is not the plan the person was shown")
+            approvers = self.approvers()
+            attest = self.current_attestation_id()
+            if attest is None:
+                raise HitlDenied(CODE_ESTOP_ATTESTATION_REQUIRED, "no current signed E-stop attestation")
+            res = _rh.verify_against_pending(
+                authorization,
+                pending=item.message,
+                approvers=approvers,
+                now_ms=self.now_ms(),
+                current_tool_args=self.plan_tool_args_now(p_hash, attest_id=attest),
+                tool_name=TOOL_PLAN_EXECUTE,
+            )
+            if not res.accepted:
+                raise HitlDenied(self._code_for(res.reason), res.reason)
+            return Approval(result=res, pending=item)
+        except HitlDenied as exc:
+            self._audit_deny(TOOL_PLAN_EXECUTE, exc, authorization)
+            raise
+
+    def check_promotion(self, authorization: Any, *, arm_only: bool) -> Approval:
+        """Verify an AUTHORIZE for the pending ``trust.promote`` (or arm-only) item. Does not spend it."""
+        from .trust import TrustLevel
+
+        try:
+            self._precheck(authorization)
+            item = self.current_pending()
+            if item is None or item.tool_name != TOOL_TRUST_PROMOTE:
+                raise HitlDenied(CODE_NO_PENDING, "no pending trust.promote item (POST /v1/trust/request-promotion)")
+            args = item.tool_args
+            same_tier = args.get("from_tier") == args.get("to_tier")
+            if arm_only and not (same_tier and args.get("arm")):
+                raise HitlDenied(CODE_WRONG_ACTION, "the pending item promotes; send it to /v1/trust/promote")
+            if not arm_only and same_tier:
+                raise HitlDenied(CODE_WRONG_ACTION, "the pending item only arms; send it to /v1/arm")
+            approvers = self.approvers()
+            attest = self.current_attestation_id()
+            if attest is None:
+                raise HitlDenied(CODE_ESTOP_ATTESTATION_REQUIRED, "no current signed E-stop attestation")
+            current = _rh.promote_tool_args(
+                robot_id=self.cell_id(),
+                from_tier=TrustLevel(self.trust_tier()).name,
+                to_tier=str(args.get("to_tier")),
+                arm=bool(args.get("arm")),
+                evidence_audit_hashes=self.evidence_audit_hashes(),
+                estop_attest_id=attest,
+                auth_qr_session_id=args.get("auth_qr_session_id"),
+            )
+            res = _rh.verify_against_pending(
+                authorization,
+                pending=item.message,
+                approvers=approvers,
+                now_ms=self.now_ms(),
+                current_tool_args=current,
+                tool_name=TOOL_TRUST_PROMOTE,
+            )
+            if not res.accepted:
+                raise HitlDenied(self._code_for(res.reason), res.reason)
+            return Approval(result=res, pending=item)
+        except HitlDenied as exc:
+            self._audit_deny(TOOL_TRUST_PROMOTE, exc, authorization)
+            raise
+
+    def _consume(self, result: Any) -> None:
+        try:
+            ok = _rh.consume_authorization(self.spent, result, now_ms=self.now_ms())
+        except _rh.SpentJournalError as exc:
+            raise HitlDenied(CODE_SPENT_JOURNAL, str(exc)) from exc
+        if not ok:
+            raise HitlDenied(CODE_REPLAYED, "this AUTHORIZE (or another for the same item) was already used")
+
+    def spend(self, approval: Approval) -> None:
+        """Spend an accepted approval (write-ahead to the audit chain) and retire its pending item."""
+        try:
+            self._consume(approval.result)
+        except HitlDenied as exc:
+            self._audit_deny(approval.pending.tool_name, exc, {"message_id": approval.message_id})
+            raise
+        with self._lock:
+            cur = self._pending.get(self.cell_id())
+            if cur is approval.pending:
+                self._pending.pop(self.cell_id(), None)
+        self.record_outcome(approval.pending.proposer_id, denied=False)
+        self._audit(
+            "hitl.authorize",
+            "ALLOW",
+            {
+                "tool_name": approval.pending.tool_name,
+                "principal": approval.principal_id,
+                "authority": approval.message_id,
+                "thought_id": approval.thought_id,
+                "pending_message_id": approval.pending.message_id,
+                "plan_hash": approval.pending.plan_hash,
+                "model_id": approval.pending.model_id,
+                "proposer_id": approval.pending.proposer_id,
+            },
+        )
+
+    @contextlib.contextmanager
+    def dispatch(self, approval: Approval) -> Iterator[None]:
+        """Spend ``approval`` and allow servo bus writes on this thread for the block."""
+        self.spend(approval)
+        self._tls.ticket = approval.thought_id
+        try:
+            yield
+        finally:
+            self._tls.ticket = None
+
+    def dispatch_active(self) -> bool:
+        return bool(getattr(self._tls, "ticket", None))
+
+    def reject(self, authorization: Any) -> dict[str, Any]:
+        """A person's REJECT of the pending item: verify the signature, then drop the item."""
+        from rcan.message_signing import verify_message_v1
+
+        if _rh is None:
+            raise HitlDenied(CODE_UNAVAILABLE, "rcan>=3.11 (rcan.hitl) is not installed")
+        item = self.current_pending()
+        if item is None:
+            raise HitlDenied(CODE_NO_PENDING, "no pending item is outstanding")
+        if not isinstance(authorization, Mapping) or authorization.get("decision") != "REJECT":
+            raise HitlDenied(CODE_INVALID, "a REJECT must be an AUTHORIZE with decision REJECT")
+        if authorization.get("thought_id") != item.message.get("thought_id"):
+            raise HitlDenied(CODE_INVALID, "the REJECT does not name the pending item")
+        approvers = self.approvers()
+        try:
+            sig = authorization.get("sig") or {}
+            ed_pub = base64.b64decode(sig.get("ed25519_pub") or "", validate=True)
+            pq_pub = base64.b64decode(authorization.get("pq_signing_pub") or "", validate=True)
+            pq_hash = hashlib.sha256(pq_pub).hexdigest()
+            approver = next(
+                (a for a in approvers if a.ed25519_pub == ed_pub and a.pq_pub_sha256 == pq_hash), None
+            )
+            ok = approver is not None and verify_message_v1(
+                dict(authorization), pq_pub, expected_ed25519_public=approver.ed25519_pub
+            )
+        except Exception:
+            ok = False
+        if not ok:
+            raise HitlDenied(CODE_INVALID, "the REJECT is not signed by a pinned approver")
+        with self._lock:
+            if self._pending.get(self.cell_id()) is item:
+                self._pending.pop(self.cell_id(), None)
+        self.record_outcome(item.proposer_id, denied=True)
+        rec = self._audit(
+            "hitl.reject",
+            "DENY",
+            {
+                "pending_message_id": item.message_id,
+                "principal": approver.principal_id if approver else None,
+                "authority": authorization.get("message_id"),
+                "proposer_id": item.proposer_id,
+            },
+        )
+        return {"decision": "DENY", "allowed": False, "code": CODE_REJECTED, "audit_hash": rec["hash"]}
+
+    # --- bus guard -------------------------------------------------------
+    def guard_bus(self, bus: Any) -> None:
+        """Wrap the bus write methods so they refuse unless an approval is being dispatched."""
+        for name in ("write_arm_goal_positions", "write_gripper_goal_position"):
+            orig = getattr(bus, name, None)
+            if orig is None or getattr(orig, "_hitl_guarded", False):
+                continue
+            setattr(bus, name, self._guarded(orig, name))
+
+    def _guarded(self, orig: Callable[..., Any], name: str) -> Callable[..., Any]:
+        def guarded(*args: Any, **kwargs: Any) -> Any:
+            if not self.dispatch_active():
+                self._audit("hitl.bus_guard", "DENY", {"method": name, "code": CODE_BUS_GUARD})
+                raise HitlBusGuardError(
+                    f"{CODE_BUS_GUARD}: {name} refused: no accepted AUTHORIZE is being dispatched"
+                )
+            return orig(*args, **kwargs)
+
+        guarded._hitl_guarded = True  # type: ignore[attr-defined]
+        guarded.__wrapped__ = orig  # type: ignore[attr-defined]
+        return guarded
+
+    # --- status ----------------------------------------------------------
+    def status(self) -> dict[str, Any]:
+        item = self.current_pending()
+        with self._lock:
+            est = self._estop_request.get(self.cell_id())
+        if est is not None and self.now_ms() > est.expires_at_ms:
+            est = None
+        att = self.current_attestation()
+        try:
+            n_approvers: int | None = len(self.approvers())
+            approver_problem = None
+        except HitlDenied as exc:
+            n_approvers = None
+            approver_problem = exc.reason
+        return {
+            "cell_id": self.cell_id(),
+            "ruri": self.ruri(),
+            "trust_level": self.trust_tier(),
+            "trust_tier": self.trust_tier_name(),
+            "mode": self.runtime.mode,
+            "available": self.available,
+            "pending": item.public_view() if item else None,
+            "estop_attestation_request": est.public_view() if est else None,
+            "estop_attestation": att.public_view() if att else None,
+            "approvers": n_approvers,
+            "approvers_problem": approver_problem,
+            "cell_key": self.cell_public(),
+            "requires_auth_from_role": REQUIRES_AUTH_FROM_ROLE,
+            "spent_set_ok": self.spent is not None,
+            "safety_note": (
+                "Approvals are software checks with no safety rating (0 PL/SIL) and never replace "
+                "the hardwired ISO 13850 E-stop."
+            ),
+        }

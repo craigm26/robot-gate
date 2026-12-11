@@ -49,7 +49,7 @@ def test_pyproject_core_deps_and_opt_in_extras() -> None:
     assert any("robot-md-gateway>=0.5.0a11" in x for x in extras["gateway"])
     assert any("robot-md>=2.2.0" in x for x in extras["robot-md"])
     assert any("robot-md-gateway>=0.5.0a11" in x for x in extras["robot-md"])
-    assert any("rcan>=3.9.0" in x for x in extras["rcan"])
+    assert any("rcan[pq]>=3.11.0" in x for x in extras["rcan"])
     assert any("castor-hal>=0.1.0" in x for x in extras["hal"])
     assert "robot-gate[server,robot-md,rcan]" in extras["stack"]
 

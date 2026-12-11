@@ -77,7 +77,8 @@ robot-md = [
     "dilithium-py>=1.1",
 ]
 rcan = [
-    "rcan>=3.9.0",
+    # rcan.hitl (PENDING_AUTH / AUTHORIZE builders and verifier) arrived in 3.11.
+    "rcan[pq]>=3.11.0",
 ]
 hal = [
     "castor-hal>=0.1.0",
@@ -107,6 +108,8 @@ dev = [
     "Pillow>=10.0",
     "graft-core>=0.2.0",
     "dilithium-py>=1.1",
+    "rcan[pq]>=3.11.0",
+    "jsonschema>=4.18",
 ]
 
 [project.scripts]
