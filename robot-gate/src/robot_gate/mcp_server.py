@@ -50,6 +50,7 @@ import yaml
 
 from . import SAFETY_BOUNDARY_STATEMENT, __version__
 from . import foreseen as _foreseen
+from . import microduck_facts
 from .audit import verify_audit_chain
 from .bounded_bridge import (
     build_envelope_doc,
@@ -208,7 +209,7 @@ _CONNECT_ROBOT_PROFILES: dict[str, dict[str, Any]] = {
         "hand_family": "bimanual_coordinated",
     },
     "microduck": {
-        "label": "Pollen Robotics MicroDuck (Open Duck Mini 14-DoF Biped)",
+        "label": microduck_facts.CONNECT_LABEL,
         "preset": "microduck",
         "ros2_stack": None,
         "frame_id": "base_link",

@@ -1,4 +1,4 @@
-"""Stdlib-only client for Pollen Robotics MicroDuck `robotd` and OpenCastor `microduck_bridge`.
+"""Stdlib-only client for the Pollen Robotics Microduck `robotd` and OpenCastor `microduck_bridge`.
 
 Wire compatibility (verified against `opencastor-runtime/castor/microduck_bridge.py`
 and `duckkit/Sources/DuckKit/DuckRPC.swift`):
@@ -7,8 +7,8 @@ and `duckkit/Sources/DuckKit/DuckRPC.swift`):
       client -> `{"microduck":"v1","token":"<token>"}\\n`
       bridge -> `{"microduck":"v1","bridge":"microduck-bridge/1","deadman_ms":500,...}\\n`
   - Safety stop sequence: sends a zeroed `robot.move` followed immediately by `robot.stop`.
-  - Hardware envelope defaults match Pollen Robotics MicroDuck (`robotd`):
-      0.20 m/s forward, 0.10 m/s lateral, 1.0 rad/s yaw; NP-F550 sits down at 6.6 V.
+  - The walking envelope (vx, vy, vyaw) comes from `microduck_facts`, the one table of
+    Microduck numbers, each with its source and a verified flag.
   - Software gates and bridges carry 0 PL/SIL credit and never replace a hardwired
     power cutoff or ISO 13850 emergency stop.
 """
@@ -24,15 +24,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import microduck_facts
+
 DEFAULT_BRIDGE_PORT: int = 7788
 DEFAULT_ROBOTD_SOCKET: str = "/run/robotd.sock"
 DEFAULT_DISCOVERY_HOSTS: tuple[str, ...] = ("127.0.0.1", "microduck.local", "duckling.local")
 HELLO_VERSION: str = "v1"
 PAIRING_FILENAME: str = "microduck_pairing.json"
 
-MAX_VX_MPS: float = 0.20
-MAX_VY_MPS: float = 0.10
-MAX_VYAW_RPS: float = 1.00
+MAX_VX_MPS: float = microduck_facts.MAX_VX_MPS
+MAX_VY_MPS: float = microduck_facts.MAX_VY_MPS
+MAX_VYAW_RPS: float = microduck_facts.MAX_VYAW_RPS
 
 
 def _utc_now() -> str:

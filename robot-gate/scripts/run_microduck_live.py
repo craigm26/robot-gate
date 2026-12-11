@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Safe Live & Dry-Run Segmented Building Mapper Runner for Pollen Robotics Open Duck Mini ("MicroDuck").
+"""Safe Live & Dry-Run Segmented Building Mapper Runner for Pollen Robotics Microduck.
 
 Safety Architecture & Hard Interlocks:
   - Default mode is `--mode dry-run` (`L0_OBSERVE`, camera-only mapping, ZERO leg actuation!).
   - `--mode live-l1` (`L1_ATOMIC`) FAILS CLOSED (exit non-zero) unless:
-      1. `--confirm-hardware-estop` is explicitly passed (acknowledging a hardwired ISO 13850 /
-         physical 2S LiPo XT30/XT60 power cutoff switch within immediate physical reach), AND
-      2. MicroDuck bipedal health passes fail-closed interlocks (`battery_v >= 7.0 V`,
-         `|roll| <= 22.0 deg`, `|pitch| <= 22.0 deg`, `camera_age_s <= 1.5 s`, human proximity clear), AND
+      1. `--confirm-hardware-estop` is explicitly passed (acknowledging the operator stays within
+         reach to pick the duck up), AND
+      2. Microduck bipedal health passes fail-closed interlocks (`battery_v` at or above the
+         microduck_facts battery floor, `|roll| <= 22.0 deg`, `|pitch| <= 22.0 deg`, `camera_age_s <= 1.5 s`, human proximity clear), AND
       3. Every candidate frontier swept path passes Rust `graft-core` `check_swept_path_fast`
          (strictly rejecting any trajectory crossing stairwell/drop-off keep-outs), AND
       4. The operator confirms interactive per-waypoint `[y/N]` human approval before every step.
-  - Generates a pqc-hybrid-v1 signed (ML-DSA-65 + Ed25519) `ROBOT.md` v1.1 manifest for MicroDuck (mobile biped bounds,
-    stairwell drop-off keep-out, and onboard camera mount) and exports an RFC 8785 SHA-256
+  - Generates a pqc-hybrid-v1 signed (ML-DSA-65 + Ed25519) `ROBOT.md` v1.1 manifest for Microduck (mobile
+    biped bounds, stairwell drop-off keep-out, and onboard camera mount) and exports an RFC 8785 SHA-256
     hash-chained dual-recording session bundle (`simulation` or `physical_hardware`).
   - Software gates and receipts are NEVER a safety-rated ISO 13850 emergency stop.
 """
@@ -103,11 +103,11 @@ MICRODUCK_ALLOWED_TOOLS: list[str] = [
 
 def build_microduck_manifest_v1_1_yaml(
     *,
-    organization: str = "Graft Robotics — Pollen Robotics Open Duck Mini (MicroDuck)",
+    organization: str = "Graft Robotics, Pollen Robotics Microduck",
     workspace_m: dict[str, list[float]] | None = None,
     keepout_zones: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Build signed-ready `ROBOT.md` v1.1 for Pollen Robotics Open Duck Mini ("MicroDuck")."""
+    """Build signed-ready `ROBOT.md` v1.1 for Pollen Robotics Microduck."""
     ws = workspace_m or MICRODUCK_WORKSPACE_M
     ko = keepout_zones or MICRODUCK_KEEPOUT_ZONES
     doc: dict[str, Any] = {
@@ -168,7 +168,7 @@ def write_and_sign_microduck_manifest(
     *,
     kid: str = "microduck-open-duck-mini-v1",
 ) -> tuple[Path, Path, Path, str]:
-    """Generate, sign (pqc-hybrid-v1), and verify `ROBOT.md` v1.1 for MicroDuck."""
+    """Generate, sign (pqc-hybrid-v1), and verify `ROBOT.md` v1.1 for Microduck."""
     out_dir.mkdir(parents=True, exist_ok=True)
     keys_dir = out_dir / "keys"
     priv_path = keys_dir / f"{kid}.private.pem"
@@ -181,7 +181,7 @@ def write_and_sign_microduck_manifest(
     sig_b64 = sign_manifest(manifest_path, priv_path, kid=kid)
     check = verify_manifest_signature(manifest_path, pub_path, expected_kid=kid)
     if not check.valid:
-        raise RuntimeError(f"Signed MicroDuck ROBOT.md failed self-verification: {check.reason}")
+        raise RuntimeError(f"Signed Microduck ROBOT.md failed self-verification: {check.reason}")
     # Also verify load_manifest parses cleanly
     load_manifest(manifest_path)
     return manifest_path, priv_path, pub_path, sig_b64
@@ -317,7 +317,7 @@ def run_microduck_live(
     max_steps: int = 2,
     input_fn: Callable[[str], str] = input,
 ) -> tuple[int, dict[str, Any] | None]:
-    """Run Pollen Robotics MicroDuck camera-only dry-run (`L0_OBSERVE`) or supervised `live-l1` (`L1_ATOMIC`)."""
+    """Run Pollen Robotics Microduck camera-only dry-run (`L0_OBSERVE`) or supervised `live-l1` (`L1_ATOMIC`)."""
     if mode not in ("dry-run", "live-l1"):
         print(f"ERROR [FAIL-CLOSED]: Unsupported mode {mode!r}; expected 'dry-run' or 'live-l1'.", file=sys.stderr)
         return 2, None
@@ -337,7 +337,7 @@ def run_microduck_live(
         print("REFUSED [FAIL-CLOSED · ISO 13850 HARDWARE E-STOP INTERLOCK]", file=sys.stderr)
         print("=" * 78, file=sys.stderr)
         print(
-            "  --mode live-l1 REFUSES to enable MicroDuck leg actuation without --confirm-hardware-estop.",
+            "  --mode live-l1 REFUSES to enable Microduck leg actuation without --confirm-hardware-estop.",
             file=sys.stderr,
         )
         print(
@@ -424,7 +424,7 @@ def run_microduck_live(
 
     trust_tier = "L0_OBSERVE" if mode == "dry-run" else "L1_ATOMIC"
     print("=" * 78)
-    print(f"GRAFT ROBOTICS · Pollen Robotics MicroDuck Mapper [{mode.upper()} · {trust_tier}]")
+    print(f"GRAFT ROBOTICS · Pollen Robotics Microduck Mapper [{mode.upper()} · {trust_tier}]")
     print("=" * 78)
     print(f"Provenance: {resolved_provenance.upper()} | Rust Core: active={rust_kernel_active()} ({graft_core_version() or 'fallback'})")
     print(f"ROBOT.md  : {manifest_path} (v1.1 {sig_check.profile} {sig_check.kid} valid={sig_check.valid})")
@@ -672,7 +672,7 @@ def run_microduck_live(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Safe Pollen Robotics Open Duck Mini (MicroDuck) Autonomous Segmented Mapper Runner."
+        description="Safe Pollen Robotics Microduck Autonomous Segmented Mapper Runner."
     )
     parser.add_argument(
         "--mode",

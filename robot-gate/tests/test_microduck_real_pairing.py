@@ -371,8 +371,10 @@ def test_castor_duck_manifest_compat_and_import(tmp_path: Path) -> None:
     manifest = load_manifest(castor_md)
     emb = manifest.get_embodiment("duck")
     assert emb.dof == 14
-    assert emb.max_tcp_velocity_mps == pytest.approx(0.20)
-    assert emb.min_bus_voltage_v == pytest.approx(6.6)
+    from robot_gate import microduck_facts
+
+    assert emb.max_tcp_velocity_mps == pytest.approx(microduck_facts.MAX_VX_MPS)
+    assert emb.min_bus_voltage_v == pytest.approx(microduck_facts.MIN_BATTERY_V)
     assert "biped.walk_waypoint_bounded" in emb.allowed_tools
 
     out_dir = tmp_path / "imported-duck"
