@@ -278,25 +278,28 @@ def test_p0_security_regressions_hard_latch_auth_tier_and_telemetry(tmp_path: Pa
     lan_app_no_token = create_app(tmp_path, cfg, bind_host="0.0.0.0")
     lan_client_no_token = TestClient(lan_app_no_token)
     assert lan_client_no_token.get("/v1/status").status_code == 200
-    assert lan_client_no_token.post("/v1/hold", json={"reason": "unauth"}).status_code == 401
+    # Every other mutating route needs the bearer; a stop never does (RG-4: a stop is never refused).
+    assert lan_client_no_token.post("/v1/plan/dry-run", json={}).status_code == 401
+    assert lan_client_no_token.post("/v1/hold", json={"reason": "unauth"}).status_code == 200
 
     monkeypatch.setenv("GRAFT_API_TOKEN", "super-secret-bench-token")
     authed_client = TestClient(create_app(tmp_path, cfg, bind_host="0.0.0.0"))
     assert authed_client.get("/v1/status").status_code == 200
-    assert authed_client.post("/v1/hold", json={"reason": "no_hdr"}).status_code == 401
+    assert authed_client.post("/v1/plan/dry-run", json={}).status_code == 401
+    assert (
+        authed_client.post(
+            "/v1/plan/dry-run",
+            json={},
+            headers={"Authorization": "Bearer wrong-token"},
+        ).status_code
+        == 401
+    )
+    assert authed_client.post("/v1/hold", json={"reason": "no_hdr"}).status_code == 200
     assert (
         authed_client.post(
             "/v1/hold",
             json={"reason": "wrong_tok"},
             headers={"Authorization": "Bearer wrong-token"},
-        ).status_code
-        == 401
-    )
-    assert (
-        authed_client.post(
-            "/v1/hold",
-            json={"reason": "authed_ok"},
-            headers={"Authorization": "Bearer super-secret-bench-token"},
         ).status_code
         == 200
     )

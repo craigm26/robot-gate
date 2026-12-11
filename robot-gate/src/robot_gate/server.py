@@ -12,6 +12,7 @@ Key properties:
 from __future__ import annotations
 
 import base64
+from urllib.parse import urlparse
 import hmac
 import io
 import json
@@ -46,6 +47,23 @@ except ImportError:  # pragma: no cover - optional server extra
 from . import SAFETY_BOUNDARY_STATEMENT, __version__
 from .audit import append_audit_record, verify_audit_chain
 from .autonomy_runner import LocalAutonomyRunner
+from .device_auth import (
+    DEVICE_BEARERS_REL,
+    PAIRING_COMPLETE_ROUTE,
+    STOP_ROUTES,
+    DeviceBearerStore,
+    HoldRateLimiter,
+    required_scope,
+)
+from .device_auth import format_fingerprint as format_tls_fingerprint
+from .full_auto import FullAutoController
+from .pairing import (
+    PairingError,
+    PairingManager,
+    add_approver_to_manifest_text,
+    decode_enrollment,
+    entry_from_enrollment,
+)
 from .bounded_bridge import (
     bounded_embodiment_version,
     build_envelope_doc,
@@ -102,7 +120,7 @@ from .interop import (
     parse_trusted_peer,
     upsert_trusted_peer_file,
 )
-from .manifest import EmbodimentSpec, load_manifest, verify_manifest_signature
+from .manifest import EmbodimentSpec, load_manifest, sign_manifest, verify_manifest_signature
 from .mechanics import EndEffectorConfig, GraspIntent, evaluate_grasp_intent
 from .semantic_guard import (
     RuleBasedVLMStubCritic,
@@ -1217,6 +1235,29 @@ def _default_ratchet_inbox() -> list[dict[str, Any]]:
     ]
 
 
+def _authority_details(approval: Any, lease_ticket: Any, plan_hash: str) -> dict[str, Any]:
+    """Who authorized a live write: a per-move AUTHORIZE, or the AUTHORIZE that issued the
+    full-auto lease the move ran inside."""
+    if approval is not None:
+        return {
+            "principal": approval.principal_id,
+            "authority": approval.message_id,
+            "plan_hash": approval.pending.plan_hash,
+            "model_id": approval.pending.model_id,
+            "estop_attest_id": approval.pending.tool_args.get("estop_attest_id"),
+        }
+    sess = lease_ticket.session
+    return {
+        "principal": sess.principal_id,
+        "authority": sess.authority,
+        "plan_hash": plan_hash,
+        "model_id": "none",
+        "estop_attest_id": None,
+        "full_auto_lease_id": sess.lease_id,
+        "skill_hash": lease_ticket.skill_hash,
+    }
+
+
 def _write_ephemeral_clear_token(token: str) -> Path | None:
     """Persist ephemeral clear token with 0600 mode outside the workspace (NEVER inside .robot-gate/)."""
     xdg_dir = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
@@ -1573,6 +1614,14 @@ class RobotGateRuntime:
         self.zone_lease_manager = ZoneLeaseManager(audit_chain=self.root / self.config.audit_path)
         self.delegation_gate = self._init_delegation_gate()
         self.autonomy_runner = LocalAutonomyRunner(self)
+        # Full auto: the existing autonomy lease, issued only on a fresh signed AUTHORIZE and kept
+        # alive only by the phone's signed heartbeat. A lease from an earlier run never resumes.
+        self.full_auto = FullAutoController(self)
+        self.full_auto.retire_stale_lease()
+        # RG-4 / RG-5: per-device bearers (transport only, never authority), console pairing.
+        self.device_bearers = DeviceBearerStore(self.root / DEVICE_BEARERS_REL)
+        self.pairing = PairingManager()
+        self.hold_limiter = HoldRateLimiter()
 
         # Optional background WatchdogHeartbeatPusher daemon (ONLY when configured + opted in)
         if self.enable_watchdog_pusher and self.watchdog_url:
@@ -2349,6 +2398,59 @@ class RobotGateRuntime:
             )
             return True, "armed"
 
+    def enroll_approver(self, *, pairing_id: str, fingerprint: str, operator: str) -> tuple[bool, dict[str, Any]]:
+        """Pin a paired phone's approver key after the console fingerprint compare (RG-5).
+
+        Writes ``safety.hitl_approvers``, re-signs ROBOT.md with the cell key and drops the cell
+        to L0 (disarmed, E-stop attestation void). Raises :class:`PairingError`."""
+        from .gate import _resolve_signing_key_path
+
+        with self._lock:
+            key_path, _src = _resolve_signing_key_path(self.root, self.config.private_key_path)
+            if key_path is None or not Path(key_path).exists():
+                raise PairingError("CELL_KEY_UNAVAILABLE", "no cell signing key to re-sign ROBOT.md", 409)
+            pe = self.pairing.confirm(pairing_id, fingerprint)
+            md_path = self.root / self.config.manifest_path
+            try:
+                new_text = add_approver_to_manifest_text(md_path.read_text(encoding="utf-8"), pe.entry)
+            except ValueError as exc:
+                raise PairingError("ENROLLMENT_REFUSED", str(exc), 409) from exc
+            md_path.write_text(new_text, encoding="utf-8")
+            sign_manifest(md_path, Path(key_path), self.config.signing_kid)
+            rid = self._active_robot_id()
+            if self.mode == "armed":
+                self.disarm()
+            dem = None
+            if self.trust_ladder.get(rid).level > TrustLevel.L0_OBSERVE:
+                dem = self.trust_ladder.demote_on_fault(rid, reason="approvers_changed", target_level=TrustLevel.L0_OBSERVE)
+            self.hitl.void_attestation("approvers_changed")
+            self.device_bearers.set_principal(pe.device_id, pe.entry["principal_id"])
+            rec = append_audit_record(
+                self.root / self.config.audit_path,
+                event="approvers.enroll",
+                decision="ALLOW",
+                details={
+                    "pairing_id": pe.pairing_id,
+                    "device_id": pe.device_id,
+                    "principal_id": pe.entry["principal_id"],
+                    "fingerprint": pe.fingerprint,
+                    "key_storage": pe.entry.get("key_storage"),
+                    "operator": operator[:80],
+                    "manifest_resigned": True,
+                    "demoted_to": TrustLevel.L0_OBSERVE.name if dem else None,
+                },
+            )
+            return True, {
+                "enrolled": True,
+                "principal_id": pe.entry["principal_id"],
+                "fingerprint": pe.fingerprint,
+                "manifest_resigned": True,
+                "trust_level": self.trust_ladder.get(rid).level.name,
+                "mode": self.mode,
+                "audit_hash": rec["hash"],
+                "note": "ROBOT.md was re-signed; run POST /v1/check before arming again.",
+            }
+
     def disarm(self) -> None:
         with self._lock:
             self.mode = "sim"
@@ -2375,6 +2477,8 @@ class RobotGateRuntime:
             self.zone_lease_manager.revoke_holder(self._active_robot_id(), reason=f"estop:{reason}")
             if getattr(self, "autonomy_runner", None) is not None:
                 self.autonomy_runner.on_software_hold(reason=reason)
+            if getattr(self, "full_auto", None) is not None:
+                self.full_auto.on_hold(reason)
             rec = append_audit_record(
                 self.root / self.config.audit_path,
                 event="harness.estop",
@@ -4617,7 +4721,13 @@ class RobotGateRuntime:
                     port=port,
                 )
             )
-            approval = self.hitl.check_plan(authorization, plan_kind=PLAN_KIND_BOB_MOVE, plan_bytes=move_bytes)
+            approval = None
+            lease_ticket = None
+            if authorization is None or authorization == {}:
+                # Full auto: inside an active lease a frozen-skill move needs no per-move signature.
+                lease_ticket = self.full_auto.lease_ticket(skill_hash, action="plan.execute")
+            if lease_ticket is None:
+                approval = self.hitl.check_plan(authorization, plan_kind=PLAN_KIND_BOB_MOVE, plan_bytes=move_bytes)
         except (HitlDenied, ValueError) as exc:
             h_code = exc.code if isinstance(exc, HitlDenied) else CODE_PLAN_MISMATCH
             h_reason = exc.reason if isinstance(exc, HitlDenied) else str(exc)
@@ -4699,7 +4809,13 @@ class RobotGateRuntime:
             max(60, int(round(caps["max_speed_steps_s"] * (capped_speed_pct / max(1.0, float(speed_cap_pct)))))),
         )
         try:
-            with self.hitl.dispatch(approval):
+            with (
+                self.hitl.dispatch(approval)
+                if approval is not None
+                else self.full_auto.dispatch(
+                    lease_ticket, {"plan_kind": PLAN_KIND_BOB_MOVE, "plan_hash": plan_hash_of(move_bytes)}
+                )
+            ):
                 hw_res = self.servo_bus.write_arm_goal_positions(
                     joints_deg=resolved_joints,
                     gripper_pct=resolved_gripper_pct,
@@ -4746,6 +4862,7 @@ class RobotGateRuntime:
             if isinstance(hw_res.get("readback_servos"), list) and self.latest_servo_telemetry is not None:
                 self.latest_servo_telemetry["servos"] = hw_res["readback_servos"]
 
+        auth_info = _authority_details(approval, lease_ticket, plan_hash_of(move_bytes))
         reason = (
             f"LIVE_ARM_EXECUTED: Bob moved to {resolved_pose or resolved_xyz_list} at {trust_name} "
             f"(speed<={capped_speed_pct}% [{hw_res['speed_steps_s']} steps/s], torque<={torque_cap_pct}%, "
@@ -4770,11 +4887,7 @@ class RobotGateRuntime:
                 "trust_level": trust_name,
                 "skill_hash": skill_hash,
                 "executed_on_hardware": True,
-                "principal": approval.principal_id,
-                "authority": approval.message_id,
-                "plan_hash": approval.pending.plan_hash,
-                "model_id": approval.pending.model_id,
-                "estop_attest_id": approval.pending.tool_args.get("estop_attest_id"),
+                **auth_info,
             },
         )
         self.record_gate_run(
@@ -4782,8 +4895,8 @@ class RobotGateRuntime:
             {
                 "audit_hash": rec["hash"],
                 "plan_kind": "bob.move",
-                "plan_hash": approval.pending.plan_hash,
-                "authority": approval.message_id,
+                "plan_hash": auth_info["plan_hash"],
+                "authority": auth_info["authority"],
             },
         )
         with self._lock:
@@ -4839,6 +4952,7 @@ class RobotGateRuntime:
         port: str | None = None,
         authorization: Any = None,
         preview_only: bool = False,
+        skill_hash: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """Safe, bounded manual gripper control with fail-closed validation, Hand HAL, and L1 guard.
 
@@ -5242,7 +5356,12 @@ class RobotGateRuntime:
                     port=port,
                 )
             )
-            approval = self.hitl.check_plan(authorization, plan_kind=PLAN_KIND_GRIPPER, plan_bytes=grip_bytes)
+            approval = None
+            lease_ticket = None
+            if authorization is None or authorization == {}:
+                lease_ticket = self.full_auto.lease_ticket(skill_hash, action="plan.execute")
+            if lease_ticket is None:
+                approval = self.hitl.check_plan(authorization, plan_kind=PLAN_KIND_GRIPPER, plan_bytes=grip_bytes)
         except (HitlDenied, ValueError) as exc:
             h_code = exc.code if isinstance(exc, HitlDenied) else CODE_PLAN_MISMATCH
             h_reason = exc.reason if isinstance(exc, HitlDenied) else str(exc)
@@ -5327,7 +5446,13 @@ class RobotGateRuntime:
         eff_grip_speed_cap = caps["speed_cap_pct"]
         eff_grip_steps_s = GRIPPER_DEFAULT_SPEED_STEPS_S if trust_lvl == 1 else min(GRIPPER_MAX_SPEED_STEPS_S, 500)
         try:
-            with self.hitl.dispatch(approval):
+            with (
+                self.hitl.dispatch(approval)
+                if approval is not None
+                else self.full_auto.dispatch(
+                    lease_ticket, {"plan_kind": PLAN_KIND_GRIPPER, "plan_hash": plan_hash_of(grip_bytes)}
+                )
+            ):
                 hw_res = self.servo_bus.write_gripper_goal_position(
                     target_steps=target_steps,
                     port=port,
@@ -5382,6 +5507,7 @@ class RobotGateRuntime:
             f"(speed<={eff_grip_speed_cap}%, torque<=40%); readback={readback['position_steps']} steps ({actual_pct:.1f}%), "
             f"load={readback['load_pct']}%, V={readback['voltage_v']}V, T={readback['temp_c']}C."
         )
+        grip_auth = _authority_details(approval, lease_ticket, plan_hash_of(grip_bytes))
         code, payload = _grip_resp(
             200,
             decision="ALLOW",
@@ -5416,11 +5542,7 @@ class RobotGateRuntime:
                 "trust_level": trust_name,
                 "executed_on_hardware": True,
                 "hand_hal_sha256": hal_verdict.verdict_sha256,
-                "principal": approval.principal_id,
-                "authority": approval.message_id,
-                "plan_hash": approval.pending.plan_hash,
-                "model_id": approval.pending.model_id,
-                "estop_attest_id": approval.pending.tool_args.get("estop_attest_id"),
+                **grip_auth,
             },
         )
         self.record_gate_run(
@@ -5428,8 +5550,8 @@ class RobotGateRuntime:
             {
                 "audit_hash": payload["audit_hash"],
                 "plan_kind": "gripper.command",
-                "plan_hash": approval.pending.plan_hash,
-                "authority": approval.message_id,
+                "plan_hash": grip_auth["plan_hash"],
+                "authority": grip_auth["authority"],
             },
         )
         with self._lock:
@@ -6146,8 +6268,14 @@ def create_app(
     watchdog_url: str | None = None,
     enable_watchdog_pusher: bool = False,
     watchdog_heartbeat_interval_s: float = 0.1,
+    tls_sha256: str | None = None,
+    full_auto_watchdog_interval_s: float | None = None,
 ):
-    """Build the FastAPI app for `robot-gate serve` (API + Offline Graft Cell Console UI)."""
+    """Build the FastAPI app for `robot-gate serve` (API + Offline Graft Cell Console UI).
+
+    ``tls_sha256``: fingerprint of the serving certificate (``serve --tls``), shown on the console
+    and put in the pairing QR. ``full_auto_watchdog_interval_s``: run the full-auto dead-man check
+    in the background at this interval (``serve`` uses 1 s; status reads and moves also check)."""
     import tempfile
 
     from fastapi import Body, FastAPI, HTTPException, Request
@@ -6169,11 +6297,15 @@ def create_app(
     if api_token is not None and api_token.strip():
         runtime._configured_api_token = api_token.strip()
 
+    if full_auto_watchdog_interval_s is not None and full_auto_watchdog_interval_s > 0:
+        runtime.full_auto.start_watchdog(float(full_auto_watchdog_interval_s))
+
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
         try:
             yield
         finally:
+            runtime.full_auto.stop_watchdog()
             runtime.shutdown()
 
     import inspect
@@ -6213,6 +6345,7 @@ def create_app(
     app.state.runtime = runtime
     app.state.bind_host = bind_host
     app.state.clear_token = _resolve_clear_token(runtime)
+    app.state.tls_sha256 = tls_sha256
 
     def _audit_clear_denial(path: str, reason: str, details: dict[str, Any] | None = None) -> None:
         if path == "/v1/release":
@@ -6288,8 +6421,46 @@ def create_app(
                 api_token if api_token is not None else (os.environ.get("GRAFT_API_TOKEN") or "")
             ).strip()
             non_loopback = not _is_loopback_host(bind_host)
+            path = request.url.path
+            auth_header = (request.headers.get("authorization") or "").strip()
+            _scheme, _, presented = auth_header.partition(" ")
+            presented = presented.strip() if _scheme.lower() == "bearer" else ""
+            device = runtime.device_bearers.verify(presented) if presented.startswith("rgd_") else None
+            bearer_checked = False
 
-            if request.url.path.startswith("/v1/") and (configured or non_loopback):
+            if path in STOP_ROUTES or path == PAIRING_COMPLETE_ROUTE:
+                # A stop never needs a bearer (rate-limited and audited in the route). Pairing
+                # completion is gated by the one-time code from the console QR.
+                bearer_checked = True
+            elif path.startswith("/v1/") and presented.startswith("rgd_"):
+                # A per-device bearer: transport only, limited to its scopes, never authority.
+                need = required_scope(method, path)
+                if device is None or need is None or need not in device.scopes:
+                    code = "DEVICE_BEARER_INVALID" if device is None else "DEVICE_SCOPE_DENIED"
+                    append_audit_record(
+                        workspace_root / config.audit_path,
+                        event="device.bearer",
+                        decision="DENY",
+                        details={
+                            "endpoint": path,
+                            "code": code,
+                            "device_id": device.device_id if device else None,
+                            "scope_needed": need,
+                        },
+                    )
+                    return JSONResponse(
+                        status_code=401 if device is None else 403,
+                        content=deny_body(
+                            code,
+                            "unknown or revoked device bearer"
+                            if device is None
+                            else f"this device bearer has no '{need or 'console'}' scope for {path}",
+                        ),
+                        headers={"WWW-Authenticate": "Bearer"} if device is None else None,
+                    )
+                bearer_checked = True
+
+            if not bearer_checked and path.startswith("/v1/") and (configured or non_loopback):
                 if not configured:
                     if request.url.path in ("/v1/estop/clear", "/v1/release", "/v1/interop/peers"):
                         _audit_clear_denial(request.url.path, "GRAFT_API_TOKEN_REQUIRED")
@@ -6530,9 +6701,39 @@ def create_app(
             raise HTTPException(status_code=status_code, detail=res.get("error", "ratchet dismiss failed"))
         return res
 
+    def _stop_source(request: Request) -> str:
+        host = (request.client.host if request.client else "") or "unknown"
+        return host
+
+    def _rate_limited_stop(request: Request, kind: str, reason: str, run: Any) -> dict[str, Any]:
+        """Stops need no bearer and are never refused. Over the per-source limit, a stop that
+        would not change the latch (it is already latched) skips its repeat work and audit row."""
+        source = _stop_source(request)
+        process, suppressed = runtime.hold_limiter.admit(source, latch_clear=not runtime.estop_latched)
+        if not process:
+            return {
+                "hold_latched": True,
+                "estop_latched": True,
+                "rate_limited": True,
+                "already_latched": True,
+                "reason": runtime.estop_reason,
+                "is_hardware_estop": False,
+                "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
+            }
+        if suppressed:
+            append_audit_record(
+                workspace_root / config.audit_path,
+                event=f"{kind}.rate_limited",
+                decision="LATCHED",
+                details={"source": source, "suppressed": suppressed},
+            )
+        out = run(reason)
+        return {**out, "rate_limited": False}
+
     @app.post("/v1/hold")
-    def post_hold(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-        return runtime.engage_hold(str(payload.get("reason") or "operator_software_hold"))
+    def post_hold(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        reason = str(payload.get("reason") or "operator_software_hold")
+        return _rate_limited_stop(request, "hold", reason, runtime.engage_hold)
 
     @app.post("/v1/release")
     def post_release(
@@ -6830,6 +7031,202 @@ def create_app(
         )
         return JSONResponse(status_code=status_code, content=body)
 
+    # ------------------------------------------------------------------
+    # Full auto (L3_AUTONOMOUS_FROZEN) from the phone: a fresh signed AUTHORIZE activates the
+    # existing autonomy lease; the phone's signed heartbeat is the dead-man; HOLD always ends it.
+    # ------------------------------------------------------------------
+    @app.get("/v1/autonomy/full-auto")
+    def get_full_auto() -> dict[str, Any]:
+        """Full-auto state for the phone, glasses and Watch: on/off, time left, heartbeat age."""
+        runtime.full_auto.tick()
+        return runtime.full_auto.status()
+
+    @app.post("/v1/autonomy/full-auto/request")
+    def post_full_auto_request(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
+        """Hold the full-auto unlock card (`autonomy.lease`) for the named approver's Face ID."""
+        try:
+            item = runtime.full_auto.request(payload, proposer_id=_proposer_id(request, payload))
+        except HitlDenied as exc:
+            return JSONResponse(status_code=412, content=deny_body(exc.code, exc.reason))
+        return JSONResponse(status_code=200, content={"decision": "PENDING", **item.public_view()})
+
+    @app.post("/v1/autonomy/full-auto/activate")
+    def post_full_auto_activate(payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
+        """Turn full auto on with the fresh AUTHORIZE for the pending `autonomy.lease` card."""
+        try:
+            body = runtime.full_auto.activate(payload.get("authorization"))
+        except HitlDenied as exc:
+            return JSONResponse(status_code=403, content=deny_body(exc.code, exc.reason))
+        return JSONResponse(status_code=200, content=body)
+
+    @app.post("/v1/autonomy/full-auto/heartbeat")
+    def post_full_auto_heartbeat(payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
+        """The phone's signed dead-man heartbeat (PENDANT_HEARTBEAT shape + lease_id, seq)."""
+        try:
+            body = runtime.full_auto.heartbeat(payload.get("heartbeat", payload))
+        except HitlDenied as exc:
+            return JSONResponse(status_code=403, content=deny_body(exc.code, exc.reason))
+        return JSONResponse(status_code=200, content=body)
+
+    @app.post("/v1/autonomy/full-auto/end")
+    def post_full_auto_end(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        """Turn full auto off (back to L2). Needs no approval; HOLD also ends it."""
+        return runtime.full_auto.end(str(payload.get("reason") or "operator_ended")[:120])
+
+    # ------------------------------------------------------------------
+    # RG-4 / RG-5: console pairing, approver enrollment, per-device bearers. The console routes
+    # answer only on loopback and only with the clear token a person types at the console.
+    # ------------------------------------------------------------------
+    def _require_console(request: Request, *, action_label: str) -> None:
+        host = (request.client.host if request.client else "") or ""
+        if not _is_loopback_host(host):
+            append_audit_record(
+                workspace_root / config.audit_path,
+                event="console.denied",
+                decision="DENY",
+                details={"endpoint": str(request.url.path), "reason": "CONSOLE_LOOPBACK_ONLY"},
+            )
+            raise HTTPException(status_code=403, detail=f"CONSOLE_LOOPBACK_ONLY: {action_label} only at the cell console")
+        _verify_admin_clear_token(request, action_label=action_label)
+
+    @app.get("/v1/console/tls")
+    def get_console_tls(request: Request) -> dict[str, Any]:
+        """The TLS certificate fingerprint, for the console screen only (the phone pins it from the QR)."""
+        _require_console(request, action_label="read the TLS fingerprint")
+        fp = getattr(app.state, "tls_sha256", None)
+        return {"tls": bool(fp), "sha256": fp, "display": format_tls_fingerprint(fp) if fp else None}
+
+    @app.post("/v1/pair/begin")
+    def post_pair_begin(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        """Start a pairing session and return its QR (gate URL, TLS pin, RURI, cell key, one-time
+        code, Auth QR session). Console only."""
+        _require_console(request, action_label="start pairing")
+        gate_url = str(payload.get("gate_url") or "").strip() or str(request.base_url).rstrip("/")
+        tls_sha = getattr(app.state, "tls_sha256", None)
+        sess, _code = runtime.pairing.begin(
+            gate_url=gate_url, tls_sha256=tls_sha, ruri=runtime.hitl.ruri(), cell_key=runtime.hitl.cell_public()
+        )
+        qr_text = base64.urlsafe_b64encode(json.dumps(sess.qr, separators=(",", ":")).encode()).decode().rstrip("=")
+        qr_svg = None
+        try:
+            import segno
+
+            qr_svg = segno.make(qr_text, error="m").svg_data_uri(scale=4)
+        except Exception:  # noqa: BLE001 - the text form still works
+            qr_svg = None
+        append_audit_record(
+            workspace_root / config.audit_path,
+            event="pair.begin",
+            decision="ALLOW",
+            details={"pairing_id": sess.pairing_id, "tls": bool(tls_sha), "gate_url": gate_url},
+        )
+        warn = None
+        if not tls_sha and not _is_loopback_host(urlparse(gate_url).hostname or ""):
+            warn = "This gate has no TLS. The phone refuses to pair with a non-loopback gate without TLS (serve --tls)."
+        return {
+            "pairing_id": sess.pairing_id,
+            "qr": sess.qr,
+            "qr_text": qr_text,
+            "qr_svg_data_uri": qr_svg,
+            "expires_at_ms": sess.qr["expires_at_ms"],
+            "warning": warn,
+        }
+
+    @app.post("/v1/pair/complete")
+    def post_pair_complete(payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
+        """The phone finishes pairing with the one-time code. Returns its device bearer once and
+        holds its approver enrollment until a person confirms the fingerprint at the console."""
+        try:
+            sess = runtime.pairing.take(str(payload.get("one_time_code") or ""))
+        except PairingError as exc:
+            append_audit_record(
+                workspace_root / config.audit_path, event="pair.complete", decision="DENY", details={"code": exc.code}
+            )
+            return JSONResponse(status_code=exc.status, content=deny_body(exc.code, exc.reason))
+        kind = str(payload.get("kind") or "phone")
+        enrollment_view = None
+        entry = fp = None
+        if payload.get("enrollment") is not None:
+            try:
+                entry, fp = entry_from_enrollment(decode_enrollment(payload["enrollment"]))
+            except Exception as exc:  # noqa: BLE001 - any malformed payload is a refusal
+                return JSONResponse(status_code=422, content=deny_body("ENROLLMENT_INVALID", str(exc)[:240]))
+        try:
+            rec, token = runtime.device_bearers.issue(
+                label=str(payload.get("device_label") or kind), kind=kind, principal_id=entry["principal_id"] if entry else None
+            )
+        except ValueError as exc:
+            return JSONResponse(status_code=422, content=deny_body("PAIRING_BAD_REQUEST", str(exc)))
+        if entry is not None and fp is not None:
+            enrollment_view = runtime.pairing.hold_enrollment(sess, rec.device_id, entry, fp).public_view()
+        append_audit_record(
+            workspace_root / config.audit_path,
+            event="pair.complete",
+            decision="ALLOW",
+            details={
+                "pairing_id": sess.pairing_id,
+                "device_id": rec.device_id,
+                "kind": kind,
+                "scopes": list(rec.scopes),
+                "enrollment_fingerprint": fp,
+            },
+        )
+        return JSONResponse(
+            status_code=200,
+            content={
+                "device_id": rec.device_id,
+                "bearer": token,
+                "scopes": list(rec.scopes),
+                "auth_qr_session_id": sess.auth_qr_session_id,
+                "enrollment": enrollment_view,
+                "note": "The bearer is shown once. It lets the device in; it never approves anything.",
+            },
+        )
+
+    @app.get("/v1/pair/enrollments")
+    def get_pair_enrollments() -> dict[str, Any]:
+        """Enrollments waiting for a person to compare fingerprints at the console (public keys only)."""
+        return {"enrollments": [e.public_view() for e in runtime.pairing.pending_enrollments()]}
+
+    @app.get("/v1/pair/devices")
+    def get_pair_devices() -> dict[str, Any]:
+        return {"devices": runtime.device_bearers.devices()}
+
+    @app.post("/v1/pair/revoke")
+    def post_pair_revoke(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
+        """Revoke a device bearer. Console only."""
+        _require_console(request, action_label="revoke a device")
+        rec = runtime.device_bearers.revoke(str(payload.get("device_id") or ""), reason=str(payload.get("reason") or "revoked_at_console"))
+        if rec is None:
+            return JSONResponse(status_code=404, content=deny_body("DEVICE_NOT_FOUND", "no such device"))
+        append_audit_record(
+            workspace_root / config.audit_path, event="pair.revoke", decision="ALLOW", details={"device_id": rec.device_id}
+        )
+        return JSONResponse(status_code=200, content={"revoked": True, **rec.public_view()})
+
+    @app.post("/v1/approvers/enroll")
+    def post_approvers_enroll(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
+        """A person at the console confirms the fingerprint (clear token, tier=commission). The gate
+        pins the key in ROBOT.md safety.hitl_approvers, re-signs ROBOT.md, and drops the cell to L0."""
+        _require_console(request, action_label="enroll an approver")
+        if str(payload.get("tier") or "") != "commission":
+            return JSONResponse(status_code=403, content=deny_body("COMMISSION_TIER_REQUIRED", "enrollment requires tier='commission'"))
+        try:
+            ok, body = runtime.enroll_approver(
+                pairing_id=str(payload.get("pairing_id") or ""),
+                fingerprint=str(payload.get("fingerprint") or ""),
+                operator=str(payload.get("operator") or "console"),
+            )
+        except PairingError as exc:
+            append_audit_record(
+                workspace_root / config.audit_path,
+                event="approvers.enroll",
+                decision="DENY",
+                details={"code": exc.code, "pairing_id": str(payload.get("pairing_id") or "")[:40]},
+            )
+            return JSONResponse(status_code=exc.status, content=deny_body(exc.code, exc.reason))
+        return JSONResponse(status_code=200 if ok else 409, content=body)
+
     @app.get("/v1/autonomy/runner")
     def get_autonomy_runner() -> dict[str, Any]:
         """Read Phase 2 local Watch Space autonomy runner status, lease validity, and 30s heartbeat remaining (0 PL/SIL)."""
@@ -6859,6 +7256,7 @@ def create_app(
             mass_kg=payload.get("mass_kg", 0.10),
             port=payload.get("port"),
             authorization=payload.get("authorization"),
+            skill_hash=payload.get("skill_hash"),
         )
         return JSONResponse(status_code=status_code, content=body)
 
@@ -6995,8 +7393,9 @@ def create_app(
         return {"armed": False, "mode": runtime.mode}
 
     @app.post("/v1/estop")
-    def post_estop(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-        return runtime.latch_estop(str(payload.get("reason", "operator_estop")))
+    def post_estop(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        reason = str(payload.get("reason", "operator_estop"))
+        return _rate_limited_stop(request, "estop", reason, runtime.latch_estop)
 
     @app.post("/v1/estop/clear")
     def post_clear_estop(

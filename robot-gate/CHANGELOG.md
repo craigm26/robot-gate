@@ -20,6 +20,31 @@
   [docs/HITL_APPROVALS.md](../docs/HITL_APPROVALS.md). 0 PL/SIL; never replaces the hardwired
   ISO 13850 E-stop.
 
+- **Full auto (L3) unlocks from the phone with a fresh Face ID AUTHORIZE.** The existing
+  `graft.autonomy_lease/0.1` is now issued only by `POST /v1/autonomy/full-auto/activate` with a
+  signed AUTHORIZE (tool `autonomy.lease`, scope `admin`, at most 30 s old, single use) for a lease
+  card the gate offers only once the Trust Ladder has earned it (L2 with 5 clean runs, frozen skills
+  on disk, armed, current E-stop attestation, no hold). Inside the lease, live `bob.move` and gripper
+  commands with a leased `skill_hash` run without a per-move signature but within every signed bound;
+  anything else is refused. The phone is the dead-man: a signed `PENDANT_HEARTBEAT` (robot-md-pendant
+  shape plus `lease_id` and `seq`, proposed to RRF) at least every 30 s, made with a per-lease session
+  key bound into the unlock. A missed heartbeat ends it with HOLD_WATCHDOG and L0; any HOLD, fault,
+  expiry or restart ends it, and re-entry needs a new AUTHORIZE. `GET /v1/autonomy/full-auto` gives
+  the state for every surface. Glasses and the Watch can show it and HOLD, never unlock.
+
+- **Pairing, device bearers, TLS and stops (RG-4, RG-5).** `robot-gate serve --tls` makes a
+  self-signed certificate on first run and prints its fingerprint on the console only. Console
+  pairing (`/v1/pair/begin`, loopback plus the clear token) shows a QR with a one-time code; the phone
+  completes it and gets its own scoped bearer (phone, glasses, watch and agent scopes; stored as
+  SHA-256; revocable). Approver enrollment pins the phone's key in `safety.hitl_approvers` only after
+  a person compares the fingerprint at the console, then re-signs ROBOT.md and drops to L0.
+  `/v1/hold` and `/v1/estop` need no bearer, are rate-limited per source, and the first stop is always
+  honoured. `serve` refuses to start while a key file is group- or world-readable. The live bridge and
+  `execute_verified_motion` forward an `authorization` field unchanged. The safety hook also guards
+  the cell signing key, approver key files, the TLS key, the bearer store and the clear token. See
+  [docs/GATE_HOST_HARDENING.md](../docs/GATE_HOST_HARDENING.md) and
+  `robot-gate/systemd/robot-gate-hardened.service` (a file to review; never installed by robot-gate).
+
 - **Plugin 0.6.5: `safety-gate.mjs` no longer approves unflagged Claude Code tool calls.**
   When nothing is flagged, the PreToolUse hook now prints nothing under Claude Code instead of
   `permissionDecision: "allow"`. Before, that allow skipped the user's permission rules, the

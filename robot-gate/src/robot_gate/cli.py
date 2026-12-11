@@ -1176,8 +1176,48 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         )
         return 2
 
+    from .device_auth import (
+        TLS_DIR_REL,
+        ensure_self_signed_cert,
+        format_fingerprint,
+        gate_secret_paths,
+        secret_file_problems,
+    )
+
     root = Path(args.dir).resolve()
     cfg = GateConfig.load(root / "gate.yaml")
+
+    # Refuse to serve while a secret file is readable by its group or by others (RG-5).
+    problems = secret_file_problems(gate_secret_paths(root, cfg))
+    if problems:
+        print("ERROR: robot-gate will not serve while secret files are group- or world-readable:", file=sys.stderr)
+        for msg in problems:
+            print(f"  - {msg}", file=sys.stderr)
+        print("Fix the modes (chmod 600) or see docs/GATE_HOST_HARDENING.md.", file=sys.stderr)
+        return 2
+
+    tls_files: tuple[Path, Path] | None = None
+    tls_sha: str | None = None
+    if getattr(args, "tls", False):
+        hosts = ["localhost"]
+        ips = ["127.0.0.1"]
+        if args.host not in ("127.0.0.1", "localhost", "::1", "0.0.0.0", "::"):
+            (ips if re.fullmatch(r"[0-9.:a-fA-F]+", args.host) else hosts).append(args.host)
+        for extra in getattr(args, "tls_san", None) or []:
+            (ips if re.fullmatch(r"[0-9.:a-fA-F]+", extra) else hosts).append(extra)
+        cert_path, key_path, tls_sha, created = ensure_self_signed_cert(
+            root / TLS_DIR_REL, hostnames=hosts, ip_addresses=ips
+        )
+        tls_files = (cert_path, key_path)
+        # Shown on this console only. The phone pins it from the pairing QR on the cell console.
+        print(f"TLS certificate {'created' if created else 'in use'}: {cert_path}")
+        print(f"TLS SHA-256 fingerprint (compare on the phone): {format_fingerprint(tls_sha)}")
+    elif not _is_loopback_host(args.host):
+        print(
+            "WARNING: serving on the network without TLS. Bearers can be read on the wire, and the "
+            "HearAura cockpit refuses to pair with a non-loopback gate that has no TLS. Use --tls."
+        )
+
     watchdog_url = (
         getattr(args, "watchdog_url", None) or os.environ.get("GRAFT_WATCHDOG_URL") or ""
     ).strip()
@@ -1190,8 +1230,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         bind_host=args.host,
         watchdog_url=watchdog_url or None,
         enable_watchdog_pusher=enable_watchdog_pusher,
+        tls_sha256=tls_sha,
+        full_auto_watchdog_interval_s=1.0,
     )
-    print(f"Graft Robotics Cell Console -> http://{args.host}:{args.port}/")
+    scheme = "https" if tls_files else "http"
+    print(f"Graft Robotics Cell Console -> {scheme}://{args.host}:{args.port}/")
     if enable_watchdog_pusher:
         print(f"Rust Watchdog Heartbeat Pusher -> ACTIVE ({watchdog_url})")
     print(SAFETY_BOUNDARY_STATEMENT)
@@ -1199,7 +1242,12 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     if getattr(args, "open", False):
         timer = _schedule_browser_open(args.host, int(args.port))
     try:
-        uvicorn.run(app, host=args.host, port=args.port)
+        if tls_files is not None:
+            uvicorn.run(
+                app, host=args.host, port=args.port, ssl_certfile=str(tls_files[0]), ssl_keyfile=str(tls_files[1])
+            )
+        else:
+            uvicorn.run(app, host=args.host, port=args.port)
     finally:
         if timer is not None:
             timer.cancel()
@@ -4884,6 +4932,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--open",
         action="store_true",
         help="Open the local Graft Cell Console in your default browser after startup",
+    )
+    p_srv.add_argument(
+        "--tls",
+        action="store_true",
+        help="Serve HTTPS with a self-signed certificate made on first run (fingerprint printed here only)",
+    )
+    p_srv.add_argument(
+        "--tls-san",
+        action="append",
+        metavar="NAME_OR_IP",
+        help="Extra host name or IP for the certificate (repeatable)",
     )
     p_srv.set_defaults(func=_cmd_serve)
 

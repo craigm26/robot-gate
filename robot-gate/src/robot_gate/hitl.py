@@ -850,6 +850,8 @@ class HitlGate:
         plan: dict[str, Any] | None = None,
         plan_bytes: bytes | None = None,
         extras: dict[str, Any] | None = None,
+        scope: str | None = None,
+        ttl_s: float | None = None,
     ) -> PendingItem:
         key = self.cell_key()
         msg = _rh.build_pending_auth(
@@ -863,7 +865,15 @@ class HitlGate:
             display=display,
             requires_auth_from_role=REQUIRES_AUTH_FROM_ROLE,
             timestamp_ms=self.now_ms(),
+            ttl_s=ttl_s,
         )
+        if scope is not None and msg["original_command"].get("scope") != scope:
+            # rcan.hitl maps tools it does not know to "control"; a lease is an admin action.
+            # The scope is part of the thought_id preimage, so recompute it with the new scope.
+            msg["original_command"]["scope"] = scope
+            msg["thought_id"] = _rh.action_thought_id(
+                msg_id=msg["message_id"], ruri=msg["ruri"], tool_name=tool_name, tool_args=tool_args, scope=scope
+            )
         signed = key.sign(msg)
         item = PendingItem(
             message=signed,
@@ -1190,6 +1200,34 @@ class HitlGate:
         """Spend ``approval`` and allow servo bus writes on this thread for the block."""
         self.spend(approval)
         self._tls.ticket = approval.thought_id
+        try:
+            yield
+        finally:
+            self._tls.ticket = None
+
+    @contextlib.contextmanager
+    def lease_dispatch(self, *, lease_id: str, principal: str, authority: str, cmd: dict[str, Any]) -> Iterator[None]:
+        """Allow servo bus writes on this thread for one move inside an active full-auto lease.
+
+        The lease was issued on a signed AUTHORIZE (``authority`` is its message_id), so the
+        gate-decision record of every lease move names a person and a non-null authority. If
+        that record cannot be written the move is refused."""
+        if not authority:
+            raise HitlDenied(CODE_REQUIRED, "a lease move needs the AUTHORIZE that issued the lease")
+        try:
+            self.record_decision(
+                principal=principal,
+                authority=authority,
+                cmd={**cmd, "lease_id": lease_id},
+                decision=_GD_ALLOW,
+                applied={**cmd, "lease_id": lease_id},
+                strict=True,
+            )
+        except HitlDenied:
+            raise
+        except Exception as exc:  # pragma: no cover - record_decision(strict) raises HitlDenied
+            raise HitlDenied(CODE_DECISION_LOG, str(exc)) from exc
+        self._tls.ticket = f"lease:{lease_id}"
         try:
             yield
         finally:

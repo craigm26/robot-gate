@@ -1,0 +1,490 @@
+"""Transport authentication for robot-gate serve (RG-4): TLS, per-device bearers, stop routes.
+
+A bearer here is transport authentication, never human authority. No bearer moves
+the arm: a real move, arming and a trust promotion still need a signed RCAN
+AUTHORIZE (see ``robot_gate.hitl``). A bearer only decides which routes a paired
+device may call at all.
+
+* **Per-device bearers.** Issued at console pairing, one per device, with a fixed
+  set of scopes. Only the SHA-256 of each token is stored (``.robot-gate/
+  device_bearers.json``, mode 0600). Revocable at the console.
+* **Stop routes.** ``POST /v1/hold`` and ``POST /v1/estop`` need no bearer. They
+  are rate-limited per source, but a stop that would change the latch (the latch
+  is clear) is always honoured, and every stop is audited. A stop is never
+  refused.
+* **TLS.** ``robot-gate serve --tls`` makes a self-signed certificate on first
+  run. Its SHA-256 fingerprint is printed on the gate console only; the phone
+  pins it from the pairing QR shown on that console.
+* **Key file modes.** ``robot-gate serve`` refuses to start when a secret file
+  (cell signing key, TLS key, bearer store, clear token file) is readable by its
+  group or by others.
+
+All of this is software with no safety rating (0 PL/SIL). None of it replaces
+the hardwired ISO 13850 emergency stop.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import stat
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterable
+
+DEVICE_BEARERS_REL = ".robot-gate/device_bearers.json"
+DEVICE_BEARERS_SCHEMA = "robot-gate.device_bearers/1"
+TOKEN_PREFIX = "rgd_"
+
+# --- Scopes ------------------------------------------------------------------
+#: GET routes. (Today GETs need no bearer on loopback; the scope is recorded for
+#: non-loopback deployments and future use.)
+SCOPE_READ = "read"
+#: Propose and dry-run plans, read and reject the pending item, request an
+#: E-stop attestation or a promotion card.
+SCOPE_PROPOSE = "propose"
+#: Submit a signed AUTHORIZE (moves, arming, promotion, attestation, full auto).
+#: The bearer only lets the request in; the AUTHORIZE decides.
+SCOPE_AUTHORIZE = "authorize"
+#: Send the signed full-auto dead-man heartbeat.
+SCOPE_HEARTBEAT = "heartbeat"
+#: Software hold. Listed for completeness: stop routes need no bearer at all.
+SCOPE_HOLD = "hold"
+
+ALL_DEVICE_SCOPES = (SCOPE_READ, SCOPE_PROPOSE, SCOPE_AUTHORIZE, SCOPE_HEARTBEAT, SCOPE_HOLD)
+
+#: Scope sets handed out at pairing, by device kind. Glasses and the Watch are
+#: screens and stop buttons: they never submit an approval.
+DEVICE_KIND_SCOPES: dict[str, tuple[str, ...]] = {
+    "phone": (SCOPE_READ, SCOPE_PROPOSE, SCOPE_AUTHORIZE, SCOPE_HEARTBEAT, SCOPE_HOLD),
+    "glasses": (SCOPE_READ, SCOPE_HOLD),
+    "watch": (SCOPE_READ, SCOPE_HOLD),
+    "agent": (SCOPE_READ, SCOPE_PROPOSE, SCOPE_HOLD),
+}
+
+#: Routes a device bearer may never call, whatever its scopes: they need the
+#: console clear token (a person at the cell) or the master GRAFT_API_TOKEN.
+CONSOLE_ONLY_ROUTES = frozenset(
+    {
+        "/v1/estop/clear",
+        "/v1/release",
+        "/v1/interop/peers",
+        "/v1/pair/begin",
+        "/v1/pair/revoke",
+        "/v1/approvers/enroll",
+    }
+)
+
+#: Stop routes: no bearer, rate-limited, always audited, never refused.
+STOP_ROUTES = frozenset({"/v1/hold", "/v1/estop"})
+
+#: A device without a bearer yet may call only this, and only with a live one-time code.
+PAIRING_COMPLETE_ROUTE = "/v1/pair/complete"
+
+#: Mutating routes a device bearer may call, and the scope each needs. Any other
+#: mutating /v1/* route is refused to device bearers (fail closed); the master
+#: GRAFT_API_TOKEN still works for agents and the Workbench.
+ROUTE_SCOPES: dict[str, str] = {
+    "/v1/plan/dry-run": SCOPE_PROPOSE,
+    "/v1/pending/reject": SCOPE_PROPOSE,
+    "/v1/hitl/estop-attest/request": SCOPE_PROPOSE,
+    "/v1/trust/request-promotion": SCOPE_PROPOSE,
+    "/v1/autonomy/full-auto/request": SCOPE_PROPOSE,
+    "/v1/chat/command": SCOPE_PROPOSE,
+    "/v1/trust/demote": SCOPE_PROPOSE,
+    "/v1/disarm": SCOPE_PROPOSE,
+    "/v1/autonomy/full-auto/end": SCOPE_PROPOSE,
+    "/v1/plan/execute": SCOPE_AUTHORIZE,
+    "/v1/bob/move": SCOPE_AUTHORIZE,
+    "/v1/gripper/command": SCOPE_AUTHORIZE,
+    "/v1/arm": SCOPE_AUTHORIZE,
+    "/v1/trust/promote": SCOPE_AUTHORIZE,
+    "/v1/hitl/estop-attest": SCOPE_AUTHORIZE,
+    "/v1/autonomy/full-auto/activate": SCOPE_AUTHORIZE,
+    "/v1/autonomy/full-auto/heartbeat": SCOPE_HEARTBEAT,
+}
+
+
+def required_scope(method: str, path: str) -> str | None:
+    """The scope a device bearer needs for ``method path``, or None if no device bearer may call it."""
+    if method.upper() == "GET":
+        return SCOPE_READ
+    if path in CONSOLE_ONLY_ROUTES:
+        return None
+    if path in STOP_ROUTES:
+        return SCOPE_HOLD
+    return ROUTE_SCOPES.get(path)
+
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _write_private_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".tmp-{os.getpid()}-{secrets.token_hex(4)}")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, json.dumps(payload, indent=2, sort_keys=True).encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+@dataclass
+class DeviceRecord:
+    device_id: str
+    label: str
+    kind: str
+    scopes: tuple[str, ...]
+    token_sha256: str
+    issued_at_utc: str
+    revoked: bool = False
+    revoked_at_utc: str | None = None
+    revoke_reason: str | None = None
+    principal_id: str | None = None
+    last_used_at_utc: str | None = None
+
+    def public_view(self) -> dict[str, Any]:
+        """Everything except the token hash."""
+        return {
+            "device_id": self.device_id,
+            "label": self.label,
+            "kind": self.kind,
+            "scopes": list(self.scopes),
+            "issued_at_utc": self.issued_at_utc,
+            "revoked": self.revoked,
+            "revoked_at_utc": self.revoked_at_utc,
+            "revoke_reason": self.revoke_reason,
+            "principal_id": self.principal_id,
+            "last_used_at_utc": self.last_used_at_utc,
+        }
+
+
+def _utc(epoch_s: float | None = None) -> str:
+    ts = time.time() if epoch_s is None else epoch_s
+    return _dt.datetime.fromtimestamp(ts, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class DeviceBearerStore:
+    """Per-device bearers. Tokens are shown once at issue and stored only as SHA-256."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self._lock = threading.RLock()
+        self._devices: dict[str, DeviceRecord] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if not self.path.exists():
+            return
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        for raw in (data.get("devices") or []) if isinstance(data, dict) else []:
+            try:
+                rec = DeviceRecord(
+                    device_id=str(raw["device_id"]),
+                    label=str(raw.get("label") or ""),
+                    kind=str(raw.get("kind") or "phone"),
+                    scopes=tuple(s for s in raw.get("scopes") or () if s in ALL_DEVICE_SCOPES),
+                    token_sha256=str(raw["token_sha256"]),
+                    issued_at_utc=str(raw.get("issued_at_utc") or ""),
+                    revoked=bool(raw.get("revoked")),
+                    revoked_at_utc=raw.get("revoked_at_utc"),
+                    revoke_reason=raw.get("revoke_reason"),
+                    principal_id=raw.get("principal_id"),
+                    last_used_at_utc=raw.get("last_used_at_utc"),
+                )
+            except (KeyError, TypeError):
+                continue
+            self._devices[rec.device_id] = rec
+
+    def _save(self) -> None:
+        payload = {
+            "schema": DEVICE_BEARERS_SCHEMA,
+            "note": "Token hashes only. Bearers are transport authentication, never human authority.",
+            "devices": [
+                {**rec.public_view(), "token_sha256": rec.token_sha256} for rec in self._devices.values()
+            ],
+        }
+        _write_private_json(self.path, payload)
+
+    def issue(
+        self,
+        *,
+        label: str,
+        kind: str = "phone",
+        scopes: Iterable[str] | None = None,
+        principal_id: str | None = None,
+    ) -> tuple[DeviceRecord, str]:
+        """Issue a new bearer. Returns (record, token); the token is not stored and not shown again."""
+        if kind not in DEVICE_KIND_SCOPES:
+            raise ValueError(f"unknown device kind {kind!r} (expected one of {sorted(DEVICE_KIND_SCOPES)})")
+        allowed = DEVICE_KIND_SCOPES[kind]
+        chosen = tuple(scopes) if scopes is not None else allowed
+        bad = [s for s in chosen if s not in allowed]
+        if bad:
+            raise ValueError(f"scopes {bad} are not allowed for a {kind}")
+        token = TOKEN_PREFIX + secrets.token_urlsafe(32)
+        rec = DeviceRecord(
+            device_id="dev-" + secrets.token_hex(6),
+            label=(label or kind).strip()[:64] or kind,
+            kind=kind,
+            scopes=tuple(dict.fromkeys(chosen)),
+            token_sha256=_token_hash(token),
+            issued_at_utc=_utc(),
+            principal_id=principal_id,
+        )
+        with self._lock:
+            self._devices[rec.device_id] = rec
+            self._save()
+        return rec, token
+
+    def verify(self, token: str) -> DeviceRecord | None:
+        """The live (not revoked) device for ``token``, compared in constant time."""
+        if not token or not token.startswith(TOKEN_PREFIX):
+            return None
+        want = _token_hash(token)
+        found: DeviceRecord | None = None
+        with self._lock:
+            for rec in self._devices.values():
+                if hmac.compare_digest(rec.token_sha256, want) and not rec.revoked:
+                    found = rec
+        return found
+
+    def revoke(self, device_id: str, *, reason: str = "revoked_at_console") -> DeviceRecord | None:
+        with self._lock:
+            rec = self._devices.get(device_id)
+            if rec is None:
+                return None
+            if not rec.revoked:
+                rec.revoked = True
+                rec.revoked_at_utc = _utc()
+                rec.revoke_reason = reason[:120]
+                self._save()
+            return rec
+
+    def set_principal(self, device_id: str, principal_id: str) -> None:
+        with self._lock:
+            rec = self._devices.get(device_id)
+            if rec is not None:
+                rec.principal_id = principal_id
+                self._save()
+
+    def devices(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [rec.public_view() for rec in self._devices.values()]
+
+
+# --- Stop route rate limit ---------------------------------------------------
+
+
+@dataclass
+class HoldRateLimiter:
+    """Per-source sliding window for the stop routes.
+
+    ``admit`` never refuses a stop: when the latch is clear the stop is always
+    honoured (the first one in any burst changes the latch), and a limited
+    request still reports the latch as held. Over the limit, only the audit rows
+    and the repeated work are skipped.
+    """
+
+    max_events: int = 5
+    window_s: float = 10.0
+    _events: dict[str, deque[float]] = field(default_factory=dict)
+    _suppressed: dict[str, int] = field(default_factory=dict)
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def admit(self, source: str, *, latch_clear: bool, now_s: float | None = None) -> tuple[bool, int]:
+        """Return (process_fully, suppressed_since_last_admit)."""
+        now = time.monotonic() if now_s is None else now_s
+        with self._lock:
+            q = self._events.setdefault(source, deque())
+            while q and now - q[0] > self.window_s:
+                q.popleft()
+            if latch_clear or len(q) < self.max_events:
+                q.append(now)
+                return True, self._suppressed.pop(source, 0)
+            self._suppressed[source] = self._suppressed.get(source, 0) + 1
+            return False, 0
+
+
+# --- TLS -----------------------------------------------------------------------
+
+TLS_DIR_REL = ".robot-gate/tls"
+TLS_CERT_NAME = "robot-gate-tls.crt"
+TLS_KEY_NAME = "robot-gate-tls.key"
+
+
+def cert_fingerprint_sha256(cert_path: Path) -> str:
+    """SHA-256 of the certificate's DER bytes, hex. This is the value the phone pins."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+
+    cert = x509.load_pem_x509_certificate(Path(cert_path).read_bytes())
+    return hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest()
+
+
+def format_fingerprint(fp: str) -> str:
+    fp = fp.lower()
+    return ":".join(fp[i : i + 2] for i in range(0, len(fp), 2)).upper()
+
+
+def ensure_self_signed_cert(
+    tls_dir: Path,
+    *,
+    hostnames: Iterable[str] = ("localhost",),
+    ip_addresses: Iterable[str] = ("127.0.0.1",),
+    valid_days: int = 825,
+) -> tuple[Path, Path, str, bool]:
+    """Make a self-signed P-256 certificate on first run; reuse it afterwards.
+
+    Returns (cert_path, key_path, sha256_fingerprint_hex, created). The key file is
+    written with mode 0600.
+    """
+    import ipaddress
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    tls_dir = Path(tls_dir)
+    cert_path = tls_dir / TLS_CERT_NAME
+    key_path = tls_dir / TLS_KEY_NAME
+    if cert_path.exists() and key_path.exists():
+        return cert_path, key_path, cert_fingerprint_sha256(cert_path), False
+
+    tls_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(tls_dir, 0o700)
+    except OSError:
+        pass
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "robot-gate cell console")])
+    sans: list[x509.GeneralName] = [x509.DNSName(h) for h in hostnames if h]
+    for ip in ip_addresses:
+        try:
+            sans.append(x509.IPAddress(ipaddress.ip_address(ip)))
+        except ValueError:
+            continue
+    now = _dt.datetime.now(_dt.timezone.utc)
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - _dt.timedelta(minutes=5))
+        .not_valid_after(now + _dt.timedelta(days=int(valid_days)))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+    )
+    if sans:
+        builder = builder.add_extension(x509.SubjectAlternativeName(sans), critical=False)
+    cert = builder.sign(key, hashes.SHA256())
+
+    key_bytes = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, key_bytes)
+    finally:
+        os.close(fd)
+    os.chmod(key_path, 0o600)
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    return cert_path, key_path, cert_fingerprint_sha256(cert_path), True
+
+
+# --- Secret file modes ---------------------------------------------------------
+
+
+def secret_file_problems(paths: Iterable[Path | None]) -> list[str]:
+    """One message per existing secret file that its group or others can read or write."""
+    problems: list[str] = []
+    seen: set[Path] = set()
+    for p in paths:
+        if p is None:
+            continue
+        path = Path(p)
+        if not path.exists() or path in seen:
+            continue
+        seen.add(path)
+        try:
+            mode = stat.S_IMODE(path.stat().st_mode)
+        except OSError:
+            continue
+        if mode & 0o077:
+            problems.append(
+                f"{path} has mode {mode:04o}; it must be readable only by its owner (chmod 600 {path.name})"
+            )
+    return problems
+
+
+def gate_secret_paths(root: Path, config: Any) -> list[Path]:
+    """The secret files robot-gate serve checks before it starts."""
+    from .gate import _resolve_signing_key_path
+
+    root = Path(root)
+    out: list[Path] = []
+    try:
+        key_path, _src = _resolve_signing_key_path(root, getattr(config, "private_key_path", None))
+    except Exception:
+        key_path = None
+    if key_path is not None:
+        out.append(Path(key_path))
+    keys_dir = root / ".robot-gate" / "keys"
+    for name in ("robot_gate.key.json", "cell.key", "robot_gate.key.pem"):
+        out.append(keys_dir / name)
+    out.append(root / ".robot-gate" / "autonomy_totp.key")
+    out.append(root / TLS_DIR_REL / TLS_KEY_NAME)
+    out.append(root / DEVICE_BEARERS_REL)
+    xdg = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
+    if xdg:
+        out.append(Path(xdg) / "graft-clear.token")
+    if hasattr(os, "getuid"):
+        import tempfile
+
+        out.append(Path(tempfile.gettempdir()) / f"graft-clear-{os.getuid()}.token")
+    return out
+
+
+__all__ = [
+    "ALL_DEVICE_SCOPES",
+    "CONSOLE_ONLY_ROUTES",
+    "DEVICE_BEARERS_REL",
+    "DEVICE_KIND_SCOPES",
+    "DeviceBearerStore",
+    "DeviceRecord",
+    "HoldRateLimiter",
+    "PAIRING_COMPLETE_ROUTE",
+    "ROUTE_SCOPES",
+    "SCOPE_AUTHORIZE",
+    "SCOPE_HEARTBEAT",
+    "SCOPE_HOLD",
+    "SCOPE_PROPOSE",
+    "SCOPE_READ",
+    "STOP_ROUTES",
+    "TLS_CERT_NAME",
+    "TLS_DIR_REL",
+    "TLS_KEY_NAME",
+    "cert_fingerprint_sha256",
+    "ensure_self_signed_cert",
+    "format_fingerprint",
+    "gate_secret_paths",
+    "required_scope",
+    "secret_file_problems",
+]

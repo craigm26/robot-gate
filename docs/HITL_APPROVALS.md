@@ -111,6 +111,12 @@ arming or a live promotion. A promotion without an AUTHORIZE is accepted only as
 | `POST /v1/trust/request-promotion` | `{arm, to_level?, auth_qr_session_id}`. Holds a `trust.promote` item. `to_level` equal to the current tier with `arm: true` is an arm-only request. L3 is not offered here. |
 | `POST /v1/trust/promote` | `{authorization}` for the pending promotion. With `arm: true` in the pending item it also arms. |
 | `POST /v1/arm` | `{authorization}` for the pending arm-only item. |
+| `GET /v1/autonomy/full-auto` | Full-auto state for the phone, glasses and Watch: `full_auto_on`, `time_left_s`, `heartbeat_age_s`, `heartbeat_timeout_s`, `display_line`, `offered` and `offer_blockers`, `last_end`, and the HOLD route. |
+| `POST /v1/autonomy/full-auto/request` | `{lease_minutes?, frozen_skill_hashes?, heartbeat_ed25519_pub, approver_principal_id, device_id}`. Holds the `autonomy.lease` card. Refused with `FULL_AUTO_NOT_EARNED` unless the ladder has earned L3. |
+| `POST /v1/autonomy/full-auto/activate` | `{authorization}`: the fresh AUTHORIZE for that card. Promotes L2 to L3 and issues the lease. |
+| `POST /v1/autonomy/full-auto/heartbeat` | `{heartbeat}`: the phone's signed dead-man heartbeat. |
+| `POST /v1/autonomy/full-auto/end` | Turns full auto off and returns the cell to L2. Needs no approval. |
+| `POST /v1/pair/begin`, `/v1/pair/complete`, `/v1/approvers/enroll`, `/v1/pair/revoke` | Console pairing and approver enrollment. See [GATE_HOST_HARDENING.md](GATE_HOST_HARDENING.md). |
 
 ## The E-stop attestation
 
@@ -185,19 +191,93 @@ names, `levelNumber`, `cleanRuns`) for the Workbench, the hooks and the lease ve
   robot-gate owns. A Workbench-only cell (one robot-gate has never served) keeps its own file
   format and behaviour.
 
+## Full auto (L3) from the phone
+
+Full auto is robot-gate's existing `graft.autonomy_lease/0.1` (lease verification, the
+240-minute ceiling, the 30 s dead-man window, ROBOT.md and envelope.json digest binding,
+HOLD_WATCHDOG and demotion to L0 on any fault). The phone unlocks it; it is not a second
+lease format.
+
+**Offered only when earned.** `POST /v1/autonomy/full-auto/request` is refused unless the
+cell is at L2_SUPERVISED_CHAIN with the L2 evidence the Trust Ladder needs (5 gate-recorded
+clean runs), a frozen skill is on disk under `skills/*.yaml`, the motors are armed, the
+E-stop attestation is current, no hold is latched and the Watch Space watchdogs are clear.
+The AUTHORIZE does not skip the ladder.
+
+**A fresh signature, bound to one lease.** The request holds an RCAN PENDING_AUTH for the
+tool `autonomy.lease` (scope `admin`, 30 s). Its bound arguments are:
+`robot_id`, `from_tier`, `to_tier`, `robot_md_sha256`, `envelope_sha256`,
+`frozen_skill_hashes`, `lease_minutes` (default 60, at most 240), `heartbeat_timeout_s` (30),
+`heartbeat_ed25519_pub`, `heartbeat_device_id`, `approver_principal_id`, `estop_attest_id`
+and `evidence_audit_hashes`. The gate recomputes them at activation. The AUTHORIZE must be at
+most 30 s old, single use, and signed by the named approver, who must be pinned in the signed
+ROBOT.md. A move approval, an older lease approval or a reused one cannot activate a lease:
+each AUTHORIZE names one pending item.
+
+**Inside the lease.** `POST /v1/bob/move` and `/v1/gripper/command` with `live_hardware: true`
+and no `authorization` are allowed only while the lease is active, only with a `skill_hash`
+in the lease's frozen set (and still on disk), and only after every other check (envelope,
+receipt latch, servo health) has passed. The autonomy runner's live steps go through the same
+path. Anything outside the lease is refused (`FULL_AUTO_OUTSIDE_LEASE`); the lease never
+widens a bound. An envelope refusal at L3 demotes the cell, which ends full auto. Each lease
+move writes a gate-decision `allow` whose principal is the approver and whose authority is
+the AUTHORIZE that issued the lease. Plans sent to `/v1/plan/execute` still need their own
+AUTHORIZE.
+
+**The phone is the dead-man.** While full auto is on, the phone sends a heartbeat in the
+shape of robot-md-pendant's `PENDANT_HEARTBEAT`:
+
+```json
+{"type": "PENDANT_HEARTBEAT", "schema_version": "1.0", "pendant_id": "<device_id>",
+ "timestamp_ms": 0, "operator_present": true, "approve_pressed": false,
+ "estop_wire_state": "normal", "battery_pct": 80,
+ "lease_id": "<lease id>", "seq": 1, "sig": "<base64 Ed25519>"}
+```
+
+`sig` is Ed25519 over the RFC 8785 JCS of every other member, made with a per-lease session
+key the phone generates for this lease. Its public half is bound into the signed unlock, so
+no other device (and no agent) can keep the lease alive, and the Face ID key is not needed
+for every beat. `seq` must increase and `timestamp_ms` must be within 10 s of the gate clock.
+`lease_id` and `seq` are additions to the pendant shape and the session-key binding is new;
+both are proposed to the Robot Registry Foundation alongside robot-md-pendant's signed
+heartbeat (PD-1).
+
+**How it ends.** A missed 30 s window ends the lease with HOLD_WATCHDOG, L0 and the motors
+disarmed. `operator_present: false` or `estop_wire_state: "tripped"` ends it at once. Any
+HOLD (`/v1/hold`, `/v1/estop` from the phone, glasses, Watch or an agent) ends it. Lease
+expiry, a ROBOT.md or envelope change, a digest mismatch or any watchdog fault ends it. A
+gate restart revokes it and drops to L0: restart is never resume. The runner's own
+`heartbeat` action does not refresh a full-auto lease. Turning it off with
+`/v1/autonomy/full-auto/end` returns the cell to L2. Re-entry after any end needs a new
+request and a new Face ID AUTHORIZE, and after a fault the ladder has to be climbed again.
+
+Full auto is 0 PL/SIL and never an E-stop. Every surface labels HOLD "Software HOLD (0
+PL/SIL). Use the red E-stop for emergencies."
+
+## Pairing, device bearers and stops
+
+See [GATE_HOST_HARDENING.md](GATE_HOST_HARDENING.md): console pairing with a one-time code,
+the enrollment fingerprint compare at the console, per-device scoped bearers, TLS with a
+self-signed certificate whose fingerprint is shown only on the console, the rate-limited
+stop routes that need no bearer, and the dedicated `robot-gate` system user.
+
 ## Known limits in this version
 
 - The approver key on the phone is a biometric-gated Keychain item
   (`key_storage: keychain-biometric-current-set`). The gate cannot prove from the
   signature that Face ID happened; it relies on the phone's access control. A
   Secure Enclave user-verification signature is planned for v2.
-- `auth_qr_session_id` is recorded and bound but not yet checked against a console
-  Auth QR session (console pairing is a later step).
+- `auth_qr_session_id` is recorded and bound. Console pairing now issues Auth QR
+  session ids, but an E-stop attestation or promotion that names one does not yet
+  check it against the console's session.
 - Someone present for the 30-minute attestation could approve moves from elsewhere
   on the network for the rest of that window. A per-move presence check is planned
   for v2.
-- The autonomy runner (L3) cannot move live hardware, because no approval covers its
-  steps. L3 is not offered through approvals in this version.
+- The autonomy runner moves live hardware only inside a full-auto lease the approver
+  unlocked from the phone (see above). The trust-promotion route still does not offer
+  L3; the full-auto unlock is the only way in from approvals.
+- Full auto relies on the phone app staying alive to send heartbeats. If iOS suspends
+  it, the lease ends after 30 s (fail closed, never open).
 - An agent that can run shell commands as the same user that owns the cell signing
   key can enroll its own approver and re-sign. Run robot-gate as its own system user
   and keep agent sessions on the gate host without passwordless sudo.
