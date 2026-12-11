@@ -26,16 +26,21 @@ watchdogs are clear. The AUTHORIZE does not skip the ladder.
 
 **Inside the lease.** A live move or gripper command with no ``authorization`` is
 allowed only while a lease is active, only for a ``skill_hash`` in the lease's
-frozen set, and only after every other gate check (envelope, latch, servo health)
-has passed. Anything outside the lease is refused; the lease never widens a bound.
+frozen set, only when the motion itself (pose, joint target, xyz or gripper
+position) is one step of that frozen skill as the file on disk says now, and only
+after every other gate check (envelope, latch, servo health) has passed. Anything
+outside the lease is refused; the lease never widens a bound.
 Each such move writes a gate-decision record whose authority is the AUTHORIZE that
 issued the lease.
 
 **Presence.** The phone is the dead-man. It sends a signed heartbeat in the shape
 of robot-md-pendant's ``PENDANT_HEARTBEAT`` (Ed25519 over the JCS of the other
 members) with two added members, ``lease_id`` and ``seq`` (an RRF proposal). The
-key is a per-lease session key whose public half is bound into the signed unlock,
-so no other device can keep the lease alive. A missed window ends the lease with
+key is a per-lease session key whose public half is bound into the signed unlock.
+Only a paired phone (device bearer with the authorize scope) may request the lease,
+the device id comes from its bearer, and the phone must refuse to sign a card whose
+heartbeat key is not its own (:func:`lease_card_problems`); the card shows the key
+fingerprint. Together these keep other devices and agents from keeping it alive. A missed window ends the lease with
 HOLD_WATCHDOG and L0. ``operator_present: false`` or a tripped E-stop wire ends it
 at once. Any HOLD (phone, glasses, Watch, agent) ends it. A gate restart ends it.
 Re-entry after any end needs a new request and a new Face ID AUTHORIZE.
@@ -47,6 +52,8 @@ E-stop; the hardwired ISO 13850 emergency stop stays within reach.
 from __future__ import annotations
 
 import base64
+import hashlib
+import math
 import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Mapping
@@ -63,7 +70,7 @@ from .autonomy_runner import (
     refresh_autonomy_lease_heartbeat,
     revoke_autonomy_lease,
 )
-from .bounded_bridge import canonical_json_bytes
+from .bounded_bridge import canonical_json_bytes, sha256_canonical
 from .hitl import (
     CODE_ESTOP_ATTESTATION_REQUIRED,
     CODE_NO_PENDING,
@@ -95,6 +102,15 @@ CODE_OUTSIDE_LEASE = "FULL_AUTO_OUTSIDE_LEASE"
 CODE_HEARTBEAT_INVALID = "FULL_AUTO_HEARTBEAT_INVALID"
 CODE_BAD_REQUEST = "FULL_AUTO_BAD_REQUEST"
 CODE_WRONG_APPROVER = "FULL_AUTO_WRONG_APPROVER"
+CODE_DEVICE_REQUIRED = "FULL_AUTO_DEVICE_REQUIRED"
+CODE_REQUEST_HELD = "FULL_AUTO_REQUEST_HELD_BY_ANOTHER_DEVICE"
+
+#: How close a lease move must be to a step of the frozen skill.
+LEASE_XYZ_TOL_M = 0.001
+LEASE_JOINT_TOL_DEG = 0.5
+LEASE_GRIPPER_TOL_PCT = 1.0
+#: A frozen skill's named gripper steps, as position ranges in percent open.
+GRIPPER_NAMED_RANGES: dict[str, tuple[float, float]] = {"close": (0.0, 10.0), "open": (90.0, 100.0)}
 
 SAFETY_NOTE = (
     "Full auto is a software lease with no safety rating (0 PL/SIL). It is not an E-stop. "
@@ -110,6 +126,155 @@ def heartbeat_signing_bytes(message: Mapping[str, Any]) -> bytes:
 def normalize_skill_hash(raw: Any) -> str:
     s = str(raw or "").strip().lower()
     return s[7:] if s.startswith("sha256:") else s
+
+
+def heartbeat_key_fingerprint(pub_b64: str) -> str:
+    """What the phone card shows for the heartbeat key: the first 16 hex digits of the
+    SHA-256 of the raw Ed25519 public key, in groups of four."""
+    raw = base64.b64decode(pub_b64, validate=True)
+    h = hashlib.sha256(raw).hexdigest()[:16]
+    return " ".join(h[i : i + 4] for i in range(0, 16, 4))
+
+
+def lease_card_problems(view: Mapping[str, Any], *, heartbeat_pub_b64: str, device_id: str) -> list[str]:
+    """The check a phone MUST run before it signs an ``autonomy.lease`` card.
+
+    ``heartbeat_pub_b64`` is the public half of the session key the phone generated for
+    this lease, and ``device_id`` is the id the gate gave the phone at pairing. The card
+    must bind exactly that key and device, or someone else could keep the lease alive.
+    An empty list means the card may be shown for Face ID."""
+    out: list[str] = []
+    if view.get("tool_name") != TOOL_AUTONOMY_LEASE:
+        return [f"not an {TOOL_AUTONOMY_LEASE} card"]
+    try:
+        cmd = view["pending_auth"]["original_command"]
+        args = cmd["parameters"]["tool_args"]
+    except (KeyError, TypeError):
+        return ["the card has no bound tool_args"]
+    if cmd.get("action") not in (None, TOOL_AUTONOMY_LEASE):
+        out.append("the bound action is not autonomy.lease")
+    if args.get("heartbeat_ed25519_pub") != heartbeat_pub_b64:
+        out.append("the heartbeat key on the card is not this phone's key for this lease")
+    if args.get("heartbeat_device_id") != device_id:
+        out.append("the card names another device")
+    return out
+
+
+def _num_or_none(v: Any) -> float | None:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    f = float(v)
+    return f if math.isfinite(f) else None
+
+
+def _xyz(v: Any) -> tuple[float, float, float] | None:
+    if isinstance(v, (list, tuple)) and len(v) == 3:
+        nums = [_num_or_none(x) for x in v]
+        if all(n is not None for n in nums):
+            return (nums[0], nums[1], nums[2])  # type: ignore[return-value]
+    return None
+
+
+def _norm_pose(v: Any) -> str:
+    return str(v).strip().lower().replace("-", "_").replace(" ", "_")
+
+
+def _gripper_range(v: Any) -> tuple[float, float] | None:
+    if isinstance(v, str) and v.strip().lower() in GRIPPER_NAMED_RANGES:
+        return GRIPPER_NAMED_RANGES[v.strip().lower()]
+    n = _num_or_none(v)
+    if n is not None:
+        return (n - LEASE_GRIPPER_TOL_PCT, n + LEASE_GRIPPER_TOL_PCT)
+    return None
+
+
+def skill_motion_steps(doc: Any) -> list[dict[str, Any]]:
+    """The motions a frozen skill YAML allows, one dict per step.
+
+    Read from ``steps`` (each with ``pose``, ``joints_deg``, ``xyz_m`` or ``target_xyz_m``,
+    and/or ``gripper`` / ``gripper_pct``) and from a top-level ``waypoints`` list of
+    ``[x, y, z]``. A step the gate cannot read allows nothing."""
+    out: list[dict[str, Any]] = []
+    if not isinstance(doc, Mapping):
+        return out
+    for raw in doc.get("steps") or []:
+        if not isinstance(raw, Mapping):
+            continue
+        step: dict[str, Any] = {}
+        if raw.get("pose") is not None and str(raw.get("pose")).strip():
+            step["pose"] = _norm_pose(raw["pose"])
+        jd = raw.get("joints_deg")
+        if isinstance(jd, Mapping) and jd and all(_num_or_none(x) is not None for x in jd.values()):
+            step["joints_deg"] = {str(k): float(x) for k, x in jd.items()}
+        xyz = _xyz(raw.get("xyz_m")) or _xyz(raw.get("target_xyz_m"))
+        if xyz is not None:
+            step["xyz_m"] = xyz
+        grip = raw.get("gripper", raw.get("gripper_pct"))
+        rng = _gripper_range(grip) if grip is not None else None
+        if rng is not None:
+            step["gripper"] = rng
+        if step:
+            out.append(step)
+    for wp in doc.get("waypoints") or []:
+        xyz = _xyz(wp)
+        if xyz is not None:
+            out.append({"xyz_m": xyz})
+    return out
+
+
+def lease_motion_problem(steps: list[dict[str, Any]], kind: str, args: Mapping[str, Any]) -> str | None:
+    """None when the requested motion is one step of the frozen skill; otherwise why not.
+
+    ``kind`` is ``bob.move`` or ``gripper.command`` and ``args`` the canonical plan args."""
+    if not steps:
+        return "the frozen skill has no motion steps the gate can check"
+
+    def grip_ok(step: dict[str, Any], pct: float) -> bool:
+        lo, hi = step.get("gripper") or (math.inf, -math.inf)
+        return lo <= pct <= hi
+
+    if kind == "gripper.command":
+        pct = _num_or_none(args.get("position_pct"))
+        if pct is None:
+            return "a gripper command inside a lease needs a position the skill names"
+        if any("gripper" in st and grip_ok(st, pct) for st in steps):
+            return None
+        return f"gripper position {pct:g}% is not a step of the frozen skill"
+
+    targets = [k for k in ("pose", "joints_deg", "xyz_m") if args.get(k) is not None]
+    if len(targets) != 1:
+        return "a lease move must name exactly one target (pose, joints_deg or xyz_m)"
+    t = targets[0]
+    req_grip = _num_or_none(args.get("gripper_pct")) if args.get("gripper_pct") is not None else None
+    if args.get("gripper_pct") is not None and req_grip is None:
+        return "gripper_pct is not a number"
+    for st in steps:
+        if t == "pose":
+            hit = st.get("pose") == _norm_pose(args["pose"])
+        elif t == "joints_deg":
+            want = args["joints_deg"]
+            have = st.get("joints_deg")
+            hit = (
+                isinstance(want, Mapping)
+                and isinstance(have, dict)
+                and set(map(str, want)) == set(have)
+                and all(
+                    (_num_or_none(want[k]) is not None)
+                    and abs(float(want[k]) - have[str(k)]) <= LEASE_JOINT_TOL_DEG
+                    for k in want
+                )
+            )
+        else:
+            want_xyz = _xyz(args["xyz_m"])
+            have_xyz = st.get("xyz_m")
+            hit = (
+                want_xyz is not None
+                and have_xyz is not None
+                and all(abs(a - b) <= LEASE_XYZ_TOL_M for a, b in zip(want_xyz, have_xyz))
+            )
+        if hit and (req_grip is None or grip_ok(st, req_grip)):
+            return None
+    return f"this {t} is not a step of the frozen skill; a lease runs only the skill's own steps"
 
 
 @dataclass
@@ -235,11 +400,37 @@ class FullAutoController:
             "evidence_audit_hashes": hitl.evidence_audit_hashes(),
         }
 
-    def request(self, payload: Mapping[str, Any], *, proposer_id: str) -> Any:
-        """Hold the ``autonomy.lease`` card for the approver. Raises :class:`HitlDenied`."""
+    def request(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        proposer_id: str,
+        device_id: str,
+        device_principal_id: str | None = None,
+    ) -> Any:
+        """Hold the ``autonomy.lease`` card for the approver. Raises :class:`HitlDenied`.
+
+        ``device_id`` comes from the paired phone's device bearer (the route refuses a caller
+        without one), never from the body, so the heartbeat key the card binds belongs to the
+        device that asked. A pending request from another device is not replaced."""
         if _rh is None:
             raise HitlDenied(CODE_UNAVAILABLE, "rcan>=3.11 (rcan.hitl) is not installed")
+        device_id = str(device_id or "").strip()[:96]
+        if not device_id:
+            raise HitlDenied(CODE_DEVICE_REQUIRED, "full auto is requested by a paired phone (device bearer with the authorize scope)")
         with self._lock:
+            held = self._request
+            cur = self.runtime.hitl.current_pending()
+            if (
+                held is not None
+                and held.device_id != device_id
+                and cur is not None
+                and cur.tool_name == TOOL_AUTONOMY_LEASE
+            ):
+                raise HitlDenied(
+                    CODE_REQUEST_HELD,
+                    "another device's full-auto request is waiting for its Face ID; it is not replaced",
+                )
             blockers = self.offer_blockers()
             if blockers:
                 raise HitlDenied(CODE_NOT_EARNED, "full auto is not offered: " + "; ".join(blockers))
@@ -272,10 +463,10 @@ class FullAutoController:
             pinned = {a.principal_id for a in self.runtime.hitl.approvers()}
             if principal not in pinned:
                 raise HitlDenied(CODE_WRONG_APPROVER, "approver_principal_id must name an approver pinned in ROBOT.md")
-            device_id = str(payload.get("device_id") or "").strip()[:96]
-            if not device_id:
-                raise HitlDenied(CODE_BAD_REQUEST, "device_id (the phone sending the heartbeat) is required")
+            if device_principal_id and principal != device_principal_id:
+                raise HitlDenied(CODE_WRONG_APPROVER, "this phone was paired for another approver")
             req = _LeaseRequest(minutes, skills, hb_pub, principal, device_id)
+            fp = heartbeat_key_fingerprint(hb_pub)
             tool_args = self._tool_args(req)
             names = {normalize_skill_hash(s["sha256"]): s["name"] for s in self.frozen_skills()}
             item = self.runtime.hitl._issue(
@@ -287,9 +478,12 @@ class FullAutoController:
                 display={
                     "summary": (
                         f"Turn on FULL AUTO for {minutes} min: frozen skills only "
-                        f"({', '.join(names[h] for h in skills)}), inside the signed bounds, "
-                        "while this phone stays in reach. HOLD ends it."
+                        f"({', '.join(names[h] for h in skills)}), only their own steps, inside the "
+                        f"signed bounds, while this phone stays in reach (heartbeat key {fp}). "
+                        "HOLD ends it."
                     ),
+                    "heartbeat_key_fingerprint": fp,
+                    "heartbeat_device_id": device_id,
                     "skills": [{"name": names[h], "sha256": h} for h in skills],
                     "lease_minutes": minutes,
                     "heartbeat_timeout_s": int(DEFAULT_HEARTBEAT_TIMEOUT_S),
@@ -532,9 +726,34 @@ class FullAutoController:
             return {**self.status(), "ended": True, "audit_hash": rec["hash"]}
 
     # --- moves inside the lease ------------------------------------------
-    def lease_ticket(self, skill_hash: Any, *, action: str) -> LeaseTicket | None:
+    def _skill_steps(self, h: str) -> list[dict[str, Any]] | None:
+        """The motion steps of the frozen skill whose hash is ``h``, read now from disk, or None
+        when no file on disk has that hash."""
+        import yaml
+
+        sdir = self.runtime.root / "skills"
+        for p in sorted(sdir.glob("*.yaml")) if sdir.is_dir() else []:
+            try:
+                raw = p.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            if normalize_skill_hash(sha256_canonical({"file": p.name, "content": raw})) != h:
+                continue
+            try:
+                return skill_motion_steps(yaml.safe_load(raw))
+            except yaml.YAMLError:
+                return []
+        return None
+
+    def lease_ticket(
+        self, skill_hash: Any, *, action: str, motion: tuple[str, Mapping[str, Any]] | None = None
+    ) -> LeaseTicket | None:
         """None when full auto is off (the caller then needs a per-move AUTHORIZE). Raises
-        :class:`HitlDenied` for a move outside the lease."""
+        :class:`HitlDenied` for a move outside the lease.
+
+        ``motion`` is ``(plan_kind, canonical args)`` of the requested move. The lease checks
+        the motion itself, not only the label: it must be one step of the leased frozen skill
+        as the file on disk says now. Without ``motion`` nothing runs under the lease."""
         with self._lock:
             self.tick()
             sess = self.session
@@ -546,9 +765,14 @@ class FullAutoController:
                 raise HitlDenied(CODE_OUTSIDE_LEASE, f"{action} under full auto must name a frozen skill_hash")
             if h not in sess.skills:
                 raise HitlDenied(CODE_OUTSIDE_LEASE, "this skill is not in the full-auto lease; the lease never widens")
-            on_disk = {normalize_skill_hash(s["sha256"]) for s in self.frozen_skills()}
-            if h not in on_disk:
+            steps = self._skill_steps(h)
+            if steps is None:
                 raise HitlDenied(CODE_OUTSIDE_LEASE, "the frozen skill file changed or is gone")
+            if motion is None:
+                raise HitlDenied(CODE_OUTSIDE_LEASE, f"{action} gave the lease no motion to check")
+            problem = lease_motion_problem(steps, motion[0], motion[1])
+            if problem is not None:
+                raise HitlDenied(CODE_OUTSIDE_LEASE, problem)
             return LeaseTicket(session=sess, skill_hash=h)
 
     def dispatch(self, ticket: LeaseTicket, cmd: dict[str, Any]) -> Any:

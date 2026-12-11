@@ -50,6 +50,7 @@ from .autonomy_runner import LocalAutonomyRunner
 from .device_auth import (
     DEVICE_BEARERS_REL,
     PAIRING_COMPLETE_ROUTE,
+    SCOPE_AUTHORIZE,
     STOP_ROUTES,
     DeviceBearerStore,
     HoldRateLimiter,
@@ -2815,6 +2816,72 @@ class RobotGateRuntime:
                 evidence=evidence,
             )
 
+    def _trust_promote_rehearsal(
+        self,
+        *,
+        rid: str,
+        op: str,
+        cur_rec: Any,
+        next_lvl: int,
+        estop_ok: bool,
+        latch_status: str,
+        resolved_skill_hash: str | None,
+        resolved_skill_name: str | None,
+        servo_preflight: dict[str, Any] | None,
+        ignored_overrides: bool,
+        audit_path: Path,
+    ) -> tuple[bool, int, dict[str, Any]]:
+        """Dry verdict for a sim_only promotion without an AUTHORIZE (caller holds the lock).
+
+        Reports whether the gate-recorded evidence would allow the step. The persisted tier does
+        not change. Armed motors are disarmed, as before, so a rehearsal never runs next to them.
+        """
+        pol = TRUST_POLICIES[cur_rec.level]
+        evidence_ok = cur_rec.clean_runs_at_level >= pol.runs_needed_to_graduate
+        disarmed = False
+        if self.mode == "armed":
+            self.mode = "sim"
+            disarmed = True
+        would = TrustLevel(next_lvl).name
+        details = {
+            "robot_id": rid,
+            "from": cur_rec.level.name,
+            "would_promote_to": would,
+            "tier_changed": False,
+            "operator": op,
+            "sim_only": True,
+            "bench_rehearsal_mode": True,
+            "evidence_ok": evidence_ok,
+            "clean_runs_at_level": cur_rec.clean_runs_at_level,
+            "runs_needed": pol.runs_needed_to_graduate,
+            "overrides_ignored": ignored_overrides,
+            "latch_status": latch_status,
+            "frozen_skill_hash": resolved_skill_hash,
+            "frozen_skill_name": resolved_skill_name,
+            "estop_basis": "operator_boolean_sim_only",
+            "hardware_estop_verified": bool(estop_ok),
+            "hitl_authorized": False,
+            "disarmed_unapproved_promotion": disarmed,
+        }
+        rec = append_audit_record(audit_path, event="trust.promote.rehearsal", decision="ALLOW", details=details)
+        return True, 200, {
+            "ok": True,
+            "decision": "ALLOW",
+            "allowed": True,
+            **details,
+            "principal": None,
+            "authority": None,
+            "armed": False,
+            "servo_preflight": servo_preflight,
+            "message": (
+                f"Rehearsal only: {rid} stays at {cur_rec.level.name}. A real promotion to {would} "
+                "needs a signed RCAN AUTHORIZE (POST /v1/trust/request-promotion)."
+            ),
+            "audit_hash": rec["hash"],
+            "trust": self.trust_ladder.snapshot(),
+            "is_hardware_estop": False,
+        }
+
     def trust_promote(
         self,
         *,
@@ -2837,7 +2904,8 @@ class RobotGateRuntime:
         A live promotion needs a signed RCAN AUTHORIZE for the pending `trust.promote` item
         (`POST /v1/trust/request-promotion`); the E-stop booleans and the bench override are then
         ignored and the bound E-stop attestation stands in for them. Without an AUTHORIZE only a
-        `sim_only` bench rehearsal is accepted, and it disarms the motors if they were armed.
+        `sim_only` bench rehearsal is accepted: it returns a dry verdict, never changes the
+        persisted tier, ignores the bench override and sign-off, and disarms armed motors.
         """
         with self._lock:
             rid = robot_id or self._active_robot_id()
@@ -3071,11 +3139,27 @@ class RobotGateRuntime:
                     "Without one only a sim_only bench rehearsal is accepted.",
                     code=CODE_REQUIRED,
                 )
-            if approval is not None:
-                try:
-                    self.hitl.spend(approval)
-                except HitlDenied as exc:
-                    return _deny(403, f"{exc.code}: {exc.reason}", code=exc.code, recorded=True)
+            if approval is None:
+                # sim_only bench rehearsal without an AUTHORIZE: a dry verdict only. It never
+                # changes the persisted Trust Ladder (live caps, arm cards and full-auto offers
+                # read that ladder), and the bench override / sign-off booleans count for nothing.
+                return self._trust_promote_rehearsal(
+                    rid=rid,
+                    op=op,
+                    cur_rec=cur_rec,
+                    next_lvl=next_lvl,
+                    estop_ok=estop_ok,
+                    latch_status=latch_status,
+                    resolved_skill_hash=resolved_skill_hash,
+                    resolved_skill_name=resolved_skill_name,
+                    servo_preflight=servo_preflight,
+                    ignored_overrides=bool(operator_override_for_bench_test or operator_signoff),
+                    audit_path=audit_path,
+                )
+            try:
+                self.hitl.spend(approval)
+            except HitlDenied as exc:
+                return _deny(403, f"{exc.code}: {exc.reason}", code=exc.code, recorded=True)
 
             ok, res = self.trust_ladder.promote(rid, operator=op, force_demo=allow_override)
             if not ok:
@@ -3098,11 +3182,7 @@ class RobotGateRuntime:
                 self.active_frozen_skill_hash = resolved_skill_hash
                 self.active_frozen_skill_name = resolved_skill_name
 
-            # An unapproved (sim_only) promotion must never raise the tier of armed motors.
-            disarmed_unapproved = False
-            if approval is None and self.mode == "armed":
-                self.mode = "sim"
-                disarmed_unapproved = True
+            disarmed_unapproved = False  # only a sim_only rehearsal disarms, and it returned above
 
             armed_now = False
             arm_error: str | None = None
@@ -4709,23 +4789,25 @@ class RobotGateRuntime:
         # Human second factor: a signed RCAN AUTHORIZE bound to exactly this move. The old
         # `confirm_hardware_estop` boolean is ignored; the bound E-stop attestation replaces it.
         try:
-            move_bytes = canonical_bytes(
-                canonical_bob_move(
-                    pose=pose,
-                    joints_deg=joints_deg,
-                    xyz_m=xyz_m,
-                    gripper_pct=gripper_pct,
-                    speed_pct=speed_pct,
-                    force_n=force_n,
-                    skill_hash=skill_hash,
-                    port=port,
-                )
+            move_plan = canonical_bob_move(
+                pose=pose,
+                joints_deg=joints_deg,
+                xyz_m=xyz_m,
+                gripper_pct=gripper_pct,
+                speed_pct=speed_pct,
+                force_n=force_n,
+                skill_hash=skill_hash,
+                port=port,
             )
+            move_bytes = canonical_bytes(move_plan)
             approval = None
             lease_ticket = None
             if authorization is None or authorization == {}:
-                # Full auto: inside an active lease a frozen-skill move needs no per-move signature.
-                lease_ticket = self.full_auto.lease_ticket(skill_hash, action="plan.execute")
+                # Full auto: inside an active lease a move that is one step of the leased frozen
+                # skill needs no per-move signature. The lease checks the motion, not the label.
+                lease_ticket = self.full_auto.lease_ticket(
+                    skill_hash, action="plan.execute", motion=(PLAN_KIND_BOB_MOVE, move_plan["args"])
+                )
             if lease_ticket is None:
                 approval = self.hitl.check_plan(authorization, plan_kind=PLAN_KIND_BOB_MOVE, plan_bytes=move_bytes)
         except (HitlDenied, ValueError) as exc:
@@ -5346,20 +5428,21 @@ class RobotGateRuntime:
         # Case B: human second factor. A signed RCAN AUTHORIZE bound to exactly this command;
         # `confirm_hardware_estop` is ignored (the bound E-stop attestation replaces it).
         try:
-            grip_bytes = canonical_bytes(
-                canonical_gripper_command(
-                    action=action,
-                    position_pct=position_pct,
-                    force_n=force_n,
-                    material=material,
-                    mass_kg=mass_kg,
-                    port=port,
-                )
+            grip_plan = canonical_gripper_command(
+                action=action,
+                position_pct=position_pct,
+                force_n=force_n,
+                material=material,
+                mass_kg=mass_kg,
+                port=port,
             )
+            grip_bytes = canonical_bytes(grip_plan)
             approval = None
             lease_ticket = None
             if authorization is None or authorization == {}:
-                lease_ticket = self.full_auto.lease_ticket(skill_hash, action="plan.execute")
+                lease_ticket = self.full_auto.lease_ticket(
+                    skill_hash, action="plan.execute", motion=(PLAN_KIND_GRIPPER, grip_plan["args"])
+                )
             if lease_ticket is None:
                 approval = self.hitl.check_plan(authorization, plan_kind=PLAN_KIND_GRIPPER, plan_bytes=grip_bytes)
         except (HitlDenied, ValueError) as exc:
@@ -6281,6 +6364,7 @@ def create_app(
     from fastapi import Body, FastAPI, HTTPException, Request
     from fastapi.middleware.cors import CORSMiddleware
     from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+    from starlette.concurrency import run_in_threadpool
 
     from .compliance_pack import generate_compliance_pack, verify_compliance_pack
     from .telemetry import ActuatorReading, HardwareSnapshot, evaluate_hardware_drift
@@ -6426,6 +6510,7 @@ def create_app(
             _scheme, _, presented = auth_header.partition(" ")
             presented = presented.strip() if _scheme.lower() == "bearer" else ""
             device = runtime.device_bearers.verify(presented) if presented.startswith("rgd_") else None
+            request.state.device = None
             bearer_checked = False
 
             if path in STOP_ROUTES or path == PAIRING_COMPLETE_ROUTE:
@@ -6458,6 +6543,7 @@ def create_app(
                         ),
                         headers={"WWW-Authenticate": "Bearer"} if device is None else None,
                     )
+                request.state.device = device
                 bearer_checked = True
 
             if not bearer_checked and path.startswith("/v1/") and (configured or non_loopback):
@@ -6493,7 +6579,9 @@ def create_app(
                         headers={"WWW-Authenticate": "Bearer"},
                     )
 
-            csrf_err = _validate_loopback_csrf(
+            # Stops skip the CSRF guard too: the worst a forged stop can do is stop the robot,
+            # so a cross-origin, sendBeacon or text/plain HOLD is honoured, never refused.
+            csrf_err = None if path in STOP_ROUTES else _validate_loopback_csrf(
                 method=method,
                 headers=request.headers,
                 require_loopback_origin=(not non_loopback) or (not configured),
@@ -6730,10 +6818,21 @@ def create_app(
         out = run(reason)
         return {**out, "rate_limited": False}
 
+    async def _lenient_stop_reason(request: Request, default: str) -> str:
+        """Read a stop's optional reason without ever failing: any body (none, not JSON, not an
+        object, any Content-Type) still stops the robot, with the default reason."""
+        try:
+            raw = await request.body()
+            data = json.loads(raw) if raw else None
+        except Exception:
+            data = None
+        reason = data.get("reason") if isinstance(data, dict) else None
+        return str(reason)[:500] if reason else default
+
     @app.post("/v1/hold")
-    def post_hold(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-        reason = str(payload.get("reason") or "operator_software_hold")
-        return _rate_limited_stop(request, "hold", reason, runtime.engage_hold)
+    async def post_hold(request: Request) -> dict[str, Any]:
+        reason = await _lenient_stop_reason(request, "operator_software_hold")
+        return await run_in_threadpool(_rate_limited_stop, request, "hold", reason, runtime.engage_hold)
 
     @app.post("/v1/release")
     def post_release(
@@ -7043,11 +7142,33 @@ def create_app(
 
     @app.post("/v1/autonomy/full-auto/request")
     def post_full_auto_request(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
-        """Hold the full-auto unlock card (`autonomy.lease`) for the named approver's Face ID."""
+        """Hold the full-auto unlock card (`autonomy.lease`) for the named approver's Face ID.
+
+        Only a paired phone may ask: a device bearer with the authorize scope. The heartbeat
+        device id is that bearer's device id; a `device_id` in the body is ignored."""
+        device = getattr(request.state, "device", None)
+        if device is None or SCOPE_AUTHORIZE not in device.scopes:
+            reason = (
+                "full auto is requested from a paired phone: send its device bearer "
+                "(Authorization: Bearer rgd_...) with the authorize scope"
+            )
+            append_audit_record(
+                workspace_root / config.audit_path,
+                event="autonomy.full_auto.request",
+                decision="DENY",
+                details={"code": "FULL_AUTO_DEVICE_REQUIRED", "device_id": device.device_id if device else None},
+            )
+            return JSONResponse(status_code=403, content=deny_body("FULL_AUTO_DEVICE_REQUIRED", reason))
         try:
-            item = runtime.full_auto.request(payload, proposer_id=_proposer_id(request, payload))
+            item = runtime.full_auto.request(
+                payload,
+                proposer_id=_proposer_id(request, payload),
+                device_id=device.device_id,
+                device_principal_id=device.principal_id,
+            )
         except HitlDenied as exc:
-            return JSONResponse(status_code=412, content=deny_body(exc.code, exc.reason))
+            status = 409 if exc.code == "FULL_AUTO_REQUEST_HELD_BY_ANOTHER_DEVICE" else 412
+            return JSONResponse(status_code=status, content=deny_body(exc.code, exc.reason))
         return JSONResponse(status_code=200, content={"decision": "PENDING", **item.public_view()})
 
     @app.post("/v1/autonomy/full-auto/activate")
@@ -7393,9 +7514,9 @@ def create_app(
         return {"armed": False, "mode": runtime.mode}
 
     @app.post("/v1/estop")
-    def post_estop(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-        reason = str(payload.get("reason", "operator_estop"))
-        return _rate_limited_stop(request, "estop", reason, runtime.latch_estop)
+    async def post_estop(request: Request) -> dict[str, Any]:
+        reason = await _lenient_stop_reason(request, "operator_estop")
+        return await run_in_threadpool(_rate_limited_stop, request, "estop", reason, runtime.latch_estop)
 
     @app.post("/v1/estop/clear")
     def post_clear_estop(

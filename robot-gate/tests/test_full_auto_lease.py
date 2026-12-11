@@ -23,7 +23,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from hitl_support import record_gate_run  # noqa: E402
 from robot_gate.autonomy_runner import AUTONOMY_LEASE_REL, FULL_AUTO_AUTH_FACTOR  # noqa: E402
-from robot_gate.full_auto import heartbeat_signing_bytes  # noqa: E402
+from robot_gate.full_auto import heartbeat_signing_bytes, lease_card_problems  # noqa: E402
 from robot_gate.server import create_app  # noqa: E402
 from robot_gate.trust import TrustLevel  # noqa: E402
 from test_hitl_authorize import _go_live, make_cell  # noqa: E402
@@ -90,6 +90,11 @@ def _to_l2_armed(cell: SimpleNamespace) -> None:
 
 @pytest.fixture()
 def fa(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    return make_fa(tmp_path, monkeypatch)
+
+
+def make_fa(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """An L2 armed, attested cell with two frozen skills and a paired phone (no lease yet)."""
     skills = tmp_path / "skills"
     skills.mkdir()
     (skills / "pick_red_block.yaml").write_text(SKILL_YAML, encoding="utf-8")
@@ -98,23 +103,24 @@ def fa(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     clock = [time.time()]
     cell.runtime.autonomy_runner._clock = lambda: clock[0]
     cell.clock = clock
-    cell.hb = PhoneHeartbeat()
+    dev, cell.phone_bearer = cell.runtime.device_bearers.issue(label="test phone", kind="phone")
+    cell.hb = PhoneHeartbeat(device_id=dev.device_id)
     _to_l2_armed(cell)
     cell.pick = _skill_hash(cell, "pick_red_block")
     cell.wave = _skill_hash(cell, "wave")
     return cell
 
 
-def _request(cell: SimpleNamespace, **extra: Any) -> Any:
+def _request(cell: SimpleNamespace, *, bearer: str | None = None, **extra: Any) -> Any:
     body = {
         "lease_minutes": 60,
         "frozen_skill_hashes": [cell.pick],
         "heartbeat_ed25519_pub": cell.hb.pub_b64,
         "approver_principal_id": cell.phone.principal_id,
-        "device_id": cell.hb.device_id,
         **extra,
     }
-    return cell.client.post("/v1/autonomy/full-auto/request", json=body)
+    headers = {"Authorization": f"Bearer {bearer or cell.phone_bearer}"}
+    return cell.client.post("/v1/autonomy/full-auto/request", json=body, headers=headers)
 
 
 def _unlock(cell: SimpleNamespace) -> dict[str, Any]:
@@ -123,6 +129,8 @@ def _unlock(cell: SimpleNamespace) -> dict[str, Any]:
     view = r.json()
     assert view["tool_name"] == "autonomy.lease"
     assert view["pending_auth"]["original_command"]["scope"] == "admin"
+    # The phone checks the card binds its own heartbeat key and device before Face ID.
+    assert lease_card_problems(view, heartbeat_pub_b64=cell.hb.pub_b64, device_id=cell.hb.device_id) == []
     act = cell.client.post("/v1/autonomy/full-auto/activate", json={"authorization": cell.phone.sign(view)})
     assert act.status_code == 200, act.json()
     assert act.json()["full_auto_on"] is True
@@ -151,14 +159,12 @@ def test_offered_only_when_the_ladder_has_earned_it(tmp_path: Path, monkeypatch:
     st = cell.client.get("/v1/autonomy/full-auto").json()
     assert st["full_auto_on"] is False and st["offered"] is False
     assert any("L0_OBSERVE" in b for b in st["offer_blockers"])
+    _dev, bearer = cell.runtime.device_bearers.issue(label="test phone", kind="phone")
     hb = PhoneHeartbeat()
     r = cell.client.post(
         "/v1/autonomy/full-auto/request",
-        json={
-            "heartbeat_ed25519_pub": hb.pub_b64,
-            "approver_principal_id": cell.phone.principal_id,
-            "device_id": hb.device_id,
-        },
+        json={"heartbeat_ed25519_pub": hb.pub_b64, "approver_principal_id": cell.phone.principal_id},
+        headers={"Authorization": f"Bearer {bearer}"},
     )
     assert r.status_code == 412 and r.json()["code"] == "FULL_AUTO_NOT_EARNED"
     assert cell.client.get("/v1/pending").json()["pending"] is None

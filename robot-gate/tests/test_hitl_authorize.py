@@ -519,13 +519,38 @@ def test_promote_and_arm_in_one_card(cell: SimpleNamespace) -> None:
 
 def test_sim_only_promotion_without_authorize_disarms(cell: SimpleNamespace) -> None:
     _go_live(cell)
+    before = cell.runtime.trust_ladder.get("so_arm101").level
     for _ in range(3):  # three gate-recorded execute receipts at L1
         assert cell.cockpit.live_move({"pose": "ready"}).json()["decision"] == "ALLOW"
     r = cell.client.post("/v1/trust/promote", json={"sim_only": True, "hardware_estop_verified": True})
     assert r.status_code == 200
     assert r.json()["hitl_authorized"] is False
     assert r.json()["disarmed_unapproved_promotion"] is True
+    assert r.json()["tier_changed"] is False and r.json()["evidence_ok"] is True
     assert cell.runtime.mode == "sim"
+    assert cell.runtime.trust_ladder.get("so_arm101").level == before
+
+
+def test_no_unauthorized_post_sequence_raises_the_tier(cell: SimpleNamespace) -> None:
+    """Only a signed AUTHORIZE changes the persisted Trust Ladder; the booleans never do."""
+    c = cell.client
+    start = cell.runtime.trust_ladder.get("so_arm101").level
+    bodies = [
+        {"sim_only": True, "confirm_hardware_estop": True, "operator_override_for_bench_test": True},
+        {"sim_only": True, "hardware_estop_verified": True, "operator_signoff": True},
+        {"confirm_hardware_estop": True, "operator_override_for_bench_test": True},
+        {"hardware_estop_verified": True, "operator_signoff": True, "target_level": 1},
+        {"sim_only": True, "confirm_hardware_estop": True, "target_level": 3},
+        {"force_demo": True, "sim_only": True, "confirm_hardware_estop": True},
+    ]
+    for _ in range(3):
+        for body in bodies:
+            r = c.post("/v1/trust/promote", json=body)
+            assert r.status_code != 200 or r.json()["tier_changed"] is False, r.json()
+            assert cell.runtime.trust_ladder.get("so_arm101").level == start
+    r = c.post("/v1/trust/promote", json=bodies[0])
+    assert r.status_code == 200 and r.json()["overrides_ignored"] is True
+    assert "to" not in r.json() and r.json()["would_promote_to"] == "L1_ATOMIC_ASSIST"
 
 
 def test_simulation_needs_no_authorize(cell: SimpleNamespace) -> None:

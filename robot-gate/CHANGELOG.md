@@ -14,7 +14,10 @@
   the audit chain first and rebuilt from it on start. The servo bus write methods refuse unless an
   accepted approval is being dispatched. `confirm_hardware_estop`, `hardware_estop_verified` and the
   bench override booleans no longer grant live motion, arming or a live promotion; a promotion
-  without an AUTHORIZE is accepted only as a `sim_only` rehearsal and disarms armed motors.
+  without an AUTHORIZE is accepted only as a `sim_only` rehearsal, which is a dry verdict that never
+  changes the persisted tier and disarms armed motors. The bus guard also refuses a write while a
+  HOLD is latched or the motors are not armed, checking and writing under the runtime lock, so a
+  HOLD that lands during the servo preflight stops the write and uses up the approval.
   Simulation is unchanged, and `/v1/hold` and `/v1/estop` need no approval. Every refusal body
   carries `decision`, `allowed` and `code`. Needs `rcan>=3.11` (`rcan.hitl`). See
   [docs/HITL_APPROVALS.md](../docs/HITL_APPROVALS.md). 0 PL/SIL; never replaces the hardwired
@@ -25,8 +28,9 @@
   signed AUTHORIZE (tool `autonomy.lease`, scope `admin`, at most 30 s old, single use) for a lease
   card the gate offers only once the Trust Ladder has earned it (L2 with 5 clean runs, frozen skills
   on disk, armed, current E-stop attestation, no hold). Inside the lease, live `bob.move` and gripper
-  commands with a leased `skill_hash` run without a per-move signature but within every signed bound;
-  anything else is refused. The phone is the dead-man: a signed `PENDANT_HEARTBEAT` (robot-md-pendant
+  commands with a leased `skill_hash` run without a per-move signature only when the motion is one
+  step of that frozen skill, and within every signed bound; anything else is refused. Only a paired
+  phone's device bearer may request the lease, and the card shows the heartbeat key fingerprint. The phone is the dead-man: a signed `PENDANT_HEARTBEAT` (robot-md-pendant
   shape plus `lease_id` and `seq`, proposed to RRF) at least every 30 s, made with a per-lease session
   key bound into the unlock. A missed heartbeat ends it with HOLD_WATCHDOG and L0; any HOLD, fault,
   expiry or restart ends it, and re-entry needs a new AUTHORIZE. `GET /v1/autonomy/full-auto` gives
@@ -38,8 +42,8 @@
   completes it and gets its own scoped bearer (phone, glasses, watch and agent scopes; stored as
   SHA-256; revocable). Approver enrollment pins the phone's key in `safety.hitl_approvers` only after
   a person compares the fingerprint at the console, then re-signs ROBOT.md and drops to L0.
-  `/v1/hold` and `/v1/estop` need no bearer, are rate-limited per source, and the first stop is always
-  honoured. `serve` refuses to start while a key file is group- or world-readable. The live bridge and
+  `/v1/hold` and `/v1/estop` need no bearer, skip the CSRF check, accept any body, are rate-limited
+  per source, and the first stop is always honoured. `serve` refuses to start while a key file is group- or world-readable. The live bridge and
   `execute_verified_motion` forward an `authorization` field unchanged. The safety hook also guards
   the cell signing key, approver key files, the TLS key, the bearer store and the clear token. See
   [docs/GATE_HOST_HARDENING.md](../docs/GATE_HOST_HARDENING.md) and

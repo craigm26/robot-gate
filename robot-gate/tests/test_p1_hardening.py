@@ -143,7 +143,7 @@ def test_server_drops_null_cors_and_enforces_loopback_csrf_guard(
 
     # 1b. Cross-site Sec-Fetch-Site -> HTTP 403
     r_cross = client.post(
-        "/v1/hold",
+        "/v1/disarm",
         json={"reason": "csrf_cross_site"},
         headers={"Sec-Fetch-Site": "cross-site"},
     )
@@ -153,7 +153,7 @@ def test_server_drops_null_cors_and_enforces_loopback_csrf_guard(
     # 1c. Origin: null and external Origin on mutating POST -> HTTP 403
     for bad_origin in ("null", "https://evil.example.com", "http://192.168.1.25:8785", "http://localhost"):
         r_bad = client.post(
-            "/v1/hold",
+            "/v1/disarm",
             json={"reason": "csrf_bad_origin"},
             headers={"Origin": bad_origin},
         )
@@ -162,7 +162,7 @@ def test_server_drops_null_cors_and_enforces_loopback_csrf_guard(
 
     # 1d. Browser Origin without application/json (text/plain, form-urlencoded, missing CT) -> HTTP 403
     r_txt = client.post(
-        "/v1/hold",
+        "/v1/disarm",
         content='{"reason":"csrf_text_plain"}',
         headers={"Origin": "http://127.0.0.1:8785", "Content-Type": "text/plain"},
     )
@@ -170,7 +170,7 @@ def test_server_drops_null_cors_and_enforces_loopback_csrf_guard(
     assert "CSRF_BLOCKED" in r_txt.json()["detail"]
 
     r_form = client.post(
-        "/v1/hold",
+        "/v1/disarm",
         content="reason=csrf_form",
         headers={"Origin": "http://localhost:8785", "Content-Type": "application/x-www-form-urlencoded"},
     )
@@ -186,11 +186,19 @@ def test_server_drops_null_cors_and_enforces_loopback_csrf_guard(
 
     # Simple non-JSON Content-Type rejected even if Origin is omitted
     r_simple_no_origin = client.post(
-        "/v1/hold",
+        "/v1/disarm",
         content='{"reason":"simple_ct"}',
         headers={"Content-Type": "text/plain"},
     )
     assert r_simple_no_origin.status_code == 403
+
+    # Stops are exempt from the CSRF guard: a forged stop can only stop the robot.
+    r_stop = client.post(
+        "/v1/hold",
+        content='{"reason":"cross_site_stop"}',
+        headers={"Origin": "https://evil.example.com", "Content-Type": "text/plain"},
+    )
+    assert r_stop.status_code == 200 and r_stop.json()["hold_latched"] is True
 
     # 1e. Legitimate browser same-origin loopback JSON POST -> HTTP 200
     r_ok_browser = client.post(

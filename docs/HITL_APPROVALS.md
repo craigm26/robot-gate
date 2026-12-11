@@ -95,7 +95,11 @@ never reached; a positive control with a valid AUTHORIZE checks that it is.
 The old booleans (`confirm_hardware_estop`, `hardware_estop_verified`,
 `operator_override_for_bench_test`, `operator_signoff`) never grant live motion,
 arming or a live promotion. A promotion without an AUTHORIZE is accepted only as a
-`sim_only` bench rehearsal, and it disarms the motors if they were armed.
+`sim_only` bench rehearsal. The rehearsal is a dry verdict: it reports `would_promote_to`,
+`evidence_ok` and `tier_changed: false`, never changes the persisted Trust Ladder (which live
+caps, arm cards and full-auto offers read), ignores the bench override and sign-off
+(`overrides_ignored`), and disarms the motors if they were armed. Only a signed AUTHORIZE
+raises a tier.
 
 ## Routes
 
@@ -112,7 +116,7 @@ arming or a live promotion. A promotion without an AUTHORIZE is accepted only as
 | `POST /v1/trust/promote` | `{authorization}` for the pending promotion. With `arm: true` in the pending item it also arms. |
 | `POST /v1/arm` | `{authorization}` for the pending arm-only item. |
 | `GET /v1/autonomy/full-auto` | Full-auto state for the phone, glasses and Watch: `full_auto_on`, `time_left_s`, `heartbeat_age_s`, `heartbeat_timeout_s`, `display_line`, `offered` and `offer_blockers`, `last_end`, and the HOLD route. |
-| `POST /v1/autonomy/full-auto/request` | `{lease_minutes?, frozen_skill_hashes?, heartbeat_ed25519_pub, approver_principal_id, device_id}`. Holds the `autonomy.lease` card. Refused with `FULL_AUTO_NOT_EARNED` unless the ladder has earned L3. |
+| `POST /v1/autonomy/full-auto/request` | `{lease_minutes?, frozen_skill_hashes?, heartbeat_ed25519_pub, approver_principal_id}`, sent with a paired phone's device bearer (authorize scope); anything else is refused with `FULL_AUTO_DEVICE_REQUIRED`. The heartbeat device id is the bearer's device id; a `device_id` in the body is ignored. A request waiting from another device is not replaced (409 `FULL_AUTO_REQUEST_HELD_BY_ANOTHER_DEVICE`). Holds the `autonomy.lease` card. Refused with `FULL_AUTO_NOT_EARNED` unless the ladder has earned L3. |
 | `POST /v1/autonomy/full-auto/activate` | `{authorization}`: the fresh AUTHORIZE for that card. Promotes L2 to L3 and issues the lease. |
 | `POST /v1/autonomy/full-auto/heartbeat` | `{heartbeat}`: the phone's signed dead-man heartbeat. |
 | `POST /v1/autonomy/full-auto/end` | Turns full auto off and returns the cell to L2. Needs no approval. |
@@ -216,8 +220,13 @@ each AUTHORIZE names one pending item.
 
 **Inside the lease.** `POST /v1/bob/move` and `/v1/gripper/command` with `live_hardware: true`
 and no `authorization` are allowed only while the lease is active, only with a `skill_hash`
-in the lease's frozen set (and still on disk), and only after every other check (envelope,
-receipt latch, servo health) has passed. The autonomy runner's live steps go through the same
+in the lease's frozen set (and still on disk), only when the motion itself is one step of that
+skill as the file on disk says now, and only after every other check (envelope, receipt latch,
+servo health) has passed. A step is a `pose`, a `joints_deg` target (each joint within 0.5
+degrees), an `xyz_m` / `target_xyz_m` or `waypoints` point (within 1 mm), or a gripper position
+(`close` is 0 to 10 % open, `open` is 90 to 100 %, a number is within 1 %). A move must name
+exactly one target. The skill hash is not enough on its own: a lease never turns an arbitrary
+motion into an approved one. The autonomy runner's live steps go through the same
 path. Anything outside the lease is refused (`FULL_AUTO_OUTSIDE_LEASE`); the lease never
 widens a bound. An envelope refusal at L3 demotes the cell, which ends full auto. Each lease
 move writes a gate-decision `allow` whose principal is the approver and whose authority is
@@ -235,9 +244,18 @@ shape of robot-md-pendant's `PENDANT_HEARTBEAT`:
 ```
 
 `sig` is Ed25519 over the RFC 8785 JCS of every other member, made with a per-lease session
-key the phone generates for this lease. Its public half is bound into the signed unlock, so
-no other device (and no agent) can keep the lease alive, and the Face ID key is not needed
-for every beat. `seq` must increase and `timestamp_ms` must be within 10 s of the gate clock.
+key the phone generates for this lease. Its public half is bound into the signed unlock, and
+the Face ID key is not needed for every beat. Three rules keep any other device or agent from
+keeping the lease alive:
+
+1. The gate accepts the lease request only from a paired phone's device bearer with the
+   authorize scope, and takes the heartbeat device id from that bearer.
+2. A phone MUST NOT sign an `autonomy.lease` card unless `tool_args.heartbeat_ed25519_pub` is
+   the public key it generated for this lease and `tool_args.heartbeat_device_id` is its own
+   device id. `robot_gate.full_auto.lease_card_problems` is the reference check; the tests use
+   it as the client vector.
+3. The card shows the heartbeat key fingerprint (first 16 hex digits of SHA-256 of the raw
+   public key), so the person can compare it with the phone's own. `seq` must increase and `timestamp_ms` must be within 10 s of the gate clock.
 `lease_id` and `seq` are additions to the pendant shape and the session-key binding is new;
 both are proposed to the Robot Registry Foundation alongside robot-md-pendant's signed
 heartbeat (PD-1).

@@ -79,6 +79,7 @@ CODE_UNAVAILABLE = "HITL_UNAVAILABLE"
 CODE_THROTTLED = "HITL_PROPOSALS_THROTTLED"
 CODE_SPENT_JOURNAL = "HITL_SPENT_JOURNAL_FAILED"
 CODE_BUS_GUARD = "HITL_BUS_GUARD"
+CODE_HOLD_DURING_DISPATCH = "SOFTWARE_HOLD_LATCHED"
 CODE_CELL_KEY = "HITL_CELL_KEY_UNAVAILABLE"
 CODE_L3_NOT_OFFERED = "HITL_L3_NOT_OFFERED"
 CODE_DECISION_LOG = "HITL_DECISION_LOG_FAILED"
@@ -1195,10 +1196,29 @@ class HitlGate:
             },
         )
 
+    def stop_problem(self) -> str | None:
+        """Why no write may reach the bus right now (a HOLD/E-stop latch or unarmed motors)."""
+        rt = self.runtime
+        if getattr(rt, "estop_latched", False):
+            return f"Software HOLD latched ({getattr(rt, 'estop_reason', None) or 'hold'})"
+        if getattr(rt, "mode", None) != "armed":
+            return f"motors are not armed (mode={getattr(rt, 'mode', None)!r})"
+        return None
+
+    def _refuse_if_stopped(self, where: str) -> None:
+        problem = self.stop_problem()
+        if problem is not None:
+            self._audit("hitl.dispatch", "DENY", {"where": where, "code": CODE_HOLD_DURING_DISPATCH, "reason": problem})
+            raise HitlDenied(CODE_HOLD_DURING_DISPATCH, f"{problem}; nothing was written to the bus")
+
     @contextlib.contextmanager
     def dispatch(self, approval: Approval) -> Iterator[None]:
-        """Spend ``approval`` and allow servo bus writes on this thread for the block."""
+        """Spend ``approval`` and allow servo bus writes on this thread for the block.
+
+        The approval is spent first, so a HOLD that arrived during the preflight both refuses
+        the write and uses up the approval (it cannot be replayed after the hold is released)."""
         self.spend(approval)
+        self._refuse_if_stopped("dispatch")
         self._tls.ticket = approval.thought_id
         try:
             yield
@@ -1214,6 +1234,7 @@ class HitlGate:
         that record cannot be written the move is refused."""
         if not authority:
             raise HitlDenied(CODE_REQUIRED, "a lease move needs the AUTHORIZE that issued the lease")
+        self._refuse_if_stopped("lease_dispatch")
         try:
             self.record_decision(
                 principal=principal,
@@ -1305,19 +1326,29 @@ class HitlGate:
 
     def _guarded(self, orig: Callable[..., Any], name: str) -> Callable[..., Any]:
         def guarded(*args: Any, **kwargs: Any) -> Any:
-            if not self.dispatch_active():
-                self._audit("hitl.bus_guard", "DENY", {"method": name, "code": CODE_BUS_GUARD})
-                self.record_decision(
-                    principal=GATE_PRINCIPAL_BUS_GUARD,
-                    authority=None,
-                    cmd={"bus_method": name},
-                    decision=_GD_REJECT,
-                    reason=f"{CODE_BUS_GUARD}: no accepted AUTHORIZE is being dispatched",
-                )
-                raise HitlBusGuardError(
-                    f"{CODE_BUS_GUARD}: {name} refused: no accepted AUTHORIZE is being dispatched"
-                )
-            return orig(*args, **kwargs)
+            # The check and the write run under the runtime lock, which latch_estop/engage_hold
+            # also take: a HOLD either lands before the check (the write is refused) or waits
+            # for this one goal-position write to be sent. It never slips in between.
+            lock = getattr(self.runtime, "_lock", None) or contextlib.nullcontext()
+            with lock:
+                problem: str | None = None
+                if not self.dispatch_active():
+                    problem = "no accepted AUTHORIZE is being dispatched"
+                else:
+                    stop = self.stop_problem()
+                    if stop is not None:
+                        problem = stop
+                if problem is None:
+                    return orig(*args, **kwargs)
+            self._audit("hitl.bus_guard", "DENY", {"method": name, "code": CODE_BUS_GUARD, "reason": problem})
+            self.record_decision(
+                principal=GATE_PRINCIPAL_BUS_GUARD,
+                authority=None,
+                cmd={"bus_method": name},
+                decision=_GD_REJECT,
+                reason=f"{CODE_BUS_GUARD}: {problem}",
+            )
+            raise HitlBusGuardError(f"{CODE_BUS_GUARD}: {name} refused: {problem}")
 
         guarded._hitl_guarded = True  # type: ignore[attr-defined]
         guarded.__wrapped__ = orig  # type: ignore[attr-defined]

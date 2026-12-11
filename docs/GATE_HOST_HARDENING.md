@@ -107,7 +107,9 @@ phone submit a signed AUTHORIZE, which the gate then checks. No bearer may call
 `POST /v1/hold` and `POST /v1/estop` need no bearer at all. They are rate-limited per
 source address (5 per 10 s), but a stop that would change the latch is always
 honoured, and an over-limit stop still reports the latch as held. A stop is never
-refused. The browser CSRF check still applies to them.
+refused. The browser CSRF check does not apply to them, and the body is read leniently: a
+cross-origin, `sendBeacon`, `text/plain`, empty or malformed stop still latches, with a default
+reason. The worst a forged stop can do is stop the robot.
 
 ## Remaining holes
 

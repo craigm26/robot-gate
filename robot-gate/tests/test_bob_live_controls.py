@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from hitl_support import Cockpit, Phone, enroll, record_gate_run
+from robot_gate.trust import TrustLevel
 from robot_gate.gate import GateConfig
 from robot_gate.manifest import (
     generate_ed25519_keypair,
@@ -799,7 +800,9 @@ def test_bob_l0_to_l3_progression_live_arm_speed_caps_and_autodemote(tmp_path: P
         },
     )
     assert p3.status_code == 200
-    assert p3.json()["to"] == "L3_AUTONOMOUS_FROZEN"
+    assert p3.json()["would_promote_to"] == "L3_AUTONOMOUS_FROZEN"
+    assert p3.json()["tier_changed"] is False
+    assert runtime.trust_ladder.get(runtime._active_robot_id()).level == TrustLevel.L2_SUPERVISED_CHAIN
     assert p3.json()["frozen_skill_hash"] == skill_hash
     assert p3.json()["disarmed_unapproved_promotion"] is True
     assert runtime.mode != "armed"
