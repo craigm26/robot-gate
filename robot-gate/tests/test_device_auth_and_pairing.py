@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import json
 import os
 import stat
 from pathlib import Path
@@ -289,3 +290,43 @@ def test_revoked_device_and_console_revoke(cell: SimpleNamespace) -> None:
     r = con.post("/v1/pair/revoke", json={"device_id": rec.device_id}, headers=_clear(cell))
     assert r.status_code == 200 and r.json()["revoked"] is True
     assert cell.runtime.device_bearers.verify(tok) is None
+
+
+# --- shared enrollment vectors (copied from robot-md cli/tests/vectors) ---------------
+
+_ENROLL_VECTORS = json.loads(
+    (Path(__file__).parent / "fixtures" / "robot_md" / "approver-enrollment-v0.1.json").read_text(encoding="utf-8")
+)
+
+
+@pytest.fixture(params=["robot_md", "builtin"])
+def enrollment_impl(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Run each vector through robot-md's implementation (when installed) and robot-gate's own."""
+    import sys
+
+    from robot_gate import pairing
+
+    if request.param == "builtin":
+        monkeypatch.setitem(sys.modules, "robot_md.approval", None)
+    else:
+        pytest.importorskip("robot_md.approval")
+    return pairing
+
+
+def test_enrollment_vectors_fingerprint_and_thumbprint() -> None:
+    keys = _ENROLL_VECTORS["keys"]
+    ed = base64.b64decode(keys["ed25519_pub_base64"])
+    assert approver_fingerprint(ed, keys["pq_pub_sha256"]) == _ENROLL_VECTORS["fingerprint"]["hex"]
+    assert ed25519_jwk_thumbprint(ed) == _ENROLL_VECTORS["ed25519_jwk_thumbprint"]["value"]
+
+
+@pytest.mark.parametrize("case", _ENROLL_VECTORS["accepted"], ids=lambda c: c["name"])
+def test_enrollment_vectors_accepted(case: dict, enrollment_impl: Any) -> None:
+    entry, fp = enrollment_impl.entry_from_enrollment(case["payload"])
+    assert entry == case["expect_entry"] and fp == _ENROLL_VECTORS["fingerprint"]["hex"]
+
+
+@pytest.mark.parametrize("case", _ENROLL_VECTORS["refused"], ids=lambda c: c["name"])
+def test_enrollment_vectors_refused(case: dict, enrollment_impl: Any) -> None:
+    with pytest.raises(ValueError):
+        enrollment_impl.entry_from_enrollment(case["payload"])

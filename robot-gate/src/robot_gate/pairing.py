@@ -46,7 +46,12 @@ ML_DSA_65_PUBLIC_KEY_BYTES = 1952
 PAIRING_TTL_S = 120.0
 ENROLLMENT_TTL_S = 600.0
 
-_KEY_STORAGE_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+#: RCAN approver ``key_storage`` vocabulary (rcan-spec HiTL approval assurance P1/P3),
+#: plus ``x-`` values. robot-md's enrollment schema uses the same list.
+KEY_STORAGE_VALUES = frozenset(
+    {"software", "keychain-biometric-current-set", "secure-enclave", "tpm", "hsm", "hardware-token"}
+)
+_KEY_STORAGE_X_RE = re.compile(r"^x-[a-z0-9][a-z0-9-]{0,62}$")
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
@@ -119,8 +124,13 @@ def entry_from_enrollment(payload: dict[str, Any]) -> tuple[dict[str, str], str]
             raise ValueError(f"enrollment payload: {key} is required")
     if payload["purpose"] != APPROVER_PURPOSE:
         raise ValueError("enrollment payload: purpose must be 'hitl_approver'")
-    if not _KEY_STORAGE_RE.match(payload["key_storage"]) or len(payload["key_storage"]) > 64:
-        raise ValueError("enrollment payload: key_storage is not a kebab-case word")
+    ks = payload["key_storage"]
+    if ks not in KEY_STORAGE_VALUES and not _KEY_STORAGE_X_RE.match(ks):
+        raise ValueError(
+            "enrollment payload: key_storage must be one of "
+            + ", ".join(sorted(KEY_STORAGE_VALUES))
+            + " or an x- value"
+        )
     if len(payload["device_label"]) > 64:
         raise ValueError("enrollment payload: device_label is longer than 64 characters")
     if not _HEX64_RE.match(payload["fingerprint"]):

@@ -600,8 +600,11 @@ class HitlGate:
             data = self._manifest_data()
         except Exception:
             return []
-        hs = data.get("hardware_safety")
-        raw = hs.get("physical_estop") if isinstance(hs, dict) else None
+        # robot-md: safety.estop.devices[].id. RCAN hardware_safety.physical_estop is a
+        # boolean (rcan-config, Protocol 66) and never carries device ids.
+        safety = data.get("safety")
+        estop = safety.get("estop") if isinstance(safety, dict) else None
+        raw = estop.get("devices") if isinstance(estop, dict) else None
         if not isinstance(raw, list):
             return []
         return [str(e["id"]) for e in raw if isinstance(e, dict) and isinstance(e.get("id"), str) and e["id"]]
@@ -737,7 +740,7 @@ class HitlGate:
         if not ids:
             raise HitlDenied(
                 CODE_ESTOP_ATTESTATION_REQUIRED,
-                "ROBOT.md declares no hardware_safety.physical_estop; declare the hardwired E-stop and re-sign",
+                "ROBOT.md declares no safety.estop.devices; declare the hardwired E-stop and re-sign",
             )
         device = stop_device_id or ids[0]
         if device not in ids:
@@ -869,11 +872,12 @@ class HitlGate:
             ttl_s=ttl_s,
         )
         if scope is not None and msg["original_command"].get("scope") != scope:
-            # rcan.hitl maps tools it does not know to "control"; a lease is an admin action.
-            # The scope is part of the thought_id preimage, so recompute it with the new scope.
-            msg["original_command"]["scope"] = scope
-            msg["thought_id"] = _rh.action_thought_id(
-                msg_id=msg["message_id"], ruri=msg["ruri"], tool_name=tool_name, tool_args=tool_args, scope=scope
+            # rcan.hitl owns the scope of every reserved tool (autonomy.lease is admin there).
+            # A mismatch means an rcan without that rule: refuse rather than re-derive the binding.
+            raise HitlDenied(
+                CODE_UNAVAILABLE,
+                f"rcan.hitl gives {tool_name!r} scope {msg['original_command'].get('scope')!r}, not {scope!r}; "
+                "install an rcan with autonomy.lease",
             )
         signed = key.sign(msg)
         item = PendingItem(

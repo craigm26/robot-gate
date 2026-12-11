@@ -28,7 +28,7 @@ Nothing here is a new robot-gate format. The messages are RCAN's:
 | Binding | `thought_id = "invoke-sha256:" + SHA-256(JCS({msg_id, ruri, scope, tool_name, tool_args}))`, the robot-md-gateway rule, shared through `rcan.hitl` (rcan-py 3.11). |
 | Signatures | RCAN message-signing v1 (ML-DSA-65 + Ed25519). The gate signs PENDING_AUTH with the cell key; the approver signs AUTHORIZE. |
 | Approvers | `safety.hitl_approvers` in the signed ROBOT.md (`principal_id`, `ed25519_pub`, `pq_pub_sha256`; optional `purpose`, `key_storage`). Keys carried inside a message are only used after they hash to a pinned entry. |
-| E-stop device | `hardware_safety.physical_estop[].id` in the signed ROBOT.md. |
+| E-stop device | `safety.estop.devices[].id` in the signed ROBOT.md (RCAN `hardware_safety.physical_estop` stays a boolean). |
 
 Tool names: `plan.execute` (moves), `trust.promote` (promotion and arming),
 `safety.estop_attest` (the E-stop statement). The last two are conventions
@@ -205,8 +205,9 @@ lease format.
 **Offered only when earned.** `POST /v1/autonomy/full-auto/request` is refused unless the
 cell is at L2_SUPERVISED_CHAIN with the L2 evidence the Trust Ladder needs (5 gate-recorded
 clean runs), a frozen skill is on disk under `skills/*.yaml`, the motors are armed, the
-E-stop attestation is current, no hold is latched and the Watch Space watchdogs are clear.
-The AUTHORIZE does not skip the ladder.
+E-stop attestation is current, a signed ROBOT.md and an `envelope.json` exist (a lease is
+never bound to an `absent` envelope), no hold is latched and the Watch Space watchdogs are
+clear. The AUTHORIZE does not skip the ladder.
 
 **A fresh signature, bound to one lease.** The request holds an RCAN PENDING_AUTH for the
 tool `autonomy.lease` (scope `admin`, 30 s). Its bound arguments are:
@@ -255,7 +256,10 @@ keeping the lease alive:
    device id. `robot_gate.full_auto.lease_card_problems` is the reference check; the tests use
    it as the client vector.
 3. The card shows the heartbeat key fingerprint (first 16 hex digits of SHA-256 of the raw
-   public key), so the person can compare it with the phone's own. `seq` must increase and `timestamp_ms` must be within 10 s of the gate clock.
+   public key), so the person can compare it with the phone's own. `seq` starts at 1 and must
+increase, `timestamp_ms` must be within 10 s of the gate clock, and a beat with any member
+outside the profile above (plus the optional `fw_version` string) is refused, as
+rcan-spec `schemas/hitl-presence-heartbeat.json` (closed) says.
 `lease_id` and `seq` are additions to the pendant shape and the session-key binding is new;
 both are proposed to the Robot Registry Foundation alongside robot-md-pendant's signed
 heartbeat (PD-1).
@@ -263,7 +267,11 @@ heartbeat (PD-1).
 **How it ends.** A missed 30 s window ends the lease with HOLD_WATCHDOG, L0 and the motors
 disarmed. `operator_present: false` or `estop_wire_state: "tripped"` ends it at once. Any
 HOLD (`/v1/hold`, `/v1/estop` from the phone, glasses, Watch or an agent) ends it. Lease
-expiry, a ROBOT.md or envelope change, a digest mismatch or any watchdog fault ends it. A
+expiry, the bound E-stop attestation no longer being current (it lasts at most 30 minutes, and
+ends earlier on a hold, fault, demotion, disarm or manifest change; code
+`L3_ESTOP_ATTESTATION_LAPSED`), a ROBOT.md or envelope change, a digest mismatch or any
+watchdog fault ends it. So a lease runs at most 30 minutes past its attestation; a longer run
+needs a fresh attestation and a new lease. A
 gate restart revokes it and drops to L0: restart is never resume. The runner's own
 `heartbeat` action does not refresh a full-auto lease. Turning it off with
 `/v1/autonomy/full-auto/end` returns the cell to L2. Re-entry after any end needs a new

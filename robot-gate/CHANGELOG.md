@@ -27,14 +27,25 @@
   `graft.autonomy_lease/0.1` is now issued only by `POST /v1/autonomy/full-auto/activate` with a
   signed AUTHORIZE (tool `autonomy.lease`, scope `admin`, at most 30 s old, single use) for a lease
   card the gate offers only once the Trust Ladder has earned it (L2 with 5 clean runs, frozen skills
-  on disk, armed, current E-stop attestation, no hold). Inside the lease, live `bob.move` and gripper
+  on disk, armed, current E-stop attestation, a signed ROBOT.md and an envelope, no hold). Inside the lease, live `bob.move` and gripper
   commands with a leased `skill_hash` run without a per-move signature only when the motion is one
   step of that frozen skill, and within every signed bound; anything else is refused. Only a paired
   phone's device bearer may request the lease, and the card shows the heartbeat key fingerprint. The phone is the dead-man: a signed `PENDANT_HEARTBEAT` (robot-md-pendant
   shape plus `lease_id` and `seq`, proposed to RRF) at least every 30 s, made with a per-lease session
   key bound into the unlock. A missed heartbeat ends it with HOLD_WATCHDOG and L0; any HOLD, fault,
-  expiry or restart ends it, and re-entry needs a new AUTHORIZE. `GET /v1/autonomy/full-auto` gives
+  expiry or restart ends it, and so does the bound E-stop attestation lapsing
+  (`L3_ESTOP_ATTESTATION_LAPSED`, at most 30 minutes after it was signed); re-entry needs a new
+  AUTHORIZE. Heartbeats follow the closed P8 profile: `seq` starts at 1, unknown members and a
+  non-string `fw_version` are refused. `GET /v1/autonomy/full-auto` gives
   the state for every surface. Glasses and the Watch can show it and HOLD, never unlock.
+
+- **E-stop device ids are read from `safety.estop.devices[].id`** in the signed ROBOT.md (robot-md),
+  so RCAN's `hardware_safety.physical_estop` stays a boolean. The `autonomy.lease` scope (admin) now
+  comes from `rcan.hitl`; the gate no longer rewrites the PENDING_AUTH scope and refuses if an
+  older rcan disagrees. Approver enrollment accepts only the RCAN `key_storage` values
+  (`software`, `keychain-biometric-current-set`, `secure-enclave`, `tpm`, `hsm`, `hardware-token`,
+  `x-...`) and is tested against robot-md's shared enrollment vectors
+  (`tests/fixtures/robot_md/approver-enrollment-v0.1.json`).
 
 - **Pairing, device bearers, TLS and stops (RG-4, RG-5).** `robot-gate serve --tls` makes a
   self-signed certificate on first run and prints its fingerprint on the console only. Console

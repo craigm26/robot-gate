@@ -418,3 +418,66 @@ def test_the_autonomy_runner_dispatches_inside_the_lease_only(fa: SimpleNamespac
     ok, _, body, _ = runner._dispatch_live_stage_motion(stage="ALIGN_HOVER", pose="ready", skill_hash=fa.wave)
     assert ok is False and body["code"] == "FULL_AUTO_OUTSIDE_LEASE"
     assert len(fa.writes) == 2
+
+
+# --- review fixes: attestation lapse, envelope, heartbeat profile, scope ---------------
+
+
+def test_the_lease_ends_when_its_estop_attestation_lapses(fa: SimpleNamespace) -> None:
+    out = _unlock(fa)
+    assert out["full_auto_on"] is True
+    bound = fa.runtime.full_auto.session.estop_attest_id
+    assert bound and bound == fa.runtime.hitl.current_attestation_id()
+    fa.runtime.hitl.void_attestation("test: 30 minutes passed")
+    st = _status(fa)
+    assert st["full_auto_on"] is False
+    assert st["last_end"]["code"] == "L3_ESTOP_ATTESTATION_LAPSED"
+    assert _tier(fa) == TrustLevel.L0_OBSERVE and fa.runtime.mode != "armed"
+    r = fa.client.post("/v1/bob/move", json={"pose": "ready", "live_hardware": True, "skill_hash": fa.pick}).json()
+    assert r["decision"] == "DENY"
+    assert fa.writes == []
+
+
+def test_no_lease_is_offered_without_an_envelope(fa: SimpleNamespace) -> None:
+    for p in (fa.root / "envelope.json", fa.root / ".robot-gate" / "envelope.json"):
+        if p.exists():
+            p.unlink()
+    assert fa.runtime.hitl.manifest_hashes()[1] == "absent"
+    blockers = fa.runtime.full_auto.offer_blockers()
+    assert any("envelope" in b for b in blockers), blockers
+    r = _request(fa)
+    assert r.status_code in (403, 412) and r.json()["code"] == "FULL_AUTO_NOT_EARNED", r.json()
+
+
+def test_heartbeats_outside_the_p8_profile_are_refused(fa: SimpleNamespace) -> None:
+    lease_id = _unlock(fa)["lease_id"]
+    c = fa.client
+
+    def post(msg: dict[str, Any]) -> Any:
+        return c.post("/v1/autonomy/full-auto/heartbeat", json={"heartbeat": msg})
+
+    fa.hb.seq = -1  # next beat is seq 0: P8 numbers beats from 1
+    r = post(fa.hb.beat(lease_id, fa.clock[0]))
+    assert r.status_code == 403 and "seq" in r.json()["reason"], r.json()
+    fa.hb.seq = 0
+    r = post(fa.hb.beat(lease_id, fa.clock[0], note="extra member"))
+    assert r.status_code == 403 and "outside the profile" in r.json()["reason"], r.json()
+    r = post(fa.hb.beat(lease_id, fa.clock[0], fw_version=7))
+    assert r.status_code == 403 and "fw_version" in r.json()["reason"], r.json()
+    r = post(fa.hb.beat(lease_id, fa.clock[0], battery_pct=150))
+    assert r.status_code == 403, r.json()
+    r = post(fa.hb.beat(lease_id, fa.clock[0], fw_version="1.2.0"))
+    assert r.status_code == 200, r.json()
+    assert _status(fa)["full_auto_on"] is True
+
+
+def test_the_lease_scope_comes_from_rcan_hitl(fa: SimpleNamespace) -> None:
+    import rcan.hitl as rh
+
+    assert rh.action_scope("autonomy.lease") == "admin"
+    assert rh.max_age_for("autonomy.lease") == 30.0
+    view = _request(fa).json()
+    cmd = view["pending_auth"]["original_command"]
+    assert cmd["scope"] == "admin"
+    env = rh.envelope_from_pending(view["pending_auth"])
+    assert view["pending_auth"]["thought_id"] == rh.invoke_thought_id(env)

@@ -95,6 +95,14 @@ HEARTBEAT_SCHEMA_VERSION = "1.0"
 #: How far a heartbeat's own timestamp may sit from the gate clock.
 HEARTBEAT_MAX_SKEW_S = 10.0
 ESTOP_WIRE_STATES = ("normal", "tripped", "unknown")
+#: Members of the P8 presence heartbeat (rcan-spec schemas/hitl-presence-heartbeat.json,
+#: closed): PENDANT_HEARTBEAT 1.0 plus lease_id and seq. Anything else is refused.
+HEARTBEAT_MEMBERS = frozenset(
+    {
+        "type", "schema_version", "pendant_id", "timestamp_ms", "operator_present", "lease_id", "seq", "sig",
+        "approve_pressed", "estop_wire_state", "battery_pct", "fw_version",
+    }
+)
 
 CODE_NOT_EARNED = "FULL_AUTO_NOT_EARNED"
 CODE_NOT_ACTIVE = "FULL_AUTO_NOT_ACTIVE"
@@ -291,7 +299,10 @@ class FullAutoSession:
     started_s: float
     expires_s: float
     last_heartbeat_s: float
-    last_seq: int = -1
+    #: The E-stop attestation the lease AUTHORIZE bound; the lease ends when it lapses.
+    estop_attest_id: str | None = None
+    #: Last accepted heartbeat seq; P8 numbers beats from 1.
+    last_seq: int = 0
 
 
 @dataclass
@@ -372,6 +383,11 @@ class FullAutoController:
             out.append("the motors are not armed")
         if rt.hitl.current_attestation_id() is None:
             out.append("no current signed E-stop attestation")
+        md_sha, env_sha = rt.hitl.manifest_hashes()
+        if md_sha == "absent":
+            out.append("no signed ROBOT.md")
+        if env_sha == "absent":
+            out.append("no envelope.json; a lease is bound to a signed envelope")
         hold, _ = rt.autonomy_runner._is_software_hold_active()
         ws = _safe_read_json(rt.root / ".robot-gate" / "watch_space.json") or {}
         if hold or ws.get("handIntrusion") is True or str(ws.get("status") or "").startswith("HOLD_"):
@@ -539,6 +555,7 @@ class FullAutoController:
 
             from .hitl import Approval
 
+            bound_attest_id = self._tool_args(req).get("estop_attest_id")
             approval = Approval(result=res, pending=item)
             hitl.spend(approval)  # single use, gate-decision allow record first
             self._request = None
@@ -580,6 +597,7 @@ class FullAutoController:
                 started_s=now,
                 expires_s=now + req.lease_minutes * 60.0,
                 last_heartbeat_s=now,
+                estop_attest_id=str(bound_attest_id) if bound_attest_id else None,
             )
             self.last_end = None
             rec = self._audit(
@@ -618,9 +636,14 @@ class FullAutoController:
                     raise ValueError("heartbeat names another lease")
                 if message.get("pendant_id") != sess.device_id:
                     raise ValueError("heartbeat comes from another device")
+                extra = set(message) - HEARTBEAT_MEMBERS
+                if extra:
+                    raise ValueError(f"heartbeat has members outside the profile: {sorted(extra)[:4]}")
                 seq = message.get("seq")
                 ts = message.get("timestamp_ms")
-                if not isinstance(seq, int) or isinstance(seq, bool) or seq <= sess.last_seq:
+                if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
+                    raise ValueError("seq must be an integer starting at 1")
+                if seq <= sess.last_seq:
                     raise ValueError("seq must increase")
                 if not isinstance(ts, int) or isinstance(ts, bool):
                     raise ValueError("timestamp_ms must be an integer")
@@ -628,6 +651,15 @@ class FullAutoController:
                     raise ValueError("operator_present must be a boolean")
                 if message.get("estop_wire_state", "unknown") not in ESTOP_WIRE_STATES:
                     raise ValueError("estop_wire_state is not normal, tripped or unknown")
+                if "approve_pressed" in message and not isinstance(message["approve_pressed"], bool):
+                    raise ValueError("approve_pressed must be a boolean")
+                bp = message.get("battery_pct")
+                if "battery_pct" in message and (
+                    isinstance(bp, bool) or not isinstance(bp, (int, float)) or not 0 <= bp <= 100
+                ):
+                    raise ValueError("battery_pct must be a number from 0 to 100")
+                if "fw_version" in message and not isinstance(message["fw_version"], str):
+                    raise ValueError("fw_version must be a string")
                 now = self.now()
                 if abs(ts / 1000.0 - now) > HEARTBEAT_MAX_SKEW_S:
                     raise ValueError("heartbeat timestamp is too far from the gate clock")
@@ -665,6 +697,13 @@ class FullAutoController:
                 )
             if now >= sess.expires_s:
                 return self._end_fault("L3_LEASE_EXPIRED", "the full-auto lease ran out")
+            if sess.estop_attest_id is None or self.runtime.hitl.current_attestation_id() != sess.estop_attest_id:
+                # The lease never outlives the E-stop attestation its AUTHORIZE bound (at most
+                # 30 min, earlier on a hold, fault, demotion, disarm or manifest change).
+                return self._end_fault(
+                    "L3_ESTOP_ATTESTATION_LAPSED",
+                    "the signed E-stop attestation this lease is bound to is no longer current",
+                )
             doc = _safe_read_json(self.runtime.root / AUTONOMY_LEASE_REL) or {}
             if doc.get("leaseId") != sess.lease_id or doc.get("authFactor") != FULL_AUTO_AUTH_FACTOR:
                 return self._end_fault("L3_LEASE_INVALID", "the lease on disk is not the one the gate issued")

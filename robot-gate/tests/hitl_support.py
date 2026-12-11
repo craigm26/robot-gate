@@ -78,9 +78,9 @@ def enroll(manifest_path: Path, phones: list[Phone], *, estop_ids: tuple[str, ..
     safety = data.get("safety") if isinstance(data.get("safety"), dict) else {}
     safety["hitl_approvers"] = [p.entry() for p in phones]
     data["safety"] = safety
-    hs = data.get("hardware_safety") if isinstance(data.get("hardware_safety"), dict) else {}
-    hs["physical_estop"] = [{"id": i, "label": "red mushroom button", "location": "bench edge"} for i in estop_ids]
-    data["hardware_safety"] = hs
+    estop = safety.get("estop") if isinstance(safety.get("estop"), dict) else {"software": True, "response_ms": 200}
+    estop["devices"] = [{"id": i, "label": "red mushroom button", "location": "bench edge"} for i in estop_ids]
+    safety["estop"] = estop
     dumped = yaml.safe_dump(data, sort_keys=False)
     manifest_path.write_text(f"---\n{dumped}---\n{rest}" if m else dumped, encoding="utf-8")
 
