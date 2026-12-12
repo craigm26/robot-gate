@@ -16,6 +16,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import secrets
 import stat
 import threading
@@ -780,6 +781,15 @@ def run_gate_check(
         )
 
 
+#: A ROBOT.md signature footer anywhere in the text (the footer is valid only at the very end).
+_SIG_FOOTER_ANYWHERE = re.compile(r"<!--\s*ROBOT-MD-SIG\b")
+
+
+def _carries_signature_footer(text: str) -> bool:
+    """True when ``text`` carries a ROBOT.md signature footer, wherever it is."""
+    return _SIG_FOOTER_ANYWHERE.search(text) is not None
+
+
 def _verify_manifest_text_at(text: str, pub_key_path: Path | None, *, expected_kid: str | None) -> Any:
     """Verify ROBOT.md ``text`` (already read) with the public key file at ``pub_key_path``."""
     from .manifest import SignatureCheckResult, verify_manifest_text
@@ -850,6 +860,18 @@ def _run_gate_check_locked(
                 manifest_verified = True
         else:
             s1_metrics["signature_required"] = False
+            # Whatever gate.yaml says: when the cell has a key and ROBOT.md carries a signature
+            # footer, that footer must verify. Only a ROBOT.md with no footer, or a cell with no
+            # key (init --no-sign), skips the signature.
+            if (
+                _carries_signature_footer(md_text)
+                and pub_key_path is not None
+                and Path(pub_key_path).exists()
+            ):
+                sig_res = _verify_manifest_text_at(md_text, pub_key_path, expected_kid=config.signing_kid)
+                if not sig_res.valid:
+                    s1_failures.append(f"manifest signature invalid: {sig_res.reason}")
+                    manifest_verified = False
         manifest = load_manifest(manifest_path)
         if manifest.raw_text != md_text:
             s1_failures.append("ROBOT.md changed while the check read it; run the check again")
