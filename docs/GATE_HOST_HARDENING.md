@@ -223,7 +223,8 @@ belongs to the gate's user. Its `listen.json` names that port (`gate_url`). `pho
 `phone pair` and `go-live` say when it is not the gate they were asked about or no gate
 answers there: a stop from a phone would not reach the gate. `phone off` checks the motion
 of every gate the link can forward to: the one the running link names (its `listen.json` and
-its unit), and the one named by the folder or the `--gate-port` it was given.
+its unit), the one named in the folder it was given, and a `--gate-port` it was given other
+than the default (the default 8785 only when nothing else names a port).
 
 The bearer file it reads: the gate's own `<cell>/.robot-gate/device_bearers.json`
 (token hashes only), or the path given with `--bearers-file`. It keeps no store of its

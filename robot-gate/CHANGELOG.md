@@ -20,10 +20,10 @@
   only when the gate said so. `robot-gate phone off | status | remove ID | serve` complete the
   group. `phone off` refuses while a gate the link can forward to says the robot is armed or in
   full auto, or does not say. It asks the gate the running link names (its `listen.json` and its
-  unit) and the one named by the folder or `--gate-port` you give; with no gate answering it
-  turns the link off. `phone status`, `phone pair` and `go-live` say when the link runs but a
-  stop from a phone cannot reach the gate (it forwards to another port, or no gate answers
-  there), and never call that "on".
+  unit), the one named in the folder you give, and a `--gate-port` you give other than the
+  default; with no gate answering it turns the link off. `phone status`, `phone pair` and
+  `go-live` say when the link runs but a stop from a phone cannot reach the gate (it forwards to
+  another port, or no gate answers there), and never call that "on".
 
 - **Pairing a phone is one command and six digits.** `robot-gate phone pair` (a person at the
   robot only) draws a short pairing QR in the terminal (41 columns by 21 rows), which the iPhone
@@ -142,7 +142,8 @@
   for reads and for HOLD. The gate treats it as an approver's phone again once it pairs with
   `robot-gate phone pair` (same key: six digits, ROBOT.md is not changed). `phone status` and
   `phone list` show such a phone as `0.8.0` and do not count it as paired, and `phone pair`
-  goes on to the QR for it without asking.
+  goes on to the QR for it without asking. A `0.8.0` row that stays after the phone has paired
+  again is a record no pairing can match: remove it with `robot-gate phone remove` and its id.
 - A cell made by 0.8.0 needs no change by hand. A cell left in full auto by 0.8.0 has its
   lease ended and its tier set to L0 at the first start, as 0.8.0 did. Otherwise nothing is
   revoked or rewritten: it starts unlatched, and ROBOT.md and the trust file are left as they
