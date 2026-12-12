@@ -350,3 +350,8 @@ nothing.
   the console routes still need the clear token, which the phone link never forwards.
 - A secret folder that is a symbolic link is reported when the gate starts, but `phone on`,
   `phone pair` and `go-live` do not refuse it yet.
+- A rollback to 0.8.0 reads a phone that was paired but not confirmed as a full device. Do
+  not roll back while a pairing is open, and after a rollback revoke every device that was
+  never confirmed.
+- The 0.8.0 console pairing, without a match code, cannot complete behind the phone link.
+- A local caller can choose the proposer name a card shows.
