@@ -339,6 +339,19 @@ class LinkClient:
         return _PhoneReply(self.request("POST", path, body))
 
 
+class _RequestLog:
+    """An ASGI wrapper that records (method, path) of every HTTP request, then passes it on."""
+
+    def __init__(self, app: Any, log: list[tuple[str, str]]) -> None:
+        self.app = app
+        self.log = log
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") == "http":
+            self.log.append((str(scope.get("method")), str(scope.get("path"))))
+        await self.app(scope, receive, send)
+
+
 class RealGateRig:
     """robot-gate's real app (``create_app``) in a temporary cell (``test_hitl_authorize.make_cell``:
     throwaway keys, two pinned throwaway approvers, mock servo writers) served by uvicorn on a
@@ -367,6 +380,9 @@ class RealGateRig:
         self.cell = make_cell(tmp_path, monkeypatch)
         self.app = self.cell.app
         self.gate_port = 0
+        #: Every request the gate received, in order: (method, path). It is the gate's own record,
+        #: kept by a wrapper in front of the app, so it also sees what the phone link forwards.
+        self.requests: list[tuple[str, str]] = []
         self._server: Any = None
         self._thread: threading.Thread | None = None
         self._start(self.app)
@@ -406,7 +422,7 @@ class RealGateRig:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", port))
         self.gate_port = sock.getsockname()[1]
-        server = uvicorn.Server(uvicorn.Config(app, log_level="warning", lifespan="off"))
+        server = uvicorn.Server(uvicorn.Config(_RequestLog(app, self.requests), log_level="warning", lifespan="off"))
         thread = threading.Thread(target=lambda: asyncio.run(server.serve(sockets=[sock])), daemon=True)
         thread.start()
         deadline = time.monotonic() + 15

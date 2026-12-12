@@ -146,6 +146,9 @@ The HearAura cockpit refuses to pair with a non-loopback gate that has no TLS.
 A phone pairs with `robot-gate phone pair` at the robot, through the phone link, and
 becomes an approver when the person types the match code the phone shows (see
 [HITL_APPROVALS.md](HITL_APPROVALS.md)). The console flow below stays for older apps.
+A phone paired with 0.8.0 keeps its bearer for reads and for HOLD. The gate treats it as
+an approver's phone again once it pairs with `robot-gate phone pair` (same key: six
+digits, ROBOT.md is not changed).
 
 1. At the console, enter the clear token and press **Show Pairing QR**
    (`POST /v1/pair/begin`, a caller on the gate host and the clear token only). The QR holds the gate URL,
@@ -183,9 +186,12 @@ itself keeps listening on `127.0.0.1` only.
 What it exposes:
 
 - One TLS port (8795 by default) on the LAN address of the default route. Never
-  `0.0.0.0` or `::`. The default never picks a VPN or tailnet interface; `--bind ADDRESS`
-  listens where you say. The address phones are given must lead to the address it listens
-  on: `phone on`, `phone pair` and `go-live` refuse an address that does not.
+  `0.0.0.0` or `::`. By default it does not use an address in the tailnet range
+  (100.64.0.0/10) or on an interface whose name marks a VPN, tunnel or container (such as
+  `wg`, `tun`, `tailscale` or `docker`). It cannot recognise every VPN by name, so check the
+  address `phone on` prints. `--bind ADDRESS` listens where you say. The address phones are
+  given must lead to the address it listens on: `phone on`, `phone serve`, `phone pair` and
+  `go-live` refuse an address that does not.
   Its own self-signed certificate and key live in its state folder
   (`<cell>/.robot-gate/phone/`, 0700, key 0600). The certificate is reused until
   `phone on --new-certificate` replaces it, and then every phone must pair again.
@@ -198,9 +204,11 @@ What it exposes:
   else (no version).
 - `POST /v1/pair/complete` only while `robot-gate phone pair` has a pairing window open.
   The window file holds the pairing id, the expiry and the SHA-256 of the one-time code,
-  never the code. A wrong code is answered by the link itself and never reaches the gate
-  (at most one such answer per second per address and 30 per window). The right code is
-  forwarded once, then the window closes.
+  never the code. The window file and the record of what was forwarded are read only as
+  regular files of at most 64 KiB, without following a link and without waiting. A wrong
+  code is answered by the link itself and never reaches the gate (at most one such answer
+  per second per address and 30 per window). The right code is forwarded once, then the
+  window closes.
 - Every other route needs a paired phone's bearer. A phone whose pairing is not finished
   may only call `GET /v1/ready`.
 
@@ -211,7 +219,10 @@ request with a credential it did not check. It never sends a request anywhere bu
 `http://127.0.0.1:<port>` (`--gate-port`, default 8785). No option or environment
 variable changes that host, and it refuses a gate served with `--tls`. Before it sends
 a bearer to that port it checks in `/proc/net/tcp` that the process listening there
-belongs to the gate's user.
+belongs to the gate's user. Its `listen.json` names that port (`gate_url`). `phone status`,
+`phone pair` and `go-live` say when it is not the gate they were asked about or no gate
+answers there: a stop from a phone would not reach the gate. `phone off` checks the motion
+of the gate the link forwards to.
 
 The bearer file it reads: the gate's own `<cell>/.robot-gate/device_bearers.json`
 (token hashes only), or the path given with `--bearers-file`. It keeps no store of its

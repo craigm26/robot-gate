@@ -1452,7 +1452,9 @@ def test_rs4_11_another_version_on_path_is_refused(tmp_path: Path, monkeypatch: 
 
 
 def test_rs4_16_never_a_vpn_is_said_only_of_the_default_bind() -> None:
-    """--bind ADDRESS listens where it is told; only the default never picks a VPN or tailnet."""
+    """--bind ADDRESS listens where it is told. The default refuses the tailnet range and the
+    interface names it knows; no text says "never a VPN" (FIXLIST-gate-3 N9: a name check cannot
+    know every VPN)."""
     import argparse
 
     from robot_gate import cli
@@ -1462,10 +1464,14 @@ def test_rs4_16_never_a_vpn_is_said_only_of_the_default_bind() -> None:
     phone = sub.choices["phone"]
     phone_sub = next(a for a in phone._actions if isinstance(a, argparse._SubParsersAction))
     bind = next(a for a in phone_sub.choices["on"]._actions if "--bind" in a.option_strings)
-    assert "default route, which is never a VPN or tailnet interface;" in bind.help
+    assert ("default route, refused when it is in the tailnet range or on an interface whose name marks a VPN, "
+            "tunnel or container;") in bind.help
+    assert "never a VPN" not in bind.help
     assert "an address given here is used as given" in bind.help
     repo = Path(__file__).resolve().parents[2]
     for doc in (repo / "README.md", repo / "robot-gate" / "README.md", repo / "docs" / "GATE_HOST_HARDENING.md"):
         text = " ".join(doc.read_text().split())
         assert "never on a VPN or tailnet interface" not in text, doc
         assert "never a VPN or tailnet interface; `--bind ADDRESS` picks" not in text, doc
+        assert "never picks a VPN" not in text, doc
+        assert "It cannot recognise every VPN by name" in text or doc.parent == repo, doc

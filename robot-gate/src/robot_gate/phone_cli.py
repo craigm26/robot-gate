@@ -189,7 +189,13 @@ def user_manager_running() -> bool:
 
 
 def unit_active(unit: str = UNIT_NAME) -> bool:
-    return _svc("systemctl", "--user", "is-active", unit).stdout.strip() == "active"
+    return unit_state(unit) == "active"
+
+
+def unit_state(unit: str = UNIT_NAME) -> str:
+    """What ``systemctl --user is-active`` says about ``unit`` ("active", "inactive",
+    "activating", "failed" and so on), or "" when it says nothing."""
+    return (_svc("systemctl", "--user", "is-active", unit).stdout or "").strip()
 
 
 def linger_enabled(user: str) -> bool | None:
@@ -912,7 +918,7 @@ def loose_secrets(cell: Path, *, state_dir: Path | None = None) -> list[LooseSec
 
 def _close_one(item: LooseSecret) -> int:
     """Take the forbidden bits away from ``item`` without following a link, and only on a
-    folder or file of this user. Returns the new mode. Raises OSError."""
+    folder or file of this user. Returns the mode it has afterwards, read back. Raises OSError."""
     flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
     flags |= getattr(os, "O_DIRECTORY", 0) if item.kind == "folder" else os.O_NONBLOCK
     fd = os.open(str(item.path), flags)
@@ -922,9 +928,10 @@ def _close_one(item: LooseSecret) -> int:
             raise PermissionError("not this user's")
         if (item.kind == "folder") != stat.S_ISDIR(st.st_mode):
             raise IsADirectoryError("changed while checked")
-        mode = stat.S_IMODE(st.st_mode) & ~item.forbidden
-        os.fchmod(fd, mode)
-        return mode
+        os.fchmod(fd, stat.S_IMODE(st.st_mode) & ~item.forbidden)
+        # The mode the file has now, read back: some file systems accept a chmod and keep the
+        # old mode.
+        return stat.S_IMODE(os.fstat(fd).st_mode)
     finally:
         os.close(fd)
 
@@ -939,7 +946,8 @@ def close_loose_secrets(cell: Path, command: str, out: TextIO, *, state_dir: Pat
     closing only ever takes bits away (the group and other bits, or group and other write on
     ``.robot-gate``), never follows a link and never touches another user's folder or file.
     Without a terminal, or when the person says no, it prints the exact chmod line. A link or
-    another owner is never changed here: it says what to do. True when nothing is left."""
+    another owner is never changed here: it says what to do. True only when a second look at
+    the folders and files, after closing, finds nothing left."""
     loose = loose_secrets(cell, state_dir=state_dir)
     if not loose:
         return True
@@ -971,9 +979,19 @@ def close_loose_secrets(cell: Path, command: str, out: TextIO, *, state_dir: Pat
                     out.write(f"Could not change it ({type(exc).__name__}).\n")
                     left.append(item)
                     continue
+                if mode & item.forbidden:
+                    out.write(f"Could not close it: {item.path} is still mode {mode:04o} after the change (its file "
+                              "system may not keep modes).\n")
+                    left.append(item)
+                    continue
                 out.write(f"Closed: {item.path} is now mode {mode:04o}.\n")
                 continue
         left.append(item)
+    if not left:
+        # "Closed" only when a second look at every secret folder and file says so.
+        left = loose_secrets(cell, state_dir=state_dir)
+        for item in left:
+            out.write(f"{command}: {item.describe()[0].lower()}{item.describe()[1:]}.\n")
     if left:
         word = "Close" if all(i.fixable for i in left) else "Fix"
         out.write(f"{word} " + ("it" if len(left) == 1 else "them") + " first, then run this again:\n")
@@ -1268,25 +1286,56 @@ def _link_listener_uids(bind: str, port: int) -> list[int] | None:
 
 #: What `phone pair` and go-live say when the phone link does not answer as itself.
 NOT_ITSELF_SENTENCE = "The phone link is not answering as itself"
+#: What `phone status`, `phone pair` and go-live say when the link answers as itself but does not
+#: forward to the gate the command was asked about, or no gate answers where it forwards.
+NO_GATE_SENTENCE = "The phone link is running, but a stop from a phone cannot reach the gate"
 
 
 @dataclass
 class LinkCheck:
     """The phone link as it is now. ``state`` is "on" (it answers as this cell's link, at the
-    address it gives phones), "off" (nothing listens where listen.json says) or "not_itself"
-    (something answers there, but not as this cell's link). ``problem`` says why it is not on."""
+    address it gives phones), "off" (nothing listens where listen.json says), "not_itself"
+    (something answers there, but not as this cell's link) or "no_gate" (it answers as itself,
+    but a stop from a phone cannot reach the gate asked about). ``problem`` says why it is not
+    on. ``running`` holds the link's facts for "on" and "no_gate"."""
 
     state: str
     link: dict[str, Any] | None = None
     problem: str | None = None
+    running: dict[str, Any] | None = None
 
     @property
     def on(self) -> bool:
         return self.state == "on"
 
 
+def loopback_gate_port(url: Any) -> int | None:
+    """The port of ``http://127.0.0.1:PORT`` (listen.json's ``gate_url``), or None for anything
+    else."""
+    m = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})", str(url or ""))
+    if m is None:
+        return None
+    port = int(m.group(1))
+    return port if 1 <= port <= 65535 else None
+
+
+def link_gate_problem(info: dict[str, Any], gate_port: int, *, timeout: float = 2.0) -> str | None:
+    """Why a stop from a phone through this link cannot reach the gate on 127.0.0.1:``gate_port``:
+    listen.json's ``gate_url`` (the gate the link forwards to) names another port or none, or no
+    gate answers there. None when it can. GET only."""
+    port = loopback_gate_port(info.get("gate_url"))
+    if port is None:
+        return "its listen.json does not say which gate on 127.0.0.1 it forwards to"
+    if port != int(gate_port):
+        return f"it forwards to 127.0.0.1:{port}, not to the gate on 127.0.0.1:{int(gate_port)}"
+    health, _err = fetch_json(f"{pl.gate_url(port)}/v1/health", timeout=timeout)
+    if health is None:
+        return f"no gate answers at 127.0.0.1:{port}, where it forwards"
+    return None
+
+
 def check_link(state_dir: Path, *, timeout: float = 2.0, resolve: bool = True,
-               expect: dict[str, Any] | None = None) -> LinkCheck:
+               expect: dict[str, Any] | None = None, gate_port: int | None = None) -> LinkCheck:
     """Is the phone link of this cell running, and is it what phones would reach?
 
     "on" only when all of these hold (SPEC-PAIRING 2.4, FIXLIST-gate-2 RS3-01 and RS4-08):
@@ -1301,7 +1350,9 @@ def check_link(state_dir: Path, *, timeout: float = 2.0, resolve: bool = True,
       the address phones use.
 
     With ``expect`` (a link this command checked before), the address, port and pin must still
-    be those. GET only; nothing is changed."""
+    be those. With ``gate_port``, the gate the link forwards to (listen.json's ``gate_url``) must
+    be 127.0.0.1:``gate_port`` and a gate must answer there; otherwise the state is "no_gate"
+    (FIXLIST-gate-3 N3). GET only; nothing is changed."""
     sdir = Path(state_dir)
     info = pl.read_listen_info(sdir)
     if info is None:
@@ -1355,7 +1406,11 @@ def check_link(state_dir: Path, *, timeout: float = 2.0, resolve: bool = True,
             return LinkCheck("not_itself", problem=why)
     link = {"address": address, "bind": bind, "port": port, "tls_sha256": pin, "listen_tls_sha256": file_pin,
             "pairing_open": bool(doc.get("pairing_open"))}
-    return LinkCheck("on", link=link)
+    if gate_port is not None:
+        problem = link_gate_problem(info, gate_port, timeout=timeout)
+        if problem is not None:
+            return LinkCheck("no_gate", problem=problem, running=link)
+    return LinkCheck("on", link=link, running=link)
 
 
 def running_link(state_dir: Path, *, timeout: float = 2.0) -> dict[str, Any] | None:
@@ -1469,6 +1524,21 @@ def cmd_serve(args: Any, out: TextIO | None = None) -> int:
     if isinstance(ws, str) and ws and not _same_dir(ws, cell):
         out.write(f"robot-gate phone serve: the gate on {gate.url} serves {ws}, not {cell}. "
                   "The link must use the running gate's cell.\n")
+        return 2
+    try:
+        # The same address rule as phone on, in the same place (FIXLIST-gate-3 N3): phones are
+        # never given an address that does not lead to the address the link listens on.
+        host = pl.check_host_arg(getattr(args, "host", None))
+        ip = pl.check_ip_arg(getattr(args, "ip", None))
+        bind = getattr(args, "bind", None) or pl.DEFAULT_BIND
+        lan_ip = pl.detect_lan_address() if bind == "lan" else None
+        lan_problem = pl.find_lan_address()[1] if bind == "lan" and lan_ip is None else None
+        advertised_problem = advertised_bind_problem(pl.resolve_bind_address(bind, lan_ip, lan_problem),
+                                                     host=host, ip=ip)
+        if advertised_problem:
+            raise pl.LinkSetupError(advertised_problem)
+    except pl.LinkSetupError as exc:
+        out.write(f"robot-gate phone serve: {exc}\n")
         return 2
     if gate.health is None:
         out.write(f"robot-gate phone serve: no gate answers at {gate.url} yet; phones get 502 until it does.\n")
@@ -1669,11 +1739,11 @@ def cmd_on(args: Any, out: TextIO | None = None, *, wait_s: float = 10.0, stdin:
                            next_step=f"journalctl --user -u {UNIT_NAME} -n 50", code=1)
     # "On" only when a hello through the running link works and the gate is what listens on
     # 127.0.0.1. The pin shown is the one the running link presents.
-    chk = check_link(pdir)
+    chk = check_link(pdir, gate_port=gate.port)
     live = chk.link
     problem = None
     if live is None:
-        problem = (chk.problem if chk.state == "not_itself" else
+        problem = (chk.problem if chk.state in ("not_itself", "no_gate") else
                    f"the phone link does not answer at https://{_clean(info.get('bind'))}:{_clean(info.get('port'), 8)}")
     else:
         problem = listener_problem(pl.gate_listener_state(gate.port, os.getuid()), gate.port)
@@ -1714,32 +1784,60 @@ def cmd_on(args: Any, out: TextIO | None = None, *, wait_s: float = 10.0, stdin:
     return 0
 
 
+def link_gate_port_for_off(pdir: Path | None, arg_port: Any) -> int:
+    """The port of the gate the phone link forwards to, which ``phone off`` checks before it
+    turns the phones' HOLD path off: listen.json's ``gate_url`` (a 127.0.0.1 port only), else
+    the link unit's ``--gate-port``, else the command's ``--gate-port`` (default 8785). Raises
+    pl.LinkSetupError for a bad ``--gate-port``."""
+    _url, asked = resolve_gate_port(arg_port)
+    if pdir is not None:
+        port = loopback_gate_port((pl.read_listen_info(pdir) or {}).get("gate_url"))
+        if port is not None:
+            return port
+    try:
+        argv = unit_exec_argv((user_unit_dir() / UNIT_NAME).read_text(encoding="utf-8")) or []
+    except (OSError, UnicodeDecodeError):
+        argv = []
+    if "--gate-port" in argv[:-1]:
+        try:
+            return pl.check_port(int(argv[argv.index("--gate-port") + 1]), what="--gate-port")
+        except (ValueError, pl.LinkSetupError):
+            pass
+    return asked
+
+
 def cmd_off(args: Any, out: TextIO | None = None) -> int:
     out = out or sys.stdout
     as_json = bool(getattr(args, "json", False))
+    pdir = link_dir_for_off(getattr(args, "dir", None), getattr(args, "state_dir", None))
     try:
-        gate = _probe(args)
+        # The gate the running link forwards to (FIXLIST-gate-3 N2), not only the one asked about.
+        _url, asked = resolve_gate_port(getattr(args, "gate_port", None))
+        gate = probe_gate(link_gate_port_for_off(pdir, getattr(args, "gate_port", None)))
     except pl.LinkSetupError as exc:
         return _setup_fail(str(exc), as_json, out)
-    # Go ahead only when no gate listens on the port, or when the gate says it is disarmed and
+    # Go ahead only when no gate listens on that port, or when the gate says it is disarmed and
     # not in full auto. A gate that does not say keeps the link on: phones keep their HOLD (RS4-04).
+    # With no gate listening there, a stop from a phone already reaches no gate, so turning the
+    # link off takes nothing away (and phone off works on a dead cell).
+    where = [] if gate.port == asked else [f"  The phone link forwards to the gate on {gate.url}."]
     if gate.listener != "none":
         armed, full_auto = gate_motion(gate.url) if gate.health is not None else (None, None)
         if armed or full_auto:
             payload = {"ok": False, "error": ARMED_SENTENCE, "armed": armed, "full_auto": full_auto,
                        "next": "robot-gate phone off (once the robot is disarmed)"}
-            _emit(payload, [ARMED_SENTENCE, "Next: robot-gate phone off (once the robot is disarmed)"], as_json, out)
+            _emit(payload, [ARMED_SENTENCE, *where, "Next: robot-gate phone off (once the robot is disarmed)"],
+                  as_json, out)
             return 1
         if armed is None or full_auto is None:
             payload = {"ok": False, "error": OFF_UNKNOWN_SENTENCE, "armed": armed, "full_auto": full_auto,
                        "next": "robot-gate phone status, then robot-gate phone off again"}
-            _emit(payload, [OFF_UNKNOWN_SENTENCE, "Next: robot-gate phone status, then robot-gate phone off again"],
-                  as_json, out)
+            _emit(payload, [OFF_UNKNOWN_SENTENCE, *where,
+                            "Next: robot-gate phone status, then robot-gate phone off again"], as_json, out)
             return 1
     if not user_manager_running():
         return _setup_fail("this computer has no systemd user manager. If you started the link with "
                            "robot-gate phone serve, press Ctrl-C in that terminal.", as_json, out)
-    pdir = link_dir_for_off(getattr(args, "dir", None), getattr(args, "state_dir", None))
     r = _svc("systemctl", "--user", "disable", "--now", UNIT_NAME)
     if r.returncode != 0:
         why = _clean((r.stderr or r.stdout).strip(), 200)
@@ -1806,8 +1904,8 @@ def link_state(cell: Path, state_dir: Path | None = None, *, gate_port: int | No
     info = pl.read_listen_info(pdir)
     manager = user_manager_running()
     active = unit_active() if manager else None
-    chk = check_link(pdir)
-    hello = chk.link
+    chk = check_link(pdir, gate_port=gate_port)
+    hello = chk.running
     pin = (hello or {}).get("tls_sha256")
     if pin is None and (pdir / pl.CERT_NAME).exists():
         try:
@@ -1821,6 +1919,8 @@ def link_state(cell: Path, state_dir: Path | None = None, *, gate_port: int | No
             problem = f"{NOT_ITSELF_SENTENCE[0].lower()}{NOT_ITSELF_SENTENCE[1:]}: {chk.problem}"
         else:
             problem = chk.problem or "the phone link does not answer"
+    elif chk.state == "no_gate":
+        problem = f"{NO_GATE_SENTENCE}: {chk.problem}"
     elif gate_port is not None:
         problem = listener_problem(pl.gate_listener_state(gate_port, os.getuid()), gate_port)
     else:
@@ -1863,10 +1963,14 @@ def cmd_status(args: Any, out: TextIO | None = None) -> int:
     cell = resolve_cell_dir(getattr(args, "dir", None), {"workspace": facts["workspace"]})
     pdir = state_dir_for(cell, getattr(args, "state_dir", None))
     link = link_state(cell, pdir, gate_port=gate.port)
+    no_gate = bool(link["running"] and str(link["problem"] or "").startswith(NO_GATE_SENTENCE))
     if not link["running"]:
         nxt = "robot-gate phone on"
     elif not facts["gate_ok"]:
         nxt = "start the gate (robot-gate install-systemd --user-unit --dir <cell> --now)"
+    elif no_gate:
+        port_arg = "" if gate.port == DEFAULT_GATE_PORT else f" --gate-port {gate.port}"
+        nxt = f"robot-gate phone on{port_arg} (so the phone link forwards to this gate)"
     elif not facts["phones_paired"] or not facts["approvers"]:
         nxt = "robot-gate phone pair"
     else:
@@ -1882,7 +1986,9 @@ def cmd_status(args: Any, out: TextIO | None = None) -> int:
         lines = ["Phone link: running, but HOLD from a phone cannot reach the gate"]
     else:
         lines = ["Phone link: off"]
-    if link["problem"]:
+    if no_gate:
+        lines.append(f"  {link['problem']}.")
+    elif link["problem"]:
         lines.append(f"  HOLD from a phone cannot reach the gate: {link['problem']}.")
     if link["running"]:
         lines.append(f"  Address:     https://{link['address']}:{link['port']}")
@@ -2606,11 +2712,19 @@ class _PairRun:
         return self.fail(f"{first}{why}. {rest} Nothing was enrolled.", 1,
                          extra=["   Run robot-gate phone status, then robot-gate phone pair again."])
 
+    def no_gate(self, problem: str | None) -> PairFailed:
+        """The link answers as itself, but a stop from a phone would not reach this gate: no QR."""
+        return self.fail(f"{NO_GATE_SENTENCE}: {_clean(problem, 240) or 'it did not pass the checks'}. No pairing "
+                         "QR was shown. Nothing was started.", 1,
+                         extra=["   Check it with robot-gate phone status."])
+
     def ensure_link(self) -> dict[str, Any]:
         assert self.pdir is not None
-        chk = check_link(self.pdir)
+        chk = check_link(self.pdir, gate_port=self.port)
         if chk.state == "not_itself":
             raise self.not_itself(chk.problem)
+        if chk.state == "no_gate":
+            raise self.no_gate(chk.problem)
         if chk.link is not None:
             return chk.link
         self.mark(NOTE, "The phone link is off. Turning it on now.")
@@ -2623,9 +2737,11 @@ class _PairRun:
         if rc != 0:
             raise self.fail("The phone link did not start, so no phone can reach this robot. Nothing was started.",
                             2 if rc == 2 else 1)
-        chk = check_link(self.pdir)
+        chk = check_link(self.pdir, gate_port=self.port)
         if chk.state == "not_itself":
             raise self.not_itself(chk.problem)
+        if chk.state == "no_gate":
+            raise self.no_gate(chk.problem)
         if chk.link is None:
             raise self.fail("The phone link does not answer on its address. Nothing was started.", 1,
                             extra=[f"   See: journalctl --user -u {UNIT_NAME} -n 50"])
@@ -2923,15 +3039,18 @@ class _PairRun:
                 code = self.ask_code(deadline)
             except _CodeTimeout:
                 raise self.fail("No code was typed in time. Nothing was enrolled.") from None
-            if not pinned:
-                # Once more, right before the enroll call: the robot may have been armed meanwhile.
-                # A key already pinned changes nothing at the gate, so it needs neither check.
+            # Right before the enroll call, after the last prompt: the robot may have been armed
+            # or put in full auto meanwhile. Read again after the drop question too, and for a key
+            # already pinned as well: armed, full auto or no clear answer sends nothing.
+            while True:
                 why, tier = self.motion_state()
                 if why:
                     code = ""
                     raise self.refuse(why, "Nothing was enrolled.")
-                if _above_l0(tier) and not self.asked_drop:
+                if not pinned and _above_l0(tier) and not self.asked_drop:
                     self.ask_drop(tier)
+                    continue
+                break
             try:
                 with _signals_ignored():
                     status, doc = self.console("POST", "/v1/approvers/enroll", {
@@ -2993,10 +3112,32 @@ class _PairRun:
             else:
                 where = f"The cell is at {_clean(tier, 24) or 'an unknown level'}, {'armed' if mode == 'armed' else 'disarmed'}."
             self.mark(OK, f"Enrolled. This phone can approve on {self.robot}. {where}")
+        self.say_if_link_down()
         t.line(HOLD_LINE)
         t.line("Next: robot-gate go-live")
         self.said_end = True
         return 0
+
+    def say_if_link_down(self) -> None:
+        """After a good enrollment, check the phone link once (GET only). When phones cannot reach
+        the robot through it, say so. The device just enrolled is kept."""
+        if self.pdir is None:
+            return
+        try:
+            chk = check_link(self.pdir, gate_port=self.port)
+        except Exception:  # noqa: BLE001 - a check after the enrollment never undoes it
+            return
+        if chk.on:
+            return
+        if chk.state == "off":
+            self.mark(BAD, LINK_STOPPED_LINE)
+        elif chk.state == "no_gate":
+            self.mark(BAD, f"{NO_GATE_SENTENCE}: {_clean(chk.problem, 240)}. Phones cannot use their HOLD button "
+                           "on this robot through it.")
+        else:
+            self.mark(BAD, f"{NOT_ITSELF_SENTENCE}: {_clean(chk.problem, 240)}. Phones may not reach this robot, "
+                           "including their HOLD button.")
+        self.term.line("   Check it with robot-gate phone status.")
 
     def approver_listed(self, reply: dict[str, Any], enrollment: dict[str, Any]) -> bool:
         """True when GET /v1/ready's approver list (read from the signed ROBOT.md) holds the
