@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import functools
 from urllib.parse import urlparse
 import hmac
@@ -150,7 +151,17 @@ from .interop import (
     parse_trusted_peer,
     upsert_trusted_peer_file,
 )
-from .manifest import EmbodimentSpec, load_manifest, sign_manifest, verify_manifest_signature
+from .manifest import (
+    EmbodimentSpec,
+    ManifestLockBusy,
+    ManifestWriteError,
+    load_manifest,
+    manifest_lock,
+    sign_manifest,
+    sign_manifest_text,
+    verify_manifest_signature,
+    write_manifest_text,
+)
 from .mechanics import EndEffectorConfig, GraspIntent, evaluate_grasp_intent
 from .semantic_guard import (
     RuleBasedVLMStubCritic,
@@ -332,6 +343,9 @@ CODE_CHECK_NOT_NOW = "CHECK_NOT_NOW"
 #: The state an evidence dry run named (``expect_tier``, ``expect_no_card``) changed before
 #: its card was drawn: nothing was recorded and no card was drawn.
 CODE_DRY_RUN_STATE_CHANGED = "DRY_RUN_STATE_CHANGED"
+#: ROBOT.md is not signed or its signature does not verify: the gate changes and signs nothing
+#: until a person checks the change and runs ``robot-gate sign``.
+CODE_MANIFEST_SIGNATURE_INVALID = "MANIFEST_SIGNATURE_INVALID"
 
 #: How long /v1/ready (and the request-time refusals) reuse a signature or receipt result
 #: whose files have not changed.
@@ -2844,106 +2858,186 @@ class RobotGateRuntime:
 
         On a right code: a key that is already pinned only makes the device's bearer full
         (ROBOT.md is not rewritten or re-signed, so the live check and the E-stop statement
-        stand). Otherwise the entry is written into ``safety.hitl_approvers``, ROBOT.md is
-        re-signed with the cell key, the cell drops to L0 (disarmed, E-stop statement void), and
-        only then is the enrollment marked done and the bearer made full. Raises
-        :class:`PairingError`."""
+        stand). Otherwise, under the manifest lock: the current ROBOT.md must verify
+        (``MANIFEST_SIGNATURE_INVALID`` otherwise, checked before the code); the new text is
+        signed in memory and verified; the cell drops to L0 (disarmed, E-stop statement void);
+        then ROBOT.md is replaced in one step. Only then is the enrollment marked done and the
+        bearer made full. On any failure ROBOT.md is byte for byte as before and the refusal
+        says so. Raises :class:`PairingError`."""
+        # ROBOT.md changes only under the cell's manifest lock (shared with every command that
+        # writes it), taken before the runtime lock so a HOLD never waits for it.
+        with contextlib.ExitStack() as stack:
+            try:
+                stack.enter_context(manifest_lock(self.root))
+            except ManifestLockBusy:
+                raise PairingError(
+                    "ENROLLMENT_REFUSED",
+                    "another command is changing ROBOT.md. ROBOT.md was not changed; try again when it is done.",
+                    409,
+                ) from None
+            except OSError as exc:  # the lock file could not be opened
+                raise PairingError(
+                    "ENROLLMENT_REFUSED",
+                    f"the manifest lock could not be taken ({type(exc).__name__}). ROBOT.md was not changed.",
+                    409,
+                ) from None
+            with self._lock:
+                return self._enroll_approver_locked(
+                    pairing_id=pairing_id, operator=operator, fingerprint=fingerprint, match_code=match_code
+                )
+
+    def _manifest_text_verifies(self, text: str) -> bool:
+        """True when ``text`` carries a signature that verifies with the cell's public key."""
+        from .gate import _verify_manifest_text_at
+
+        pub = _rkf(self.root / self.config.public_key_path) if self.config.public_key_path else None
+        try:
+            return bool(_verify_manifest_text_at(text, pub, expected_kid=self.config.signing_kid).valid)
+        except Exception:  # noqa: BLE001 - a key that cannot be read does not verify
+            return False
+
+    def _enroll_approver_locked(
+        self,
+        *,
+        pairing_id: str,
+        operator: str,
+        fingerprint: str | None,
+        match_code: str | None,
+    ) -> tuple[bool, dict[str, Any]]:
+        """enroll_approver with the manifest lock and the runtime lock held."""
         from .gate import _resolve_signing_key_path
 
-        with self._lock:
-            key_path, _src = _resolve_signing_key_path(self.root, self.config.private_key_path)
-            if key_path is None or not Path(key_path).exists():
-                raise PairingError("CELL_KEY_UNAVAILABLE", "no cell signing key to re-sign ROBOT.md", 409)
-            try:
-                pe = self.pairing.confirm(pairing_id, fingerprint, match_code=match_code)
-            except EnrollmentLocked as exc:
-                self._revoke_device_for_pairing(exc.enrollment.device_id, "match_code_locked")
-                raise
-            device = self.device_bearers.get(pe.device_id)
-            if pe.match_code_supported and (device is None or device.revoked):
-                self.pairing.finish(pe)
-                raise PairingError("ENROLLMENT_NOT_FOUND", "the device of this enrollment was revoked; pair again", 404)
-            audit_path = self.root / self.config.audit_path
-            rid = self._active_robot_id()
-            pinned = self._pinned_approver_for(pe.entry) if pe.match_code_supported else None
-            if pinned is not None:
-                self.device_bearers.confirm(pe.device_id, pinned.principal_id)
-                self.pairing.finish(pe)
-                rec = append_audit_record(
-                    audit_path,
-                    event="approvers.enroll",
-                    decision="ALLOW",
-                    details={
-                        "pairing_id": pe.pairing_id,
-                        "device_id": pe.device_id,
-                        "principal_id": pinned.principal_id,
-                        "fingerprint": pe.fingerprint,
-                        "key_storage": pe.entry.get("key_storage"),
-                        "operator": operator[:80],
-                        "confirmed_by": "match_code",
-                        "already_pinned": True,
-                        "manifest_resigned": False,
-                    },
-                )
-                return True, {
-                    "enrolled": True,
-                    "already_pinned": True,
+        key_path, _src = _resolve_signing_key_path(self.root, self.config.private_key_path)
+        if key_path is None or not Path(key_path).exists():
+            raise PairingError("CELL_KEY_UNAVAILABLE", "no cell signing key to re-sign ROBOT.md", 409)
+        md_path = self.root / self.config.manifest_path
+        try:
+            text = md_path.read_text(encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            raise PairingError(
+                "ENROLLMENT_REFUSED", f"ROBOT.md could not be read ({type(exc).__name__}). ROBOT.md was not changed.", 409
+            ) from None
+        # The gate never signs a ROBOT.md that does not verify now: that would bless an edit no
+        # person signed. Checked before the code, so no attempt is used.
+        if not self._manifest_text_verifies(text):
+            raise PairingError(
+                CODE_MANIFEST_SIGNATURE_INVALID,
+                "ROBOT.md is not signed or its signature does not verify. Check what changed in it, then "
+                "run robot-gate sign. ROBOT.md was not changed.",
+                409,
+            )
+        try:
+            pe = self.pairing.confirm(pairing_id, fingerprint, match_code=match_code)
+        except EnrollmentLocked as exc:
+            self._revoke_device_for_pairing(exc.enrollment.device_id, "match_code_locked")
+            raise
+        device = self.device_bearers.get(pe.device_id)
+        if pe.match_code_supported and (device is None or device.revoked):
+            self.pairing.finish(pe)
+            raise PairingError("ENROLLMENT_NOT_FOUND", "the device of this enrollment was revoked; pair again", 404)
+        audit_path = self.root / self.config.audit_path
+        rid = self._active_robot_id()
+        pinned = self._pinned_approver_for(pe.entry) if pe.match_code_supported else None
+        if pinned is not None:
+            self.device_bearers.confirm(pe.device_id, pinned.principal_id)
+            self.pairing.finish(pe)
+            rec = append_audit_record(
+                audit_path,
+                event="approvers.enroll",
+                decision="ALLOW",
+                details={
+                    "pairing_id": pe.pairing_id,
+                    "device_id": pe.device_id,
                     "principal_id": pinned.principal_id,
                     "fingerprint": pe.fingerprint,
-                    "device_id": pe.device_id,
+                    "key_storage": pe.entry.get("key_storage"),
+                    "operator": operator[:80],
+                    "confirmed_by": "match_code",
+                    "already_pinned": True,
                     "manifest_resigned": False,
-                    "trust_level": self.trust_ladder.get(rid).level.name,
-                    "mode": self.mode,
-                    "audit_hash": rec["hash"],
-                    "note": "This key was already pinned. ROBOT.md was not changed; the phone's access is now full.",
-                }
-            md_path = self.root / self.config.manifest_path
-            try:
-                new_text = add_approver_to_manifest_text(md_path.read_text(encoding="utf-8"), pe.entry)
-            except ValueError as exc:
-                raise PairingError("ENROLLMENT_REFUSED", str(exc), 409) from exc
-            md_path.write_text(new_text, encoding="utf-8")
-            sign_manifest(md_path, Path(key_path), self.config.signing_kid)
-            # The manifest write succeeded: only now is the enrollment done.
-            self.pairing.finish(pe)
-            if self.mode == "armed":
-                self.disarm()
-            dem = None
-            if self.trust_ladder.get(rid).level > TrustLevel.L0_OBSERVE:
-                dem = self.trust_ladder.demote_on_fault(rid, reason="approvers_changed", target_level=TrustLevel.L0_OBSERVE)
-            self.hitl.void_attestation("approvers_changed")
-            if pe.match_code_supported:
-                self.device_bearers.confirm(pe.device_id, pe.entry["principal_id"])
-            else:
-                self.device_bearers.set_principal(pe.device_id, pe.entry["principal_id"])
-            details = {
-                "pairing_id": pe.pairing_id,
-                "device_id": pe.device_id,
-                "principal_id": pe.entry["principal_id"],
-                "fingerprint": pe.fingerprint,
-                "key_storage": pe.entry.get("key_storage"),
-                "operator": operator[:80],
-                "manifest_resigned": True,
-                "demoted_to": TrustLevel.L0_OBSERVE.name if dem else None,
-            }
-            if pe.match_code_supported:
-                details["confirmed_by"] = "match_code"
-                details["already_pinned"] = False
-            rec = append_audit_record(audit_path, event="approvers.enroll", decision="ALLOW", details=details)
-            body = {
+                },
+            )
+            return True, {
                 "enrolled": True,
-                "principal_id": pe.entry["principal_id"],
+                "already_pinned": True,
+                "principal_id": pinned.principal_id,
                 "fingerprint": pe.fingerprint,
-                "manifest_resigned": True,
+                "device_id": pe.device_id,
+                "manifest_resigned": False,
                 "trust_level": self.trust_ladder.get(rid).level.name,
                 "mode": self.mode,
                 "audit_hash": rec["hash"],
-                "note": "ROBOT.md was re-signed; run POST /v1/check before arming again.",
+                "note": "This key was already pinned. ROBOT.md was not changed; the phone's access is now full.",
             }
-            if pe.match_code_supported:
-                body["already_pinned"] = False
-                body["device_id"] = pe.device_id
-            return True, body
+        try:
+            new_text = add_approver_to_manifest_text(text, pe.entry)
+        except ValueError as exc:
+            raise PairingError("ENROLLMENT_REFUSED", str(exc), 409) from exc
+        # Signed in memory and verified before anything is written.
+        try:
+            signed_text, _sig = sign_manifest_text(new_text, Path(key_path), self.config.signing_kid)
+        except Exception as exc:  # noqa: BLE001 - a broken key is a plain refusal
+            raise PairingError(
+                "ENROLLMENT_REFUSED",
+                f"the cell key could not sign ROBOT.md ({type(exc).__name__}). ROBOT.md was not changed.",
+                409,
+            ) from None
+        if not self._manifest_text_verifies(signed_text):
+            raise PairingError(
+                "ENROLLMENT_REFUSED",
+                "the re-signed ROBOT.md did not verify with the cell's public key. ROBOT.md was not changed.",
+                409,
+            )
+        # The cell is made safe before ROBOT.md changes: disarmed, at L0 (a demote disarms too)
+        # and without an E-stop statement. If the write then fails it stays that way.
+        if self.mode == "armed":
+            self.disarm()
+        dem = None
+        if self.trust_ladder.get(rid).level > TrustLevel.L0_OBSERVE:
+            dem = self.trust_ladder.demote_on_fault(rid, reason="approvers_changed", target_level=TrustLevel.L0_OBSERVE)
+        self.hitl.void_attestation("approvers_changed")
+        try:
+            write_manifest_text(md_path, signed_text)
+        except ManifestWriteError as exc:
+            raise PairingError(
+                "ENROLLMENT_REFUSED",
+                f"{exc}. ROBOT.md was not changed. The cell was already disarmed and set to L0.",
+                409,
+            ) from None
+        # The manifest write succeeded: only now is the enrollment done.
+        self.pairing.finish(pe)
+        if pe.match_code_supported:
+            self.device_bearers.confirm(pe.device_id, pe.entry["principal_id"])
+        else:
+            self.device_bearers.set_principal(pe.device_id, pe.entry["principal_id"])
+        details = {
+            "pairing_id": pe.pairing_id,
+            "device_id": pe.device_id,
+            "principal_id": pe.entry["principal_id"],
+            "fingerprint": pe.fingerprint,
+            "key_storage": pe.entry.get("key_storage"),
+            "operator": operator[:80],
+            "manifest_resigned": True,
+            "demoted_to": TrustLevel.L0_OBSERVE.name if dem else None,
+        }
+        if pe.match_code_supported:
+            details["confirmed_by"] = "match_code"
+            details["already_pinned"] = False
+        rec = append_audit_record(audit_path, event="approvers.enroll", decision="ALLOW", details=details)
+        body = {
+            "enrolled": True,
+            "principal_id": pe.entry["principal_id"],
+            "fingerprint": pe.fingerprint,
+            "manifest_resigned": True,
+            "trust_level": self.trust_ladder.get(rid).level.name,
+            "mode": self.mode,
+            "audit_hash": rec["hash"],
+            "note": "ROBOT.md was re-signed; run POST /v1/check before arming again.",
+        }
+        if pe.match_code_supported:
+            body["already_pinned"] = False
+            body["device_id"] = pe.device_id
+        return True, body
 
     def _revoke_device_for_pairing(self, device_id: str, reason: str) -> bool:
         """Revoke one device for a pairing reason and audit it as ``pair.revoke``. The revoke
@@ -3096,6 +3190,23 @@ class RobotGateRuntime:
 
         return self._ready_cache.get("approvers", key, compute)
 
+    def _ready_manifest_invalid(self) -> bool:
+        """True when ROBOT.md and the cell's public key are there and the signature does not
+        verify (a cell without a public key has no signature to break). Cached on the files."""
+        paths = self._ready_paths()
+        md, pub = paths["manifest"], paths["public_key"]
+
+        def compute() -> bool:
+            if pub is None or not Path(pub).exists() or not Path(md).exists():
+                return False
+            try:
+                text = Path(md).read_text(encoding="utf-8")
+            except (OSError, ValueError):
+                return True
+            return not self._manifest_text_verifies(text)
+
+        return bool(self._ready_cache.get("manifest_sig", _StatKeyedCache.stat_key(self._present([md, pub])), compute))
+
     def _ready_cell_facts(self) -> dict[str, Any]:
         """RURI, cell id and E-stop devices from ROBOT.md (a YAML parse), cached on its stat."""
         md = self.root / self.config.manifest_path
@@ -3226,6 +3337,10 @@ class RobotGateRuntime:
         blocked_by: str | None = None
         if hold:
             nxt, blocked_by = "hold_latched", "hold_latched"
+        elif self._ready_manifest_invalid():
+            # ROBOT.md was changed after it was signed: no step can be done until a person checks
+            # the change and runs robot-gate sign (enrolling would be refused).
+            nxt, blocked_by = "manifest_invalid", "manifest_signature"
         elif self._ready_watchdog_blocks():
             nxt, blocked_by = "watchdog", "watchdog"
         else:

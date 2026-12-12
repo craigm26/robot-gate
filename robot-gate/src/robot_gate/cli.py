@@ -836,12 +836,43 @@ def _cmd_sign(args: argparse.Namespace) -> int:
     if priv is None or not priv.exists():
         print("error: no signing key found. Run `robot-gate init --sign` to create one.", file=sys.stderr)
         return 2
+    from .manifest import ManifestLockBusy, ManifestWriteError, manifest_lock, sign_manifest_text, write_manifest_text
+
+    # Under the manifest lock, the way the gate changes ROBOT.md: read once, check that it
+    # parses, sign that text in memory, then put it in place in one step. It signs what is there.
     try:
-        load_manifest(manifest_path)
-    except Exception as exc:  # noqa: BLE001
-        print(f"error: ROBOT.md does not parse, so it was not signed: {exc}", file=sys.stderr)
+        with manifest_lock(root):
+            text = manifest_path.read_text(encoding="utf-8")
+            try:
+                parsed = load_manifest(manifest_path)
+            except Exception as exc:  # noqa: BLE001
+                print(f"error: ROBOT.md does not parse, so it was not signed: {exc}", file=sys.stderr)
+                return 2
+            if parsed.raw_text != text:
+                print("error: ROBOT.md changed while it was read. Nothing was changed; run sign again.", file=sys.stderr)
+                return 2
+            try:
+                signed_text, _sig = sign_manifest_text(text, priv, cfg.signing_kid)
+            except Exception as exc:  # noqa: BLE001 - a broken key is a plain refusal
+                print(
+                    f"error: the cell key could not sign ROBOT.md ({type(exc).__name__}). Nothing was changed.",
+                    file=sys.stderr,
+                )
+                return 2
+            write_manifest_text(manifest_path, signed_text)
+    except ManifestLockBusy:
+        print(
+            "error: another command is changing ROBOT.md (the manifest lock is held). Nothing was changed. "
+            "Try again when it is done.",
+            file=sys.stderr,
+        )
         return 2
-    sign_manifest(manifest_path, priv, cfg.signing_kid)
+    except ManifestWriteError as exc:
+        print(f"error: {exc}. Nothing was changed.", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"error: ROBOT.md could not be read or locked ({type(exc).__name__}). Nothing was changed.", file=sys.stderr)
+        return 2
     print(f"Signed {manifest_path} (kid={cfg.signing_kid}, key from {source}).")
     print("Next: `robot-gate change --dir .` to record what changed and re-run the checks.")
     return 0

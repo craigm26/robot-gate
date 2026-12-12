@@ -702,6 +702,18 @@ def run_gate_check(
         )
 
 
+def _verify_manifest_text_at(text: str, pub_key_path: Path | None, *, expected_kid: str | None) -> Any:
+    """Verify ROBOT.md ``text`` (already read) with the public key file at ``pub_key_path``."""
+    from .manifest import SignatureCheckResult, verify_manifest_text
+
+    if pub_key_path is None or not Path(pub_key_path).exists():
+        return SignatureCheckResult(valid=False, kid=None, reason=f"public key not found: {pub_key_path}")
+    pub, problem = pqsig.try_load_public_keys(pub_key_path)
+    if pub is None:
+        return SignatureCheckResult(valid=False, kid=None, reason=problem or "public key unreadable")
+    return verify_manifest_text(text, pub, expected_kid=expected_kid)
+
+
 def _run_gate_check_locked(
     workspace_root: Path,
     config: GateConfig,
@@ -745,7 +757,25 @@ def _run_gate_check_locked(
     s1_failures: list[str] = []
     s1_metrics: dict[str, Any] = {"signing_key_source": signing_key_source}
     try:
+        # The signature first, on the text read once: an envelope is never built, signed or
+        # written from a ROBOT.md that does not verify.
+        md_text = manifest_path.read_text(encoding="utf-8")
+        manifest_verified = not config.require_signed_manifest
+        if config.require_signed_manifest:
+            sig_res = _verify_manifest_text_at(md_text, pub_key_path, expected_kid=config.signing_kid)
+            s1_metrics["signature_verified_via"] = sig_res.verified_via
+            s1_metrics["signature_kid"] = sig_res.kid
+            s1_metrics["signature_profile"] = sig_res.profile
+            if not sig_res.valid:
+                s1_failures.append(f"manifest signature invalid: {sig_res.reason}")
+            else:
+                manifest_verified = True
+        else:
+            s1_metrics["signature_required"] = False
         manifest = load_manifest(manifest_path)
+        if manifest.raw_text != md_text:
+            s1_failures.append("ROBOT.md changed while the check read it; run the check again")
+            manifest_verified = False
         embodiment = manifest.get_embodiment(config.embodiment)
         embodiment_name = embodiment.name
         s1_metrics["embodiment"] = embodiment.name
@@ -764,6 +794,8 @@ def _run_gate_check_locked(
         s1_metrics["bounded_envelope_check"] = env_note
         if not env_ok:
             s1_failures.append(env_note)
+        elif not manifest_verified:
+            s1_metrics["envelope_written"] = False
         else:
             # Export & sign Envelope 0.2 (pqc-hybrid-v1 entry over RFC 8785 JCS, bounded-embodiment slot)
             env_out = root / ".robot-gate" / "envelope.json"
@@ -779,17 +811,6 @@ def _run_gate_check_locked(
                         s1_failures.append(f"bounded-embodiment envelope signature invalid: {vsig_note}")
             else:
                 atomic_write_text(env_out, json.dumps(env_doc, indent=2) + "\n")
-        if config.require_signed_manifest:
-            sig_res = verify_manifest_signature(
-                manifest_path, pub_key_path, expected_kid=config.signing_kid
-            )
-            s1_metrics["signature_verified_via"] = sig_res.verified_via
-            s1_metrics["signature_kid"] = sig_res.kid
-            s1_metrics["signature_profile"] = sig_res.profile
-            if not sig_res.valid:
-                s1_failures.append(f"manifest signature invalid: {sig_res.reason}")
-        else:
-            s1_metrics["signature_required"] = False
     except Exception as exc:
         s1_failures.append(f"failed to load ROBOT.md: {exc}")
 
