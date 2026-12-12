@@ -46,7 +46,8 @@ sudo find /opt/robot-gate/cell/.robot-gate -type f -name '*.key*' -exec chmod 60
 sudo usermod -aG dialout robot-gate
 sudo gpasswd -d "$USER" dialout   # log out and in again afterwards
 
-# 4. Network secrets for a LAN bind (GRAFT_API_TOKEN is required off loopback).
+# 4. Network secrets for a LAN bind (GRAFT_API_TOKEN is required off loopback; see
+#    "Network bind" below).
 sudo install -d -m 700 -o root -g root /etc/robot-gate
 sudo install -m 600 -o root -g root /dev/null /etc/robot-gate/robot-gate.env
 sudoedit /etc/robot-gate/robot-gate.env    # GRAFT_API_TOKEN=<long random value>
@@ -60,6 +61,41 @@ sudo systemctl enable --now robot-gate
 `robot-gate serve` refuses to start while the cell signing key, the TLS key, the
 bearer store or the clear token file is readable by its group or by others, and
 prints which file and the `chmod` that fixes it.
+
+The folders matter too: a 0600 key in a folder others can write can be replaced.
+robot-gate creates `.robot-gate/keys`, `.robot-gate/tls` and `.robot-gate/memory`
+owner-only (0700). When one of them, or the folder of a key kept elsewhere, is open
+to group or others, or `.robot-gate` itself is writable by them, `serve` prints one
+warning line per folder with the exact command (`chmod 700 <folder>` or
+`chmod go-w <folder>`) and still starts. A later release will refuse to start
+instead.
+
+## Servo port
+
+A gate drives one servo bus, on one port chosen when it starts: `serial_port` in
+`gate.yaml`, then the `BOB_SERIAL_PORT` environment variable, then the only device
+in `/dev/serial/by-id` when there is exactly one, then `/dev/ttyACM0`. When a
+`/dev/serial/by-id` name points at the same device, the gate uses that name, since a
+`ttyACM` number can change after a replug. A request that names any other port is
+refused with `PORT_NOT_CONFIGURED`. Reading the servos (`GET /v1/servos/read`) never
+changes the hardware baseline; saving one is `POST /v1/snapshot` with `{"live": true}`.
+
+## Network bind
+
+The gate decides who is calling from the address of each connection, never from a
+forwarded header (`serve` runs uvicorn with proxy headers off).
+
+- A caller on the gate host itself (a loopback address) is treated the same on every
+  bind: reads are open, and changes need `GRAFT_API_TOKEN` when one is configured.
+- On a network bind, a caller from another machine needs a credential for every
+  request, reads included: `Authorization: Bearer <GRAFT_API_TOKEN>`, or a device
+  bearer whose scopes cover the route. Only `POST /v1/hold`, `POST /v1/estop`,
+  `POST /v1/pair/complete` and `GET /v1/health` are open. The `/api/` routes follow
+  the same rule as `/v1/`. A browser on another machine can therefore not load the
+  console page without a token.
+- `/v1/release`, `/v1/estop/clear`, `/v1/interop/peers`, `/v1/pair/begin`,
+  `/v1/pair/revoke`, `/v1/approvers/enroll` and `/v1/console/tls` answer only a
+  caller on the gate host, with the clear token. Clearing a HOLD is done at the cell.
 
 ## TLS
 
@@ -77,7 +113,7 @@ The HearAura cockpit refuses to pair with a non-loopback gate that has no TLS.
 ## Pairing, enrollment and device bearers
 
 1. At the console, enter the clear token and press **Show Pairing QR**
-   (`POST /v1/pair/begin`, loopback and clear token only). The QR holds the gate URL,
+   (`POST /v1/pair/begin`, a caller on the gate host and the clear token only). The QR holds the gate URL,
    the TLS pin, the RURI, the cell key, a one-time code (120 s, one use) and an Auth
    QR session id.
 2. The phone scans it, makes its approver key behind Face ID, and sends the code and
