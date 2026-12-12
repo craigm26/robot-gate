@@ -1934,15 +1934,20 @@ def _main_thread() -> bool:
     return threading.current_thread() is threading.main_thread()
 
 
+def _signals(*names: str) -> list[Any]:
+    return [getattr(signal, n) for n in names if hasattr(signal, n)]
+
+
 @contextlib.contextmanager
 def _signals_ignored():
-    """Ctrl-C, SIGHUP and SIGTERM are ignored inside, so a second press cannot cut a revoke or
-    the enrollment call short. Each call inside has its own time limit."""
+    """Ctrl-C, Ctrl-\\, Ctrl-Z, SIGHUP, SIGTERM and SIGTTOU are ignored inside, so a second press
+    cannot cut a revoke or the enrollment call short, and putting the terminal back never stops
+    the process. Each call inside has its own time limit."""
     if not _main_thread():
         yield
         return
     old = {}
-    for s in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+    for s in _signals("SIGINT", "SIGHUP", "SIGTERM", "SIGQUIT", "SIGTSTP", "SIGTTOU"):
         with contextlib.suppress(OSError, ValueError):
             old[s] = signal.signal(s, signal.SIG_IGN)
     try:
@@ -2618,15 +2623,18 @@ class _PairRun:
                     status, doc = self.console("POST", "/v1/approvers/enroll", {
                         "pairing_id": pid, "match_code": code, "tier": "commission", "operator": "phone pair"},
                         timeout=15.0)
+                    # Read inside the block: a stop that lands right after the reply cannot make
+                    # the last sentence say "Nothing was enrolled" (RS3-07).
+                    if status == 200 and doc.get("enrolled") is True:
+                        self.enrolled = True
+                        self.enrolled_device = dev_id
             except pl.ConsoleRequestFailed as exc:
                 raise self.fail(f"The gate did not answer the enrollment ({_clean(exc, 120)}), so this command "
                                 "cannot tell whether it took the code. Nothing more is sent; this run's device "
                                 "is removed.", extra=["   Run robot-gate phone status, then robot-gate phone pair again."]) from None
             code = ""
             err = _clean(doc.get("code"), 40)
-            if status == 200 and doc.get("enrolled") is True:
-                self.enrolled = True
-                self.enrolled_device = dev_id
+            if self.enrolled:
                 break
             if status == 409 and err == "MATCH_CODE_MISMATCH":
                 left = doc.get("attempts_left")
@@ -2786,25 +2794,30 @@ def make_pairing_qr(link: str) -> Any:
 
 @contextlib.contextmanager
 def _pair_signals(run: _PairRun):
-    """While inside: SIGTERM and SIGHUP stop the run like Ctrl-C, so every cleanup step runs; a
-    window size change asks for a redraw."""
+    """While inside: SIGTERM, SIGHUP and SIGQUIT (Ctrl-\\) stop the run like Ctrl-C, so every
+    cleanup step runs; Ctrl-Z (SIGTSTP) and SIGTTOU are ignored, so the run is never left stopped
+    with the QR up and the window open (RS3-04); a window size change asks for a redraw."""
     if not _main_thread():
         yield
         return
 
     def stop(signum: int, _frame: Any) -> None:
-        for s in (signal.SIGHUP, signal.SIGTERM):
+        for s in _signals("SIGHUP", "SIGTERM", "SIGQUIT"):
             with contextlib.suppress(OSError, ValueError):
                 signal.signal(s, signal.SIG_IGN)  # one is enough; the cleanup must not be cut short
         # A hung-up terminal makes the writes fail, and PairTerminal then drops them; a SIGHUP
         # sent by hand leaves the terminal working, so the screen is still put back.
-        raise Stopped("SIGHUP" if signum == signal.SIGHUP else "SIGTERM")
+        names = {getattr(signal, "SIGHUP", None): "SIGHUP", getattr(signal, "SIGQUIT", None): "SIGQUIT"}
+        raise Stopped(names.get(signum, "SIGTERM"))
 
     def winch(_signum: int, _frame: Any) -> None:
         run.resized = True
 
     old: dict[int, Any] = {}
-    for s, h in ((signal.SIGHUP, stop), (signal.SIGTERM, stop), (signal.SIGWINCH, winch)):
+    handlers = [(s, stop) for s in _signals("SIGHUP", "SIGTERM", "SIGQUIT")]
+    handlers += [(s, signal.SIG_IGN) for s in _signals("SIGTSTP", "SIGTTOU")]
+    handlers += [(s, winch) for s in _signals("SIGWINCH")]
+    for s, h in handlers:
         with contextlib.suppress(OSError, ValueError, AttributeError):
             old[s] = signal.signal(s, h)
     try:
@@ -2819,6 +2832,7 @@ _STOP_WORDS = {
     "q": "Stopped.",
     "SIGTERM": "Stopped by SIGTERM.",
     "SIGHUP": "Stopped: the terminal hung up (SIGHUP).",
+    "SIGQUIT": "Stopped by Ctrl-\\ (SIGQUIT).",
     "the input ended": "Stopped: the input ended.",
 }
 

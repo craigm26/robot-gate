@@ -1322,3 +1322,43 @@ def test_rs3_06_another_listener_during_the_qr_ends_the_run(rig: RealGateRig, tm
     assert rc == 1, text
     assert f"[!!] {phone_cli.NOT_ITSELF_SENTENCE}: " in text and text.rstrip().count("[!!]") == 1
     assert "Nothing was enrolled." in text and len(rig.links) == 1
+
+
+# --- RS3-07: the last sentence is true -------------------------------------------------------------------
+
+
+def test_rs3_07_a_stop_right_after_the_enroll_reply_says_enrolled(rig: RealGateRig,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reviewer's case: a Ctrl-C landing just after the enroll call returned made the run say
+    "Nothing was enrolled" and revoke the phone it had just enrolled."""
+    import contextlib
+
+    real_block = phone_cli._signals_ignored
+    real_console = phone_cli._PairRun.console
+    state = {"enroll_sent": False, "fired": False}
+
+    def console(self: Any, method: str, path: str, obj: Any, **kw: Any) -> Any:
+        if path == "/v1/approvers/enroll":
+            state["enroll_sent"] = True
+        return real_console(self, method, path, obj, **kw)
+
+    @contextlib.contextmanager
+    def block_then_ctrl_c():
+        with real_block():
+            yield
+        if state["enroll_sent"] and not state["fired"]:
+            state["fired"] = True
+            raise KeyboardInterrupt  # a Ctrl-C that lands as the block ends
+
+    monkeypatch.setattr(phone_cli._PairRun, "console", console)
+    monkeypatch.setattr(phone_cli, "_signals_ignored", block_then_ctrl_c)
+    person = Person(rig, Phone("approver-new-phone"))
+    before = rig.approver_count()
+    rc, term = run(rig, person)
+    text = plain(term.text())
+    assert state["fired"] and rc == 1, text
+    assert "Stopped (Ctrl-C). The phone was enrolled before that. Run robot-gate phone status." in text
+    assert "Nothing was enrolled" not in text
+    assert rig.approver_count() == before + 1
+    (dev,) = device_for(rig, person.result["pairing_id"])
+    assert dev["revoked"] is False
