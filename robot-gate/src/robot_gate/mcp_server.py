@@ -1926,7 +1926,11 @@ def _gate_url(scheme: str, host: str, port: int) -> str:
 def _hold_one_gate(target: dict[str, Any], reason: str, deadline: float, out: dict[str, Any]) -> None:
     """POST /v1/hold to one gate, then read which cell it serves (GET /v1/ready). Fills ``out``.
     Never raises. ``target``: host, port, schemes (tried in order: https only when pinned or
-    named), pin (SHA-256 of the certificate the gate must present, or None)."""
+    named), pin (SHA-256 of the cell's own certificate, or None).
+
+    A gate that presents another certificate than the pin still gets the HOLD: a HOLD carries
+    no secret, and a stop is never withheld. Such a gate is never counted as this cell's
+    (``out["error"]`` is then ``_CERT_NOT_THIS_CELLS``)."""
     import hashlib
     import http.client
     import ssl
@@ -1936,8 +1940,10 @@ def _hold_one_gate(target: dict[str, Any], reason: str, deadline: float, out: di
         return max(0.05, deadline - time.monotonic())
 
     host, port, pin = str(target["host"]), int(target["port"]), target.get("pin")
+    other_certificate = False
 
     def connect(scheme: str) -> Any:
+        nonlocal other_certificate
         if scheme == "https":
             if pin:
                 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -1952,8 +1958,7 @@ def _hold_one_gate(target: dict[str, Any], reason: str, deadline: float, out: di
         if scheme == "https" and pin:
             der = conn.sock.getpeercert(binary_form=True) or b""
             if hashlib.sha256(der).hexdigest() != pin:
-                conn.close()
-                raise _NotThisCellsCertificate()
+                other_certificate = True  # the HOLD is sent all the same; see the docstring
         return conn
 
     def exchange(scheme: str, method: str, path: str, body: bytes | None) -> tuple[int, Any]:
@@ -1979,10 +1984,6 @@ def _hold_one_gate(target: dict[str, Any], reason: str, deadline: float, out: di
         out["url"] = _gate_url(scheme, host, port)
         try:
             status, doc = exchange(scheme, "POST", "/v1/hold", body)
-        except _NotThisCellsCertificate:
-            out["error"] = "the certificate the gate presented is not this cell's"
-            out["say"] = f"the gate at {out['url']} presented a certificate that is not this cell's, so no HOLD was sent to it"
-            return
         except ssl.SSLError as exc:
             if i + 1 < len(schemes):
                 continue  # it does not speak TLS: the next scheme
@@ -2002,9 +2003,13 @@ def _hold_one_gate(target: dict[str, Any], reason: str, deadline: float, out: di
     out["gate_reports_latched"] = reports
     if isinstance(doc, dict):
         out["hold_complete"] = doc.get("hold_complete")
+    if other_certificate:
+        out["error"] = _CERT_NOT_THIS_CELLS
     if not reports:
         out["say"] = f"something answered at {out['url']} (HTTP {status}) but did not report a latched HOLD"
         return
+    if other_certificate:
+        return  # never matched to this cell: no need to ask which cell it serves
     # Which cell does this gate serve? Its /v1/ready names it (read only).
     try:
         r_status, r_doc = exchange(scheme, "GET", "/v1/ready", None)
@@ -2018,8 +2023,8 @@ def _hold_one_gate(target: dict[str, Any], reason: str, deadline: float, out: di
     )
 
 
-class _NotThisCellsCertificate(Exception):
-    """The TLS gate presented a certificate other than the cell's own."""
+#: Why a TLS gate that took the HOLD is not counted as this cell's gate.
+_CERT_NOT_THIS_CELLS = "the certificate the gate presented is not this cell's"
 
 
 def _hold_serving_gate(
@@ -2111,6 +2116,11 @@ def _hold_serving_gate(
             res["error"] = res["error"] or f"no reply within {timeout_s:g} s"
             res["answered"] = False
             res["say"] = f"no reply from {res['url']} within {timeout_s:g} s; it may or may not have latched"
+        elif res.get("gate_reports_latched") and res.get("error") == _CERT_NOT_THIS_CELLS:
+            res["say"] = (
+                f"a gate at {res['url']} reports the HOLD latched, but it presented a certificate that is "
+                "not this cell's, so it is not counted as this cell's gate"
+            )
         elif res.get("gate_reports_latched"):
             robot = res.get("robot")
             if isinstance(mine, dict) and isinstance(robot, dict) and robot.get("cell_id") and robot.get("ruri"):

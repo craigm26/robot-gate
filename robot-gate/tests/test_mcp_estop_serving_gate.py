@@ -232,9 +232,12 @@ def test_a_tls_gate_is_reached_over_https_pinned_to_the_cells_certificate(
     assert sg["url"] == f"https://127.0.0.1:{gate.port}" and sg["hold_latched"] is True
 
 
-def test_a_tls_gate_with_another_certificate_gets_no_request(
+def test_a_tls_gate_with_another_certificate_still_gets_the_hold_and_is_not_counted(
     tmp_path: Path, monkeypatch: Any, refused_ports: list[int]
 ) -> None:
+    """The gate that holds the serve lock presents another certificate than the file in the cell
+    (the file was replaced while the gate runs, say). A HOLD carries no secret and a stop is
+    never withheld: the gate gets it. It is not reported as this cell's gate, whatever it says."""
     from robot_gate.device_auth import TLS_DIR_REL, ensure_self_signed_cert
 
     srv = _server(tmp_path, monkeypatch)
@@ -247,9 +250,33 @@ def test_a_tls_gate_with_another_certificate_gets_no_request(
     finally:
         lock.release()
         gate.close()
-    assert gate.requests == []
+    assert refused_ports == []
+    assert gate.requests == [("POST", "/v1/hold", {"reason": "tls"})]  # the HOLD, and no question after it
     sg = out["serving_gate"]
-    assert sg["hold_latched"] is False and "certificate" in sg["say"]
+    assert sg["answered"] is True and sg["hold_latched"] is False
+    assert "reports the HOLD latched" in sg["say"] and "not this cell's" in sg["say"]
+    assert "Only this MCP server's own runtime is held for certain" in sg["say"]
+    assert srv.runtime.estop_latched is True
+
+
+def test_a_tls_gate_with_another_certificate_that_does_not_latch_says_so(
+    tmp_path: Path, monkeypatch: Any, refused_ports: list[int]
+) -> None:
+    from robot_gate.device_auth import TLS_DIR_REL, ensure_self_signed_cert
+
+    srv = _server(tmp_path, monkeypatch)
+    ensure_self_signed_cert(srv.root / TLS_DIR_REL)
+    cert, key, _sha, _created = ensure_self_signed_cert(tmp_path / "elsewhere-tls")
+    gate = StandInGate(reply={"detail": "no"}, status=404, robot=_this_cell(srv), tls=(cert, key))
+    lock = _serve_lock(srv.root, "127.0.0.1", gate.port)
+    try:
+        out = srv._call_tool("robot_estop", {"reason": "tls"})
+    finally:
+        lock.release()
+        gate.close()
+    assert [r[:2] for r in gate.requests] == [("POST", "/v1/hold")]
+    sg = out["serving_gate"]
+    assert sg["hold_latched"] is False and "did not report a latched HOLD" in sg["say"]
     assert srv.runtime.estop_latched is True
 
 
