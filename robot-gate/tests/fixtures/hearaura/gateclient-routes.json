@@ -1,5 +1,5 @@
 {
-  "_source": "What the HearAura iPhone app sends to robot-gate, as read from its GateClient.swift, GateProposal.swift, GraftAssistHost.swift and CockpitController.swift in versions 1.7.1 and 1.8.0 (2026-12-11). The app's source is private, so this file is the public record of that contract. Keep it in step by hand: when the app adds, drops or changes a request, update this file in the same change as the phone link's allowlists in src/robot_gate/phone_link.py; tests/test_phone_link.py checks that the two are equal. Entries under link_routes are answered or added by the phone link itself in robot-gate 0.9.0; the app starts calling them in the next stage. GET /v1/camera/frame.jpg (with an optional ?source=wrist or ?source=oakd) is added by the phone link in robot-gate 0.9.1, off unless turned on at the robot; the app starts calling it in its next build.",
+  "_source": "What the HearAura iPhone app sends to robot-gate, as read from its GateClient.swift, GateProposal.swift, GraftAssistHost.swift and CockpitController.swift in versions 1.7.1 and 1.8.0 (2026-12-11). The app's source is private, so this file is the public record of that contract. Keep it in step by hand: when the app adds, drops or changes a request, update this file in the same change as the phone link's allowlists in src/robot_gate/phone_link.py; tests/test_phone_link.py checks that the two are equal. Entries under link_routes are answered or added by the phone link itself in robot-gate 0.9.0; the app starts calling them in the next stage. GET /v1/camera/frame.jpg (with an optional ?source=wrist or ?source=oakd) is added by the phone link in robot-gate 0.9.1, off unless turned on at the robot; the app starts calling it in its next build. GET /v1/activity (what a running sequence is doing) is also added in 0.9.1, for the same build.",
   "schema": "robot-gate.test-fixture.hearaura-gateclient/0.1",
   "app_versions": ["1.7.1", "1.8.0"],
   "app_routes": [
@@ -27,6 +27,7 @@
     ["POST", "/v1/trust/request-promotion"]
   ],
   "link_routes": [
+    ["GET", "/v1/activity"],
     ["GET", "/v1/camera/frame.jpg"],
     ["GET", "/v1/phone/hello"],
     ["GET", "/v1/ready"],
