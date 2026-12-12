@@ -12,13 +12,23 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import hashlib
 import json
 import os
+import secrets
+import stat
+import threading
 import time
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
+
+try:  # POSIX: one live check at a time across processes (the gate, the CLI, the MCP server)
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms fall back to a process-local lock
+    fcntl = None  # type: ignore[assignment]
 
 import yaml
 
@@ -48,6 +58,77 @@ from .telemetry import (
     TelemetryProvider,
     evaluate_hardware_drift,
 )
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` so that a reader sees the whole old file or the whole new one.
+
+    The text goes to a temporary file in the same folder, is flushed to disk, then renamed
+    over ``path``. An existing file keeps its mode; a new one gets the process umask, as
+    ``Path.write_text`` gave it.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        mode: int | None = stat.S_IMODE(path.stat().st_mode)
+    except OSError:
+        mode = None
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(4)}")
+    try:
+        with open(tmp, "x", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+#: The lock file that makes a check single-flight for every process on this cell.
+CHECK_LOCK_REL = ".robot-gate/check.lock"
+_CHECK_THREAD_LOCK = threading.Lock()  # used only where fcntl is missing
+
+
+class CheckBusy(RuntimeError):
+    """Another check of this cell is running (``run_gate_check(..., wait_for_other_check=False)``)."""
+
+
+@contextlib.contextmanager
+def check_single_flight(root: Path, *, wait: bool = True) -> Iterator[None]:
+    """Hold this cell's check lock for the block: one check at a time, across processes.
+
+    With ``wait=False`` a second caller raises :class:`CheckBusy` at once instead of
+    queueing. The lock is an ``flock`` on ``.robot-gate/check.lock``; a software HOLD never
+    takes it.
+    """
+    from .secret_modes import make_private_dir
+
+    if fcntl is None:  # pragma: no cover - non-POSIX
+        if not _CHECK_THREAD_LOCK.acquire(blocking=wait):
+            raise CheckBusy("another check of this cell is running")
+        try:
+            yield
+        finally:
+            _CHECK_THREAD_LOCK.release()
+        return
+    lock_path = Path(root) / CHECK_LOCK_REL
+    make_private_dir(lock_path.parent)
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError as exc:
+            raise CheckBusy("another check of this cell is running") from exc
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 @dataclass(frozen=True)
@@ -200,8 +281,8 @@ class GateReceipt:
         return d
 
     def save(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
+        # Atomic: a reader (validate_latch on every live move) never sees half a receipt.
+        atomic_write_text(Path(path), json.dumps(self.to_dict(), indent=2) + "\n")
 
     @classmethod
     def load(cls, path: Path) -> GateReceipt:
@@ -467,8 +548,38 @@ def run_gate_check(
     record_audit: bool = True,
     enforce_change_check: bool = False,
     spoc_requester: str = "ai_planner",
+    wait_for_other_check: bool = True,
 ) -> GateReceipt:
     """Execute deterministic gate stages and emit a signed GateReceipt.
+
+    One check of a cell runs at a time, across processes (:func:`check_single_flight`). By
+    default a second caller waits; with ``wait_for_other_check=False`` it raises
+    :class:`CheckBusy` at once. The receipt and the envelope are written atomically. A failed
+    receipt replaces a passing one: newer evidence wins.
+    """
+    with check_single_flight(Path(workspace_root).resolve(), wait=wait_for_other_check):
+        return _run_gate_check_locked(
+            workspace_root,
+            config,
+            telemetry_provider=telemetry_provider,
+            sim_only=sim_only,
+            record_audit=record_audit,
+            enforce_change_check=enforce_change_check,
+            spoc_requester=spoc_requester,
+        )
+
+
+def _run_gate_check_locked(
+    workspace_root: Path,
+    config: GateConfig,
+    *,
+    telemetry_provider: TelemetryProvider | None = None,
+    sim_only: bool = False,
+    record_audit: bool = True,
+    enforce_change_check: bool = False,
+    spoc_requester: str = "ai_planner",
+) -> GateReceipt:
+    """The check itself (the caller holds the cell's check lock).
 
     When `enforce_change_check` is True and `foreseen_changes.yaml` exists in the workspace,
     appends a `change_control` stage that fails closed on unrecorded changes, open `review`
@@ -526,7 +637,7 @@ def run_gate_check(
             env_out.parent.mkdir(parents=True, exist_ok=True)
             if priv_key_path is not None and priv_key_path.exists():
                 signed_env, env_kid = sign_envelope_doc(env_doc, priv_key_path)
-                env_out.write_text(json.dumps(signed_env, indent=2) + "\n", encoding="utf-8")
+                atomic_write_text(env_out, json.dumps(signed_env, indent=2) + "\n")
                 s1_metrics["envelope_kid"] = env_kid
                 if pub_key_path is not None and pub_key_path.exists():
                     vsig_ok, vsig_note = verify_envelope_signature(signed_env, pub_key_path)
@@ -534,7 +645,7 @@ def run_gate_check(
                     if not vsig_ok:
                         s1_failures.append(f"bounded-embodiment envelope signature invalid: {vsig_note}")
             else:
-                env_out.write_text(json.dumps(env_doc, indent=2) + "\n", encoding="utf-8")
+                atomic_write_text(env_out, json.dumps(env_doc, indent=2) + "\n")
         if config.require_signed_manifest:
             sig_res = verify_manifest_signature(
                 manifest_path, pub_key_path, expected_kid=config.signing_kid

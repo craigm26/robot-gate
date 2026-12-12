@@ -44,6 +44,17 @@ class ServoPortChoice:
     #: Other names for the same device, computed once at start (the path it was configured
     #: as, the device it resolved to). A request naming one of these is the configured port.
     aliases: tuple[str, ...] = ()
+    #: How many ``/dev/serial/by-id`` devices there were when the port was chosen.
+    candidates: int = 0
+
+    @property
+    def source_word(self) -> str:
+        """The source as one fixed word: ``gate.yaml``, ``env``, ``by-id`` or ``fallback``."""
+        return {
+            SOURCE_GATE_YAML: "gate.yaml",
+            SOURCE_ENV: "env",
+            SOURCE_BY_ID: "by-id",
+        }.get(self.source, "fallback")
 
     def how_to_set(self) -> str:
         return f'set "serial_port" in gate.yaml (or {SERIAL_PORT_ENV}) and restart the gate'
@@ -92,12 +103,12 @@ def choose_servo_port(
     source = SOURCE_DEFAULT
     cfg = str(config_port or "").strip()
     env_port = str(env.get(SERIAL_PORT_ENV) or "").strip()
+    links = by_id_links(by_id_dir)
     if cfg:
         chosen, source = cfg, SOURCE_GATE_YAML
     elif env_port:
         chosen, source = env_port, SOURCE_ENV
     else:
-        links = by_id_links(by_id_dir)
         if len(links) == 1:
             chosen, source = str(links[0]), SOURCE_BY_ID
         else:
@@ -107,7 +118,7 @@ def choose_servo_port(
     for name in (chosen, _realpath(port)):
         if name and name != port and name not in aliases:
             aliases.append(name)
-    return ServoPortChoice(port=port, source=source, aliases=tuple(aliases))
+    return ServoPortChoice(port=port, source=source, aliases=tuple(aliases), candidates=len(links))
 
 
 __all__ = [

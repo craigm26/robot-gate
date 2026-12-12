@@ -558,6 +558,8 @@ class PendingEnrollment:
             "expires_in_s": max(0, round(self.expires_s - time.time())),
             "match_code_supported": self.match_code_supported,
             "attempts_left": self.attempts_left,
+            # The enrollment's keys equal a pinned approver's (the match code is still required).
+            "already_pinned": self.already_pinned,
         }
 
     def expected_match_code(self) -> str:

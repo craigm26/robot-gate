@@ -177,9 +177,12 @@ def test_trust_ladder_promote_and_demote_with_audit_chain(tmp_path: Path) -> Non
     assert r_no_estop.status_code == 412
     assert "HARDWARE_ESTOP_UNVERIFIED" in r_no_estop.json()["detail"]
 
-    # 0 clean runs -> refused (412) even with a signed AUTHORIZE
-    r_no_runs = ck.promote(**{"operator": "craig", "check_servo_health": False})
+    # 0 clean runs -> refused (412) when the card is asked for, so no Face ID is spent on it
+    # (0.9.0 request-time refusal; the approval step keeps its own check, see test_ready.py)
+    ck.ensure_attested(strict=False)
+    r_no_runs = client.post("/v1/trust/request-promotion", json={"arm": False, "auth_qr_session_id": "qr-test-1"})
     assert r_no_runs.status_code == 412
+    assert r_no_runs.json()["code"] == "EVIDENCE_INCOMPLETE"
     assert "EVIDENCE_INCOMPLETE" in r_no_runs.json()["detail"]
 
     # Record 1 verified clean run at L0
