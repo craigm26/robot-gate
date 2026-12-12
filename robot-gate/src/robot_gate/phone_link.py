@@ -101,6 +101,9 @@ MAX_HEAD = 16 * 1024
 MAX_HEADERS = 64
 MAX_RESPONSE = 4 * 1024 * 1024
 GATE_DEVICES_TIMEOUT = 5.0  # GET /v1/pair/devices; never on a stop's path
+#: Used pairing codes the link remembers (memory only), and for how long after their expiry.
+PAIR_USED_MAX = 32
+PAIR_USED_KEEP_S = 3600
 MAX_LEADING_CRLF = 8  # RFC 9112 2.2: ignore at least one empty line before the request line
 MAX_JSON_DEPTH = 32
 MAX_JSON_INT = 2**53
@@ -1108,6 +1111,11 @@ class _Evicted(Exception):
     """The connection was closed by the link (ceiling or lifetime); nothing more to do."""
 
 
+def _no_window_reply() -> _Reply:
+    return _Reply(403, deny("LINK_NO_PAIRING_WINDOW", "no pairing is open at the robot; run "
+                            "robot-gate phone pair at the robot and scan the new code"), "no-pairing-window")
+
+
 @dataclass
 class _Request:
     method: str
@@ -1274,6 +1282,9 @@ class PhoneLink:
         self._pair_lock = threading.Lock()
         self._pair_wrong: dict[str, int] = {}  # wrong codes answered per window
         self._pair_done: set[str] = set()
+        # code_sha256 -> expires_at_ms of windows whose right code was forwarded, so the same code
+        # again is answered as used (or expired), never as "no window". Memory only, bounded.
+        self._pair_used: dict[str, int] = {}
         self._log_lock = threading.Lock()
         self._stops_log_lock = threading.Lock()
         self._log_budget = RateLimiter(cfg.log_lines_per_s, cfg.log_burst)
@@ -2224,8 +2235,39 @@ class PhoneLink:
                 self._pair_done.clear()
             self._pair_done.add(wid)
             self._pair_wrong.pop(wid, None)
+            self._remember_used_locked(window["code_sha256"], int(window["expires_at_ms"]))
         close_pairing_window(self.phone_dir, pairing_id=wid)
         return True
+
+    def _remember_used_locked(self, code_sha256: str, expires_at_ms: int) -> None:
+        now_ms = time.time() * 1000
+        keep = PAIR_USED_KEEP_S * 1000
+        for k in [k for k, exp in self._pair_used.items() if exp + keep < now_ms]:
+            del self._pair_used[k]
+        while len(self._pair_used) >= PAIR_USED_MAX:
+            del self._pair_used[next(iter(self._pair_used))]
+        self._pair_used[code_sha256] = expires_at_ms
+
+    def _has_used_codes(self) -> bool:
+        with self._pair_lock:
+            return bool(self._pair_used)
+
+    def _answer_without_window(self, code: Any) -> _Reply:
+        """No window is open. The right code of a window already used is answered as used until
+        that window's expiry and as expired after it; anything else gets "no window"."""
+        got = pairing_code_sha256(code) if isinstance(code, str) and code else ""
+        found = None
+        with self._pair_lock:
+            for k, exp in self._pair_used.items():
+                if got and hmac.compare_digest(got, k):
+                    found = exp
+        if found is not None:
+            if time.time() * 1000 < found:
+                return _Reply(401, deny("PAIRING_CODE_USED", "this pairing code was already used; run robot-gate "
+                                        "phone pair at the robot for a new one"), "pair-code-used")
+            return _Reply(401, deny("PAIRING_CODE_EXPIRED", "this pairing code expired; run robot-gate phone pair "
+                                    "at the robot for a new one"), "pair-code-expired")
+        return _no_window_reply()
 
     @contextlib.contextmanager
     def _slots(self, route: tuple[str, str], ip: str):
@@ -2305,8 +2347,16 @@ class PhoneLink:
         if route == PAIR_COMPLETE:
             window = self._open_window()
             if window is None:
-                raise _Reply(403, deny("LINK_NO_PAIRING_WINDOW", "no pairing is open at the robot; run "
-                                       "robot-gate phone pair at the robot and scan the new code"), "no-pairing-window")
+                if not self._has_used_codes():
+                    raise _no_window_reply()
+                # Read the body only to tell a used code from any other: nothing is forwarded.
+                self._set_phase("body", self.cfg.body_timeout + 1.0)
+                got = self._read_body(conn, req.leftover, n, self.cfg.body_timeout) if n else b""
+                code = None
+                with contextlib.suppress(Exception):
+                    doc = json.loads(got.decode("utf-8")) if got else None
+                    code = doc.get("one_time_code") if isinstance(doc, dict) else None
+                raise self._answer_without_window(code)
 
         body = None
         if req.method == "POST":
@@ -2333,18 +2383,34 @@ class PhoneLink:
         fwd.extend(self._passthrough_headers(h))
         with self._slots(route, ip):
             if window is not None and not self._take_window(window):
-                raise _Reply(403, deny("LINK_NO_PAIRING_WINDOW", "this pairing code has been used; run "
-                                       "robot-gate phone pair at the robot again"), "pairing-window-used")
+                raise _Reply(401, deny("PAIRING_CODE_USED", "this pairing code was already used; run robot-gate "
+                                       "phone pair at the robot for a new one"), "pair-code-used")
             timeout = self.cfg.upstream_timeout
+            turn = None
             if route == CHECK:
                 timeout = self.cfg.check_timeout
-                self._take_check_turn(device_id)
-            if not self._set_phase("busy", timeout + self.cfg.write_timeout + 5.0):
-                raise _Evicted()
+                turn = self._take_check_turn(device_id)
             try:
-                status, ctype, data = self._upstream(req.method, req.target, fwd, body, timeout)
-            except (OSError, http.client.HTTPException):
-                raise _Reply(502, deny("LINK_GATE_UNREACHABLE", "the gate did not answer"), "upstream") from None
+                if not self._set_phase("busy", timeout + self.cfg.write_timeout + 5.0):
+                    raise _Evicted()
+                try:
+                    status, ctype, data = self._upstream(req.method, req.target, fwd, body, timeout)
+                except (socket.timeout, TimeoutError):
+                    if route == CHECK:
+                        # The gate may still be running it, so this keeps the turn.
+                        turn = None
+                        raise _Reply(504, deny("LINK_CHECK_TIMEOUT", f"the live check took longer than "
+                                               f"{int(self.cfg.check_timeout)} s; its result is in the gate's "
+                                               "audit log"), "check-timeout") from None
+                    raise _Reply(502, deny("LINK_GATE_UNREACHABLE", "the gate did not answer"), "upstream") from None
+                except (OSError, http.client.HTTPException):
+                    raise _Reply(502, deny("LINK_GATE_UNREACHABLE", "the gate did not answer"), "upstream") from None
+            except BaseException:
+                if turn is not None:
+                    self._give_back_check_turn(*turn)  # never reached the gate, or failed there
+                raise
+            if turn is not None and status >= 500:
+                self._give_back_check_turn(*turn)  # a check that failed upstream costs no turn
 
         note = f"device={device_id}" if device_id else ""
         if route == PAIR_COMPLETE:
@@ -2367,7 +2433,7 @@ class PhoneLink:
         anyone on the network which release runs here)."""
         return {"schema": HELLO_SCHEMA, "pairing_open": self.pairing_open()}
 
-    def _take_check_turn(self, device_id: str | None) -> None:
+    def _take_check_turn(self, device_id: str | None) -> tuple[str, float]:
         """At most one live check per device in check_interval_s (called holding the check slot)."""
         key = device_id or "-"
         now = time.monotonic()
@@ -2381,6 +2447,12 @@ class PhoneLink:
             if len(self._check_last) > 1024:
                 self._check_last.clear()
             self._check_last[key] = now
+        return key, now
+
+    def _give_back_check_turn(self, key: str, at: float) -> None:
+        with self._check_lock:
+            if self._check_last.get(key) == at:
+                del self._check_last[key]
 
 
 # --- Console helpers (run at the robot by a person) ----------------------------------

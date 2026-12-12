@@ -912,8 +912,8 @@ class TestPairingWindow(LinkCase):
         before = self.gate.count()
         for _ in range(3):
             r = self._attempt(GOOD_CODE)
-            self.assertEqual(r.status, 403)
-            self.assertEqual(r.json()["code"], "LINK_NO_PAIRING_WINDOW")
+            self.assertEqual(r.status, 401)
+            self.assertEqual(r.json()["code"], "PAIRING_CODE_USED")  # the gate's own code for it
         self.assertEqual(self.gate.count(), before)
         self.assertEqual(self.gate.seen("/v1/pair/complete"), 1)
         self.assertFalse((self.pdir / pl.PAIR_WINDOW_NAME).exists())
@@ -924,7 +924,9 @@ class TestPairingWindow(LinkCase):
             r = self._attempt(GOOD_CODE)
         self.assertEqual(r.status, 401)  # the mock gate's own answer
         self.assertEqual(self.gate.seen("/v1/pair/complete"), 1)
-        self.assertEqual(self._attempt(GOOD_CODE).status, 403)
+        r = self._attempt(GOOD_CODE)
+        self.assertEqual(r.status, 401)
+        self.assertEqual(r.json()["code"], "PAIRING_CODE_USED")
         self.assertEqual(self.gate.seen("/v1/pair/complete"), 1)
 
     def test_contract_example_body_passes_byte_for_byte(self):
@@ -954,7 +956,10 @@ class TestPairingWindow(LinkCase):
     def test_window_closes_after_a_pairing(self):
         self.pair()
         before = self.gate.count()
-        self.assertEqual(self._attempt(GOOD_CODE).status, 403)
+        r = self._attempt(GOOD_CODE)
+        self.assertEqual((r.status, r.json()["code"]), (401, "PAIRING_CODE_USED"))
+        r = self._attempt(WRONG_CODE)
+        self.assertEqual((r.status, r.json()["code"]), (403, "LINK_NO_PAIRING_WINDOW"))
         self.assertEqual(self.gate.count(), before)
 
     def test_expired_or_bogus_window_is_closed(self):
@@ -1436,8 +1441,8 @@ class TestLiveCheck(LinkCase):
         self.gate.slow_paths["/v1/check"] = 2.0
         t0 = time.monotonic()
         r = self.req("POST", "/v1/check", body=b"{}", bearer=bearer)
-        self.assertEqual(r.status, 502)
-        self.assertEqual(r.json()["code"], "LINK_GATE_UNREACHABLE")
+        self.assertEqual(r.status, 504)
+        self.assertEqual(r.json()["code"], "LINK_CHECK_TIMEOUT")
         self.assertLess(time.monotonic() - t0, 1.8)
 
 
@@ -2775,6 +2780,95 @@ class TestStopLatchFlag(LinkCase):
         r = self.req("POST", "/v1/hold", body=b"{}")
         self.assertNotIn("hold_complete", r.json())
         self.assertNotIn("watchdog_notified", r.json())
+
+
+class TestUsedPairingCode(LinkCase):
+    """AR1-06, F3, AR4-11: a used code is answered as used, then as expired; anything else with no
+    window stays 403 LINK_NO_PAIRING_WINDOW. None of them reaches the gate."""
+
+    def _attempt(self, code):
+        return self.req("POST", "/v1/pair/complete", body=json.dumps({"one_time_code": code, "kind": "phone"}).encode())
+
+    def test_used_then_expired(self):
+        wid = "pair-" + secrets.token_hex(4)
+        pl.write_pairing_window(self.pdir, pairing_id=wid, expires_at_ms=int((time.time() + 2.0) * 1000),
+                                code_sha256=GOOD_CODE_SHA256)
+        self.assertEqual(self._attempt(GOOD_CODE).status, 200)
+        before = self.gate.count()
+        for _ in range(2):
+            r = self._attempt(GOOD_CODE)
+            self.assertEqual(r.status, 401)
+            self.assertEqual(r.json()["code"], "PAIRING_CODE_USED")
+        for code in (WRONG_CODE, "", None, 7):
+            with self.subTest(code=code):
+                r = self._attempt(code)
+                self.assertEqual(r.status, 403)
+                self.assertEqual(r.json()["code"], "LINK_NO_PAIRING_WINDOW")
+        r = self.req("POST", "/v1/pair/complete", body=b"not json")
+        self.assertEqual(r.json()["code"], "LINK_NO_PAIRING_WINDOW")
+        time.sleep(2.1)
+        r = self._attempt(GOOD_CODE)
+        self.assertEqual(r.status, 401)
+        self.assertEqual(r.json()["code"], "PAIRING_CODE_EXPIRED")
+        self.assertEqual(self.gate.count(), before)
+
+    def test_two_at_once_one_is_used(self):
+        self.open_window()
+        window = self.link._open_window()
+        self.assertTrue(self.link._take_window(window))
+        self.assertFalse(self.link._take_window(window))
+        r = self._attempt(GOOD_CODE)
+        self.assertEqual(r.status, 401)
+        self.assertEqual(r.json()["code"], "PAIRING_CODE_USED")
+        self.assertEqual(self.gate.count(), 0)
+
+    def test_memory_is_bounded(self):
+        for i in range(pl.PAIR_USED_MAX + 10):
+            with self.link._pair_lock:
+                self.link._remember_used_locked(f"{i:064x}", int(time.time() * 1000) + 60000)
+        self.assertLessEqual(len(self.link._pair_used), pl.PAIR_USED_MAX)
+
+
+class TestCheckTurn(LinkCase):
+    """RT3-14: a check that failed upstream gives its turn back; one past the check timeout is 504."""
+
+    cfg_overrides = {"check_interval_s": 20.0}
+
+    def test_5xx_gives_the_turn_back(self):
+        _d, bearer = self.pair()
+        for status in (500, 502, 503):
+            with self.subTest(status=status):
+                self.gate.answers["/v1/check"] = (status, {"detail": "x"})
+                self.assertEqual(self.req("POST", "/v1/check", body=b"{}", bearer=bearer).status, status)
+        del self.gate.answers["/v1/check"]
+        self.assertEqual(self.req("POST", "/v1/check", body=b"{}", bearer=bearer).status, 200)
+        r = self.req("POST", "/v1/check", body=b"{}", bearer=bearer)
+        self.assertEqual(r.status, 429)
+        self.assertEqual(r.json()["code"], "LINK_CHECK_RATE_LIMITED")
+
+    def test_gate_down_gives_the_turn_back(self):
+        _d, bearer = self.pair()
+        self.assertEqual(self.req("GET", "/v1/status", bearer=bearer).status, 200)
+        with mock.patch.object(self.link, "_upstream", side_effect=ConnectionRefusedError()):
+            # the bearer check needs the device list: answer it from a fresh cache
+            self.link._gate_devices_at = time.monotonic() + 3600
+            r = self.req("POST", "/v1/check", body=b"{}", bearer=bearer)
+        self.assertEqual(r.status, 502)
+        self.assertEqual(r.json()["code"], "LINK_GATE_UNREACHABLE")
+        self.assertEqual(self.req("POST", "/v1/check", body=b"{}", bearer=bearer).status, 200)
+
+    def test_past_the_check_timeout_is_504_and_keeps_the_turn(self):
+        self.link.cfg.check_timeout = 0.5
+        _d, bearer = self.pair()
+        self.gate.slow_paths["/v1/check"] = 2.0
+        t0 = time.monotonic()
+        r = self.req("POST", "/v1/check", body=b"{}", bearer=bearer)
+        self.assertEqual(r.status, 504)
+        self.assertEqual(r.json()["code"], "LINK_CHECK_TIMEOUT")
+        self.assertLess(time.monotonic() - t0, 1.8)
+        self.gate.slow_paths.pop("/v1/check")
+        r = self.req("POST", "/v1/check", body=b"{}", bearer=bearer)
+        self.assertEqual(r.json()["code"], "LINK_CHECK_RATE_LIMITED")
 
 
 class TestNoRealPorts(unittest.TestCase):
