@@ -1322,3 +1322,79 @@ def test_rs3_11_a_device_already_removed_is_said_so(env) -> None:
     assert out.getvalue().splitlines() == [f"{dev} was already removed. It cannot reach the gate. Nothing was changed.",
                                            "Next: robot-gate phone status"]
     assert all(r["method"] == "GET" for r in env.gate.requests)
+
+
+# --- RS4-07: the folder check looks through links and at owners -----------------------------------
+
+
+def _tidy_cell(tmp_path: Path) -> Path:
+    cell = tmp_path / "cell"
+    keys = cell / ".robot-gate" / "keys"
+    keys.mkdir(parents=True)
+    (cell / "gate.yaml").write_text("robot_id: test\n")
+    os.chmod(cell / ".robot-gate", 0o755)
+    os.chmod(keys, 0o700)
+    return cell
+
+
+@pytest.mark.parametrize("which", ["keys", "state"])
+def test_rs4_07_a_secret_folder_that_is_a_link_is_reported(tmp_path: Path, which: str) -> None:
+    """The reviewer's case: `.robot-gate` (or `keys`) linked to a 0777 folder on another disk
+    passed the check, and go-live said the secret folders were closed to other users."""
+    cell = _tidy_cell(tmp_path)
+    shared = tmp_path / "usb"
+    shared.mkdir()
+    os.chmod(shared, 0o777)
+    if which == "keys":
+        link = cell / ".robot-gate" / "keys"
+        link.rmdir()
+    else:
+        link = cell / ".robot-gate"
+        (shared / "keys").mkdir()
+        os.chmod(shared / "keys", 0o700)
+        (link / "keys").rmdir()
+        link.rmdir()
+    link.symlink_to(shared)
+    loose = phone_cli.loose_secrets(cell)
+    linked = [i for i in loose if i.path == link]
+    assert linked and not linked[0].fixable
+    assert linked[0].describe() == f"The secret folder {link} is a symbolic link to {shared}, so its mode protects nothing"
+    assert linked[0].chmod_line() == f"replace the link {link} with a real folder (mode 700) that holds the same files"
+    out = _Tty()
+    assert phone_cli.close_loose_secrets(cell, "robot-gate phone on", out, stdin=_Tty(), stdout=out,
+                                         ask=lambda q: pytest.fail("a link is never offered a chmod")) is False
+    text = out.getvalue()
+    assert f"robot-gate phone on: the secret folder {link} is a symbolic link to {shared}" in text
+    assert "Fix it first, then run this again:" in text or "Fix them first, then run this again:" in text
+    assert oct(os.stat(shared).st_mode & 0o777) == "0o777"
+
+
+def test_rs4_07_a_secret_folder_of_another_user_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reviewer's case: a secret folder owned by another user, mode 0755, passed."""
+    cell = _tidy_cell(tmp_path)
+    real_uid = os.getuid()
+    monkeypatch.setattr(phone_cli.os, "getuid", lambda: real_uid + 4242)
+    loose = phone_cli.loose_secrets(cell)
+    keys = [i for i in loose if i.path == cell / ".robot-gate" / "keys"]
+    assert keys and not keys[0].fixable
+    assert keys[0].describe() == f"The secret folder {cell / '.robot-gate' / 'keys'} belongs to another user (uid {real_uid})"
+    assert "sudo chown" in keys[0].chmod_line()
+
+
+def test_rs4_07_closing_never_follows_a_link(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The folder is replaced by a link between the check and the chmod: the chmod refuses and
+    the link's target keeps its mode."""
+    cell = _tidy_cell(tmp_path)
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    os.chmod(target, 0o777)
+    keys = cell / ".robot-gate" / "keys"
+    keys.rmdir()
+    keys.symlink_to(target)
+    item = phone_cli.LooseSecret(keys, "folder", 0o777, 0o077)
+    monkeypatch.setattr(phone_cli, "loose_secrets", lambda c, state_dir=None: [item])
+    out = _Tty()
+    assert phone_cli.close_loose_secrets(cell, "robot-gate phone on", out, stdin=_Tty(), stdout=out,
+                                         ask=lambda q: "y") is False
+    assert "Could not change it (" in out.getvalue()
+    assert oct(os.stat(target).st_mode & 0o777) == "0o777"

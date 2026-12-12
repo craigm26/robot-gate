@@ -359,8 +359,7 @@ def checklist(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
         rows.append(Row("approvals", BAD, f"Approvals are not available at this gate ({problem})"))
     if loose:
         for item in loose:
-            rows.append(Row("folders", BAD, f"The secret {item.kind} {item.path} is open to group or others: "
-                                            f"{item.chmod_line()}"))
+            rows.append(Row("folders", BAD, f"{item.describe()}: {item.chmod_line()}"))
     else:
         rows.append(Row("folders", OK, "The cell's secret folders and files are closed to other users"))
     if link:

@@ -753,10 +753,15 @@ def test_rs3_05_a_linked_token_file_is_named(rig: RealGateRig, tmp_path: Path) -
     real.chmod(0o600)
     path.unlink()
     path.symlink_to(real)
+    found, skipped = phone_cli.clear_token_candidates([path])
+    assert found == [] and skipped == [f"the clear token file {path} is a link, so it was not used"]
+    assert phone_cli.read_clear_token_file([path]) == (None, skipped[0])
+    # phone pair stops even earlier: the secret check names the link (RS4-07).
     rc, term = run(rig, lambda t, ctx: pytest.fail("asked for a token") if ctx == "secret" else None)
     text = plain(term.text())
     assert rc == 2, text
-    assert f"the clear token file {path} is a link, so it was not used" in text
+    assert f"the secret file {path} is a symbolic link, so its own mode protects nothing." in text
+    assert text.rstrip().endswith(f"replace the link {path} with the real file")
 
 
 def test_rs3_05_remove_tries_every_file_and_asks_only_with_ask_token(rig: RealGateRig, tmp_path: Path,

@@ -712,12 +712,27 @@ class LooseSecret:
     kind: str  # "folder" or "file"
     mode: int
     forbidden: int  # the mode bits that must go
+    problem: str | None = None  # set when a chmod cannot fix it: a link, or another owner
+    fix: str | None = None  # what to do instead of a chmod
 
     @property
     def target_mode(self) -> int:
         return self.mode & ~self.forbidden
 
+    @property
+    def fixable(self) -> bool:
+        return self.problem is None
+
+    def describe(self) -> str:
+        """One plain sentence, without the fix, starting with a capital letter."""
+        if self.problem is not None:
+            return f"The secret {self.kind} {self.path} {self.problem}"
+        return f"The secret {self.kind} {self.path} is open to group or others (mode {self.mode:04o})"
+
     def chmod_line(self) -> str:
+        """The exact fix: a chmod line, or for a link or another owner what to do instead."""
+        if self.fix is not None:
+            return self.fix
         how = "go-w" if self.forbidden == 0o022 else ("700" if self.kind == "folder" else "600")
         return f"chmod {how} {shlex.quote(str(self.path))}"
 
@@ -731,15 +746,53 @@ def _gate_config(cell: Path) -> Any:
         return None
 
 
+def _owner_problem(path: Path, st: os.stat_result, kind: str) -> LooseSecret | None:
+    """A secret folder or file that belongs to another user (root excepted) can be changed by
+    that user, whatever its mode (RS4-07)."""
+    if st.st_uid in (os.getuid(), 0):
+        return None
+    where = shlex.quote(str(path))
+    fix = (f"as an administrator, make this user its owner (sudo chown {_user_name()} {where}), or remove it "
+           "if this user did not make it")
+    return LooseSecret(path, kind, stat.S_IMODE(st.st_mode), 0, problem=f"belongs to another user (uid {st.st_uid})",
+                       fix=fix)
+
+
+def _user_name() -> str:
+    try:
+        import pwd
+
+        return pwd.getpwuid(os.getuid()).pw_name
+    except (ImportError, KeyError, OSError):
+        return str(os.getuid())
+
+
 def loose_secrets(cell: Path, *, state_dir: Path | None = None) -> list[LooseSecret]:
-    """Every secret folder and file of the cell that group or others can reach: the gate's
-    (``secret_modes.loose_secret_paths``) and the phone link's own folder and key."""
-    from .secret_modes import loose_secret_paths
+    """Every secret folder and file of the cell that another user can reach or change: open to
+    group or others (``secret_modes.loose_secret_paths``), a secret folder or file that is a
+    symbolic link (its own mode then protects nothing), or one that belongs to another user.
+    The phone link's own folder and key are checked the same way. Only ``lstat`` is used: no
+    secret is read."""
+    from .device_auth import gate_secret_paths
+    from .secret_modes import linked_secret_folders, loose_secret_paths, secret_folders
 
     cell = Path(cell)
+    cfg = _gate_config(cell)
     out: list[LooseSecret] = []
     seen: set[Path] = set()
-    for lp in loose_secret_paths(cell, _gate_config(cell)):
+    for lf in linked_secret_folders(cell, cfg):
+        seen.add(lf.path)
+        where = shlex.quote(str(lf.path))
+        if lf.loop:
+            out.append(LooseSecret(lf.path, "folder", 0, 0, problem="is a symbolic link that points back to itself",
+                                   fix=f"remove the link {where} and make a real folder (mode 700)"))
+        else:
+            out.append(LooseSecret(lf.path, "folder", 0, 0,
+                                   problem=f"is a symbolic link to {_clean(lf.target, 200)}, so its mode protects "
+                                           "nothing",
+                                   fix=f"replace the link {where} with a real folder (mode 700) that holds the "
+                                       "same files"))
+    for lp in loose_secret_paths(cell, cfg):
         if lp.kind == "file":
             forbidden = 0o077
         else:
@@ -748,33 +801,72 @@ def loose_secrets(cell: Path, *, state_dir: Path | None = None) -> list[LooseSec
             seen.add(lp.path)
             out.append(LooseSecret(lp.path, lp.kind, lp.mode, forbidden))
     sdir = state_dir if state_dir is not None else pl.phone_dir(cell)
-    for path, kind in ((sdir, "folder"), (sdir / pl.KEY_NAME, "file")):
+    folders = [p for p, _f in secret_folders(cell, cfg)] + [sdir]
+    files: list[Path] = []
+    try:
+        files = [Path(p) for p in gate_secret_paths(cell, cfg) if p is not None]
+    except Exception:  # noqa: BLE001 - a report, never a crash: the folders are still checked
+        files = []
+    files.append(sdir / pl.KEY_NAME)
+    for path, kind in [*((f, "folder") for f in folders), *((f, "file") for f in files)]:
         if path in seen:
             continue
         try:
             st = path.lstat()
         except OSError:
             continue
+        if stat.S_ISLNK(st.st_mode):
+            seen.add(path)
+            out.append(LooseSecret(path, kind, 0, 0, problem="is a symbolic link, so its own mode protects nothing",
+                                   fix=f"replace the link {shlex.quote(str(path))} with the real {kind}"))
+            continue
         if kind == "folder" and not stat.S_ISDIR(st.st_mode):
             continue
         if kind == "file" and not stat.S_ISREG(st.st_mode):
             continue
-        mode = stat.S_IMODE(st.st_mode)
-        if mode & 0o077:
+        other = _owner_problem(path, st, kind)
+        if other is not None:
             seen.add(path)
-            out.append(LooseSecret(path, kind, mode, 0o077))
+            out.append(other)
+            continue
+        if path in (sdir, sdir / pl.KEY_NAME):
+            mode = stat.S_IMODE(st.st_mode)
+            if mode & 0o077:
+                seen.add(path)
+                out.append(LooseSecret(path, kind, mode, 0o077))
     return out
+
+
+def _close_one(item: LooseSecret) -> int:
+    """Take the forbidden bits away from ``item`` without following a link, and only on a
+    folder or file of this user. Returns the new mode. Raises OSError."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_DIRECTORY", 0) if item.kind == "folder" else os.O_NONBLOCK
+    fd = os.open(str(item.path), flags)
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.getuid():
+            raise PermissionError("not this user's")
+        if (item.kind == "folder") != stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError("changed while checked")
+        mode = stat.S_IMODE(st.st_mode) & ~item.forbidden
+        os.fchmod(fd, mode)
+        return mode
+    finally:
+        os.close(fd)
 
 
 def close_loose_secrets(cell: Path, command: str, out: TextIO, *, state_dir: Path | None = None,
                         stdin: TextIO | None = None, stdout: TextIO | None = None,
                         ask: Callable[[str], str] | None = None) -> bool:
-    """Refuse while a secret folder or file of the cell is open to group or others.
+    """Refuse while a secret folder or file of the cell is open to group or others, is a
+    symbolic link, or belongs to another user.
 
-    With a terminal it offers to close each one ("Close it now? [Y/n]"); closing only ever takes
-    bits away (the group and other bits, or group and other write on ``.robot-gate``). Without a
-    terminal, or when the person says no, it prints the exact chmod line. True when nothing is
-    left open."""
+    For one that is only open, with a terminal it offers to close it ("Close it now? [Y/n]");
+    closing only ever takes bits away (the group and other bits, or group and other write on
+    ``.robot-gate``), never follows a link and never touches another user's folder or file.
+    Without a terminal, or when the person says no, it prints the exact chmod line. A link or
+    another owner is never changed here: it says what to do. True when nothing is left."""
     loose = loose_secrets(cell, state_dir=state_dir)
     if not loose:
         return True
@@ -782,6 +874,11 @@ def close_loose_secrets(cell: Path, command: str, out: TextIO, *, state_dir: Pat
     ask = ask or input
     left: list[LooseSecret] = []
     for item in loose:
+        if not item.fixable:
+            out.write(f"{command}: {item.describe()[0].lower()}{item.describe()[1:]}.\n")
+            out.flush()
+            left.append(item)
+            continue
         out.write(f"{command}: the secret {item.kind} {item.path} is open to group or others "
                   f"(mode {item.mode:04o}).\n")
         out.flush()
@@ -796,16 +893,17 @@ def close_loose_secrets(cell: Path, command: str, out: TextIO, *, state_dir: Pat
                 break
             if answer in ("", "y", "yes"):
                 try:
-                    os.chmod(item.path, item.target_mode)
+                    mode = _close_one(item)
                 except OSError as exc:
                     out.write(f"Could not change it ({type(exc).__name__}).\n")
                     left.append(item)
                     continue
-                out.write(f"Closed: {item.path} is now mode {item.target_mode:04o}.\n")
+                out.write(f"Closed: {item.path} is now mode {mode:04o}.\n")
                 continue
         left.append(item)
     if left:
-        out.write("Close " + ("it" if len(left) == 1 else "them") + " first, then run this again:\n")
+        word = "Close" if all(i.fixable for i in left) else "Fix"
+        out.write(f"{word} " + ("it" if len(left) == 1 else "them") + " first, then run this again:\n")
         for item in left:
             out.write(f"  {item.chmod_line()}\n")
         out.flush()
@@ -1306,8 +1404,8 @@ def cmd_serve(args: Any, out: TextIO | None = None) -> int:
     except OSError:
         loose = []
     for item in loose:  # serve only warns in this release; phone on refuses
-        out.write(f"robot-gate phone serve: warning: the secret {item.kind} {item.path} is open to group or "
-                  f"others. Close it: {item.chmod_line()}\n")
+        out.write(f"robot-gate phone serve: warning: {item.describe()[0].lower()}{item.describe()[1:]}. "
+                  f"{'Close it' if item.fixable else 'Fix'}: {item.chmod_line()}\n")
     kw: dict[str, Any] = {}
     if person is not None:
         kw["person_surfaces"] = person
