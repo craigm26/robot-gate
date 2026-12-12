@@ -4169,7 +4169,10 @@ class RobotGateRuntime:
         self.estop_latched = True
         # The bus's own flag, right after: a goal-position write that passed the guard before
         # this latch and still waits for the bus lock is refused there, before its first packet.
-        self._set_bus_hold(True)
+        try:
+            self._servo_bus.hold_latched = True
+        except Exception:  # noqa: BLE001 - the runtime latch stands; the guard still refuses
+            pass
         if was_clear:
             self._hold_epoch = getattr(self, "_hold_epoch", 0) + 1
         # Right after the latch (plain attribute reads, no lock): does a running bob.sequence
