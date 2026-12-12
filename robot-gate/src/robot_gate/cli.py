@@ -147,10 +147,15 @@ from .changes import capture_state as _capture_change_state
 from .changes import status as _change_status
 from . import foreseen as _foreseen
 from .gate import (
+    CHECK_LOCK_REL,
+    CheckBusy,
+    CheckLockUnavailable,
     GateConfig,
     GateReceipt,
     _resolve_signing_key_path,
+    check_lock_busy,
     run_gate_check,
+    serving_gate_info,
     verify_cell_workspace,
 )
 from .oss_stack import (
@@ -664,10 +669,58 @@ def _prepare_live_probe(args: argparse.Namespace) -> int | None:
     return None
 
 
+#: What a command that runs a check in this process says when the check was not run. The codes
+#: are the ones the MCP tool and the gate's routes use.
+CHECK_NOT_NOW_SENTENCE = (
+    "No check was run, because the gate serving this cell has its motors armed or a check of this cell "
+    "is running: run this again when the robot is disarmed and no check is running."
+)
+CHECK_LOCK_UNAVAILABLE_SENTENCE = (
+    "No check was run, because this user cannot open or lock the cell's check lock file ({path}): "
+    "make sure this user owns that file and can write it, then run this again."
+)
+
+
+def _check_refusal(exc: BaseException, root: Path) -> tuple[str, str]:
+    """(code, sentence) for a check that ``run_gate_check`` refused to run."""
+    if isinstance(exc, CheckBusy):
+        return "CHECK_NOT_NOW", CHECK_NOT_NOW_SENTENCE
+    return "CHECK_LOCK_UNAVAILABLE", CHECK_LOCK_UNAVAILABLE_SENTENCE.format(path=root / CHECK_LOCK_REL)
+
+
+def _check_refusal_now(root: Path) -> tuple[str, str] | None:
+    """The refusal ``run_gate_check`` would give now, or None. Only looks: nothing is created
+    or written, so a command can stop before it changes anything."""
+    if serving_gate_info(root) is not None and check_lock_busy(root):
+        return _check_refusal(CheckBusy(), root)
+    try:
+        fd = os.open(str(root / CHECK_LOCK_REL), os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return _check_refusal(CheckLockUnavailable(), root)
+    os.close(fd)
+    return None
+
+
+def _say_check_refused(refusal: tuple[str, str], *, as_json: bool) -> int:
+    """Print a refused check as one sentence (or, with --json, as the MCP tool reports it) and
+    return exit code 2."""
+    code, sentence = refusal
+    if as_json:
+        print(json.dumps({"ok": False, "code": code, "error": sentence}, indent=2))
+    else:
+        print(sentence, file=sys.stderr)
+    return 2
+
+
 def _cmd_check(args: argparse.Namespace) -> int:
     t0 = time.perf_counter()
     root = Path(args.dir).resolve()
     cfg = GateConfig.load(root / "gate.yaml")
+    refusal = _check_refusal_now(root)
+    if refusal is not None:
+        return _say_check_refused(refusal, as_json=bool(args.json))
     provider = None
     if args.live:
         rc = _prepare_live_probe(args)
@@ -683,6 +736,8 @@ def _cmd_check(args: argparse.Namespace) -> int:
             sim_only=args.sim_only,
             enforce_change_check=not getattr(args, "skip_change_check", False),
         )
+    except (CheckBusy, CheckLockUnavailable) as exc:
+        return _say_check_refused(_check_refusal(exc, root), as_json=bool(args.json))
     except Exception as exc:  # noqa: BLE001
         if not args.live:
             raise
@@ -815,13 +870,19 @@ def _cmd_change(args: argparse.Namespace) -> int:
     sim_only = not args.live
     receipt = None
     if not args.no_gate:
+        refusal = _check_refusal_now(root)
+        if refusal is not None:
+            return _say_check_refused(refusal, as_json=bool(args.json))
         provider = None
         if args.live:
             rc = _prepare_live_probe(args)
             if rc is not None:
                 return rc
             provider = SOArm101LiveProvider(root / cfg.manifest_path, port=args.port, baud=args.baud)
-        receipt = run_gate_check(root, cfg, telemetry_provider=provider, sim_only=sim_only)
+        try:
+            receipt = run_gate_check(root, cfg, telemetry_provider=provider, sim_only=sim_only)
+        except (CheckBusy, CheckLockUnavailable) as exc:
+            return _say_check_refused(_check_refusal(exc, root), as_json=bool(args.json))
     res = record_change(root, cfg, receipt=receipt, sim_only=sim_only)
     vault_res = None
     if res.record is not None and res.path is not None and getattr(args, "push_vault", False):
@@ -1799,6 +1860,9 @@ def _run_ros2_zero_install_demo(args: argparse.Namespace) -> int:
         root = Path("./graft-demo").resolve()
         root.mkdir(parents=True, exist_ok=True)
         temp_created = False
+    refusal = _check_refusal_now(root)
+    if refusal is not None:
+        return _say_check_refused(refusal, as_json=bool(getattr(args, "json", False)))
 
     emb_name = "ur5e"
     organization = "Graft Robotics ROS 2 Demo"
@@ -1877,7 +1941,10 @@ def _run_ros2_zero_install_demo(args: argparse.Namespace) -> int:
     (root / ".robot-gate" / "trust_ladder.json").unlink(missing_ok=True)
 
     # 2. Run 4-stage deterministic gate check (latches signed gate_receipt.json)
-    receipt = run_gate_check(root, cfg, sim_only=True)
+    try:
+        receipt = run_gate_check(root, cfg, sim_only=True)
+    except (CheckBusy, CheckLockUnavailable) as exc:
+        return _say_check_refused(_check_refusal(exc, root), as_json=bool(getattr(args, "json", False)))
 
     # 3. Feed realistic ROS 2 mock command stream through ROS2BoundaryGate (ZERO rclpy required!)
     gate = ROS2BoundaryGate(
@@ -2158,6 +2225,9 @@ def _cmd_demo(args: argparse.Namespace) -> int:
         return rc
 
     root = Path(args.dir or "./.robot-gate-demo").resolve()
+    refusal = _check_refusal_now(root)
+    if refusal is not None:
+        return _say_check_refused(refusal, as_json=False)
     if not (root / "gate.yaml").exists():
         init_ns = argparse.Namespace(
             dir=str(root),
@@ -2171,7 +2241,10 @@ def _cmd_demo(args: argparse.Namespace) -> int:
         if rc != 0:
             return rc
     cfg = GateConfig.load(root / "gate.yaml")
-    run_gate_check(root, cfg, sim_only=True)
+    try:
+        run_gate_check(root, cfg, sim_only=True)
+    except (CheckBusy, CheckLockUnavailable) as exc:
+        return _say_check_refused(_check_refusal(exc, root), as_json=False)
     return _cmd_serve(
         argparse.Namespace(
             dir=str(root),
@@ -3568,6 +3641,9 @@ def _cmd_connect(args: argparse.Namespace) -> int:
 
     vault_enabled = bool(args.vault) and (not airgapped)
     root = Path(args.out).resolve()
+    refusal = _check_refusal_now(root)
+    if refusal is not None:
+        return _say_check_refused(refusal, as_json=bool(args.json))
     root.mkdir(parents=True, exist_ok=True)
 
     client_meta = _CONNECT_CLIENTS[client]
@@ -3647,7 +3723,10 @@ def _cmd_connect(args: argparse.Namespace) -> int:
     TrustLadder(state_path=root / ".robot-gate" / "trust_ladder.json").get(emb_name)
 
     # Run offline sim-only pre-flight check to latch the initial signed receipt
-    receipt = run_gate_check(root, cfg, sim_only=True)
+    try:
+        receipt = run_gate_check(root, cfg, sim_only=True)
+    except (CheckBusy, CheckLockUnavailable) as exc:
+        return _say_check_refused(_check_refusal(exc, root), as_json=bool(args.json))
 
     # Emit ROS 2 launch bundle for ROS 2 / arm targets
     ros2_stack = robot_meta["ros2_stack"]
@@ -7390,6 +7469,10 @@ def _cmd_handover(args: argparse.Namespace) -> int:
                 print(f"  - {err}", file=sys.stderr)
         return 0 if res.valid else 1
 
+    handover_root = Path(args.dir).expanduser().resolve()
+    refusal = _check_refusal_now(handover_root)
+    if refusal is not None:
+        return _say_check_refused(refusal, as_json=bool(args.json))
     try:
         result = run_handover_wizard(
             workspace_dir=args.dir,
@@ -7414,6 +7497,8 @@ def _cmd_handover(args: argparse.Namespace) -> int:
         else:
             print(f"error: {exc}", file=sys.stderr)
         return int(exc.exit_code)
+    except (CheckBusy, CheckLockUnavailable) as exc:
+        return _say_check_refused(_check_refusal(exc, handover_root), as_json=bool(args.json))
 
     if args.json:
         print(json.dumps(result.to_dict(), indent=2))
