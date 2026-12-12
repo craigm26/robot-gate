@@ -228,8 +228,10 @@ class DeviceBearerStore:
         self._lock = threading.RLock()
         self._devices: dict[str, DeviceRecord] = {}
         self._file_key: tuple[int, int, int, int] | None = None
-        with self._lock:
-            self._sync()
+        # A subclass that supplies its records through its own ``_load`` (the phone link parses
+        # text it has already read) is a snapshot: the store never opens the file itself.
+        self._snapshot_only = type(self)._load is not DeviceBearerStore._load
+        self._load()
 
     # --- the file ----------------------------------------------------------------
 
@@ -240,10 +242,49 @@ class DeviceBearerStore:
             return None
         return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
-    def _read_file(self) -> dict[str, DeviceRecord]:
+    #: A bearer file larger than this is not read (it is not one this gate wrote).
+    MAX_FILE_BYTES = 8 * 1024 * 1024
+
+    def _read_text(self) -> str | None:
+        """The file's text, or None when it is missing, not a regular file, too large or
+        unreadable. Never blocks on a FIFO or a device."""
+        if not isinstance(self.path, Path):  # a text-only source (see ``_snapshot_only``)
+            try:
+                return self.path.read_text(encoding="utf-8") if self.path.exists() else None
+            except (OSError, ValueError):
+                return None
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOCTTY", 0)
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            fd = os.open(str(self.path), flags)
+        except OSError:
+            return None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > self.MAX_FILE_BYTES:
+                return None
+            chunks: list[bytes] = []
+            total = 0
+            while total <= self.MAX_FILE_BYTES:
+                chunk = os.read(fd, 1 << 20)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            if total > self.MAX_FILE_BYTES:
+                return None
+            return b"".join(chunks).decode("utf-8")
         except (OSError, ValueError):
+            return None
+        finally:
+            os.close(fd)
+
+    def _read_file(self) -> dict[str, DeviceRecord]:
+        text = self._read_text()
+        if text is None:
+            return {}
+        try:
+            data = json.loads(text)
+        except (ValueError, RecursionError):
             return {}
         out: dict[str, DeviceRecord] = {}
         for raw in (data.get("devices") or []) if isinstance(data, dict) else []:
@@ -267,13 +308,15 @@ class DeviceBearerStore:
                         raw.get("approver_fingerprint") if isinstance(raw.get("approver_fingerprint"), str) else None
                     ),
                 )
-            except (KeyError, TypeError, AttributeError):
+            except (KeyError, TypeError, AttributeError, ValueError):
                 continue
             out[rec.device_id] = rec
         return out
 
     def _sync(self) -> None:
         """Read the file again when it changed, and merge (the caller holds ``_lock``)."""
+        if self._snapshot_only:
+            return
         key = self._stat_key()
         if key is None or key == self._file_key:
             return
@@ -317,8 +360,13 @@ class DeviceBearerStore:
                 os.close(fd)  # closing the descriptor lets go of the flock
 
     def _load(self) -> None:
+        """Load the records. Subclasses may override it to supply their own source through
+        ``self.path`` (``exists()`` and ``read_text()``); the store is then a snapshot."""
         with self._lock:
-            self._sync()
+            if self._snapshot_only or not isinstance(self.path, Path):
+                self._devices.update(self._read_file())
+            else:
+                self._sync()
 
     def _save(self) -> None:
         payload = {
