@@ -41,7 +41,15 @@ SOURCE = (
 
 @pytest.fixture()
 def cell(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    return make_cell(tmp_path, monkeypatch)
+    c = make_cell(tmp_path, monkeypatch)
+    # The fixtures never show this machine's serial devices: the by-id list is read from an
+    # empty folder made for the test.
+    from robot_gate.serial_port import choose_servo_port
+
+    by_id = tmp_path / "serial-by-id"
+    by_id.mkdir()
+    c.runtime.servo_port_choice = choose_servo_port(None, by_id_dir=by_id, dev_dir=by_id)
+    return c
 
 
 def test_ready_reply_fixtures(cell: SimpleNamespace) -> None:
