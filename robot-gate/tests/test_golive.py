@@ -855,7 +855,15 @@ def test_gate_text_is_printed_harmlessly(fake_cell: Path, link_on: None, tmp_pat
     doc["live_check"]["status"] = "expired\x1b[1m"
     receipt = {"passed": False, "stages": [{"name": "hardware_drift", "passed": False, "status": "FAIL",
                                              "summary": "x\x1b[5m", "failures": [f"actuator '{nasty}' zero/pose drift 1.0 rad"]}]}
-    gate = FakeGate(fake_cell, {("GET", "/v1/ready"): lambda b, h: (200, doc),
+    reads: list[int] = []
+
+    def ready_reply(b: Any, h: Any) -> tuple[int, Any]:
+        # The first read shows the card; it was answered on the phone before the check prompt
+        # was answered (go-live reads again after it and would stop on a waiting card).
+        reads.append(1)
+        return 200, doc if len(reads) == 1 else dict(doc, card={"waiting": False, "kind": None, "proposer_id": None})
+
+    gate = FakeGate(fake_cell, {("GET", "/v1/ready"): ready_reply,
                                 ("POST", "/v1/check"): lambda b, h: (200, receipt)})
     try:
         rc, term = go(gate, [""])
