@@ -431,12 +431,15 @@ def test_codes_run_out_every_time(rig: RealGateRig, monkeypatch: pytest.MonkeyPa
 def test_an_already_pinned_key_still_types_the_code(rig: RealGateRig, monkeypatch: pytest.MonkeyPatch,
                                                      view_has_member: bool) -> None:
     """The gate asks for the match code for a key it already pins. The extra sentence needs
-    ``already_pinned`` in GET /v1/pair/enrollments, which this gate does not list yet: without it
-    the sentence is skipped; with it (as the contract says the view carries it) it is shown."""
+    ``already_pinned`` in GET /v1/pair/enrollments: without it (an older gate) the sentence is
+    skipped; with it (as the contract says the view carries it) it is shown."""
+    real_view = pg.PendingEnrollment.public_view
     if view_has_member:
-        real_view = pg.PendingEnrollment.public_view
         monkeypatch.setattr(pg.PendingEnrollment, "public_view",
                             lambda self: {**real_view(self), "already_pinned": bool(self.already_pinned)})
+    else:
+        monkeypatch.setattr(pg.PendingEnrollment, "public_view",
+                            lambda self: {k: v for k, v in real_view(self).items() if k != "already_pinned"})
     md = rig.root / "ROBOT.md"
     before = md.read_bytes()
     person = Person(rig, rig.cell.phone)  # pinned in ROBOT.md by the cell

@@ -328,6 +328,20 @@ token. Where agents run as the gate's own user nothing enforces this: such a pro
 read the clear token and enroll a key of its own. The terminal check, the plugin hook and
 the match code stop mistakes, not a hostile agent. Only a separate gate user stops that.
 
+## Declaring the E-stop and going live
+
+`robot-gate estop add` (a person at the robot) writes the red E-stop to
+`safety.estop.devices` in ROBOT.md and re-signs it with the cell key. Like any ROBOT.md
+change, that voids the live check, the E-stop statement and any approval that was bound to
+the old ROBOT.md. It refuses while the robot is armed or in full auto.
+
+`robot-gate go-live` approves nothing and signs nothing on an approver's behalf. At L0
+only, with evidence missing, no card waiting and no HOLD latched, it sends one dry run of
+a slow point inside the envelope with `expect_tier: L0_OBSERVE`, `expect_no_card: true`
+and `draw_card: false`. That records the one clean run L0 needs and puts no card on the
+phone. It cannot reject a card: `POST /v1/pending/reject` takes an approver's signed
+answer.
+
 ## Known limits in this version
 
 - The approver key on the phone is a biometric-gated Keychain item

@@ -1,0 +1,944 @@
+"""`robot-gate go-live` and `robot-gate estop add` (SPEC-PAIRING v2 section 4.1).
+
+Most tests run the command against robot-gate's REAL app (``create_app`` in a temporary cell
+with throwaway keys and a mock servo bus, served by uvicorn on a random loopback port) with a
+REAL phone link in front of it (``phone_link_support.RealGateRig``). A few use a small fake
+gate on a random loopback port that answers the contract's shapes, for what the real gate
+cannot be made to send (escape sequences in its text, a clock that is off, a 404).
+
+The person at the terminal is a scripted stand-in that answers each prompt. Made-up keys and
+tokens only, in temporary folders. Nothing here reaches a real gate, a real phone or a servo
+bus: the servo reads are the mock bus of ``test_hitl_authorize.make_cell``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import re
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Callable
+
+import pytest
+
+pytest.importorskip("rcan.hitl")
+
+from hitl_support import Phone, gate_clean_dry_run  # noqa: E402
+from phone_link_support import RealGateRig  # noqa: E402
+from test_hitl_authorize import _healthy_servos  # noqa: E402
+from test_pairing_v2 import _block_robot_md, _to_frontmatter  # noqa: E402
+from test_ready import drifted_servos, pair_phone, set_estop_location  # noqa: E402
+
+from robot_gate import __version__, golive  # noqa: E402
+from robot_gate import pairing as pg  # noqa: E402
+from robot_gate import phone_cli as pc  # noqa: E402
+from robot_gate import phone_link as pl  # noqa: E402
+from robot_gate.manifest import load_manifest, sign_manifest, verify_manifest_signature  # noqa: E402
+from robot_gate.serial_port import SOURCE_DEFAULT, SOURCE_ENV, ServoPortChoice  # noqa: E402
+from robot_gate.server import FeetechSTS3215Bus  # noqa: E402
+
+ESC = "\x1b"
+
+
+@pytest.fixture(autouse=True)
+def _safe_process(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """No prctl or core limit inside the test process, and the clear token locator's temp
+    folder fallback points into a test folder."""
+    monkeypatch.setattr(pc, "make_undumpable", lambda: True)
+    monkeypatch.setattr(pc, "limit_core_dumps", lambda: None)
+    monkeypatch.setattr(golive, "_limit_core_dumps", lambda: None)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path_factory.mktemp("tmpdir")))
+
+
+@pytest.fixture()
+def sent(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, Any]]:
+    """Every request go-live and estop add send to the gate: (method, path, body)."""
+    log: list[tuple[str, str, Any]] = []
+    real = golive.Gate._call
+
+    def spy(self: golive.Gate, method: str, path: str, body: Any, timeout: float) -> golive.Reply:
+        log.append((method, path, json.loads(json.dumps(body)) if body is not None else None))
+        return real(self, method, path, body, timeout)
+
+    monkeypatch.setattr(golive.Gate, "_call", spy)
+    return log
+
+
+def posts(log: list[tuple[str, str, Any]]) -> list[tuple[str, Any]]:
+    return [(p, b) for m, p, b in log if m == "POST"]
+
+
+@pytest.fixture()
+def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    r = RealGateRig(tmp_path / "cell", monkeypatch)
+    serial = tmp_path / "ttyFAKE-arm"
+    serial.write_text("")
+    r.runtime.servo_port_choice = ServoPortChoice(port=str(serial), source=SOURCE_ENV, candidates=1)
+    try:
+        yield r
+    finally:
+        r.close()
+
+
+# --- The person at the terminal ---------------------------------------------------------------
+
+
+class _TtyIO(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+class ScriptTerm(pc.PairTerminal):
+    """A terminal whose person types ``answers`` in order, one per prompt. When they run out,
+    the input ends (as a closed terminal)."""
+
+    def __init__(self, answers: list[str] | None = None, *, tty: bool = True) -> None:
+        cls = _TtyIO if tty else io.StringIO
+        super().__init__(cls(), cls(), {"TERM": "xterm-256color"})
+        self.answers = list(answers or [])
+        self.prompts: list[str] = []
+
+    def text(self) -> str:
+        return self.out.getvalue()
+
+    def read_line(self, timeout: float | None) -> str | None:
+        self.prompts.append(self.text().rsplit("\n", 1)[-1])
+        if not self.answers:
+            raise EOFError
+        got = self.answers.pop(0)
+        self.write(got + "\n")
+        return got
+
+
+def args(**kw: Any) -> SimpleNamespace:
+    base = dict(gate_port=None, dir=None, state_dir=None, json=False, check=False, label=None, location=None)
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+def go(rig: Any, answers: list[str] | None = None, *, env: dict[str, str] | None = None, tty: bool = True,
+       by_id_dir: Path | None = None, **kw: Any) -> tuple[int, ScriptTerm]:
+    term = ScriptTerm(answers, tty=tty)
+    port = rig.gate_port if hasattr(rig, "gate_port") else rig.port
+    rc = golive.cmd_go_live(args(gate_port=port, **kw), term=term, env=env or {},
+                            by_id_dir=by_id_dir or Path(tempfile.gettempdir()) / "no-by-id")
+    return rc, term
+
+
+def estop_add(rig: Any, answers: list[str] | None = None, *, env: dict[str, str] | None = None, tty: bool = True,
+              **kw: Any) -> tuple[int, ScriptTerm]:
+    term = ScriptTerm(answers, tty=tty)
+    rc = golive.cmd_estop_add(args(gate_port=rig.gate_port, **kw), term=term, env=env or {})
+    return rc, term
+
+
+def ready(rig: Any) -> dict[str, Any]:
+    r = rig.cell.client.get("/v1/ready")
+    assert r.status_code == 200
+    return r.json()
+
+
+def audit_rows(rig: Any) -> int:
+    path = rig.root / ".robot-gate" / "audit_log.jsonl"
+    return len(path.read_text(encoding="utf-8").splitlines()) if path.exists() else 0
+
+
+def folder_state(root: Path) -> dict[str, tuple[str, int]]:
+    out = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_file() and not p.is_symlink():
+            out[str(p.relative_to(root))] = (hashlib.sha256(p.read_bytes()).hexdigest(), p.stat().st_mode)
+    return out
+
+
+def paired(rig: Any) -> None:
+    """A phone paired and its match code typed (an approver)."""
+    pair_phone(rig.cell, Phone("approver-golive"))
+
+
+def baseline_recorded(rig: Any) -> None:
+    assert rig.cell.client.post("/v1/snapshot", json={"live": True}).status_code == 200
+
+
+def live_check_valid(rig: Any) -> None:
+    r = rig.cell.client.post("/v1/check", json={"live": True})
+    assert r.status_code == 200 and r.json()["passed"] is True, r.json()
+
+
+def assert_harmless(text: str) -> None:
+    assert ESC not in text and "\x07" not in text and "\u202e" not in text and "\u200b" not in text
+
+
+HHMM = re.compile(r"Good until (\d\d:\d\d)\.")
+
+
+# --- 4.1: each bullet in its own state (real gate) ---------------------------------------------
+
+
+def test_no_phone_paired_says_run_phone_pair_and_sends_nothing(rig, sent) -> None:
+    rc, term = go(rig)
+    out = term.text()
+    assert rc == 1
+    assert golive.RUN_PAIR in out.splitlines()
+    assert f"{golive.OK} The gate answers at http://127.0.0.1:{rig.gate_port}" in out
+    assert "[  ] Pair a phone with this robot: robot-gate phone pair (at the robot)." in out
+    assert posts(sent) == []
+    assert term.prompts == []
+    assert_harmless(out)
+
+
+def test_link_off_is_turned_on_and_said(rig, sent, monkeypatch: pytest.MonkeyPatch) -> None:
+    import io as _io
+
+    rig.link.stop()
+    calls = []
+
+    def fake_on(a: Any, out: Any, **_kw: Any) -> int:
+        calls.append(a)
+        rig.link = pl.PhoneLink(pl.Config(cell_dir=rig.root, bind="127.0.0.1", port=0, upstream_port=rig.gate_port,
+                                          detect_lan=False, detect_mdns=False, advertise="robot.local",
+                                          log_stream=_io.StringIO()))
+        rig.link_port = rig.link.start()
+        out.write("Phone link on.\nNext: robot-gate phone pair\n")
+        return 0
+
+    monkeypatch.setattr(pc, "cmd_on", fake_on)
+    rc, term = go(rig)
+    out = term.text()
+    assert len(calls) == 1
+    assert "[--] The phone link is off. Phones cannot reach this robot, including their HOLD button." in out
+    assert "[--] The phone link is off. Turning it on now." in out
+    assert "   Phone link on." in out and "Next: robot-gate phone pair" not in out.split("Turning it on now.")[1].split(golive.RUN_PAIR)[0]
+    assert f"{golive.OK} The phone link is on: https://" in out
+    assert rc == 1 and out.rstrip().endswith(golive.RUN_PAIR)
+
+
+def test_link_that_does_not_start_stops_go_live(rig, sent, monkeypatch: pytest.MonkeyPatch) -> None:
+    rig.link.stop()
+    monkeypatch.setattr(pc, "cmd_on", lambda a, out, **kw: (out.write("robot-gate phone: port 8795 is taken\n"), 1)[1])
+    rc, term = go(rig)
+    assert rc == 1
+    assert "[!!] The phone link did not start, so phones cannot reach this robot." in term.text()
+    assert posts(sent) == []
+
+
+def test_provisional_phone_is_not_an_approver_yet(rig, sent) -> None:
+    pair_phone(rig.cell, Phone("approver-new"), confirm=False)
+    # The cell already pins two throwaway approvers: pair and enroll are done for a caller
+    # without a bearer. Remove them so only the provisional phone is there.
+    md = rig.root / "ROBOT.md"
+    md.write_text(pg.edit_manifest_safety_text(md.read_text(), lambda s: s.__setitem__("hitl_approvers", [])))
+    sign_manifest(md, rig.root / rig.cell.cfg.private_key_path, rig.cell.cfg.signing_kid)
+    rc, term = go(rig)
+    assert rc == 1 and golive.RUN_PAIR in term.text().splitlines()
+    assert "[  ] Type the match code at the robot: robot-gate phone pair (at the robot)." in term.text()
+    assert posts(sent) == []
+
+
+def test_estop_declared_inline_when_robot_md_has_a_todo(rig, sent) -> None:
+    paired(rig)
+    set_estop_location(rig.cell, "TODO: where it is mounted")
+    assert ready(rig)["next"] == "estop_declare"
+    devices_before = len(golive.estop_devices_in((rig.root / "ROBOT.md").read_text()))
+    # label (Enter keeps the old one), location, then q at the baseline prompt.
+    rc, term = go(rig, ["", "bench edge, left of the arm", "q"])
+    out = term.text()
+    assert "[--] The red E-stop is not declared in ROBOT.md yet. Declare it now." in out
+    assert "names an E-stop with no location yet: estop-1" in out
+    assert "[ok] Filled in the red E-stop estop-1:" in out and "bench edge, left of the arm." in out
+    assert "[ok] ROBOT.md was re-signed with the cell key, and its signature verifies." in out
+    assert golive.VOIDS in out
+    md = rig.root / "ROBOT.md"
+    assert verify_manifest_signature(md, rig.root / rig.cell.cfg.public_key_path,
+                                     expected_kid=rig.cell.cfg.signing_kid).valid
+    devs = golive.estop_devices_in(md.read_text())
+    assert len(devs) == devices_before  # filled in, not a second one
+    assert devs[0]["location"] == "bench edge, left of the arm"
+    assert ready(rig)["estop"]["declared"] is True
+    # It went on to the serial port and the baseline prompt, where q stopped it.
+    assert golive.BASELINE_PROMPT + ": " in term.prompts
+    assert "[--] Stopped. Nothing more was changed." in out and rc == 1
+    assert posts(sent) == []
+
+
+def test_happy_path_baseline_live_check_and_check_run(rig, sent) -> None:
+    paired(rig)
+    before = ready(rig)
+    assert before["next"] == "baseline" and before["tier"] == "L0_OBSERVE"
+    rows_before = audit_rows(rig)
+    rc, term = go(rig, ["", ""])
+    out = term.text()
+    assert rc == 0, out
+    assert term.prompts == [golive.BASELINE_PROMPT + ": ", golive.CHECK_PROMPT + ": "]
+    assert "[ok] Serial port: " in out
+    assert "[ok] Recorded the arm's rest pose. A live check from before no longer counts." in out
+    m = HHMM.search(out)
+    assert m and f"[ok] Live check passed. Good until {m.group(1)}." in out
+    assert f"[ok] {golive.CHECK_RUN_DONE}" in out
+    # The requests, in order, and nothing else.
+    p = posts(sent)
+    assert [x[0] for x in p] == ["/v1/snapshot", "/v1/check", "/v1/plan/dry-run"]
+    assert p[0][1] == {"live": True} and p[1][1] == {"live": True}
+    plan = p[2][1]
+    assert plan["goal"] == "Readiness check (nothing moves)" and plan["proposer_id"] == "robot-gate:go-live"
+    assert plan["expect_tier"] == "L0_OBSERVE" and plan["expect_no_card"] is True and plan["draw_card"] is False
+    assert len(plan["steps"]) == 1 and plan["steps"][0]["force_n"] == 0.0 and plan["steps"][0]["velocity_mps"] <= 0.05
+    # The ready reads right before the check run (tier, card, HOLD again).
+    gets = [x[1] for x in sent]
+    i = gets.index("/v1/plan/dry-run")
+    assert gets[i - 1] == "/v1/ready" and "/v1/console/state" in gets[:i]
+    after = ready(rig)
+    assert after["evidence"]["ok"] is True and after["card"]["waiting"] is False
+    assert after["live_check"]["valid"] is True and after["baseline"]["recorded"] is True
+    assert after["next"] == "estop_statement" and after["mode"] == "sim"
+    assert rig.cell.writes == []  # no servo write
+    assert audit_rows(rig) > rows_before
+    # The closing lines for the phone, then the HOLD sentence and Next.
+    tail = out.rstrip().splitlines()[-6:]
+    assert tail == [
+        "On the phone, in HearAura: Robot, Go live.",
+        "  1. Test the red E-stop, then sign the statement.",
+        "  2. Turn on the motors (L1 · ATOMIC ASSIST).",
+        "  Each one is a card: hold it, then Face ID.",
+        golive.HOLD_LINE,
+        "Next: on the phone (HearAura: Robot, Go live)",
+    ]
+    assert_harmless(out)
+
+    # Run again: everything at the robot is done; nothing is sent, nothing is asked.
+    sent.clear()
+    rc, term = go(rig)
+    assert rc == 0 and posts(sent) == [] and term.prompts == []
+    assert re.search(r"\[ok\] Live check good until \d\d:\d\d\.", term.text())
+    assert "[ok] Check run recorded." in term.text()
+
+
+def test_good_until_is_the_gates_clock_difference(rig, sent) -> None:
+    paired(rig)
+    baseline_recorded(rig)
+    rc, term = go(rig, [""])
+    doc = ready(rig)
+    lc = doc["live_check"]
+    left = (lc["valid_until_ms"] - doc["ts_ms"]) / 1000
+    # Within a minute of this computer's clock plus the gate's own difference.
+    m = HHMM.search(term.text())
+    assert m
+    allowed = {time.strftime("%H:%M", time.localtime(time.time() + left + d)) for d in (-60, 0, 60)}
+    assert m.group(1) in allowed
+
+
+def test_live_check_drift_says_rest_pose(rig, sent, monkeypatch: pytest.MonkeyPatch) -> None:
+    paired(rig)
+    baseline_recorded(rig)
+    monkeypatch.setattr(FeetechSTS3215Bus, "read_all_servos", lambda self, **kw: drifted_servos())
+    rc, term = go(rig, [""])
+    out = term.text()
+    assert rc == 1
+    assert "[!!] Live check failed at hardware_drift: actuator" in out and "zero/pose drift" in out
+    assert "     The arm is not in its rest pose. Put it there, then run robot-gate go-live again." in out
+    assert [x[0] for x in posts(sent)] == ["/v1/check"]  # no check run after a failed live check
+    assert ready(rig)["live_check"]["status"] == "failed"
+
+
+def test_live_check_servos_silent_says_power(rig, sent, monkeypatch: pytest.MonkeyPatch) -> None:
+    paired(rig)
+    baseline_recorded(rig)
+
+    def offline(**_kw: Any) -> dict[str, Any]:
+        res = _healthy_servos()
+        res["servos"] = [dict(s, online=False, status="OFFLINE") for s in res["servos"]]
+        return res
+
+    monkeypatch.setattr(FeetechSTS3215Bus, "read_all_servos", lambda self, **kw: offline())
+    rc, term = go(rig, [""])
+    assert rc == 1
+    assert f"     {golive.POWER_NEXT}" in term.text()
+
+
+def test_baseline_without_servo_answer_says_power(rig, sent, monkeypatch: pytest.MonkeyPatch) -> None:
+    paired(rig)
+    monkeypatch.setattr(FeetechSTS3215Bus, "read_all_servos",
+                        lambda self, **kw: {"connected": False, "error": "no servos responded"})
+    rc, term = go(rig, [""])
+    assert rc == 1
+    assert "[!!] The servos did not answer, so the rest pose was not recorded. " + golive.POWER_NEXT in term.text()
+    assert [x[0] for x in posts(sent)] == ["/v1/snapshot"]
+    assert ready(rig)["baseline"]["recorded"] is False
+
+
+def test_serial_port_missing_prints_the_gate_yaml_line(rig, sent, tmp_path: Path) -> None:
+    paired(rig)
+    rig.runtime.servo_port_choice = ServoPortChoice(port="/nonexistent/robot-gate-test-serial", source=SOURCE_ENV,
+                                                    candidates=1)
+    by_id = tmp_path / "by-id"
+    by_id.mkdir()
+    (by_id / "usb-1a86_USB_Single_Serial_TEST-if00").symlink_to(tmp_path / "nowhere")
+    rc, term = go(rig, by_id_dir=by_id)
+    out = term.text()
+    assert rc == 1
+    assert ("[!!] Serial port: /nonexistent/robot-gate-test-serial (from BOB_SERIAL_PORT). "
+            "That path does not exist now.") in out
+    assert f"       serial_port: {by_id}/usb-1a86_USB_Single_Serial_TEST-if00" in out
+    assert "     Then restart the gate: it reads gate.yaml only when it starts. go-live never restarts it." in out
+    assert "     A change to gate.yaml also voids the live check." in out
+    assert posts(sent) == [] and term.prompts == []
+    assert "serial_port" not in (rig.root / "gate.yaml").read_text()
+
+
+def test_serial_port_ambiguous_fallback_lists_each_line(rig, sent, tmp_path: Path) -> None:
+    paired(rig)
+    fallback = tmp_path / "ttyACM-fallback"
+    fallback.write_text("")
+    rig.runtime.servo_port_choice = ServoPortChoice(port=str(fallback), source=SOURCE_DEFAULT, candidates=2)
+    by_id = tmp_path / "by-id"
+    by_id.mkdir()
+    for name in ("usb-1a86_arm-if00", "usb-Espressif_board-if00"):
+        (by_id / name).symlink_to(tmp_path / "nowhere")
+    rc, term = go(rig, by_id_dir=by_id)
+    out = term.text()
+    assert rc == 1
+    assert "with 2 serial devices in /dev/serial/by-id. The gate cannot tell which one is the arm." in out
+    assert "(one of these):" in out
+    assert f"       serial_port: {by_id}/usb-1a86_arm-if00" in out
+    assert f"       serial_port: {by_id}/usb-Espressif_board-if00" in out
+    assert posts(sent) == []
+
+
+def test_check_run_not_sent_while_a_card_waits(rig, sent) -> None:
+    paired(rig)
+    baseline_recorded(rig)
+    live_check_valid(rig)
+    card = rig.cell.client.post("/v1/plan/dry-run", json={
+        "goal": "a phone's plan", "steps": [{"name": "p", "target_xyz_m": [0.1, 0.0, 0.12], "velocity_mps": 0.05,
+                                             "force_n": 0.0}], "proposer_id": "phone:test"})
+    assert card.status_code == 200
+    doc = ready(rig)
+    if doc["evidence"]["ok"]:  # that dry run itself counted; take the run back out for this test
+        rig.runtime.trust_ladder.get(rig.runtime.hitl.cell_id()).clean_runs_at_level = 0
+    doc = ready(rig)
+    assert doc["card"]["waiting"] is True and doc["evidence"]["ok"] is False
+    rc, term = go(rig)
+    out = term.text()
+    assert rc == 1
+    assert "[!!] No check run was sent: a card is waiting on the phone, and go-live does not replace it." in out
+    assert "[--] A card is waiting on the phone: plan.execute from phone:test." in out
+    assert "/v1/plan/dry-run" not in [x[0] for x in posts(sent)]
+
+
+def test_nothing_sent_while_hold_is_latched(rig, sent) -> None:
+    paired(rig)
+    assert rig.cell.client.post("/v1/hold", json={"reason": "test"}).status_code == 200
+    rows = audit_rows(rig)
+    rc, term = go(rig, ["", ""])
+    out = term.text()
+    assert rc == 1
+    assert f"[!!] {golive.HOLD_LATCHED}" in out
+    assert posts(sent) == [] and term.prompts == []
+    assert audit_rows(rig) == rows
+
+
+def test_nothing_sent_at_l1(rig, sent) -> None:
+    paired(rig)
+    baseline_recorded(rig)
+    gate_clean_dry_run(rig.cell.client)
+    prom = rig.cell.cockpit.promote()
+    assert prom.status_code == 200 and prom.json()["to"] == "L1_ATOMIC_ASSIST", prom.json()
+    live_check_valid(rig)
+    doc = ready(rig)
+    assert doc["tier"] == "L1_ATOMIC_ASSIST" and doc["live_check"]["valid"] is True
+    rc, term = go(rig)
+    out = term.text()
+    assert rc == 0, out
+    assert posts(sent) == []
+    assert "[ok] Check run not needed at L1_ATOMIC_ASSIST." in out
+    assert "  1. Turn on the motors (L1_ATOMIC_ASSIST)." in out or "Turn on the motors" in out
+
+
+def test_check_run_decision_rules() -> None:
+    base = {"tier": "L0_OBSERVE", "evidence": {"ok": False}, "hold_latched": False, "mode": "sim",
+            "card": {"waiting": False}}
+    assert golive.check_run_decision(base)[0] is True
+    for change in ({"tier": "L1_ATOMIC_ASSIST"}, {"tier": None}, {"evidence": {"ok": True}},
+                   {"hold_latched": True}, {"hold_latched": None}, {"mode": "armed"},
+                   {"card": {"waiting": True}}, {"card": {}}):
+        assert golive.check_run_decision({**base, **change})[0] is False, change
+    assert golive.check_run_decision(None)[0] is False
+
+
+def test_pick_check_point_is_inside_and_slow() -> None:
+    env = {"workspace": {"min": [-0.2, -0.34, 0.0], "max": [0.34, 0.34, 0.25]},
+           "exclusions": [{"min": [-0.5, -0.5, -0.2], "max": [0.5, 0.5, 0.0]}],
+           "max_tcp_velocity_mps": 0.35, "allowed_tools": ["arm.move_bounded"]}
+    xyz, v = golive.pick_check_point(env)
+    assert all(lo < c < hi for c, lo, hi in zip(xyz, env["workspace"]["min"], env["workspace"]["max"]))
+    assert xyz[2] > 0.0 and v == 0.05
+    assert golive.pick_check_point({**env, "max_tcp_velocity_mps": 0.04})[1] == 0.02
+    assert golive.pick_check_point({**env, "allowed_tools": ["arm.state"]}) is None
+    assert golive.pick_check_point({**env, "max_tcp_velocity_mps": 0}) is None
+    assert golive.pick_check_point({}) is None
+
+
+# --- Read only ---------------------------------------------------------------------------------
+
+
+def test_check_flag_is_read_only(rig, sent) -> None:
+    paired(rig)
+    state = folder_state(rig.root)
+    rows = audit_rows(rig)
+    rc, term = go(rig, ["", ""], check=True)
+    out = term.text()
+    assert rc == 1
+    assert posts(sent) == [] and term.prompts == []
+    assert folder_state(rig.root) == state and audit_rows(rig) == rows
+    assert "[  ] Record the arm's rest pose (at the robot)." in out
+    assert "Next: robot-gate go-live (a person at the robot)" in out
+    assert {m for m, _p, _b in sent} == {"GET"}
+
+
+def test_json_is_read_only_and_parses(rig, sent) -> None:
+    paired(rig)
+    state = folder_state(rig.root)
+    rows = audit_rows(rig)
+    rc, term = go(rig, json=True)
+    doc = json.loads(term.text())
+    assert rc == 1 and doc["read_only"] is True and doc["ready"] is False
+    assert doc["next"] == "baseline" and doc["next_step"] == "robot-gate go-live (a person at the robot)"
+    assert {r["id"] for r in doc["rows"]} >= {"pair", "enroll", "estop_declare", "baseline", "serial_port",
+                                             "live_check", "estop_statement", "evidence", "arm"}
+    assert doc["gate_ready"]["schema"] == "robot-gate.ready/0.1"
+    assert posts(sent) == [] and folder_state(rig.root) == state and audit_rows(rig) == rows
+
+
+def test_no_terminal_is_read_only(rig, sent) -> None:
+    paired(rig)
+    state = folder_state(rig.root)
+    rc, term = go(rig, ["", ""], tty=False)
+    assert rc == 1 and posts(sent) == [] and folder_state(rig.root) == state
+    assert "[--] Read only: there is no terminal, so nothing was changed." in term.text()
+
+
+@pytest.mark.parametrize("marker", ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "AI_AGENT", "GEMINI_CLI"])
+def test_agent_session_is_read_only(rig, sent, marker: str) -> None:
+    paired(rig)
+    rc, term = go(rig, ["", ""], env={marker: "1"})
+    assert rc == 1 and posts(sent) == [] and term.prompts == []
+    assert f"this looks like an AI agent session ({marker} is set)" in term.text()
+
+
+def test_read_only_ready_exits_zero(rig, sent) -> None:
+    paired(rig)
+    baseline_recorded(rig)
+    live_check_valid(rig)
+    rig.cell.cockpit.attest()
+    gate_clean_dry_run(rig.cell.client)
+    prom = rig.cell.cockpit.promote(arm=True)
+    assert prom.status_code == 200 and prom.json().get("armed") is True, prom.json()
+    rc, term = go(rig, check=True)
+    assert rc == 0, term.text()
+    assert "[ok] Ready for a real move." in term.text() and "Next:" not in term.text()
+    assert "[ok] Motors ARMED at L1_ATOMIC_ASSIST." in term.text()
+
+
+def test_cli_without_a_terminal_is_read_only(rig, sent, monkeypatch: pytest.MonkeyPatch,
+                                             capsys: pytest.CaptureFixture[str]) -> None:
+    import sys
+
+    from robot_gate import cli
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO())
+    rc = cli.main(["go-live", "--gate-port", str(rig.gate_port), "--json"])
+    doc = json.loads(capsys.readouterr().out)
+    assert rc == 1 and doc["next"] == "pair" and posts(sent) == []
+
+
+# --- robot-gate estop add ----------------------------------------------------------------------
+
+
+def _no_estop(rig: Any) -> None:
+    md = rig.root / "ROBOT.md"
+    md.write_text(pg.edit_manifest_safety_text(md.read_text(), lambda s: s["estop"].__setitem__("devices", [])))
+    sign_manifest(md, rig.root / rig.cell.cfg.private_key_path, rig.cell.cfg.signing_kid)
+
+
+@pytest.mark.parametrize("shape", ["plain", "frontmatter"])
+@pytest.mark.parametrize("robot_md", ["installed", "absent"])
+@pytest.mark.parametrize("start", ["none", "todo"])
+def test_estop_add_on_both_shapes(rig, sent, monkeypatch: pytest.MonkeyPatch, shape: str, robot_md: str,
+                                  start: str) -> None:
+    if robot_md == "installed":
+        pytest.importorskip("robot_md.approval")
+    else:
+        _block_robot_md(monkeypatch)
+    if shape == "frontmatter":
+        _to_frontmatter(rig.cell)
+    if start == "none":
+        _no_estop(rig)
+    else:
+        set_estop_location(rig.cell, "TODO: where it is mounted")
+    md = rig.root / "ROBOT.md"
+    other_before = {k: v for k, v in load_manifest(md).data.items() if k != "safety"}
+    approvers_before = load_manifest(md).data["safety"]["hitl_approvers"]
+    assert ready(rig)["estop"]["declared"] is False
+    rc, term = estop_add(rig, ["Red E-stop on the bench", "bench edge, left of the arm"])
+    out = term.text()
+    assert rc == 0, out
+    text = md.read_text()
+    assert text.startswith("---") is (shape == "frontmatter")
+    if shape == "frontmatter":
+        assert "# The test cell\n\nNotes for people." in text
+    assert verify_manifest_signature(md, rig.root / rig.cell.cfg.public_key_path,
+                                     expected_kid=rig.cell.cfg.signing_kid).valid
+    data = load_manifest(md).data
+    devs = data["safety"]["estop"]["devices"]
+    assert len(devs) == 1 and devs[0]["id"] == "estop-1"
+    assert devs[0]["label"] == "Red E-stop on the bench" and devs[0]["location"] == "bench edge, left of the arm"
+    assert data["safety"]["hitl_approvers"] == approvers_before
+    assert {k: v for k, v in data.items() if k != "safety"} == other_before
+    assert rig.runtime.hitl.estop_device_ids() == ["estop-1"]
+    assert ready(rig)["estop"]["declared"] is True
+    verb = "Declared" if start == "none" else "Filled in"
+    assert out.rstrip().splitlines()[-5:] == [
+        f"[ok] {verb} the red E-stop estop-1: \"Red E-stop on the bench\", bench edge, left of the arm.",
+        "[ok] ROBOT.md was re-signed with the cell key, and its signature verifies.",
+        golive.VOIDS + " Run robot-gate go-live, then sign the E-stop statement on the phone.",
+        golive.HOLD_LINE,
+        "Next: robot-gate go-live",
+    ]
+    assert posts(sent) == []  # estop add writes the file; it sends the gate nothing
+
+
+def test_estop_add_second_device_and_flags(rig, sent) -> None:
+    rc, term = estop_add(rig, label="Second red button", location="by the door")
+    assert rc == 0, term.text()
+    assert '[--] Already declared: estop-1 "' in term.text()
+    assert term.prompts == []
+    assert rig.runtime.hitl.estop_device_ids() == ["estop-1", "estop-2"]
+
+
+def test_estop_add_voids_the_live_check_and_the_statement(rig, sent) -> None:
+    paired(rig)
+    baseline_recorded(rig)
+    live_check_valid(rig)
+    rig.cell.cockpit.attest()
+    doc = ready(rig)
+    assert doc["live_check"]["valid"] is True and doc["estop"]["statement"]["current"] is True
+    rc, _term = estop_add(rig, label="Second red button", location="by the door")
+    assert rc == 0
+    doc = ready(rig)
+    assert doc["live_check"]["valid"] is False
+    assert doc["estop"]["statement"]["current"] is False
+
+
+@pytest.mark.parametrize("what", ["armed", "full_auto"])
+def test_estop_add_refused_while_armed_or_full_auto(rig, sent, what: str) -> None:
+    md = rig.root / "ROBOT.md"
+    before = md.read_bytes()
+    if what == "armed":
+        rig.runtime.mode = "armed"
+    else:
+        rig.runtime.full_auto.session = object()
+    try:
+        rc, term = estop_add(rig, label="x", location="y")
+    finally:
+        rig.runtime.mode = "sim"
+        rig.runtime.full_auto.session = None
+    assert rc == 1
+    assert f"[!!] {golive.ARMED_SENTENCE}" in term.text()
+    assert md.read_bytes() == before
+
+
+def test_estop_add_refuses_a_manifest_that_no_longer_verifies(rig, sent) -> None:
+    md = rig.root / "ROBOT.md"
+    md.write_text(md.read_text().replace("organization:", "organization: Changed  #", 1))
+    before = md.read_bytes()
+    rc, term = estop_add(rig, label="x", location="y")
+    assert rc == 1 and "ROBOT.md's signature does not verify now" in term.text()
+    assert md.read_bytes() == before
+
+
+def test_estop_add_bad_text_is_asked_again(rig, sent) -> None:
+    _no_estop(rig)
+    rc, term = estop_add(rig, ["", "Red\x1b[31m", "Red E-stop", "x" * 200, "bench"])
+    out = term.text()
+    assert rc == 0, out
+    assert out.count("Type it again.") == 3
+    assert golive.estop_devices_in((rig.root / "ROBOT.md").read_text())[0] == {
+        "id": "estop-1", "label": "Red E-stop", "location": "bench"}
+
+
+def test_estop_add_refusals_without_a_terminal_or_with_an_agent(rig, sent) -> None:
+    md = rig.root / "ROBOT.md"
+    before = md.read_bytes()
+    rc, term = estop_add(rig, label="x", location="y", tty=False)
+    assert rc == 2 and term.text().strip() == (
+        "robot-gate estop add is a step for a person at the robot and needs a terminal (standard input and "
+        "output), so it was not run.")
+    rc, term = estop_add(rig, label="x", location="y", env={"CLAUDECODE": "1"})
+    assert rc == 2 and "this looks like an AI agent session (CLAUDECODE is set)" in term.text()
+    assert md.read_bytes() == before and posts(sent) == [] and [x for x in sent] == []
+
+
+def test_estop_add_from_the_cli_without_a_terminal(rig, monkeypatch: pytest.MonkeyPatch,
+                                                   capsys: pytest.CaptureFixture[str]) -> None:
+    import sys
+
+    from robot_gate import cli
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO())
+    before = (rig.root / "ROBOT.md").read_bytes()
+    rc = cli.main(["estop", "add", "--gate-port", str(rig.gate_port), "--label", "x", "--location", "y"])
+    assert rc == 2 and "needs a terminal" in capsys.readouterr().out
+    assert (rig.root / "ROBOT.md").read_bytes() == before
+
+
+def test_cli_help_lists_go_live_and_estop(capsys: pytest.CaptureFixture[str]) -> None:
+    from robot_gate import cli
+
+    with pytest.raises(SystemExit):
+        cli.main(["--help"])
+    text = capsys.readouterr().out
+    assert "go-live" in text and "estop" in text
+    with pytest.raises(SystemExit):
+        cli.main(["estop", "add", "--help"])
+    assert "--label" in capsys.readouterr().out
+
+
+def test_fill_placeholder_refuses_without_a_todo() -> None:
+    plain = "safety:\n  estop:\n    devices:\n    - id: estop-1\n      label: a\n      location: bench\n"
+    with pytest.raises(ValueError):
+        golive.fill_placeholder_estop_text(plain, device_id="estop-1", label="x", location="y")
+    todo = plain.replace("location: bench", "location: 'TODO: fill me'")
+    out = golive.fill_placeholder_estop_text(todo, device_id="estop-1", label="Red", location="bench edge")
+    assert golive.estop_devices_in(out) == [{"id": "estop-1", "label": "Red", "location": "bench edge"}]
+
+
+# --- A fake gate that answers the contract's shapes --------------------------------------------
+
+
+def ready_doc(**over: Any) -> dict[str, Any]:
+    steps = ["pair", "enroll", "estop_declare", "baseline", "live_check", "estop_statement", "evidence", "arm"]
+    where = {"live_check": "either", "estop_statement": "phone", "arm": "phone"}
+    done = over.pop("done", {"pair", "enroll", "estop_declare"})
+    doc = {
+        "schema": "robot-gate.ready/0.1", "ts_ms": 1797000000000,
+        "robot": {"ruri": "rcan://local.rcan/graft/robot-gate/x", "cell_id": "so_arm101"},
+        "gate": {"version": __version__, "approvals_available": True, "approvals_problem": None},
+        "mode": "sim", "tier": "L0_OBSERVE", "hold_latched": False, "full_auto": False, "phone": None,
+        "approvers": {"count": 1, "problem": None,
+                      "list": [{"principal_id": "p", "device_label": "HearAura iPhone", "fingerprint_short": "4aa1 54dd"}]},
+        "estop": {"declared": True, "device_ids": ["estop-1"], "statement": {"current": False, "expires_at_ms": None}},
+        "baseline": {"recorded": "baseline" in done, "source": "live"},
+        "live_check": {"valid": "live_check" in done, "status": "missing", "valid_until_ms": None,
+                       "serial_port": over.pop("serial_port", "/x"), "serial_port_source": "env",
+                       "serial_candidates": 1, "running": False},
+        "evidence": {"needed": 1, "have": 0, "ok": False},
+        "card": {"waiting": False, "kind": None, "proposer_id": None},
+        "steps": [{"id": s, "done": s in done, "where": where.get(s, "robot")} for s in steps],
+        "blocked_by": None,
+    }
+    doc["next"] = next((s for s in steps if s not in done), "ready")
+    for k, v in over.items():
+        doc[k] = v
+    return doc
+
+
+class FakeGate:
+    """A loopback HTTP server that answers like the gate, from ``routes``: (method, path) ->
+    fn(body, headers) -> (status, doc). It records every request."""
+
+    def __init__(self, cell: Path, routes: dict[tuple[str, str], Callable[..., tuple[int, Any]]]) -> None:
+        self.cell = cell
+        self.routes = routes
+        self.requests: list[tuple[str, str, dict[str, str], Any]] = []
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a: Any) -> None:
+                pass
+
+            def _do(self, method: str) -> None:
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n)) if n else None
+                outer.requests.append((method, self.path, dict(self.headers), body))
+                fn = outer.routes.get((method, self.path))
+                if fn is None and (method, self.path) == ("GET", "/v1/health"):
+                    status, doc = 200, {"ok": True, "version": __version__, "workspace": str(outer.cell)}
+                elif fn is None:
+                    status, doc = 404, {"detail": "Not Found"}
+                else:
+                    status, doc = fn(body, dict(self.headers))
+                raw = json.dumps(doc).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                self._do("GET")
+
+            def do_POST(self) -> None:
+                self._do("POST")
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.port = self.server.server_address[1]
+        self.gate_port = self.port
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture()
+def fake_cell(tmp_path: Path) -> Path:
+    cell = tmp_path / "fakecell"
+    (cell / ".robot-gate").mkdir(parents=True)
+    (cell / ".robot-gate").chmod(0o700)
+    (cell / "gate.yaml").write_text("embodiment: so_arm101\n")
+    return cell
+
+
+@pytest.fixture()
+def link_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pc, "running_link", lambda pdir, **kw: {"address": "robot.local", "port": 8795})
+
+
+def test_gate_text_is_printed_harmlessly(fake_cell: Path, link_on: None, tmp_path: Path) -> None:
+    serial = tmp_path / "tty"
+    serial.write_text("")
+    nasty = "Bob\x1b[2J\x1b]0;owned\x07\u202eevil\u200b"
+    doc = ready_doc(done={"pair", "enroll", "estop_declare", "baseline"}, serial_port=str(serial),
+                    robot={"ruri": "r", "cell_id": nasty},
+                    card={"waiting": True, "kind": "plan.execute\x1b[31m", "proposer_id": nasty})
+    doc["approvers"]["list"][0]["device_label"] = nasty
+    doc["live_check"]["status"] = "expired\x1b[1m"
+    receipt = {"passed": False, "stages": [{"name": "hardware_drift", "passed": False, "status": "FAIL",
+                                             "summary": "x\x1b[5m", "failures": [f"actuator '{nasty}' zero/pose drift 1.0 rad"]}]}
+    gate = FakeGate(fake_cell, {("GET", "/v1/ready"): lambda b, h: (200, doc),
+                                ("POST", "/v1/check"): lambda b, h: (200, receipt)})
+    try:
+        rc, term = go(gate, [""])
+    finally:
+        gate.close()
+    out = term.text()
+    assert rc == 1
+    assert_harmless(out)
+    assert "Bob[2J]0;ownedevil" in out  # the text stays readable, the escapes are gone
+    assert "The arm is not in its rest pose." in out
+
+
+def test_good_until_uses_the_gates_clock_difference(fake_cell: Path, link_on: None, tmp_path: Path,
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    serial = tmp_path / "tty"
+    serial.write_text("")
+    fixed = 1_800_000_000.0
+    monkeypatch.setattr(golive, "now", lambda: fixed)
+    # The gate's clock is far off (ts_ms 1000); its receipt is good for 47 more minutes and its
+    # statement for 12.
+    doc = ready_doc(done={"pair", "enroll", "estop_declare", "baseline", "live_check", "estop_statement"},
+                    serial_port=str(serial), ts_ms=1000)
+    doc["live_check"].update(valid=True, status="ok", valid_until_ms=1000 + 47 * 60_000)
+    doc["estop"]["statement"] = {"current": True, "expires_at_ms": 1000 + 12 * 60_000}
+    gate = FakeGate(fake_cell, {("GET", "/v1/ready"): lambda b, h: (200, doc)})
+    try:
+        rc, term = go(gate, check=True)
+    finally:
+        gate.close()
+    want_check = time.strftime("%H:%M", time.localtime(fixed + 47 * 60))
+    want_stmt = time.strftime("%H:%M", time.localtime(fixed + 12 * 60))
+    assert f"[ok] Live check good until {want_check}." in term.text()
+    assert f"[ok] E-stop statement signed, good until {want_stmt}." in term.text()
+    assert golive.until_text(1000, None) is None and golive.until_text(True, 5) is None
+
+
+def test_api_token_sent_on_posts_only(fake_cell: Path, link_on: None, tmp_path: Path) -> None:
+    serial = tmp_path / "tty"
+    serial.write_text("")
+    state = {"done": {"pair", "enroll", "estop_declare"}}
+
+    def get_ready(b: Any, h: Any) -> tuple[int, Any]:
+        doc = ready_doc(done=set(state["done"]), serial_port=str(serial), tier="L1_ATOMIC_ASSIST")
+        if "live_check" in state["done"]:
+            doc["live_check"].update(valid=True, status="ok", valid_until_ms=doc["ts_ms"] + 3_600_000)
+        return 200, doc
+
+    def snapshot(b: Any, h: Any) -> tuple[int, Any]:
+        state["done"].add("baseline")
+        return 200, {"baseline": {"recorded": True, "source": "live"}}
+
+    def check(b: Any, h: Any) -> tuple[int, Any]:
+        state["done"].add("live_check")
+        return 200, {"passed": True, "stages": []}
+
+    gate = FakeGate(fake_cell, {("GET", "/v1/ready"): get_ready, ("POST", "/v1/snapshot"): snapshot,
+                                ("POST", "/v1/check"): check})
+    try:
+        rc, term = go(gate, ["", ""], env={"GRAFT_API_TOKEN": "made-up-api-token"})
+    finally:
+        gate.close()
+    assert rc == 0, term.text()
+    for method, path, headers, body in gate.requests:
+        auth = {k.lower(): v for k, v in headers.items()}.get("authorization")
+        if method == "POST":
+            assert auth == "Bearer made-up-api-token" and body == {"live": True}, path
+        else:
+            assert auth is None, path
+    assert [p for m, p, _h, _b in gate.requests if m == "POST"] == ["/v1/snapshot", "/v1/check"]
+    assert "made-up-api-token" not in term.text()
+
+
+def test_api_token_needed_is_said(fake_cell: Path, link_on: None, tmp_path: Path) -> None:
+    serial = tmp_path / "tty"
+    serial.write_text("")
+    doc = ready_doc(serial_port=str(serial))
+    gate = FakeGate(fake_cell, {("GET", "/v1/ready"): lambda b, h: (200, doc),
+                                ("POST", "/v1/snapshot"): lambda b, h: (401, {"detail": "UNAUTHORIZED"})})
+    try:
+        rc, term = go(gate, [""])
+    finally:
+        gate.close()
+    assert rc == 1
+    assert "The gate needs GRAFT_API_TOKEN for this step." in term.text()
+
+
+def test_older_gate_without_ready_and_other_versions(fake_cell: Path) -> None:
+    gate = FakeGate(fake_cell, {})
+    try:
+        rc, term = go(gate)
+        assert rc == 2 and "This gate has no checklist (GET /v1/ready answered 404)." in term.text()
+        rc, term = go(gate, json=True)
+        doc = json.loads(term.text())
+        assert rc == 2 and doc["ok"] is False and "answered 404" in doc["error"]
+        gate.routes[("GET", "/v1/health")] = lambda b, h: (200, {"ok": True, "version": "0.0.1",
+                                                                 "workspace": str(fake_cell)})
+        rc, term = go(gate, check=True)
+        assert rc == 2
+        assert f"[!!] The running gate is 0.0.1 and this command is {__version__}. Restart the gate." in term.text()
+        assert all(m == "GET" for m, _p, _h, _b in gate.requests)
+    finally:
+        gate.close()
+
+
+def test_gate_not_running(tmp_path: Path) -> None:
+    import socket
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    rc, term = go(SimpleNamespace(port=port), dir=str(tmp_path))
+    assert rc == 2
+    assert ("[!!] The gate is not running. Start it: robot-gate install-systemd --user-unit "
+            f"--dir {tmp_path} --now") in term.text()
+
+
+def test_safe_text() -> None:
+    assert golive.safe_text("a\x1b[31mb\u202ec\u200bd\x07 é\u2028f") == "a[31mbcd éf"
+    assert golive.safe_text(None) == "" and golive.safe_text("x" * 500, 10) == "x" * 10

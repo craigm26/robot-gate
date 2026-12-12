@@ -2489,6 +2489,18 @@ def _cmd_phone_pair(args: argparse.Namespace) -> int:
     return cmd_pair(args)
 
 
+def _cmd_go_live(args: argparse.Namespace) -> int:
+    from .golive import cmd_go_live
+
+    return cmd_go_live(args)
+
+
+def _cmd_estop_add(args: argparse.Namespace) -> int:
+    from .golive import cmd_estop_add
+
+    return cmd_estop_add(args)
+
+
 def _cmd_vault_push(args: argparse.Namespace) -> int:
     root = Path(args.dir).resolve()
     res = push_receipt_to_vault(
@@ -5734,6 +5746,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="Accept only these named poses in a move (repeatable; default: the gate decides)",
     )
     p_psv.set_defaults(func=_cmd_phone_serve)
+
+    p_glv = sub.add_parser(
+        "go-live",
+        help="The checklist before a real move: does what a command can do, says what is left "
+        "(read only without a terminal, or with --check or --json)",
+    )
+    _phone_common(p_glv)
+    p_glv.add_argument(
+        "--check",
+        action="store_true",
+        help="Only print the checklist; change nothing (exit 0 when ready, 1 when not)",
+    )
+    p_glv.set_defaults(func=_cmd_go_live)
+
+    p_est = sub.add_parser("estop", help="The red hardwired E-stop that ROBOT.md declares")
+    est_sub = p_est.add_subparsers(dest="estop_cmd", required=True)
+    p_esa = est_sub.add_parser(
+        "add",
+        help="Declare the red E-stop in ROBOT.md and re-sign it. Voids the live check and the E-stop "
+        "statement (a person at the robot only)",
+    )
+    _phone_common(p_esa, json_flag=False, state=False)
+    p_esa.add_argument("--label", default=None, help="Its name, for example: Red E-stop on the bench")
+    p_esa.add_argument("--location", default=None, help="Where it is, for example: bench edge, left of the arm")
+    p_esa.set_defaults(func=_cmd_estop_add)
 
     p_bnd = sub.add_parser(
         "boundary",

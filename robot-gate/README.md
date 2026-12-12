@@ -86,7 +86,21 @@ A step for a person at the robot. It refuses without a terminal or inside an AI 
 
 ### Go live (`robot-gate go-live`)
 
-The checklist before a real move, the same one the phone shows. With a terminal it does what a command can do, in order, and stops at the first thing only a person can do: it turns the phone link on, asks you to put the arm in its rest pose to record the baseline, and runs the live check (the gate reads its own hardware and signs a receipt, good for 60 minutes). It never arms, never promotes and never records the E-stop statement: those are signed acts on the phone. Without a terminal, or with `--check` or `--json`, it only reads, so an agent can tell a person the next step.
+The checklist before a real move, the same one the phone shows (`GET /v1/ready`). With a terminal it does what a command can do, in order, and stops at the first thing only a person can do somewhere else:
+
+1. It turns the phone link on if it is off. With no phone paired or no approver pinned it says "Run: robot-gate phone pair".
+2. With no red E-stop declared in `ROBOT.md` it asks its name and where it is, as `robot-gate estop add` does.
+3. It prints the serial port the gate reads the arm on. If that path does not exist, or there are several serial devices and the gate fell back to its default, it prints the exact `serial_port:` line for `gate.yaml` and stops: the gate must be restarted to read it. go-live never sends a port and never restarts the gate.
+4. It asks you to put the arm in its rest pose and records the baseline (`POST /v1/snapshot {"live": true}`), when none is recorded.
+5. It asks you to put the arm in its rest pose with servo power on and runs the live check (`POST /v1/check {"live": true}`): the gate reads its own hardware and signs a receipt, good for 60 minutes. It shows "Live check passed. Good until HH:MM." or the failure and the one most useful next step.
+6. At L0 only, with no card waiting and no HOLD latched, it records the one check run L0 needs: a dry run of one slow point well inside the envelope that moves nothing and draws no card on the phone.
+7. It ends with what is left on the phone (the E-stop statement, turning on the motors) and the HOLD sentence.
+
+It never arms, never promotes, never records the E-stop statement and never clears a HOLD: those are signed acts on the phone, or at the robot's own console. It never reads or sends the clear token. When the gate needs `GRAFT_API_TOKEN` it sends the one in its environment. Without a terminal, inside an AI agent session, or with `--check` or `--json`, it only reads (GET requests, no file written), so an agent can tell a person the next step. Exit 0 ready (or, when acting, nothing left at the robot), 1 not ready, 2 setup problem.
+
+### Declaring the red E-stop (`robot-gate estop add`)
+
+A step for a person at the robot. It asks the E-stop's name and where it is (or `--label` and `--location`), writes it to `safety.estop.devices` in `ROBOT.md` and re-signs it with the cell key. A device whose location still starts with "TODO" is filled in instead of adding a second one. It refuses while the robot is armed or in full auto, and when `ROBOT.md`'s signature does not verify before the change (re-signing would sign a change nobody checked). Declaring an E-stop voids the live check and the E-stop statement.
 
 ### Phone link
 
