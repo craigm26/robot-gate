@@ -1305,6 +1305,49 @@ def test_rs3_02_an_already_pinned_key_needs_no_question(rig: RealGateRig) -> Non
     assert _tier(rig) == tier and (rig.root / "ROBOT.md").read_bytes() == md_before
 
 
+def _to_l3(rig: RealGateRig) -> None:
+    """The cell at L3 with the motors off, as the trust file holds it after a restart at L3:
+    GET /v1/ready then says blocked_by l3_not_offered."""
+    from robot_gate.trust import TrustLevel
+
+    tl = rig.runtime.trust_ladder
+    rec = tl.get(rig.runtime.hitl.cell_id())
+    rec.level = TrustLevel.L3_AUTONOMOUS_FROZEN
+    tl._save()
+    rig.runtime._ready_cache.clear()
+    doc = rig.cell.client.get("/v1/ready").json()
+    assert doc["blocked_by"] == "l3_not_offered" and doc["mode"] == "sim", doc
+
+
+@pytest.mark.parametrize("answer", ["y", "n"])
+def test_at_l3_with_the_motors_off_phone_pair_reads_the_tier_and_asks(rig: RealGateRig, answer: str) -> None:
+    """phone pair's own reads of GET /v1/ready at L3 (blocked_by l3_not_offered): it goes on, says
+    that enrolling drops the cell to L0, and asks. Yes: the cell ends at L0 and /v1/ready is no
+    longer blocked at L3. No: nothing changes."""
+    _to_l3(rig)
+    person = Person(rig, Phone("approver-new-phone"))
+
+    def handler(term: FakeTerm, ctx: str) -> str | None:
+        return answer if ctx == "question" else person(term, ctx)
+
+    md_before = (rig.root / "ROBOT.md").read_bytes()
+    rc, term = run(rig, handler)
+    text = plain(term.text())
+    said = f"The cell is at L3_AUTONOMOUS_FROZEN. {phone_cli.DROPS_TO_L0_LINE}"
+    assert f"[--] {said}" in text
+    doc = rig.cell.client.get("/v1/ready").json()
+    if answer == "y":
+        assert rc == 0, text
+        assert "Enrolled. This phone can approve on" in text and "The cell is at L0, disarmed." in text
+        assert doc["tier"] == "L0_OBSERVE" and doc["blocked_by"] is None
+        assert text.rstrip().splitlines()[-1] == "Next: robot-gate go-live"
+    else:
+        assert rc == 1, text
+        assert "[!!] Nothing was enrolled. The cell stays at L3_AUTONOMOUS_FROZEN." in text
+        assert doc["tier"] == "L3_AUTONOMOUS_FROZEN" and doc["blocked_by"] == "l3_not_offered"
+        assert (rig.root / "ROBOT.md").read_bytes() == md_before
+
+
 # --- RS3-03: a slow gate is never read as a wrong phone ------------------------------------------------
 
 

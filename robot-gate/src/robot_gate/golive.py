@@ -69,6 +69,17 @@ POWER_NEXT = "Check that the arm's power is on (the servo supply, not only USB).
 CHECK_RUN_DONE = "Recorded a check run at the gate. Nothing moved."
 HOLD_LATCHED = "HOLD is latched. Clear it at the robot: on the gate's console page, with the clear token."
 ALL_DONE = "Ready for a real move."
+#: GET /v1/ready's ``blocked_by: "l3_not_offered"``: the cell is at L3 with the motors off. The
+#: gate draws no card to arm at L3 and offers full auto only from L2 with the motors on, so
+#: nothing turns the motors on until the cell's level is lowered (the phone says the same).
+L3_ROW = "The cell is at L3 with the motors off, and the gate offers no way to turn them on at L3"
+L3_SENTENCE = (L3_ROW + ". Lower its level first: on the phone, Drop to L0 and disarm, or on the gate's console "
+               "page, Demote -1 (to L2). Then run robot-gate go-live.")
+L3_NEXT = ("lower the cell's level first: on the phone, Drop to L0 and disarm, or on the gate's console page, "
+           "Demote -1 (to L2); then robot-gate go-live")
+#: The ``next`` values for which lowering the level comes first: a statement signed at L3 is
+#: voided by the demotion, and the arm step cannot be done at L3.
+L3_FIRST = ("l3_not_offered", "estop_statement", "arm")
 VOIDS = "This voids the live check and the E-stop statement."
 
 #: How long go-live waits for the gate's answer to each call, in seconds.
@@ -384,6 +395,9 @@ def checklist(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
     if ready.get("blocked_by") == "watchdog":
         rows.append(Row("watchdog", BAD, "The watchdog the gate is set to use does not answer, so the motors "
                                          "cannot be turned on"))
+    at_l3 = l3_not_offered(ready)
+    if at_l3:
+        rows.append(Row("l3_not_offered", BAD, L3_ROW))
     robot = ready.get("robot") if isinstance(ready.get("robot"), dict) else {}
     cell_id = safe_text(robot.get("cell_id"), 64) or "this robot"
     approvers = ready.get("approvers") if isinstance(ready.get("approvers"), dict) else {}
@@ -447,6 +461,8 @@ def checklist(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
         elif sid == "arm":
             if done:
                 rows.append(Row(sid, OK, f"Motors ARMED at {tier or 'an unknown tier'}"))
+            elif at_l3:
+                rows.append(Row(sid, TODO, f"{STEP_TODO[sid]} (not offered at L3)"))
             else:
                 at = "L1 · ATOMIC ASSIST" if tier in ("", "L0_OBSERVE") else tier
                 rows.append(Row(sid, TODO, f"{STEP_TODO[sid]} ({at})", where))
@@ -477,6 +493,8 @@ def next_line(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
         return pc.MANIFEST_INVALID_SENTENCE.format(dir=shlex.quote(str(cell)) if cell is not None else "<cell folder>")
     if nxt == "watchdog":
         return "start the watchdog the gate is set to use, then robot-gate go-live"
+    if l3_not_offered(ready) and nxt in L3_FIRST:
+        return L3_NEXT
     if nxt in ("pair", "enroll"):
         return "robot-gate phone pair (a person at the robot)"
     if serial.problem and nxt in ("baseline", "live_check"):
@@ -495,10 +513,17 @@ def next_line(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
     return "robot-gate go-live (a person at the robot)" if where == "robot" else "on the phone (HearAura: Robot, Go live)"
 
 
+def l3_not_offered(ready: dict[str, Any]) -> bool:
+    """True when GET /v1/ready says the cell is at L3 with the motors off (no way to arm)."""
+    return ready.get("blocked_by") == "l3_not_offered" or ready.get("next") == "l3_not_offered"
+
+
 def phone_lines(ready: dict[str, Any]) -> list[str]:
     """What is left on the phone, at most five short lines."""
     if ready.get("next") == "ready":
         return []  # the checklist already ends with "Ready for a real move."
+    if l3_not_offered(ready):
+        return []  # at L3 the phone can only lower the level (L3_SENTENCE says so)
     todo = []
     if step_done(ready, "estop_statement") is False:
         todo.append(STEP_TODO["estop_statement"] + ".")
@@ -1220,6 +1245,10 @@ class _GoLive:
         # The one check run at L0.
         if step_done(ready, "evidence") is False:
             ready = self.check_run(ready)
+
+        # At L3 with the motors off nothing turns them on: the level is lowered first.
+        if l3_not_offered(ready) and ready.get("next") in L3_FIRST:
+            raise self.fail(L3_SENTENCE, 1)
 
         # What is left on the phone.
         for ln in phone_lines(ready):

@@ -1400,3 +1400,91 @@ def test_words_serial_not_chosen_prints_the_gate_yaml_line(fake_cell: Path, link
     assert f"       serial_port: {by_id}/usb-Some_Board-if00" in out
     assert "     Then restart the gate: it reads gate.yaml only when it starts. go-live never restarts it." in out
     assert not [r for r in gate.requests if r[0] == "POST"]
+
+
+# --- At L3 with the motors off (GET /v1/ready blocked_by: l3_not_offered), real gate ----------
+
+
+def _at_l3(rig: Any, *, statement: bool = True) -> dict[str, Any]:
+    """Every step before arm done, then the cell's level set to L3 with the motors off (as the
+    trust file holds it after a restart at L3). Without ``statement`` the E-stop statement is
+    voided too, as any disarm does."""
+    from test_ready_fixtures_more import _to_ready
+
+    from robot_gate.trust import TrustLevel
+
+    _to_ready(rig.cell)
+    tl = rig.runtime.trust_ladder
+    rec = tl.get(rig.runtime.hitl.cell_id())
+    rec.level = TrustLevel.L3_AUTONOMOUS_FROZEN
+    tl._save()
+    if not statement:
+        rig.runtime.hitl.void_attestation("test: the motors went off")
+    rig.runtime._ready_cache.clear()
+    doc = ready(rig)
+    assert doc["mode"] == "sim" and doc["tier"] == "L3_AUTONOMOUS_FROZEN" and doc["blocked_by"] == "l3_not_offered"
+    return doc
+
+
+def test_l3_not_offered_has_its_own_row_and_next_line(rig, sent) -> None:
+    doc = _at_l3(rig)
+    assert doc["next"] == "l3_not_offered"
+    rc, term = go(rig, check=True)
+    out = term.text()
+    assert rc == 1 and posts(sent) == []
+    assert f"[!!] {golive.L3_ROW}." in out
+    assert "[  ] Turn on the motors (not offered at L3)." in out
+    assert out.rstrip().splitlines()[-1] == f"Next: {golive.L3_NEXT}"
+    assert "Next: robot-gate go-live (a person at the robot)" not in out
+    rc, term = go(rig, json=True)
+    j = json.loads(term.text())
+    assert rc == 1 and j["next"] == "l3_not_offered" and j["next_step"] == golive.L3_NEXT
+    row = next(r for r in j["rows"] if r["id"] == "l3_not_offered")
+    assert row == {"id": "l3_not_offered", "state": "problem", "text": golive.L3_ROW, "where": None}
+    assert posts(sent) == []
+
+
+def test_l3_not_offered_go_live_says_lower_the_level_and_sends_nothing(rig, sent) -> None:
+    _at_l3(rig)
+    rc, term = go(rig)
+    out = term.text()
+    assert rc == 1, out
+    assert f"[!!] {golive.L3_SENTENCE}" in out
+    assert "On the phone, in HearAura" not in out and "Turn on the motors (L3" not in out
+    assert posts(sent) == [] and term.prompts == []
+
+
+def test_l3_with_the_statement_voided_lowers_the_level_first(rig, sent) -> None:
+    """A statement signed at L3 is voided by the demotion, so lowering the level comes first."""
+    doc = _at_l3(rig, statement=False)
+    assert doc["next"] == "estop_statement"
+    rc, term = go(rig, check=True)
+    assert rc == 1 and term.text().rstrip().splitlines()[-1] == f"Next: {golive.L3_NEXT}"
+    rc, term = go(rig)
+    assert rc == 1 and f"[!!] {golive.L3_SENTENCE}" in term.text()
+    assert "Test the red E-stop" not in term.text().split(golive.L3_SENTENCE)[-1]
+    assert posts(sent) == []
+
+
+@pytest.mark.parametrize("how", ["phone", "console"])
+def test_the_l3_advice_works(rig, sent, how: str) -> None:
+    """Following the sentence: the phone's Drop to L0 and disarm, or the console page's Demote -1,
+    as they call the gate. Then go-live names a step that can be done."""
+    from test_ready import console
+
+    _at_l3(rig)
+    body = ({"target_level": 0, "reason": "phone_drop_to_l0"} if how == "phone"
+            else {"operator": "Operator", "reason": "console_operator_freeze_demote"})
+    r = console(rig.cell).post("/v1/trust/demote", json=body)
+    assert r.status_code == 200, r.text
+    rig.runtime._ready_cache.clear()
+    doc = ready(rig)
+    assert doc["blocked_by"] is None
+    assert doc["tier"] == ("L0_OBSERVE" if how == "phone" else "L2_SUPERVISED_CHAIN")
+    rc, term = go(rig, check=True)
+    last = term.text().rstrip().splitlines()[-1]
+    assert golive.L3_NEXT not in term.text()
+    # The demotion voided the statement; at L0 a check run is needed again before arming.
+    assert doc["next"] == "estop_statement"
+    assert last == "Next: on the phone, test the red E-stop, then sign the statement"
+    assert {s["id"]: s["done"] for s in doc["steps"]}["evidence"] is (how == "console")
