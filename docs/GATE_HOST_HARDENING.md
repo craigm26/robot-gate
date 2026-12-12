@@ -423,4 +423,12 @@ nothing.
 - `serve` accepts a FIFO in place of its serve lock file. A HOLD file that someone else changed
   between a HOLD's two writes is reported complete: the latch still survives a restart, but the
   reason shown can be wrong.
-- The agent's stop tool reads `GRAFT_CELL_URL` as host and port only. A path in it is not used.
+- The agent's stop tool reads `GRAFT_CELL_URL` as scheme, host and port. A path in it is not
+  used. It tries the scheme the URL names first and the other one when the gate refuses that.
+- `phone on` with another folder, port, address or `--new-certificate` restarts a running phone
+  link without asking whether the robot is armed. Phones lose their HOLD path until the link is
+  back, and after a new certificate until they pair again. Disarm first.
+- One user has one phone link (`robot-gate-phone.service`). `phone on` for a second cell moves
+  the link to that cell.
+- `phone off` reads the gate's port from the link's unit file. A unit file edited by hand (for
+  example `--gate-port=N` in one word) can leave that gate out of what it asks.

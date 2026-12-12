@@ -21,9 +21,10 @@
   group. `phone off` refuses while a gate the link can forward to says the robot is armed or in
   full auto, or does not say. It asks the gate the running link names (its `listen.json` and its
   unit), the one named in the folder you give, and a `--gate-port` you give other than the
-  default; with no gate answering it turns the link off. `phone status`, `phone pair` and
-  `go-live` say when the link runs but a stop from a phone cannot reach the gate (it forwards to
-  another port, or no gate answers there), and never call that "on".
+  default; with nothing listening on any of those ports it turns the link off. A `phone on`
+  that is refused because the port is taken leaves the link's unit as it was. `phone status`,
+  `phone pair` and `go-live` say when the link runs but a stop from a phone cannot reach the gate
+  (it forwards to another port, or no gate answers there), and never call that "on".
 
 - **Pairing a phone is one command and six digits.** `robot-gate phone pair` (a person at the
   robot only) draws a short pairing QR in the terminal (41 columns by 21 rows), which the iPhone

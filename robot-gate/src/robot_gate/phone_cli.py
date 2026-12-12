@@ -1727,15 +1727,16 @@ def cmd_on(args: Any, out: TextIO | None = None, *, wait_s: float = 10.0, stdin:
     except ValueError as exc:
         return _setup_fail(str(exc), as_json, out)
     unit_path = user_unit_dir() / UNIT_NAME
+    # Decide before the unit is written: a phone on that is refused here leaves the unit file as
+    # it was and reloads nothing, so the file keeps naming the link that runs (phone off judges
+    # the gates that file names, and a later restart of the link starts what it says).
     try:
-        changed = write_unit_file(unit_path, text)
-    except OSError as exc:
-        return _setup_fail(f"could not write {unit_path}: {exc}", as_json, out)
-    if changed:
-        _svc("systemctl", "--user", "daemon-reload")
+        will_change = unit_path.read_text(encoding="utf-8") != text
+    except (OSError, UnicodeDecodeError):
+        will_change = True
     # A certificate made or replaced always restarts the link: a running link keeps presenting
     # the certificate it started with.
-    must_start = changed or created or not unit_active()
+    must_start = will_change or created or not unit_active()
     if must_start:
         others = [h for h in port_holders(port, addresses={bind_addr}) if h.get("unit") != UNIT_NAME]
         if others:
@@ -1744,6 +1745,13 @@ def cmd_on(args: Any, out: TextIO | None = None, *, wait_s: float = 10.0, stdin:
                    if others[0].get("unit") else f"stop {holder.split(' (')[0]}, then robot-gate phone on")
             return _setup_fail(f"port {port} is taken by {holder}, so the phone link cannot listen there. "
                                "Stop that process, or pass --port.", as_json, out, next_step=nxt, code=1)
+    try:
+        changed = write_unit_file(unit_path, text)
+    except OSError as exc:
+        return _setup_fail(f"could not write {unit_path}: {exc}", as_json, out)
+    if changed:
+        _svc("systemctl", "--user", "daemon-reload")
+    must_start = must_start or changed
     steps = [("enable", _svc("systemctl", "--user", "enable", UNIT_NAME))]
     t0 = time.time() - 1.0
     if must_start:
@@ -1832,27 +1840,45 @@ def _listen_gate_port(pdir: Path | None) -> int | None:
     return loopback_gate_port((pl.read_listen_info(pdir) or {}).get("gate_url"))
 
 
-def link_gate_ports_for_off(pdir: Path | None, arg_port: Any) -> list[int]:
+def link_gate_candidates_for_off(pdir: Path | None, arg_port: Any) -> list[tuple[int, str]]:
     """Every port of a gate the phone link may forward to, which ``phone off`` judges before it
-    turns the phones' HOLD path off (FIXLIST-gate-4 P1), each once, in this order:
+    turns the phones' HOLD path off (FIXLIST-gate-4 P1), each once, with where it was named
+    (``"link"``, ``"folder"`` or ``"asked"``), in this order:
 
-    1. listen.json's ``gate_url`` in the link unit's own state folder;
-    2. the link unit's ``--gate-port``;
-    3. listen.json's ``gate_url`` in ``pdir`` (the folder named by --dir or --state-dir);
-    4. the command's ``--gate-port`` when the person gave one.
+    1. listen.json's ``gate_url`` in the link unit's own state folder (``"link"``);
+    2. the link unit's ``--gate-port`` (``"link"``);
+    3. listen.json's ``gate_url`` in ``pdir``, the folder named by --dir or --state-dir (``"folder"``);
+    4. the command's ``--gate-port`` when the person gave one (``"asked"``).
 
     The default port is a candidate only when 1 to 3 gave no port. The parser fills in the default
     when --gate-port is not typed, so the default value counts as not given. Raises
     pl.LinkSetupError for a bad ``--gate-port``."""
     _url, asked = resolve_gate_port(arg_port)
     given = arg_port is not None and asked != DEFAULT_GATE_PORT
-    ports: list[int] = []
-    for port in (_listen_gate_port(link_dir_for_off(None, None)), _unit_gate_port(), _listen_gate_port(pdir)):
-        if port is not None and port not in ports:
-            ports.append(port)
-    if (given or not ports) and asked not in ports:
-        ports.append(asked)
-    return ports
+    found: list[tuple[int, str]] = []
+    for port, source in ((_listen_gate_port(link_dir_for_off(None, None)), "link"), (_unit_gate_port(), "link"),
+                         (_listen_gate_port(pdir), "folder")):
+        if port is not None and port not in [p for p, _s in found]:
+            found.append((port, source))
+    if (given or not found) and asked not in [p for p, _s in found]:
+        found.append((asked, "asked"))
+    return found
+
+
+def link_gate_ports_for_off(pdir: Path | None, arg_port: Any) -> list[int]:
+    """The ports of :func:`link_gate_candidates_for_off`, in its order."""
+    return [port for port, _source in link_gate_candidates_for_off(pdir, arg_port)]
+
+
+def _off_where_line(gate: GateProbe, source: str, asked: int, pdir: Path | None) -> list[str]:
+    """The line under a refusal of ``phone off`` that says which gate made it refuse, when that is
+    not the gate the person asked about. It names where the port came from: the running link, or
+    the listen.json of the folder the person named (which the link may not forward to)."""
+    if gate.port == asked or source == "asked":
+        return []
+    if source == "folder":
+        return [f"  The listen.json in {pdir} names the gate on {gate.url}."]
+    return [f"  The phone link forwards to the gate on {gate.url}."]
 
 
 def link_gate_port_for_off(pdir: Path | None, arg_port: Any) -> int:
@@ -1871,15 +1897,16 @@ def cmd_off(args: Any, out: TextIO | None = None) -> int:
     # listening anywhere, a stop from a phone already reaches no gate, so turning the link off takes
     # nothing away (and phone off works on a dead cell). GET only.
     unknown: GateProbe | None = None
+    unknown_source = "link"
     unknown_motion: tuple[bool | None, bool | None] = (None, None)
     try:
         _url, asked = resolve_gate_port(getattr(args, "gate_port", None))
-        for port in link_gate_ports_for_off(pdir, getattr(args, "gate_port", None)):
+        for port, source in link_gate_candidates_for_off(pdir, getattr(args, "gate_port", None)):
             gate = probe_gate(port)
             if gate.listener == "none":
                 continue
             armed, full_auto = gate_motion(gate.url) if gate.health is not None else (None, None)
-            where = [] if gate.port == asked else [f"  The phone link forwards to the gate on {gate.url}."]
+            where = _off_where_line(gate, source, asked, pdir)
             if armed or full_auto:
                 payload = {"ok": False, "error": ARMED_SENTENCE, "armed": armed, "full_auto": full_auto,
                            "next": "robot-gate phone off (once the robot is disarmed)"}
@@ -1887,12 +1914,12 @@ def cmd_off(args: Any, out: TextIO | None = None) -> int:
                       as_json, out)
                 return 1
             if (armed is None or full_auto is None) and unknown is None:
-                unknown, unknown_motion = gate, (armed, full_auto)
+                unknown, unknown_source, unknown_motion = gate, source, (armed, full_auto)
     except pl.LinkSetupError as exc:
         return _setup_fail(str(exc), as_json, out)
     if unknown is not None:
         armed, full_auto = unknown_motion
-        where = [] if unknown.port == asked else [f"  The phone link forwards to the gate on {unknown.url}."]
+        where = _off_where_line(unknown, unknown_source, asked, pdir)
         payload = {"ok": False, "error": OFF_UNKNOWN_SENTENCE, "armed": armed, "full_auto": full_auto,
                    "next": "robot-gate phone status, then robot-gate phone off again"}
         _emit(payload, [OFF_UNKNOWN_SENTENCE, *where,

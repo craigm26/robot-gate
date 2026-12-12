@@ -1932,8 +1932,9 @@ def _hold_one_gate(
 ) -> None:
     """POST /v1/hold to one gate, then read which cell it serves (GET /v1/ready). Fills ``out``.
     Never raises. ``target``: host, port, schemes (tried in order), pin (SHA-256 of the cell's
-    own certificate, or None). With two schemes the first attempt gets at most half of the time
-    left, so the second always gets its turn before ``deadline``.
+    own certificate, or None). The first scheme may use all the time there is until ``deadline``
+    (a gate whose loop is busy answers late, and its HOLD must not be cut short); the second is
+    tried only when the first was refused outright, never after the first ran out of time.
 
     Every https exchange takes whatever certificate the peer presents and hashes it. A gate whose
     certificate is not the pin, or any TLS gate when there is no pin, still gets the HOLD: a HOLD
@@ -2014,32 +2015,32 @@ def _hold_one_gate(
             entry["sock"].close()
 
     # A reply that went wrong in a way the next scheme can cure: a TLS peer spoken to in plain
-    # text (a reset, a disconnect, an alert record where a status line belongs) or the reverse,
-    # or no reply within this attempt's share of the time.
+    # text (a reset, a disconnect, an alert record where a status line belongs) or the reverse.
+    # Running out of time is not one of them: the request may have reached the gate.
     next_scheme_cures = (
         ssl.SSLError,
         http.client.HTTPException,
         ConnectionResetError,
         ConnectionAbortedError,
         BrokenPipeError,
-        TimeoutError,
     )
     schemes = list(target["schemes"])
     out["url"] = _gate_url(schemes[0], host, port)
     body = json.dumps({"reason": reason}).encode("utf-8")
     for i, scheme in enumerate(schemes):
         out["url"] = _gate_url(scheme, host, port)
-        until = deadline
-        if i + 1 < len(schemes):
-            until = time.monotonic() + max(0.0, deadline - time.monotonic()) / 2
         unverified = False
         try:
-            status, doc = exchange(scheme, "POST", "/v1/hold", body, until)
+            status, doc = exchange(scheme, "POST", "/v1/hold", body, deadline)
         except Exception as exc:  # noqa: BLE001 - nothing answered; said so
-            if i + 1 < len(schemes) and isinstance(exc, next_scheme_cures) and not wire["stopped"]:
+            timed_out = isinstance(exc, TimeoutError)
+            if i + 1 < len(schemes) and isinstance(exc, next_scheme_cures) and not timed_out and not wire["stopped"]:
                 continue
             out["error"] = f"{type(exc).__name__}: {exc}"[:240]
-            out["say"] = f"no gate answered at {out['url']} ({out['error']})"
+            if timed_out:
+                out["say"] = f"no reply from {out['url']} in time; it may or may not have latched"
+            else:
+                out["say"] = f"no gate answered at {out['url']} ({out['error']})"
             return
         break
     out["answered"] = True
@@ -2059,6 +2060,9 @@ def _hold_one_gate(
     try:
         r_status, r_doc = exchange(scheme, "GET", "/v1/ready", None, deadline)
     except Exception:  # noqa: BLE001 - the cell could not be read
+        r_status, r_doc = 0, None
+    if unverified:
+        # This read came over another certificate than the HOLD did: what it says is not trusted.
         r_status, r_doc = 0, None
     robot = r_doc.get("robot") if r_status == 200 and isinstance(r_doc, dict) else None
     out["robot"] = (
@@ -2133,7 +2137,10 @@ def _hold_serving_gate(
         if scheme not in ("http", "https"):
             notes.append(f"GRAFT_CELL_URL is not an http or https URL ({url[:80]}), so nothing was sent there")
         elif not any(same(t["host"]) == same(e_host) and t["port"] == e_port for t in targets):
-            targets.append({"host": e_host, "port": e_port, "schemes": [scheme], "pin": pin if scheme == "https" else None})
+            # The scheme the URL names goes first; the other one follows when the gate refuses it
+            # outright, so a gate named with the wrong scheme still gets the HOLD.
+            other = "http" if scheme == "https" else "https"
+            targets.append({"host": e_host, "port": e_port, "schemes": [scheme, other], "pin": pin})
 
     # Each worker fills its own dict. The reply holds copies taken when the wait ends, so
     # nothing a late worker writes reaches it.

@@ -327,7 +327,64 @@ def test_p1_the_named_folders_armed_gate_refuses_too(env, tmp_path: Path, defaul
         env.fake.calls.clear()
         rc, out = cli_run(phone_cli.cmd_off, cli_args(env, dir=str(other), gate_port=None))
         assert rc == 1 and out.splitlines()[0] == phone_cli.ARMED_SENTENCE, out
-        assert f"  The phone link forwards to the gate on {gate_b.url}." in out.splitlines()
+        # The line says where that gate was named: the folder, not the running link (XP F2).
+        assert f"  The listen.json in {pl.phone_dir(other)} names the gate on {gate_b.url}." in out.splitlines()
+        assert "The phone link forwards to the gate on" not in out
+        assert _DISABLE not in env.fake.calls
+    finally:
+        gate_b.close()
+
+
+def test_a_refused_phone_on_leaves_the_unit_as_it_was(env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                      default_port) -> None:
+    """phone on for another cell, refused because another process holds the port, writes no unit
+    file and reloads nothing. The unit file keeps naming the link that runs, so plain phone off
+    still refuses while that link's gate is armed (XP F1)."""
+    from phone_link_support import MockGate
+
+    assert cli_run(phone_cli.cmd_on, cli_args(env), wait_s=2.0)[0] == 0
+    unit = phone_cli.user_unit_dir() / phone_cli.UNIT_NAME
+    before = unit.read_text(encoding="utf-8")
+    env.gate.mode = "armed"
+    cell_b = tmp_path / "cell-b"
+    cell_b.mkdir()
+    (cell_b / "gate.yaml").write_text("robot_id: other\n", encoding="utf-8")
+    gate_b = MockGate(cell_b, workspace=str(cell_b))
+    os.chmod(cell_b / ".robot-gate", 0o700)
+    try:
+        gate_b.mode = "sim"
+        monkeypatch.setattr(phone_cli, "port_holders", lambda port, addresses=None: [
+            {"pid": 4242, "command": "other-server", "unit": None, "uid": os.getuid()}])
+        env.fake.calls.clear()
+        rc, out = cli_run(phone_cli.cmd_on, cli_args(env, dir=str(cell_b), gate_port=gate_b.port, port=_free_port()),
+                          wait_s=2.0)
+        assert rc == 1 and "is taken by" in out, out
+        assert unit.read_text(encoding="utf-8") == before, "a refused phone on rewrote the unit file"
+        assert ["systemctl", "--user", "daemon-reload"] not in env.fake.calls
+        assert env.fake.link is not None and env.fake.link.cfg.upstream_port == env.gate.port
+        env.fake.calls.clear()
+        rc, out = cli_run(phone_cli.cmd_off, cli_args(env, gate_port=None))
+        assert rc == 1 and out.splitlines()[0] == phone_cli.ARMED_SENTENCE, out
+        assert _DISABLE not in env.fake.calls
+    finally:
+        gate_b.close()
+
+
+def test_a_typed_gate_port_that_is_armed_gets_no_forwards_line(env, default_port) -> None:
+    """A gate the person named with --gate-port is not called the gate the link forwards to."""
+    from phone_link_support import MockGate
+
+    assert cli_run(phone_cli.cmd_on, cli_args(env), wait_s=2.0)[0] == 0
+    env.gate.mode = "sim"
+    other = env.cell.parent / "cell-typed"
+    other.mkdir()
+    gate_b = MockGate(other, workspace=str(other))
+    try:
+        gate_b.mode = "armed"
+        env.fake.calls.clear()
+        rc, out = cli_run(phone_cli.cmd_off, cli_args(env, gate_port=gate_b.port))
+        assert rc == 1 and out.splitlines()[0] == phone_cli.ARMED_SENTENCE, out
+        assert "forwards to the gate on" not in out and "names the gate on" not in out
         assert _DISABLE not in env.fake.calls
     finally:
         gate_b.close()
