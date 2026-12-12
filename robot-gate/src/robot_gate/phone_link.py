@@ -1192,9 +1192,9 @@ class Config:
     route_rate_burst: int = 2
     ready_rate_per_s: float = 2.0  # GET /v1/ready: at most 2 per second per device
     ready_rate_burst: int = 2
-    #: The camera frame route (CAMERA). Off unless turned on at the robot: this, or gate.yaml
-    #: ``phone_link: {camera: true}`` read on each frame request. The gate decides last: it sends a
-    #: device bearer no frame unless gate.yaml offers the camera (FIXLIST-091 C2).
+    #: The camera frame route (CAMERA). Off unless turned on at the robot in gate.yaml
+    #: (``phone_link: {camera: true}``), read on each frame request; this flag alone turns nothing
+    #: on (FIXLIST-091-2 R2-1). The gate decides last, from the same file (FIXLIST-091 C2).
     camera: bool = False
     camera_timeout: float = 0.6  # the whole upstream answer, from connect to the last byte
     camera_rate_per_s: float = 2.0  # per device, its own limiter
@@ -2790,7 +2790,7 @@ class PhoneLink:
         if required_scope(*CAMERA) not in dev.scopes:
             raise _Reply(403, deny("LINK_SCOPE_DENIED", "this device may not view the robot's camera; only a "
                                    "paired phone may"), f"device={dev.device_id} camera-scope")
-        if not (self.cfg.camera or camera_in_gate_yaml(self.cell_dir)):
+        if not camera_in_gate_yaml(self.cell_dir):  # gate.yaml decides; --camera alone serves nothing
             raise _Reply(404, deny("LINK_CAMERA_OFF", CAMERA_OFF_WORDS), f"device={dev.device_id} camera-off")
         if not self.camera_rate.allow(dev.device_id):
             raise _Reply(429, deny("LINK_CAMERA_RATE_LIMITED", "at most 2 frames per second from each phone; "

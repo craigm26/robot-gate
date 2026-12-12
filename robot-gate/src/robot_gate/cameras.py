@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import http.client
 import io
+import os
 import re
 import socket
 import threading
@@ -253,6 +254,32 @@ def phone_camera_offered(config: Any) -> bool:
     return isinstance(section, dict) and section.get("camera") is True
 
 
+#: gate.yaml path -> (its stat key, the camera value read from it). One small read per change.
+_GATE_YAML_CAMERA: dict[str, tuple[tuple[int, int, int, int], bool]] = {}
+
+
+def camera_on_in_gate_yaml(cell: Any) -> bool:
+    """The camera switch as the cell's gate.yaml says it NOW (``phone_link: {camera: true}``, a
+    YAML true, nothing else), read with the phone link's own reader and cached by the file's
+    mtime, ctime, size and inode. No gate.yaml, one that does not parse or cannot be read: off.
+    The gate decides from this on every device-bearer camera request and in ``/v1/ready``, so
+    turning the camera off takes effect at once (FIXLIST-091-2 R2-1). Takes no lock."""
+    path = os.path.join(os.fspath(cell), "gate.yaml")
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    key = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+    hit = _GATE_YAML_CAMERA.get(path)
+    if hit is not None and hit[0] == key:
+        return hit[1]
+    from . import phone_link  # here, not at the top: phone_link imports this module
+
+    on = bool(phone_link.camera_in_gate_yaml(os.fspath(cell)))
+    _GATE_YAML_CAMERA[path] = (key, on)
+    return on
+
+
 #: The words a device bearer gets when gate.yaml does not offer the camera (the link uses them too).
 CAMERA_OFF_WORDS = ("Camera is off at the robot. A person at the robot turns it on with phone_link: camera: true "
                     "in the cell's gate.yaml")
@@ -266,8 +293,8 @@ def device_camera_refusal(request: Any, runtime: Any, path: str) -> tuple[int, d
     here: the gate's middleware already did. A device bearer needs the camera scope (the
     middleware checks it only for callers from another machine, so it is checked again here for
     one on this machine, such as the phone link forwarding a phone's bearer), and then the
-    camera must be offered in gate.yaml (``phone_link: {camera: true}``), the same value
-    ``/v1/ready`` reports as ``camera.offered``."""
+    camera must be offered in the cell's current gate.yaml (``phone_link: {camera: true}``,
+    :func:`camera_on_in_gate_yaml`), the same value ``/v1/ready`` reports as ``camera.offered``."""
     from .device_auth import TOKEN_PREFIX, provisional_allows, required_scope
     from .hitl import deny_body
 
@@ -296,7 +323,7 @@ def device_camera_refusal(request: Any, runtime: Any, path: str) -> tuple[int, d
                                    "device_id": device.device_id if device is not None else None,
                                    "scope_needed": need})
         return status, deny_body(code, words), ({"WWW-Authenticate": "Bearer"} if status == 401 else None)
-    if not phone_camera_offered(runtime.config):
+    if not camera_on_in_gate_yaml(runtime.root):
         return 404, deny_body("CAMERA_OFF", CAMERA_OFF_WORDS), None
     return None
 

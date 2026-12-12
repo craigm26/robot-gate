@@ -301,6 +301,7 @@ def test_an_oakd_frame_through_the_link_is_live(tmp_path: Path, monkeypatch: pyt
     try:
         rt = rig.runtime
         rt.config = dataclasses.replace(rt.config, phone_link={"camera": True}, cameras={"oakd": {"url": side.url}})
+        (rig.root / "gate.yaml").write_text("phone_link:\n  camera: true\n", encoding="utf-8")
         rt.cameras = cameras.CameraSources(rt.config, rt.camera)
         rig.link.stop()
         link = pl.PhoneLink(pl.Config(cell_dir=rig.root, bind="127.0.0.1", port=0, upstream_port=rig.gate_port,

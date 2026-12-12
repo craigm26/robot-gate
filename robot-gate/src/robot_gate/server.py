@@ -104,7 +104,7 @@ from .bounded_bridge import (
 )
 from .fingerprint import compute_fingerprint
 from . import sequence as bob_sequence
-from .cameras import phone_camera_offered
+from .cameras import camera_on_in_gate_yaml
 from .gate_decisions import ALLOW as _GD_ALLOW
 from .hitl import (
     CODE_PLAN_MISMATCH,
@@ -3919,10 +3919,10 @@ class RobotGateRuntime:
             "steps": steps,
             "blocked_by": blocked_by,
             "next": nxt,
-            # 0.9.1, added: whether the phone may view the robot's camera (gate.yaml
+            # 0.9.1, added: whether the phone may view the robot's camera (the current gate.yaml
             # phone_link.camera, default off) and the named sources the gate serves.
             "camera": {
-                "offered": phone_camera_offered(self.config),
+                "offered": camera_on_in_gate_yaml(self.root),
                 "sources": self.cameras.names(),
             },
         }

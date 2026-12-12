@@ -47,6 +47,8 @@ def _put(rt: Any) -> None:
 def _gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, bind: str, offered: bool) -> tuple[Any, Any]:
     cell = make_cell(tmp_path, monkeypatch)
     cfg = dataclasses.replace(cell.cfg, phone_link={"camera": True}) if offered else cell.cfg
+    if offered:  # the gate decides from its current gate.yaml (FIXLIST-091-2 R2-1)
+        (tmp_path / "gate.yaml").write_text("phone_link:\n  camera: true\n", encoding="utf-8")
     app = create_app(tmp_path, cfg, bind_host=bind)
     return app, app.state.runtime
 
