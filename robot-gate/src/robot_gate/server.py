@@ -2121,8 +2121,14 @@ class RobotGateRuntime:
         self.activity = bob_sequence.Activity()
         self._sequence_run: bob_sequence.SequenceRun | None = None
         self._sequence_start_lock = threading.Lock()
-        #: Longest wait for one step's motion to finish before the next step is sent (seconds).
+        #: Kept for callers; no longer used. A step's wait now ends when the servos read its
+        #: joints (``sequence_arrive_tolerance_deg``), bounded by its travel estimate plus
+        #: ``sequence_arrive_margin_s``.
         self.sequence_settle_max_s: float = 10.0
+        #: How close (degrees, each arm joint) the servos must read a step's commanded joints.
+        self.sequence_arrive_tolerance_deg: float = 5.0
+        #: Time allowed past a step's travel estimate before "did not arrive" stops the chain (s).
+        self.sequence_arrive_margin_s: float = 2.0
         #: How long the HOLD path's one gripper-open write may wait for the servo bus (seconds).
         self.hold_gripper_lock_timeout_s: float = 0.5
 
@@ -4884,6 +4890,7 @@ class RobotGateRuntime:
                 open_pct=bob_sequence.open_pct_for(plan),
                 md_sha=md_sha,
                 env_sha=env_sha,
+                attest_id=(approval.pending.tool_args or {}).get("estop_attest_id"),
             )
             self._sequence_run = run
         self.activity.running(run)
@@ -4914,21 +4921,36 @@ class RobotGateRuntime:
             "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
         }
 
-    def _sequence_stop_reason(self, run: Any) -> tuple[str, str, bool] | None:
+    def _sequence_stop_reason(self, run: Any, *, after_last: bool = False) -> tuple[str, str, bool] | None:
         """Why the chain must stop before its next step: ``(code, words, fault)`` or None. A
-        fault after a step has moved latches HOLD; a HOLD, a disarm or a demotion does not."""
+        fault after a step has moved latches HOLD; a HOLD, a disarm or a demotion does not.
+
+        Asked before each step, again inside its dispatch right before the write, while waiting
+        for a step to arrive, and (``after_last``: the stops and the run's own faults only) after
+        the last step. Takes no lock a HOLD takes."""
         if self.estop_latched:
             return "SOFTWARE_HOLD_LATCHED", "HOLD latched", False
         if self.mode != "armed":
             return "SEQUENCE_DISARMED", "The motors were turned off", False
         if self.hitl.trust_tier() != int(TrustLevel.L2_SUPERVISED_CHAIN):
             return "SEQUENCE_DEMOTED", "The robot is no longer at L2", False
+        fault = getattr(run, "fault", None)
+        if fault is not None:
+            return fault
+        if after_last:
+            return None
         try:
             md_sha, env_sha = self.hitl.manifest_hashes()
         except Exception:  # noqa: BLE001 - an unreadable ROBOT.md is a change
             md_sha, env_sha = "", ""
         if (md_sha, env_sha) != (run.md_sha, run.env_sha):
             return "MANIFEST_CHANGED", "ROBOT.md or the envelope changed", True
+        if not self.hitl.attestation_is_current(getattr(run, "attest_id", None), md_sha):
+            return (
+                "ESTOP_STATEMENT_EXPIRED",
+                bob_sequence.words_for("ESTOP_STATEMENT_EXPIRED"),
+                True,
+            )
         if time.monotonic() > run.deadline_monotonic:
             return "SEQUENCE_TIMEOUT", "It did not finish within 120 s of the approval", True
         return None
@@ -4939,6 +4961,11 @@ class RobotGateRuntime:
         name = str(run.plan["steps"][index].get("name") or "") if 0 <= index < len(run.plan["steps"]) else ""
         moved = run.last_executed >= 0
         hold = None
+        if not moved and not run.spent:
+            # Refused before step 0 moved: the approval is used up and its card taken down, so
+            # the same AUTHORIZE can never start this sequence later without a new look.
+            self.hitl.void_approval(run.approval, f"bob.sequence refused before it moved: {code}")
+            run.spent = True
         if moved and fault and not self.estop_latched:
             try:
                 hold = self.engage_hold(f"bob.sequence stopped at step {index + 1} ({name}): {words}")
@@ -4970,12 +4997,13 @@ class RobotGateRuntime:
 
     def _sequence_settle(self, run: Any, prev_joints: dict[str, float], prev_grip: float | None,
                          body: dict[str, Any]) -> None:
-        """Wait for one step's motion to finish before the next is sent: the largest joint (or
-        gripper) travel at the step's speed, plus a margin, at most ``sequence_settle_max_s``.
-        A HOLD or a disarm ends the wait at once."""
-        cap = float(self.sequence_settle_max_s)
-        if cap <= 0:
-            return
+        """Wait until the servos read one step's commanded arm joints, within
+        ``sequence_arrive_tolerance_deg`` (the gripper is left out: a piece stops it), before the
+        next step is sent. Bounded by the step's travel estimate (the largest joint or gripper
+        travel at the step's speed) plus ``sequence_arrive_margin_s``, and by the 120 s limit.
+        The stop reasons are checked while waiting; a stop ends the wait at once. Not reached by
+        the bound: the run records a fault (``SEQUENCE_NOT_ARRIVED``), which stops the chain with
+        a HOLD. Reads the servos without the runtime lock (only the bus lock each read takes)."""
         speed = max(50.0, float(body.get("speed_steps_s") or 100))
         travel = 0.0
         for jn, deg in (body.get("joints_deg") or {}).items():
@@ -4991,13 +5019,43 @@ class RobotGateRuntime:
                 g_steps = float(abs(self.servo_bus.pct_to_gripper_steps(float(grip))
                                     - self.servo_bus.pct_to_gripper_steps(float(prev_grip))))
             travel = max(travel, g_steps / g_speed)
-        wait = max(0.0, min(cap, travel + 0.3 - 0.25, run.deadline_monotonic - time.monotonic()))
-        end = time.monotonic() + wait
+        end = min(time.monotonic() + travel + float(self.sequence_arrive_margin_s), run.deadline_monotonic)
+        targets: dict[str, int] = {}
+        for jn, deg in (body.get("joints_deg") or {}).items():
+            if jn == "gripper" or jn not in BOB_JOINT_ZERO_STEPS:
+                continue
+            targets[jn] = int(self.servo_bus.joint_deg_to_steps(jn, float(deg))[0])
+        tol_steps = float(self.sequence_arrive_tolerance_deg) / 360.0 * 4096.0
         while True:
-            left = end - time.monotonic()
-            if left <= 0 or self.estop_latched or self.mode != "armed":
+            stop = self._sequence_stop_reason(run)
+            if stop is not None:
+                if stop[2] and getattr(run, "fault", None) is None:
+                    run.fault = stop  # a fault seen while waiting is the run's, also after the last step
                 return
-            time.sleep(min(0.02, left))
+            if self._servos_at(targets, tol_steps):
+                return
+            if time.monotonic() >= end:
+                if getattr(run, "fault", None) is None:
+                    run.fault = ("SEQUENCE_NOT_ARRIVED", bob_sequence.words_for("SEQUENCE_NOT_ARRIVED"), True)
+                return
+            time.sleep(0.03)
+
+    def _servos_at(self, targets: dict[str, int], tol_steps: float) -> bool:
+        """True when one servo read shows every joint in ``targets`` within ``tol_steps``."""
+        if not targets:
+            return True
+        try:
+            reading = self.servo_bus.read_all_servos()
+            rows = {str(r.get("name")): r for r in (reading.get("servos") or []) if isinstance(r, dict)}
+            for jn, want in targets.items():
+                row = rows.get(jn)
+                if not row or not row.get("online") or not _is_finite_float(row.get("position_steps")):
+                    return False
+                if abs(float(row["position_steps"]) - float(want)) > tol_steps:
+                    return False
+            return True
+        except Exception:  # noqa: BLE001 - an unread servo is not one that arrived
+            return False
 
     def _run_bob_sequence(self, run: Any) -> None:
         """The sequence's own thread: each step through ``move_bob``'s live path, checked again
@@ -5024,8 +5082,11 @@ class RobotGateRuntime:
                 )
                 if not (code == 200 and body.get("allowed") is True and body.get("executed_on_hardware") is True):
                     reason = str(body.get("reason") or body.get("detail") or "refused")
-                    if self.estop_latched:
-                        s_code, words, fault = "SOFTWARE_HOLD_LATCHED", "HOLD latched", False
+                    stop = self._sequence_stop_reason(run)
+                    if stop is not None:
+                        # A stop (HOLD, disarm, demotion, ROBOT.md, E-stop statement, time) is
+                        # why the step went out unwritten: its own code and fault rule apply.
+                        s_code, words, fault = stop
                     else:
                         s_code = str(body.get("code") or bob_sequence.code_of(reason))
                         words, fault = bob_sequence.words_for(s_code), True
@@ -5033,6 +5094,11 @@ class RobotGateRuntime:
                     return
                 run.last_executed = index
                 self._sequence_settle(run, prev_joints, prev_grip, body)
+            # A stop during the last step's motion: not a finished sequence, and no clean run.
+            stop = self._sequence_stop_reason(run, after_last=True)
+            if stop is not None:
+                self._sequence_end(run, n - 1, stop[0], stop[1], fault=stop[2])
+                return
             run.current = None
             rec = append_audit_record(
                 self.root / self.config.audit_path,
@@ -5087,6 +5153,10 @@ class RobotGateRuntime:
                 strict=True,
             )
         hitl._refuse_if_stopped("sequence_dispatch")
+        # Every stop reason again, after the step's preflight read and right before its write.
+        stop = self._sequence_stop_reason(run)
+        if stop is not None:
+            raise HitlDenied(stop[0], f"{stop[1]}; nothing was written to the bus")
         hitl._tls.ticket = f"sequence:{run.approval.thought_id}:{index}"
         hitl._enter_dispatch()
         try:

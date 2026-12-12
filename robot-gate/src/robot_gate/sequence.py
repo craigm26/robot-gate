@@ -208,6 +208,8 @@ class SequenceRun:
     open_pct: float
     md_sha: str = ""
     env_sha: str = ""
+    #: The E-stop statement the approval was bound to; it must stay the current one.
+    attest_id: str | None = None
     #: The step being sent now (None before the first and after the last).
     current: int | None = None
     #: The last step that was sent to the servos (-1: none yet).
@@ -272,6 +274,9 @@ _WORDS = {
     "ENVELOPE_0_2_SWEPT_PATH_DENY": "The path between two steps leaves the allowed space",
     "HARDWARE_WRITE_ERROR": "A servo write failed",
     "MANIFEST_PROVENANCE_INVALID": "ROBOT.md or the envelope does not verify",
+    "ESTOP_STATEMENT_EXPIRED": "The E-stop statement is no longer current",
+    "IK_UNREACHABLE": "Bob cannot reach a step's point",
+    "SEQUENCE_NOT_ARRIVED": "Bob did not reach a step's position in time",
 }
 
 
