@@ -53,6 +53,7 @@ import re
 import secrets
 import socket
 import ssl
+import stat
 import struct
 import sys
 import tempfile
@@ -99,6 +100,7 @@ MAX_STOP_BODY = 1024
 MAX_HEAD = 16 * 1024
 MAX_HEADERS = 64
 MAX_RESPONSE = 4 * 1024 * 1024
+GATE_DEVICES_TIMEOUT = 5.0  # GET /v1/pair/devices; never on a stop's path
 MAX_LEADING_CRLF = 8  # RFC 9112 2.2: ignore at least one empty line before the request line
 MAX_JSON_DEPTH = 32
 MAX_JSON_INT = 2**53
@@ -771,72 +773,173 @@ class BearerDevice:
     provisional: bool
 
 
+class _ParsedBearerStore(DeviceBearerStore):
+    """The gate's own ``DeviceBearerStore``, parsed from text the link has already read, so the
+    file is opened once per reload and never by the store itself. The link only calls ``verify``."""
+
+    def __init__(self, path: Path, text: str) -> None:
+        self._text = text
+        super().__init__(path)
+
+    def _load(self) -> None:
+        real = self.path
+        self.path = _TextOnly(self._text)  # type: ignore[assignment]
+        try:
+            super()._load()
+        finally:
+            self.path = real
+
+
+class _TextOnly:
+    def __init__(self, text: str) -> None:
+        self._text = text
+
+    def exists(self) -> bool:
+        return True
+
+    def read_text(self, encoding: str = "utf-8") -> str:
+        return self._text
+
+
+@dataclass(frozen=True)
+class _BearerSnapshot:
+    sig: tuple[int, int, int, int] | None
+    store: DeviceBearerStore | None
+    provisional: dict[str, bool]
+
+
+_NO_BEARERS = _BearerSnapshot(None, None, {})
+
+
 class BearerFile:
     """The gate's bearer file (``<cell>/.robot-gate/device_bearers.json`` or ``--bearers-file``),
     read again whenever its (inode, size, mtime_ns) changes. The identity is checked on every
-    call, so a revoke the gate writes counts from the link's next request. The link keeps no
-    bearer data of its own: the file holds token hashes only, compared in constant time by the
-    gate's own ``DeviceBearerStore``.
+    bearer request, so a revoke the gate writes counts from the link's next request. The link
+    keeps no bearer data of its own: the file holds token hashes only, compared in constant time
+    by the gate's own ``DeviceBearerStore``.
 
     A device is provisional when its record says so (``"provisional": true``, written by the gate
     for a phone whose match code has not been typed at the robot yet). Records without the member
-    (older gates) are not provisional. A missing, unreadable or corrupt file honours nothing.
+    (older gates) are not provisional. A missing, unreadable, oversized or corrupt file, or one
+    that is not a regular file, honours nothing: any error while it is read or parsed means "not
+    paired".
+
+    What was read last is kept as one snapshot, replaced whole. ``peek`` answers from it with no
+    file access and no lock of this class, so a stop never waits on the file.
     """
+
+    MAX_BYTES = 8 * 1024 * 1024
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self._lock = threading.Lock()
-        self._sig: tuple[int, int, int, int] | None = None
-        self._store: DeviceBearerStore | None = None
-        self._provisional: dict[str, bool] = {}
+        self._snap: _BearerSnapshot = _NO_BEARERS
         self.loads = 0
 
     def _stat(self) -> tuple[int, int, int, int] | None:
         try:
             st = os.stat(self.path)
-        except OSError:
+        except (OSError, ValueError):
             return None
         return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
-    def _reload(self) -> None:
-        for _ in range(3):
-            before = self._stat()
-            if before is None:
-                self._sig, self._store, self._provisional = None, None, {}
-                return
-            store = DeviceBearerStore(self.path)
-            try:
-                doc = json.loads(self.path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                doc = None
-            if self._stat() != before:
-                continue  # replaced while it was read: read again
+    def _read(self) -> tuple[tuple[int, int, int, int], bytes | None] | None:
+        """(identity, bytes) of the file as opened now; bytes None when it is not a regular file or
+        is too large. Opened without blocking, so a FIFO or a device in its place never waits."""
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOCTTY", 0)
+        try:
+            fd = os.open(self.path, flags)
+        except (OSError, ValueError):
+            return None
+        try:
+            st = os.fstat(fd)
+            sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > self.MAX_BYTES:
+                return sig, None
+            chunks: list[bytes] = []
+            total = 0
+            while total <= self.MAX_BYTES:
+                chunk = os.read(fd, min(1 << 20, self.MAX_BYTES + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            if total > self.MAX_BYTES:
+                return sig, None
+            return sig, b"".join(chunks)
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _parse(sig: tuple[int, int, int, int], raw: bytes | None, path: Path) -> _BearerSnapshot:
+        if raw is None:
+            return _BearerSnapshot(sig, None, {})
+        try:
+            text = raw.decode("utf-8")
+            doc = json.loads(text)
+            if not isinstance(doc, dict):
+                return _BearerSnapshot(sig, None, {})
             flags: dict[str, bool] = {}
-            for raw in (doc.get("devices") or []) if isinstance(doc, dict) else []:
-                if isinstance(raw, dict) and isinstance(raw.get("device_id"), str):
-                    flags[raw["device_id"]] = raw.get("provisional") is True
-            self._sig, self._store, self._provisional = before, store, flags
+            for item in doc.get("devices") or []:
+                if isinstance(item, dict) and isinstance(item.get("device_id"), str):
+                    flags[item["device_id"]] = item.get("provisional") is True
+            return _BearerSnapshot(sig, _ParsedBearerStore(path, text), flags)
+        except Exception:  # noqa: BLE001 - any error at all means "not paired", never a stuck request
+            return _BearerSnapshot(sig, None, {})
+
+    def _reload_locked(self) -> None:
+        for _ in range(3):
+            got = self._read()
+            if got is None:
+                self._snap = _NO_BEARERS
+                return
+            sig, raw = got
+            snap = self._parse(sig, raw, self.path)
+            if self._stat() != sig:
+                continue  # replaced while it was read: read again
+            self._snap = snap
             self.loads += 1
             return
-        self._sig, self._store, self._provisional = None, None, {}
+        self._snap = _NO_BEARERS
 
-    def device(self, bearer: str) -> BearerDevice | None:
-        with self._lock:
+    def refresh(self, *, wait: bool = True) -> None:
+        """Read the file again if its identity changed. ``wait=False`` returns at once when another
+        thread is already reading it."""
+        if not self._lock.acquire(blocking=wait):
+            return
+        try:
             sig = self._stat()
             if sig is None:
-                self._sig, self._store, self._provisional = None, None, {}
-                return None
-            if sig != self._sig or self._store is None:
-                self._reload()
-            store = self._store
-            if store is None:
-                return None
-            rec = store.verify(bearer)
+                self._snap = _NO_BEARERS
+            elif sig != self._snap.sig:
+                self._reload_locked()
+        except Exception:  # noqa: BLE001
+            self._snap = _NO_BEARERS
+        finally:
+            self._lock.release()
+
+    def peek(self, bearer: str) -> BearerDevice | None:
+        """The device for ``bearer`` from the last read of the file: no file access, no lock of
+        this class, never raises. For the stops."""
+        snap = self._snap
+        if snap.store is None:
+            return None
+        try:
+            rec = snap.store.verify(bearer)
             if rec is None:
                 return None
             flag = getattr(rec, "provisional", None)
-            provisional = bool(flag) if isinstance(flag, bool) else self._provisional.get(rec.device_id, False)
+            provisional = bool(flag) if isinstance(flag, bool) else snap.provisional.get(rec.device_id, False)
             return BearerDevice(rec.device_id, provisional)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def device(self, bearer: str) -> BearerDevice | None:
+        """The device for ``bearer`` from the file as it is now (read again if it changed)."""
+        self.refresh()
+        return self.peek(bearer)
 
 
 # --- The gate's listener -------------------------------------------------------------
@@ -1156,9 +1259,13 @@ class PhoneLink:
         self._next_cid = 0
         self._conn_total = 0
         self._conn_by_ip: dict[str, int] = {}
+        # The gate's device list: a dict replaced whole, so a stop reads it with no lock. The lock
+        # guards the bookkeeping only and is never held across a gate call.
         self._gate_devices: dict[str, bool] = {}
         self._gate_devices_at = float("-inf")
         self._gate_devices_lock = threading.Lock()
+        self._gate_devices_refresh: threading.Event | None = None
+        self._gate_devices_failed_at = float("-inf")
         self._listener_lock = threading.Lock()
         self._listener_state = "unknown"
         self._listener_at = float("-inf")
@@ -1175,6 +1282,7 @@ class PhoneLink:
         self._stopping = threading.Event()
         self._thread: threading.Thread | None = None
         self._reaper: threading.Thread | None = None
+        self._bearer_thread: threading.Thread | None = None
 
     # -- lifecycle --
 
@@ -1233,6 +1341,10 @@ class PhoneLink:
         if self._reaper is None:
             self._reaper = threading.Thread(target=self._reap_loop, daemon=True)
             self._reaper.start()
+        if self._bearer_thread is None:
+            self.bearers.refresh()
+            self._bearer_thread = threading.Thread(target=self._bearer_loop, daemon=True)
+            self._bearer_thread.start()
         while not self._stopping.is_set():
             try:
                 raw, addr = self._sock.accept()
@@ -1274,6 +1386,8 @@ class PhoneLink:
             self._thread.join(timeout=3)
         if self._reaper is not None:
             self._reaper.join(timeout=3)
+        if self._bearer_thread is not None:
+            self._bearer_thread.join(timeout=3)
 
     # -- connection slots --
     # Every connection is in the table with a phase and an absolute deadline. When an address is
@@ -1359,6 +1473,12 @@ class PhoneLink:
             rec.phase = phase
             rec.deadline = time.monotonic() + seconds
             return rec.cid in self._conns
+
+    def _bearer_loop(self) -> None:
+        """Keep the bearer snapshot the stops read current (a stat every reap_interval; the file is
+        read again only when it changed). Its own thread, so the reaper never touches a file."""
+        while not self._stopping.wait(self.cfg.reap_interval):
+            self.bearers.refresh(wait=False)
 
     def _reap_loop(self) -> None:
         last_summary = time.monotonic()
@@ -1702,6 +1822,19 @@ class PhoneLink:
                 self._listener_at = now
             return self._listener_state
 
+    def _listener_for_stop(self) -> str:
+        """The same check for a stop, without the lock: the cached answer when it is under 1 s old,
+        else one read of /proc in this thread. Never waits for another request."""
+        now = time.monotonic()
+        if now - self._listener_at < 1.0:
+            return self._listener_state
+        try:
+            state = gate_listener_state(self.cfg.upstream_port, self.gate_uid)
+        except Exception:  # noqa: BLE001 - unknown: the stop still goes
+            return "unknown"
+        self._listener_state, self._listener_at = state, now
+        return state
+
     def _require_gate_listener(self) -> None:
         state = self._listener()
         if state != "ok":
@@ -1713,7 +1846,13 @@ class PhoneLink:
     def _stop(self, conn: ssl.SSLSocket, ip: str, port: int, t0: float, req: _Request) -> None:
         """Forward a stop with a body the link writes and answer with a filtered reply. The
         client's own reason is used only from a device the gate honours, and only if it is a short
-        plain token."""
+        plain token.
+
+        A stop never waits on another request: it takes no lock that a gate call can hold and reads
+        no file. The device for the reason text comes from data already in memory (the last read
+        of the bearer file and the gate's last device list), or is left out. The only waits are on
+        the caller's own bytes (stop_body_timeout) and on the gate's own reply
+        (stop_upstream_timeout)."""
         self._set_phase("stop", self._stop_lifetime())
         note = ""
         device = None
@@ -1723,11 +1862,10 @@ class PhoneLink:
         else:
             m = _DEVICE_BEARER.fullmatch(self._header(h, "authorization") or "")
             if m:
-                device = self._device_for(m.group(1))  # local file only: never waits on the gate
-                if device is not None:
-                    with self._gate_devices_lock:
-                        if self._gate_devices.get(device) is False:
-                            device = None  # the gate listed it as revoked
+                dev = self.bearers.peek(m.group(1))  # memory only: never waits on the file or the gate
+                device = dev.device_id if dev is not None else None
+                if device is not None and self._gate_devices.get(device) is False:
+                    device = None  # the gate listed it as revoked (a dict replaced whole: no lock)
         client_reason = None
         consumed = False
         if device is not None and h is not None:
@@ -1747,7 +1885,7 @@ class PhoneLink:
         reason = f"{client_reason or 'phone_' + kind}:via-phone-link:{who}"
         body = json.dumps({"reason": reason}, separators=(",", ":")).encode("utf-8")
         logged = ("stop " + (f"device={device} " if device else "unpaired ") + note).strip()
-        if self._listener() == "other":
+        if self._listener_for_stop() == "other":
             # Something other than robot-gate owns the port: never pretend a hold latched.
             self._send(conn, 502, deny("LINK_GATE_UNREACHABLE", "the gate is not what listens on loopback; "
                                        "use the red E-stop", hold_latched=False))
@@ -1788,29 +1926,64 @@ class PhoneLink:
     def _bearer_device(self, bearer: str) -> BearerDevice | None:
         try:
             return self.bearers.device(bearer)
-        except OSError:
+        except Exception:  # noqa: BLE001 - any error reading the file means "not paired"
             return None
+
+    def _fetch_gate_devices(self) -> dict[str, bool]:
+        status, _ct, data = self._upstream("GET", "/v1/pair/devices", [("Accept", "application/json")], None,
+                                           GATE_DEVICES_TIMEOUT)
+        if status != 200:
+            raise OSError(f"gate device list HTTP {status}")
+        doc = json.loads(data.decode("utf-8"))
+        listed = doc.get("devices") if isinstance(doc, dict) else None
+        if not isinstance(listed, list):
+            raise ValueError("gate device list has no devices array")
+        return {str(d.get("device_id")): not bool(d.get("revoked")) for d in listed if isinstance(d, dict)}
 
     def _gate_device_live(self, device_id: str) -> bool:
         """True if the running gate lists ``device_id`` and it is not revoked (GET /v1/pair/devices).
-        Cached for device_cache_s (at most 1 s); refreshed on a miss. This also catches a link
-        pointed at a different cell than the running gate's."""
-        with self._gate_devices_lock:
-            now = time.monotonic()
-            fresh = now - self._gate_devices_at < self.cfg.device_cache_s
-            if not fresh or device_id not in self._gate_devices:
-                status, _ct, data = self._upstream("GET", "/v1/pair/devices", [("Accept", "application/json")], None, 5.0)
-                if status != 200:
-                    raise OSError(f"gate device list HTTP {status}")
-                doc = json.loads(data.decode("utf-8"))
-                listed = doc.get("devices") if isinstance(doc, dict) else None
-                if not isinstance(listed, list):
-                    raise ValueError("gate device list has no devices array")
-                self._gate_devices = {
-                    str(d.get("device_id")): not bool(d.get("revoked")) for d in listed if isinstance(d, dict)
-                }
-                self._gate_devices_at = now
-            return self._gate_devices.get(device_id, False)
+        Cached for device_cache_s (at most 1 s); refreshed on a miss with a list asked for after
+        this request began. This also catches a link pointed at a different cell than the running
+        gate's.
+
+        One request at a time asks the gate; the others wait for that answer (bounded). The lock
+        guards the bookkeeping only and is never held across the gate call, so a stop, which
+        reads ``_gate_devices`` without it, never waits here."""
+        asked = time.monotonic()
+        give_up = asked + GATE_DEVICES_TIMEOUT + 1.0
+        while True:
+            with self._gate_devices_lock:
+                # Fresh: asked for less than device_cache_s before this request began.
+                fresh = asked - self._gate_devices_at < self.cfg.device_cache_s
+                if self._gate_devices_at >= asked or (fresh and device_id in self._gate_devices):
+                    # A list asked for after this request began, or a fresh one that names the device.
+                    return self._gate_devices.get(device_id, False)
+                if self._gate_devices_failed_at >= asked:
+                    raise OSError("gate device list failed")
+                event = self._gate_devices_refresh
+                mine = event is None
+                if mine:
+                    event = self._gate_devices_refresh = threading.Event()
+            assert event is not None
+            if not mine:
+                if not event.wait(max(0.0, give_up - time.monotonic())):
+                    raise OSError("gate device list timed out")
+                continue
+            started = time.monotonic()
+            try:
+                listed = self._fetch_gate_devices()
+            except BaseException:
+                with self._gate_devices_lock:
+                    self._gate_devices_failed_at = started
+                    self._gate_devices_refresh = None
+                event.set()
+                raise
+            with self._gate_devices_lock:
+                self._gate_devices = listed
+                self._gate_devices_at = started
+                self._gate_devices_refresh = None
+            event.set()
+            return listed.get(device_id, False)
 
     def _check_bearer(self, headers: list[tuple[str, str]], route: tuple[str, str]) -> tuple[str, str]:
         raw = self._header(headers, "authorization")
@@ -2170,6 +2343,7 @@ class PhoneLink:
             # (as a hash) in its own file; the link records nothing.
             with self._gate_devices_lock:
                 self._gate_devices_at = float("-inf")
+            self.bearers.refresh()  # so the new phone's first HOLD already names it
             note = "paired" if status == 200 else "pair-forwarded"
         self._send(conn, status, data, ctype)
         return status, note

@@ -2413,6 +2413,239 @@ class TestDirectHoldDeadline(LinkCase):
                          f"(phone: 2 s connect, 4 s in all; the mock gate's runtime lock is held 0.4 s per status)\n")
 
 
+# --- Section C of the 0.9.0 fix list: the stop path, the ceiling, the latch flag, pairing codes -------
+
+#: The shipped values of every setting a stop's timing depends on.
+SHIPPED_STOP = {k: getattr(pl.Config(), k) for k in (
+    "device_cache_s", "stop_upstream_timeout", "stop_body_timeout", "head_timeout", "handshake_timeout",
+    "write_timeout", "upstream_timeout")}
+
+
+def _wait_for(cond, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return cond()
+
+
+class TestStopNeverWaits(LinkCase):
+    """RT3-01: a paired HOLD never waits on a gate call, a lock or the bearer file. Shipped cache
+    and stop timeouts (device_cache_s 1.0, stop_upstream_timeout 10)."""
+
+    cfg_overrides = dict(SHIPPED_STOP)
+
+    def test_settings_are_the_shipped_ones(self):
+        self.assertEqual(self.link.cfg.device_cache_s, 1.0)
+        self.assertEqual(self.link.cfg.stop_upstream_timeout, 10.0)
+        self.assertEqual(self.link.cfg.stop_body_timeout, 1.0)
+
+    def _polls(self, bearer: str, n: int) -> list[threading.Thread]:
+        ts = [threading.Thread(target=lambda: self.req("GET", "/v1/status", bearer=bearer), daemon=True)
+              for _ in range(n)]
+        for t in ts:
+            t.start()
+            time.sleep(0.05)
+        return ts
+
+    def test_paired_hold_while_the_device_list_is_slow_and_three_polls_wait(self):
+        dev, bearer = self.pair()
+        self.assertEqual(self.req("GET", "/v1/status", bearer=bearer).status, 200)
+        time.sleep(1.2)  # the 1 s device cache is stale: the next poll asks the gate
+        self.gate.slow_paths["/v1/pair/devices"] = 6.0
+        polls = self._polls(bearer, 3)
+        self.assertTrue(_wait_for(lambda: self.gate.active.get("/v1/pair/devices", 0) >= 1))
+        try:
+            for body, kind in ((b'{"reason":"phone_hold"}', "hold"), (b"{}", "hold")):
+                before = self.gate.seen("/v1/hold")
+                t0 = time.monotonic()
+                r = self.req("POST", "/v1/hold", body=body, bearer=bearer)
+                took = time.monotonic() - t0
+                self.assertEqual(r.status, 200, r.body)
+                self.assertIs(r.json()["hold_latched"], True)
+                self.assertLess(took, 1.0, "a paired HOLD waited behind the device list")
+                self.assertEqual(self.gate.seen("/v1/hold"), before + 1)
+                self.assertEqual(json.loads(self.gate.last("/v1/hold")["body"])["reason"],
+                                 f"phone_{kind}:via-phone-link:{dev}")
+            t0 = time.monotonic()
+            self.assertEqual(self.req("POST", "/v1/hold", body=b"{}").status, 200)  # unpaired too
+            self.assertLess(time.monotonic() - t0, 1.0)
+        finally:
+            self.gate.slow_paths.pop("/v1/pair/devices", None)
+            for t in polls:
+                t.join(15)
+
+    def test_one_gate_call_for_waiting_polls(self):
+        """The device list is asked for once while it is slow; the other polls wait for that answer."""
+        _dev, bearer = self.pair()
+        time.sleep(1.2)
+        self.gate.slow_paths["/v1/pair/devices"] = 1.0
+        before = self.gate.seen("/v1/pair/devices")
+        polls = self._polls(bearer, 3)
+        for t in polls:
+            t.join(15)
+        self.assertEqual(self.gate.seen("/v1/pair/devices") - before, 1)
+        self.assertEqual(self.gate.max_active["/v1/pair/devices"], 1)
+
+    def test_paired_hold_while_another_request_holds_the_bearer_file_lock(self):
+        dev, bearer = self.pair()
+        with self.link.bearers._lock:  # a reload in progress, however long it takes
+            t0 = time.monotonic()
+            r = self.req("POST", "/v1/hold", body=b'{"reason":"phone_hold"}', bearer=bearer)
+            took = time.monotonic() - t0
+        self.assertEqual(r.status, 200, r.body)
+        self.assertLess(took, 1.0)
+        self.assertEqual(json.loads(self.gate.last("/v1/hold")["body"])["reason"], f"phone_hold:via-phone-link:{dev}")
+
+    def test_paired_hold_while_another_request_holds_the_device_list_lock(self):
+        dev, bearer = self.pair()
+        self.assertEqual(self.req("GET", "/v1/status", bearer=bearer).status, 200)
+        with self.link._gate_devices_lock, self.link._listener_lock:
+            t0 = time.monotonic()
+            r = self.req("POST", "/v1/hold", body=b'{"reason":"phone_hold"}', bearer=bearer)
+            took = time.monotonic() - t0
+        self.assertEqual(r.status, 200, r.body)
+        self.assertLess(took, 1.0)
+        self.assertEqual(json.loads(self.gate.last("/v1/hold")["body"])["reason"], f"phone_hold:via-phone-link:{dev}")
+
+    def test_a_slow_gate_hold_is_forwarded_at_once_and_answered_when_the_gate_answers(self):
+        """RT3-20: the slow-gate HOLD. The gate gets it at once; the phone hears the gate's own
+        answer, or 502 with hold_latched false when the gate takes longer than stop_upstream_timeout."""
+        _dev, bearer = self.pair()
+        self.gate.slow_paths["/v1/hold"] = 2.0
+        got: dict = {}
+
+        def hold():
+            t0 = time.monotonic()
+            got["r"] = self.req("POST", "/v1/hold", body=b"{}", bearer=bearer)
+            got["took"] = time.monotonic() - t0
+
+        before = self.gate.seen("/v1/hold")
+        t = threading.Thread(target=hold)
+        t0 = time.monotonic()
+        t.start()
+        self.assertTrue(_wait_for(lambda: self.gate.seen("/v1/hold") > before, 1.0), "not forwarded at once")
+        self.assertLess(time.monotonic() - t0, 1.0)
+        t.join(15)
+        self.assertEqual(got["r"].status, 200)
+        self.assertGreaterEqual(got["took"], 1.9)
+        self.link.cfg.stop_upstream_timeout = 0.5
+        t0 = time.monotonic()
+        r = self.req("POST", "/v1/hold", body=b"{}", bearer=bearer)
+        self.assertEqual(r.status, 502)
+        self.assertEqual(r.json()["code"], "LINK_GATE_UNREACHABLE")
+        self.assertIs(r.json()["hold_latched"], False)
+        self.assertLess(time.monotonic() - t0, 1.5)
+
+
+class TestBearerFileNeverStopsAStop(LinkCase):
+    """RT3-03: a bearer file the link cannot use, for any reason, means "not paired": every stop is
+    still forwarded and answered, and bearer requests are answered too."""
+
+    cfg_overrides = dict(SHIPPED_STOP)
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.dev, self.bearer = self.pair()
+        self.store_path = self.gate.store.path
+
+    def _put(self, data: bytes) -> None:
+        tmp = self.store_path.with_name(self.store_path.name + ".tmp-test")
+        tmp.write_bytes(data)
+        tmp.chmod(0o600)
+        tmp.replace(self.store_path)
+
+    def _hold_answers(self, label: str) -> None:
+        before = self.gate.seen("/v1/hold")
+        t0 = time.monotonic()
+        r = self.req("POST", "/v1/hold", body=b'{"reason":"phone_hold"}', bearer=self.bearer)
+        took = time.monotonic() - t0
+        self.assertEqual(r.status, 200, f"{label}: {r.body!r}")
+        self.assertIs(r.json()["hold_latched"], True, label)
+        self.assertLess(took, 1.0, label)
+        self.assertEqual(self.gate.seen("/v1/hold"), before + 1, label)
+        r = self.req("GET", "/v1/status", bearer=self.bearer)  # answered, whatever the file holds
+        self.assertIn(r.status, (200, 401), label)
+
+    def test_malformed_files(self):
+        good = self.store_path.read_bytes()
+        doc = json.loads(good)
+        deep_label = dict(doc["devices"][0], label=json.loads("[" * 900 + "]" * 900))
+        cases = {
+            "deeply nested": b"[" * 100000,
+            "nested object": b'{"devices":' + b"[" * 50000,
+            "deep member": json.dumps({"devices": [deep_label]}).encode(),
+            "truncated": good[: len(good) // 2],
+            "binary": bytes(range(256)) * 8,
+            "not utf-8": b'{"devices":[{"device_id":"\xff\xfe"}]}',
+            "a list": b"[1,2,3]",
+            "devices a number": b'{"devices":5}',
+            "devices of odd things": b'{"devices":[1,"x",null,[],{"device_id":7}]}',
+            "huge number": b'{"devices":[{"device_id":"d","token_sha256":' + b"1" * 5000 + b"}]}",
+            "empty": b"",
+            "too large": b'{"devices":[]' + b" " * (pl.BearerFile.MAX_BYTES + 10) + b"}",
+        }
+        for label, data in cases.items():
+            with self.subTest(case=label):
+                self._put(data)
+                self._hold_answers(label)
+        self._put(good)
+        self.assertTrue(_wait_for(lambda: self.req("GET", "/v1/status", bearer=self.bearer).status == 200))
+
+    def test_not_a_regular_file(self):
+        os.unlink(self.store_path)
+        os.mkfifo(self.store_path, 0o600)
+        try:
+            self._hold_answers("a FIFO")
+        finally:
+            with contextlib.suppress(OSError):  # wake any reader still blocked on it
+                os.close(os.open(self.store_path, os.O_WRONLY | os.O_NONBLOCK))
+            os.unlink(self.store_path)
+        os.mkdir(self.store_path)
+        self._hold_answers("a folder")
+        os.rmdir(self.store_path)
+        os.symlink(self.store_path.name, self.store_path)  # a symlink loop
+        self._hold_answers("a symlink loop")
+        os.unlink(self.store_path)
+        self._hold_answers("missing")
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a mode 000 file")
+    def test_unreadable_file(self):
+        os.chmod(self.store_path, 0)
+        try:
+            self._hold_answers("mode 000")
+        finally:
+            os.chmod(self.store_path, 0o600)
+
+    def test_file_rewritten_while_stops_arrive(self):
+        good = self.store_path.read_bytes()
+        stop = threading.Event()
+
+        def churn():
+            i = 0
+            while not stop.is_set():
+                self._put([good, b"[" * 20000, good[:40], b"{}"][i % 4])
+                i += 1
+
+        t = threading.Thread(target=churn, daemon=True)
+        t.start()
+        try:
+            for i in range(10):
+                self._hold_answers(f"rewrite {i}")
+        finally:
+            stop.set()
+            t.join(5)
+
+    def test_snapshot_reads_need_no_file(self):
+        """The stop's lookup is memory only: it answers from the last read even with the file gone."""
+        self.assertEqual(self.link.bearers.peek(self.bearer).device_id, self.dev)
+        with mock.patch.object(pl.os, "stat", side_effect=AssertionError("file access")), \
+                mock.patch.object(pl.os, "open", side_effect=AssertionError("file access")):
+            self.assertEqual(self.link.bearers.peek(self.bearer).device_id, self.dev)
+            self.assertIsNone(self.link.bearers.peek(self.bearer + "x"))
+
+
 class TestNoRealPorts(unittest.TestCase):
     """RT3-20: no test can reach the real gate (8785) or phone link (8795). The real socket calls
     are replaced by a recorder here, so even a broken guard sends nothing."""
