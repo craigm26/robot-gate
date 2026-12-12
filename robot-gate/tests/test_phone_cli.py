@@ -1449,3 +1449,23 @@ def test_rs4_11_another_version_on_path_is_refused(tmp_path: Path, monkeypatch: 
     assert str(exc.value) == (f"the robot-gate on this computer's PATH ({on_path}) is 0.0.1 and this command is "
                               f"{phone_cli.__version__}, so a service started from it would not match. Run this "
                               "command as the robot-gate the service should use, by its full path")
+
+
+def test_rs4_16_never_a_vpn_is_said_only_of_the_default_bind() -> None:
+    """--bind ADDRESS listens where it is told; only the default never picks a VPN or tailnet."""
+    import argparse
+
+    from robot_gate import cli
+
+    parser = cli.build_parser()
+    sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    phone = sub.choices["phone"]
+    phone_sub = next(a for a in phone._actions if isinstance(a, argparse._SubParsersAction))
+    bind = next(a for a in phone_sub.choices["on"]._actions if "--bind" in a.option_strings)
+    assert "default route, which is never a VPN or tailnet interface;" in bind.help
+    assert "an address given here is used as given" in bind.help
+    repo = Path(__file__).resolve().parents[2]
+    for doc in (repo / "README.md", repo / "robot-gate" / "README.md", repo / "docs" / "GATE_HOST_HARDENING.md"):
+        text = " ".join(doc.read_text().split())
+        assert "never on a VPN or tailnet interface" not in text, doc
+        assert "never a VPN or tailnet interface; `--bind ADDRESS` picks" not in text, doc
