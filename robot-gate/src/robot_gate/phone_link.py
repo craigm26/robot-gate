@@ -271,7 +271,8 @@ FORWARDED_HEADERS = ("authorization", "content-type", "accept", "user-agent")
 #: whether the hold finished and whether the watchdog was told.
 STOP_REPLY_KEYS = ("decision", "allowed", "hold_latched", "estop_latched", "rate_limited", "hold_complete",
                    "watchdog_notified")
-STOP_REPLY_KEYS_PAIRED = STOP_REPLY_KEYS + ("code", "already_latched", "audit_hash", "is_hardware_estop")
+STOP_REPLY_KEYS_PAIRED = STOP_REPLY_KEYS + ("code", "already_latched", "audit_hash", "is_hardware_estop",
+                                            "gripper_released")
 
 _REQUEST_LINE = re.compile(rb"([A-Z]{1,16}) ([\x21-\x7e]{1,2048}) HTTP/1\.[01]")
 #: Absolute-form stop (RFC 9112 3.2.2): treated as the stop whose path it names, nothing else.
