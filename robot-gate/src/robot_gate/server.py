@@ -5181,6 +5181,12 @@ class RobotGateRuntime:
             hitl.spend(run.approval)
             run.spent = True
         else:
+            # Steps after the first: every stop reason before the step's gate-decision ALLOW, so
+            # a step the re-check refuses leaves no ALLOW behind (FIXLIST-091-2 N3).
+            hitl._refuse_if_stopped("sequence_dispatch")
+            stop = self._sequence_stop_reason(run)
+            if stop is not None:
+                raise HitlDenied(stop[0], f"{stop[1]}; nothing was written to the bus")
             step_cmd = {**cmd, "plan_kind": bob_sequence.PLAN_KIND_SEQUENCE, "plan_hash": run.plan_hash,
                         "sequence_step": index}
             hitl.record_decision(
@@ -5196,12 +5202,22 @@ class RobotGateRuntime:
         stop = self._sequence_stop_reason(run)
         if stop is not None:
             raise HitlDenied(stop[0], f"{stop[1]}; nothing was written to the bus")
+
+        def _pre_write() -> None:
+            # Called by the bus guard under the runtime lock, right before the packets: a change
+            # that landed while the write waited for that lock is seen (FIXLIST-091-2 S1).
+            stop_now = self._sequence_stop_reason(run)
+            if stop_now is not None:
+                raise HitlDenied(stop_now[0], f"{stop_now[1]}; nothing was written to the bus")
+
         hitl._tls.ticket = f"sequence:{run.approval.thought_id}:{index}"
+        hitl._tls.pre_write = _pre_write
         hitl._enter_dispatch()
         try:
             yield
         finally:
             hitl._tls.ticket = None
+            hitl._tls.pre_write = None
             hitl._leave_dispatch()
 
     def _watchdog_stop_before_gripper(self, reason: str) -> tuple[bool, str | None, int] | None:
