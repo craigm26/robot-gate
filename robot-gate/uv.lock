@@ -1771,6 +1771,7 @@ dev = [
     { name = "pillow" },
     { name = "pytest" },
     { name = "rcan", extra = ["pq"] },
+    { name = "starlette" },
     { name = "uvicorn" },
 ]
 gateway = [
@@ -1787,6 +1788,15 @@ memory = [
 rcan = [
     { name = "rcan", extra = ["pq"] },
 ]
+robot = [
+    { name = "fastapi" },
+    { name = "pillow" },
+    { name = "pydantic" },
+    { name = "rcan", extra = ["pq"] },
+    { name = "so-arm101-actuator" },
+    { name = "starlette" },
+    { name = "uvicorn" },
+]
 robot-md = [
     { name = "dilithium-py" },
     { name = "robot-md" },
@@ -1796,6 +1806,7 @@ server = [
     { name = "fastapi" },
     { name = "pillow" },
     { name = "pydantic" },
+    { name = "starlette" },
     { name = "uvicorn" },
 ]
 sim = [
@@ -1812,6 +1823,7 @@ stack = [
     { name = "rcan", extra = ["pq"] },
     { name = "robot-md" },
     { name = "robot-md-gateway" },
+    { name = "starlette" },
     { name = "uvicorn" },
 ]
 vlm = [
@@ -1844,16 +1856,19 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "rcan", extras = ["pq"], marker = "extra == 'dev'", specifier = ">=3.11.0" },
     { name = "rcan", extras = ["pq"], marker = "extra == 'rcan'", specifier = ">=3.11.0" },
+    { name = "robot-gate", extras = ["server", "rcan", "so-arm101"], marker = "extra == 'robot'" },
     { name = "robot-gate", extras = ["server", "robot-md", "rcan"], marker = "extra == 'stack'" },
     { name = "robot-md", marker = "extra == 'robot-md'", specifier = ">=2.6.0" },
     { name = "robot-md-gateway", marker = "extra == 'gateway'", specifier = ">=0.5.0a17" },
     { name = "robot-md-gateway", marker = "extra == 'robot-md'", specifier = ">=0.5.0a17" },
     { name = "segno", specifier = ">=1.6" },
     { name = "so-arm101-actuator", marker = "extra == 'so-arm101'", specifier = ">=0.3.0" },
+    { name = "starlette", marker = "extra == 'dev'", specifier = ">=1.1" },
+    { name = "starlette", marker = "extra == 'server'", specifier = ">=1.1" },
     { name = "uvicorn", marker = "extra == 'dev'", specifier = ">=0.27" },
     { name = "uvicorn", marker = "extra == 'server'", specifier = ">=0.27" },
 ]
-provides-extras = ["server", "gateway", "robot-md", "rcan", "hal", "so-arm101", "sim", "memory", "vlm", "stack", "dev"]
+provides-extras = ["server", "gateway", "robot-md", "rcan", "hal", "so-arm101", "sim", "memory", "vlm", "stack", "robot", "dev"]
 
 [[package]]
 name = "robot-md"
