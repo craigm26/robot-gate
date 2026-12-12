@@ -1378,7 +1378,7 @@ def test_words_every_new_code_has_a_sentence() -> None:
     for code in ("MANIFEST_SIGNATURE_INVALID", "SNAPSHOT_INCOMPLETE", "CHECK_LOCK_UNAVAILABLE",
                  "APPROVALS_UNAVAILABLE", "GATE_ALREADY_SERVING"):
         text = pc.code_sentence(code, Path("/c"))
-        assert text and text.endswith(".") is (code != "MANIFEST_SIGNATURE_INVALID") and "—" not in text
+        assert text and text.endswith(".") is (code != "MANIFEST_SIGNATURE_INVALID") and "\u2014" not in text
         assert "!" not in text
     assert pc.code_sentence("SOMETHING_ELSE", None) is None
 
