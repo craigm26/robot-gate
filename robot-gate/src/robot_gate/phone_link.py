@@ -10,14 +10,22 @@ Through any proxy the gate sees every caller as 127.0.0.1, and it does not check
 GET at all. So the link is the check:
 
 * exact (method, path) allowlist, nothing normalised; everything else is 404;
+* the upstream is always ``http://127.0.0.1:<gate port>``: no setting can point the link, or
+  the bearers it forwards, at another host;
+* it listens on the LAN address of the default route (never every interface, never a tailnet
+  or VPN interface) unless ``--bind`` names another address;
 * every allowed route except the stops, ``GET /v1/phone/hello`` and pairing completion needs
-  a device bearer that the gate itself honours: the link reads the gate's own bearer store
-  file on every request and also requires the running gate to list the device as not revoked,
-  so a device revoked at the gate is refused here at once (and within 1 s at the latest);
+  a device bearer that the gate itself honours: the link reads the gate's own bearer file
+  again whenever its (inode, size, mtime_ns) changes, checked on every request, and also
+  requires the running gate to list the device as not revoked, so a device revoked at the
+  gate is refused here from its next request;
+* a provisional device (paired, match code not yet typed at the robot) may call only
+  ``GET /v1/ready``; the stops need no bearer at all;
 * every POST body may carry only the members the phone app sends on that route, and the link
   sets the proposer id itself;
-* pairing completion is forwarded only while a pairing window is open at the robot, 3 attempts
-  per window;
+* pairing completion is answered only while a pairing window is open at the robot. A code
+  whose SHA-256 is not the window's is answered by the link itself and never reaches the gate;
+  the right code is forwarded once, then the window closes;
 * the stops (POST /v1/hold, POST /v1/estop) are forwarded with no bearer, with a body the link
   writes, and are exempt from every request limit. A connection that has sent a stop's request
   line is never closed to make room;
@@ -35,6 +43,7 @@ from __future__ import annotations
 import contextlib
 import datetime as _dt
 import hashlib
+import hmac
 import http.client
 import ipaddress
 import json
@@ -42,11 +51,9 @@ import math
 import os
 import re
 import secrets
-import shutil
 import socket
 import ssl
 import struct
-import subprocess
 import sys
 import tempfile
 import threading
@@ -65,6 +72,7 @@ from .device_auth import (
     PHONE_LINK_KEY_NAME,
     TLS_CERT_NAME,
     TLS_KEY_NAME,
+    DeviceBearerStore,
     ensure_self_signed_cert,
     verify_device_bearer_file,
 )
@@ -74,7 +82,7 @@ from .device_auth import (
 UPSTREAM_HOST = "127.0.0.1"  # the link only ever talks to the gate on loopback
 DEFAULT_UPSTREAM_PORT = DEFAULT_CONSOLE_PORT
 DEFAULT_GATE_URL = f"http://{UPSTREAM_HOST}:{DEFAULT_UPSTREAM_PORT}"
-DEFAULT_BIND = "lan"  # the IPv4 source address of the default route; never all interfaces by default
+DEFAULT_BIND = "lan"  # the IPv4 source address of the default route; never all interfaces
 DEFAULT_PORT = 8795
 
 CERT_NAME = PHONE_LINK_CERT_NAME
@@ -94,8 +102,12 @@ MAX_RESPONSE = 4 * 1024 * 1024
 MAX_LEADING_CRLF = 8  # RFC 9112 2.2: ignore at least one empty line before the request line
 MAX_JSON_DEPTH = 32
 MAX_JSON_INT = 2**53
-PAIR_ATTEMPTS_PER_WINDOW = 3
 PAIR_WINDOW_MAX_S = 600
+#: Wrong pairing codes the link answers itself (401 PAIRING_CODE_INVALID): at most one answer
+#: per second per address and this many per window. They never reach the gate and never close
+#: the window, so a device on the network cannot use up a pairing.
+PAIR_WRONG_PER_WINDOW = 30
+PAIR_WRONG_PER_ADDRESS_PER_S = 1.0
 STOPS_LOG_MAX = 1024 * 1024
 
 #: What the link sends the gate on POST /v1/check, whatever the phone sent.
@@ -119,9 +131,12 @@ STOP_ROUTES = frozenset({("POST", "/v1/hold"), ("POST", "/v1/estop")})
 #: pairing window (open only while a pairing is running at the robot).
 PAIR_COMPLETE = ("POST", "/v1/pair/complete")
 
-#: Answered by the link itself, no bearer: schema, package version and whether a pairing window
-#: is open. Nothing else.
+#: Answered by the link itself, no bearer: the schema and whether a pairing window is open.
+#: Nothing else (no version).
 HELLO = ("GET", "/v1/phone/hello")
+
+#: The one route a provisional device may call (stops aside): the cheap readiness read.
+READY = ("GET", "/v1/ready")
 
 #: The live check: the link writes the body.
 CHECK = ("POST", "/v1/check")
@@ -173,13 +188,15 @@ PROPOSER_ROUTES = frozenset({"/v1/plan/dry-run", "/v1/trust/request-promotion", 
 #: The proposer the link sets for a person on a paired phone that names no surface: "phone:<device id>".
 LINK_PROPOSER = "phone"
 #: Surfaces an app may name for a person on the phone (``--surface``); the link sends
-#: "<surface>:<device id>". None by default: the link's own "phone" always works.
-DEFAULT_PERSON_SURFACES: tuple[str, ...] = ()
+#: "<surface>:<device id>". The link's own "phone" always works. HearAura 1.8.0 and 1.8.1 send
+#: "hearaura-cockpit", so it is accepted with no flags; ``--surface`` replaces this list.
+DEFAULT_PERSON_SURFACES: tuple[str, ...] = ("hearaura-cockpit",)
 #: Surfaces an app may name for a model proposing through the phone, as "<surface>:<provider id>"
 #: (``--model-surface``; "phone" always counts). Only on /v1/plan/dry-run; the link sends
 #: "<surface>:<provider>:<device id>", so each model keeps its own DENY throttle bucket at the gate
-#: and the card names the device.
-DEFAULT_MODEL_SURFACES: tuple[str, ...] = ()
+#: and the card names the device. HearAura sends "hearaura-bob:<provider>"; ``--model-surface``
+#: replaces this list.
+DEFAULT_MODEL_SURFACES: tuple[str, ...] = ("hearaura-bob",)
 #: The gate keeps the first 128 characters of a proposer.
 MAX_PROPOSER = 128
 
@@ -204,6 +221,10 @@ _DEVICE_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _PIN = re.compile(r"[0-9a-f]{64}")
 _DNS_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,62})(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}))*")
 _STOP_REASON = re.compile(r"[a-z0-9_:-]{1,64}")
+#: A pairing one-time code: 16 characters of RFC 4648 base32 (SPEC-PAIRING 3.1).
+_PAIR_CODE = re.compile(r"[A-Z2-7]{16}")
+#: A pairing window's code hash: SHA-256, lowercase hex.
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 #: An app surface name (the part before ":<device id>" in a proposer).
 _SURFACE = re.compile(r"[a-z][a-z0-9-]{0,31}")
 #: A model's provider id: 1 to 48 letters, digits, dots, dashes or underscores.
@@ -308,9 +329,20 @@ BODY_SCHEMAS: dict[str, dict[str, Check]] = {
     },
     "/v1/autonomy/full-auto/heartbeat": {"heartbeat": _obj},
     "/v1/autonomy/full-auto/end": {"reason": _reason},
-    "/v1/pair/complete": {"one_time_code": _text(256), "kind": lambda v: v == "phone", "device_label": _text(256),
-                          "enrollment": _opt(_obj)},
+    # SPEC-PAIRING 2.2: the one-time code (16 characters of RFC 4648 base32), kind "phone", a short
+    # printable label, the approver enrollment, and HearAura 1.8.1's `client` marker.
+    "/v1/pair/complete": {"one_time_code": lambda v: isinstance(v, str) and bool(_PAIR_CODE.fullmatch(v)),
+                          "kind": lambda v: v == "phone", "device_label": _printable(64),
+                          "enrollment": _opt(_obj), "client": lambda v: _pair_client(v)},
 }
+
+
+def _pair_client(v: Any) -> bool:
+    """``client`` on pair/complete: exactly ``{"app": "hearaura", "match_code": 1}``."""
+    if not isinstance(v, dict) or set(v) != {"app", "match_code"}:
+        return False
+    mc = v["match_code"]
+    return v["app"] == "hearaura" and isinstance(mc, int) and not isinstance(mc, bool) and mc == 1
 
 #: /v1/plan/dry-run: the kinds and members the phone app sends.
 DRY_RUN_TOP = {"kind", "args", "goal", "steps", "model_id", "confidence", "proposer_id"}
@@ -355,26 +387,12 @@ def _ensure_private_dir(path: Path) -> None:
     os.chmod(path, 0o700)
 
 
-def _lan_address_from_ip_tool() -> str | None:
-    ip = shutil.which("ip")
-    if not ip:
-        return None
-    try:
-        out = subprocess.run(
-            [ip, "-4", "-o", "route", "get", "192.0.2.1"], capture_output=True, text=True, timeout=5, check=True
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return None
-    m = re.search(r"\bsrc (\d{1,3}(?:\.\d{1,3}){3})\b", out)
-    return m.group(1) if m else None
-
-
 def _lan_address_from_route_lookup() -> str | None:
     """Ask the kernel which source address a datagram to a documentation address would use.
 
-    Connecting a UDP socket only looks the route up: nothing is sent. This is the path that
-    works inside the service's sandbox, where the `ip` tool exits because it may not change its
-    capabilities.
+    Connecting a UDP socket only looks the route up: nothing is sent, and no ``ip`` subprocess
+    is run (that tool exits inside the service's sandbox because it may not change its
+    capabilities).
     """
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
@@ -391,9 +409,96 @@ def _lan_address_from_route_lookup() -> str | None:
     return address
 
 
+#: Interface name prefixes of tunnels, VPNs, tailnets and container bridges. The phone link never
+#: listens on one of these by default: they reach other networks, not the robot's room.
+NOT_LAN_INTERFACE_PREFIXES = (
+    "tailscale", "wg", "tun", "tap", "ppp", "zt", "utun", "ipsec", "nordlynx", "vti", "gpd", "cscotun",
+    "docker", "br-", "veth", "virbr", "lxcbr", "lxdbr", "cni", "flannel", "cali", "podman", "tinc",
+)
+#: Tailscale and other overlay networks hand out addresses here (RFC 6598 shared space); a home
+#: or shop LAN does not use it.
+TAILNET_RANGE = ipaddress.ip_network("100.64.0.0/10")
+
+
+def interface_of(address: str) -> str | None:
+    """The name of the interface whose (primary) IPv4 address is ``address``, or None.
+
+    Linux only (SIOCGIFADDR on each interface); elsewhere None. Reads only."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        import fcntl
+    except ImportError:
+        return None
+    try:
+        names = [name for _idx, name in socket.if_nameindex()]
+    except OSError:
+        return None
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            for name in names:
+                try:
+                    raw = fcntl.ioctl(s.fileno(), 0x8915, struct.pack("256s", name.encode()[:15]))
+                except OSError:
+                    continue
+                if socket.inet_ntoa(raw[20:24]) == address:
+                    return name
+    except OSError:
+        return None
+    return None
+
+
+def lan_address_problem(address: str, interface: str | None) -> str | None:
+    """Why ``address`` is not this machine's LAN address for phones, or None when it is."""
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError:
+        return f"{address!r} is not an IP address"
+    if parsed.is_unspecified:
+        return "it is every interface (0.0.0.0), which includes VPNs and tailnets"
+    if parsed.is_loopback:
+        return "it is loopback, which a phone cannot reach"
+    if parsed.version == 4 and parsed in TAILNET_RANGE:
+        return f"{address} is in {TAILNET_RANGE}, the range tailnets and other overlay networks use"
+    if interface and interface.lower().startswith(NOT_LAN_INTERFACE_PREFIXES):
+        return f"{address} belongs to {interface}, a VPN, tunnel or container interface"
+    return None
+
+
+def find_lan_address() -> tuple[str | None, str | None]:
+    """(address, None) for the IPv4 source address of the default route, or (None, why)."""
+    address = _lan_address_from_route_lookup()
+    if address is None:
+        return None, "this computer has no IPv4 default route"
+    problem = lan_address_problem(address, interface_of(address))
+    if problem:
+        return None, f"the default route does not go to the local network: {problem}"
+    return address, None
+
+
 def detect_lan_address() -> str | None:
-    """The IPv4 source address of the default route (sends nothing)."""
-    return _lan_address_from_ip_tool() or _lan_address_from_route_lookup()
+    """The IPv4 source address of the default route (sends nothing), or None when there is none
+    or it belongs to a VPN, tailnet or container interface."""
+    return find_lan_address()[0]
+
+
+#: How phones are told the host (SPEC-PAIRING 3.1): four decimal octets, or DNS labels of
+#: 1 to 63 characters A-Z, 0-9 and '-' with a letter in the last label, at most 63 in all.
+_LINK_LABEL = re.compile(r"[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?")
+_LINK_OCTETS = re.compile(r"(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}")
+
+
+def link_host_ok(host: str) -> bool:
+    """True when ``host`` fits the pairing link's HOST rule (SPEC-PAIRING 3.1), case ignored."""
+    if not isinstance(host, str) or not 0 < len(host) <= 63:
+        return False
+    h = host.upper()
+    if _LINK_OCTETS.fullmatch(h):
+        return all(int(part) <= 255 for part in h.split("."))
+    labels = h.split(".")
+    if not all(_LINK_LABEL.fullmatch(label) for label in labels):
+        return False
+    return any(c.isalpha() for c in labels[-1])
 
 
 def mdns_name() -> str:
@@ -494,15 +599,16 @@ def pick_address(
     """The address phones are given (listen.json, and the pairing QR).
 
     ``--host NAME`` wins, then ``--ip ADDRESS``; otherwise ``<hostname>.local`` when this machine
-    answers for that name by mDNS (with its own LAN address), else the LAN IPv4 address. The phone checks the certificate
-    pin, not the name.
+    answers for that name by mDNS (with its own LAN address) and the name fits the pairing
+    link's alphabet (:func:`link_host_ok`), else the LAN IPv4 address. The phone checks the
+    certificate pin, not the name.
     """
     if host:
         return host.strip().lower()
     if ip:
         return str(ipaddress.ip_address(ip.strip()))
     name = name or mdns_name()
-    if mdns is not None:
+    if mdns is not None and link_host_ok(name):
         answers = mdns(name)
         # Only this machine's own answer counts: another host could answer for the same name.
         if answers and (lan_ip is None or lan_ip in answers):
@@ -536,23 +642,34 @@ def split_names(values: Iterable[str]) -> tuple[list[str], list[str]]:
     return dns, ips
 
 
-def ensure_link_cert(pdir: Path, *, names: Iterable[str] = ()) -> tuple[Path, Path, str, bool]:
+def ensure_link_cert(pdir: Path, *, names: Iterable[str] = (), new: bool = False) -> tuple[Path, Path, str, bool]:
     """Make the link's self-signed P-256 certificate once; reuse it afterwards.
 
     Made with ``device_auth.ensure_self_signed_cert`` (no openssl call) and stored as
     ``cert.pem`` and ``key.pem`` (0600) in the link's folder (0700). ``names`` (host names and
     IP addresses) go into the certificate when it is made and are fixed after that; the phone
-    checks the pin, not the name. To change the certificate, delete both files: the pin
-    changes and every phone pairs again.
+    checks the pin, not the name.
+
+    An existing certificate is always reused. Only ``new=True`` (``phone on --new-certificate``)
+    replaces it: the pin changes and every phone must pair again. A folder that holds only one
+    of the two files is refused rather than silently given a new pin.
 
     Returns (cert_path, key_path, tls_sha256, created).
     """
     pdir = Path(pdir)
     _ensure_private_dir(pdir)
     cert, key = pdir / CERT_NAME, pdir / KEY_NAME
-    if cert.exists() and key.exists():
-        os.chmod(key, 0o600)
-        return cert, key, cert_pin(cert), False
+    if not new:
+        if cert.exists() and key.exists():
+            os.chmod(key, 0o600)
+            return cert, key, cert_pin(cert), False
+        if cert.exists() or key.exists():
+            have, missing = (cert, key) if cert.exists() else (key, cert)
+            raise LinkSetupError(
+                f"the phone link's folder has {have.name} but not {missing.name}. Phones pinned the old "
+                "certificate, so a new one is made only on request: robot-gate phone on --new-certificate "
+                "(every phone must pair again)"
+            )
     dns, ips = split_names(names)
     work = Path(tempfile.mkdtemp(prefix=".cert-new-", dir=str(pdir)))
     try:
@@ -600,24 +717,41 @@ class LinkSetupError(Exception):
     """A setup problem the person must fix (exit code 2 in the commands)."""
 
 
-def gate_port_from_url(gate_url: str | None) -> int:
-    """The gate's loopback port from ``--gate`` / GRAFT_CELL_URL. The link talks to the gate on
-    this machine only, over plain HTTP on 127.0.0.1 (or localhost)."""
-    url = (gate_url or DEFAULT_GATE_URL).strip()
-    u = urllib.parse.urlsplit(url)
-    if u.scheme != "http" or (u.hostname or "").lower() not in ("127.0.0.1", "localhost"):
-        raise LinkSetupError(
-            f"the phone link talks to the gate on this machine only: use http://127.0.0.1:PORT, not {url!r}"
-        )
-    if u.username or u.password or u.query or u.fragment or u.path not in ("", "/"):
-        raise LinkSetupError(f"the gate URL must be http://127.0.0.1:PORT with nothing after it, not {url!r}")
+def gate_url(port: int) -> str:
+    """The one gate URL the link and the phone commands use: ``http://127.0.0.1:<port>``."""
+    return f"http://{UPSTREAM_HOST}:{check_port(port, what='the gate port')}"
+
+
+def check_port(port: Any, *, what: str = "the port") -> int:
+    """A TCP port 1 to 65535, else LinkSetupError."""
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise LinkSetupError(f"{what} must be a number from 1 to 65535, not {port!r}")
+    return port
+
+
+def gate_serves_tls(port: int, *, timeout: float = 2.0) -> bool:
+    """True when what listens on 127.0.0.1:``port`` completes a TLS handshake (a gate started
+    with ``serve --tls``). The link speaks plain HTTP on loopback only, so it refuses such a gate.
+    Sends no request and no credential."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
     try:
-        port = u.port
-    except ValueError:
-        raise LinkSetupError(f"the gate URL has a bad port: {url!r}") from None
-    if not port:
-        raise LinkSetupError(f"the gate URL needs its port, as in {DEFAULT_GATE_URL}, not {url!r}")
-    return int(port)
+        with socket.create_connection((UPSTREAM_HOST, int(port)), timeout=timeout) as raw:
+            with ctx.wrap_socket(raw, server_hostname=None, do_handshake_on_connect=False) as s:
+                s.settimeout(timeout)
+                s.do_handshake()
+                return True
+    except (OSError, ssl.SSLError, ValueError):
+        return False
+
+
+def tls_gate_sentence(port: int) -> str:
+    return (
+        f"The gate on 127.0.0.1:{port} is served with TLS (robot-gate serve --tls), and the phone link talks to "
+        "the gate only over plain HTTP on this computer's loopback, so it will not run in front of it. "
+        "Serve the gate on 127.0.0.1 without --tls; the phone link gives phones TLS."
+    )
 
 
 # --- The gate's bearer store ----------------------------------------------------------
@@ -627,6 +761,82 @@ def device_for_bearer(cell_dir: Path, bearer: str) -> str | None:
     """The device id for ``bearer`` if the gate's own store file honours it now, else None."""
     rec = verify_device_bearer_file(Path(cell_dir) / DEVICE_BEARERS_REL, bearer)
     return rec.device_id if rec is not None else None
+
+
+@dataclass(frozen=True)
+class BearerDevice:
+    """A device the gate's bearer file honours now."""
+
+    device_id: str
+    provisional: bool
+
+
+class BearerFile:
+    """The gate's bearer file (``<cell>/.robot-gate/device_bearers.json`` or ``--bearers-file``),
+    read again whenever its (inode, size, mtime_ns) changes. The identity is checked on every
+    call, so a revoke the gate writes counts from the link's next request. The link keeps no
+    bearer data of its own: the file holds token hashes only, compared in constant time by the
+    gate's own ``DeviceBearerStore``.
+
+    A device is provisional when its record says so (``"provisional": true``, written by the gate
+    for a phone whose match code has not been typed at the robot yet). Records without the member
+    (older gates) are not provisional. A missing, unreadable or corrupt file honours nothing.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self._lock = threading.Lock()
+        self._sig: tuple[int, int, int, int] | None = None
+        self._store: DeviceBearerStore | None = None
+        self._provisional: dict[str, bool] = {}
+        self.loads = 0
+
+    def _stat(self) -> tuple[int, int, int, int] | None:
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+    def _reload(self) -> None:
+        for _ in range(3):
+            before = self._stat()
+            if before is None:
+                self._sig, self._store, self._provisional = None, None, {}
+                return
+            store = DeviceBearerStore(self.path)
+            try:
+                doc = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                doc = None
+            if self._stat() != before:
+                continue  # replaced while it was read: read again
+            flags: dict[str, bool] = {}
+            for raw in (doc.get("devices") or []) if isinstance(doc, dict) else []:
+                if isinstance(raw, dict) and isinstance(raw.get("device_id"), str):
+                    flags[raw["device_id"]] = raw.get("provisional") is True
+            self._sig, self._store, self._provisional = before, store, flags
+            self.loads += 1
+            return
+        self._sig, self._store, self._provisional = None, None, {}
+
+    def device(self, bearer: str) -> BearerDevice | None:
+        with self._lock:
+            sig = self._stat()
+            if sig is None:
+                self._sig, self._store, self._provisional = None, None, {}
+                return None
+            if sig != self._sig or self._store is None:
+                self._reload()
+            store = self._store
+            if store is None:
+                return None
+            rec = store.verify(bearer)
+            if rec is None:
+                return None
+            flag = getattr(rec, "provisional", None)
+            provisional = bool(flag) if isinstance(flag, bool) else self._provisional.get(rec.device_id, False)
+            return BearerDevice(rec.device_id, provisional)
 
 
 # --- The gate's listener -------------------------------------------------------------
@@ -679,6 +889,25 @@ def gate_listener_state(port: int, expected_uid: int) -> str:
     return "ok" if all(u == expected_uid for u in uids) else "other"
 
 
+def resolve_bind_address(bind: str, lan_ip: str | None, lan_problem: str | None = None) -> str:
+    """The address the link listens on: the LAN address of the default route for ``"lan"``, or
+    the address ``--bind`` names. Never every interface (0.0.0.0 or ::). Raises LinkSetupError."""
+    if bind != "lan":
+        host = (bind or "").strip()
+        try:
+            parsed = ipaddress.ip_address(host)
+        except ValueError:
+            raise LinkSetupError(f"--bind takes an IP address of this computer, not {host!r}") from None
+        if parsed.is_unspecified:
+            raise LinkSetupError("the phone link never listens on every interface (0.0.0.0 or ::), which includes "
+                                 "VPNs and tailnets; pass --bind with this computer's address on the robot's network")
+        return str(parsed)
+    if not lan_ip:
+        why = lan_problem or "could not find this computer's LAN address"
+        raise LinkSetupError(f"{why}; pass --bind with this computer's address on the robot's network")
+    return lan_ip
+
+
 # --- Limits -------------------------------------------------------------------------
 
 
@@ -706,6 +935,10 @@ class RateLimiter:
 @dataclass
 class Config:
     cell_dir: Path = Path(".")
+    #: The link's own folder (certificate, listen.json, pairing window). None: <cell>/.robot-gate/phone.
+    state_dir: Path | None = None
+    #: The gate's bearer file. None: <cell>/.robot-gate/device_bearers.json.
+    bearers_file: Path | None = None
     bind: str = DEFAULT_BIND
     port: int = DEFAULT_PORT
     upstream_port: int = DEFAULT_UPSTREAM_PORT
@@ -741,6 +974,10 @@ class Config:
     rate_burst: int = 40
     route_rate_per_s: float = 1.0  # per device, on COSTLY_ROUTES
     route_rate_burst: int = 2
+    ready_rate_per_s: float = 2.0  # GET /v1/ready: at most 2 per second per device
+    ready_rate_burst: int = 2
+    pair_wrong_per_window: int = PAIR_WRONG_PER_WINDOW
+    pair_wrong_per_address_per_s: float = PAIR_WRONG_PER_ADDRESS_PER_S
     device_cache_s: float = 1.0  # the gate's device list (GET /v1/pair/devices); never more than 1 s
     log_lines_per_s: float = 5.0  # per address, for refusals; stops are never dropped
     log_burst: int = 20
@@ -794,12 +1031,32 @@ EVICTABLE = frozenset({"pre", "body", "drain"})
 
 
 
-def write_pairing_window(pdir: Path, *, pairing_id: str, expires_at_ms: int) -> Path:
-    """Open the link's pairing window for one gate pairing session (no secret in it: id and
-    expiry only). Written at the robot by the pairing command after the gate began the session."""
+def pairing_code_sha256(one_time_code: str) -> str:
+    """SHA-256 (lowercase hex) of a pairing one-time code, as the gate hashes it: the code is
+    upper-cased first (SPEC-PAIRING 3.1)."""
+    return hashlib.sha256(str(one_time_code).upper().encode("ascii")).hexdigest()
+
+
+def write_pairing_window(pdir: Path, *, pairing_id: str, expires_at_ms: int, code_sha256: str | None = None,
+                         one_time_code: str | None = None) -> Path:
+    """Open the link's pairing window for one gate pairing session: the pairing id, the expiry
+    and ``code_sha256``, the SHA-256 of the session's one-time code (give the hash, or the code
+    and it is hashed here; the code itself is never written). The code is 80 random bits, so its
+    hash is not a secret. Written at the robot by ``robot-gate phone pair`` after the gate began
+    the session; the link answers a wrong code itself and forwards the right one once."""
+    if code_sha256 is None:
+        if one_time_code is None:
+            raise ValueError("a pairing window needs code_sha256 (or the one-time code to hash)")
+        code_sha256 = pairing_code_sha256(one_time_code)
+    code_sha256 = str(code_sha256)
+    if not _SHA256_HEX.fullmatch(code_sha256):
+        raise ValueError("code_sha256 must be 64 lowercase hex characters")
+    if not _DEVICE_ID.fullmatch(str(pairing_id)):
+        raise ValueError("not a pairing id")
     d = Path(pdir)
     _ensure_private_dir(d)
-    payload = {"schema": PAIR_WINDOW_SCHEMA, "pairing_id": str(pairing_id), "expires_at_ms": int(expires_at_ms)}
+    payload = {"schema": PAIR_WINDOW_SCHEMA, "pairing_id": str(pairing_id), "expires_at_ms": int(expires_at_ms),
+               "code_sha256": code_sha256}
     tmp = d / f".{PAIR_WINDOW_NAME}.tmp-{os.getpid()}-{threading.get_ident()}"
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
@@ -812,9 +1069,37 @@ def write_pairing_window(pdir: Path, *, pairing_id: str, expires_at_ms: int) -> 
     return d / PAIR_WINDOW_NAME
 
 
-def close_pairing_window(pdir: Path) -> None:
+def close_pairing_window(pdir: Path, *, pairing_id: str | None = None) -> None:
+    """Close the pairing window (only the one for ``pairing_id`` when it is given)."""
+    path = Path(pdir) / PAIR_WINDOW_NAME
+    if pairing_id is not None:
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(doc, dict) or doc.get("pairing_id") != pairing_id:
+            return
     with contextlib.suppress(FileNotFoundError):
-        (Path(pdir) / PAIR_WINDOW_NAME).unlink()
+        path.unlink()
+
+
+def read_pairing_window(pdir: Path) -> dict[str, Any] | None:
+    """The open pairing window (pairing_id, expires_at_ms, code_sha256), or None when there is
+    none, it has expired, or the file is not one the pairing command writes."""
+    try:
+        doc = json.loads((Path(pdir) / PAIR_WINDOW_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict) or doc.get("schema") != PAIR_WINDOW_SCHEMA:
+        return None
+    wid, exp, code = doc.get("pairing_id"), doc.get("expires_at_ms"), doc.get("code_sha256")
+    if not (isinstance(wid, str) and _DEVICE_ID.fullmatch(wid) and isinstance(exp, int) and not isinstance(exp, bool)
+            and isinstance(code, str) and _SHA256_HEX.fullmatch(code)):
+        return None
+    now_ms = time.time() * 1000
+    if not (now_ms < exp <= now_ms + PAIR_WINDOW_MAX_S * 1000):
+        return None
+    return {"pairing_id": wid, "expires_at_ms": exp, "code_sha256": code}
 
 
 def read_listen_info(pdir: Path) -> dict[str, Any] | None:
@@ -835,10 +1120,17 @@ class PhoneLink:
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
         self.cell_dir = Path(cfg.cell_dir)
-        self.phone_dir = phone_dir(self.cell_dir)
-        self.bearer_store = self.cell_dir / DEVICE_BEARERS_REL
+        self.phone_dir = Path(cfg.state_dir) if cfg.state_dir is not None else phone_dir(self.cell_dir)
+        self.bearer_store = Path(cfg.bearers_file) if cfg.bearers_file is not None else self.cell_dir / DEVICE_BEARERS_REL
+        self.bearers = BearerFile(self.bearer_store)
         self.gate_uid = os.getuid() if cfg.gate_uid is None else int(cfg.gate_uid)
-        self.lan_ip = cfg.lan_ip or (detect_lan_address() if cfg.detect_lan else None)
+        self.lan_problem: str | None = None
+        if cfg.lan_ip:
+            self.lan_ip: str | None = cfg.lan_ip
+        elif cfg.detect_lan:
+            self.lan_ip, self.lan_problem = find_lan_address()
+        else:
+            self.lan_ip = None
         names = [mdns_name(), *(n for n in (cfg.advertise, cfg.host_name, cfg.ip, self.lan_ip) if n),
                  *cfg.extra_names]
         self.cert, self.key, self.pin, self.cert_created = ensure_link_cert(self.phone_dir, names=names)
@@ -848,6 +1140,8 @@ class PhoneLink:
         self.address: str | None = None
         self.rate = RateLimiter(cfg.rate_per_s, cfg.rate_burst)
         self.route_rate = RateLimiter(cfg.route_rate_per_s, cfg.route_rate_burst)
+        self.ready_rate = RateLimiter(cfg.ready_rate_per_s, cfg.ready_rate_burst)
+        self.pair_wrong_rate = RateLimiter(cfg.pair_wrong_per_address_per_s, 1)
         self._inflight = threading.BoundedSemaphore(cfg.max_inflight)
         self._safety = threading.BoundedSemaphore(cfg.safety_slots)
         self._pair_slot = threading.BoundedSemaphore(1)
@@ -869,7 +1163,7 @@ class PhoneLink:
         self._listener_state = "unknown"
         self._listener_at = float("-inf")
         self._pair_lock = threading.Lock()
-        self._pair_attempts: dict[str, int] = {}
+        self._pair_wrong: dict[str, int] = {}  # wrong codes answered per window
         self._pair_done: set[str] = set()
         self._log_lock = threading.Lock()
         self._stops_log_lock = threading.Lock()
@@ -885,11 +1179,7 @@ class PhoneLink:
     # -- lifecycle --
 
     def _resolve_bind(self) -> str:
-        if self.cfg.bind != "lan":
-            return self.cfg.bind
-        if not self.lan_ip:
-            raise RuntimeError("could not find the LAN address (no default route); pass --bind ADDRESS")
-        return self.lan_ip
+        return resolve_bind_address(self.cfg.bind, self.lan_ip, self.lan_problem)
 
     def bind(self) -> int:
         host = self._resolve_bind()
@@ -1491,10 +1781,13 @@ class PhoneLink:
     # -- everything else on the allowlist --
 
     def _device_for(self, bearer: str) -> str | None:
-        """The device id if the gate's own bearer store file honours ``bearer`` now. The file is read
-        on every call (it is small), so a revoke written by the gate counts at once."""
+        """The device id if the gate's own bearer file honours ``bearer`` now (see BearerFile)."""
+        dev = self._bearer_device(bearer)
+        return dev.device_id if dev is not None else None
+
+    def _bearer_device(self, bearer: str) -> BearerDevice | None:
         try:
-            return device_for_bearer(self.cell_dir, bearer)
+            return self.bearers.device(bearer)
         except OSError:
             return None
 
@@ -1519,16 +1812,22 @@ class PhoneLink:
                 self._gate_devices_at = now
             return self._gate_devices.get(device_id, False)
 
-    def _check_bearer(self, headers: list[tuple[str, str]]) -> tuple[str, str]:
+    def _check_bearer(self, headers: list[tuple[str, str]], route: tuple[str, str]) -> tuple[str, str]:
         raw = self._header(headers, "authorization")
         m = _DEVICE_BEARER.fullmatch(raw) if raw is not None else None
         if m is None:
             raise _Reply(401, deny("LINK_DEVICE_BEARER_REQUIRED", "pair this phone at the robot first"), "no-bearer")
         bearer = m.group(1)
-        device_id = self._device_for(bearer)
-        if device_id is None:
+        dev = self._bearer_device(bearer)
+        if dev is None:
             raise _Reply(401, deny("LINK_DEVICE_BEARER_UNKNOWN", "the gate does not honour this device bearer; "
                                    "pair this phone again at the robot"), "unknown-bearer")
+        device_id = dev.device_id
+        if dev.provisional and route != READY:
+            # Paired, but the match code has not been typed at the robot yet. Stops need no bearer.
+            raise _Reply(403, deny("LINK_DEVICE_PROVISIONAL", "this phone is paired but not confirmed yet; type "
+                                   "the match code at the robot first. Until then it can read GET /v1/ready "
+                                   "and send HOLD"), f"device={device_id} provisional")
         self._require_gate_listener()  # never send a bearer to anything but robot-gate
         try:
             live = self._gate_device_live(device_id)
@@ -1700,36 +1999,51 @@ class PhoneLink:
 
     # -- pairing window --
 
-    def _open_window(self) -> str | None:
-        """The pairing id of the open window, or None. Opened at the robot by the pairing command
-        (write_pairing_window) after the gate began a pairing session; at most
-        PAIR_ATTEMPTS_PER_WINDOW attempts each."""
-        try:
-            doc = json.loads((self.phone_dir / PAIR_WINDOW_NAME).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        if not isinstance(doc, dict) or doc.get("schema") != PAIR_WINDOW_SCHEMA:
-            return None
-        wid, exp = doc.get("pairing_id"), doc.get("expires_at_ms")
-        if not (isinstance(wid, str) and _DEVICE_ID.fullmatch(wid) and isinstance(exp, int) and not isinstance(exp, bool)):
-            return None
-        now_ms = time.time() * 1000
-        if not (now_ms < exp <= now_ms + PAIR_WINDOW_MAX_S * 1000):
+    def _open_window(self) -> dict[str, Any] | None:
+        """The open pairing window, or None. Opened at the robot by the pairing command
+        (write_pairing_window) after the gate began a pairing session; closed after the right
+        code has been forwarded once."""
+        window = read_pairing_window(self.phone_dir)
+        if window is None:
             return None
         with self._pair_lock:
-            if wid in self._pair_done or self._pair_attempts.get(wid, 0) >= PAIR_ATTEMPTS_PER_WINDOW:
+            if window["pairing_id"] in self._pair_done:
                 return None
-        return wid
+        return window
 
-    def _take_pair_attempt(self, wid: str) -> bool:
+    def _check_pair_code(self, window: dict[str, Any], code: Any, ip: str) -> None:
+        """Answer a wrong one-time code here; never forward it and never count it against the
+        window. Raises _Reply unless ``code`` is the window's code."""
+        wid = window["pairing_id"]
+        got = pairing_code_sha256(code) if isinstance(code, str) else ""
+        if hmac.compare_digest(got, window["code_sha256"]):
+            return
+        limited = _Reply(429, deny("LINK_PAIR_RATE_LIMITED", "too many wrong pairing codes; wait a moment. "
+                                   "Stops are never limited"), "pair-wrong-rate")
         with self._pair_lock:
-            n = self._pair_attempts.get(wid, 0)
-            if wid in self._pair_done or n >= PAIR_ATTEMPTS_PER_WINDOW:
+            if self._pair_wrong.get(wid, 0) >= self.cfg.pair_wrong_per_window:
+                raise limited
+        if not self.pair_wrong_rate.allow(f"{ip} {wid}"):
+            raise limited
+        with self._pair_lock:
+            if len(self._pair_wrong) > 1024:
+                self._pair_wrong.clear()
+            self._pair_wrong[wid] = self._pair_wrong.get(wid, 0) + 1
+        raise _Reply(401, deny("PAIRING_CODE_INVALID", "unknown pairing code"), "pair-wrong-code")
+
+    def _take_window(self, window: dict[str, Any]) -> bool:
+        """Close the window before its right code goes to the gate: forwarded once, whatever the
+        gate answers. False when another request already took it."""
+        wid = window["pairing_id"]
+        with self._pair_lock:
+            if wid in self._pair_done:
                 return False
-            if len(self._pair_attempts) > 1024:
-                self._pair_attempts.clear()
-            self._pair_attempts[wid] = n + 1
-            return True
+            if len(self._pair_done) > 1024:
+                self._pair_done.clear()
+            self._pair_done.add(wid)
+            self._pair_wrong.pop(wid, None)
+        close_pairing_window(self.phone_dir, pairing_id=wid)
+        return True
 
     @contextlib.contextmanager
     def _slots(self, route: tuple[str, str], ip: str):
@@ -1798,17 +2112,19 @@ class PhoneLink:
         device_id = None
         window = None
         if route in BEARER_ROUTES:
-            bearer, device_id = self._check_bearer(h)
+            bearer, device_id = self._check_bearer(h, route)
             fwd.append(("Authorization", f"Bearer {bearer}"))
             if route in COSTLY_ROUTES and not self.route_rate.allow(f"{device_id} {req.target}"):
                 raise _Reply(429, deny("LINK_ROUTE_RATE_LIMITED", "this route is limited per device; "
                                        "stops are never limited"), f"device={device_id} route-rate")
+            if route == READY and not self.ready_rate.allow(device_id):
+                raise _Reply(429, deny("LINK_ROUTE_RATE_LIMITED", "GET /v1/ready is limited to 2 per second per "
+                                       "phone; stops are never limited"), f"device={device_id} ready-rate")
         if route == PAIR_COMPLETE:
             window = self._open_window()
             if window is None:
-                raise _Reply(403, deny("LINK_NO_PAIRING_WINDOW", "no pairing is open at the robot; run the "
-                                       "pairing command at the robot and scan the new code"), "no-pairing-window")
-            self._require_gate_listener()
+                raise _Reply(403, deny("LINK_NO_PAIRING_WINDOW", "no pairing is open at the robot; run "
+                                       "robot-gate phone pair at the robot and scan the new code"), "no-pairing-window")
 
         body = None
         if req.method == "POST":
@@ -1826,14 +2142,17 @@ class PhoneLink:
                 obj = self._parse_json_object(got) if n else {}
                 obj, changed = self._check_body(req.target, obj, device_id)
                 body = json.dumps(obj, separators=(",", ":")).encode("utf-8") if (changed or not n) else got
+                if window is not None:
+                    self._check_pair_code(window, obj.get("one_time_code"), ip)
+                    self._require_gate_listener()
             fwd.append(("Content-Type", "application/json"))
         elif req.leftover:
             raise _Reply(400, deny("LINK_BAD_REQUEST", "a GET carries no body"), "get-body")
         fwd.extend(self._passthrough_headers(h))
         with self._slots(route, ip):
-            if window is not None and not self._take_pair_attempt(window):
-                raise _Reply(403, deny("LINK_NO_PAIRING_WINDOW", "this pairing has been used up; run the "
-                                       "pairing command at the robot again"), "pairing-window-used")
+            if window is not None and not self._take_window(window):
+                raise _Reply(403, deny("LINK_NO_PAIRING_WINDOW", "this pairing code has been used; run "
+                                       "robot-gate phone pair at the robot again"), "pairing-window-used")
             timeout = self.cfg.upstream_timeout
             if route == CHECK:
                 timeout = self.cfg.check_timeout
@@ -1846,13 +2165,12 @@ class PhoneLink:
                 raise _Reply(502, deny("LINK_GATE_UNREACHABLE", "the gate did not answer"), "upstream") from None
 
         note = f"device={device_id}" if device_id else ""
-        if route == PAIR_COMPLETE and status == 200:
-            # The gate stored the new bearer (as a hash) in its own file; the link records nothing.
-            with self._pair_lock:
-                self._pair_done.add(window)  # the code is single use; so is the window
+        if route == PAIR_COMPLETE:
+            # The window closed before the code went to the gate. The gate stored any new bearer
+            # (as a hash) in its own file; the link records nothing.
             with self._gate_devices_lock:
                 self._gate_devices_at = float("-inf")
-            note = "paired"
+            note = "paired" if status == 200 else "pair-forwarded"
         self._send(conn, status, data, ctype)
         return status, note
 
@@ -1862,8 +2180,9 @@ class PhoneLink:
         return self._open_window() is not None
 
     def hello(self) -> dict[str, Any]:
-        """GET /v1/phone/hello: no bearer; nothing in it but these three members."""
-        return {"schema": HELLO_SCHEMA, "version": __version__, "pairing_open": self.pairing_open()}
+        """GET /v1/phone/hello: no bearer; exactly these two members (no version: it would tell
+        anyone on the network which release runs here)."""
+        return {"schema": HELLO_SCHEMA, "pairing_open": self.pairing_open()}
 
     def _take_check_turn(self, device_id: str | None) -> None:
         """At most one live check per device in check_interval_s (called holding the check slot)."""
@@ -1959,7 +2278,7 @@ def run_link(cfg: Config, *, out: TextIO | None = None) -> int:
     try:
         link = PhoneLink(cfg)
         port = link.bind()
-    except (RuntimeError, OSError, ValueError) as exc:
+    except (LinkSetupError, RuntimeError, OSError, ValueError) as exc:
         out.write(f"robot-gate phone link: cannot listen: {exc}\n")
         return 2
     if link.cert_created:
@@ -1967,8 +2286,6 @@ def run_link(cfg: Config, *, out: TextIO | None = None) -> int:
     shown = f"[{link.bound_host}]" if ":" in (link.bound_host or "") else link.bound_host
     out.write(f"robot-gate phone link on https://{shown}:{port} -> http://{UPSTREAM_HOST}:{cfg.upstream_port}\n")
     out.write(f"phones are given: https://{link.address}:{port}\n")
-    if link.bound_host in ("0.0.0.0", "::"):
-        out.write("warning: listening on every interface (VPNs included)\n")
     out.write(f"certificate SHA-256 (the phone's tls_sha256): {link.pin}\n")
     out.write("Software HOLD (0 PL/SIL). Use the red E-stop for emergencies.\n")
     out.flush()

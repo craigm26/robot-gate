@@ -67,6 +67,53 @@ Older Ed25519-only records still verify and are reported as "classical signature
 
 ---
 
+## Quick start: a robot and a phone
+
+```bash
+uv tool install "robot-gate[robot]"
+robot-gate init --dir ~/cell
+robot-gate install-systemd --user-unit --dir ~/cell --now     # starts the gate as a service
+robot-gate phone pair        # scan the QR, type the 6 digits the phone shows
+robot-gate go-live           # checklist; does what it can, says what is left
+```
+
+- `robot-gate init` makes a cell: `ROBOT.md` signed with a new key (ML-DSA-65 + Ed25519), `gate.yaml` and a placeholder baseline. The cell starts in L0 with motors locked. `--no-sign` makes an unsigned cell for trying things out; it cannot pair a phone.
+- `robot-gate install-systemd --user-unit --dir ~/cell --now` writes `~/.config/systemd/user/robot-gate.service` (the absolute path of the installed `robot-gate`, no `User=`, no pre-start check), reloads your user manager, then enables and starts it. The gate listens on `127.0.0.1:8785` only. If linger is off it says so: the gate then stops when you log out. Without `--now` it writes the unit and prints the line that starts it. `--user NAME` still prints a system unit for `/etc/systemd/system`.
+
+### Pairing a phone (`robot-gate phone pair`)
+
+A step for a person at the robot. It refuses without a terminal or inside an AI agent session. It turns the phone link on if it is off and says so. It draws a pairing QR: it works once, for 2 minutes. Scan it with the iPhone Camera, tap "Open in HearAura", tap "Pair with this robot" and confirm with Face ID. The phone then shows a 6-digit match code. Type it at the robot. When it matches, the gate pins that phone's key in `ROBOT.md` as an approver, and the cell stays at L0, disarmed. If it does not match three times, nothing is enrolled and the device is removed again. Pairing lets the device in and approves nothing: every real move still needs the signed card on the phone (hold, Face ID, one signed approval the gate checks).
+
+### Go live (`robot-gate go-live`)
+
+The checklist before a real move, the same one the phone shows. With a terminal it does what a command can do, in order, and stops at the first thing only a person can do: it turns the phone link on, asks you to put the arm in its rest pose to record the baseline, and runs the live check (the gate reads its own hardware and signs a receipt, good for 60 minutes). It never arms, never promotes and never records the E-stop statement: those are signed acts on the phone. Without a terminal, or with `--check` or `--json`, it only reads, so an agent can tell a person the next step.
+
+### Phone link
+
+The phone link is robot-gate's own HTTPS listener for paired phones on this network. It runs as its own process and service (`robot-gate-phone.service`), separate from the gate.
+
+```bash
+robot-gate phone on        # Turn the phone link on: make its certificate, start its service, print the address phones use
+robot-gate phone off       # Turn the phone link off. Phones can no longer reach this robot, including their HOLD button
+robot-gate phone status    # Show whether the phone link is on, its address, the paired phones and the approvers (public facts only)
+robot-gate phone remove ID # Revoke a phone's access. It can still send HOLD. Its approver key stays in ROBOT.md (a person at the robot only)
+robot-gate phone serve     # Run the phone link in the foreground (what its service runs)
+```
+
+What it guarantees:
+
+- It talks only to the gate on `http://127.0.0.1:<port>` (`--gate-port`, default 8785). No option or environment variable points it anywhere else. It refuses a gate served with TLS. Before it sends a bearer or the clear token it checks that the process on that port belongs to the same user.
+- It listens on the LAN address of the default route, port 8795. It never listens on `0.0.0.0` and never on a VPN or tailnet interface. `--bind ADDRESS` picks another address.
+- It answers an exact list of routes and refuses everything else with 404, before the gate sees it. Bodies are checked against an allowlist per route.
+- A software HOLD (`POST /v1/hold`, `POST /v1/estop`) needs no bearer and is never rate limited. Software HOLD (0 PL/SIL). Use the red E-stop for emergencies.
+- Every other route needs a paired phone's bearer. The link checks it against the gate's bearer file on every request, so a removed phone is refused from its next request. A phone whose pairing is not finished can only read `GET /v1/ready`.
+- Pairing goes through the link only while `robot-gate phone pair` has a window open. A wrong code is answered by the link itself and never reaches the gate; the right code is forwarded once and the window closes.
+- Its certificate is kept in `<cell>/.robot-gate/phone/` and reused. `phone on --new-certificate` replaces it, and then every phone must pair again.
+- `phone off` refuses while the robot is armed or in full auto: "The robot is armed. Disarm it or press HOLD first."
+- `phone on` refuses while a secret folder or file of the cell is open to group or others. At a terminal it offers to close it; otherwise it prints the exact `chmod` line.
+
+`phone on`, `phone off` and `phone status` never start, stop or restart the gate. To run the link as a separate, walled-off user, see [docs/GATE_HOST_HARDENING.md](../docs/GATE_HOST_HARDENING.md#the-phone-link).
+
 ## Quickstart (`uv` / `uvx` First)
 
 ```bash
@@ -194,7 +241,10 @@ WORKSPACE_DIR=./my-cell bash robot-gate/ci/cloudflare-build.sh
 # Install local git pre-commit hook (runs `robot-gate check --sim-only`)
 robot-gate install-hook --dir ./my-cell
 
-# Generate a clean parameterized systemd unit file (zero hardcoded user paths)
+# Run the gate as your own systemd user unit and start it now
+robot-gate install-systemd --user-unit --dir ./my-cell --now
+
+# Or generate a system unit file for another service user (zero hardcoded user paths)
 robot-gate install-systemd --dir /opt/graft-cell --port 8785 --user robot --out /tmp/robot-gate.service
 
 # Start the offline on-robot Graft Cell Console UI (boots safely in L0_OBSERVE)

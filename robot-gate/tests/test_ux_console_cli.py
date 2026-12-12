@@ -243,13 +243,14 @@ def test_cli_demo_ros2_human_workspace_map_footer_and_clean_json(
 def test_cli_init_compliance_vault_footers_and_help_flags(
     tmp_path: Path, capsys, monkeypatch
 ) -> None:
-    # 1. `init` unsigned emits `--sign` tip + 3-step footer
+    # 1. `init --no-sign` says what an unsigned cell cannot do; the last line is the one next step
     ws_unsigned = tmp_path / "cell_unsigned"
-    assert main(["init", "--dir", str(ws_unsigned), "--preset", "ur5e"]) == 0
+    assert main(["init", "--dir", str(ws_unsigned), "--preset", "ur5e", "--no-sign"]) == 0
     init_out = capsys.readouterr().out
-    assert "--sign" in init_out
-    assert "Next steps:" in init_out
-    assert "https://graftrobotics.ai/vault/?demo=1" in init_out
+    assert "--no-sign" in init_out and "(unsigned)" in init_out
+    assert init_out.rstrip().splitlines()[-1] == (
+        f"Next: robot-gate install-systemd --user-unit --dir {ws_unsigned.resolve()} --now"
+    )
 
     # 2. `compliance-pack` human output emits footer; `--json` stays pure JSON
     ws_signed = tmp_path / "cell_signed"
