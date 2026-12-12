@@ -97,13 +97,22 @@ class CheckBusy(RuntimeError):
     """Another check of this cell is running (``run_gate_check(..., wait_for_other_check=False)``)."""
 
 
+class CheckLockUnavailable(OSError):
+    """The check lock file cannot be opened or locked (for example it belongs to another user,
+    or is not a file). No check runs. The message is fixed words, without paths."""
+
+
+CODE_CHECK_LOCK_UNAVAILABLE = "CHECK_LOCK_UNAVAILABLE"
+
+
 @contextlib.contextmanager
 def check_single_flight(root: Path, *, wait: bool = True) -> Iterator[None]:
     """Hold this cell's check lock for the block: one check at a time, across processes.
 
     With ``wait=False`` a second caller raises :class:`CheckBusy` at once instead of
     queueing. The lock is an ``flock`` on ``.robot-gate/check.lock``; a software HOLD never
-    takes it.
+    takes it. A lock file that cannot be opened or locked raises
+    :class:`CheckLockUnavailable`.
     """
     from .secret_modes import make_private_dir
 
@@ -116,13 +125,19 @@ def check_single_flight(root: Path, *, wait: bool = True) -> Iterator[None]:
             _CHECK_THREAD_LOCK.release()
         return
     lock_path = Path(root) / CHECK_LOCK_REL
-    make_private_dir(lock_path.parent)
-    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    unavailable = "the check lock file cannot be opened by this user"
+    try:
+        make_private_dir(lock_path.parent)
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as exc:
+        raise CheckLockUnavailable(unavailable) from exc
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         except BlockingIOError as exc:
             raise CheckBusy("another check of this cell is running") from exc
+        except OSError as exc:
+            raise CheckLockUnavailable("the check lock file cannot be locked") from exc
         try:
             yield
         finally:

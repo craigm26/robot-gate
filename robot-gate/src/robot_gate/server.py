@@ -118,7 +118,9 @@ from .gate import resolve_key_file as _rkf
 from .gate import (
     CODE_GATE_ALREADY_SERVING,
     SERVE_LOCK_REL,
+    CODE_CHECK_LOCK_UNAVAILABLE,
     CheckBusy,
+    CheckLockUnavailable,
     GateAlreadyServing,
     GateConfig,
     GateReceipt,
@@ -348,6 +350,11 @@ CODE_DRY_RUN_STATE_CHANGED = "DRY_RUN_STATE_CHANGED"
 CODE_MANIFEST_SIGNATURE_INVALID = "MANIFEST_SIGNATURE_INVALID"
 #: A live snapshot where a servo did not answer or reports a fault: no baseline is recorded.
 CODE_SNAPSHOT_INCOMPLETE = "SNAPSHOT_INCOMPLETE"
+CHECK_LOCK_UNAVAILABLE_REASON = (
+    "the robot cannot open the lock file that keeps live checks one at a time, so nothing was "
+    "checked or recorded. At the robot, make the cell folder's files belong to the user that "
+    "runs the gate."
+)
 #: The gate cannot read its approvers or its spent approvals: no approval could be accepted.
 CODE_APPROVALS_UNAVAILABLE = "APPROVALS_UNAVAILABLE"
 
@@ -3596,6 +3603,8 @@ class RobotGateRuntime:
                 )
             except CheckBusy:
                 return not_now("another check of this cell is running (robot-gate check on this computer)")
+            except CheckLockUnavailable:
+                return 503, deny_body(CODE_CHECK_LOCK_UNAVAILABLE, CHECK_LOCK_UNAVAILABLE_REASON)
             return 200, receipt.to_dict()
         finally:
             self._check_lock.release()
@@ -3623,6 +3632,8 @@ class RobotGateRuntime:
                 return 409, deny_body(
                     CODE_CHECK_NOT_NOW, "a check of this cell is running; record the baseline after it"
                 )
+            except CheckLockUnavailable:
+                return 503, deny_body(CODE_CHECK_LOCK_UNAVAILABLE, CHECK_LOCK_UNAVAILABLE_REASON)
         finally:
             self._check_lock.release()
 
