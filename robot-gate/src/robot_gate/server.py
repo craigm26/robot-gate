@@ -75,6 +75,7 @@ from .pairing import (
     PairingError,
     PairingManager,
     add_approver_to_manifest_text,
+    approver_fingerprint,
     cell_pin_text,
     decode_enrollment,
     entry_from_enrollment,
@@ -113,8 +114,11 @@ from .hitl import (
 )
 from .gate import resolve_key_file as _rkf
 from .gate import (
+    CheckBusy,
     GateConfig,
     GateReceipt,
+    atomic_write_text,
+    check_single_flight,
     run_gate_check,
     verify_receipt_signature,
 )
@@ -305,6 +309,95 @@ def _sts3215_checksum(payload: list[int]) -> int:
 
 
 PORT_NOT_CONFIGURED = "PORT_NOT_CONFIGURED"
+
+# Refusal codes for promotion and arming (SPEC-PAIRING v2 section 4). Request-promotion
+# answers them before any approval card is drawn; promote and arm carry them at approval.
+CODE_SOFTWARE_HOLD_LATCHED = "SOFTWARE_HOLD_LATCHED"
+CODE_LIVE_CHECK_INVALID = "LIVE_CHECK_INVALID"
+CODE_EVIDENCE_INCOMPLETE = "EVIDENCE_INCOMPLETE"
+CODE_WATCHDOG_BLOCKED = "WATCHDOG_BLOCKED"
+#: The live check (or the baseline capture) cannot run now: armed, full auto, the autonomy
+#: runner on, a move in flight, or another check running.
+CODE_CHECK_NOT_NOW = "CHECK_NOT_NOW"
+#: The state an evidence dry run named (``expect_tier``, ``expect_no_card``) changed before
+#: its card was drawn: nothing was recorded and no card was drawn.
+CODE_DRY_RUN_STATE_CHANGED = "DRY_RUN_STATE_CHANGED"
+
+#: How long /v1/ready (and the request-time refusals) reuse a signature or receipt result
+#: whose files have not changed.
+READY_CACHE_MAX_AGE_S = 2.0
+READY_SCHEMA = "robot-gate.ready/0.1"
+#: The checklist steps, in their fixed order, and where a person does each.
+READY_STEPS: tuple[tuple[str, str], ...] = (
+    ("pair", "robot"),
+    ("enroll", "robot"),
+    ("estop_declare", "robot"),
+    ("baseline", "robot"),
+    ("live_check", "either"),
+    ("estop_statement", "phone"),
+    ("evidence", "robot"),
+    ("arm", "phone"),
+)
+#: hardware_profile.json ``source`` written by ``robot-gate init`` (StaticBaselineProvider).
+SYNTHETIC_BASELINE_SOURCE = "offline_synthetic_baseline"
+
+
+def baseline_state(profile_path: Path) -> dict[str, Any]:
+    """Whether hardware_profile.json is a recorded baseline, from the file itself.
+
+    ``{"recorded": bool, "source": word}`` with word ``live`` (a baseline read from hardware),
+    ``synthetic`` (the all-zero placeholder ``robot-gate init`` writes, source
+    ``offline_synthetic_baseline``), ``missing`` or ``unreadable``."""
+    try:
+        doc = json.loads(Path(profile_path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"recorded": False, "source": "missing"}
+    except (OSError, ValueError):
+        return {"recorded": False, "source": "unreadable"}
+    if not isinstance(doc, dict) or not isinstance(doc.get("actuators"), list):
+        return {"recorded": False, "source": "unreadable"}
+    if str(doc.get("source") or "") == SYNTHETIC_BASELINE_SOURCE:
+        return {"recorded": False, "source": "synthetic"}
+    return {"recorded": True, "source": "live"}
+
+
+class _StatKeyedCache:
+    """Results reused for up to ``max_age_s`` while the files they depend on keep the same
+    (inode, size, mtime_ns). Thread-safe; never holds its lock while computing."""
+
+    def __init__(self, max_age_s: float = READY_CACHE_MAX_AGE_S) -> None:
+        self.max_age_s = float(max_age_s)
+        self._lock = threading.Lock()
+        self._entries: dict[str, tuple[Any, float, Any]] = {}
+        self.computed: dict[str, int] = {}
+
+    @staticmethod
+    def stat_key(paths: Any) -> tuple[Any, ...]:
+        out: list[Any] = []
+        for p in paths:
+            try:
+                st = os.stat(p)
+            except OSError:
+                out.append((str(p), None))
+                continue
+            out.append((str(p), st.st_ino, st.st_size, st.st_mtime_ns))
+        return tuple(out)
+
+    def get(self, name: str, key: Any, compute: Any) -> Any:
+        now = time.monotonic()
+        with self._lock:
+            hit = self._entries.get(name)
+        if hit is not None and hit[0] == key and now - hit[1] <= self.max_age_s:
+            return hit[2]
+        value = compute()
+        with self._lock:
+            self._entries[name] = (key, now, value)
+            self.computed[name] = self.computed.get(name, 0) + 1
+        return value
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
 
 
 class PortNotConfigured(ValueError):
@@ -1719,6 +1812,10 @@ class RobotGateRuntime:
         # Refusals that need no credentials (unknown device bearer, wrong pairing code, wrong
         # clear token, console call from another host) write coalesced rows, never one each.
         self.refusal_rows = RefusalRowLimiter(self.root / self.config.audit_path)
+        # One live check (or baseline capture) at a time in this gate. A HOLD never takes it.
+        self._check_lock = threading.Lock()
+        # Signature and receipt results for GET /v1/ready and the request-time refusals.
+        self._ready_cache = _StatKeyedCache()
         # Enrollments live in memory: a provisional bearer left from an earlier run can never be
         # confirmed, so it is revoked now.
         self.revoke_provisional_devices("gate_restarted")
@@ -2389,20 +2486,32 @@ class RobotGateRuntime:
         Refuses live arming fail-closed when Stage 2 `hardware_drift` status is `NOT_MEASURED`
         unless `allow_sim_only=True` is explicitly requested for L0_OBSERVE / dry-run inspection.
         """
+        ok, msg, receipt, _word = self.latch_detail(now_epoch=now_epoch, allow_sim_only=allow_sim_only)
+        return ok, msg, receipt
+
+    def latch_detail(
+        self,
+        *,
+        now_epoch: float | None = None,
+        allow_sim_only: bool = False,
+    ) -> tuple[bool, str, GateReceipt | None, str]:
+        """:meth:`validate_latch` plus one fixed status word for screens (never exception text
+        or paths): ``ok``, ``missing``, ``expired``, ``failed``, ``workspace_changed`` or
+        ``not_measured``. Takes no lock."""
         receipt_path = self.root / self.config.receipt_path
         if not receipt_path.exists():
-            return False, "no gate_receipt.json found; run `robot-gate check` before arming", None
+            return False, "no gate_receipt.json found; run `robot-gate check` before arming", None, "missing"
         try:
             receipt = GateReceipt.load(receipt_path)
         except Exception as exc:
-            return False, f"gate_receipt.json unreadable: {exc}", None
+            return False, f"gate_receipt.json unreadable: {exc}", None, "failed"
 
         pub_path = _rkf(self.root / self.config.public_key_path) if self.config.public_key_path else None
         if pub_path is not None and not self.config.require_signed_manifest and not pub_path.exists():
             pub_path = None
         sig_ok, sig_msg = verify_receipt_signature(receipt, pub_path)
         if not sig_ok:
-            return False, f"receipt signature verification failed: {sig_msg}", receipt
+            return False, f"receipt signature verification failed: {sig_msg}", receipt, "failed"
 
         hw_status = _hardware_drift_status(receipt)
         if not allow_sim_only:
@@ -2411,15 +2520,16 @@ class RobotGateRuntime:
                     False,
                     "Stage 2 hardware_drift is NOT_MEASURED — run 'robot-gate check --live' before arming live motion",
                     receipt,
+                    "not_measured",
                 )
             if not receipt.passed:
                 failed = [s.name for s in receipt.stages if _stage_status(s) != "PASS"]
-                return False, f"latest gate receipt FAILED stages: {', '.join(failed)}", receipt
+                return False, f"latest gate receipt FAILED stages: {', '.join(failed)}", receipt, "failed"
         else:
             sim_ok = bool(getattr(receipt, "sim_only_passed", receipt.passed))
             if not sim_ok:
                 failed = [s.name for s in receipt.stages if _stage_status(s) == "FAIL"]
-                return False, f"latest gate receipt FAILED stages: {', '.join(failed)}", receipt
+                return False, f"latest gate receipt FAILED stages: {', '.join(failed)}", receipt, "failed"
 
         now = time.time() if now_epoch is None else now_epoch
         age_s = now - receipt.epoch_s
@@ -2428,6 +2538,7 @@ class RobotGateRuntime:
                 False,
                 f"gate receipt expired ({int(age_s)}s old > TTL {self.config.receipt_ttl_s}s); re-run `robot-gate check`",
                 receipt,
+                "expired",
             )
 
         live_fp = self._live_fingerprint()
@@ -2436,40 +2547,59 @@ class RobotGateRuntime:
                 False,
                 f"workspace changed since last check (live={live_fp[:12]} != receipt={receipt.fingerprint[:12]}); re-run `robot-gate check`",
                 receipt,
+                "workspace_changed",
             )
 
         prov_ok, prov_msg = self._verify_manifest_and_envelope_provenance()
         if not prov_ok:
-            return False, prov_msg, receipt
+            return False, prov_msg, receipt, "workspace_changed"
 
         if allow_sim_only and hw_status == "NOT_MEASURED":
-            return True, "latch_sim_only_verified", receipt
-        return True, "latch_verified", receipt
+            return True, "latch_sim_only_verified", receipt, "not_measured"
+        return True, "latch_verified", receipt, "ok"
 
     def _arm_preconditions(self) -> tuple[bool, str, GateReceipt | None]:
         """Hold, watchdog and Hard Receipt Latch checks shared by arming paths (caller holds the lock)."""
+        ok, msg, receipt, _code = self._arm_preconditions_coded()
+        return ok, msg, receipt
+
+    def _arm_preconditions_coded(self) -> tuple[bool, str, GateReceipt | None, str | None]:
+        """:meth:`_arm_preconditions` plus the refusal code: ``SOFTWARE_HOLD_LATCHED``,
+        ``WATCHDOG_BLOCKED`` or ``LIVE_CHECK_INVALID`` (None when it passed)."""
         if self.estop_latched:
-            return False, f"cannot arm while software gateway hold is latched ({self.estop_reason or 'estop'})", None
+            return (
+                False,
+                f"cannot arm while software gateway hold is latched ({self.estop_reason or 'estop'})",
+                None,
+                CODE_SOFTWARE_HOLD_LATCHED,
+            )
         wd_blocked, wd_reason, _ = self._watchdog_blocks_motion()
         if wd_blocked:
             self.mode = "sim"
-            return False, f"cannot arm while graft-watchdog is tripped/unavailable ({wd_reason})", None
+            return False, f"cannot arm while graft-watchdog is tripped/unavailable ({wd_reason})", None, CODE_WATCHDOG_BLOCKED
         ok, msg, receipt = self.validate_latch()
         if not ok:
             self.mode = "sim"
-            return False, msg, receipt
-        return True, "ok", receipt
+            return False, msg, receipt, CODE_LIVE_CHECK_INVALID
+        return True, "ok", receipt, None
 
     def arm(self, authorization: Any = None) -> tuple[bool, str]:
         """Arm the motors. Needs a signed RCAN AUTHORIZE for the pending arm request
         (`POST /v1/trust/request-promotion` with `arm: true` at the current tier). No boolean arms."""
+        ok, msg, _code = self.arm_with_code(authorization)
+        return ok, msg
+
+    def arm_with_code(self, authorization: Any = None) -> tuple[bool, str, str | None]:
+        """:meth:`arm` plus the refusal code (None when armed)."""
         with self._lock:
             audit_path = self.root / self.config.audit_path
-            ok, msg, receipt = self._arm_preconditions()
+            ok, msg, receipt, pre_code = self._arm_preconditions_coded()
             if not ok:
-                append_audit_record(audit_path, event="harness.arm", decision="DENY", details={"reason": msg})
+                append_audit_record(
+                    audit_path, event="harness.arm", decision="DENY", details={"reason": msg, "code": pre_code}
+                )
                 self.hitl.record_refusal("trust.promote", "ARM_PRECONDITIONS_FAILED", msg, authorization, extra={"arm": True})
-                return False, msg
+                return False, msg, pre_code
             try:
                 approval = self.hitl.check_promotion(authorization, arm_only=True)
                 self.hitl.spend(approval)
@@ -2481,7 +2611,7 @@ class RobotGateRuntime:
                     decision="DENY",
                     details={"reason": reason, "code": exc.code},
                 )
-                return False, reason
+                return False, reason, exc.code
             self.mode = "armed"
             append_audit_record(
                 audit_path,
@@ -2496,7 +2626,7 @@ class RobotGateRuntime:
                     "estop_attest_id": approval.pending.tool_args.get("estop_attest_id"),
                 },
             )
-            return True, "armed"
+            return True, "armed", None
 
     def enroll_approver(
         self,
@@ -2665,6 +2795,438 @@ class RobotGateRuntime:
         for a in approvers:
             if bytes(a.ed25519_pub) == ed and str(a.pq_pub_sha256).lower() == pq:
                 return a
+        return None
+
+    # --- GET /v1/ready: the go-live checklist (SPEC-PAIRING v2 section 4) -------------------
+    #
+    # Everything below takes no runtime lock, never verifies the audit chain, never reads the
+    # servo bus and never calls _arm_preconditions. Results that verify signatures or the
+    # receipt are reused for up to READY_CACHE_MAX_AGE_S while the files they depend on keep
+    # the same (inode, size, mtime_ns).
+
+    def _ready_paths(self) -> dict[str, Any]:
+        root = self.root
+        cfg = self.config
+        watched: list[Path] = []
+        for raw in cfg.watched_paths:
+            p = Path(raw)
+            p = p if p.is_absolute() else root / p
+            if p.is_dir():
+                try:
+                    watched.extend(
+                        sorted(c for c in p.rglob("*") if c.is_file() and "__pycache__" not in c.parts)
+                    )
+                except OSError:
+                    watched.append(p)
+            else:
+                watched.append(p)
+        pub = _rkf(root / cfg.public_key_path) if cfg.public_key_path else None
+        return {
+            "manifest": root / cfg.manifest_path,
+            "public_key": pub,
+            "envelopes": [root / "envelope.json", root / ".robot-gate" / "envelope.json"],
+            "receipt": root / cfg.receipt_path,
+            "gate_yaml": root / "gate.yaml",
+            "profile": root / cfg.hardware_profile_path,
+            "watched": watched,
+        }
+
+    @staticmethod
+    def _present(paths: Any) -> list[Path]:
+        return [p for p in paths if p is not None]
+
+    def ready_latch(self) -> tuple[bool, str, str, int | None]:
+        """``(valid, latch message, status word, valid_until_ms)`` for the live receipt, cached."""
+        paths = self._ready_paths()
+        key = _StatKeyedCache.stat_key(
+            self._present(
+                [paths["receipt"], paths["public_key"], *paths["envelopes"], paths["manifest"],
+                 paths["gate_yaml"], paths["profile"], *paths["watched"]]
+            )
+        )
+
+        def compute() -> tuple[bool, str, str, int | None]:
+            ok, msg, receipt, word = self.latch_detail()
+            until = None
+            if ok and receipt is not None:
+                until = int(round((float(receipt.epoch_s) + float(self.config.receipt_ttl_s)) * 1000))
+            return ok, msg, word, until
+
+        ok, msg, word, until = self._ready_cache.get("latch", key, compute)
+        if ok and until is not None and int(time.time() * 1000) > until:
+            # The cache never serves a receipt past its TTL.
+            return False, "gate receipt expired; re-run `robot-gate check`", "expired", None
+        return ok, msg, word, until
+
+    def _ready_provenance(self) -> tuple[bool, str]:
+        paths = self._ready_paths()
+        key = _StatKeyedCache.stat_key(self._present([paths["manifest"], paths["public_key"], *paths["envelopes"]]))
+        return self._ready_cache.get("provenance", key, self._verify_manifest_and_envelope_provenance)
+
+    def _ready_approvers(self) -> dict[str, Any]:
+        """Pinned approvers from the signed ROBOT.md (public facts only), cached."""
+        paths = self._ready_paths()
+        key = _StatKeyedCache.stat_key(self._present([paths["manifest"], paths["public_key"], *paths["envelopes"]]))
+
+        def compute() -> dict[str, Any]:
+            approvers, entries, problem, _reason = self.hitl.approvers_detail()
+            by_pid = {str(e.get("principal_id")): e for e in entries if isinstance(e.get("principal_id"), str)}
+            listed: list[dict[str, Any]] = []
+            for a in approvers:
+                entry = by_pid.get(str(a.principal_id)) or {}
+                raw_label = entry.get("device_label")
+                label = None
+                if isinstance(raw_label, str):
+                    label = "".join(ch for ch in raw_label if ch.isprintable()).strip()[:64] or None
+                try:
+                    fp = approver_fingerprint(bytes(a.ed25519_pub), str(a.pq_pub_sha256))
+                    short = f"{fp[0:4]} {fp[4:8]}"
+                except ValueError:
+                    short = None
+                listed.append({"principal_id": str(a.principal_id), "device_label": label, "fingerprint_short": short})
+            return {
+                "count": len(approvers),
+                "problem": problem,
+                "list": listed,
+                "principals": frozenset(str(a.principal_id) for a in approvers),
+            }
+
+        return self._ready_cache.get("approvers", key, compute)
+
+    def _ready_cell_facts(self) -> dict[str, Any]:
+        """RURI, cell id and E-stop devices from ROBOT.md (a YAML parse), cached on its stat."""
+        md = self.root / self.config.manifest_path
+
+        def compute() -> dict[str, Any]:
+            return {
+                "ruri": self.hitl.ruri(),
+                "cell_id": self.hitl.cell_id(),
+                "estop_ids": self.hitl.estop_device_ids(),
+            }
+
+        return self._ready_cache.get("cell", _StatKeyedCache.stat_key([md]), compute)
+
+    def _ready_approvals_problem(self) -> str | None:
+        """None, or one fixed word: ``missing`` (rcan.hitl or the cell key) or ``failed``
+        (the spent-approval set could not be rebuilt). Never exception text or paths."""
+        if not self.hitl.available:
+            return "missing"
+        if self.hitl.spent is None:
+            return "failed"
+        from .gate import _resolve_signing_key_path
+
+        key_path, _src = _resolve_signing_key_path(self.root, self.config.private_key_path)
+        key = _StatKeyedCache.stat_key([key_path] if key_path is not None else [])
+        has_key = self._ready_cache.get("cell_key", key, lambda: self.hitl.cell_public() is not None)
+        return None if has_key else "missing"
+
+    def _ready_baseline(self) -> dict[str, Any]:
+        """``recorded`` is false when hardware_profile.json is missing, unreadable, or the
+        synthetic one ``robot-gate init`` writes (its ``source`` says so)."""
+        prof = self.root / self.config.hardware_profile_path
+
+        def compute() -> dict[str, Any]:
+            return baseline_state(prof)
+
+        return self._ready_cache.get("baseline", _StatKeyedCache.stat_key([prof]), compute)
+
+    def _ready_watchdog_blocks(self) -> bool:
+        if not self.watchdog_url:
+            return False
+        return bool(
+            self._ready_cache.get("watchdog", (self.watchdog_url,), lambda: self._watchdog_blocks_motion()[0])
+        )
+
+    def busy_reason(self) -> str | None:
+        """Why the robot cannot take a live check or a new baseline now (None when it can).
+        Reads flags only; takes no lock."""
+        if self.mode == "armed":
+            return "the motors are armed"
+        if getattr(self.full_auto, "session", None) is not None:
+            return "full auto is on"
+        if bool(getattr(self.autonomy_runner, "running", False)):
+            return "the autonomy runner is on"
+        if self.hitl.moves_in_flight() > 0:
+            return "a move is in flight"
+        return None
+
+    def check_running(self) -> bool:
+        return self._check_lock.locked()
+
+    def ready(self, bearer: str | None = None) -> dict[str, Any]:
+        """The go-live checklist: every fact, the steps in their fixed order, and the next one.
+
+        ``bearer`` is the Authorization bearer the caller sent (the phone link forwards it); a
+        device bearer the gate verifies here names ``phone``. Unknown or revoked: ``phone`` is
+        null. Holds no runtime lock (see the section comment)."""
+        # An enrollment that ran out revokes its provisional device before anything is read.
+        try:
+            self.expire_pairing_enrollments()
+        except Exception:  # noqa: BLE001 - a read never fails on housekeeping
+            pass
+        now_ms = int(time.time() * 1000)
+        facts = self._ready_cell_facts()
+        approvers = self._ready_approvers()
+        principals = approvers["principals"]
+        token = (bearer or "").strip()
+        device = self.device_bearers.verify(token) if token.startswith("rgd_") else None
+        phone: dict[str, Any] | None = None
+        if device is not None:
+            waiting = any(
+                e.device_id == device.device_id for e in self.pairing.pending_enrollments()
+            )
+            phone = {
+                "device_id": device.device_id,
+                "provisional": bool(device.provisional),
+                # The principal a device gets at confirm (match code), and pinned in ROBOT.md.
+                "approver": bool(
+                    not device.provisional
+                    and not waiting
+                    and device.principal_id is not None
+                    and str(device.principal_id) in principals
+                ),
+            }
+        any_device = any(not d.get("revoked") for d in self.device_bearers.devices())
+
+        latch_ok, _latch_msg, latch_word, valid_until = self.ready_latch()
+        att = self.hitl.current_attestation()
+        rid = self.hitl.cell_id()
+        rec = self.trust_ladder.get(rid)
+        pol = TRUST_POLICIES[rec.level]
+        have = int(rec.clean_runs_at_level)
+        needed = int(pol.runs_needed_to_graduate)
+        baseline = self._ready_baseline()
+        item = self.hitl.current_pending()
+        est = None if item is not None else self.hitl.current_estop_request()
+        if item is not None:
+            card = {"waiting": True, "kind": item.tool_name, "proposer_id": item.proposer_id}
+        elif est is not None:
+            card = {"waiting": True, "kind": est.tool_name, "proposer_id": est.proposer_id}
+        else:
+            card = {"waiting": False, "kind": None, "proposer_id": None}
+        choice = getattr(self, "servo_port_choice", None)
+        mode = self.mode
+        hold = bool(self.estop_latched)
+
+        done = {
+            "pair": phone is not None if device is not None else any_device,
+            "enroll": bool(phone and phone["approver"]) if device is not None else approvers["count"] > 0,
+            "estop_declare": bool(facts["estop_ids"]),
+            "baseline": bool(baseline["recorded"]),
+            "live_check": bool(latch_ok),
+            "estop_statement": att is not None,
+            "evidence": rec.level > TrustLevel.L0_OBSERVE or have >= needed,
+            "arm": mode == "armed",
+        }
+        steps = [{"id": sid, "done": bool(done[sid]), "where": where} for sid, where in READY_STEPS]
+        blocked_by: str | None = None
+        if hold:
+            nxt, blocked_by = "hold_latched", "hold_latched"
+        elif self._ready_watchdog_blocks():
+            nxt, blocked_by = "watchdog", "watchdog"
+        else:
+            nxt = next((st["id"] for st in steps if not st["done"]), "ready")
+        return {
+            "schema": READY_SCHEMA,
+            "ts_ms": now_ms,
+            "robot": {"ruri": facts["ruri"], "cell_id": facts["cell_id"]},
+            "gate": {
+                "version": __version__,
+                "approvals_available": bool(self.hitl.available),
+                "approvals_problem": self._ready_approvals_problem(),
+            },
+            "mode": mode,
+            "tier": rec.level.name,
+            "hold_latched": hold,
+            "full_auto": getattr(self.full_auto, "session", None) is not None,
+            "phone": phone,
+            "approvers": {
+                "count": approvers["count"],
+                "problem": approvers["problem"],
+                "list": [dict(a) for a in approvers["list"]],
+            },
+            "estop": {
+                "declared": bool(facts["estop_ids"]),
+                "device_ids": list(facts["estop_ids"]),
+                "statement": {
+                    "current": att is not None,
+                    "expires_at_ms": int(att.expires_at_ms) if att is not None else None,
+                },
+            },
+            "baseline": {"recorded": bool(baseline["recorded"]), "source": baseline["source"]},
+            "live_check": {
+                "valid": bool(latch_ok),
+                "status": latch_word,
+                "valid_until_ms": valid_until if latch_ok else None,
+                "serial_port": choice.port if choice is not None else self.servo_bus.default_port,
+                "serial_port_source": choice.source_word if choice is not None else "fallback",
+                "serial_candidates": int(choice.candidates) if choice is not None else 0,
+                "running": self.check_running(),
+            },
+            "evidence": {"needed": needed, "have": have, "ok": have >= needed},
+            "card": card,
+            "steps": steps,
+            "blocked_by": blocked_by,
+            "next": nxt,
+        }
+
+    def promotion_request_refusal(self, *, arm: bool, to_level: int | None) -> tuple[str, str] | None:
+        """What the approval step would refuse for this request, decided now, before a card is
+        drawn: ``(code, reason)`` with code ``SOFTWARE_HOLD_LATCHED``, ``LIVE_CHECK_INVALID``
+        or ``EVIDENCE_INCOMPLETE``, else None. Takes no runtime lock. The approval step keeps
+        every one of its own checks; this only spares a Face ID."""
+        if self.estop_latched:
+            return CODE_SOFTWARE_HOLD_LATCHED, (
+                f"release Software HOLD ({self.estop_reason or 'hold'}) before promoting or arming."
+            )
+        rec = self.trust_ladder.get(self.hitl.cell_id())
+        cur = int(rec.level)
+        target = cur + 1 if to_level is None else int(to_level)
+        if target not in (cur, cur + 1) or (target == cur and not arm) or target >= int(TrustLevel.L3_AUTONOMOUS_FROZEN):
+            return None  # a malformed request: request_promotion refuses it with its own code
+        # The live check, as the approval step reads it: arming always needs a valid live
+        # receipt; a promotion checks the receipt when there is one (or the motors are armed)
+        # and otherwise the signed ROBOT.md and envelope.
+        receipt_exists = (self.root / self.config.receipt_path).exists()
+        if arm or receipt_exists or self.mode == "armed":
+            ok, msg, _word, _until = self.ready_latch()
+        else:
+            ok, msg = self._ready_provenance()
+        if not ok:
+            return CODE_LIVE_CHECK_INVALID, msg
+        if target > cur:
+            needed = int(TRUST_POLICIES[rec.level].runs_needed_to_graduate)
+            if int(rec.clean_runs_at_level) < needed:
+                return CODE_EVIDENCE_INCOMPLETE, (
+                    f"{rec.robot_id} has {rec.clean_runs_at_level}/{needed} "
+                    f"clean verified runs at {rec.level.name}."
+                )
+        return None
+
+    # --- the live check and the baseline ------------------------------------------------
+
+    def live_telemetry_provider(self) -> Any:
+        """What a live check reads: the gate's own bus, on its configured port only."""
+        return FeetechDirectTelemetryProvider(self.servo_bus, port=self.servo_bus.default_port)
+
+    def run_check(self, *, live: bool, device: Any = None) -> tuple[int, dict[str, Any]]:
+        """``POST /v1/check``: one check at a time in this gate (a second caller gets 409
+        ``CHECK_NOT_NOW`` at once, never a queue). A device may ask only while nothing moves:
+        not armed, no full auto, no autonomy runner, no move in flight. The receipt and the
+        envelope are written atomically; a failed receipt stands."""
+
+        def not_now(why: str) -> tuple[int, dict[str, Any]]:
+            if device is not None:
+                try:
+                    self.refusal_rows.note(
+                        "check.refused", CODE_CHECK_NOT_NOW, f"device:{device.device_id}", {"reason": why}
+                    )
+                except Exception:  # noqa: BLE001 - the refusal is answered either way
+                    pass
+            return 409, deny_body(CODE_CHECK_NOT_NOW, f"{why}; no check was run")
+
+        if device is not None:
+            why = self.busy_reason()
+            if why is not None:
+                return not_now(f"the robot cannot run a live check now: {why}")
+        if not self._check_lock.acquire(blocking=False):
+            return not_now("another live check is running")
+        try:
+            if device is not None:
+                why = self.busy_reason()
+                if why is not None:
+                    return not_now(f"the robot cannot run a live check now: {why}")
+            provider = self.live_telemetry_provider() if live else None
+            try:
+                receipt = run_gate_check(
+                    self.root,
+                    self.config,
+                    telemetry_provider=provider,
+                    sim_only=(not live),
+                    wait_for_other_check=False,
+                )
+            except CheckBusy:
+                return not_now("another check of this cell is running (robot-gate check on this computer)")
+            return 200, receipt.to_dict()
+        finally:
+            self._check_lock.release()
+
+    def capture_baseline(self, *, live: bool) -> tuple[int, dict[str, Any]]:
+        """``POST /v1/snapshot``: record hardware_profile.json (the rest pose the live check
+        compares against). Live: read from the gate's own bus on its configured port. Refused
+        (409 ``CHECK_NOT_NOW``) while armed, in full auto, with the autonomy runner on, with a
+        move in flight, or while a check runs. Written atomically."""
+        why = self.busy_reason()
+        if why is not None:
+            return 409, deny_body(CODE_CHECK_NOT_NOW, f"the baseline cannot be recorded now: {why}")
+        if not self._check_lock.acquire(blocking=False):
+            return 409, deny_body(CODE_CHECK_NOT_NOW, "a live check is running; record the baseline after it")
+        try:
+            try:
+                with check_single_flight(self.root, wait=False):
+                    why = self.busy_reason()
+                    if why is not None:
+                        return 409, deny_body(
+                            CODE_CHECK_NOT_NOW, f"the baseline cannot be recorded now: {why}"
+                        )
+                    return self._capture_baseline_locked(live=live)
+            except CheckBusy:
+                return 409, deny_body(
+                    CODE_CHECK_NOT_NOW, "a check of this cell is running; record the baseline after it"
+                )
+        finally:
+            self._check_lock.release()
+
+    def _capture_baseline_locked(self, *, live: bool) -> tuple[int, dict[str, Any]]:
+        manifest = load_manifest(self.root / self.config.manifest_path)
+        emb = manifest.get_embodiment(self.config.embodiment)
+        live_servos_list: list[dict[str, Any]] | None = None
+        try:
+            if live:
+                port = self.servo_bus.default_port
+                read_res = self.servo_bus.read_all_servos(
+                    port=port,
+                    min_voltage_v=emb.min_bus_voltage_v,
+                    max_temp_c=emb.max_temp_c,
+                )
+                if not read_res["connected"]:
+                    raise RuntimeError(read_res.get("error") or f"no servos responded on {port}")
+                snap = self.servo_bus.to_hardware_snapshot(emb.name, read_res)
+                with self._lock:
+                    self.latest_servo_telemetry = read_res
+                    if read_res.get("gripper_position_pct") is not None:
+                        self.simulated_gripper_pct = float(read_res["gripper_position_pct"])
+                live_servos_list = read_res["servos"]
+            else:
+                snap = StaticBaselineProvider().read_snapshot(emb)
+        except Exception as exc:  # noqa: BLE001 - same body FastAPI gave for the HTTPException before
+            return 503, {"detail": f"hardware snapshot failed: {exc}"}
+        out_path = self.root / self.config.hardware_profile_path
+        atomic_write_text(out_path, json.dumps(snap.to_dict(), indent=2) + "\n")
+        append_audit_record(
+            self.root / self.config.audit_path,
+            event="harness.snapshot",
+            decision="ALLOW",
+            details={"source": snap.source, "actuators": len(snap.actuators), "live": bool(live)},
+        )
+        out = snap.to_dict()
+        if live_servos_list is not None:
+            out["servos"] = live_servos_list
+        state = baseline_state(out_path)
+        out["baseline"] = {"recorded": bool(state["recorded"]), "source": state["source"]}
+        return 200, out
+
+    def dry_run_state_problem(self, *, expect_tier: str | None, expect_no_card: bool) -> str | None:
+        """For an evidence dry run that named the state it expects: what changed, or None.
+        The caller holds the runtime lock, so a promotion cannot land in between."""
+        if self.estop_latched:
+            return "a software HOLD is latched"
+        if expect_tier is not None:
+            tier = self.trust_ladder.get(self.hitl.cell_id()).level.name
+            if tier != expect_tier:
+                return f"the robot is at {tier}, not {expect_tier}"
+        if expect_no_card and (self.hitl.current_pending() is not None or self.hitl.current_estop_request() is not None):
+            return "a card is already waiting on the phone"
         return None
 
     def disarm(self) -> None:
@@ -3248,6 +3810,7 @@ class RobotGateRuntime:
                     412,
                     f"SOFTWARE_HOLD_LATCHED: release Software HOLD ({self.estop_reason or 'hold'}) "
                     "before promoting Trust Ladder level.",
+                    code=CODE_SOFTWARE_HOLD_LATCHED,
                 )
 
             approval = None
@@ -3381,6 +3944,7 @@ class RobotGateRuntime:
                             "latch_status": latch_msg,
                         },
                         resp_extra={"latch_status": latch_msg},
+                        code=CODE_LIVE_CHECK_INVALID,
                     )
                 latch_status = (
                     latch_msg
@@ -3461,6 +4025,8 @@ class RobotGateRuntime:
                     },
                 )
                 status_code = 409 if "already at max" in str(res.get("error", "")).lower() else 412
+                if str(res.get("error", "")).startswith(CODE_EVIDENCE_INCOMPLETE):
+                    res = {**res, "code": CODE_EVIDENCE_INCOMPLETE}
                 return False, status_code, {**res, "audit_hash": rec["hash"]}
 
             if next_lvl == int(TrustLevel.L3_AUTONOMOUS_FROZEN) and resolved_skill_hash:
@@ -7193,6 +7759,11 @@ def create_app(
             to_level = _parse_trust_level(payload.get("to_level"), "to_level", code="HITL_BAD_REQUEST")
         except _BodyRefused as exc:
             return JSONResponse(status_code=exc.status, content=deny_body(exc.code, exc.reason))
+        # What the approval step would refuse anyway, said now, so no Face ID is spent on it.
+        # Computed without the runtime lock; the approval step keeps every one of its checks.
+        early = runtime.promotion_request_refusal(arm=bool(payload.get("arm", False)), to_level=to_level)
+        if early is not None:
+            return JSONResponse(status_code=412, content=deny_body(early[0], early[1]))
         try:
             item = runtime.hitl.request_promotion(
                 arm=bool(payload.get("arm", False)),
@@ -7203,6 +7774,20 @@ def create_app(
         except HitlDenied as exc:
             return JSONResponse(status_code=412, content=deny_body(exc.code, exc.reason))
         return JSONResponse(status_code=200, content={"decision": "PENDING", **item.public_view()})
+
+    @app.get("/v1/ready")
+    def get_ready(request: Request) -> JSONResponse:
+        """The go-live checklist (schema ``robot-gate.ready/0.1``): every fact the next step
+        depends on, the steps in their fixed order, and ``next``. Cheap: no runtime lock, no
+        audit chain work, no servo read; signature and receipt results are reused for up to
+        2 s while their files are unchanged. ``phone`` names the device whose bearer the
+        gate verifies here (the phone link forwards the Authorization header)."""
+        auth = (request.headers.get("authorization") or "").strip()
+        scheme, _, presented = auth.partition(" ")
+        bearer = presented.strip() if scheme.lower() == "bearer" else ""
+        return JSONResponse(
+            status_code=200, content=runtime.ready(bearer or None), headers={"Cache-Control": "no-store"}
+        )
 
     @app.get("/v1/pending")
     def get_pending() -> dict[str, Any]:
@@ -7910,7 +8495,9 @@ def create_app(
         legacy_view = None
         if pe is not None:
             legacy_view = {
-                k: v for k, v in pe.public_view().items() if k not in ("match_code_supported", "attempts_left")
+                k: v
+                for k, v in pe.public_view().items()
+                if k not in ("match_code_supported", "attempts_left", "already_pinned")
             }
         if not match_mode:
             return JSONResponse(
@@ -8062,65 +8649,46 @@ def create_app(
         )
 
     @app.post("/v1/check")
-    def post_check(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+    def post_check(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> Any:
+        """Run the gate check and write a signed receipt (``{"live": true}``: read the gate's
+        own servo bus on its configured port). One check at a time (409 ``CHECK_NOT_NOW``).
+
+        From a device bearer (a paired phone, through the phone link) only ``live`` is read,
+        it must be true, and the check is refused with 409 ``CHECK_NOT_NOW`` while the motors
+        are armed, full auto or the autonomy runner is on, or a move is in flight."""
+        device = getattr(request.state, "device", None)
+        if device is not None:
+            if payload.get("live") is not True:
+                return JSONResponse(
+                    status_code=422,
+                    content=deny_body("BODY_INVALID", "a paired phone asks only for the live check: {\"live\": true}"),
+                )
+            status, body = runtime.run_check(live=True, device=device)
+            return JSONResponse(status_code=status, content=body)
         live = bool(payload.get("live", False))
-        provider = None
         port_problem = runtime.port_problem(payload.get("port"))
         if port_problem is not None:
             return JSONResponse(status_code=400, content=deny_body(PORT_NOT_CONFIGURED, port_problem.split(": ", 1)[-1]))
-        if live:
-            port = runtime.servo_bus.default_port
-            provider = FeetechDirectTelemetryProvider(runtime.servo_bus, port=port)
-        receipt = run_gate_check(
-            workspace_root,
-            config,
-            telemetry_provider=provider,
-            sim_only=(not live),
-        )
-        return receipt.to_dict()
+        status, body = runtime.run_check(live=live)
+        if status == 200:
+            return body
+        return JSONResponse(status_code=status, content=body)
 
     @app.post("/v1/snapshot")
-    def post_snapshot(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-        """Capture baseline hardware_profile.json (thread-safe read-only live STS3215 or offline baseline)."""
+    def post_snapshot(payload: dict[str, Any] = Body(default_factory=dict)) -> Any:
+        """Record the baseline hardware_profile.json: ``{"live": true}`` reads the rest pose from
+        the gate's own bus on its configured port (read only, nothing moves). Refused with 409
+        ``CHECK_NOT_NOW`` while armed, in full auto, with the autonomy runner on, with a move in
+        flight, or while a check runs. The new baseline voids the live check (it is a watched
+        file), so the live check comes after it."""
         live = bool(payload.get("live", False))
         port_problem = runtime.port_problem(payload.get("port"))
         if port_problem is not None:
             return JSONResponse(status_code=400, content=deny_body(PORT_NOT_CONFIGURED, port_problem.split(": ", 1)[-1]))
-        manifest = load_manifest(workspace_root / config.manifest_path)
-        emb = manifest.get_embodiment(config.embodiment)
-        live_servos_list: list[dict[str, Any]] | None = None
-        try:
-            if live:
-                port = runtime.servo_bus.default_port
-                read_res = runtime.servo_bus.read_all_servos(
-                    port=port,
-                    min_voltage_v=emb.min_bus_voltage_v,
-                    max_temp_c=emb.max_temp_c,
-                )
-                if not read_res["connected"]:
-                    raise RuntimeError(read_res.get("error") or f"no servos responded on {port}")
-                snap = runtime.servo_bus.to_hardware_snapshot(emb.name, read_res)
-                with runtime._lock:
-                    runtime.latest_servo_telemetry = read_res
-                    if read_res.get("gripper_position_pct") is not None:
-                        runtime.simulated_gripper_pct = float(read_res["gripper_position_pct"])
-                live_servos_list = read_res["servos"]
-            else:
-                snap = StaticBaselineProvider().read_snapshot(emb)
-        except Exception as exc:
-            raise HTTPException(status_code=503, detail=f"hardware snapshot failed: {exc}") from exc
-        out_path = workspace_root / config.hardware_profile_path
-        snap.save(out_path)
-        append_audit_record(
-            workspace_root / config.audit_path,
-            event="harness.snapshot",
-            decision="ALLOW",
-            details={"source": snap.source, "actuators": len(snap.actuators)},
-        )
-        out = snap.to_dict()
-        if live_servos_list is not None:
-            out["servos"] = live_servos_list
-        return out
+        status, body = runtime.capture_baseline(live=live)
+        if status == 200:
+            return body
+        return JSONResponse(status_code=status, content=body)
 
     @app.post("/v1/drift-dry-run")
     def post_drift_dry_run() -> dict[str, Any]:
@@ -8168,11 +8736,13 @@ def create_app(
     @app.post("/v1/arm")
     def post_arm(payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
         """Arm the motors. Needs `authorization`: a signed AUTHORIZE for the pending arm request."""
-        ok, msg = runtime.arm(authorization=(payload or {}).get("authorization"))
+        ok, msg, code = runtime.arm_with_code(authorization=(payload or {}).get("authorization"))
         if not ok:
-            code = msg.split(":", 1)[0] if msg.startswith("HITL_") else None
+            # Preconditions (HOLD, watchdog, live check) answer 412 with their code; a refused
+            # approval answers 403 with its HITL_ code, as before.
+            status = 403 if (code or "").startswith("HITL_") else 412
             return JSONResponse(
-                status_code=403 if code else 412,
+                status_code=status,
                 content={"detail": msg, "decision": "DENY", "allowed": False, "code": code, "armed": False},
             )
         return JSONResponse(
@@ -8351,6 +8921,30 @@ def create_app(
                     )
                 )
             return JSONResponse(status_code=code if code >= 400 else 200, content=body)
+        # An evidence dry run (robot-gate go-live) names the state it expects: the tier, and
+        # that no card is waiting. Both are checked again under the runtime lock right before
+        # anything is recorded, so a promotion cannot land in between, and a waiting card is
+        # never replaced (red-team M5, S19).
+        expect_tier = payload.get("expect_tier")
+        expect_no_card = payload.get("expect_no_card")
+        if expect_tier is not None and (not isinstance(expect_tier, str) or expect_tier not in TrustLevel.__members__):
+            return JSONResponse(
+                status_code=422, content=deny_body("BODY_INVALID", "expect_tier must name a tier, such as L0_OBSERVE", approved=False)
+            )
+        if expect_no_card is not None and not isinstance(expect_no_card, bool):
+            return JSONResponse(status_code=422, content=deny_body("BODY_INVALID", "expect_no_card must be true or false", approved=False))
+        # draw_card false: record the evidence run and draw no card at all, so nothing waits
+        # on the phone afterwards (an L0 card can never move the arm; a REJECT needs an
+        # approver's signature, which the robot's terminal does not have). Only at L0.
+        draw_card = payload.get("draw_card", True)
+        if not isinstance(draw_card, bool) or (draw_card is False and expect_tier != TrustLevel.L0_OBSERVE.name):
+            return JSONResponse(
+                status_code=422,
+                content=deny_body(
+                    "BODY_INVALID", "draw_card must be true or false, and false needs expect_tier L0_OBSERVE", approved=False
+                ),
+            )
+        guarded = expect_tier is not None or bool(expect_no_card)
         try:
             plan = IntentPlan.from_dict(payload)
         except Exception as exc:
@@ -8358,6 +8952,49 @@ def create_app(
         res = dry_run_plan(workspace_root, config, plan)
         runtime.hitl.record_outcome(proposer, denied=not res.approved)
         out: dict[str, Any] = {**res.to_dict(), "decision": "ALLOW" if res.approved else "DENY", "plan_kind": PLAN_KIND_INTENT}
+        if res.approved and guarded:
+            with runtime._lock:
+                problem = runtime.dry_run_state_problem(expect_tier=expect_tier, expect_no_card=bool(expect_no_card))
+                if problem is not None:
+                    return JSONResponse(
+                        status_code=409,
+                        content=deny_body(
+                            CODE_DRY_RUN_STATE_CHANGED,
+                            f"{problem}; nothing was recorded and no card was drawn",
+                            approved=False,
+                        ),
+                    )
+                if not draw_card:
+                    approved_dry_runs[res.plan_hash] = res
+                    runtime.record_gate_run("dry_run", {"plan_kind": PLAN_KIND_INTENT, "plan_hash": res.plan_hash})
+                    out.update({"pending_auth": None, "card_drawn": False})
+                    return JSONResponse(status_code=200, content=out)
+                try:
+                    item = runtime.hitl.propose_plan(
+                        plan_kind=PLAN_KIND_INTENT,
+                        plan=plan.canonical_payload(),
+                        plan_bytes=plan.canonical_bytes(),
+                        proposer_id=proposer,
+                        model_id=str(payload.get("model_id") or "unknown"),
+                        confidence=_confidence(payload.get("confidence")),
+                        display={
+                            "verdict": "ALLOW",
+                            "min_cbf_margin_m": res.min_cbf_margin_m,
+                            "trust_tier": runtime.hitl.trust_tier_name(),
+                        },
+                        only_if_none_waiting=bool(expect_no_card),
+                    )
+                except HitlDenied as exc:
+                    status = 409 if exc.code == CODE_DRY_RUN_STATE_CHANGED else 412
+                    return JSONResponse(
+                        status_code=status,
+                        content=deny_body(exc.code, exc.reason, approved=False),
+                    )
+                approved_dry_runs[res.plan_hash] = res
+                runtime.record_gate_run("dry_run", {"plan_kind": PLAN_KIND_INTENT, "plan_hash": res.plan_hash})
+            out.update(item.public_view())
+            out["card_drawn"] = True
+            return JSONResponse(status_code=200, content=out)
         if res.approved:
             approved_dry_runs[res.plan_hash] = res
             runtime.record_gate_run("dry_run", {"plan_kind": PLAN_KIND_INTENT, "plan_hash": res.plan_hash})
