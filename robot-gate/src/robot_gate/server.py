@@ -113,6 +113,7 @@ from .hitl import (
     PLAN_KIND_BOB_MOVE,
     PLAN_KIND_GRIPPER,
     PLAN_KIND_INTENT,
+    HitlBusGuardError,
     HitlDenied,
     HitlGate,
     bob_move_kwargs,
@@ -302,6 +303,9 @@ BOB_TRUST_CAPS: dict[int, dict[str, int]] = {
     2: {"speed_cap_pct": 60, "max_speed_steps_s": 640, "torque_cap_pct": 65, "torque_limit_raw": 650},
     3: {"speed_cap_pct": 100, "max_speed_steps_s": 1000, "torque_cap_pct": 80, "torque_limit_raw": 800},
 }
+
+#: A point the IK's joints miss (by their forward kinematics) by more than this is refused.
+BOB_IK_REACH_TOLERANCE_M = 0.005
 
 BOB_LIVE_PREFLIGHT_MIN_V = 10.5
 BOB_LIVE_PREFLIGHT_MAX_TEMP_C = 60.0
@@ -637,6 +641,23 @@ class FeetechSTS3215Bus:
         self.close_steps = int(close_steps)
         self.open_steps = int(open_steps)
         self._bus_lock = threading.Lock()
+        #: The bus-level HOLD flag, set by the gate's latch (``latch_hold_flags``) and cleared only
+        #: when the HOLD is released. The goal-position writers check it right after taking the bus
+        #: lock, so a write that passed the guard before a HOLD latched never lands after it. The
+        #: HOLD's own gripper open (:meth:`open_gripper_bounded`) ignores it.
+        self.hold_latched = False
+        #: How many writes have sent a packet to the gripper (Servo ID 6), counted under the bus
+        #: lock. The HOLD reply says the gripper was released only when its open is still the last.
+        self.gripper_writes = 0
+        #: ``gripper_writes`` right after the last HOLD gripper open (None: none yet).
+        self.release_mark: int | None = None
+
+    def _refuse_on_hold(self, name: str) -> None:
+        """Called with the bus lock held, before the first packet of a goal-position write."""
+        if self.hold_latched:
+            raise HitlBusGuardError(
+                f"BUS_GUARD_REFUSED: {name} refused at the bus: Software HOLD latched; nothing was written"
+            )
 
     def port_refusal_message(self) -> str:
         return (
@@ -902,6 +923,8 @@ class FeetechSTS3215Bus:
             raise RuntimeError(f"serial port {target_port} not present")
 
         with self._bus_lock:
+            self._refuse_on_hold("write_gripper_goal_position")
+            self.gripper_writes += 1
             fd: int | None = None
             try:
                 fd = self._open_port(target_port)
@@ -984,6 +1007,8 @@ class FeetechSTS3215Bus:
             return False
         if not self._bus_lock.acquire(timeout=max(0.0, float(lock_timeout_s))):
             return False
+        self.gripper_writes += 1
+        self.release_mark = self.gripper_writes
         fd: int | None = None
         try:
             fd = self._open_port(target_port)
@@ -1074,6 +1099,9 @@ class FeetechSTS3215Bus:
             raise ValueError("no valid Bob joints specified for goal position write")
 
         with self._bus_lock:
+            self._refuse_on_hold("write_arm_goal_positions")
+            if any(sid == GRIPPER_SERVO_ID for sid, *_rest in plan):
+                self.gripper_writes += 1
             fd: int | None = None
             try:
                 fd = self._open_port(target_port)
@@ -1973,6 +2001,8 @@ class RobotGateRuntime:
         # A HOLD survives a restart: hold.json latched means latched now (any runtime, read only).
         self.estop_latched: bool = False
         self.estop_reason: str | None = None
+        #: Counts HOLDs (each latch from clear). A HOLD's gripper reply is about its own epoch only.
+        self._hold_epoch: int = 0
         restored, restored_reason = read_hold_file(self.root)
         if restored:
             self.estop_latched = True
@@ -2091,8 +2121,14 @@ class RobotGateRuntime:
         self.activity = bob_sequence.Activity()
         self._sequence_run: bob_sequence.SequenceRun | None = None
         self._sequence_start_lock = threading.Lock()
-        #: Longest wait for one step's motion to finish before the next step is sent (seconds).
+        #: Kept for callers; no longer used. A step's wait now ends when the servos read its
+        #: joints (``sequence_arrive_tolerance_deg``), bounded by its travel estimate plus
+        #: ``sequence_arrive_margin_s``.
         self.sequence_settle_max_s: float = 10.0
+        #: How close (degrees, each arm joint) the servos must read a step's commanded joints.
+        self.sequence_arrive_tolerance_deg: float = 5.0
+        #: Time allowed past a step's travel estimate before "did not arrive" stops the chain (s).
+        self.sequence_arrive_margin_s: float = 2.0
         #: How long the HOLD path's one gripper-open write may wait for the servo bus (seconds).
         self.hold_gripper_lock_timeout_s: float = 0.5
 
@@ -2293,6 +2329,17 @@ class RobotGateRuntime:
         # Whatever bus object is installed, its write methods only run inside an approved dispatch.
         self.hitl.guard_bus(bus)
         self._servo_bus = bus
+        # ... and its bus-level HOLD flag follows the latch (a HOLD restored from hold.json too).
+        self._set_bus_hold(bool(getattr(self, "estop_latched", False)))
+
+    def _set_bus_hold(self, latched: bool) -> None:
+        """Set the servo bus's own HOLD flag (a plain attribute; never raises, never waits)."""
+        try:
+            bus = getattr(self, "_servo_bus", None)
+            if bus is not None:
+                bus.hold_latched = latched
+        except Exception:  # noqa: BLE001 - the runtime latch stands; the guard still refuses
+            pass
 
     def shutdown(self) -> None:
         """Cleanly stop background daemon helpers (e.g., WatchdogHeartbeatPusher) and write the
@@ -4120,12 +4167,25 @@ class RobotGateRuntime:
         """
         was_clear = not self.estop_latched
         self.estop_latched = True
+        # The bus's own flag, right after: a goal-position write that passed the guard before
+        # this latch and still waits for the bus lock is refused there, before its first packet.
+        try:
+            self._servo_bus.hold_latched = True
+        except Exception:  # noqa: BLE001 - the runtime latch stands; the guard still refuses
+            pass
+        if was_clear:
+            self._hold_epoch = getattr(self, "_hold_epoch", 0) + 1
         # Right after the latch (plain attribute reads, no lock): does a running bob.sequence
         # hold a piece now? The rest of the HOLD opens the gripper once if so (decision 2), even
-        # when the sequence's own thread has seen the latch and ended by then.
-        seq_run = getattr(self, "_sequence_run", None)
-        if seq_run is not None and seq_run.running and seq_run.holds_piece():
-            seq_run.release_wanted = True
+        # when the sequence's own thread has seen the latch and ended by then. Wrapped: nothing
+        # here may keep the rest of the latch (disarm, pusher wake, hold.json) from running.
+        try:
+            seq_run = getattr(self, "_sequence_run", None)
+            if seq_run is not None and seq_run.running and seq_run.holds_piece():
+                seq_run.release_epoch = getattr(self, "_hold_epoch", 0)
+                seq_run.release_wanted = True
+        except Exception:  # noqa: BLE001 - the gripper step then reads the run itself
+            pass
         self.estop_reason = clean_hold_reason(reason, "operator_estop")
         # Disarm without the ``mode`` setter: its E-stop statement void writes an audit row,
         # which latch_estop does later (best effort) for every HOLD. The setter refuses
@@ -4210,6 +4270,7 @@ class RobotGateRuntime:
         _pusher_sent_before: bool | None = None,
         _repeat_stop: bool = True,
         _gripper_released: Any = None,
+        _early_watchdog: tuple[bool, str | None, int] | None = None,
     ) -> dict[str, Any]:
         """Software HOLD (0 PL/SIL; not an ISO 13850 E-stop).
 
@@ -4239,6 +4300,10 @@ class RobotGateRuntime:
         # The motors are disarmed: let go of the check lock taken for arming.
         self._drop_armed_check_lock()
         step_errors: list[str] = []
+        if _gripper_released is None and _early_watchdog is None:
+            # With no pusher, the watchdog stop goes before the gripper step (which may wait
+            # for the bus), as it does with the pusher on.
+            _early_watchdog = self._watchdog_stop_before_gripper(reason)
         # After the latch, never before it, and outside the runtime lock (so the bus guard keeps
         # refusing every other servo write at once): in the middle of a bob.sequence that holds
         # a piece, ONE bounded gripper-open write.
@@ -4254,6 +4319,9 @@ class RobotGateRuntime:
         with self._lock:
             # Again under the lock, so an arm or clear that held the lock cannot undo the latch.
             self.latch_hold_flags(reason)
+            # Under the runtime lock no guarded write is in flight: the HOLD's gripper open is
+            # reported as done only while it is still the last write the gripper got.
+            gripper_released = self._gripper_release_still_last(gripper_released)
             step("hold_file", self._hold_file_step)
             if pusher is not None:
                 if _pusher_sent_before and _repeat_stop:
@@ -4265,7 +4333,15 @@ class RobotGateRuntime:
                     # (notify_stop waited for that send to finish); its result counts.
                     watchdog_notified = sent_now or (not _pusher_sent_before and bool(pusher.last_hold_stop_ok))
             elif self.watchdog_url:
-                watchdog_notified = bool(step("watchdog_stop", lambda: self._notify_watchdog_stop(reason), False))
+                if _early_watchdog is not None and _early_watchdog[2] == getattr(self, "_hold_epoch", 0):
+                    # Sent before the gripper step (and the latch still stands since then).
+                    watchdog_notified = bool(_early_watchdog[0])
+                    if _early_watchdog[1]:
+                        step_errors.append(_early_watchdog[1])
+                else:
+                    # Not sent yet, or a release cleared the latch (and told the watchdog to clear)
+                    # after it was sent, and this HOLD latched again: tell it to stop now.
+                    watchdog_notified = bool(step("watchdog_stop", lambda: self._notify_watchdog_stop(reason), False))
             else:
                 watchdog_notified = False
             step(
@@ -4370,6 +4446,7 @@ class RobotGateRuntime:
             # is still armed (the setter also voids the E-stop statement when leaving armed).
             self.mode = "sim"
             self.estop_latched = False
+            self._set_bus_hold(False)
             self.estop_reason = None
             if self.watchdog_pusher is not None:
                 self.watchdog_pusher.notify_hold_cleared()
@@ -4587,7 +4664,9 @@ class RobotGateRuntime:
         if _pusher_sent_before is None:
             _pusher_sent_before = self._pusher_stop_sent_for_current_hold()
         self.latch_hold_flags(reason)
-        # Decision 2: the one bounded gripper-open step, after the latch and before the lock.
+        # With no pusher, the watchdog stop first; then decision 2: the one bounded gripper-open
+        # step, after the latch and before the lock.
+        early_watchdog = self._watchdog_stop_before_gripper(reason)
         gripper_released = self.hold_gripper_release()
         with self._lock:
             res = self.latch_estop(
@@ -4595,6 +4674,7 @@ class RobotGateRuntime:
                 _pusher_sent_before=_pusher_sent_before,
                 _repeat_stop=True,
                 _gripper_released=gripper_released,
+                _early_watchdog=early_watchdog,
             )
             try:
                 auto_dem = self._autodemote_if_l3(None, reason=f"software_hold:{reason}")
@@ -4770,7 +4850,11 @@ class RobotGateRuntime:
         def refuse(code: str, reason: str, *, touch_activity: bool = True) -> tuple[int, dict[str, Any]]:
             words = bob_sequence.words_for(code)
             if touch_activity:
-                self.activity.refused(plan, plan_hash, proposer, code=code, words=words)
+                # "Refused" only when the card is gone or spent; a card still waiting stays
+                # waiting_approval (the person may still approve it).
+                cur = self.hitl.current_pending()
+                if cur is None or cur.plan_hash != plan_hash:
+                    self.activity.refused(plan, plan_hash, proposer, code=code, words=words)
             try:
                 append_audit_record(
                     audit_path,
@@ -4813,6 +4897,7 @@ class RobotGateRuntime:
                 open_pct=bob_sequence.open_pct_for(plan),
                 md_sha=md_sha,
                 env_sha=env_sha,
+                attest_id=(approval.pending.tool_args or {}).get("estop_attest_id"),
             )
             self._sequence_run = run
         self.activity.running(run)
@@ -4843,21 +4928,36 @@ class RobotGateRuntime:
             "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
         }
 
-    def _sequence_stop_reason(self, run: Any) -> tuple[str, str, bool] | None:
+    def _sequence_stop_reason(self, run: Any, *, after_last: bool = False) -> tuple[str, str, bool] | None:
         """Why the chain must stop before its next step: ``(code, words, fault)`` or None. A
-        fault after a step has moved latches HOLD; a HOLD, a disarm or a demotion does not."""
+        fault after a step has moved latches HOLD; a HOLD, a disarm or a demotion does not.
+
+        Asked before each step, again inside its dispatch right before the write, while waiting
+        for a step to arrive, and (``after_last``: the stops and the run's own faults only) after
+        the last step. Takes no lock a HOLD takes."""
         if self.estop_latched:
             return "SOFTWARE_HOLD_LATCHED", "HOLD latched", False
         if self.mode != "armed":
             return "SEQUENCE_DISARMED", "The motors were turned off", False
         if self.hitl.trust_tier() != int(TrustLevel.L2_SUPERVISED_CHAIN):
             return "SEQUENCE_DEMOTED", "The robot is no longer at L2", False
+        fault = getattr(run, "fault", None)
+        if fault is not None:
+            return fault
+        if after_last:
+            return None
         try:
             md_sha, env_sha = self.hitl.manifest_hashes()
         except Exception:  # noqa: BLE001 - an unreadable ROBOT.md is a change
             md_sha, env_sha = "", ""
         if (md_sha, env_sha) != (run.md_sha, run.env_sha):
             return "MANIFEST_CHANGED", "ROBOT.md or the envelope changed", True
+        if not self.hitl.attestation_is_current(getattr(run, "attest_id", None), md_sha):
+            return (
+                "ESTOP_STATEMENT_EXPIRED",
+                bob_sequence.words_for("ESTOP_STATEMENT_EXPIRED"),
+                True,
+            )
         if time.monotonic() > run.deadline_monotonic:
             return "SEQUENCE_TIMEOUT", "It did not finish within 120 s of the approval", True
         return None
@@ -4868,6 +4968,11 @@ class RobotGateRuntime:
         name = str(run.plan["steps"][index].get("name") or "") if 0 <= index < len(run.plan["steps"]) else ""
         moved = run.last_executed >= 0
         hold = None
+        if not moved and not run.spent:
+            # Refused before step 0 moved: the approval is used up and its card taken down, so
+            # the same AUTHORIZE can never start this sequence later without a new look.
+            self.hitl.void_approval(run.approval, f"bob.sequence refused before it moved: {code}")
+            run.spent = True
         if moved and fault and not self.estop_latched:
             try:
                 hold = self.engage_hold(f"bob.sequence stopped at step {index + 1} ({name}): {words}")
@@ -4899,12 +5004,13 @@ class RobotGateRuntime:
 
     def _sequence_settle(self, run: Any, prev_joints: dict[str, float], prev_grip: float | None,
                          body: dict[str, Any]) -> None:
-        """Wait for one step's motion to finish before the next is sent: the largest joint (or
-        gripper) travel at the step's speed, plus a margin, at most ``sequence_settle_max_s``.
-        A HOLD or a disarm ends the wait at once."""
-        cap = float(self.sequence_settle_max_s)
-        if cap <= 0:
-            return
+        """Wait until the servos read one step's commanded arm joints, within
+        ``sequence_arrive_tolerance_deg`` (the gripper is left out: a piece stops it), before the
+        next step is sent. Bounded by the step's travel estimate (the largest joint or gripper
+        travel at the step's speed) plus ``sequence_arrive_margin_s``, and by the 120 s limit.
+        The stop reasons are checked while waiting; a stop ends the wait at once. Not reached by
+        the bound: the run records a fault (``SEQUENCE_NOT_ARRIVED``), which stops the chain with
+        a HOLD. Reads the servos without the runtime lock (only the bus lock each read takes)."""
         speed = max(50.0, float(body.get("speed_steps_s") or 100))
         travel = 0.0
         for jn, deg in (body.get("joints_deg") or {}).items():
@@ -4920,13 +5026,43 @@ class RobotGateRuntime:
                 g_steps = float(abs(self.servo_bus.pct_to_gripper_steps(float(grip))
                                     - self.servo_bus.pct_to_gripper_steps(float(prev_grip))))
             travel = max(travel, g_steps / g_speed)
-        wait = max(0.0, min(cap, travel + 0.3 - 0.25, run.deadline_monotonic - time.monotonic()))
-        end = time.monotonic() + wait
+        end = min(time.monotonic() + travel + float(self.sequence_arrive_margin_s), run.deadline_monotonic)
+        targets: dict[str, int] = {}
+        for jn, deg in (body.get("joints_deg") or {}).items():
+            if jn == "gripper" or jn not in BOB_JOINT_ZERO_STEPS:
+                continue
+            targets[jn] = int(self.servo_bus.joint_deg_to_steps(jn, float(deg))[0])
+        tol_steps = float(self.sequence_arrive_tolerance_deg) / 360.0 * 4096.0
         while True:
-            left = end - time.monotonic()
-            if left <= 0 or self.estop_latched or self.mode != "armed":
+            stop = self._sequence_stop_reason(run)
+            if stop is not None:
+                if stop[2] and getattr(run, "fault", None) is None:
+                    run.fault = stop  # a fault seen while waiting is the run's, also after the last step
                 return
-            time.sleep(min(0.02, left))
+            if self._servos_at(targets, tol_steps):
+                return
+            if time.monotonic() >= end:
+                if getattr(run, "fault", None) is None:
+                    run.fault = ("SEQUENCE_NOT_ARRIVED", bob_sequence.words_for("SEQUENCE_NOT_ARRIVED"), True)
+                return
+            time.sleep(0.03)
+
+    def _servos_at(self, targets: dict[str, int], tol_steps: float) -> bool:
+        """True when one servo read shows every joint in ``targets`` within ``tol_steps``."""
+        if not targets:
+            return True
+        try:
+            reading = self.servo_bus.read_all_servos()
+            rows = {str(r.get("name")): r for r in (reading.get("servos") or []) if isinstance(r, dict)}
+            for jn, want in targets.items():
+                row = rows.get(jn)
+                if not row or not row.get("online") or not _is_finite_float(row.get("position_steps")):
+                    return False
+                if abs(float(row["position_steps"]) - float(want)) > tol_steps:
+                    return False
+            return True
+        except Exception:  # noqa: BLE001 - an unread servo is not one that arrived
+            return False
 
     def _run_bob_sequence(self, run: Any) -> None:
         """The sequence's own thread: each step through ``move_bob``'s live path, checked again
@@ -4953,8 +5089,11 @@ class RobotGateRuntime:
                 )
                 if not (code == 200 and body.get("allowed") is True and body.get("executed_on_hardware") is True):
                     reason = str(body.get("reason") or body.get("detail") or "refused")
-                    if self.estop_latched:
-                        s_code, words, fault = "SOFTWARE_HOLD_LATCHED", "HOLD latched", False
+                    stop = self._sequence_stop_reason(run)
+                    if stop is not None:
+                        # A stop (HOLD, disarm, demotion, ROBOT.md, E-stop statement, time) is
+                        # why the step went out unwritten: its own code and fault rule apply.
+                        s_code, words, fault = stop
                     else:
                         s_code = str(body.get("code") or bob_sequence.code_of(reason))
                         words, fault = bob_sequence.words_for(s_code), True
@@ -4962,6 +5101,11 @@ class RobotGateRuntime:
                     return
                 run.last_executed = index
                 self._sequence_settle(run, prev_joints, prev_grip, body)
+            # A stop during the last step's motion: not a finished sequence, and no clean run.
+            stop = self._sequence_stop_reason(run, after_last=True)
+            if stop is not None:
+                self._sequence_end(run, n - 1, stop[0], stop[1], fault=stop[2])
+                return
             run.current = None
             rec = append_audit_record(
                 self.root / self.config.audit_path,
@@ -5016,6 +5160,10 @@ class RobotGateRuntime:
                 strict=True,
             )
         hitl._refuse_if_stopped("sequence_dispatch")
+        # Every stop reason again, after the step's preflight read and right before its write.
+        stop = self._sequence_stop_reason(run)
+        if stop is not None:
+            raise HitlDenied(stop[0], f"{stop[1]}; nothing was written to the bus")
         hitl._tls.ticket = f"sequence:{run.approval.thought_id}:{index}"
         hitl._enter_dispatch()
         try:
@@ -5024,29 +5172,67 @@ class RobotGateRuntime:
             hitl._tls.ticket = None
             hitl._leave_dispatch()
 
+    def _watchdog_stop_before_gripper(self, reason: str) -> tuple[bool, str | None, int] | None:
+        """With a watchdog configured and no pusher, send this HOLD's watchdog stop now, before
+        the gripper step. Returns ``(notified, step error, hold epoch)``, or None when not sent
+        here (the pusher was woken by the latch, or there is no watchdog). Never raises."""
+        if self.watchdog_pusher is not None or not self.watchdog_url:
+            return None
+        epoch = getattr(self, "_hold_epoch", 0)
+        try:
+            return bool(self._notify_watchdog_stop(reason)), None, epoch
+        except Exception as exc:  # noqa: BLE001 - a HOLD never fails on one of its steps
+            return False, f"watchdog_stop: {type(exc).__name__}: {exc}"[:240], epoch
+
+    def _gripper_release_still_last(self, gripper_released: Any) -> Any:
+        """``gripper_released`` stays True only when the HOLD's open is still the last write the
+        gripper got (the bus counts them); otherwise False. Plain reads; never raises."""
+        if gripper_released is not True:
+            return gripper_released
+        try:
+            run = getattr(self, "_sequence_run", None)
+            mark = getattr(run, "release_mark", None)
+            count = getattr(self.servo_bus, "gripper_writes", None)
+            if mark is not None and count is not None and int(count) != int(mark):
+                return False
+        except Exception:  # noqa: BLE001
+            return False
+        return True
+
     def hold_gripper_release(self) -> Any:
         """The HOLD path's gripper step (decision 2 of 2026-12-12), run after the latch is set.
 
-        Only while a ``bob.sequence`` runs and its current or last executed step holds a piece:
-        ONE bounded gripper-open write (``open_gripper_bounded``). Returns True or False for that
-        write, or ``"not_needed"``. Never raises."""
+        Only while a ``bob.sequence`` runs and its current or last executed step holds a piece
+        (or did at this HOLD's latch): ONE bounded gripper-open write (``open_gripper_bounded``).
+        Returns True or False for that write, or ``"not_needed"``, about this HOLD only: a later
+        HOLD with no sequence running reads ``"not_needed"``. Never raises."""
         try:
             run = getattr(self, "_sequence_run", None)
-            if run is None or not (run.running or run.release_wanted):
+            epoch = getattr(self, "_hold_epoch", 0)
+            if run is None:
+                return "not_needed"
+            this_hold = bool(run.release_wanted) and run.release_epoch == epoch
+            if not (run.running or this_hold):
                 return "not_needed"
             if run.release_tried:
-                return run.release_result if run.release_result is not None else "not_needed"
-            if not (run.release_wanted or run.holds_piece()) or not run.claim_release():
+                if run.release_epoch == epoch and run.release_result is not None:
+                    return run.release_result
                 return "not_needed"
+            if not (this_hold or run.holds_piece()) or not run.claim_release():
+                return "not_needed"
+            run.release_epoch = epoch
+            bus = self.servo_bus
             try:
                 ok = bool(
-                    self.servo_bus.open_gripper_bounded(
-                        target_steps=self.servo_bus.pct_to_gripper_steps(run.open_pct),
+                    bus.open_gripper_bounded(
+                        target_steps=bus.pct_to_gripper_steps(run.open_pct),
                         lock_timeout_s=self.hold_gripper_lock_timeout_s,
                     )
                 )
             except Exception:  # noqa: BLE001 - a HOLD never fails on this step
                 ok = False
+            if ok:
+                run.release_mark = getattr(bus, "release_mark", None)
             run.release_result = ok
             return ok
         except Exception:  # noqa: BLE001
@@ -6751,6 +6937,8 @@ class RobotGateRuntime:
             resolved_gripper_pct = round(float(gripper_pct), 1)
 
         # 2) Resolve target pose / joints_deg / xyz_m
+        ik_fk_xyz: tuple[float, float, float] | None = None
+        ik_miss_m = 0.0
         resolved_pose: str | None = None
         resolved_joints: dict[str, float] = dict(self.simulated_arm_joints_deg)
         resolved_xyz_tuple: tuple[float, float, float] | None = None
@@ -6836,6 +7024,12 @@ class RobotGateRuntime:
             resolved_xyz_tuple = (float(xyz_m[0]), float(xyz_m[1]), float(xyz_m[2]))
             if joints_deg is None and resolved_pose is None:
                 resolved_joints = self._bob_ik_joints_deg(resolved_xyz_tuple)
+                # The IK returns its closest joints even for a point Bob cannot reach. Where those
+                # joints actually put the gripper (their FK) is what moves, so that is what the
+                # checks below and the card describe; a miss over 5 mm is refused.
+                ik_requested_xyz = resolved_xyz_tuple
+                ik_fk_xyz = self._bob_fk_xyz_m(resolved_joints)
+                ik_miss_m = math.dist(ik_fk_xyz, ik_requested_xyz)
 
         if resolved_xyz_tuple is None:
             # Default to home if nothing was specified
@@ -6904,6 +7098,33 @@ class RobotGateRuntime:
             tool_name=bob_tool_name,
         )
         margin_m = round(float(h_margin), 4) if math.isfinite(float(h_margin)) else -999.0
+        if allowed and ik_fk_xyz is not None:
+            requested_list = resolved_xyz_list
+            if ik_miss_m > BOB_IK_REACH_TOLERANCE_M:
+                return _err_resp(
+                    200,
+                    reason=(
+                        f"IK_UNREACHABLE: Bob cannot reach {requested_list}; the closest his joints get is "
+                        f"{[round(v, 4) for v in ik_fk_xyz]}, {ik_miss_m * 1000:.1f} mm away "
+                        f"(at most {BOB_IK_REACH_TOLERANCE_M * 1000:.0f} mm)."
+                    ),
+                    hint="Choose a point Bob can reach (closer to or farther from his base, higher or lower), or a named pose.",
+                    resolved_pose=resolved_pose,
+                    resolved_joints=resolved_joints,
+                    resolved_xyz=requested_list,
+                    margin_m=margin_m,
+                    code="IK_UNREACHABLE",
+                )
+            # The envelope again, at the point the commanded joints reach.
+            resolved_xyz_tuple = ik_fk_xyz
+            resolved_xyz_list = [round(v, 4) for v in resolved_xyz_tuple]
+            allowed, h_margin, eval_reason = emb.evaluate_point(
+                resolved_xyz_tuple,
+                force_n=req_force_n,
+                velocity_mps=eff_vel_mps,
+                tool_name=bob_tool_name,
+            )
+            margin_m = round(float(h_margin), 4) if math.isfinite(float(h_margin)) else -999.0
         if not allowed:
             auto_dem = self._autodemote_if_l3(
                 emb.name,
@@ -10733,6 +10954,19 @@ def create_app(
             plan_doc = bob_sequence.canonical_sequence(payload)
         except bob_sequence.SequenceInvalid as exc:
             return JSONResponse(status_code=422, content=deny_body(bob_sequence.CODE_INVALID, str(exc), approved=False))
+        running = runtime._sequence_run
+        if running is not None and running.running:
+            # One sequence at a time: no second card (and no /v1/activity change) while one runs.
+            return JSONResponse(
+                status_code=200,
+                content=deny_body(
+                    bob_sequence.CODE_RUNNING,
+                    "a bob.sequence is running; propose the next one when GET /v1/activity says it is done",
+                    approved=False,
+                    plan_kind=kind,
+                    words=bob_sequence.words_for(bob_sequence.CODE_RUNNING),
+                ),
+            )
         prov_ok, prov_msg = runtime._verify_manifest_and_envelope_provenance()
         if not prov_ok:
             runtime.hitl.record_outcome(proposer, denied=True)
