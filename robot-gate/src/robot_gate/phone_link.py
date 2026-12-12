@@ -2242,14 +2242,27 @@ def post_with_clear_token(path: str, body: bytes, clear_token: str, upstream_por
                           timeout: float = 5.0) -> tuple[int, dict[str, Any]]:
     """POST a console route on the loopback gate with the clear token in its header. The token is
     never logged, put in argv or in the environment."""
+    return console_call("POST", path, body, clear_token, upstream_port, timeout=timeout)
+
+
+def console_call(method: str, path: str, body: bytes | None, clear_token: str, upstream_port: int,
+                 timeout: float = 5.0) -> tuple[int, dict[str, Any]]:
+    """GET or POST a console route on the loopback gate (always 127.0.0.1) with the clear token in
+    its header. The token is never logged, put in argv or in the environment, and never goes
+    anywhere but this one loopback connection."""
+    if method not in ("GET", "POST"):
+        raise ValueError("console calls are GET or POST")
     if not clear_token or not re.fullmatch(r"[\x21-\x7e]{1,512}", clear_token):
         raise ConsoleRequestFailed("the clear token is empty or has characters a header cannot carry")
-    c = http.client.HTTPConnection(UPSTREAM_HOST, upstream_port, timeout=timeout)
+    port = check_port(upstream_port, what="the gate port")
+    c = http.client.HTTPConnection(UPSTREAM_HOST, port, timeout=timeout)
     try:
-        c.putrequest("POST", path, skip_host=True, skip_accept_encoding=True)
-        c.putheader("Host", f"{UPSTREAM_HOST}:{upstream_port}")
-        c.putheader("Content-Type", "application/json")
-        c.putheader("Content-Length", str(len(body)))
+        c.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+        c.putheader("Host", f"{UPSTREAM_HOST}:{port}")
+        c.putheader("Accept", "application/json")
+        if body is not None:
+            c.putheader("Content-Type", "application/json")
+            c.putheader("Content-Length", str(len(body)))
         c.putheader("X-Graft-Clear-Token", clear_token)
         c.putheader("Connection", "close")
         c.endheaders(body)

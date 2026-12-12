@@ -28,18 +28,22 @@ E-stop stays within reach.
 
 from __future__ import annotations
 
+import contextlib
 import getpass
 import hashlib
 import json
 import os
 import re
+import select
 import shlex
 import shutil
+import signal
 import socket
 import ssl
 import stat
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -48,6 +52,7 @@ from pathlib import Path
 from typing import Any, Callable, TextIO
 
 from . import __version__
+from . import pair_qr
 from . import phone_link as pl
 from .device_auth import DEVICE_BEARERS_REL
 
@@ -771,6 +776,98 @@ def close_loose_secrets(cell: Path, command: str, out: TextIO, *, state_dir: Pat
 
 # --- Clear token use ------------------------------------------------------------------------
 
+#: What a clear token may look like: printable ASCII without spaces, as a header carries it.
+_TOKEN_TEXT = re.compile(r"[\x21-\x7e]{1,512}")
+_TOKEN_FILE_MAX = 1024
+
+
+class ClearToken:
+    """The gate's clear token for one command run, held in this one object and nowhere else.
+
+    It is read by this process only (from the file the gate writes, or typed once without
+    echo), sent only in the header of a loopback console call, and never printed, logged, put in
+    argv or in the environment. Its repr never shows it, so a traceback cannot either."""
+
+    __slots__ = ("_value", "source")
+
+    def __init__(self, value: str, source: str) -> None:
+        self._value = value
+        self.source = source  # "file" or "typed"
+
+    def __repr__(self) -> str:
+        return "<clear token, not shown>"
+
+    __str__ = __repr__
+
+    def get(self) -> str:
+        return self._value
+
+    def replace(self, value: str, source: str) -> None:
+        self._value = value
+        self.source = source
+
+    def clear(self) -> None:
+        self._value = ""
+
+
+def read_clear_token_file(paths: list[Path] | None = None) -> tuple[str | None, str]:
+    """The gate's clear token from the file it writes, or (None, why not).
+
+    The places come from ``device_auth.clear_token_paths()``, the one list the gate writes to
+    and ``gate_secret_paths`` checks. A file counts only when it is a regular file (no link
+    followed), owned by this user, closed to group and others, at most 1024 bytes, and holds one
+    token. When several do, the newest wins (an older one is from an earlier run)."""
+    from .device_auth import clear_token_paths
+
+    candidates = list(paths) if paths is not None else clear_token_paths()
+    best: tuple[int, str] | None = None
+    unsafe: list[str] = []
+    uid = os.getuid()
+    for path in candidates:
+        try:
+            fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+        except OSError:
+            continue
+        try:
+            st = os.fstat(fd)
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o077)
+                    or st.st_size > _TOKEN_FILE_MAX):
+                unsafe.append(str(path))
+                continue
+            raw = os.read(fd, _TOKEN_FILE_MAX + 1)
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
+        try:
+            text = raw.decode("ascii").strip()
+        except UnicodeDecodeError:
+            unsafe.append(str(path))
+            continue
+        if not _TOKEN_TEXT.fullmatch(text):
+            unsafe.append(str(path))
+            continue
+        if best is None or st.st_mtime_ns > best[0]:
+            best = (st.st_mtime_ns, text)
+    if best is not None:
+        return best[1], ""
+    if unsafe:
+        return None, (f"the clear token file {_clean(unsafe[0], 200)} is not a private file of this user "
+                      "holding one token, so it was not used")
+    return None, ("the gate wrote no clear token file where robot-gate looks for one (a gate given "
+                  "GRAFT_CLEAR_TOKEN or GRAFT_API_TOKEN by its service writes none)")
+
+
+def limit_core_dumps() -> None:
+    """No core file can hold the clear token (B3 red team F9): the core size limit is set to 0
+    for this process. Tests replace this function."""
+    try:
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (ImportError, ValueError, OSError):
+        pass
+
 
 def _ask_clear_token() -> str:
     return getpass.getpass("Clear token (not shown): ")
@@ -1306,23 +1403,1002 @@ def cmd_list(args: Any, out: TextIO | None = None) -> int:
 def cmd_remove(args: Any, out: TextIO | None = None, *, stdin: TextIO | None = None,
                stdout: TextIO | None = None, env: dict[str, str] | None = None,
                read_token: Callable[[], str] | None = None) -> int:
+    """Revoke one phone's access (a person at the robot only).
+
+    The clear token is found the way ``phone pair`` finds it (the file the gate writes, through
+    ``device_auth.clear_token_paths()``), so nothing is typed in the normal case. When there is
+    no usable file, when the gate does not accept it, or with ``--ask-token``, it is asked once
+    without echo (``read_token`` replaces that prompt in tests)."""
     out = out or sys.stdout
     refusal = person_only("robot-gate phone remove", stdin=stdin,
                           stdout=stdout if stdout is not None else out, env=env)
     if refusal:
         out.write(refusal + "\n")
         return 2
+    globals()["limit_core_dumps"]()
+    ask = read_token or _ask_clear_token
+    token = ClearToken("", "none")
     try:
         _url, port = resolve_gate_port(getattr(args, "gate_port", None))
-        doc = revoke_device(port, str(args.device_id), read_token=read_token)
+        if not pl._DEVICE_ID.fullmatch(str(args.device_id or "")):
+            raise pl.ConsoleRequestFailed("that is not a device id (see robot-gate phone status)")
+        why = "--ask-token was given"
+        if not getattr(args, "ask_token", False):
+            value, why = read_clear_token_file()
+            if value:
+                token.replace(value, "file")
+                value = ""
+                try:
+                    doc = revoke_device(port, str(args.device_id), clear_token=token.get())
+                except pl.ConsoleRequestFailed as exc:
+                    if "did not accept the clear token" not in str(exc):
+                        raise
+                    why = "the gate did not accept the clear token in its file (it may be from an earlier run)"
+                    token.clear()
+                else:
+                    return _removed(out, doc, str(args.device_id))
+        out.write(f"robot-gate phone remove: could not use the gate's clear token file: {why}.\n")
+        out.flush()
+        token.replace((ask() or "").strip(), "typed")
+        doc = revoke_device(port, str(args.device_id), clear_token=token.get())
     except pl.LinkSetupError as exc:
         out.write(f"robot-gate phone remove: {exc}\n")
         return 2
     except pl.ConsoleRequestFailed as exc:
         out.write(f"robot-gate phone remove: {exc}\nNothing was removed.\n")
         return 1
-    out.write(f"Removed {_clean(doc.get('device_id') or args.device_id)}. It can no longer reach the gate, "
-              "through the phone link or directly. It can still send HOLD.\n")
-    out.write("If it was an approver, its key stays pinned in ROBOT.md until you take it out and re-sign.\n")
+    finally:
+        token.clear()
+    return _removed(out, doc, str(args.device_id))
+
+
+def _removed(out: TextIO, doc: dict[str, Any], device_id: str) -> int:
+    out.write(f"Removed {_clean(doc.get('device_id') or device_id)}. It can no longer reach the gate, "
+              "through the phone link or directly.\n")
+    out.write("It can still send HOLD: a stop needs no pairing.\n")
+    out.write("Its approver key, if it had one, stays in ROBOT.md until you take it out and re-sign.\n")
     out.write("Next: robot-gate phone status\n")
+    out.flush()
     return 0
+
+
+# --- robot-gate phone pair (SPEC-PAIRING 3.4) -------------------------------------------------
+
+PAIR_COMMAND = "robot-gate phone pair"
+OK, BAD, NOTE = "[ok]", "[!!]", "[--]"
+SCAN_LINE = ("Scan with the iPhone Camera, or in HearAura: Robot, Go live, Scan the robot's code. "
+             "Needs HearAura 1.8.1.")
+CODE_PROMPT = "Type the 6 digits your phone shows: "
+ALREADY_PINNED_LINE = ("This phone is already an approver. Type the 6 digits anyway, so the robot knows it is "
+                       "your phone.")
+NO_MATCH_LINE = ("The code did not match. Nothing was enrolled. If you did not mistype, another device used "
+                 "the pairing QR.")
+RESTARTED_LINE = "The robot restarted during pairing. Nothing was enrolled. Run robot-gate phone pair again."
+ANOTHER_OPEN_LINE = "Another pairing is open at this robot."
+ALREADY_PAIRED_QUESTION = "A phone is already paired. Pair this phone again, or another phone? [y/N] "
+#: Fresh codes offered after the first one runs out ("a few times").
+FRESH_CODES = 3
+#: How often the gate's device and enrollment lists are read while the QR is up.
+POLL_S = 0.5
+#: A device listed for this pairing with no enrollment beside it after this long is not a phone.
+NO_ENROLLMENT_GRACE_S = 2.0
+#: The link closed the window (the right code was forwarded) but no device appeared after this.
+USED_GRACE_S = 3.0
+#: The gate not answering for this long while the QR is up ends the run.
+GATE_DOWN_S = 10.0
+ERASE_PREVIOUS_LINE = "\x1b[1A\x1b[2K\r"
+
+
+class PairFailed(Exception):
+    """End the run with this exit code; the message was already printed."""
+
+    def __init__(self, code: int = 1) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class Stopped(KeyboardInterrupt):
+    """The person stopped the run (q, Ctrl-C), or a signal did (SIGTERM, SIGHUP: a closed
+    terminal or a dropped SSH session). Every cleanup step still runs (B3 red team H2)."""
+
+    def __init__(self, why: str = "stopped") -> None:
+        super().__init__(why)
+        self.why = why
+
+
+class _CodeTimeout(Exception):
+    pass
+
+
+class PairTerminal:
+    """What `phone pair` needs from a terminal: write, read a line with a time limit, read a
+    secret without echo, turn echo off while the QR is up, the window size and its colours.
+
+    A closed terminal never stops the cleanup: writes after it fail are dropped."""
+
+    def __init__(self, inp: Any, out: Any, env: dict[str, str]) -> None:
+        self.inp = inp
+        self.out = out
+        self.env = env
+        self.gone = False
+        self.colors = pair_qr.color_mode(env)
+        self._buf = b""
+
+    # output
+    def write(self, text: str) -> None:
+        if self.gone:
+            return
+        try:
+            self.out.write(text)
+            self.out.flush()
+        except (OSError, ValueError):
+            self.gone = True
+
+    def flush(self) -> None:
+        pass
+
+    def line(self, text: str = "") -> None:
+        self.write(text + "\n")
+
+    def size(self) -> tuple[int, int]:
+        try:
+            s = os.get_terminal_size(self.out.fileno())
+            return s.columns, s.lines
+        except (OSError, ValueError, AttributeError):
+            s = shutil.get_terminal_size((80, 24))
+            return s.columns, s.lines
+
+    # input
+    def _fd(self) -> int:
+        return self.inp.fileno()
+
+    def read_line(self, timeout: float | None) -> str | None:
+        """A line the person typed (without the line end), or None when ``timeout`` seconds
+        passed first. Raises EOFError when the input has ended (a closed terminal)."""
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        while True:
+            if b"\n" in self._buf:
+                line, _, self._buf = self._buf.partition(b"\n")
+                return line.decode("utf-8", "replace").rstrip("\r")
+            wait = None if deadline is None else deadline - time.monotonic()
+            if wait is not None and wait <= 0:
+                return None
+            try:
+                ready, _, _ = select.select([self._fd()], [], [], wait)
+            except (OSError, ValueError):
+                raise EOFError from None
+            if not ready:
+                return None
+            try:
+                chunk = os.read(self._fd(), 1024)
+            except OSError:
+                raise EOFError from None
+            if not chunk:
+                if self._buf:
+                    line, self._buf = self._buf, b""
+                    return line.decode("utf-8", "replace")
+                raise EOFError
+            self._buf += chunk
+            if len(self._buf) > 4096:
+                self._buf = self._buf[-4096:]
+
+    def ask(self, prompt: str) -> str:
+        """A line, waiting as long as it takes. The end of input counts as no."""
+        self.write(prompt)
+        try:
+            got = self.read_line(None)
+        except EOFError:
+            raise Stopped("the input ended") from None
+        return got or ""
+
+    def read_secret(self, prompt: str) -> str:
+        self.write(prompt)
+        try:
+            with self.echo(False):
+                got = self.read_line(None)
+        except EOFError:
+            raise Stopped("the input ended") from None
+        self.line("")
+        return got or ""
+
+    @contextlib.contextmanager
+    def echo(self, on: bool):
+        """Turn the terminal's echo on or off inside; the old setting comes back on the way out."""
+        try:
+            import termios
+
+            fd = self._fd()
+            old = termios.tcgetattr(fd)
+        except (ImportError, OSError, ValueError, AttributeError, Exception):  # noqa: BLE001 - not a terminal
+            yield
+            return
+        new = list(old)
+        new[3] = (new[3] | termios.ECHO) if on else (new[3] & ~termios.ECHO)
+        try:
+            termios.tcsetattr(fd, termios.TCSANOW, new)
+        except (OSError, termios.error):
+            pass
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError, termios.error):
+                termios.tcsetattr(fd, termios.TCSANOW, old)
+
+
+def _main_thread() -> bool:
+    return threading.current_thread() is threading.main_thread()
+
+
+@contextlib.contextmanager
+def _signals_ignored():
+    """Ctrl-C, SIGHUP and SIGTERM are ignored inside, so a second press cannot cut a revoke or
+    the enrollment call short. Each call inside has its own time limit."""
+    if not _main_thread():
+        yield
+        return
+    old = {}
+    for s in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+        with contextlib.suppress(OSError, ValueError):
+            old[s] = signal.signal(s, signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        for s, h in old.items():
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(s, h)
+
+
+def gate_identity(port: int) -> tuple[Any, ...] | None:
+    """Something that changes when the gate on 127.0.0.1:``port`` restarts: the listening
+    process and its start time, and the clear token file's stat. None when nothing is known."""
+    from .device_auth import clear_token_paths
+
+    parts: list[Any] = []
+    socks = [s for s in _proc_listeners(port) if s["address"] in ("127.0.0.1", "0.0.0.0", "::", "::ffff:127.0.0.1")]
+    pids = _pids_for_inodes({s["inode"] for s in socks}) if socks else {}
+    for pid in sorted(set(pids.values())):
+        try:
+            text = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+            parts.append((pid, int(text.rsplit(")", 1)[1].split()[19])))
+        except (OSError, ValueError, IndexError):
+            parts.append((pid, None))
+    for path in clear_token_paths():
+        try:
+            st = os.stat(path, follow_symlinks=False)
+        except OSError:
+            continue
+        parts.append((str(path), st.st_ino, st.st_mtime_ns))
+    return tuple(parts) if parts else None
+
+
+def _device_doc(d: Any) -> dict[str, Any] | None:
+    if not isinstance(d, dict) or not isinstance(d.get("device_id"), str) or not pl._DEVICE_ID.fullmatch(d["device_id"]):
+        return None
+    return d
+
+
+class _PairRun:
+    """One run of `robot-gate phone pair`: every pairing id it began, every device that used one
+    of its codes, and whether a key was enrolled. :meth:`finish` runs however the run ends."""
+
+    def __init__(self, args: Any, term: PairTerminal) -> None:
+        self.args = args
+        self.term = term
+        self.port = DEFAULT_GATE_PORT
+        self.cell: Path | None = None
+        self.pdir: Path | None = None
+        self.token: ClearToken | None = None
+        self.token_changed = False
+        self.ident: tuple[Any, ...] | None = None
+        self.robot = "this robot"
+        self.pairing_ids: list[str] = []
+        self.devices_seen: set[str] = set()
+        self.enrolled = False
+        self.enrolled_device: str | None = None
+        self.screen = False
+        self.resized = False
+        self.said_end = False
+
+    # -- output --
+
+    def mark(self, sign: str, text: str) -> None:
+        self.term.line(f"{sign} {text}")
+
+    def fail(self, text: str, code: int = 1, *, sign: str = BAD, extra: list[str] | None = None) -> PairFailed:
+        self.leave_screen()
+        self.mark(sign, text)
+        for ln in extra or ():
+            self.term.line(ln)
+        self.said_end = True
+        return PairFailed(code)
+
+    def enter_screen(self) -> None:
+        if not self.screen:
+            self.term.write(pair_qr.ALT_SCREEN_ON + pair_qr.CURSOR_HIDE + pair_qr.CLEAR)
+            self.screen = True
+
+    def leave_screen(self) -> None:
+        """Leave the alternate screen: the QR is gone from the window and from its scrollback."""
+        if self.screen:
+            self.screen = False
+            self.term.write(pair_qr.RESET + pair_qr.CLEAR + pair_qr.ALT_SCREEN_OFF + pair_qr.CURSOR_SHOW)
+
+    # -- the gate --
+
+    def console(self, method: str, path: str, obj: dict[str, Any] | None, *,
+                timeout: float = 8.0) -> tuple[int, dict[str, Any]]:
+        """A console call on the loopback gate with the clear token, after the check that this
+        user holds the port. On 401 the token is read again once (a restarted gate writes a new
+        one); with --ask-token it is asked again once."""
+        assert self.token is not None
+        pl.check_gate_listener(self.port, None)
+        body = None if obj is None else json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        status, doc = pl.console_call(method, path, body, self.token.get(), self.port, timeout=timeout)
+        if status != 401:
+            return status, doc
+        if self.token.source == "file" and not getattr(self.args, "ask_token", False):
+            value, _why = read_clear_token_file()
+            if not value or value == self.token.get():
+                return status, doc
+            self.token.replace(value, "file")
+            value = ""
+        else:
+            return status, doc
+        self.token_changed = True
+        pl.check_gate_listener(self.port, None)
+        return pl.console_call(method, path, body, self.token.get(), self.port, timeout=timeout)
+
+    def gate_restarted(self) -> bool:
+        if self.token_changed:
+            return True
+        now = gate_identity(self.port)
+        if self.ident is None or now is None:
+            return False
+        return now != self.ident
+
+    def get_json(self, path: str) -> dict[str, Any] | None:
+        doc, _err = fetch_json(f"{pl.gate_url(self.port)}{path}")
+        return doc
+
+    # -- the token (step 3) --
+
+    def get_token(self) -> None:
+        why = "--ask-token was given"
+        if not getattr(self.args, "ask_token", False):
+            value, why = read_clear_token_file()
+            if value:
+                self.token = ClearToken(value, "file")
+                value = ""
+                status = self.prove_token()
+                if status == 200:
+                    self.mark(OK, "Read the gate's clear token from its file (not shown, not saved).")
+                    return
+                if status != 401:
+                    raise self.fail(f"The gate did not answer the token check (HTTP {status}). Nothing was started.", 1)
+                why = "the gate did not accept the clear token in its file (it may be from an earlier run of the gate)"
+                self.token.clear()
+            self.mark(NOTE, f"Could not use the gate's clear token file: {why}.")
+        else:
+            self.mark(NOTE, "Asking for the clear token, because --ask-token was given.")
+        typed = self.term.read_secret("Type the gate's clear token once (not shown): ").strip()
+        if not _TOKEN_TEXT.fullmatch(typed or ""):
+            raise self.fail("No usable clear token was typed. Nothing was started.", 2)
+        self.token = ClearToken(typed, "typed")
+        typed = ""
+        status = self.prove_token()
+        if status != 200:
+            raise self.fail("The gate did not accept that clear token. Nothing was started.", 2)
+        self.mark(OK, "The gate accepted the clear token (not shown, not saved).")
+
+    def prove_token(self) -> int:
+        """GET /v1/console/tls with the token: a console route with no side effect."""
+        assert self.token is not None
+        try:
+            pl.check_gate_listener(self.port, None)
+            status, _doc = pl.console_call("GET", "/v1/console/tls", None, self.token.get(), self.port)
+        except pl.ConsoleRequestFailed as exc:
+            raise self.fail(f"The token check did not reach the gate: {_clean(exc, 200)}. Nothing was started.", 1) from None
+        return status
+
+    # -- the steps --
+
+    def main(self) -> int:
+        t, args = self.term, self.args
+        try:
+            _url, self.port = resolve_gate_port(getattr(args, "gate_port", None))
+            gate = probe_gate(self.port)
+        except pl.LinkSetupError as exc:
+            raise self.fail(str(exc), 2) from None
+        arg_dir = getattr(args, "dir", None)
+        shown_dir = shlex.quote(str(Path(arg_dir).expanduser().resolve() if arg_dir else Path(".").resolve()))
+        if gate.listener == "other":
+            raise self.fail(f"127.0.0.1:{self.port} is held by another user, so the clear token is not sent there. "
+                            "Nothing was started.", 2)
+        if gate.health is None:
+            raise self.fail("The gate is not running. Start it: robot-gate install-systemd --user-unit "
+                            f"--dir {shown_dir} --now", 2)
+        problem = version_problem(gate.trusted_health)
+        if problem:
+            raise self.fail(problem, 2)
+        cell = resolve_cell_dir(arg_dir, gate.trusted_health)
+        ws = (gate.trusted_health or {}).get("workspace")
+        if isinstance(ws, str) and ws and not _same_dir(ws, cell):
+            raise self.fail(f"The gate on {gate.url} serves {_clean(ws, 200)}, not {cell}. Run this again with "
+                            f"--dir {shlex.quote(ws)}.", 2)
+        self.cell = cell
+        self.pdir = state_dir_for(cell, getattr(args, "state_dir", None))
+        # Step 1: one pairing at a time (S15).
+        if pl.read_pairing_window(self.pdir) is not None:
+            raise self.fail(ANOTHER_OPEN_LINE, 1, extra=[
+                "   It closes when that pairing ends, and by itself within 2 minutes. Then run this again."])
+        self.ident = gate_identity(self.port)
+
+        # Step 2: preflight.
+        self.mark(OK, f"The gate answers at {gate.url} (robot-gate {__version__}), cell {cell}.")
+        pending = self.get_json("/v1/pending")
+        if pending is None or pending.get("available") is not True:
+            raise self.fail("Approvals are not available at this gate (the rcan package is not installed). "
+                            'Install it: uv tool install --reinstall "robot-gate[robot]", then restart the gate.', 2)
+        self.mark(OK, "Approvals are available (rcan is installed).")
+        name = _clean(pending.get("cell_id"), 64)
+        if name:
+            self.robot = name
+        if not close_loose_secrets(cell, PAIR_COMMAND, t, state_dir=self.pdir, stdin=t.inp, stdout=t.out,  # type: ignore[arg-type]
+                                   ask=t.ask):
+            self.said_end = True
+            raise PairFailed(2)
+        self.mark(OK, "The cell's secret folders and files are closed to other users.")
+        link = self.ensure_link()
+        self.mark(OK, f"The phone link is on: https://{link['address']}:{link['port']}.")
+        host = self.qr_host(link)
+        port = int(link["port"])
+        self.mark(OK, f"The pairing QR gives phones the address {host}:{port}.")
+
+        # A phone already paired: ask before anything changes.
+        devices = (self.get_json("/v1/pair/devices") or {}).get("devices") or []
+        if any(_device_doc(d) and d.get("kind") == "phone" and not d.get("revoked") and not d.get("provisional")
+               for d in devices):
+            answer = t.ask(ALREADY_PAIRED_QUESTION).strip().lower()
+            if answer not in ("y", "yes"):
+                t.line("Nothing was changed.")
+                t.line("Next: robot-gate go-live")
+                self.said_end = True
+                return 0
+
+        # Step 3: the clear token.
+        self.get_token()
+
+        # Step 4 and 5: the QR, then wait for a phone.
+        found = None
+        n = pair_qr.modules(pair_qr.make_qr(_sample_link(host, port)))
+        for round_no in range(FRESH_CODES + 1):
+            self.wait_for_room(n)
+            pid, plink, expires_at_ms = self.begin(host, port, link["tls_sha256"])
+            outcome = self.show_and_wait(pid, plink, expires_at_ms)
+            plink = ""
+            pl.close_pairing_window(self.pdir, pairing_id=pid)
+            if outcome[0] == "phone":
+                found = outcome
+                break
+            self.leave_screen()
+            kind = outcome[0]
+            if kind == "restarted":
+                raise self.fail(RESTARTED_LINE)
+            if kind == "replaced":
+                raise self.fail("Another pairing started at this robot, so this one stopped. Nothing was enrolled.")
+            if kind == "gate_down":
+                raise self.fail("The gate stopped answering during pairing. Nothing was enrolled.", 1,
+                                extra=["   Check the gate (robot-gate phone status), then run robot-gate phone pair again."])
+            if kind == "no_enrollment":
+                raise self.fail("A device used the pairing QR without an approver key. HearAura always sends one, so "
+                                "it was not your phone. Nothing was enrolled.")
+            if kind == "used":
+                self.mark(BAD, "A device used the pairing QR, but the robot did not let it in. Pairing needs "
+                               "HearAura 1.8.1 or later, which shows a match code. Update HearAura on the phone.")
+                self.mark(NOTE, "If your phone did not scan this code, another device used it.")
+            else:
+                self.mark(NOTE, "The pairing QR ran out and no phone paired with it. It no longer works.")
+            left = FRESH_CODES - round_no
+            if not left:
+                raise self.fail("No phone paired. Run robot-gate phone pair again when the phone is ready.")
+            answer = t.ask(f"Press Enter for a fresh code ({left} left), or type q and Enter to stop: ")
+            if answer.strip().lower() in ("q", "quit", "stop", "n", "no"):
+                raise Stopped("q")
+        assert found is not None
+        self.leave_screen()  # the QR is gone before anything else is asked
+        _kind, dev, enrollment = found
+        label = _clean(dev.get("label"), 64) or "a phone with no name"
+        self.mark(OK, f"A phone connected: {label}.")
+
+        # Step 6 and 7: the match code, then enroll.
+        return self.confirm_and_enroll(dev, enrollment)
+
+    def ensure_link(self) -> dict[str, Any]:
+        assert self.pdir is not None
+        link = running_link(self.pdir)
+        if link is not None:
+            return link
+        self.mark(NOTE, "The phone link is off. Turning it on now.")
+        buf = _Lines()
+        on_args = SimpleArgs(self.args, json=False, new_certificate=False)
+        rc = globals()["cmd_on"](on_args, buf, stdin=self.term.inp, stdout=self.term.out, ask=self.term.ask)
+        for ln in buf.lines():
+            if not ln.startswith("Next:"):
+                self.term.line(f"   {ln}")
+        if rc != 0:
+            raise self.fail("The phone link did not start, so no phone can reach this robot. Nothing was started.",
+                            2 if rc == 2 else 1)
+        link = running_link(self.pdir)
+        if link is None:
+            raise self.fail("The phone link does not answer on its address. Nothing was started.", 1,
+                            extra=[f"   See: journalctl --user -u {UNIT_NAME} -n 50"])
+        return link
+
+    def qr_host(self, link: dict[str, Any]) -> str:
+        args = self.args
+        try:
+            host = qr_address(link, host=getattr(args, "host", None), ip=getattr(args, "ip", None))
+        except pl.LinkSetupError:
+            try:
+                host = qr_address(link, host=getattr(args, "host", None), ip=getattr(args, "ip", None),
+                                  lan_ip=pl.detect_lan_address())
+            except pl.LinkSetupError as exc:
+                raise self.fail(f"{exc}.", 2) from None
+        low = host.lower()
+        if low == "localhost" or low.endswith(".localhost") or low.startswith("127.") or low.startswith("0."):
+            raise self.fail(f"The phone link gives phones the address {host}, which points a phone at itself. "
+                            "Pass --ip ADDRESS or --host NAME with this computer's address on the robot's network.", 2)
+        return low
+
+    def wait_for_room(self, n: int) -> None:
+        """Check the window size before a code is made, and say exactly what is needed."""
+        while True:
+            cols, rows = self.term.size()
+            extra = self._extra_rows(cols)
+            if pair_qr.fit_border(n, cols, rows, extra) is not None:
+                return
+            need_c, need_r = pair_qr.needed(n, self._extra_rows(max(cols, n + 2 * pair_qr.QUIET_MIN)))
+            self.mark(NOTE, f"The window is too small for the pairing QR: it needs at least {need_c} columns and "
+                            f"{need_r} rows, and it has {cols} columns and {rows} rows.")
+            answer = self.term.ask("   Make it bigger or zoom out (Ctrl and minus), then press Enter. "
+                                   "q and Enter stops: ")
+            if answer.strip().lower() in ("q", "quit", "stop"):
+                raise Stopped("q")
+
+    def _extra_rows(self, cols: int) -> int:
+        n = pair_qr.wrapped_rows(SCAN_LINE, cols) + 1  # the line under the QR, then the countdown
+        if getattr(self.args, "text", False):
+            n += pair_qr.wrapped_rows("x" * 160, cols)
+        return n
+
+    def begin(self, host: str, port: int, tls_sha256: str) -> tuple[str, str, int]:
+        """Step 4: pair/begin at the gate, then the link's pairing window."""
+        from . import pairing as pg
+
+        assert self.pdir is not None
+        try:
+            status, doc = self.console("POST", "/v1/pair/begin", {
+                "gate_url": f"https://{host}:{port}", "tls_sha256": tls_sha256, "require_match_code": True})
+        except pl.ConsoleRequestFailed as exc:
+            raise self.fail(f"The gate did not start a pairing: {_clean(exc, 200)}.") from None
+        if status == 401:
+            raise self.fail("The gate did not accept the clear token any more. Nothing was started.", 2)
+        if status != 200:
+            raise self.fail(f"The gate did not start a pairing (HTTP {status} {_clean(doc.get('code'), 40)}).")
+        pid = doc.get("pairing_id")
+        plink = doc.get("link")
+        expires = doc.get("expires_at_ms")
+        code = (doc.get("qr") or {}).get("one_time_code") if isinstance(doc.get("qr"), dict) else None
+        secret = doc.get("secret")
+        doc.clear()
+        if not (isinstance(pid, str) and pl._DEVICE_ID.fullmatch(pid)):
+            raise self.fail("The gate's pairing reply had no pairing id. Nothing was shown.")
+        self.pairing_ids.append(pid)
+        if not isinstance(plink, str) or not plink:
+            raise self.fail("The gate made no pairing link for this address, so there is no QR to show. "
+                            "Pass --ip ADDRESS to use this computer's LAN address.", 2)
+        try:
+            _prefix, rest = pair_qr.split_link(plink)
+            parts = rest.split("/")
+            ok = (len(parts) == 5 and parts[0] == pg.PAIRING_LINK_VERSION
+                  and parts[1] == f"{host.upper()}:{port}" and parts[3] == pg.tls_pin_text(tls_sha256)
+                  and isinstance(secret, str) and parts[2] == secret
+                  and isinstance(code, str) and pg.derive_one_time_code(base64_b32(secret)) == code)
+        except ValueError:
+            ok = False
+        secret = ""
+        if not ok or not isinstance(expires, int) or isinstance(expires, bool):
+            raise self.fail("The gate's pairing link does not carry this phone link's address and certificate. "
+                            "Nothing was shown.")
+        pl.write_pairing_window(self.pdir, pairing_id=pid, expires_at_ms=expires,
+                                code_sha256=pg.one_time_code_sha256(code))
+        code = ""
+        return pid, plink, expires
+
+    def show_and_wait(self, pid: str, plink: str, expires_at_ms: int) -> tuple[Any, ...]:
+        """Draw the QR in the alternate screen with a countdown, and wait for the device whose
+        record carries ``pid``. Returns ("phone", device, enrollment) or why not."""
+        qr = globals()["make_pairing_qr"](plink)
+        n = pair_qr.modules(qr)
+        t = self.term
+        self.enter_screen()
+        state: dict[str, Any] = {"closed_at": None, "down_since": None, "no_enr_since": None}
+        last_left = None
+        next_poll = 0.0
+        self.resized = True
+        with t.echo(False):
+            while True:
+                left = int(expires_at_ms / 1000 - time.time())
+                if self.resized:
+                    self.resized = False
+                    self.draw(qr, n, plink, max(left, 0))
+                    last_left = left
+                elif left != last_left and left >= 0:
+                    t.write("\r\x1b[2K" + self._countdown(left, t.size()[0]))
+                    last_left = left
+                if time.monotonic() >= next_poll:
+                    next_poll = time.monotonic() + POLL_S
+                    got = self.poll(pid, expires_at_ms, state)
+                    if got is not None:
+                        return got
+                if left < 0:
+                    got = self.poll(pid, expires_at_ms, state, final=True)
+                    return got if got is not None else ("expired",)
+                try:
+                    line = t.read_line(min(POLL_S, 1.0))
+                except EOFError:
+                    raise Stopped("the input ended") from None
+                if line is not None and line.strip().lower() in ("q", "quit", "stop"):
+                    raise Stopped("q")
+
+    def _countdown(self, left: int, cols: int) -> str:
+        m, s = divmod(max(left, 0), 60)
+        long = f"This code works for {m}:{s:02d} more. q and Enter stops."
+        return long if len(long) <= cols else f"{m}:{s:02d} left. q and Enter stops."
+
+    def draw(self, qr: Any, n: int, plink: str, left: int) -> None:
+        t = self.term
+        cols, rows = t.size()
+        extra = self._extra_rows(cols)
+        q = pair_qr.fit_border(n, cols, rows, extra)
+        t.write(pair_qr.RESET + pair_qr.CLEAR)
+        if q is None:
+            need_c, need_r = pair_qr.needed(n, self._extra_rows(max(cols, n + 2 * pair_qr.QUIET_MIN)))
+            msg = (f"The window is too small for the pairing QR: it needs at least {need_c} columns and {need_r} "
+                   f"rows, and it has {cols} columns and {rows} rows. Make it bigger or zoom out; the code comes "
+                   "back by itself.")
+            for ln in pair_qr.wrap(msg, cols):
+                t.line(ln)
+        else:
+            for ln in pair_qr.render(pair_qr.matrix(qr, q), t.colors):
+                t.line(ln)
+            for ln in pair_qr.wrap(SCAN_LINE, cols):
+                t.line(ln)
+            if getattr(self.args, "text", False):
+                for ln in pair_qr.wrap(plink, cols):
+                    t.line(ln)
+        t.write(self._countdown(left, cols))
+
+    def poll(self, pid: str, expires_at_ms: int, state: dict[str, Any], *, final: bool = False) -> tuple[Any, ...] | None:
+        """One look at the gate's device and enrollment lists and at the link's window."""
+        assert self.pdir is not None
+        now = time.monotonic()
+        devs = self.get_json("/v1/pair/devices")
+        if devs is None:
+            if state["down_since"] is None:
+                state["down_since"] = now
+            if now - state["down_since"] >= GATE_DOWN_S or final:
+                return ("restarted",) if self.gate_restarted() else ("gate_down",)
+            return None
+        state["down_since"] = None
+        mine = [d for d in (devs.get("devices") or []) if _device_doc(d) and d.get("pairing_id") == pid]
+        for d in mine:
+            self.devices_seen.add(d["device_id"])
+        live = [d for d in mine if not d.get("revoked")]
+        if live:
+            dev = live[0]
+            enrs = (self.get_json("/v1/pair/enrollments") or {}).get("enrollments") or []
+            entry = next((e for e in enrs if isinstance(e, dict) and e.get("pairing_id") == pid
+                          and e.get("device_id") == dev["device_id"]), None)
+            if entry is not None and entry.get("match_code_supported") is not False:
+                return ("phone", dev, entry)
+            if state["no_enr_since"] is None:
+                state["no_enr_since"] = now
+            if now - state["no_enr_since"] >= NO_ENROLLMENT_GRACE_S or final:
+                return ("no_enrollment",)
+            return None
+        if mine:
+            return ("restarted",) if self.gate_restarted() else ("replaced",)
+        window = pl.read_pairing_window(self.pdir)
+        if window is not None and window.get("pairing_id") != pid:
+            return ("replaced",)
+        if window is None and time.time() * 1000 < expires_at_ms - 1000:
+            # The link closed the window: the right code was forwarded once (or the link was
+            # turned off). Give the gate a moment to list the device.
+            if state["closed_at"] is None:
+                state["closed_at"] = now
+            if now - state["closed_at"] >= USED_GRACE_S or final:
+                return ("restarted",) if self.gate_restarted() else ("used",)
+        return None
+
+    def ask_code(self, deadline: float) -> str:
+        t = self.term
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _CodeTimeout
+            t.write(CODE_PROMPT)
+            try:
+                line = t.read_line(remaining)
+            except EOFError:
+                raise Stopped("the input ended") from None
+            if line is None:
+                t.line("")
+                raise _CodeTimeout
+            # The typed digits do not stay on the screen (B3 red team F2b). They are useless
+            # after this run anyway: each pairing has its own nonce.
+            t.write(ERASE_PREVIOUS_LINE)
+            if line.strip().lower() in ("q", "quit", "stop"):
+                raise Stopped("q")
+            digits = re.sub(r"\s", "", line)
+            if re.fullmatch(r"[0-9]{6}", digits):
+                return digits
+            self.mark(BAD, "That is not 6 digits. Nothing was sent and no try was used.")
+
+    def confirm_and_enroll(self, dev: dict[str, Any], enrollment: dict[str, Any]) -> int:
+        t = self.term
+        dev_id = dev["device_id"]
+        pid = enrollment["pairing_id"]
+        if enrollment.get("already_pinned") is True:
+            t.line(ALREADY_PINNED_LINE)
+        try:
+            ttl = float(enrollment.get("expires_in_s") or 600)
+        except (TypeError, ValueError):
+            ttl = 600.0
+        deadline = time.monotonic() + max(5.0, min(ttl, 600.0) - 2.0)
+        before = (self.get_json("/v1/pending") or {}).get("approvers")
+        while True:
+            try:
+                code = self.ask_code(deadline)
+            except _CodeTimeout:
+                raise self.fail("No code was typed in time. Nothing was enrolled.") from None
+            try:
+                with _signals_ignored():
+                    status, doc = self.console("POST", "/v1/approvers/enroll", {
+                        "pairing_id": pid, "match_code": code, "tier": "commission", "operator": "phone pair"},
+                        timeout=15.0)
+            except pl.ConsoleRequestFailed as exc:
+                raise self.fail(f"The gate did not answer the enrollment ({_clean(exc, 120)}), so this command "
+                                "cannot tell whether it took the code. Nothing more is sent; this run's device "
+                                "is removed.", extra=["   Run robot-gate phone status, then robot-gate phone pair again."]) from None
+            code = ""
+            err = _clean(doc.get("code"), 40)
+            if status == 200 and doc.get("enrolled") is True:
+                self.enrolled = True
+                self.enrolled_device = dev_id
+                break
+            if status == 409 and err == "MATCH_CODE_MISMATCH":
+                left = doc.get("attempts_left")
+                if isinstance(left, int) and not isinstance(left, bool) and left > 0:
+                    self.mark(BAD, f"That code does not match. {left} {'try' if left == 1 else 'tries'} left.")
+                    continue
+                raise self.fail(NO_MATCH_LINE)
+            if status == 409 and err == "ENROLLMENT_LOCKED":
+                raise self.fail(NO_MATCH_LINE)
+            if status == 404:
+                if self.gate_restarted():
+                    raise self.fail(RESTARTED_LINE)
+                raise self.fail("The robot no longer holds this pairing: it ran out or was cancelled. Nothing was "
+                                "enrolled. Run robot-gate phone pair again.")
+            if status == 401:
+                raise self.fail("The gate did not accept the clear token any more. Nothing was enrolled.", 1,
+                                extra=["   Run robot-gate phone pair again."])
+            why = _clean(doc.get("reason") or doc.get("detail") or err or f"HTTP {status}", 200)
+            raise self.fail(f"The robot did not enroll this phone: {why}. Nothing was enrolled.")
+
+        # Step 7: confirm with a GET that the gate now treats this device as a full approver's.
+        already = doc.get("already_pinned") is True
+        devs = (self.get_json("/v1/pair/devices") or {}).get("devices") or []
+        rec = next((d for d in devs if _device_doc(d) and d["device_id"] == dev_id), None)
+        pend = self.get_json("/v1/pending") or {}
+        count = pend.get("approvers")
+        full = rec is not None and not rec.get("revoked") and rec.get("provisional") is False and bool(rec.get("principal_id"))
+        counted = isinstance(count, int) and count >= 1 and (already or not isinstance(before, int) or count > before)
+        if not (full and counted):
+            raise self.fail("The gate answered that the phone was enrolled, but its device list or approver count "
+                            "does not show it yet.", 1, extra=["   Run robot-gate phone status to see what the gate holds."])
+        if already:
+            self.mark(OK, "Enrolled. This phone can approve again.")
+        else:
+            tier = str(doc.get("trust_level") or pend.get("trust_tier") or "")
+            mode = str(doc.get("mode") or "")
+            if tier.startswith("L0") and mode != "armed":
+                where = "The cell is at L0, disarmed."
+            else:
+                where = f"The cell is at {_clean(tier, 24) or 'an unknown level'}, {'armed' if mode == 'armed' else 'disarmed'}."
+            self.mark(OK, f"Enrolled. This phone can approve on {self.robot}. {where}")
+        t.line(HOLD_LINE)
+        t.line("Next: robot-gate go-live")
+        self.said_end = True
+        return 0
+
+    # -- the end, however it comes --
+
+    def finish(self, why: str | None) -> None:
+        """Leave the alternate screen, close this run's pairing windows, and revoke every device
+        that used one of this run's codes and was not enrolled. Runs on every way out."""
+        with _signals_ignored():
+            self.leave_screen()
+            if why is not None and not self.said_end:
+                self.term.line("")
+                if self.enrolled:
+                    self.mark(NOTE, f"{why} The phone was enrolled before that. Run robot-gate phone status.")
+                else:
+                    self.mark(NOTE, f"{why} Nothing was enrolled.")
+            if self.pdir is not None:
+                for pid in self.pairing_ids:
+                    with contextlib.suppress(OSError, ValueError):
+                        pl.close_pairing_window(self.pdir, pairing_id=pid)
+            try:
+                revoked, failed = self._sweep()
+            except Exception as exc:  # noqa: BLE001 - say what is left instead of stopping here
+                revoked = []
+                failed = [(d, type(exc).__name__) for d in sorted(self.devices_seen - {self.enrolled_device or ""})]
+            if revoked:
+                ids = ", ".join(revoked)
+                self.mark(OK, f"The device that used this run's pairing QR ({ids}) can no longer reach the robot.")
+            for dev, reason in failed:
+                self.mark(BAD, f"The gate still trusts {dev}: the revoke did not go through ({reason}).")
+                self.term.line(f"   When the gate answers, run: robot-gate phone remove {dev}")
+            if self.token is not None:
+                self.token.clear()
+
+    def _sweep(self) -> tuple[list[str], list[tuple[str, str]]]:
+        if not self.pairing_ids or self.token is None or not self.token.get():
+            return [], []
+        devs = self.get_json("/v1/pair/devices")
+        if devs is not None:
+            targets = {d["device_id"] for d in (devs.get("devices") or [])
+                       if _device_doc(d) and d.get("pairing_id") in self.pairing_ids and not d.get("revoked")}
+        else:
+            targets = set(self.devices_seen)
+        targets.discard(self.enrolled_device or "")
+        revoked: list[str] = []
+        failed: list[tuple[str, str]] = []
+        for dev in sorted(targets):
+            try:
+                status, doc = self.console("POST", "/v1/pair/revoke",
+                                           {"device_id": dev, "reason": "phone_pair_not_enrolled"}, timeout=5.0)
+            except pl.ConsoleRequestFailed as exc:
+                failed.append((dev, _clean(exc, 120)))
+                continue
+            if status == 200 or status == 404:
+                if status == 200:
+                    revoked.append(dev)
+                continue
+            failed.append((dev, f"HTTP {status} {_clean(doc.get('code'), 40)}".strip()))
+        return revoked, failed
+
+
+class SimpleArgs:
+    """A copy of an argparse namespace with some members changed."""
+
+    def __init__(self, base: Any, **changes: Any) -> None:
+        self.__dict__.update(getattr(base, "__dict__", {}))
+        self.__dict__.update(changes)
+
+    def __getattr__(self, name: str) -> Any:
+        return None
+
+
+class _Lines:
+    """A text stream that keeps what is written, for output shown indented."""
+
+    def __init__(self) -> None:
+        self.text = ""
+
+    def write(self, s: str) -> int:
+        self.text += s
+        return len(s)
+
+    def flush(self) -> None:
+        pass
+
+    def lines(self) -> list[str]:
+        return [ln for ln in self.text.splitlines() if ln.strip()]
+
+
+def base64_b32(text: str) -> bytes:
+    import base64
+
+    return base64.b32decode(text + "=" * (-len(text) % 8))
+
+
+def _sample_link(host: str, port: int) -> str:
+    """A link of the same length as the real one for this address (for the window size check
+    before a code exists). It holds no secret."""
+    filler = "A" * 26
+    return f"{pair_qr.PREFIX}2/{host.upper()}:{port}/{filler}/{filler}/{filler}"
+
+
+def make_pairing_qr(link: str) -> Any:
+    """The QR for a pairing link (tests watch this one call)."""
+    return pair_qr.make_qr(link)
+
+
+@contextlib.contextmanager
+def _pair_signals(run: _PairRun):
+    """While inside: SIGTERM and SIGHUP stop the run like Ctrl-C, so every cleanup step runs; a
+    window size change asks for a redraw."""
+    if not _main_thread():
+        yield
+        return
+
+    def stop(signum: int, _frame: Any) -> None:
+        for s in (signal.SIGHUP, signal.SIGTERM):
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(s, signal.SIG_IGN)  # one is enough; the cleanup must not be cut short
+        # A hung-up terminal makes the writes fail, and PairTerminal then drops them; a SIGHUP
+        # sent by hand leaves the terminal working, so the screen is still put back.
+        raise Stopped("SIGHUP" if signum == signal.SIGHUP else "SIGTERM")
+
+    def winch(_signum: int, _frame: Any) -> None:
+        run.resized = True
+
+    old: dict[int, Any] = {}
+    for s, h in ((signal.SIGHUP, stop), (signal.SIGTERM, stop), (signal.SIGWINCH, winch)):
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            old[s] = signal.signal(s, h)
+    try:
+        yield
+    finally:
+        for s, h in old.items():
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(s, h)
+
+
+_STOP_WORDS = {
+    "q": "Stopped.",
+    "SIGTERM": "Stopped by SIGTERM.",
+    "SIGHUP": "Stopped: the terminal hung up (SIGHUP).",
+    "the input ended": "Stopped: the input ended.",
+}
+
+
+def cmd_pair(args: Any, out: TextIO | None = None, *, stdin: Any = None, stdout: Any = None,
+             env: dict[str, str] | None = None, term: PairTerminal | None = None) -> int:
+    """`robot-gate phone pair`: pair a phone and make it an approver (SPEC-PAIRING 3.4).
+
+    A person at the robot only. The clear token is read by this process, proved with
+    ``GET /v1/console/tls`` before anything is drawn, and never printed, logged, put in argv
+    or in the environment. However the run ends (enrolled, three wrong codes, q, Ctrl-C,
+    SIGTERM, SIGHUP, a closed terminal, a timeout, a gate restart, an error), it leaves the
+    alternate screen, closes the link's pairing window, and revokes every device that used one
+    of its codes and was not enrolled."""
+    env = dict(os.environ) if env is None else env
+    if term is None:
+        term = PairTerminal(stdin if stdin is not None else sys.stdin,
+                            stdout if stdout is not None else (out if out is not None else sys.stdout), env)
+    refusal = person_only(PAIR_COMMAND, stdin=term.inp, stdout=term.out, env=env)
+    if refusal:
+        term.line(refusal)
+        return 2
+    globals()["limit_core_dumps"]()
+    run = _PairRun(args, term)
+    why: str | None = None
+    with _pair_signals(run):
+        try:
+            return run.main()
+        except PairFailed as exc:
+            return exc.code
+        except Stopped as exc:
+            why = _STOP_WORDS.get(exc.why, "Stopped.")
+            return 1
+        except KeyboardInterrupt:
+            why = "Stopped (Ctrl-C)."
+            return 1
+        except Exception as exc:  # noqa: BLE001 - every way out runs the cleanup below
+            why = f"{PAIR_COMMAND} stopped on an unexpected error ({type(exc).__name__})."
+            return 1
+        finally:
+            run.finish(why)

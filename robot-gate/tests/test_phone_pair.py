@@ -1,0 +1,895 @@
+"""`robot-gate phone pair` end to end (SPEC-PAIRING 3.4), and `phone remove`'s token.
+
+Every test runs the whole command against robot-gate's REAL app (``create_app`` in a temporary
+cell, served on a random loopback port) with a REAL phone link in front of it, and a phone
+(``hitl_support.Phone``) that pairs through the link the way HearAura 1.8.1 does. The person at
+the terminal is a scripted stand-in (``FakeTerm``) that answers each prompt; the signals the
+command handles are sent to this process while the command runs. ``test_phone_pair_pty.py``
+runs the command in a child process on a real pseudo-terminal.
+
+Made-up keys and tokens only, in temporary folders. Nothing here reaches a real gate, a real
+phone or a servo bus.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import signal
+import tempfile
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Callable
+
+import pytest
+from hitl_support import Phone
+from phone_link_support import LinkClient, RealGateRig
+
+from robot_gate import pair_qr
+from robot_gate import pairing as pg
+from robot_gate import phone_cli
+from robot_gate import phone_link as pl
+
+FIXTURES = Path(__file__).parent / "fixtures" / "pairing"
+
+
+@pytest.fixture(autouse=True)
+def _safe_process(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """No prctl or core limit inside the test process, and the temp-folder fallback of the clear
+    token locator points into a test folder, never at this machine's own temp folder."""
+    monkeypatch.setattr(phone_cli, "make_undumpable", lambda: True)
+    monkeypatch.setattr(phone_cli, "limit_core_dumps", lambda: None)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path_factory.mktemp("tmpdir")))
+
+
+@pytest.fixture()
+def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    r = RealGateRig(tmp_path / "cell", monkeypatch)
+    real = phone_cli.make_pairing_qr
+
+    def spy(link: str) -> Any:
+        r.links.append(link)
+        return real(link)
+
+    monkeypatch.setattr(phone_cli, "make_pairing_qr", spy)
+    try:
+        yield r
+    finally:
+        r.close()
+
+
+# --- The person at the terminal ---------------------------------------------------------------
+
+
+class _TtyIO(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+class FakeTerm(phone_cli.PairTerminal):
+    """A terminal whose person is ``handler(term, context)``. The context is what the command is
+    waiting for: "wait" (the QR is up), "code", "question", "fresh", "room", "secret" or "other".
+    The handler returns the line typed, or None for nothing typed (yet)."""
+
+    def __init__(self, handler: Callable[["FakeTerm", str], str | None], *, size: tuple[int, int] = (100, 60),
+                 env: dict[str, str] | None = None) -> None:
+        super().__init__(_TtyIO(), _TtyIO(), env or {"COLORTERM": "truecolor", "TERM": "xterm-256color"})
+        self.handler = handler
+        self.cols, self.rows = size
+        self.calls: list[str] = []
+
+    def size(self) -> tuple[int, int]:
+        return self.cols, self.rows
+
+    def text(self) -> str:
+        return self.out.getvalue()
+
+    def context(self) -> str:
+        text = self.text()
+        if text.endswith(phone_cli.CODE_PROMPT):
+            return "code"
+        if text.endswith("[y/N] "):
+            return "question"
+        last = text.rsplit("\n", 1)[-1]
+        if "fresh code" in last:
+            return "fresh"
+        if "Make it bigger" in last:
+            return "room"
+        if text.rfind(pair_qr.ALT_SCREEN_ON) > text.rfind(pair_qr.ALT_SCREEN_OFF):
+            return "wait"
+        return "other"
+
+    def read_line(self, timeout: float | None) -> str | None:
+        ctx = self.context()
+        self.calls.append(ctx)
+        got = self.handler(self, ctx)
+        if got is not None and ctx != "wait":
+            self.write(got + "\n")  # a terminal echoes what is typed, then the line end
+        if got is None:
+            if ctx == "wait":
+                time.sleep(min(timeout if timeout is not None else 0.05, 0.05))
+                return None
+            if ctx == "code" and timeout is not None:
+                time.sleep(timeout)  # nobody typed
+                return None
+            raise EOFError
+        return got
+
+    def read_secret(self, prompt: str) -> str:
+        self.write(prompt)
+        got = self.handler(self, "secret")
+        self.line("")
+        return got or ""
+
+    def echo(self, on: bool):  # type: ignore[override]
+        import contextlib
+
+        return contextlib.nullcontext()
+
+
+def args(**kw: Any) -> SimpleNamespace:
+    base = dict(gate_port=None, dir=None, state_dir=None, port=8795, bind="lan", bearers_file=None, host=None,
+                ip=None, surface=None, model_surface=None, text=False, ask_token=False, json=False)
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+def run(rig: RealGateRig, handler: Callable[[FakeTerm, str], str | None], **kw: Any) -> tuple[int, FakeTerm]:
+    size = kw.pop("size", (100, 60))
+    env = kw.pop("env", None)
+    term = FakeTerm(handler, size=size, env=env)
+    rc = phone_cli.cmd_pair(args(gate_port=rig.gate_port, **kw), term=term, env={})
+    return rc, term
+
+
+class Person:
+    """A person with a phone: pairs when the QR is up, then types what ``codes`` gives."""
+
+    def __init__(self, rig: RealGateRig, phone: Phone, *, codes: list[str] | None = None, label: str = "Test iPhone",
+                 send_client: bool = True) -> None:
+        self.rig = rig
+        self.phone = phone
+        self.codes = codes
+        self.label = label
+        self.send_client = send_client
+        self.result: dict[str, Any] | None = None
+        self.paired_links: list[str] = []
+
+    def pair(self) -> dict[str, Any]:
+        link = self.rig.links[-1]
+        client = LinkClient(self.rig.link_port)
+        hello = client.hello()
+        assert hello.status == 200 and hello.json() == {"schema": pl.HELLO_SCHEMA, "pairing_open": True}, hello.body
+        self.result = self.phone.pair_with_link(client, link, device_label=self.label, send_client=self.send_client,
+                                                tls_seen_sha256=client.seen_sha256)
+        self.paired_links.append(link)
+        return self.result
+
+    def right_code(self) -> str:
+        assert self.result is not None and self.result["status"] == 200, self.result
+        c = self.result["match_code"]
+        return f"{c[:3]} {c[3:]}"
+
+    def wrong_code(self) -> str:
+        right = self.result["match_code"] if self.result and "match_code" in self.result else ""
+        return "000000" if right != "000000" else "111111"
+
+    def __call__(self, term: FakeTerm, ctx: str) -> str | None:
+        if ctx == "wait":
+            if self.rig.links and self.rig.links[-1] not in self.paired_links:
+                self.pair()
+            return None
+        if ctx == "code":
+            if self.codes:
+                c = self.codes.pop(0)
+                return self.right_code() if c == "right" else (self.wrong_code() if c == "wrong" else c)
+            return self.right_code()
+        if ctx == "question":
+            return "y"
+        if ctx == "fresh":
+            return ""
+        return None
+
+
+def screen_left(text: str) -> bool:
+    """Every time the alternate screen was entered it was left again, after the last QR line."""
+    if pair_qr.ALT_SCREEN_ON not in text:
+        return pair_qr.UPPER_HALF not in text
+    return text.count(pair_qr.ALT_SCREEN_ON) == text.count(pair_qr.ALT_SCREEN_OFF) and (
+        text.rfind(pair_qr.ALT_SCREEN_OFF) > text.rfind(pair_qr.UPPER_HALF))
+
+
+def plain(text: str) -> str:
+    """The output without the alternate screen's content and without escape sequences: what stays
+    in the window after the run."""
+    text = re.sub(re.escape(pair_qr.ALT_SCREEN_ON) + ".*?" + re.escape(pair_qr.ALT_SCREEN_OFF), "\n", text,
+                  flags=re.S)
+    text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
+    return "\n".join(ln for ln in text.splitlines() if pair_qr.UPPER_HALF not in ln)
+
+
+def device_for(rig: RealGateRig, pairing_id: str) -> list[dict]:
+    return [d for d in rig.devices() if d.get("pairing_id") == pairing_id]
+
+
+def assert_no_token_anywhere(rig: RealGateRig, term: FakeTerm) -> None:
+    """The made-up clear token is in no output, no argument, no environment variable and no
+    file other than the gate's own token file."""
+    from robot_gate.device_auth import clear_token_paths
+
+    token = rig.token()
+    assert token and token not in term.text()
+    assert all(token not in v for v in os.environ.values())
+    import sys
+
+    assert all(token not in a for a in sys.argv)
+    own = {p.resolve() for p in clear_token_paths() if p.exists()}
+    for base in (rig.root, Path(os.environ["XDG_RUNTIME_DIR"]), Path(tempfile.gettempdir())):
+        for path in base.rglob("*"):
+            if path.is_file() and path.resolve() not in own:
+                assert token.encode() not in path.read_bytes(), path
+
+
+# --- The normal case ------------------------------------------------------------------------
+
+
+def test_right_code_first_time(rig: RealGateRig) -> None:
+    phone = Phone("approver-new-phone")
+    person = Person(rig, phone)
+    before = rig.approver_count()
+    rc, term = run(rig, person)
+    text = plain(term.text())
+    assert rc == 0, text
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    assert lines[0] == f"[ok] The gate answers at http://127.0.0.1:{rig.gate_port} (robot-gate {phone_cli.__version__}), cell {rig.root.resolve()}."
+    assert "[ok] Approvals are available (rcan is installed)." in lines
+    assert "[ok] The cell's secret folders and files are closed to other users." in lines
+    assert f"[ok] The phone link is on: https://robot.local:{rig.link_port}." in lines
+    assert f"[ok] The pairing QR gives phones the address robot.local:{rig.link_port}." in lines
+    assert "[ok] Read the gate's clear token from its file (not shown, not saved)." in lines
+    screen = term.text().split(pair_qr.ALT_SCREEN_ON, 1)[1].split(pair_qr.ALT_SCREEN_OFF, 1)[0]
+    assert phone_cli.SCAN_LINE in " ".join(screen.split())  # under the QR, wrapped to the window
+    assert phone_cli.SCAN_LINE not in text  # gone with the alternate screen
+    assert "[ok] A phone connected: Test iPhone." in lines
+    cell_id = rig.runtime.hitl.cell_id()
+    assert lines[-3:] == [f"[ok] Enrolled. This phone can approve on {cell_id}. The cell is at L0, disarmed.",
+                          phone_cli.HOLD_LINE, "Next: robot-gate go-live"]
+    assert screen_left(term.text())
+    # The gate pinned the key and made the bearer full; the link's window is closed.
+    assert rig.approver_count() == before + 1
+    (dev,) = device_for(rig, person.result["pairing_id"])
+    assert dev["revoked"] is False and dev["provisional"] is False and dev["principal_id"]
+    assert pl.read_pairing_window(rig.phone_dir) is None
+    assert not (rig.phone_dir / pl.PAIR_WINDOW_NAME).exists()
+    # The typed code does not stay on the screen (B3 red team F2b): the prompt line is erased.
+    raw = term.text()
+    assert raw.count(phone_cli.CODE_PROMPT) == 1
+    after = raw.split(phone_cli.CODE_PROMPT, 1)[1]
+    assert after.split("\n", 1)[1].startswith(phone_cli.ERASE_PREVIOUS_LINE)
+    # Without --text the link (and so the secret it carries) is drawn only as the QR.
+    secret = rig.links[0].split("/")[-3]
+    assert len(secret) == 26 and secret not in raw
+    assert_no_token_anywhere(rig, term)
+
+
+def test_the_exact_example_body_through_the_real_link(rig: RealGateRig) -> None:
+    """SPEC-PAIRING section 9: the example request of 3.2, byte for byte, through the real link
+    to the real gate, with the vectors of 3.1 and 3.3; the person types 263 653."""
+    pm = rig.runtime.pairing
+    pm.secret_source = lambda: bytes(range(0x10, 0x20))
+    pm.pairing_id_source = lambda: "pair-0123456789ab"
+    pm.nonce_source = lambda: "ffeeddccbbaa99887766554433221100"
+    body = (FIXTURES / "pair-complete-request.json").read_bytes().strip()
+    replies: list[Any] = []
+
+    def person(term: FakeTerm, ctx: str) -> str | None:
+        if ctx == "wait" and not replies:
+            link = rig.links[-1]
+            assert link == (f"hearaura://robot/pair/2/ROBOT.LOCAL:{rig.link_port}/CAIREEYUCULBOGAZDINRYHI6D4/"
+                            f"{pg.tls_pin_text(rig.link.pin)}/{link.rsplit('/', 1)[1]}")
+            replies.append(LinkClient(rig.link_port).request("POST", "/v1/pair/complete", body))
+            return None
+        if ctx == "code":
+            return "263 653"
+        return None
+
+    rc, term = run(rig, person)
+    assert rc == 0, plain(term.text())
+    reply = replies[0]
+    assert reply.status == 200, reply.body
+    doc = reply.json()
+    assert doc["pairing_id"] == "pair-0123456789ab" and doc["provisional"] is True
+    assert doc["enrollment"]["match_nonce"] == "ffeeddccbbaa99887766554433221100"
+    assert doc["enrollment"]["fingerprint"] == "4aa154dd6b311e32391b38f84017afd500507b8702853794171bf0edb5ac922f"
+    assert "[ok] A phone connected: HearAura iPhone." in plain(term.text())
+    assert "Enrolled. This phone can approve on" in plain(term.text())
+    (dev,) = device_for(rig, "pair-0123456789ab")
+    assert dev["provisional"] is False and not dev["revoked"]
+
+
+def test_wrong_twice_then_right(rig: RealGateRig) -> None:
+    person = Person(rig, Phone("approver-new-phone"), codes=["wrong", "wrong", "right"])
+    rc, term = run(rig, person)
+    text = plain(term.text())
+    assert rc == 0, text
+    assert "[!!] That code does not match. 2 tries left." in text
+    assert "[!!] That code does not match. 1 try left." in text
+    assert "Enrolled. This phone can approve on" in text
+
+
+def test_three_wrong_codes_revoke_and_enroll_nothing(rig: RealGateRig) -> None:
+    person = Person(rig, Phone("approver-new-phone"), codes=["wrong", "wrong", "wrong"])
+    before = rig.approver_count()
+    rc, term = run(rig, person)
+    text = plain(term.text())
+    assert rc == 1, text
+    assert phone_cli.NO_MATCH_LINE in text
+    assert "still trusts" not in text  # the gate revoked it on the lock: not a failure
+    assert rig.approver_count() == before
+    (dev,) = device_for(rig, person.result["pairing_id"])
+    assert dev["revoked"] is True
+    assert screen_left(term.text())
+    assert pl.read_pairing_window(rig.phone_dir) is None
+
+
+def test_malformed_codes_are_checked_here_and_use_no_try(rig: RealGateRig) -> None:
+    person = Person(rig, Phone("approver-new-phone"), codes=["12345", "abcdef", "1234567", "right"])
+    rc, term = run(rig, person)
+    text = plain(term.text())
+    assert rc == 0, text
+    assert text.count("[!!] That is not 6 digits. Nothing was sent and no try was used.") == 3
+    assert "tries left" not in text
+
+
+def test_a_second_device_racing_for_the_code(rig: RealGateRig) -> None:
+    """Two devices send the right code at once: exactly one gets in. When it is not the person's
+    phone, the person has no code to type; three misses revoke the other device."""
+    attacker = Phone("approver-attacker")
+    mine = Phone("approver-new-phone")
+    results: dict[str, Any] = {}
+    misses = ["wrong", "wrong", "wrong"]
+
+    def person(term: FakeTerm, ctx: str) -> str | None:
+        if ctx == "wait" and not results:
+            link = rig.links[-1]
+            barrier = threading.Barrier(2)
+
+            def go(name: str, phone: Phone) -> None:
+                client = LinkClient(rig.link_port)
+                client.hello()
+                barrier.wait()
+                results[name] = phone.pair_with_link(client, link, device_label=name)
+
+            threads = [threading.Thread(target=go, args=(n, p)) for n, p in (("Other device", attacker),
+                                                                             ("Test iPhone", mine))]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(30)
+            return None
+        if ctx == "code":
+            return "000000" if misses.pop() else None
+        return None
+
+    before = rig.approver_count()
+    rc, term = run(rig, person)
+    text = plain(term.text())
+    ok = [n for n, r in results.items() if r["status"] == 200]
+    assert len(ok) == 1, results
+    loser = next(r for n, r in results.items() if r["status"] != 200)
+    assert loser["status"] in (401, 403, 409, 429, 503), loser
+    winner = results[ok[0]]
+    if winner["match_code"] == "000000":
+        pytest.skip("the made-up key's match code happened to be 000000")
+    assert rc == 1, text
+    assert f"[ok] A phone connected: {ok[0]}." in text
+    assert phone_cli.NO_MATCH_LINE in text
+    assert rig.approver_count() == before
+    assert all(d["revoked"] for d in device_for(rig, winner["pairing_id"]))
+
+
+def test_the_code_runs_out_and_a_fresh_one_pairs(rig: RealGateRig, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pg, "PAIRING_TTL_S", 2.5)
+    phone = Phone("approver-new-phone")
+    person = Person(rig, phone)
+    rounds = {"n": 0}
+
+    def handler(term: FakeTerm, ctx: str) -> str | None:
+        if ctx == "wait" and len(rig.links) == 1:
+            return None  # nobody scans the first code
+        if ctx == "fresh":
+            rounds["n"] += 1
+            return ""
+        return person(term, ctx)
+
+    rc, term = run(rig, handler)
+    text = plain(term.text())
+    assert rc == 0, text
+    assert "[--] The pairing QR ran out and no phone paired with it. It no longer works." in text
+    assert "Press Enter for a fresh code (3 left), or type q and Enter to stop:" in text
+    assert rounds["n"] == 1 and len(rig.links) == 2 and rig.links[0] != rig.links[1]
+    assert "Enrolled. This phone can approve on" in text
+    assert screen_left(term.text())
+
+
+def test_codes_run_out_every_time(rig: RealGateRig, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pg, "PAIRING_TTL_S", 1.2)
+    monkeypatch.setattr(phone_cli, "FRESH_CODES", 1)
+    rc, term = run(rig, lambda t, ctx: "" if ctx == "fresh" else None)
+    text = plain(term.text())
+    assert rc == 1
+    assert text.rstrip().endswith("[!!] No phone paired. Run robot-gate phone pair again when the phone is ready.")
+    assert len(rig.links) == 2
+    assert pl.read_pairing_window(rig.phone_dir) is None
+
+
+@pytest.mark.parametrize("view_has_member", [False, True])
+def test_an_already_pinned_key_still_types_the_code(rig: RealGateRig, monkeypatch: pytest.MonkeyPatch,
+                                                     view_has_member: bool) -> None:
+    """The gate asks for the match code for a key it already pins. The extra sentence needs
+    ``already_pinned`` in GET /v1/pair/enrollments, which this gate does not list yet: without it
+    the sentence is skipped; with it (as the contract says the view carries it) it is shown."""
+    if view_has_member:
+        real_view = pg.PendingEnrollment.public_view
+        monkeypatch.setattr(pg.PendingEnrollment, "public_view",
+                            lambda self: {**real_view(self), "already_pinned": bool(self.already_pinned)})
+    md = rig.root / "ROBOT.md"
+    before = md.read_bytes()
+    person = Person(rig, rig.cell.phone)  # pinned in ROBOT.md by the cell
+    rc, term = run(rig, person)
+    text = plain(term.text())
+    assert rc == 0, text
+    assert person.result["reply"]["enrollment"]["already_pinned"] is True
+    assert (phone_cli.ALREADY_PINNED_LINE in text) is view_has_member
+    assert "[ok] Enrolled. This phone can approve again." in text
+    assert md.read_bytes() == before
+    (dev,) = device_for(rig, person.result["pairing_id"])
+    assert dev["provisional"] is False
+
+
+def test_a_phone_already_paired_is_asked_about(rig: RealGateRig) -> None:
+    rig.runtime.device_bearers.issue(label="Old iPhone", kind="phone", principal_id="approver-phone-1")
+    rc, term = run(rig, lambda t, ctx: "n" if ctx == "question" else None)
+    text = plain(term.text())
+    assert rc == 0
+    assert phone_cli.ALREADY_PAIRED_QUESTION.strip() in text
+    assert text.rstrip().endswith("Nothing was changed.\nNext: robot-gate go-live")
+    assert rig.links == []  # no code was made
+    person = Person(rig, Phone("approver-second-phone"))
+    rc, term = run(rig, person)
+    assert rc == 0, plain(term.text())
+
+
+def test_a_phone_without_match_codes_is_refused_with_the_update_sentence(rig: RealGateRig,
+                                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(phone_cli, "USED_GRACE_S", 0.5)
+    person = Person(rig, Phone("approver-old-app"), send_client=False)
+
+    def handler(term: FakeTerm, ctx: str) -> str | None:
+        if ctx == "fresh":
+            return "q"
+        return person(term, ctx)
+
+    rc, term = run(rig, handler)
+    text = plain(term.text())
+    assert rc == 1
+    assert person.result["status"] == 422 and person.result["reply"]["code"] == "MATCH_CODE_CLIENT_REQUIRED"
+    assert ("[!!] A device used the pairing QR, but the robot did not let it in. Pairing needs HearAura 1.8.1 or "
+            "later, which shows a match code. Update HearAura on the phone.") in text
+    assert "Stopped. Nothing was enrolled." in text
+    assert [d for d in rig.devices() if d.get("label") == "Test iPhone"] == []
+
+
+# --- Every way it can end -------------------------------------------------------------------
+
+
+def _stop(kind: str) -> None:
+    if kind == "ctrl-c":
+        raise KeyboardInterrupt
+    os.kill(os.getpid(), signal.SIGTERM if kind == "sigterm" else signal.SIGHUP)
+    time.sleep(1)
+    raise AssertionError("the signal did not stop the run")
+
+
+@pytest.mark.parametrize("kind", ["ctrl-c", "sigterm", "sighup"])
+@pytest.mark.parametrize("stage", ["token", "qr", "just-paired", "code"])
+def test_stopping_at_each_stage_cleans_up(rig: RealGateRig, stage: str, kind: str) -> None:
+    """Ctrl-C, SIGTERM and SIGHUP at each stage: the alternate screen is left, the link's window
+    is closed, and the device of this run's pairing (if any) is revoked (B3 red team H1, H2)."""
+    person = Person(rig, Phone("approver-new-phone"))
+
+    def handler(term: FakeTerm, ctx: str) -> str | None:
+        if stage == "token" and ctx == "secret":
+            _stop(kind)
+        if stage == "qr" and ctx == "wait":
+            _stop(kind)
+        if stage == "just-paired" and ctx == "wait":
+            person.pair()  # the phone gets in, and the run stops before it looks again
+            _stop(kind)
+        if stage == "code" and ctx == "code":
+            _stop(kind)
+        return person(term, ctx)
+
+    rc, term = run(rig, handler, ask_token=(stage == "token"))
+    text = plain(term.text())
+    assert rc == 1, text
+    words = {"ctrl-c": "Stopped (Ctrl-C).", "sigterm": "Stopped by SIGTERM.",
+             "sighup": "Stopped: the terminal hung up (SIGHUP)."}
+    assert f"[--] {words[kind]} Nothing was enrolled." in text
+    assert screen_left(term.text())
+    assert pl.read_pairing_window(rig.phone_dir) is None
+    assert rig.approver_count() == 2
+    if stage == "token":
+        assert rig.links == []
+    if stage in ("just-paired", "code"):
+        (dev,) = device_for(rig, person.result["pairing_id"])
+        assert dev["revoked"] is True
+        if True:
+            assert f"[ok] The device that used this run's pairing QR ({dev['device_id']}) can no longer reach the robot." in text
+    assert signal.getsignal(signal.SIGTERM) is not None and signal.getsignal(signal.SIGTERM) != signal.SIG_IGN
+
+
+def test_q_while_the_qr_is_up(rig: RealGateRig) -> None:
+    rc, term = run(rig, lambda t, ctx: "q" if ctx == "wait" else None)
+    assert rc == 1
+    assert "Stopped. Nothing was enrolled." in plain(term.text())
+    assert screen_left(term.text())
+    assert pl.read_pairing_window(rig.phone_dir) is None
+
+
+def test_a_closed_input_while_the_qr_is_up(rig: RealGateRig) -> None:
+    def handler(term: FakeTerm, ctx: str) -> str | None:
+        if ctx == "wait":
+            raise EOFError
+        return None
+
+    rc, term = run(rig, handler)
+    assert rc == 1
+    assert "Stopped: the input ended. Nothing was enrolled." in plain(term.text())
+    assert pl.read_pairing_window(rig.phone_dir) is None
+
+
+def test_the_code_prompt_times_out(rig: RealGateRig, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pg, "ENROLLMENT_TTL_S", 6.0)
+    person = Person(rig, Phone("approver-new-phone"))
+
+    def handler(term: FakeTerm, ctx: str) -> str | None:
+        return None if ctx == "code" else person(term, ctx)
+
+    rc, term = run(rig, handler)
+    text = plain(term.text())
+    assert rc == 1
+    assert "[!!] No code was typed in time. Nothing was enrolled." in text
+    (dev,) = device_for(rig, person.result["pairing_id"])
+    assert dev["revoked"] is True
+
+
+def test_the_gate_restarts_between_complete_and_enroll(rig: RealGateRig) -> None:
+    person = Person(rig, Phone("approver-new-phone"))
+    old_token = rig.token()
+
+    def handler(term: FakeTerm, ctx: str) -> str | None:
+        if ctx == "code":
+            code = person.right_code()
+            rig.restart_gate()
+            return code
+        return person(term, ctx)
+
+    rc, term = run(rig, handler)
+    text = plain(term.text())
+    assert rc == 1, text
+    assert rig.token() != old_token
+    assert phone_cli.RESTARTED_LINE in text
+    assert "still trusts" not in text  # the new gate revoked it at start: not a failure
+    (dev,) = device_for(rig, person.result["pairing_id"])
+    assert dev["revoked"] is True and dev["revoke_reason"] == "gate_restarted"
+    assert rig.approver_count() == 2
+
+
+def test_an_error_still_cleans_up(rig: RealGateRig, monkeypatch: pytest.MonkeyPatch) -> None:
+    person = Person(rig, Phone("approver-new-phone"))
+    monkeypatch.setattr(phone_cli._PairRun, "confirm_and_enroll",
+                        lambda self, dev, enr: (_ for _ in ()).throw(RuntimeError("boom")))
+    rc, term = run(rig, person)
+    text = plain(term.text())
+    assert rc == 1
+    assert "robot-gate phone pair stopped on an unexpected error (RuntimeError). Nothing was enrolled." in text
+    assert "boom" not in text
+    (dev,) = device_for(rig, person.result["pairing_id"])
+    assert dev["revoked"] is True
+
+
+def test_a_failed_revoke_says_so_with_the_command_to_retry(rig: RealGateRig, monkeypatch: pytest.MonkeyPatch) -> None:
+    """B3 red team M1: a revoke that does not go through is never reported as done."""
+    person = Person(rig, Phone("approver-new-phone"))
+    real = pl.console_call
+
+    def no_revoke(method, path, body, token, port, timeout=5.0):
+        if path == "/v1/pair/revoke":
+            return 503, {"code": "BUSY"}
+        return real(method, path, body, token, port, timeout=timeout)
+
+    monkeypatch.setattr(pl, "console_call", no_revoke)
+
+    def handler(term: FakeTerm, ctx: str) -> str | None:
+        if ctx == "code":
+            raise KeyboardInterrupt
+        return person(term, ctx)
+
+    rc, term = run(rig, handler)
+    text = plain(term.text())
+    assert rc == 1
+    (dev,) = device_for(rig, person.result["pairing_id"])
+    assert dev["revoked"] is False
+    assert f"[!!] The gate still trusts {dev['device_id']}: the revoke did not go through (HTTP 503 BUSY)." in text
+    assert f"   When the gate answers, run: robot-gate phone remove {dev['device_id']}" in text
+    assert "can no longer reach" not in text
+
+
+# --- Refusals before anything happens ----------------------------------------------------------
+
+
+def test_refused_without_a_terminal(rig: RealGateRig) -> None:
+    out = io.StringIO()
+    rc = phone_cli.cmd_pair(args(gate_port=rig.gate_port), out, stdin=io.StringIO(), stdout=out, env={})
+    assert rc == 2
+    assert out.getvalue() == ("robot-gate phone pair is a step for a person at the robot and needs a terminal "
+                              "(standard input and output), so it was not run.\n")
+    assert rig.links == []
+
+
+@pytest.mark.parametrize("marker", ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "AI_AGENT", "GEMINI_CLI", "_AGY_CMD",
+                                    "ANTIGRAVITY_CONVERSATION_ID"])
+def test_refused_under_each_agent_marker(rig: RealGateRig, marker: str) -> None:
+    term = FakeTerm(lambda t, ctx: pytest.fail("nothing may be asked"))
+    rc = phone_cli.cmd_pair(args(gate_port=rig.gate_port), term=term, env={marker: ""})
+    assert rc == 2
+    assert term.text() == (f"robot-gate phone pair is a step for a person at the robot and this looks like an AI "
+                           f"agent session ({marker} is set), so it was not run.\n")
+    assert rig.links == [] and rig.devices() == []
+
+
+def test_refused_from_the_command_line_without_a_terminal(rig: RealGateRig, monkeypatch: pytest.MonkeyPatch,
+                                                         capsys: pytest.CaptureFixture[str]) -> None:
+    from robot_gate import cli
+
+    import sys
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO())
+    rc = cli.main(["phone", "pair", "--gate-port", str(rig.gate_port)])
+    assert rc == 2
+    assert "needs a terminal" in capsys.readouterr().out
+    assert rig.links == []
+
+
+def test_refused_while_another_pairing_is_open(rig: RealGateRig) -> None:
+    pl.write_pairing_window(rig.phone_dir, pairing_id="pair-otherrun0000", expires_at_ms=int(time.time() * 1000) + 60_000,
+                            code_sha256="0" * 64)
+    rc, term = run(rig, lambda t, ctx: None)
+    assert rc == 1
+    assert "[!!] Another pairing is open at this robot." in plain(term.text())
+    assert (rig.phone_dir / pl.PAIR_WINDOW_NAME).exists()  # not this run's to close
+    assert rig.links == []
+
+
+def test_refused_when_the_gate_is_another_version(rig: RealGateRig, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(phone_cli, "__version__", "9.9.9")
+    rc, term = run(rig, lambda t, ctx: None)
+    assert rc == 2
+    from robot_gate import __version__ as running
+    assert plain(term.text()).strip() == (f"[!!] The running gate is {running} and this command is 9.9.9. "
+                                          "Restart the gate.")
+
+
+def test_refused_when_no_gate_runs(tmp_path: Path) -> None:
+    import socket
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    term = FakeTerm(lambda t, ctx: None)
+    rc = phone_cli.cmd_pair(args(gate_port=port, dir=str(tmp_path)), term=term, env={})
+    assert rc == 2
+    assert plain(term.text()).strip() == (f"[!!] The gate is not running. Start it: robot-gate install-systemd "
+                                          f"--user-unit --dir {tmp_path.resolve()} --now")
+
+
+def test_a_token_file_the_gate_does_not_accept_asks_once(rig: RealGateRig) -> None:
+    from robot_gate.device_auth import clear_token_paths
+
+    path = clear_token_paths()[0]
+    real = rig.token()
+    path.write_text("made-up-stale-token\n")
+    person = Person(rig, Phone("approver-new-phone"))
+    asked: list[int] = []
+
+    def handler(term: FakeTerm, ctx: str) -> str | None:
+        if ctx == "secret":
+            asked.append(1)
+            return real
+        return person(term, ctx)
+
+    rc, term = run(rig, handler)
+    text = plain(term.text())
+    assert rc == 0, text
+    assert asked == [1]
+    assert ("[--] Could not use the gate's clear token file: the gate did not accept the clear token in its file "
+            "(it may be from an earlier run of the gate).") in text
+    assert "[ok] The gate accepted the clear token (not shown, not saved)." in text
+    assert real not in term.text() and "made-up-stale-token" not in term.text()
+
+
+def test_ask_token_always_asks_and_a_wrong_one_starts_nothing(rig: RealGateRig) -> None:
+    rc, term = run(rig, lambda t, ctx: "not-the-token" if ctx == "secret" else None, ask_token=True)
+    text = plain(term.text())
+    assert rc == 2
+    assert "[--] Asking for the clear token, because --ask-token was given." in text
+    assert text.rstrip().endswith("[!!] The gate did not accept that clear token. Nothing was started.")
+    assert rig.links == [] and "not-the-token" not in text
+
+
+def test_a_small_window_is_told_the_exact_size(rig: RealGateRig) -> None:
+    person = Person(rig, Phone("approver-new-phone"))
+
+    def handler(term: FakeTerm, ctx: str) -> str | None:
+        if ctx == "room":
+            term.cols, term.rows = 100, 60
+            return ""
+        return person(term, ctx)
+
+    rc, term = run(rig, handler, size=(30, 12))
+    text = plain(term.text())
+    assert rc == 0, text
+    n = pair_qr.modules(pair_qr.make_qr(rig.links[0]))
+    assert n == 37
+    extra = pair_qr.wrapped_rows(phone_cli.SCAN_LINE, 41) + 1
+    assert (f"[--] The window is too small for the pairing QR: it needs at least 41 columns and {21 + extra} rows, "
+            "and it has 30 columns and 12 rows.") in text
+
+
+# --- The QR on the screen -----------------------------------------------------------------------
+
+
+def _drawn_rows(raw: str) -> list[str]:
+    """The QR's lines, each from its first colour sequence (the screen-clearing codes before the
+    first one are cut off)."""
+    out = []
+    for ln in raw.split("\n"):
+        if pair_qr.UPPER_HALF in ln:
+            m = re.search(r"\x1b\[(?:38|30|97)[;m]", ln)
+            out.append(ln[m.start():] if m else ln)
+    return out
+
+
+@pytest.mark.parametrize("mode,env", [("truecolor", {"COLORTERM": "truecolor", "TERM": "xterm-256color"}),
+                                      ("256", {"TERM": "xterm-256color"}),
+                                      ("16", {"TERM": "vt100"})])
+def test_the_drawn_qr_is_the_link_module_by_module(rig: RealGateRig, mode: str, env: dict[str, str]) -> None:
+    import segno
+
+    person = Person(rig, Phone("approver-new-phone"))
+    rc, term = run(rig, person, env=env, text=True)
+    assert rc == 0, plain(term.text())
+    link = rig.links[0]
+    assert link in term.text().replace("\n", "")  # --text prints the link under the QR, wrapped
+    prefix, rest = pair_qr.split_link(link)
+    assert prefix == "hearaura://robot/pair/" and rest == rest.upper()
+    want = segno.make([prefix, rest], error="l", boost_error=False, micro=False)
+    assert want.version == 5 and want.error == "L"
+    rows = _drawn_rows(term.text().split(pair_qr.ALT_SCREEN_ON, 1)[1])
+    assert len(rows) == (37 + 8 + 1) // 2  # quiet zone 4 fits a 100 x 60 window: 45 modules, 23 rows
+    assert all(r.endswith(pair_qr.RESET) for r in rows)
+    got = pair_qr.parse_render(rows, mode)
+    matrix = [[bool(v) for v in row] for row in want.matrix_iter(scale=1, border=4)]
+    assert got[: len(matrix)] == matrix
+    assert all(not v for v in got[len(matrix)]) and len(got) == len(matrix) + 1  # the half row under it is white
+    assert all(len(r) == 45 for r in got)
+    if mode == "truecolor":
+        assert "\x1b[38;2;0;0;0;48;2;255;255;255m" in rows[2]
+    # segno's own terminal writer is never used.
+    assert "\x1b[7m" not in term.text()
+
+
+def test_quiet_zone_shrinks_to_two_and_no_further() -> None:
+    qr = pair_qr.make_qr("hearaura://robot/pair/2/ROBOT.LOCAL:8795/CAIREEYUCULBOGAZDINRYHI6D4/"
+                         "SGH7VFGKPOHAZBV2FX2XJG56ZQ/YJMB3GRAGFPQPFY6EKWBZAUA34")
+    n = pair_qr.modules(qr)
+    assert n == 37 and qr.version == 5
+    assert pair_qr.needed(n, 0) == (41, 21)
+    assert pair_qr.fit_border(n, 41, 21, 0) == 2
+    assert pair_qr.fit_border(n, 43, 22, 0) == 3
+    assert pair_qr.fit_border(n, 45, 23, 0) == 4
+    assert pair_qr.fit_border(n, 40, 30, 0) is None
+    assert pair_qr.fit_border(n, 80, 20, 0) is None
+    for q in (2, 3, 4):
+        lines = pair_qr.render(pair_qr.matrix(qr, q), "truecolor")
+        assert len(lines) == (n + 2 * q + 1) // 2
+        assert all(ln.endswith(pair_qr.RESET) and ln.count(pair_qr.UPPER_HALF) == n + 2 * q for ln in lines)
+        assert pair_qr.parse_render(lines)[: n + 2 * q] == pair_qr.matrix(qr, q)
+    long_host = "a" * 40 + ".local"
+    assert pair_qr.make_qr(f"hearaura://robot/pair/2/{long_host.upper()}:8795/{'A' * 26}/{'A' * 26}/{'A' * 26}").version == 6
+
+
+def test_colour_mode_detection() -> None:
+    assert pair_qr.color_mode({"COLORTERM": "truecolor"}) == "truecolor"
+    assert pair_qr.color_mode({"COLORTERM": "24bit", "TERM": "screen"}) == "truecolor"
+    assert pair_qr.color_mode({"TERM_PROGRAM": "iTerm.app", "TERM": "xterm"}) == "truecolor"
+    assert pair_qr.color_mode({"TERM": "xterm-kitty"}) == "truecolor"
+    assert pair_qr.color_mode({"TERM": "xterm-256color"}) == "256"
+    assert pair_qr.color_mode({"TERM": "tmux-256color"}) == "256"
+    assert pair_qr.color_mode({"TERM": "linux"}) == "16"
+    assert pair_qr.color_mode({}) == "16"
+    line = pair_qr.render([[True, False], [False, True]], "256")[0]
+    assert line == "\x1b[38;5;16;48;5;231m▀\x1b[38;5;231;48;5;16m▀\x1b[0m"
+    line = pair_qr.render([[True, False]], "16")[0]
+    assert line == "\x1b[30;107m▀\x1b[97;107m▀\x1b[0m"
+
+
+def test_the_token_holder_never_shows_the_token() -> None:
+    tok = phone_cli.ClearToken("made-up-token-value", "file")
+    assert "made-up" not in repr(tok) and "made-up" not in str(tok) and "made-up" not in f"{tok}"
+    tok.clear()
+    assert tok.get() == ""
+
+
+def test_the_locator_reads_only_a_private_file_of_this_user(tmp_path: Path) -> None:
+    good = tmp_path / "a.token"
+    good.write_text("made-up-token-1\n")
+    good.chmod(0o600)
+    assert phone_cli.read_clear_token_file([good]) == ("made-up-token-1", "")
+    loose = tmp_path / "b.token"
+    loose.write_text("made-up-token-2\n")
+    loose.chmod(0o644)
+    value, why = phone_cli.read_clear_token_file([loose])
+    assert value is None and "not a private file" in why and "made-up" not in why
+    link = tmp_path / "c.token"
+    link.symlink_to(good)
+    assert phone_cli.read_clear_token_file([link])[0] is None
+    newer = tmp_path / "d.token"
+    newer.write_text("made-up-token-3\n")
+    newer.chmod(0o600)
+    os.utime(good, ns=(1, 1))
+    assert phone_cli.read_clear_token_file([good, newer])[0] == "made-up-token-3"
+    assert phone_cli.read_clear_token_file([tmp_path / "missing"])[0] is None
+
+
+# --- phone remove's token ------------------------------------------------------------------------
+
+
+def test_remove_finds_the_token_itself(rig: RealGateRig) -> None:
+    rec, _bearer = rig.runtime.device_bearers.issue(label="Old iPhone", kind="phone")
+    out = _TtyIO()
+    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=rig.gate_port, device_id=rec.device_id), out,
+                              stdin=_TtyIO(), stdout=out, env={}, read_token=lambda: pytest.fail("token asked"))
+    text = out.getvalue()
+    assert rc == 0, text
+    assert text.splitlines() == [
+        f"Removed {rec.device_id}. It can no longer reach the gate, through the phone link or directly.",
+        "It can still send HOLD: a stop needs no pairing.",
+        "Its approver key, if it had one, stays in ROBOT.md until you take it out and re-sign.",
+        "Next: robot-gate phone status",
+    ]
+    assert rig.runtime.device_bearers.get(rec.device_id).revoked is True
+    assert rig.token() not in text
+
+
+def test_remove_with_ask_token_asks(rig: RealGateRig) -> None:
+    rec, _bearer = rig.runtime.device_bearers.issue(label="Old iPhone", kind="phone")
+    out = _TtyIO()
+    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=rig.gate_port, device_id=rec.device_id, ask_token=True), out,
+                              stdin=_TtyIO(), stdout=out, env={}, read_token=rig.token)
+    assert rc == 0, out.getvalue()
+    assert "--ask-token was given" in out.getvalue()
+
+
+def test_remove_is_person_only(rig: RealGateRig) -> None:
+    out = io.StringIO()
+    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=rig.gate_port, device_id="dev-1"), out,
+                              stdin=_TtyIO(), stdout=_TtyIO(), env={"GEMINI_CLI": "1"},
+                              read_token=lambda: pytest.fail("token asked"))
+    assert rc == 2 and "AI agent" in out.getvalue()

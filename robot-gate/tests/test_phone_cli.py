@@ -30,7 +30,16 @@ def _never_undumpable(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     root-owned). The person-only helper calls this stand-in, which only counts."""
     calls: list[int] = []
     monkeypatch.setattr(phone_cli, "make_undumpable", lambda: calls.append(1) or True)
+    monkeypatch.setattr(phone_cli, "limit_core_dumps", lambda: None)
     return calls
+
+
+@pytest.fixture(autouse=True)
+def _private_temp_folder(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """The clear token locator's last place is the temp folder: point it into the test's own."""
+    import tempfile
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path_factory.mktemp("tmpdir")))
 
 
 class FakeSystemd:
@@ -613,9 +622,9 @@ def test_phone_group_in_the_cli(capsys: pytest.CaptureFixture[str]) -> None:
         cli.main(["phone", "--help"])
     assert exc.value.code == 0
     text = capsys.readouterr().out
-    for cmd in ("on", "off", "status", "list", "remove", "serve"):
+    for cmd in ("on", "off", "status", "list", "remove", "serve", "pair"):
         assert cmd in text
-    for never in ("pair ", "go-live", "estop"):
+    for never in ("go-live", "estop"):
         assert never not in text.split("positional arguments:")[1].split("options:")[0]
 
 

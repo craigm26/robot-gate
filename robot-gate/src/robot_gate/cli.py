@@ -22,7 +22,7 @@ Commands:
   robot-gate compliance-pack Generate or offline-verify ISO 10218:2025 & EU 2023/1230 compliance dossiers
   robot-gate handover        1-command offline handover wizard (init, foreseen, change check, EU 2023/1230 pack, passport, buyer guide)
   robot-gate vault           Opt-in Hosted Fleet Receipt Vault sync (`push` / `status`; zero phone-home without key)
-  robot-gate phone           The phone link: HTTPS for paired phones (`on`, `off`, `status`, `remove`, `serve`)
+  robot-gate phone           The phone link: HTTPS for paired phones (`on`, `off`, `status`, `pair`, `remove`, `serve`)
 """
 
 from __future__ import annotations
@@ -2481,6 +2481,12 @@ def _cmd_phone_remove(args: argparse.Namespace) -> int:
     from .phone_cli import cmd_remove
 
     return cmd_remove(args)
+
+
+def _cmd_phone_pair(args: argparse.Namespace) -> int:
+    from .phone_cli import cmd_pair
+
+    return cmd_pair(args)
 
 
 def _cmd_vault_push(args: argparse.Namespace) -> int:
@@ -5684,7 +5690,31 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_prm.add_argument("device_id", metavar="ID", help="Device id from robot-gate phone status")
     _phone_common(p_prm, json_flag=False, state=False)
+    p_prm.add_argument(
+        "--ask-token",
+        action="store_true",
+        help="Ask for the gate's clear token (not shown) instead of reading the file the gate writes",
+    )
     p_prm.set_defaults(func=_cmd_phone_remove)
+
+    p_ppr = phone_sub.add_parser(
+        "pair",
+        help="Pair a phone and make it an approver: scan the QR shown here, then type the match code the "
+        "phone shows (a person at the robot only)",
+    )
+    _phone_common(p_ppr, json_flag=False)
+    _phone_listen(p_ppr)
+    p_ppr.add_argument(
+        "--text",
+        action="store_true",
+        help="Also print the pairing link under the QR (for pasting into HearAura)",
+    )
+    p_ppr.add_argument(
+        "--ask-token",
+        action="store_true",
+        help="Ask for the gate's clear token (not shown) instead of reading the file the gate writes",
+    )
+    p_ppr.set_defaults(func=_cmd_phone_pair)
 
     p_psv = phone_sub.add_parser("serve", help="Run the phone link in the foreground (what its service runs)")
     _phone_common(p_psv, json_flag=False)

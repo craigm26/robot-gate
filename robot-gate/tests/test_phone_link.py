@@ -1496,8 +1496,12 @@ class TestProvisional(LinkCase):
     def test_old_bearer_file_without_the_member_is_not_provisional(self):
         self.gate.issue_provisional = False
         _dev, bearer = self.pair()
+        # A bearer file written before 0.9.0 has no "provisional" member at all.
         doc = json.loads(self.gate.store.path.read_text())
-        self.assertTrue(all("provisional" not in d for d in doc["devices"]))
+        for d in doc["devices"]:
+            d.pop("provisional", None)
+        self.gate.store.path.write_text(json.dumps(doc))
+        self.assertTrue(all("provisional" not in d for d in json.loads(self.gate.store.path.read_text())["devices"]))
         self.assertEqual(self.req("GET", "/v1/status", bearer=bearer).status, 200)
 
 
@@ -1943,22 +1947,6 @@ def test_real_gate_pair_read_stop_revoke(tmp_path, monkeypatch):
 
     token = "made-up-clear-token-" + secrets.token_hex(8)
     monkeypatch.setenv("GRAFT_CLEAR_TOKEN", token)
-    import robot_gate.pairing as pairing_mod
-
-    if not hasattr(pairing_mod, "PAIR_CODE_ALPHABET"):
-        # The 0.9.0 code (16 base32 characters, SPEC-PAIRING 3.1) is builder A's change to
-        # pairing.py; until it is merged, make the stage 1 gate's codes in that form here.
-        import base64
-
-        class _Base32Codes:
-            def __getattr__(self, name):
-                return getattr(secrets, name)
-
-            @staticmethod
-            def token_urlsafe(n=None):
-                return base64.b32encode(secrets.token_bytes(10)).decode()
-
-        monkeypatch.setattr(pairing_mod, "secrets", _Base32Codes())
     cell = make_cell(tmp_path, monkeypatch)
 
     sock = socket.socket()

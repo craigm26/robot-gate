@@ -280,3 +280,153 @@ def read_response_from(s: Any, prefix: bytes) -> Resp:
             return s.recv(n)
 
     return read_response(_Pre())
+
+
+# --- A real gate and a real phone link, for the pairing command's tests ------------------------
+
+
+class _PhoneReply:
+    """What ``hitl_support.Phone.pair_with_link`` reads from a client's reply."""
+
+    def __init__(self, resp: Resp) -> None:
+        self.status_code = resp.status
+        self.body = resp.body
+
+    def json(self) -> Any:
+        return json.loads(self.body)
+
+
+class LinkClient:
+    """A phone's HTTPS client to the phone link on 127.0.0.1, as HearAura talks to it: one
+    request per connection, the certificate it saw recorded (``seen_sha256``)."""
+
+    def __init__(self, port: int, host: str = "robot.local") -> None:
+        self.port = port
+        self.host = host
+        self.seen_sha256: str | None = None
+
+    def request(self, method: str, path: str, body: bytes | None = None, bearer: str | None = None) -> Resp:
+        import hashlib
+        import socket
+
+        lines = [f"{method} {path} HTTP/1.1", f"Host: {self.host}", "Connection: close"]
+        if bearer:
+            lines.append(f"Authorization: Bearer {bearer}")
+        if body is not None:
+            lines += ["Content-Type: application/json", f"Content-Length: {len(body)}"]
+        raw = socket.create_connection(("127.0.0.1", self.port), timeout=30)
+        with client_ctx().wrap_socket(raw) as s:
+            der = s.getpeercert(binary_form=True) or b""
+            self.seen_sha256 = hashlib.sha256(der).hexdigest()
+            s.sendall(("\r\n".join(lines) + "\r\n\r\n").encode() + (body or b""))
+            return read_response(s)
+
+    def hello(self) -> Resp:
+        return self.request("GET", "/v1/phone/hello")
+
+    def post(self, path: str, json: Any = None, data: bytes | None = None) -> _PhoneReply:  # noqa: A002
+        import json as _json
+
+        body = data if data is not None else _json.dumps(json).encode("utf-8")
+        return _PhoneReply(self.request("POST", path, body))
+
+
+class RealGateRig:
+    """robot-gate's real app (``create_app``) in a temporary cell (``test_hitl_authorize.make_cell``:
+    throwaway keys, two pinned throwaway approvers, mock servo writers) served by uvicorn on a
+    random 127.0.0.1 port, and a real ``PhoneLink`` in front of it on another random 127.0.0.1
+    port that gives phones the name ``robot.local``.
+
+    The gate writes its clear token to the temporary runtime folder the test conftest sets
+    (``XDG_RUNTIME_DIR``), where ``device_auth.clear_token_paths()`` finds it. Made-up keys and
+    tokens only."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: Any) -> None:
+        import io
+
+        from test_hitl_authorize import make_cell
+
+        from robot_gate import phone_cli
+        from robot_gate import phone_link as pl
+
+        monkeypatch.delenv("GRAFT_CLEAR_TOKEN", raising=False)
+        monkeypatch.delenv("GRAFT_API_TOKEN", raising=False)
+        self.root = Path(tmp_path)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.cell = make_cell(tmp_path, monkeypatch)
+        self.app = self.cell.app
+        self.gate_port = 0
+        self._server: Any = None
+        self._thread: threading.Thread | None = None
+        self._start(self.app)
+        self.link = pl.PhoneLink(pl.Config(
+            cell_dir=self.root, bind="127.0.0.1", port=0, upstream_port=self.gate_port, detect_lan=False,
+            detect_mdns=False, advertise="robot.local", log_stream=io.StringIO()))
+        self.link_port = self.link.start()
+        for item in phone_cli.loose_secrets(self.root):
+            item.path.chmod(item.target_mode)
+        self.links: list[str] = []  # every pairing link the command drew
+
+    @property
+    def runtime(self) -> Any:
+        return self.app.state.runtime
+
+    @property
+    def phone_dir(self) -> Path:
+        return self.link.phone_dir
+
+    def _start(self, app: Any, port: int = 0) -> None:
+        import asyncio
+        import socket
+
+        import uvicorn
+
+        sock = socket.socket()
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", port))
+        self.gate_port = sock.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(app, log_level="warning", lifespan="off"))
+        thread = threading.Thread(target=lambda: asyncio.run(server.serve(sockets=[sock])), daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 15
+        while not server.started and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert server.started, "the test gate did not start"
+        self._server, self._thread, self._sock = server, thread, sock
+
+    def _stop(self) -> None:
+        if self._server is not None:
+            self._server.should_exit = True
+            if self._thread is not None:
+                self._thread.join(10)
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._server = None
+
+    def restart_gate(self) -> None:
+        """Stop the gate and start a new one on the same port and cell: pairing state in memory is
+        gone, provisional devices are revoked, and a new clear token is written."""
+        from robot_gate.server import create_app
+
+        port = self.gate_port
+        self._stop()
+        self.app = create_app(self.root, self.cell.cfg)
+        self._start(self.app, port)
+
+    def token(self) -> str:
+        """The test gate's made-up clear token, from the temporary runtime folder."""
+        from robot_gate.device_auth import clear_token_paths
+
+        return clear_token_paths()[0].read_text(encoding="utf-8").strip()
+
+    def devices(self) -> list[dict]:
+        return self.runtime.device_bearers.devices()
+
+    def approver_count(self) -> int:
+        return len(self.runtime.hitl.approvers())
+
+    def close(self) -> None:
+        self.link.stop()
+        self._stop()
