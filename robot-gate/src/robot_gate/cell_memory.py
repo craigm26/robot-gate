@@ -1516,6 +1516,52 @@ def activate_adapter(
     }
 
 
+def export_dir(workspace_dir: Path | str) -> Path:
+    """The cell's memory export folder: the only place an export asked for over HTTP is written."""
+    return memory_dir(workspace_dir) / "exports"
+
+
+def _open_new_export_file(folder: Path) -> tuple[Path, Any]:
+    """A new file with a generated name directly in ``folder`` (a real folder, never a link),
+    created exclusively and owner-only, without following a link."""
+    for _attempt in range(5):
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        target = folder / f"export-{stamp}-{os.urandom(4).hex()}.jsonl"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(target), flags, 0o600)
+        except FileExistsError:
+            continue
+        return target, os.fdopen(fd, "w", encoding="utf-8")
+    raise OSError("could not create a new export file")
+
+
+def export_training_jsonl_in_cell(
+    workspace_dir: Path | str,
+    *,
+    include_audit_log: bool = True,
+    include_bench_record: bool = True,
+) -> dict[str, Any]:
+    """The export for callers who may not choose a path (the gate's HTTP route): it is written
+    only under ``.robot-gate/memory/exports/``, with a generated name. A folder on that path
+    that is a link is refused."""
+    root = Path(workspace_dir).resolve()
+    mem = memory_dir(root)
+    folder = export_dir(root)
+    make_private_dir(mem)
+    make_private_dir(folder)
+    for p in (root / ".robot-gate", mem, folder):
+        if p.is_symlink() or not p.is_dir():
+            raise ValueError(f"EXPORT_FOLDER_NOT_PRIVATE: {p} must be a real folder, not a link")
+    return _write_training_jsonl(
+        root,
+        None,
+        include_audit_log=include_audit_log,
+        include_bench_record=include_bench_record,
+        new_file_in=folder,
+    )
+
+
 def export_training_jsonl(
     workspace_dir: Path | str,
     out_path: Path | str | None = None,
@@ -1523,15 +1569,36 @@ def export_training_jsonl(
     include_audit_log: bool = True,
     include_bench_record: bool = True,
 ) -> dict[str, Any]:
-    """Export signed cell memory entries + optional audit/bench records to SFT & micro-head JSONL."""
+    """Export signed cell memory entries + optional audit/bench records to SFT & micro-head JSONL.
+
+    ``out_path`` is for the person at the console (the CLI). The gate's HTTP route uses
+    :func:`export_training_jsonl_in_cell`, which takes no path."""
     root = Path(workspace_dir).resolve()
-    doc = load_cell_memory(root)
-    target = (
-        Path(out_path).expanduser().resolve()
-        if out_path is not None
-        else (memory_dir(root) / f"consolidation_{doc.get('pack_id', 'default')}.jsonl")
+    return _write_training_jsonl(
+        root,
+        out_path,
+        include_audit_log=include_audit_log,
+        include_bench_record=include_bench_record,
     )
-    _ensure_memory_parent(target)
+
+
+def _write_training_jsonl(
+    root: Path,
+    out_path: Path | str | None,
+    *,
+    include_audit_log: bool,
+    include_bench_record: bool,
+    new_file_in: Path | None = None,
+) -> dict[str, Any]:
+    doc = load_cell_memory(root)
+    target: Path | None = None
+    if new_file_in is None:
+        target = (
+            Path(out_path).expanduser().resolve()
+            if out_path is not None
+            else (memory_dir(root) / f"consolidation_{doc.get('pack_id', 'default')}.jsonl")
+        )
+        _ensure_memory_parent(target)
 
     records: list[dict[str, Any]] = []
     for entry in doc.get("entries") or []:
@@ -1619,7 +1686,12 @@ def export_training_jsonl(
                 except (OSError, json.JSONDecodeError):
                     pass
 
-    with target.open("w", encoding="utf-8") as fh:
+    if new_file_in is not None:
+        target, fh_new = _open_new_export_file(new_file_in)
+    else:
+        assert target is not None
+        fh_new = target.open("w", encoding="utf-8")
+    with fh_new as fh:
         for rec in records:
             fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
 
@@ -2081,6 +2153,8 @@ class CellMemoryStore:
 
 __all__ = [
     "ACTIVE_MEMORY_REL",
+    "export_dir",
+    "export_training_jsonl_in_cell",
     "CELL_MEMORY_SAFETY_NOTICE",
     "CELL_MEMORY_SCHEMA",
     "CellMemoryStore",

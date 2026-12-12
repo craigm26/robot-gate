@@ -51,12 +51,12 @@ from . import SAFETY_BOUNDARY_STATEMENT, __version__
 from .audit import (
     AuditChainCheck,
     RefusalRowLimiter,
-    append_audit_record,
     check_audit_chain_cached,
     read_audit_tail_records,
     read_rows_skipping_damage,
     verify_audit_chain,
 )
+from .audit import append_audit_record as _append_audit_record
 from .autonomy_runner import LocalAutonomyRunner
 from .device_auth import (
     DEVICE_BEARERS_REL,
@@ -1696,6 +1696,15 @@ class RobotGateRuntime:
     ) -> None:
         self.root = workspace_root.resolve()
         self.config = config
+        try:
+            # .robot-gate without group or other write, whatever the umask (an existing one is
+            # left as it is and reported).
+            from .secret_modes import make_state_dir
+
+            if self.root.is_dir():
+                make_state_dir(self.root)
+        except OSError:
+            pass
         self._lock = threading.RLock()
         self._mode: str = "sim"  # "sim" | "armed" (see the `mode` property)
         self.estop_latched: bool = False
@@ -3162,6 +3171,11 @@ class RobotGateRuntime:
                 "serial_port": choice.port if choice is not None else self.servo_bus.default_port,
                 "serial_port_source": choice.source_word if choice is not None else "fallback",
                 "serial_candidates": int(choice.candidates) if choice is not None else 0,
+                # Every /dev/serial/by-id device seen at start (path, device, servo_adapter),
+                # and why the only one was not chosen by itself: go-live can print the
+                # gate.yaml line from these.
+                "serial_by_id": [dict(d) for d in choice.by_id] if choice is not None else [],
+                "serial_not_chosen_reason": choice.not_chosen_reason if choice is not None else None,
                 "running": self.check_running(),
             },
             "evidence": {"needed": needed, "have": have, "ok": have >= needed},
@@ -3920,6 +3934,8 @@ class RobotGateRuntime:
             "hardware_estop_verified": bool(estop_ok),
             "hitl_authorized": False,
             "disarmed_unapproved_promotion": disarmed,
+            # A rehearsal reads no servo: it says nothing about servo health.
+            "servo_health": "not_read",
         }
         rec = append_audit_record(audit_path, event="trust.promote.rehearsal", decision="ALLOW", details=details)
         return True, 200, {
@@ -3933,7 +3949,9 @@ class RobotGateRuntime:
             "servo_preflight": servo_preflight,
             "message": (
                 f"Rehearsal only: {rid} stays at {cur_rec.level.name}. A real promotion to {would} "
-                "needs a signed RCAN AUTHORIZE (POST /v1/trust/request-promotion)."
+                "needs a signed RCAN AUTHORIZE (POST /v1/trust/request-promotion). "
+                "This rehearsal read no servo, so it says nothing about servo health: the real "
+                "promotion reads all six servos after the approval and refuses unhealthy ones."
             ),
             "audit_hash": rec["hash"],
             "trust": self.trust_ladder.snapshot(),
@@ -4031,8 +4049,9 @@ class RobotGateRuntime:
                 operator_signoff = False
                 sim_only = False
                 op = approval.principal_id or op
-                if check_servo_health is None:
-                    check_servo_health = True
+                # The person's signature does not cover a body flag, so the body cannot switch
+                # the servo health read off: an approved live promotion always reads it.
+                check_servo_health = True
 
             # Without an AUTHORIZE the booleans only gate a sim_only rehearsal; a live promotion is
             # refused with HITL_AUTHORIZATION_REQUIRED below, after the structural checks (so the
@@ -4185,7 +4204,7 @@ class RobotGateRuntime:
             # Live 6/6 STS3215 servo health pre-flight (>= 10.5 V, < 60.0 C). Only here, after the
             # AUTHORIZE was accepted and every structural check passed, and only on the configured
             # port: a promotion without an accepted approval never reads a servo or opens a device.
-            if check_servo_health is not False:
+            if approval is not None:
                 servo_preflight = self.servo_bus.read_all_servos(
                     port=port,
                     min_voltage_v=BOB_LIVE_PREFLIGHT_MIN_V,
@@ -7382,14 +7401,57 @@ def _confidence(raw: Any) -> float:
 HOLD_REASON_MAX_CHARS = 160
 
 
+_LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
+
+def replace_lone_surrogates(text: str) -> str:
+    """``text`` with every lone surrogate replaced by U+FFFD, so it can always be encoded as
+    UTF-8 (JSON accepts ``"\\ud800"``; UTF-8 cannot carry it)."""
+    return _LONE_SURROGATE_RE.sub("�", text) if _LONE_SURROGATE_RE.search(text) else text
+
+
+def scrub_lone_surrogates(value: Any) -> Any:
+    """``value`` (any JSON-like data) with lone surrogates replaced in every string and key.
+    Returns the same object when nothing needed to change."""
+    if isinstance(value, str):
+        return replace_lone_surrogates(value)
+    if isinstance(value, dict):
+        changed = False
+        out: dict[Any, Any] = {}
+        for k, v in value.items():
+            nk = scrub_lone_surrogates(k)
+            nv = scrub_lone_surrogates(v)
+            changed = changed or nk is not k or nv is not v
+            out[nk] = nv
+        return out if changed else value
+    if isinstance(value, (list, tuple)):
+        items = [scrub_lone_surrogates(v) for v in value]
+        if any(a is not b for a, b in zip(items, value)):
+            return type(value)(items) if isinstance(value, tuple) else items
+        return value
+    return value
+
+
+def append_audit_record(audit_path: Path, *, event: str, decision: str, details: dict[str, Any]) -> dict[str, Any]:
+    """The audit writer for everything in this module: text that reaches the audit log can
+    always be encoded, because lone surrogates are replaced first (see audit.append_audit_record)."""
+    return _append_audit_record(
+        audit_path,
+        event=scrub_lone_surrogates(event),
+        decision=scrub_lone_surrogates(decision),
+        details=scrub_lone_surrogates(details),
+    )
+
+
 def clean_hold_reason(raw: Any, default: str = "operator_software_hold") -> str:
-    """A HOLD reason as stored and shown: control and format characters (newlines, escapes,
+    """A HOLD reason as stored and shown: lone surrogates are replaced (so the reason can always
+    be written to the audit log and shown), control and format characters (newlines, escapes,
     direction overrides) become spaces, runs of spaces collapse, and the text is cut to
     ``HOLD_REASON_MAX_CHARS``. An empty result is ``default``."""
     import unicodedata
 
     text = raw if isinstance(raw, str) else ("" if raw is None else str(raw))
-    text = text[: HOLD_REASON_MAX_CHARS * 4]
+    text = replace_lone_surrogates(text[: HOLD_REASON_MAX_CHARS * 4])
     cleaned = "".join(" " if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") else ch for ch in text)
     cleaned = " ".join(cleaned.split())[:HOLD_REASON_MAX_CHARS].strip()
     return cleaned or default
@@ -7416,10 +7478,12 @@ def _parse_trust_level(raw: Any, field: str, *, code: str = "BODY_INVALID") -> i
         raise bad
     value: int
     if isinstance(raw, str):
+        # ASCII digits only: other digit characters ("²", "١") and very long numbers are refused.
         s = raw.strip().upper()
-        if s.startswith("L") and len(s) >= 2 and s[1].isdigit():
-            value = int(s[1])
-        elif s.isdigit():
+        named = re.fullmatch(r"L([0-9])(?:_[A-Z0-9_]*)?", s)
+        if named is not None:
+            value = int(named.group(1))
+        elif re.fullmatch(r"[0-9]{1,3}", s):
             value = int(s)
         else:
             raise bad
@@ -7437,8 +7501,10 @@ def _parse_trust_level(raw: Any, field: str, *, code: str = "BODY_INVALID") -> i
 
 
 def _is_loopback_host(host: str | None) -> bool:
-    h = (host or "127.0.0.1").strip().lower()
-    return h in _ALLOWED_LOOPBACK_HOSTS
+    """True only for a bind host that names loopback (127.0.0.1, localhost, ::1). An empty or
+    missing host is never loopback: an empty bind host listens on every interface."""
+    h = (host or "").strip().lower()
+    return bool(h) and h in _ALLOWED_LOOPBACK_HOSTS
 
 
 def _peer_is_loopback(host: str | None) -> bool:
@@ -7458,6 +7524,12 @@ def _peer_is_loopback(host: str | None) -> bool:
         return False
     mapped = getattr(addr, "ipv4_mapped", None)
     return bool(addr.is_loopback or (mapped is not None and mapped.is_loopback))
+
+
+def _routed_path(request: Any) -> str:
+    """The path the router matches (``scope["path"]``). Every allow and deny decision uses it.
+    ``request.url`` is rebuilt from the Host header, so it is never used for a decision."""
+    return str(request.scope.get("path") or "")
 
 
 def _request_is_loopback(request: Any) -> bool:
@@ -7486,6 +7558,106 @@ def _is_allowed_loopback_origin(origin: str) -> bool:
     if parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment:
         return False
     return (parsed.hostname or "").lower() in _ALLOWED_LOOPBACK_HOSTS
+
+
+#: Methods whose body the shared body walker checks.
+_BODY_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+def body_problem(body: bytes) -> tuple[str, str] | None:
+    """Why a request body is refused before any handler runs, or None.
+
+    Anywhere in a JSON body, a number that is not finite (``NaN``, ``Infinity``, ``1e999``) or
+    a string or key with a lone surrogate is refused. A body that is not JSON is left to the
+    route, as before."""
+    if not body:
+        return None
+    try:
+        data = json.loads(body)
+    except Exception:  # noqa: BLE001 - not JSON (or too deep): the route decides, as before
+        return None
+    stack: list[Any] = [data]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, float):
+            if not math.isfinite(item):
+                return "NON_FINITE_NUMBER", "a number in the request body is not finite (NaN or infinity)"
+        elif isinstance(item, str):
+            if _LONE_SURROGATE_RE.search(item):
+                return "LONE_SURROGATE", "text in the request body has a lone surrogate (it is not valid Unicode)"
+        elif isinstance(item, dict):
+            for k, v in item.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(item, list):
+            stack.extend(item)
+    return None
+
+
+class BodyWalkerMiddleware:
+    """One body check in front of every route: non-finite numbers and lone surrogates are
+    answered 422 before a handler sees them.
+
+    The stop routes are the one exception. A stop is never refused and never waits for its
+    body before it latches; its reason is cleaned instead (``clean_hold_reason``)."""
+
+    def __init__(self, app: Any, *, on_refusal: Any = None) -> None:
+        self.app = app
+        self.on_refusal = on_refusal
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if (
+            scope.get("type") != "http"
+            or str(scope.get("method") or "").upper() not in _BODY_METHODS
+            or scope.get("path") in STOP_ROUTES
+        ):
+            await self.app(scope, receive, send)
+            return
+        chunks: list[bytes] = []
+        pending: list[dict[str, Any]] = []
+        while True:
+            message = await receive()
+            if message.get("type") != "http.request":
+                pending.append(message)  # a disconnect: hand it on after the body
+                break
+            chunks.append(message.get("body", b"") or b"")
+            if not message.get("more_body", False):
+                break
+        body = b"".join(chunks)
+        problem = body_problem(body) if not pending else None
+        if problem is not None:
+            code, reason = problem
+            if self.on_refusal is not None:
+                try:
+                    client = scope.get("client")
+                    self.on_refusal(code, str(client[0]) if client else "unknown", str(scope.get("path") or ""))
+                except Exception:  # noqa: BLE001 - the refusal stands even if its row fails
+                    pass
+            payload = json.dumps(deny_body(code, reason)).encode("utf-8")
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 422,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(payload)).encode("ascii")),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": payload})
+            return
+        replayed = False
+
+        async def replay() -> dict[str, Any]:
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            if pending:
+                return pending.pop(0)
+            return await receive()
+
+        await self.app(scope, replay, send)
 
 
 def _validate_loopback_csrf(
@@ -7601,7 +7773,16 @@ def create_app(
         "https://graftrobotics.ai",
     ]
     allowed_cors_origin_set = frozenset(allowed_cors_origins)
-    app = FastAPI(title="Graft Robotics robot-gate Cell Console", version=__version__, lifespan=_lifespan)
+    # No /docs, /redoc or /openapi.json: the docs pages load scripts from a CDN into the gate's
+    # own origin, and the gate's routes are documented in docs/, not served.
+    app = FastAPI(
+        title="Graft Robotics robot-gate Cell Console",
+        version=__version__,
+        lifespan=_lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
     cors_kwargs: dict[str, Any] = {
         "allow_origins": allowed_cors_origins,
         "allow_credentials": False,
@@ -7612,6 +7793,14 @@ def create_app(
     if starlette_handles_pna:
         cors_kwargs["allow_private_network"] = True
     app.add_middleware(CORSMiddleware, **cors_kwargs)
+    # Added before the credential middleware, so it runs after it: a caller without a
+    # credential is answered 401, never told about its body.
+    app.add_middleware(
+        BodyWalkerMiddleware,
+        on_refusal=lambda code, source, path: runtime.refusal_rows.note(
+            "request.body.refused", code, source, {"endpoint": path, "code": code}
+        ),
+    )
 
     @app.middleware("http")
     async def _private_network_access_middleware(request: Request, call_next):
@@ -7653,7 +7842,7 @@ def create_app(
 
     def _verify_admin_clear_token(request: Request, *, action_label: str) -> None:
         """Enforce always-on constant-time clear/admin token (`X-Graft-Clear-Token` or Bearer)."""
-        path = str(request.url.path)
+        path = _routed_path(request)
         expected = _resolve_clear_token(app.state)
         provided = _extract_clear_token(request.headers)
         if not provided or not hmac.compare_digest(provided, expected):
@@ -7680,7 +7869,7 @@ def create_app(
             "console.denied",
             "CONSOLE_LOOPBACK_ONLY",
             host,
-            {"endpoint": str(request.url.path), "reason": "CONSOLE_LOOPBACK_ONLY"},
+            {"endpoint": _routed_path(request), "reason": "CONSOLE_LOOPBACK_ONLY"},
         )
         raise HTTPException(status_code=403, detail=f"CONSOLE_LOOPBACK_ONLY: {action_label} only at the cell console")
 
@@ -7690,7 +7879,7 @@ def create_app(
     ) -> tuple[str, str, bool]:
         """Enforce loopback caller + always-on clear token (constant-time) + commissioning
         attestation on clear/release."""
-        path = str(request.url.path)
+        path = _routed_path(request)
         _require_loopback_caller(request, action_label="clear software E-stop/hold latch")
         _verify_admin_clear_token(request, action_label="clear software E-stop/hold latch")
 
@@ -7718,6 +7907,30 @@ def create_app(
 
         return tier, operator, True
 
+    def _remote_caller_has_credential(request: Request) -> bool:
+        """True when a caller from another machine presents GRAFT_API_TOKEN or a device bearer
+        that may read. Only decides how much /v1/health says; it writes nothing."""
+        configured = (
+            api_token if api_token is not None else (os.environ.get("GRAFT_API_TOKEN") or "")
+        ).strip()
+        auth_header = (request.headers.get("authorization") or "").strip()
+        scheme, _, presented = auth_header.partition(" ")
+        presented = presented.strip() if scheme.lower() == "bearer" else ""
+        if not presented:
+            return False
+        if configured and hmac.compare_digest(presented, configured):
+            return True
+        if presented.startswith("rgd_"):
+            device = runtime.device_bearers.verify(presented)
+            need = required_scope("GET", "/v1/health")
+            return bool(
+                device is not None
+                and not getattr(device, "provisional", False)
+                and need is not None
+                and need in device.scopes
+            )
+        return False
+
     @app.middleware("http")
     async def _bearer_auth_for_mutations(request: Request, call_next):
         """Who may call what, decided per request from the caller's own address.
@@ -7731,7 +7944,8 @@ def create_app(
         * A gate bound to loopback only ever sees loopback callers, so nothing changes there.
         """
         method = request.method.upper()
-        path = request.url.path
+        # The path the router matches, never one rebuilt from the Host header.
+        path = _routed_path(request)
         mutating = method in {"POST", "PUT", "PATCH", "DELETE"}
         non_loopback_bind = not _is_loopback_host(bind_host)
         remote = non_loopback_bind and not _request_is_loopback(request)
@@ -7740,11 +7954,21 @@ def create_app(
         guarded_prefix = path.startswith(("/v1/", "/api/"))
         if not mutating and not remote:
             return await call_next(request)
+        if not mutating and path == "/v1/health":
+            # Open to anyone. A caller from another machine without a valid credential gets only
+            # ok, version and the latch (see get_health).
+            request.state.health_full = _remote_caller_has_credential(request)
+            return await call_next(request)
         if not mutating and (
             path in REMOTE_OPEN_PATHS
-            or (method == "OPTIONS" and request.headers.get("access-control-request-method"))
+            or (
+                method == "OPTIONS"
+                and request.headers.get("access-control-request-method")
+                and request.headers.get("origin")
+            )
         ):
-            # A CORS preflight carries no credential and runs no route.
+            # A CORS preflight carries no credential and runs no route. Without an Origin it is
+            # not a preflight (CORSMiddleware would pass it to the router), so it needs one.
             return await call_next(request)
         configured = (
             api_token if api_token is not None else (os.environ.get("GRAFT_API_TOKEN") or "")
@@ -8321,7 +8545,13 @@ def create_app(
         return res.to_dict()
 
     @app.get("/v1/health")
-    def get_health() -> dict[str, Any]:
+    def get_health(request: Request) -> dict[str, Any]:
+        remote = not _is_loopback_host(bind_host) and not _request_is_loopback(request)
+        if remote and not getattr(request.state, "health_full", False):
+            # A caller from another machine with no credential: only what it needs to know that
+            # the gate answers and whether it is held. No cell path, mode or watchdog address,
+            # and no watchdog request is made for it.
+            return {"ok": True, "version": __version__, "estop_latched": runtime.estop_latched}
         return {
             "ok": True,
             "version": __version__,
@@ -9342,7 +9572,7 @@ def create_app(
         CELL_MEMORY_SAFETY_NOTICE,
         activate_adapter as _cm_activate_adapter,
         evaluate_micro_head as _cm_evaluate_micro_head,
-        export_training_jsonl as _cm_export_training_jsonl,
+        export_training_jsonl_in_cell as _cm_export_training_jsonl_in_cell,
         get_active_memory_summary as _cm_summary,
         init_cell_memory as _cm_init,
         list_memory_packs as _cm_list_packs,
@@ -9547,11 +9777,24 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.post("/api/memory/export")
-    def post_api_memory_export(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+    def post_api_memory_export(
+        request: Request, payload: dict[str, Any] = Body(default_factory=dict)
+    ) -> dict[str, Any]:
+        """Console only. The export is written under .robot-gate/memory/exports/ with a
+        generated name; a caller never chooses where (the CLI's --out is for the person)."""
+        _require_loopback_caller(request, action_label="export cell memory")
+        if payload.get("out_path") is not None:
+            return JSONResponse(
+                status_code=422,
+                content=deny_body(
+                    "EXPORT_PATH_NOT_ACCEPTED",
+                    "the gate writes the export under .robot-gate/memory/exports/ with its own "
+                    "name; leave out out_path (robot-gate memory export-dataset --out writes elsewhere)",
+                ),
+            )
         try:
-            return _cm_export_training_jsonl(
+            return _cm_export_training_jsonl_in_cell(
                 workspace_root,
-                out_path=payload.get("out_path"),
                 include_audit_log=bool(payload.get("include_audit_log", True)),
                 include_bench_record=bool(payload.get("include_bench_record", True)),
             )

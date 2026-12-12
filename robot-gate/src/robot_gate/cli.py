@@ -580,7 +580,8 @@ def _choose_live_probe_port(args: argparse.Namespace, *, by_id_dir: Path | None 
     where it came from. Never opens a device."""
     from .serial_port import BY_ID_DIR, SOURCE_DEFAULT, choose_servo_port
 
-    if args.port != "/dev/ttyACM0":
+    if args.port:
+        # A port the person typed is used as typed, /dev/ttyACM0 included.
         return args.port
     cfg_port = None
     try:
@@ -1408,6 +1409,15 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
     from .server import _is_loopback_host, create_app
 
+    if not str(args.host or "").strip():
+        # An empty host listens on every interface, so it is never taken as loopback.
+        print(
+            "ERROR: --host is empty. An empty host listens on every network interface. "
+            "Give an address: 127.0.0.1 for this computer only, or the network address to "
+            "listen on (with GRAFT_API_TOKEN set).",
+            file=sys.stderr,
+        )
+        return 2
     if not _is_loopback_host(args.host) and not (os.environ.get("GRAFT_API_TOKEN") or "").strip():
         print(
             "ERROR: Non-loopback --host binding requires GRAFT_API_TOKEN to be set (every request from another machine needs it)."
@@ -1423,7 +1433,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     )
 
     root = Path(args.dir).resolve()
-    cfg = GateConfig.load(root / "gate.yaml")
+    try:
+        cfg = GateConfig.load(root / "gate.yaml")
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
     # Refuse to serve while a secret file is readable by its group or by others (RG-5).
     problems = secret_file_problems(gate_secret_paths(root, cfg))
@@ -1434,10 +1448,17 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         print("Fix the modes (chmod 600) or see docs/GATE_HOST_HARDENING.md.", file=sys.stderr)
         return 2
     # Secret folders open to group or others: a warning in this release, a refusal in the next.
-    from .secret_modes import loose_secret_folders
+    # A secret folder that is a link (or a link loop) is reported the same way. Neither check
+    # ever stops the gate from starting.
+    from .secret_modes import linked_secret_folders, loose_secret_folders
 
-    for loose in loose_secret_folders(root, cfg):
-        print(f"WARNING: {loose.message()}", file=sys.stderr)
+    try:
+        for loose in loose_secret_folders(root, cfg):
+            print(f"WARNING: {loose.message()}", file=sys.stderr)
+        for linked in linked_secret_folders(root, cfg):
+            print(f"WARNING: {linked.message()}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 - a warning never stops the gate
+        print(f"WARNING: could not check the secret folders' modes ({type(exc).__name__}: {exc})", file=sys.stderr)
 
     tls_files: tuple[Path, Path] | None = None
     tls_sha: str | None = None
@@ -1478,6 +1499,15 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     )
     scheme = "https" if tls_files else "http"
     print(f"Graft Robotics Cell Console -> {scheme}://{args.host}:{args.port}/")
+    choice = getattr(app.state.runtime, "servo_port_choice", None)
+    if choice is not None:
+        print(f"Servo port: {choice.port} ({choice.source})")
+        if choice.not_chosen_reason:
+            print(
+                f"NOTE: the only serial device was not chosen by itself: {choice.not_chosen_reason}. "
+                'If it is the arm, set "serial_port" in gate.yaml and restart the gate '
+                "(robot-gate go-live prints the line)."
+            )
     if enable_watchdog_pusher:
         print(f"Rust Watchdog Heartbeat Pusher -> ACTIVE ({watchdog_url})")
     print(SAFETY_BOUNDARY_STATEMENT)
@@ -5092,7 +5122,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_snap = sub.add_parser("snapshot", help="Capture hardware telemetry snapshot and optional MJCF patch")
     p_snap.add_argument("--dir", default=".")
     p_snap.add_argument("--live", action="store_true", help="Read live telemetry from SO-ARM101 serial bus")
-    p_snap.add_argument("--port", default="/dev/ttyACM0")
+    p_snap.add_argument("--port", default=None, help="Serial port (default: the port the gate drives)")
     p_snap.add_argument("--baud", type=int, default=1_000_000)
     p_snap.add_argument("--mjcf-in", help="Optional input MuJoCo MJCF XML to patch with measured dynamics")
     p_snap.add_argument("--mjcf-out", help="Output path for patched MuJoCo MJCF XML")
@@ -5102,7 +5132,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("--dir", default=".")
     p_chk.add_argument("--sim-only", action="store_true", help="Skip live bus probe; validate baseline & sim")
     p_chk.add_argument("--live", action="store_true", help="Probe live hardware bus for calibration drift")
-    p_chk.add_argument("--port", default="/dev/ttyACM0")
+    p_chk.add_argument("--port", default=None, help="Serial port (default: the port the gate drives)")
     p_chk.add_argument("--baud", type=int, default=1_000_000)
     p_chk.add_argument(
         "--skip-change-check",
@@ -5154,7 +5184,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_chg.add_argument("--note", default=None, help="Why (kept in the record)")
     p_chg.add_argument("--dir", default=".")
     p_chg.add_argument("--live", action="store_true", help="Re-run the checks against the live arm (default: simulation)")
-    p_chg.add_argument("--port", default="/dev/ttyACM0")
+    p_chg.add_argument("--port", default=None, help="Serial port (default: the port the gate drives)")
     p_chg.add_argument("--baud", type=int, default=1_000_000)
     p_chg.add_argument("--no-gate", action="store_true", help="Record without re-running the checks (verdict is review)")
     p_chg.add_argument("--explain", action="store_true", help="Explain the directions and what the record does not decide")

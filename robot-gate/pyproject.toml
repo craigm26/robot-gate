@@ -63,6 +63,9 @@ Changelog = "https://pypi.org/project/robot-gate/#history"
 # builds from source and needs a Rust toolchain) or let robot-gate use its Python fallback.
 server = [
     "fastapi>=0.110",
+    # Starlette 1.1 checks the Host header, so request.url and the routed path always agree.
+    # The gate decides on the routed path anyway; this floor keeps old URL code out.
+    "starlette>=1.1",
     "uvicorn>=0.27",
     "pydantic>=2.6",
     "Pillow>=10.0",
@@ -109,6 +112,7 @@ dev = [
     "pytest>=8.0",
     "httpx>=0.27",
     "fastapi>=0.110",
+    "starlette>=1.1",
     "uvicorn>=0.27",
     "Pillow>=10.0",
     "graft-core>=0.2.0",

@@ -155,7 +155,8 @@ def _by_id(tmp_path: Path, names: list[str]) -> tuple[Path, dict[str, Path]]:
     by_id.mkdir(parents=True)
     ttys: dict[str, Path] = {}
     for i, name in enumerate(names):
-        tty = dev / f"ttyFAKE{i}"
+        # Named like a real USB serial device, so the "looks like a servo adapter" rule applies.
+        tty = dev / f"ttyACM{i}"
         tty.write_text("")
         (by_id / name).symlink_to(tty)
         ttys[name] = tty
@@ -163,8 +164,8 @@ def _by_id(tmp_path: Path, names: list[str]) -> tuple[Path, dict[str, Path]]:
 
 
 def test_port_order_gate_yaml_then_env_then_single_by_id_then_default(tmp_path: Path) -> None:
-    by_id, ttys = _by_id(tmp_path, ["usb-arm-if00"])
-    link = str(by_id / "usb-arm-if00")
+    by_id, ttys = _by_id(tmp_path, ["usb-1a86_USB_Single_Serial_ARM-if00"])
+    link = str(by_id / "usb-1a86_USB_Single_Serial_ARM-if00")
     env = {"BOB_SERIAL_PORT": "/dev/ttyENV"}
 
     c = choose_servo_port("/dev/ttyYAML", environ=env, by_id_dir=by_id)
@@ -285,19 +286,20 @@ def test_servo_read_get_never_writes_the_baseline(cell: SimpleNamespace) -> None
 
 
 def test_cli_live_check_names_the_gate_port(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
-    by_id, _ = _by_id(tmp_path, ["usb-arm-if00"])
+    arm = "usb-1a86_USB_Single_Serial_ARM-if00"
+    by_id, _ = _by_id(tmp_path, [arm])
     cell_dir = tmp_path / "cell"
     cell_dir.mkdir()
     monkeypatch.delenv("BOB_SERIAL_PORT", raising=False)
-    args = SimpleNamespace(port="/dev/ttyACM0", dir=str(cell_dir))
-    assert cli._choose_live_probe_port(args, by_id_dir=by_id) == str(by_id / "usb-arm-if00")
+    args = SimpleNamespace(port=None, dir=str(cell_dir))
+    assert cli._choose_live_probe_port(args, by_id_dir=by_id) == str(by_id / arm)
     assert "the only device in /dev/serial/by-id" in capsys.readouterr().out
     GateConfig(serial_port="/nonexistent/from-yaml").save(cell_dir / "gate.yaml")
-    args = SimpleNamespace(port="/dev/ttyACM0", dir=str(cell_dir))
+    args = SimpleNamespace(port=None, dir=str(cell_dir))
     assert cli._choose_live_probe_port(args, by_id_dir=by_id) == "/nonexistent/from-yaml"
     assert "gate.yaml serial_port" in capsys.readouterr().out
     (cell_dir / "gate.yaml").unlink()
-    args = SimpleNamespace(port="/dev/ttyACM0", dir=str(cell_dir))
+    args = SimpleNamespace(port=None, dir=str(cell_dir))
     assert cli._choose_live_probe_port(args, by_id_dir=tmp_path / "none") == "/dev/ttyACM0"
     assert 'set "serial_port" in gate.yaml' in capsys.readouterr().out
     args = SimpleNamespace(port="/dev/ttyUSB3", dir=str(cell_dir))

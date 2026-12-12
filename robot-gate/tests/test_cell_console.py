@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from robot_gate.bounded_bridge import sha256_canonical
 from hitl_support import Cockpit, Phone, enroll, record_gate_run
+from test_hitl_authorize import _healthy_servos
 from robot_gate.gate import GateConfig
 from robot_gate.manifest import (
     generate_ed25519_keypair,
@@ -197,6 +198,8 @@ def test_trust_ladder_promote_and_demote_with_audit_chain(tmp_path: Path) -> Non
     assert r_bool.status_code == 403
     assert r_bool.json()["code"] == "HITL_AUTHORIZATION_REQUIRED"
 
+    # An approved promotion always reads servo health (the body flag cannot switch it off).
+    client.app.state.runtime.servo_bus.read_all_servos = _healthy_servos
     prom = ck.promote(**{"operator": "craig", "check_servo_health": False})
     assert prom.status_code == 200
     pdata = prom.json()
