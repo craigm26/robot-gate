@@ -49,7 +49,7 @@
     "/v1/autonomy/full-auto/request": ["approver_principal_id", "device_id", "frozen_skill_hashes", "heartbeat_ed25519_pub", "lease_minutes", "proposer_id"],
     "/v1/hitl/estop-attest": ["authorization"],
     "/v1/hitl/estop-attest/request": ["auth_qr_session_id", "stop_device_id"],
-    "/v1/pair/complete": ["device_label", "enrollment", "kind", "one_time_code"],
+    "/v1/pair/complete": ["client", "device_label", "enrollment", "kind", "one_time_code"],
     "/v1/pending/reject": ["authorization"],
     "/v1/plan/execute": ["authorization", "plan_hash"],
     "/v1/trust/demote": ["reason", "target_level"],
@@ -64,7 +64,7 @@
     "provider_id_pattern": "[A-Za-z0-9._-]{1,48}"
   },
   "surfaces": {
-    "_note": "The proposer names the app gives. The phone link accepts them only when started with --surface hearaura-cockpit --model-surface hearaura-bob; without those it accepts 'phone' and 'phone:<provider>' only.",
+    "_note": "The proposer names the app gives. The phone link accepts them by default, beside 'phone' and 'phone:<provider>'; --surface and --model-surface replace the app names.",
     "person": ["hearaura-cockpit"],
     "model": ["hearaura-bob"]
   },

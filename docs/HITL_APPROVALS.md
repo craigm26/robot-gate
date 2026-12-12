@@ -280,12 +280,53 @@ request and a new Face ID AUTHORIZE, and after a fault the ladder has to be clim
 Full auto is 0 PL/SIL and never an E-stop. Every surface labels HOLD "Software HOLD (0
 PL/SIL). Use the red E-stop for emergencies."
 
-## Pairing, device bearers and stops
+## Pairing a phone and making it an approver
 
-See [GATE_HOST_HARDENING.md](GATE_HOST_HARDENING.md): console pairing with a one-time code,
-the enrollment fingerprint compare at the console, per-device scoped bearers, TLS with a
-self-signed certificate whose fingerprint is shown only on the console, the rate-limited
-stop routes that need no bearer, and the dedicated `robot-gate` system user.
+A person at the robot runs `robot-gate phone pair`. It refuses without a terminal and
+inside an AI agent session, and it turns the phone link on if it is off.
+
+1. It draws a pairing QR in the terminal. The QR works once, for 2 minutes. It holds
+   the phone link's address, the pin of the certificate the running link presents, the
+   cell's key pin, and a secret. The phone derives the one-time code and the match key
+   from that secret; the secret itself is never sent over the network.
+2. The person points the iPhone Camera at it, taps "Open in HearAura", then "Pair with
+   this robot", then confirms with Face ID. A link or a QR never pairs by itself: it only
+   fills that sheet. The phone makes its approver key behind Face ID and sends the code
+   and its `rcan-hitl-approver-enrollment/0.1` payload through the phone link. The gate
+   gives it a device bearer, held as provisional until the match code is typed: a
+   provisional device can only read `GET /v1/ready`.
+3. The phone shows a 6-digit match code. It computes the code from its own key, the match
+   key it read from the QR, and the pairing id and nonce in its own reply. It never shows
+   a number the gate sent, and it never sends the code.
+4. The person types those 6 digits at the robot. The gate computes the code from the
+   enrollment it holds. When they match, the gate pins the key in
+   `safety.hitl_approvers`, re-signs ROBOT.md with the cell key and leaves the cell at
+   L0, disarmed. Three wrong tries, Ctrl-C or the timeout close the window, revoke
+   exactly that device, and enroll nothing.
+
+The match code is what ties the key to the person's phone. The phone link sees every
+byte between the phone and the gate but never sees the match key, so it cannot make the
+phone show the code the gate expects for another key. A device that read the QR and
+completed first makes the person's phone fail to pair, so the person has no code to type.
+This does not hold against something that both sits in the link and saw the QR.
+
+Pairing lets a device in and approves nothing. Every real move, arming and promotion
+still needs the signed card on the phone: hold at least 500 ms, then Face ID, then one
+RCAN AUTHORIZE the gate verifies, as described above.
+
+`robot-gate phone remove ID` revokes a device's access. It can still send HOLD. Its
+approver key stays in ROBOT.md until you take it out and re-sign.
+
+The console page (its pairing QR, its typed one-time code and its fingerprint compare)
+stays as it was in 0.8.0, for apps without match codes. See
+[GATE_HOST_HARDENING.md](GATE_HOST_HARDENING.md) for per-device scoped bearers, TLS, the
+phone link, the stop routes that need no bearer, and the dedicated `robot-gate` system
+user.
+
+Agents must not pair a phone, see the pairing QR or the match code, or handle the clear
+token. Where agents run as the gate's own user nothing enforces this: such a process can
+read the clear token and enroll a key of its own. The terminal check, the plugin hook and
+the match code stop mistakes, not a hostile agent. Only a separate gate user stops that.
 
 ## Known limits in this version
 

@@ -70,7 +70,8 @@ def test_boundary_draft_template_placeholders_detected_and_strict_fails(tmp_path
 
 def test_cra_hardening_supports_robot_md_keys_layout(tmp_path: Path) -> None:
     # Mimic Bob's robot-md key layout: keys/manifest-ed25519-{private,public}.pem
-    assert cli_main(["init", "--dir", str(tmp_path), "--preset", "so-arm101"]) == 0
+    # --no-sign: this cell is signed below with robot-md's own key layout, not init's.
+    assert cli_main(["init", "--dir", str(tmp_path), "--preset", "so-arm101", "--no-sign"]) == 0
     keys_dir = tmp_path / "keys"
     keys_dir.mkdir(parents=True, exist_ok=True)
     priv = keys_dir / "manifest-ed25519-private.pem"

@@ -112,6 +112,10 @@ The HearAura cockpit refuses to pair with a non-loopback gate that has no TLS.
 
 ## Pairing, enrollment and device bearers
 
+A phone pairs with `robot-gate phone pair` at the robot, through the phone link, and
+becomes an approver when the person types the match code the phone shows (see
+[HITL_APPROVALS.md](HITL_APPROVALS.md)). The console flow below stays for older apps.
+
 1. At the console, enter the clear token and press **Show Pairing QR**
    (`POST /v1/pair/begin`, a caller on the gate host and the clear token only). The QR holds the gate URL,
    the TLS pin, the RURI, the cell key, a one-time code (120 s, one use) and an Auth
@@ -137,6 +141,149 @@ A bearer is transport authentication, not human authority: `authorize` only lets
 phone submit a signed AUTHORIZE, which the gate then checks. No bearer may call
 `/v1/release`, `/v1/estop/clear`, `/v1/pair/begin`, `/v1/pair/revoke` or
 `/v1/approvers/enroll`. Revoke a lost device at the console (`POST /v1/pair/revoke`).
+
+## The phone link
+
+The phone link is robot-gate's own HTTPS listener for paired phones on this network
+(`robot-gate phone on`, which runs `robot-gate phone serve` as the user unit
+`robot-gate-phone.service`). It is a separate process in front of the gate. The gate
+itself keeps listening on `127.0.0.1` only.
+
+What it exposes:
+
+- One TLS port (8795 by default) on the LAN address of the default route. Never
+  `0.0.0.0`, never a VPN or tailnet interface; `--bind ADDRESS` picks another address.
+  Its own self-signed certificate and key live in its state folder
+  (`<cell>/.robot-gate/phone/`, 0700, key 0600). The certificate is reused until
+  `phone on --new-certificate` replaces it, and then every phone must pair again.
+- An exact list of routes. Everything else is answered 404 by the link and never reaches
+  the gate. Each body is checked against an allowlist for its route, and the link writes
+  the proposer name itself.
+- `POST /v1/hold` and `POST /v1/estop` with no bearer, never refused and never rate
+  limited. The link writes the stop's body itself.
+- `GET /v1/phone/hello` with no bearer: the schema and whether pairing is open, nothing
+  else (no version).
+- `POST /v1/pair/complete` only while `robot-gate phone pair` has a pairing window open.
+  The window file holds the pairing id, the expiry and the SHA-256 of the one-time code,
+  never the code. A wrong code is answered by the link itself and never reaches the gate
+  (at most one such answer per second per address and 30 per window). The right code is
+  forwarded once, then the window closes.
+- Every other route needs a paired phone's bearer. A phone whose pairing is not finished
+  may only call `GET /v1/ready`.
+
+What it never forwards: the console routes, the clear token header, any route that
+clears a HOLD or an E-stop latch, `/v1/pair/begin`, `/v1/pair/revoke`,
+`/v1/approvers/enroll`, `/v1/console/tls`, `/api/` routes, the console page, and any
+request with a credential it did not check. It never sends a request anywhere but
+`http://127.0.0.1:<port>` (`--gate-port`, default 8785). No option or environment
+variable changes that host, and it refuses a gate served with `--tls`. Before it sends
+a bearer to that port it checks in `/proc/net/tcp` that the process listening there
+belongs to the gate's user.
+
+The bearer file it reads: the gate's own `<cell>/.robot-gate/device_bearers.json`
+(token hashes only), or the path given with `--bearers-file`. It keeps no store of its
+own. It stats the file on every bearer request and reads it again when its inode, size
+or modification time changes, so a phone removed with `robot-gate phone remove` is
+refused from its next request. It also asks the gate for its device list
+(`GET /v1/pair/devices`) at most once a second and refuses a device the gate does not
+list.
+
+### Running the phone link as its own user
+
+By default `phone on` runs the link as the gate's own user. A link that is ever
+compromised then holds everything that user can read: the clear token, the cell key,
+ROBOT.md. Running it as a separate, walled-off user limits that to the link's own key
+and the bearer hashes. `phone on` does not set this up; you do it by hand, as an
+administrator.
+
+The link as its own user needs only two things: read access to the gate's bearer file,
+and its own state folder. Today the gate rewrites `device_bearers.json` owner-only (0600)
+inside an owner-only folder at every pairing and every revoke, so a second user cannot
+read it without loosening the gate's own folder. In this release that step is not
+available. Until the gate can keep a copy of the bearer hashes that another user may
+read, keep the link on the gate's user (what `phone on` does) and keep the rest of this
+section for when it is.
+
+The unit below is taken from the system unit of the stopgap phone front. Replace
+`/home/robot/cell` with the cell folder, `1000` with the gate user's id, and the LAN in
+`IPAddressAllow=` with your network.
+
+```bash
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin robot-gate-phone
+sudo uv venv /opt/robot-gate-phone      # an install owned by root that this user can read
+sudo uv pip install --python /opt/robot-gate-phone/bin/python "robot-gate[robot]"
+sudo install -m 644 robot-gate-phone.service /etc/systemd/system/robot-gate-phone.service
+sudo systemctl daemon-reload && sudo systemctl enable --now robot-gate-phone
+```
+
+```ini
+[Unit]
+Description=robot-gate phone link as its own user (LAN:8795 -> 127.0.0.1:8785)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=robot-gate-phone
+Group=robot-gate-phone
+ExecStart=/opt/robot-gate-phone/bin/robot-gate phone serve --dir /home/robot/cell --state-dir /var/lib/robot-gate-phone --bearers-file /home/robot/cell/.robot-gate/device_bearers.json --gate-port 8785 --gate-uid 1000 --bind lan --port 8795
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=3
+UMask=0077
+StateDirectory=robot-gate-phone
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+IPAddressDeny=any
+IPAddressAllow=localhost 192.168.1.0/24
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Notes on the unit:
+
+- `--gate-uid` names the user the gate runs as, so the link's check of who listens on
+  the gate port still works. `PrivateUsers=` and `ProtectProc=invisible` are left out on
+  purpose: either one hides the gate's user from that check and the link then refuses
+  every bearer.
+- With `--state-dir` and `--bearers-file` both given, `phone serve` reads nothing else
+  from the cell, so the cell folder itself can stay closed to this user.
+- `robot-gate phone pair` writes the pairing window into the link's state folder. With
+  the link on its own user, that folder belongs to the link, so `phone pair` cannot open
+  a window there either. This is the second reason the setup waits for a later release.
+
+### Agents on the gate host
+
+Agents must not pair a phone, see the pairing QR or the match code, or handle the clear
+token. Where agents run as the gate's own user (Bob today) nothing enforces this: such a
+process can read the clear token and enroll a key of its own. The terminal check, the
+plugin hook and the match code stop mistakes, not a hostile agent. Only a separate gate
+user stops that (see "One-time setup" above).
 
 ## Stops
 

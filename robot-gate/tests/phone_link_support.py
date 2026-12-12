@@ -20,7 +20,10 @@ from typing import Any
 from robot_gate.device_auth import DEVICE_BEARERS_REL, DeviceBearerStore
 
 CLEAR = "test-clear-token-" + secrets.token_hex(8)
-GOOD_CODE = "good-one-time-code"
+#: The one-time code of SPEC-PAIRING 3.1's test vector (16 characters of base32).
+GOOD_CODE = "Z3UNQZTDGHDGQKB4"
+#: Its SHA-256, as the contract gives it.
+GOOD_CODE_SHA256 = "5f30c44fc3032c32b25cd09407fd93b2f2d99b87b88ef2695a7a5da017434e45"
 
 
 class MockGate:
@@ -33,12 +36,17 @@ class MockGate:
         self.store = DeviceBearerStore(self.cell_dir / DEVICE_BEARERS_REL)
         self.workspace = workspace
         self.approvers = 0
+        self.mode = "sim"  # what /v1/health reports: "sim" or "armed"
+        self.full_auto = False  # what /v1/autonomy/full-auto reports
+        self.version = "0.0.0-test"
         self.lock = threading.Lock()
         self.requests: list[dict] = []
         self.devices: dict[str, dict] = {}
         self.slow_s = 0.0
         self.slow_paths: dict[str, float] = {}
         self.ready_status = 404  # the gate's /v1/ready arrives in the next stage
+        self.ready_doc: dict | None = None  # served on GET /v1/ready when ready_status is 200
+        self.issue_provisional = False  # pair/complete marks the new device provisional, as 0.9.0 does
         self.qr: dict | None = None
         # A model of robot-gate's runtime lock: routes in lock_s hold it that long; the stops take it too.
         self.lock_s: dict[str, float] = {}
@@ -95,8 +103,10 @@ class MockGate:
                     with gate.lock:
                         devs = [{"device_id": k, **v} for k, v in gate.devices.items()]
                     return self._reply(200, {"devices": devs})
+                if self.path == "/v1/autonomy/full-auto":
+                    return self._reply(200, {"full_auto_on": gate.full_auto, "path": self.path})
                 if self.path == "/v1/health":
-                    doc = {"ok": True, "version": "0.0.0-test", "path": self.path}
+                    doc = {"ok": True, "version": gate.version, "mode": gate.mode, "path": self.path}
                     if gate.workspace is not None:
                         doc["workspace"] = gate.workspace
                     return self._reply(200, doc)
@@ -104,6 +114,8 @@ class MockGate:
                     return self._reply(200, {"approvers": gate.approvers, "approvers_problem": None, "path": self.path})
                 if self.path == "/v1/ready" and gate.ready_status != 200:
                     return self._reply(gate.ready_status, {"detail": "Not Found"})
+                if self.path == "/v1/ready" and gate.ready_doc is not None:
+                    return self._reply(200, gate.ready_doc)
                 return self._reply(200, {"ok": True, "path": self.path})
 
             def do_POST(self):
@@ -133,6 +145,8 @@ class MockGate:
                     if j.get("one_time_code") != GOOD_CODE:
                         return self._reply(401, {"decision": "DENY", "code": "PAIRING_CODE_INVALID"})
                     rec, bearer = gate.store.issue(label=str(j.get("device_label") or "phone"), kind="phone")
+                    if gate.issue_provisional:
+                        mark_provisional(gate.store.path, rec.device_id)
                     with gate.lock:
                         gate.devices[rec.device_id] = {"revoked": False, "kind": "phone", "label": rec.label}
                     return self._reply(200, {"device_id": rec.device_id, "bearer": bearer, "scopes": list(rec.scopes),
@@ -192,6 +206,20 @@ class MockGate:
     def close(self) -> None:
         self.server.shutdown()
         self.server.server_close()
+
+
+def mark_provisional(store_path: Path, device_id: str, provisional: bool = True) -> None:
+    """Write ``"provisional"`` into one record of a bearer file by hand, the way robot-gate 0.9.0's
+    gate stores it, without depending on the gate's own code for it."""
+    path = Path(store_path)
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    for rec in doc.get("devices") or []:
+        if rec.get("device_id") == device_id:
+            rec["provisional"] = bool(provisional)
+    tmp = path.with_name(path.name + ".tmp-test")
+    tmp.write_text(json.dumps(doc), encoding="utf-8")
+    tmp.chmod(0o600)
+    tmp.replace(path)
 
 
 def client_ctx(max_version: Any = None, min_version: Any = None) -> ssl.SSLContext:

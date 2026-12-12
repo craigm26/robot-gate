@@ -6,8 +6,9 @@ Wants=local-fs.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/robot-gate/cell
-# Run pre-flight regression & drift gate before starting harness (fails closed on non-zero)
-ExecStartPre=/usr/bin/env robot-gate check --dir /opt/robot-gate/cell --sim-only
+# No pre-start check: it would replace a live receipt with a simulated one at every start.
+# Arming re-checks the receipt. For a gate that runs as you, robot-gate install-systemd
+# --user-unit --dir <cell> --now writes and starts a user unit instead of this file.
 ExecStart=/usr/bin/env robot-gate serve --dir /opt/robot-gate/cell --host 127.0.0.1 --port 8785
 Restart=on-failure
 RestartSec=3

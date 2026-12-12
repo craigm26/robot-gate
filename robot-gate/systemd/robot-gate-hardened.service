@@ -26,8 +26,8 @@ Environment=XDG_RUNTIME_DIR=/run/robot-gate
 RuntimeDirectory=robot-gate
 RuntimeDirectoryMode=0700
 UMask=0077
-# Fails closed when any pre-flight check fails.
-ExecStartPre=/usr/bin/env robot-gate check --dir /opt/robot-gate/cell --sim-only
+# No pre-start check: it would replace a live receipt with a simulated one at every start.
+# Arming re-checks the receipt.
 # serve refuses to start while a key file is group- or world-readable. --tls makes a self-signed
 # certificate on first run and prints its fingerprint to this journal only.
 ExecStart=/usr/bin/env robot-gate serve --dir /opt/robot-gate/cell --host 0.0.0.0 --port 8785 --tls

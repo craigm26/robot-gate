@@ -27,7 +27,16 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from phone_link_support import CLEAR, GOOD_CODE, MockGate, Resp, client_ctx, read_response
+from phone_link_support import (
+    CLEAR,
+    GOOD_CODE,
+    GOOD_CODE_SHA256,
+    MockGate,
+    Resp,
+    client_ctx,
+    mark_provisional,
+    read_response,
+)
 
 from robot_gate import phone_link as pl
 from robot_gate.device_auth import DeviceBearerStore
@@ -37,6 +46,22 @@ CONTRACT = json.loads(FIXTURE.read_text(encoding="utf-8"))
 POSES = tuple(CONTRACT["dry_run"]["named_pose_move"]["poses"])
 APP_PERSON = tuple(CONTRACT["surfaces"]["person"])
 APP_MODEL = tuple(CONTRACT["surfaces"]["model"])
+
+
+#: SPEC-PAIRING 3.2's example request body, as bytes. It must reach the gate unchanged.
+CONTRACT_PAIR_BODY = (
+    b'{"one_time_code":"Z3UNQZTDGHDGQKB4","kind":"phone","device_label":"HearAura iPhone",'
+    b'"enrollment":{"schema":"rcan-hitl-approver-enrollment/0.1",'
+    b'"ed25519_pub":"xPPdKK5exRUV82BAXaiKjKVciC5Du9QuFGI1MtCUx0I=",'
+    b'"pq_pub_sha256":"3ad8d600079cb5151d144c19e28df97801d9292bfba51adb447b1ad70762cfa8",'
+    b'"pq_kid":"3ad8d600",'
+    b'"fingerprint":"4aa154dd6b311e32391b38f84017afd500507b8702853794171bf0edb5ac922f",'
+    b'"purpose":"hitl_approver","key_storage":"keychain-biometric-current-set","device_label":"test phone"},'
+    b'"client":{"app":"hearaura","match_code":1}}'
+)
+
+#: A code in the right form (16 base32 characters) that is not the window's code.
+WRONG_CODE = "AAAAAAAAAAAAAAAA"
 
 
 class LinkCase(unittest.TestCase):
@@ -92,7 +117,8 @@ class LinkCase(unittest.TestCase):
     def open_window(self, seconds: float = 120.0) -> str:
         """What the pairing command does at the robot once the gate began a pairing session."""
         wid = "pair-" + secrets.token_hex(4)
-        pl.write_pairing_window(self.pdir, pairing_id=wid, expires_at_ms=int((time.time() + seconds) * 1000))
+        pl.write_pairing_window(self.pdir, pairing_id=wid, expires_at_ms=int((time.time() + seconds) * 1000),
+                                code_sha256=GOOD_CODE_SHA256)
         return wid
 
     def pair(self) -> tuple[str, str]:
@@ -383,10 +409,12 @@ class TestBearer(LinkCase):
 
     def test_failed_pairing_adds_nothing(self):
         self.open_window()
-        body = json.dumps({"one_time_code": "wrong", "kind": "phone"}).encode()
+        body = json.dumps({"one_time_code": WRONG_CODE, "kind": "phone"}).encode()
         r = self.req("POST", "/v1/pair/complete", body=body)
         self.assertEqual(r.status, 401)
+        self.assertEqual(r.json()["code"], "PAIRING_CODE_INVALID")
         self.assertEqual(self.gate.store.devices(), [])
+        self.assertEqual(self.gate.seen("/v1/pair/complete"), 0)
 
     def test_pair_complete_strips_authorization(self):
         self.open_window()
@@ -833,7 +861,7 @@ class TestLinkUrl(unittest.TestCase):
 class TestPairingWindow(LinkCase):
     """F2 (audit-log growth through pair/complete) and the pairing half of F3."""
 
-    def _attempt(self, code="guess"):
+    def _attempt(self, code=WRONG_CODE):
         return self.req("POST", "/v1/pair/complete", body=json.dumps({"one_time_code": code, "kind": "phone"}).encode())
 
     def test_no_window_never_reaches_gate(self):
@@ -843,11 +871,85 @@ class TestPairingWindow(LinkCase):
             self.assertEqual(r.json()["code"], "LINK_NO_PAIRING_WINDOW")
         self.assertEqual(self.gate.count(), 0)
 
-    def test_window_allows_three_attempts_in_total(self):
+    def test_wrong_codes_answered_by_the_link_and_keep_the_window_open(self):
+        """SPEC-PAIRING 2.2: a wrong code is answered 401 PAIRING_CODE_INVALID by the link itself,
+        is never forwarded, and never closes the window; the right code still pairs afterwards."""
+        self.link.pair_wrong_rate = pl.RateLimiter(1000.0, 1000)
         self.open_window()
-        sts = [self._attempt().status for _ in range(5)]
-        self.assertEqual(sts, [401, 401, 401, 403, 403])
-        self.assertEqual(sum(1 for r in self.gate.requests if r["path"] == "/v1/pair/complete"), 3)
+        for code in (WRONG_CODE, "BBBBBBBBBBBBBBBB", GOOD_CODE[:-1] + "A"):
+            r = self._attempt(code)
+            self.assertEqual(r.status, 401)
+            self.assertEqual(r.json()["code"], "PAIRING_CODE_INVALID")
+        self.assertEqual(self.gate.count(), 0)
+        self.assertTrue(self.req("GET", "/v1/phone/hello").json()["pairing_open"])
+        r = self._attempt(GOOD_CODE)
+        self.assertEqual(r.status, 200, r.body)
+        self.assertEqual(self.gate.seen("/v1/pair/complete"), 1)
+
+    def test_lower_case_code_is_refused_in_form(self):
+        self.open_window()
+        r = self._attempt(GOOD_CODE.lower())
+        self.assertEqual(r.status, 422)
+        self.assertEqual(self.gate.count(), 0)
+
+    def test_wrong_codes_limited_per_address_and_per_window(self):
+        self.open_window()
+        self.assertEqual(self._attempt().status, 401)
+        r = self._attempt()
+        self.assertEqual(r.status, 429)  # a second wrong code from the same address within a second
+        self.assertEqual(r.json()["code"], "LINK_PAIR_RATE_LIMITED")
+        self.link.pair_wrong_rate = pl.RateLimiter(1000.0, 1000)
+        sts = [self._attempt().status for _ in range(31)]
+        self.assertEqual(sts[:29], [401] * 29)
+        self.assertEqual(sts[29:], [429, 429])
+        self.assertEqual(self.gate.count(), 0)
+        # The right code still works once the wrong ones are used up: they never close the window.
+        self.assertEqual(self._attempt(GOOD_CODE).status, 200)
+
+    def test_right_code_is_forwarded_once(self):
+        self.open_window()
+        self.assertEqual(self._attempt(GOOD_CODE).status, 200)
+        before = self.gate.count()
+        for _ in range(3):
+            r = self._attempt(GOOD_CODE)
+            self.assertEqual(r.status, 403)
+            self.assertEqual(r.json()["code"], "LINK_NO_PAIRING_WINDOW")
+        self.assertEqual(self.gate.count(), before)
+        self.assertEqual(self.gate.seen("/v1/pair/complete"), 1)
+        self.assertFalse((self.pdir / pl.PAIR_WINDOW_NAME).exists())
+
+    def test_right_code_forwarded_once_even_when_the_gate_refuses(self):
+        self.open_window()
+        with mock.patch("phone_link_support.GOOD_CODE", "QQQQQQQQQQQQQQQQ"):
+            r = self._attempt(GOOD_CODE)
+        self.assertEqual(r.status, 401)  # the mock gate's own answer
+        self.assertEqual(self.gate.seen("/v1/pair/complete"), 1)
+        self.assertEqual(self._attempt(GOOD_CODE).status, 403)
+        self.assertEqual(self.gate.seen("/v1/pair/complete"), 1)
+
+    def test_contract_example_body_passes_byte_for_byte(self):
+        """SPEC-PAIRING 3.2's example request body reaches the gate exactly as sent."""
+        self.open_window()
+        r = self.req("POST", "/v1/pair/complete", body=CONTRACT_PAIR_BODY)
+        self.assertEqual(r.status, 200, r.body)
+        self.assertEqual(self.gate.last("/v1/pair/complete")["body"], CONTRACT_PAIR_BODY)
+
+    def test_client_member(self):
+        self.link.pair_wrong_rate = pl.RateLimiter(1000.0, 1000)
+        base = {"one_time_code": GOOD_CODE, "kind": "phone", "device_label": "iPhone"}
+        for bad in ({"app": "hearaura", "match_code": 2}, {"app": "other", "match_code": 1},
+                    {"app": "hearaura"}, {"app": "hearaura", "match_code": True},
+                    {"app": "hearaura", "match_code": 1, "extra": 1}, {"app": "hearaura", "match_code": "1"},
+                    {"app": "hearaura", "match_code": 1.0}, ["hearaura", 1], "hearaura", None):
+            with self.subTest(client=bad):
+                self.open_window()
+                r = self.req("POST", "/v1/pair/complete", body=json.dumps({**base, "client": bad}).encode())
+                self.assertEqual(r.status, 422, r.body)
+        self.assertEqual(self.gate.count(), 0)
+        self.open_window()
+        r = self.req("POST", "/v1/pair/complete",
+                     body=json.dumps({**base, "client": {"app": "hearaura", "match_code": 1}}).encode())
+        self.assertEqual(r.status, 200, r.body)
 
     def test_window_closes_after_a_pairing(self):
         self.pair()
@@ -856,9 +958,11 @@ class TestPairingWindow(LinkCase):
         self.assertEqual(self.gate.count(), before)
 
     def test_expired_or_bogus_window_is_closed(self):
-        pl.write_pairing_window(self.pdir, pairing_id="pair-old", expires_at_ms=int((time.time() - 1) * 1000))
+        pl.write_pairing_window(self.pdir, pairing_id="pair-old", expires_at_ms=int((time.time() - 1) * 1000),
+                                code_sha256=GOOD_CODE_SHA256)
         self.assertEqual(self._attempt(GOOD_CODE).status, 403)
-        pl.write_pairing_window(self.pdir, pairing_id="pair-far", expires_at_ms=int((time.time() + 3600) * 1000))
+        pl.write_pairing_window(self.pdir, pairing_id="pair-far", expires_at_ms=int((time.time() + 3600) * 1000),
+                                code_sha256=GOOD_CODE_SHA256)
         self.assertEqual(self._attempt(GOOD_CODE).status, 403)
         (self.pdir / pl.PAIR_WINDOW_NAME).write_text("{not json")
         self.assertEqual(self._attempt(GOOD_CODE).status, 403)
@@ -1158,7 +1262,7 @@ class TestListener(LinkCase):
         from robot_gate import phone_cli
 
         with self.assertRaises(pl.ConsoleRequestFailed) as cm:
-            phone_cli.revoke_device(self.gate.url, "dev-1", clear_token=CLEAR, gate_uid=os.getuid() + 4242)
+            phone_cli.revoke_device(self.gate.port, "dev-1", clear_token=CLEAR, gate_uid=os.getuid() + 4242)
         self.assertIn("not sent", str(cm.exception))
         self.assertNotIn(CLEAR, str(cm.exception))
         self.assertEqual(self.gate.count(exclude_devices=False), 0)
@@ -1185,9 +1289,9 @@ class TestRevocation(LinkCase):
         dev, bearer = self.pair()
         self.assertEqual(self.req("GET", "/v1/pending", bearer=bearer).status, 200)
         with self.assertRaises(pl.ConsoleRequestFailed):
-            phone_cli.revoke_device(self.gate.url, dev, clear_token="wrong-token-value")
+            phone_cli.revoke_device(self.gate.port, dev, clear_token="wrong-token-value")
         self.assertEqual(self.req("GET", "/v1/pending", bearer=bearer).status, 200)
-        phone_cli.revoke_device(self.gate.url, dev, clear_token=CLEAR)
+        phone_cli.revoke_device(self.gate.port, dev, clear_token=CLEAR)
         t0 = time.monotonic()
         r = self.req("GET", "/v1/pending", bearer=bearer)
         self.assertEqual(r.status, 401)
@@ -1236,7 +1340,9 @@ class TestHello(LinkCase):
         before = self.gate.count(exclude_devices=False)
         r = self.req("GET", "/v1/phone/hello")
         self.assertEqual(r.status, 200, r.body)
-        self.assertEqual(r.json(), {"schema": pl.HELLO_SCHEMA, "version": __version__, "pairing_open": False})
+        self.assertEqual(r.json(), {"schema": pl.HELLO_SCHEMA, "pairing_open": False})
+        self.assertEqual(len(r.json()), 2)
+        self.assertNotIn(__version__, r.body.decode())
         self.assertEqual(self.gate.count(exclude_devices=False), before)
 
     def test_hello_says_when_pairing_is_open(self):
@@ -1352,6 +1458,49 @@ class TestReady(LinkCase):
         self.assertEqual(self.gate.seen("/v1/ready"), 0)
 
 
+class TestProvisional(LinkCase):
+    """SPEC-PAIRING 2.2: a provisional device may call only GET /v1/ready; stops still work."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.gate.issue_provisional = True
+        self.gate.ready_status = 200
+        self.gate.ready_doc = {"ready": False, "mode": "sim", "path": "/v1/ready"}
+
+    def test_only_ready_and_stops(self):
+        dev, bearer = self.pair()
+        r = self.req("GET", "/v1/ready", bearer=bearer)
+        self.assertEqual(r.status, 200, r.body)
+        before = self.gate.count()
+        for method, path in sorted(pl.BEARER_ROUTES - {pl.READY} - set(pl.STOP_ROUTES)):
+            with self.subTest(route=(method, path)):
+                body = sample(path) if method == "POST" else None
+                r = self.req(method, path, body=body, bearer=bearer)
+                self.assertEqual(r.status, 403, r.body)
+                self.assertEqual(r.json()["code"], "LINK_DEVICE_PROVISIONAL")
+        self.assertEqual(self.gate.count(), before)
+        for method, path in sorted(pl.STOP_ROUTES):
+            with self.subTest(stop=path):
+                self.assertEqual(self.req(method, path, body=b"{}", bearer=bearer).status, 200)
+        # Confirmed at the gate: every route opens on the next request.
+        mark_provisional(self.gate.store.path, dev, False)
+        self.assertEqual(self.req("GET", "/v1/status", bearer=bearer).status, 200)
+
+    def test_ready_limited_to_two_per_second_per_device(self):
+        _dev, bearer = self.pair()
+        sts = [self.req("GET", "/v1/ready", bearer=bearer).status for _ in range(4)]
+        self.assertEqual(sts[:2], [200, 200])
+        self.assertIn(429, sts[2:])
+        self.assertEqual(self.req("POST", "/v1/hold", body=b"{}", bearer=bearer).status, 200)
+
+    def test_old_bearer_file_without_the_member_is_not_provisional(self):
+        self.gate.issue_provisional = False
+        _dev, bearer = self.pair()
+        doc = json.loads(self.gate.store.path.read_text())
+        self.assertTrue(all("provisional" not in d for d in doc["devices"]))
+        self.assertEqual(self.req("GET", "/v1/status", bearer=bearer).status, 200)
+
+
 # --- The app's contract (tests/fixtures/hearaura/gateclient-routes.json) -------------------------
 
 
@@ -1395,8 +1544,10 @@ class TestAppContract(unittest.TestCase):
     def test_surfaces_are_valid_names(self):
         for name in (*APP_PERSON, *APP_MODEL):
             self.assertTrue(pl._SURFACE.fullmatch(name), name)
-        self.assertEqual(pl.DEFAULT_PERSON_SURFACES, ())
-        self.assertEqual(pl.DEFAULT_MODEL_SURFACES, ())
+        self.assertEqual(pl.DEFAULT_PERSON_SURFACES, APP_PERSON)
+        self.assertEqual(pl.DEFAULT_MODEL_SURFACES, APP_MODEL)
+        self.assertEqual(pl.Config().person_surfaces, ("hearaura-cockpit",))
+        self.assertEqual(pl.Config().model_surfaces, ("hearaura-bob",))
 
 
 class TestPlainPhoneProposer(LinkCase):
@@ -1462,12 +1613,11 @@ class TestAddress(unittest.TestCase):
         self.assertTrue(pl.mdns_name().endswith(".local"))
         self.assertNotIn(" ", pl.mdns_name())
 
-    def test_lan_address_found_without_the_ip_tool(self):
-        """Inside the unit's sandbox the `ip` tool exits (it may not change its capabilities). The
-        route lookup must answer on its own, with a usable IPv4 address, and send nothing."""
-        with mock.patch.object(pl.shutil, "which", return_value=None):
-            self.assertIsNone(pl._lan_address_from_ip_tool())
-            found = pl.detect_lan_address()
+    def test_lan_address_found_by_route_lookup_only(self):
+        """The LAN address comes from a UDP route lookup that sends nothing and needs no tool."""
+        self.assertFalse(hasattr(pl, "_lan_address_from_ip_tool"))
+        self.assertFalse(hasattr(pl, "shutil"))
+        found = pl.detect_lan_address()
         if found is None:
             self.skipTest("this machine has no default IPv4 route")
         import ipaddress as _ip
@@ -1476,13 +1626,102 @@ class TestAddress(unittest.TestCase):
         self.assertEqual(parsed.version, 4)
         self.assertFalse(parsed.is_loopback or parsed.is_unspecified)
 
-    def test_gate_url_must_be_loopback_http(self):
-        self.assertEqual(pl.gate_port_from_url("http://127.0.0.1:8785"), 8785)
-        self.assertEqual(pl.gate_port_from_url("http://localhost:9001/"), 9001)
-        for bad in ("https://127.0.0.1:8785", "http://192.168.1.2:8785", "http://127.0.0.1", "ftp://x",
-                    "http://127.0.0.1:8785/v1", "http://u:p@127.0.0.1:8785"):
-            with self.subTest(url=bad), self.assertRaises(pl.LinkSetupError):
-                pl.gate_port_from_url(bad)
+    def test_upstream_is_always_loopback(self):
+        """The gate is always http://127.0.0.1:<port>: only the port can be set."""
+        self.assertFalse(hasattr(pl, "gate_port_from_url"))
+        self.assertEqual(pl.gate_url(8785), "http://127.0.0.1:8785")
+        self.assertEqual(pl.gate_url(9001), "http://127.0.0.1:9001")
+        for bad in (0, 65536, -1, "8785", 1.5, True, None):
+            with self.subTest(port=bad), self.assertRaises(pl.LinkSetupError):
+                pl.gate_url(bad)
+        import dataclasses
+
+        names = {f.name for f in dataclasses.fields(pl.Config)}
+        self.assertFalse(names & {"gate", "gate_url", "upstream_host", "upstream_url"})
+        self.assertEqual(pl.UPSTREAM_HOST, "127.0.0.1")
+
+    def test_cli_has_no_gate_url_option(self):
+        from robot_gate.cli import build_parser
+
+        parser = build_parser()
+        for argv in (["phone", "on", "--gate", "http://10.0.0.1:8785"],
+                     ["phone", "serve", "--gate", "http://10.0.0.1:8785"],
+                     ["phone", "remove", "dev-1", "--gate", "http://10.0.0.1:8785"]):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parser.parse_args(argv)
+        self.assertEqual(parser.parse_args(["phone", "on"]).gate_port, 8785)
+
+    def test_graft_cell_url_is_not_read(self):
+        from robot_gate import phone_cli
+
+        with mock.patch.dict(os.environ, {"GRAFT_CELL_URL": "http://10.0.0.1:8785"}):
+            self.assertEqual(phone_cli.resolve_gate_port(None), ("http://127.0.0.1:8785", 8785))
+        src = Path(pl.__file__).read_text() + Path(phone_cli.__file__).read_text()
+        self.assertNotIn("GRAFT_CELL_URL\"]", src)
+        self.assertNotIn("getenv(\"GRAFT_CELL_URL", src)
+
+    def test_tls_gate_refused_in_a_sentence(self):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tmp = Path(tempfile.mkdtemp(prefix="rg-tlsgate-"))
+        try:
+            from robot_gate.device_auth import ensure_self_signed_cert
+
+            cert, key = ensure_self_signed_cert(tmp)[:2]
+            ctx.load_cert_chain(cert, key)
+            srv = socket.socket()
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(4)
+            port = srv.getsockname()[1]
+            stop = threading.Event()
+
+            def serve():
+                srv.settimeout(0.2)
+                while not stop.is_set():
+                    try:
+                        c, _ = srv.accept()
+                    except OSError:
+                        continue
+                    try:
+                        with ctx.wrap_socket(c, server_side=True) as s:
+                            s.settimeout(1.0)
+                            s.recv(10)
+                    except (OSError, ssl.SSLError):
+                        pass
+
+            t = threading.Thread(target=serve, daemon=True)
+            t.start()
+            try:
+                self.assertTrue(pl.gate_serves_tls(port))
+                from robot_gate import phone_cli
+
+                with self.assertRaises(pl.LinkSetupError) as cm:
+                    phone_cli.probe_gate(port)
+                self.assertEqual(str(cm.exception), pl.tls_gate_sentence(port))
+                self.assertNotIn("\n", str(cm.exception))
+            finally:
+                stop.set()
+                t.join(3)
+                srv.close()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        plain = socket.socket()
+        plain.bind(("127.0.0.1", 0))
+        plain.listen(1)
+        try:
+            self.assertFalse(pl.gate_serves_tls(plain.getsockname()[1], timeout=0.5))
+        finally:
+            plain.close()
+
+    def test_link_host_rule(self):
+        """SPEC-PAIRING 3.1's HOST: dotted IPv4 with no leading zeros, or DNS labels."""
+        for good in ("192.168.1.20", "0.0.0.1", "robot.local", "bob-arm.local", "a.b", "x" * 57 + ".local"):
+            with self.subTest(good=good):
+                self.assertTrue(pl.link_host_ok(good))
+        for bad in ("192.168.01.20", "256.1.1.1", "1.2.3", "-bob.local", "bob-.local", "bob_arm.local",
+                    "bob.local.", "x" * 64, "a" * 64 + ".local", "x" * 58 + ".local", "1.2.3.4.5", "",
+                    "fe80::1", "bob local", "bob.123"):
+            with self.subTest(bad=bad):
+                self.assertFalse(pl.link_host_ok(bad))
 
 
 class TestDeployment(unittest.TestCase):
@@ -1534,14 +1773,94 @@ class TestDeployment(unittest.TestCase):
             finally:
                 link.stop()
 
-    def test_pairing_window_file_holds_no_secret(self):
+    def test_pairing_window_file_holds_the_code_hash_only(self):
         pdir = pl.phone_dir(self.cell)
-        f = pl.write_pairing_window(pdir, pairing_id="pair-1", expires_at_ms=123)
+        self.assertEqual(pl.pairing_code_sha256(GOOD_CODE), GOOD_CODE_SHA256)  # SPEC-PAIRING 3.1 vector
+        f = pl.write_pairing_window(pdir, pairing_id="pair-1", expires_at_ms=123, one_time_code=GOOD_CODE)
         self.assertEqual(json.loads(f.read_text()),
-                         {"schema": pl.PAIR_WINDOW_SCHEMA, "pairing_id": "pair-1", "expires_at_ms": 123})
+                         {"schema": pl.PAIR_WINDOW_SCHEMA, "pairing_id": "pair-1", "expires_at_ms": 123,
+                          "code_sha256": GOOD_CODE_SHA256})
+        self.assertNotIn(GOOD_CODE, f.read_text())
         self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600)
         pl.close_pairing_window(pdir)
         self.assertFalse(f.exists())
+        for bad in ({}, {"code_sha256": "ab"}, {"code_sha256": GOOD_CODE_SHA256.upper()}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                pl.write_pairing_window(pdir, pairing_id="pair-1", expires_at_ms=123, **bad)
+
+    def test_default_bind_never_every_interface(self):
+        for wild in ("0.0.0.0", "::", "0", "::0"):
+            with self.subTest(bind=wild), self.assertRaises(pl.LinkSetupError):
+                pl.resolve_bind_address(wild, "192.168.1.20")
+        with self.assertRaises(pl.LinkSetupError):
+            pl.resolve_bind_address("lan", None, "no default route")
+        with self.assertRaises(pl.LinkSetupError):
+            pl.resolve_bind_address("robot.local", "192.168.1.20")
+        self.assertEqual(pl.resolve_bind_address("lan", "192.168.1.20"), "192.168.1.20")
+        self.assertEqual(pl.resolve_bind_address("127.0.0.1", None), "127.0.0.1")
+        link = pl.PhoneLink(pl.Config(cell_dir=self.cell, bind="lan", lan_ip=None, port=0,
+                                      upstream_port=self.gate.port, detect_lan=False, detect_mdns=False,
+                                      log_stream=io.StringIO()))
+        with self.assertRaises(pl.LinkSetupError):
+            link.start()
+
+    def test_vpn_and_tailnet_addresses_are_not_lan(self):
+        self.assertIsNotNone(pl.lan_address_problem("100.101.102.103", "eth0"))  # tailnet range
+        for ifname in ("tailscale0", "wg0", "tun0", "utun3", "docker0", "zt7nnig26"):
+            with self.subTest(ifname=ifname):
+                self.assertIsNotNone(pl.lan_address_problem("192.168.1.20", ifname))
+        self.assertIsNone(pl.lan_address_problem("192.168.1.20", "eth0"))
+        self.assertIsNone(pl.lan_address_problem("10.0.0.7", "wlan0"))
+        with mock.patch.object(pl, "_lan_address_from_route_lookup", return_value="100.80.1.2"), \
+                mock.patch.object(pl, "interface_of", return_value="tailscale0"):
+            addr, why = pl.find_lan_address()
+        self.assertIsNone(addr)
+        self.assertTrue(why)
+
+    def test_certificate_is_reused_and_replaced_only_on_request(self):
+        pdir = pl.phone_dir(self.cell)
+        first = pl.ensure_link_cert(pdir, names=["robot.local"])
+        self.assertTrue(first[3])
+        again = pl.ensure_link_cert(pdir, names=["other.local", "10.9.9.9"])
+        self.assertFalse(again[3])
+        self.assertEqual(again[2], first[2])
+        link = pl.PhoneLink(pl.Config(cell_dir=self.cell, bind="127.0.0.1", port=0, upstream_port=self.gate.port,
+                                      detect_lan=False, detect_mdns=False, log_stream=io.StringIO()))
+        link.start()
+        try:
+            self.assertEqual(link.pin, first[2])
+        finally:
+            link.stop()
+        new = pl.ensure_link_cert(pdir, names=["robot.local"], new=True)
+        self.assertTrue(new[3])
+        self.assertNotEqual(new[2], first[2])
+        (pdir / pl.KEY_NAME).unlink()
+        with self.assertRaises(pl.LinkSetupError) as cm:
+            pl.ensure_link_cert(pdir)
+        self.assertIn("--new-certificate", str(cm.exception))
+
+    def test_state_dir_and_bearers_file(self):
+        """--state-dir and --bearers-file move the link's own folder and the bearer file it reads."""
+        state = self.tmp / "state"
+        bearers = self.tmp / "elsewhere" / "bearers.json"
+        store = DeviceBearerStore(bearers)
+        rec, tok = store.issue(label="x", kind="phone")
+        with self.gate.lock:
+            self.gate.devices[rec.device_id] = {"revoked": False, "kind": "phone", "label": "x"}
+        link = pl.PhoneLink(pl.Config(cell_dir=self.cell, state_dir=state, bearers_file=bearers, bind="127.0.0.1",
+                                      port=0, upstream_port=self.gate.port, detect_lan=False, detect_mdns=False,
+                                      device_cache_s=0.0, log_stream=io.StringIO()))
+        port = link.start()
+        try:
+            self.assertTrue((state / pl.CERT_NAME).exists())
+            self.assertTrue((state / pl.LISTEN_NAME).exists())
+            self.assertFalse(pl.phone_dir(self.cell).exists())
+            raw = socket.create_connection(("127.0.0.1", port), timeout=10)
+            with client_ctx().wrap_socket(raw) as s:
+                s.sendall(f"GET /v1/status HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {tok}\r\n\r\n".encode())
+                self.assertEqual(read_response(s).status, 200)
+        finally:
+            link.stop()
 
     def test_secret_paths_and_store_check(self):
         from robot_gate import device_auth
@@ -1560,7 +1879,7 @@ class TestDeployment(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if not k.startswith("GRAFT_")}
         proc = subprocess.Popen(
             [sys.executable, "-I", "-m", "robot_gate.cli", "phone", "serve", "--dir", str(self.cell),
-             "--gate", self.gate.url, "--bind", "127.0.0.1", "--port", "0", "--ip", "127.0.0.1"],
+             "--gate-port", str(self.gate.port), "--bind", "127.0.0.1", "--port", "0", "--ip", "127.0.0.1"],
             stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True, env=env,
         )
         try:
@@ -1600,8 +1919,9 @@ class TestDeployment(unittest.TestCase):
         from robot_gate import phone_cli
 
         out = io.StringIO()
-        args = mock.Mock(gate=self.gate.url, dir=str(self.cell), bind="127.0.0.1", port=0, host=None, ip=None,
-                         pose=None, surface=None, model_surface=None)
+        args = mock.Mock(gate_port=self.gate.port, dir=str(self.cell), bind="127.0.0.1", port=0, host=None, ip=None,
+                         pose=None, surface=None, model_surface=None, state_dir=None, bearers_file=None,
+                         gate_uid=None)
         self.assertEqual(phone_cli.cmd_serve(args, out), 2)
         self.assertIn("must use the running gate's cell", out.getvalue())
 
@@ -1623,6 +1943,22 @@ def test_real_gate_pair_read_stop_revoke(tmp_path, monkeypatch):
 
     token = "made-up-clear-token-" + secrets.token_hex(8)
     monkeypatch.setenv("GRAFT_CLEAR_TOKEN", token)
+    import robot_gate.pairing as pairing_mod
+
+    if not hasattr(pairing_mod, "PAIR_CODE_ALPHABET"):
+        # The 0.9.0 code (16 base32 characters, SPEC-PAIRING 3.1) is builder A's change to
+        # pairing.py; until it is merged, make the stage 1 gate's codes in that form here.
+        import base64
+
+        class _Base32Codes:
+            def __getattr__(self, name):
+                return getattr(secrets, name)
+
+            @staticmethod
+            def token_urlsafe(n=None):
+                return base64.b32encode(secrets.token_bytes(10)).decode()
+
+        monkeypatch.setattr(pairing_mod, "secrets", _Base32Codes())
     cell = make_cell(tmp_path, monkeypatch)
 
     sock = socket.socket()
@@ -1660,7 +1996,11 @@ def test_real_gate_pair_read_stop_revoke(tmp_path, monkeypatch):
         assert status == 200, begun
         qr = begun["qr"]
         assert call("POST", "/v1/pair/complete", {"one_time_code": qr["one_time_code"]}).status == 403  # no window
-        pl.write_pairing_window(link.phone_dir, pairing_id=qr["pairing_id"], expires_at_ms=qr["expires_at_ms"])
+        pl.write_pairing_window(link.phone_dir, pairing_id=qr["pairing_id"], expires_at_ms=qr["expires_at_ms"],
+                                one_time_code=qr["one_time_code"])
+        wrong = "".join("A" if c != "A" else "B" for c in qr["one_time_code"])
+        r = call("POST", "/v1/pair/complete", {"one_time_code": wrong, "kind": "phone"})
+        assert r.status == 401 and r.json()["code"] == "PAIRING_CODE_INVALID", r.body
         assert call("GET", "/v1/phone/hello").json()["pairing_open"] is True
         phone = Phone("approver-phone-link")
         r = call("POST", "/v1/pair/complete", {"one_time_code": qr["one_time_code"], "kind": "phone",
@@ -1682,7 +2022,7 @@ def test_real_gate_pair_read_stop_revoke(tmp_path, monkeypatch):
 
         # Revoke at the gate: the link refuses the bearer within a second.
         assert any(d.get("device_id") == dev for d in phone_cli.gate_facts(gate_url)["devices"])
-        phone_cli.revoke_device(gate_url, dev, clear_token=token)
+        phone_cli.revoke_device(gate_port, dev, clear_token=token)
         t0 = time.monotonic()
         r = call("GET", "/v1/status", bearer=bearer)
         assert r.status == 401, r.body
