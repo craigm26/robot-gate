@@ -219,6 +219,12 @@ class SequenceRun:
     #: The HOLD path's one gripper-open attempt for this run, and its result.
     release_tried: bool = False
     release_result: Any = None
+    #: The HOLD (the gate's hold epoch) that set ``release_wanted``: a later HOLD is not this one.
+    release_epoch: int = 0
+    #: The bus's gripper write count right after this run's HOLD open (None: not known).
+    release_mark: Any = None
+    #: A fault the sequence's own wait found (``(code, words, True)``), e.g. a step not reached.
+    fault: tuple[str, str, bool] | None = None
     _release_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def holds_piece(self) -> bool:

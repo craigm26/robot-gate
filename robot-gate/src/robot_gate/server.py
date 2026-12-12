@@ -113,6 +113,7 @@ from .hitl import (
     PLAN_KIND_BOB_MOVE,
     PLAN_KIND_GRIPPER,
     PLAN_KIND_INTENT,
+    HitlBusGuardError,
     HitlDenied,
     HitlGate,
     bob_move_kwargs,
@@ -640,6 +641,23 @@ class FeetechSTS3215Bus:
         self.close_steps = int(close_steps)
         self.open_steps = int(open_steps)
         self._bus_lock = threading.Lock()
+        #: The bus-level HOLD flag, set by the gate's latch (``latch_hold_flags``) and cleared only
+        #: when the HOLD is released. The goal-position writers check it right after taking the bus
+        #: lock, so a write that passed the guard before a HOLD latched never lands after it. The
+        #: HOLD's own gripper open (:meth:`open_gripper_bounded`) ignores it.
+        self.hold_latched = False
+        #: How many writes have sent a packet to the gripper (Servo ID 6), counted under the bus
+        #: lock. The HOLD reply says the gripper was released only when its open is still the last.
+        self.gripper_writes = 0
+        #: ``gripper_writes`` right after the last HOLD gripper open (None: none yet).
+        self.release_mark: int | None = None
+
+    def _refuse_on_hold(self, name: str) -> None:
+        """Called with the bus lock held, before the first packet of a goal-position write."""
+        if self.hold_latched:
+            raise HitlBusGuardError(
+                f"BUS_GUARD_REFUSED: {name} refused at the bus: Software HOLD latched; nothing was written"
+            )
 
     def port_refusal_message(self) -> str:
         return (
@@ -905,6 +923,8 @@ class FeetechSTS3215Bus:
             raise RuntimeError(f"serial port {target_port} not present")
 
         with self._bus_lock:
+            self._refuse_on_hold("write_gripper_goal_position")
+            self.gripper_writes += 1
             fd: int | None = None
             try:
                 fd = self._open_port(target_port)
@@ -987,6 +1007,8 @@ class FeetechSTS3215Bus:
             return False
         if not self._bus_lock.acquire(timeout=max(0.0, float(lock_timeout_s))):
             return False
+        self.gripper_writes += 1
+        self.release_mark = self.gripper_writes
         fd: int | None = None
         try:
             fd = self._open_port(target_port)
@@ -1077,6 +1099,9 @@ class FeetechSTS3215Bus:
             raise ValueError("no valid Bob joints specified for goal position write")
 
         with self._bus_lock:
+            self._refuse_on_hold("write_arm_goal_positions")
+            if any(sid == GRIPPER_SERVO_ID for sid, *_rest in plan):
+                self.gripper_writes += 1
             fd: int | None = None
             try:
                 fd = self._open_port(target_port)
@@ -1976,6 +2001,8 @@ class RobotGateRuntime:
         # A HOLD survives a restart: hold.json latched means latched now (any runtime, read only).
         self.estop_latched: bool = False
         self.estop_reason: str | None = None
+        #: Counts HOLDs (each latch from clear). A HOLD's gripper reply is about its own epoch only.
+        self._hold_epoch: int = 0
         restored, restored_reason = read_hold_file(self.root)
         if restored:
             self.estop_latched = True
@@ -2296,6 +2323,17 @@ class RobotGateRuntime:
         # Whatever bus object is installed, its write methods only run inside an approved dispatch.
         self.hitl.guard_bus(bus)
         self._servo_bus = bus
+        # ... and its bus-level HOLD flag follows the latch (a HOLD restored from hold.json too).
+        self._set_bus_hold(bool(getattr(self, "estop_latched", False)))
+
+    def _set_bus_hold(self, latched: bool) -> None:
+        """Set the servo bus's own HOLD flag (a plain attribute; never raises, never waits)."""
+        try:
+            bus = getattr(self, "_servo_bus", None)
+            if bus is not None:
+                bus.hold_latched = latched
+        except Exception:  # noqa: BLE001 - the runtime latch stands; the guard still refuses
+            pass
 
     def shutdown(self) -> None:
         """Cleanly stop background daemon helpers (e.g., WatchdogHeartbeatPusher) and write the
@@ -4123,12 +4161,22 @@ class RobotGateRuntime:
         """
         was_clear = not self.estop_latched
         self.estop_latched = True
+        # The bus's own flag, right after: a goal-position write that passed the guard before
+        # this latch and still waits for the bus lock is refused there, before its first packet.
+        self._set_bus_hold(True)
+        if was_clear:
+            self._hold_epoch = getattr(self, "_hold_epoch", 0) + 1
         # Right after the latch (plain attribute reads, no lock): does a running bob.sequence
         # hold a piece now? The rest of the HOLD opens the gripper once if so (decision 2), even
-        # when the sequence's own thread has seen the latch and ended by then.
-        seq_run = getattr(self, "_sequence_run", None)
-        if seq_run is not None and seq_run.running and seq_run.holds_piece():
-            seq_run.release_wanted = True
+        # when the sequence's own thread has seen the latch and ended by then. Wrapped: nothing
+        # here may keep the rest of the latch (disarm, pusher wake, hold.json) from running.
+        try:
+            seq_run = getattr(self, "_sequence_run", None)
+            if seq_run is not None and seq_run.running and seq_run.holds_piece():
+                seq_run.release_epoch = getattr(self, "_hold_epoch", 0)
+                seq_run.release_wanted = True
+        except Exception:  # noqa: BLE001 - the gripper step then reads the run itself
+            pass
         self.estop_reason = clean_hold_reason(reason, "operator_estop")
         # Disarm without the ``mode`` setter: its E-stop statement void writes an audit row,
         # which latch_estop does later (best effort) for every HOLD. The setter refuses
@@ -4213,6 +4261,7 @@ class RobotGateRuntime:
         _pusher_sent_before: bool | None = None,
         _repeat_stop: bool = True,
         _gripper_released: Any = None,
+        _early_watchdog: tuple[bool, str | None, int] | None = None,
     ) -> dict[str, Any]:
         """Software HOLD (0 PL/SIL; not an ISO 13850 E-stop).
 
@@ -4242,6 +4291,10 @@ class RobotGateRuntime:
         # The motors are disarmed: let go of the check lock taken for arming.
         self._drop_armed_check_lock()
         step_errors: list[str] = []
+        if _gripper_released is None and _early_watchdog is None:
+            # With no pusher, the watchdog stop goes before the gripper step (which may wait
+            # for the bus), as it does with the pusher on.
+            _early_watchdog = self._watchdog_stop_before_gripper(reason)
         # After the latch, never before it, and outside the runtime lock (so the bus guard keeps
         # refusing every other servo write at once): in the middle of a bob.sequence that holds
         # a piece, ONE bounded gripper-open write.
@@ -4257,6 +4310,9 @@ class RobotGateRuntime:
         with self._lock:
             # Again under the lock, so an arm or clear that held the lock cannot undo the latch.
             self.latch_hold_flags(reason)
+            # Under the runtime lock no guarded write is in flight: the HOLD's gripper open is
+            # reported as done only while it is still the last write the gripper got.
+            gripper_released = self._gripper_release_still_last(gripper_released)
             step("hold_file", self._hold_file_step)
             if pusher is not None:
                 if _pusher_sent_before and _repeat_stop:
@@ -4268,7 +4324,15 @@ class RobotGateRuntime:
                     # (notify_stop waited for that send to finish); its result counts.
                     watchdog_notified = sent_now or (not _pusher_sent_before and bool(pusher.last_hold_stop_ok))
             elif self.watchdog_url:
-                watchdog_notified = bool(step("watchdog_stop", lambda: self._notify_watchdog_stop(reason), False))
+                if _early_watchdog is not None and _early_watchdog[2] == getattr(self, "_hold_epoch", 0):
+                    # Sent before the gripper step (and the latch still stands since then).
+                    watchdog_notified = bool(_early_watchdog[0])
+                    if _early_watchdog[1]:
+                        step_errors.append(_early_watchdog[1])
+                else:
+                    # Not sent yet, or a release cleared the latch (and told the watchdog to clear)
+                    # after it was sent, and this HOLD latched again: tell it to stop now.
+                    watchdog_notified = bool(step("watchdog_stop", lambda: self._notify_watchdog_stop(reason), False))
             else:
                 watchdog_notified = False
             step(
@@ -4373,6 +4437,7 @@ class RobotGateRuntime:
             # is still armed (the setter also voids the E-stop statement when leaving armed).
             self.mode = "sim"
             self.estop_latched = False
+            self._set_bus_hold(False)
             self.estop_reason = None
             if self.watchdog_pusher is not None:
                 self.watchdog_pusher.notify_hold_cleared()
@@ -4590,7 +4655,9 @@ class RobotGateRuntime:
         if _pusher_sent_before is None:
             _pusher_sent_before = self._pusher_stop_sent_for_current_hold()
         self.latch_hold_flags(reason)
-        # Decision 2: the one bounded gripper-open step, after the latch and before the lock.
+        # With no pusher, the watchdog stop first; then decision 2: the one bounded gripper-open
+        # step, after the latch and before the lock.
+        early_watchdog = self._watchdog_stop_before_gripper(reason)
         gripper_released = self.hold_gripper_release()
         with self._lock:
             res = self.latch_estop(
@@ -4598,6 +4665,7 @@ class RobotGateRuntime:
                 _pusher_sent_before=_pusher_sent_before,
                 _repeat_stop=True,
                 _gripper_released=gripper_released,
+                _early_watchdog=early_watchdog,
             )
             try:
                 auto_dem = self._autodemote_if_l3(None, reason=f"software_hold:{reason}")
@@ -5027,29 +5095,67 @@ class RobotGateRuntime:
             hitl._tls.ticket = None
             hitl._leave_dispatch()
 
+    def _watchdog_stop_before_gripper(self, reason: str) -> tuple[bool, str | None, int] | None:
+        """With a watchdog configured and no pusher, send this HOLD's watchdog stop now, before
+        the gripper step. Returns ``(notified, step error, hold epoch)``, or None when not sent
+        here (the pusher was woken by the latch, or there is no watchdog). Never raises."""
+        if self.watchdog_pusher is not None or not self.watchdog_url:
+            return None
+        epoch = getattr(self, "_hold_epoch", 0)
+        try:
+            return bool(self._notify_watchdog_stop(reason)), None, epoch
+        except Exception as exc:  # noqa: BLE001 - a HOLD never fails on one of its steps
+            return False, f"watchdog_stop: {type(exc).__name__}: {exc}"[:240], epoch
+
+    def _gripper_release_still_last(self, gripper_released: Any) -> Any:
+        """``gripper_released`` stays True only when the HOLD's open is still the last write the
+        gripper got (the bus counts them); otherwise False. Plain reads; never raises."""
+        if gripper_released is not True:
+            return gripper_released
+        try:
+            run = getattr(self, "_sequence_run", None)
+            mark = getattr(run, "release_mark", None)
+            count = getattr(self.servo_bus, "gripper_writes", None)
+            if mark is not None and count is not None and int(count) != int(mark):
+                return False
+        except Exception:  # noqa: BLE001
+            return False
+        return True
+
     def hold_gripper_release(self) -> Any:
         """The HOLD path's gripper step (decision 2 of 2026-12-12), run after the latch is set.
 
-        Only while a ``bob.sequence`` runs and its current or last executed step holds a piece:
-        ONE bounded gripper-open write (``open_gripper_bounded``). Returns True or False for that
-        write, or ``"not_needed"``. Never raises."""
+        Only while a ``bob.sequence`` runs and its current or last executed step holds a piece
+        (or did at this HOLD's latch): ONE bounded gripper-open write (``open_gripper_bounded``).
+        Returns True or False for that write, or ``"not_needed"``, about this HOLD only: a later
+        HOLD with no sequence running reads ``"not_needed"``. Never raises."""
         try:
             run = getattr(self, "_sequence_run", None)
-            if run is None or not (run.running or run.release_wanted):
+            epoch = getattr(self, "_hold_epoch", 0)
+            if run is None:
+                return "not_needed"
+            this_hold = bool(run.release_wanted) and run.release_epoch == epoch
+            if not (run.running or this_hold):
                 return "not_needed"
             if run.release_tried:
-                return run.release_result if run.release_result is not None else "not_needed"
-            if not (run.release_wanted or run.holds_piece()) or not run.claim_release():
+                if run.release_epoch == epoch and run.release_result is not None:
+                    return run.release_result
                 return "not_needed"
+            if not (this_hold or run.holds_piece()) or not run.claim_release():
+                return "not_needed"
+            run.release_epoch = epoch
+            bus = self.servo_bus
             try:
                 ok = bool(
-                    self.servo_bus.open_gripper_bounded(
-                        target_steps=self.servo_bus.pct_to_gripper_steps(run.open_pct),
+                    bus.open_gripper_bounded(
+                        target_steps=bus.pct_to_gripper_steps(run.open_pct),
                         lock_timeout_s=self.hold_gripper_lock_timeout_s,
                     )
                 )
             except Exception:  # noqa: BLE001 - a HOLD never fails on this step
                 ok = False
+            if ok:
+                run.release_mark = getattr(bus, "release_mark", None)
             run.release_result = ok
             return ok
         except Exception:  # noqa: BLE001
