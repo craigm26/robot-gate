@@ -775,7 +775,10 @@ def test_bob_l0_to_l3_progression_live_arm_speed_caps_and_autodemote(tmp_path: P
     assert len(discovered) == 1
     skill_hash = discovered[0]["sha256"]
 
-    # Re-verify workspace fingerprint (live) and arm after adding skills/desk_pick_v1.yaml
+    # Re-verify workspace fingerprint (live) and arm after adding skills/desk_pick_v1.yaml.
+    # No check runs while the motors are armed (RS2-11): disarm first.
+    assert client.post("/v1/check", json={"live": True}).json()["code"] == "CHECK_NOT_NOW"
+    assert client.post("/v1/disarm").status_code == 200
     assert client.post("/v1/check", json={"live": True}).json()["passed"] is True
     assert ck.arm().status_code == 200
 

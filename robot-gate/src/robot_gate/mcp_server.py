@@ -70,7 +70,7 @@ from .eu_compliance import (
     validate_hardware_safety_boundary,
 )
 from .fingerprint import sha256_file
-from .gate import GateConfig, run_gate_check
+from .gate import CheckBusy, CheckLockUnavailable, GateConfig, run_gate_check
 from .intent import (
     DryRunResult,
     IntentPlan,
@@ -2031,7 +2031,14 @@ class RobotGateMCPServer:
             if not self._manifest_exists():
                 return self._uninitialized_response("robot_run_gate_check")
             sim_only = bool(args.get("sim_only", True))
-            rec = run_gate_check(self.root, self.config, sim_only=sim_only)
+            # The same rule as every caller: a gate serving this cell holds the check lock while
+            # its motors are armed, so this check is refused then instead of replacing the receipt.
+            try:
+                rec = run_gate_check(self.root, self.config, sim_only=sim_only)
+            except CheckBusy as exc:
+                return {"ok": False, "code": "CHECK_NOT_NOW", "error": str(exc)}
+            except CheckLockUnavailable as exc:
+                return {"ok": False, "code": "CHECK_LOCK_UNAVAILABLE", "error": str(exc)}
             return rec.to_dict()
 
         if name == "robot_dry_run_plan":

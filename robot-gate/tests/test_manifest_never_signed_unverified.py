@@ -141,9 +141,14 @@ def test_the_live_check_signs_no_envelope_from_a_manifest_that_does_not_verify(
     for client, headers in ((console(cell), {}), (cell.client, bearer(got["bearer"]))):
         r = client.post("/v1/check", json={"live": True}, headers=headers)
         body = r.json()
-        assert body.get("passed") is False, body
-        s1 = next(s for s in body["stages"] if s["name"] == "manifest_provenance")
-        assert s1["passed"] is False and any("signature" in f for f in s1["failures"]), s1
+        if headers:
+            # The phone's key cannot be read as pinned from a ROBOT.md that does not verify, so
+            # its check is refused before it runs (RS2-06).
+            assert r.status_code == 403 and body["code"] == "DEVICE_SCOPE_DENIED", body
+        else:
+            assert body.get("passed") is False, body
+            s1 = next(s for s in body["stages"] if s["name"] == "manifest_provenance")
+            assert s1["passed"] is False and any("signature" in f for f in s1["failures"]), s1
         if had_envelope:
             assert env.read_bytes() == before
         else:

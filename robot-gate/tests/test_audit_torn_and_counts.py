@@ -104,8 +104,16 @@ def test_any_other_damage_still_refuses_approvals_after_a_restart(
     else:
         lines[mid] = b"[1, 2, 3]"
     p.write_bytes(b"\n".join(lines) + b"\n")
-    rt2, res = _attest_after_restart(cell)
+    app2 = create_app(cell.root, cell.cfg)
+    c2 = TestClient(app2)
+    rt2 = app2.state.runtime
     assert rt2.hitl.spent is None and rt2.hitl.spent_error
+    # Refused when asked, so no Face ID is spent on it (RS2-08) ...
+    req = c2.post("/v1/hitl/estop-attest/request", json={"auth_qr_session_id": "qr-test"})
+    assert req.status_code == 412 and req.json()["code"] == "APPROVALS_UNAVAILABLE", req.text
+    # ... and still refused when approved.
+    item = rt2.hitl.request_estop_attestation(stop_device_id=None, auth_qr_session_id="qr-test")
+    res = c2.post("/v1/hitl/estop-attest", json={"authorization": cell.phone.sign({"decision": "PENDING", **item.public_view()})})
     assert res.status_code == 403 and res.json()["code"] == "HITL_SPENT_JOURNAL_FAILED"
 
 

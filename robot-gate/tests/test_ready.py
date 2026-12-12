@@ -553,9 +553,10 @@ def test_device_check_not_now(cell: SimpleNamespace, state: str) -> None:
         r = cell.client.post("/v1/check", json={"live": True}, headers=bearer(got["bearer"]))
         assert r.status_code == 409 and r.json()["code"] == "CHECK_NOT_NOW", r.text
         assert receipt.read_bytes() == before  # nothing was run or written
-        # A caller on this machine without a bearer (go-live) keeps today's behaviour.
-        if state == "armed":
-            assert console(cell).post("/v1/check", json={"live": True}).status_code == 200
+        # A caller on this machine without a bearer (go-live) gets the same rule (RS2-11).
+        r = console(cell).post("/v1/check", json={"live": True})
+        assert r.status_code == 409 and r.json()["code"] == "CHECK_NOT_NOW", r.text
+        assert receipt.read_bytes() == before
     finally:
         rt._mode = "sim"
         rt.full_auto.session = None

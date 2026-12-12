@@ -146,6 +146,57 @@ def check_single_flight(root: Path, *, wait: bool = True) -> Iterator[None]:
         os.close(fd)
 
 
+def check_lock_busy(root: Path) -> bool:
+    """True when something holds this cell's check lock now (a check in any process, or a
+    serving gate whose motors are armed). Only looks: a lock for a moment, nothing created. A
+    lock file that is missing or cannot be opened counts as free (no check can hold it)."""
+    if fcntl is None:  # pragma: no cover - non-POSIX
+        return _CHECK_THREAD_LOCK.locked()
+    try:
+        fd = os.open(str(Path(root) / CHECK_LOCK_REL), os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+#: Cells whose check lock a gate in this process holds because its motors are armed.
+_ARMED_LOCK_ROOTS: set[str] = set()
+_ARMED_LOCK_ROOTS_GUARD = threading.Lock()
+
+
+def note_armed_check_lock(root: Path, held: bool) -> None:
+    """Record that a gate in this process holds (or let go of) ``root``'s check lock for its
+    armed motors, so a check in this process never waits on it."""
+    key = str(Path(root).resolve())
+    with _ARMED_LOCK_ROOTS_GUARD:
+        if held:
+            _ARMED_LOCK_ROOTS.add(key)
+        else:
+            _ARMED_LOCK_ROOTS.discard(key)
+
+
+def _armed_lock_held_here(root: Path) -> bool:
+    with _ARMED_LOCK_ROOTS_GUARD:
+        return str(Path(root).resolve()) in _ARMED_LOCK_ROOTS
+
+
+#: What a check from outside the serving gate is told when the gate holds the check lock.
+CHECK_BUSY_IN_SERVING_GATE = (
+    "the gate serving this cell has its motors armed, or a check of this cell is running; "
+    "no check was run. Try again when the gate is disarmed and no check runs."
+)
+
+
 #: The serve lock: ``robot-gate serve`` holds an exclusive ``flock`` on this file for its life.
 #: Anything that needs to know "is a gate serving this cell" tries it.
 SERVE_LOCK_REL = ".robot-gate/serve.lock"
@@ -705,7 +756,19 @@ def run_gate_check(
     :class:`CheckBusy` at once. The receipt and the envelope are written atomically. A failed
     receipt replaces a passing one: newer evidence wins.
     """
-    with check_single_flight(Path(workspace_root).resolve(), wait=wait_for_other_check):
+    root_p = Path(workspace_root).resolve()
+    # A gate that serves this cell holds the check lock while its motors are armed. A check
+    # from anywhere else never queues behind it: it is refused at once.
+    served = bool(wait_for_other_check) and (
+        _armed_lock_held_here(root_p) or serving_gate_info(root_p) is not None
+    )
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(check_single_flight(root_p, wait=wait_for_other_check and not served))
+        except CheckBusy as exc:
+            if served:
+                raise CheckBusy(CHECK_BUSY_IN_SERVING_GATE) from exc
+            raise
         return _run_gate_check_locked(
             workspace_root,
             config,

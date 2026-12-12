@@ -34,6 +34,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from contextlib import asynccontextmanager
+
+try:  # POSIX: the check lock taken while the motors are armed
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore[assignment]
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any
@@ -116,11 +121,14 @@ from .hitl import (
 )
 from .gate import resolve_key_file as _rkf
 from .gate import (
+    CHECK_LOCK_REL,
     CODE_GATE_ALREADY_SERVING,
     SERVE_LOCK_REL,
     CODE_CHECK_LOCK_UNAVAILABLE,
     CheckBusy,
     CheckLockUnavailable,
+    check_lock_busy,
+    note_armed_check_lock,
     GateAlreadyServing,
     GateConfig,
     GateReceipt,
@@ -543,6 +551,11 @@ class _StatKeyedCache:
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+
+    def drop(self, name: str) -> None:
+        """Forget one result, so the next read computes it again."""
+        with self._lock:
+            self._entries.pop(name, None)
 
 
 class PortNotConfigured(ValueError):
@@ -1996,6 +2009,11 @@ class RobotGateRuntime:
         self.last_hold: dict[str, Any] | None = None
         # One live check (or baseline capture) at a time in this gate. A HOLD never takes it.
         self._check_lock = threading.Lock()
+        # While the motors are armed this gate holds the cell's check lock (an flock on its own
+        # open file), so no check in any process can replace the receipt mid-task.
+        self._armed_lock_fd: int | None = None
+        self._armed_lock_guard = threading.Lock()
+        self._last_commit_refusal: str | None = None
         # Signature and receipt results for GET /v1/ready and the request-time refusals.
         self._ready_cache = _StatKeyedCache()
         # Enrollments live in memory: a provisional bearer left from an earlier run can never be
@@ -2028,6 +2046,8 @@ class RobotGateRuntime:
             # the write. Reading the flag again after the write closes that gap: either the
             # HOLD's own `_mode = "sim"` comes after ours, or we see its flag here.
             self._mode = value = "sim"
+        if value != "armed":
+            self._drop_armed_check_lock()
         # Leaving armed mode for any reason (disarm, hold, fault, latch failure) voids the
         # E-stop attestation: the person must attest again before the next arm.
         if prev == "armed" and value != "armed":
@@ -2044,15 +2064,82 @@ class RobotGateRuntime:
         finally:
             self._mode = "sim"
 
+    def _take_armed_check_lock(self) -> bool:
+        """Take the cell's check lock for as long as the motors are armed. False when a check
+        holds it now (in this gate or another process). A lock file that cannot be opened
+        counts as taken: no check can run then either."""
+        if fcntl is None:  # pragma: no cover - non-POSIX
+            return not self._check_lock.locked()
+        with self._armed_lock_guard:
+            if self._armed_lock_fd is not None:
+                return True
+            try:
+                from .secret_modes import make_private_dir
+
+                make_private_dir((self.root / CHECK_LOCK_REL).parent)
+                fd = os.open(str(self.root / CHECK_LOCK_REL), os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
+            except OSError:
+                return True
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                return False
+            except OSError:
+                os.close(fd)
+                return True
+            self._armed_lock_fd = fd
+            note_armed_check_lock(self.root, True)
+            return True
+
+    def _drop_armed_check_lock(self) -> None:
+        """Let go of the check lock taken for arming. Never raises, never waits long."""
+        guard = getattr(self, "_armed_lock_guard", None)
+        if guard is None or not guard.acquire(timeout=1.0):
+            return
+        try:
+            fd, self._armed_lock_fd = self._armed_lock_fd, None
+        finally:
+            guard.release()
+        if fd is None:
+            return
+        note_armed_check_lock(self.root, False)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def check_running_reason(self) -> str | None:
+        """Why the motors cannot be armed now because a check runs (None when none does): a
+        check or a baseline in this gate, or a check of this cell in another process."""
+        if self._check_lock.locked():
+            return "a live check is running; arm after it"
+        if self._armed_lock_fd is None and check_lock_busy(self.root):
+            return "a check of this cell is running on this computer; arm after it"
+        return None
+
     def _commit_armed(self) -> bool:
-        """Set the mode to armed unless a HOLD is latched (the caller holds the lock). Returns
-        True only when the motors are armed and no HOLD is latched after the write."""
+        """Set the mode to armed unless a HOLD is latched or a check runs (the caller holds the
+        lock). Returns True only when the motors are armed, this gate holds the check lock, and
+        no HOLD is latched after the write. ``_last_commit_refusal`` says why it was not."""
+        self._last_commit_refusal = None
         if self.estop_latched:
+            self._last_commit_refusal = CODE_SOFTWARE_HOLD_LATCHED
+            return False
+        if self._check_lock.locked() or not self._take_armed_check_lock():
+            self._last_commit_refusal = CODE_CHECK_NOT_NOW
             return False
         self.mode = "armed"
         if self._mode == "armed" and not self.estop_latched:
             return True
-        self.mode = "sim"  # a HOLD latched during the write: it wins
+        self.mode = "sim"  # a HOLD latched during the write: it wins (and the lock is let go)
+        self._last_commit_refusal = CODE_SOFTWARE_HOLD_LATCHED
         return False
 
     @property
@@ -2068,6 +2155,7 @@ class RobotGateRuntime:
     def shutdown(self) -> None:
         """Cleanly stop background daemon helpers (e.g., WatchdogHeartbeatPusher) and write the
         held-back refusal counts."""
+        self._drop_armed_check_lock()
         pusher = self.watchdog_pusher
         if pusher is not None:
             pusher.stop()
@@ -2838,6 +2926,9 @@ class RobotGateRuntime:
                 None,
                 CODE_SOFTWARE_HOLD_LATCHED,
             )
+        running = self.check_running_reason()
+        if running is not None:
+            return False, running, None, CODE_CHECK_NOT_NOW
         wd_blocked, wd_reason, _ = self._watchdog_blocks_motion()
         if wd_blocked:
             self.mode = "sim"
@@ -2888,14 +2979,19 @@ class RobotGateRuntime:
             # check, the approval check): the latch wins. The approval stays spent, so it cannot
             # arm the motors after the HOLD is released.
             if not self._commit_armed():
-                msg = self._hold_refusal_message("arm")
+                if self._last_commit_refusal == CODE_CHECK_NOT_NOW:
+                    msg = "a check started just before the motors were armed; the motors stay disarmed"
+                    code = CODE_CHECK_NOT_NOW
+                else:
+                    msg = self._hold_refusal_message("arm")
+                    code = CODE_SOFTWARE_HOLD_LATCHED
                 append_audit_record(
                     audit_path,
                     event="harness.arm",
                     decision="DENY",
-                    details={"reason": msg, "code": CODE_SOFTWARE_HOLD_LATCHED, "approval_spent": True},
+                    details={"reason": msg, "code": code, "approval_spent": True},
                 )
-                return False, msg, CODE_SOFTWARE_HOLD_LATCHED
+                return False, msg, code
             append_audit_record(
                 audit_path,
                 event="harness.arm",
@@ -3325,6 +3421,11 @@ class RobotGateRuntime:
 
         return self._ready_cache.get("baseline", _StatKeyedCache.stat_key([prof]), compute)
 
+    def _watchdog_blocks_now(self) -> bool:
+        """Ask the watchdog now (not the reused answer) and keep the answer for /v1/ready."""
+        self._ready_cache.drop("watchdog")
+        return self._ready_watchdog_blocks()
+
     def _ready_watchdog_blocks(self) -> bool:
         if not self.watchdog_url:
             return False
@@ -3344,6 +3445,15 @@ class RobotGateRuntime:
         if self.hitl.moves_in_flight() > 0:
             return "a move is in flight"
         return None
+
+    def device_is_approver(self, device: Any) -> bool:
+        """``phone.approver`` as /v1/ready computes it: confirmed, no enrollment waiting, and
+        the key the gate confirmed for it is pinned in the signed ROBOT.md."""
+        if device is None or getattr(device, "provisional", False):
+            return False
+        if any(e.device_id == device.device_id for e in self.pairing.pending_enrollments()):
+            return False
+        return _device_is_pinned_approver(device, self._ready_approvers())
 
     def check_running(self) -> bool:
         return self._check_lock.locked()
@@ -3534,8 +3644,14 @@ class RobotGateRuntime:
         approvals = self.approvals_request_refusal()
         if approvals is not None:
             return approvals
-        # The same watchdog answer /v1/ready gives (reused for up to 2 s).
-        if arm and self._ready_watchdog_blocks():
+        if arm:
+            running = self.check_running_reason()
+            if running is not None:
+                return CODE_CHECK_NOT_NOW, running
+        # The watchdog answer /v1/ready gives (reused for up to 2 s). A refusal is never made
+        # on a reused answer: a blocked one is asked again, so a watchdog that was just cleared
+        # is not refused.
+        if arm and self._ready_watchdog_blocks() and self._watchdog_blocks_now():
             return CODE_WATCHDOG_BLOCKED, (
                 "the watchdog blocks arming: it is tripped or not answering. "
                 "At the robot, check graft-watchdog, then ask again."
@@ -3581,17 +3697,18 @@ class RobotGateRuntime:
                     pass
             return 409, deny_body(CODE_CHECK_NOT_NOW, f"{why}; no check was run")
 
-        if device is not None:
-            why = self.busy_reason()
-            if why is not None:
-                return not_now(f"the robot cannot run a live check now: {why}")
+        # One rule for every caller (console, phone, agent): no check while anything moves.
+        why = self.busy_reason()
+        if why is not None:
+            return not_now(f"the robot cannot run a check now: {why}")
         if not self._check_lock.acquire(blocking=False):
             return not_now("another live check is running")
         try:
-            if device is not None:
-                why = self.busy_reason()
-                if why is not None:
-                    return not_now(f"the robot cannot run a live check now: {why}")
+            why = self.busy_reason()
+            if why is not None:
+                return not_now(f"the robot cannot run a check now: {why}")
+            if self._mode != "armed":
+                self._drop_armed_check_lock()  # never held while disarmed
             provider = self.live_telemetry_provider() if live else None
             try:
                 receipt = run_gate_check(
@@ -3809,6 +3926,8 @@ class RobotGateRuntime:
         if _pusher_sent_before is None:
             _pusher_sent_before = self._pusher_stop_sent_for_current_hold()
         self.latch_hold_flags(reason)
+        # The motors are disarmed: let go of the check lock taken for arming.
+        self._drop_armed_check_lock()
         step_errors: list[str] = []
 
         def step(name: str, fn: Any, default: Any = None) -> Any:
@@ -4432,6 +4551,12 @@ class RobotGateRuntime:
                 # The person's signature does not cover a body flag, so the body cannot switch
                 # the servo health read off: an approved live promotion always reads it.
                 check_servo_health = True
+                # A promotion with arm is refused while a check runs, before anything changes;
+                # the approval is not spent, so it can be used once the check is over.
+                if bool(approval.pending.tool_args.get("arm")):
+                    running = self.check_running_reason()
+                    if running is not None:
+                        return _deny(409, f"{CODE_CHECK_NOT_NOW}: {running}", code=CODE_CHECK_NOT_NOW)
 
             # Without an AUTHORIZE the booleans only gate a sim_only rehearsal; a live promotion is
             # refused with HITL_AUTHORIZATION_REQUIRED below, after the structural checks (so the
@@ -4649,11 +4774,17 @@ class RobotGateRuntime:
             if approval is not None and bool(approval.pending.tool_args.get("arm")):
                 arm_ok, arm_msg, arm_receipt = self._arm_preconditions()
                 if arm_ok and not self._commit_armed():
-                    # A HOLD latched after the checks: the latch wins.
-                    arm_ok, arm_msg = False, (
-                        f"{CODE_SOFTWARE_HOLD_LATCHED}: a software HOLD latched before the motors were armed "
-                        f"({self.estop_reason or 'hold'}); the motors stay disarmed."
-                    )
+                    if self._last_commit_refusal == CODE_CHECK_NOT_NOW:
+                        arm_ok, arm_msg = False, (
+                            f"{CODE_CHECK_NOT_NOW}: a check started just before the motors were armed; "
+                            "the motors stay disarmed."
+                        )
+                    else:
+                        # A HOLD latched after the checks: the latch wins.
+                        arm_ok, arm_msg = False, (
+                            f"{CODE_SOFTWARE_HOLD_LATCHED}: a software HOLD latched before the motors were armed "
+                            f"({self.estop_reason or 'hold'}); the motors stay disarmed."
+                        )
                 if arm_ok:
                     armed_now = True
                     append_audit_record(
@@ -8598,7 +8729,8 @@ def create_app(
         # Computed without the runtime lock; the approval step keeps every one of its checks.
         early = runtime.promotion_request_refusal(arm=bool(payload.get("arm", False)), to_level=to_level)
         if early is not None:
-            return JSONResponse(status_code=412, content=deny_body(early[0], early[1]))
+            status = 409 if early[0] == CODE_CHECK_NOT_NOW else 412
+            return JSONResponse(status_code=status, content=deny_body(early[0], early[1]))
         try:
             item = runtime.hitl.request_promotion(
                 arm=bool(payload.get("arm", False)),
@@ -9541,6 +9673,23 @@ def create_app(
                     status_code=422,
                     content=deny_body("BODY_INVALID", "a paired phone asks only for the live check: {\"live\": true}"),
                 )
+            # Only a device whose confirmed key is pinned as an approver may ask: a check can
+            # replace the cell's receipt, and other devices cannot approve what follows.
+            if not runtime.device_is_approver(device):
+                try:
+                    runtime.refusal_rows.note(
+                        "check.refused", "DEVICE_SCOPE_DENIED", f"device:{device.device_id}", {"reason": "not_an_approver"}
+                    )
+                except Exception:  # noqa: BLE001 - the refusal is answered either way
+                    pass
+                return JSONResponse(
+                    status_code=403,
+                    content=deny_body(
+                        "DEVICE_SCOPE_DENIED",
+                        "only a phone whose key is pinned as an approver may ask for a live check; "
+                        "no check was run",
+                    ),
+                )
             status, body = runtime.run_check(live=True, device=device)
             return JSONResponse(status_code=status, content=body)
         live = bool(payload.get("live", False))
@@ -9618,7 +9767,7 @@ def create_app(
         if not ok:
             # Preconditions (HOLD, watchdog, live check) answer 412 with their code; a refused
             # approval answers 403 with its HITL_ code, as before.
-            status = 403 if (code or "").startswith("HITL_") else 412
+            status = 403 if (code or "").startswith("HITL_") else (409 if code == CODE_CHECK_NOT_NOW else 412)
             return JSONResponse(
                 status_code=status,
                 content={"detail": msg, "decision": "DENY", "allowed": False, "code": code, "armed": False},
