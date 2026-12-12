@@ -285,10 +285,57 @@ CAMERA_OFF_WORDS = ("Camera is off at the robot. A person at the robot turns it 
                     "in the cell's gate.yaml")
 
 
+#: Host names the camera routes always answer to, on any port (besides the gate's own bind names).
+LOOPBACK_HOST_NAMES = frozenset({"127.0.0.1", "::1", "localhost"})
+_HOST_HEADER = re.compile(r"(\[[0-9a-f:.]{2,45}\]|[a-z0-9._-]{1,253})(?::[0-9]{1,5})?")
+
+#: The words of a camera request whose Host is not one of the robot's own names (DNS rebinding).
+CAMERA_HOST_WORDS = ("The camera answers only to this robot's own names: 127.0.0.1, localhost, [::1] or the "
+                     "address the gate listens on. Open it by one of those.")
+
+
+def _host_header_name(value: str) -> str | None:
+    """The host name of a Host header, lower case, without port, brackets or a trailing dot."""
+    m = _HOST_HEADER.fullmatch((value or "").strip().lower())
+    if m is None:
+        return None
+    return m.group(1).strip("[]").rstrip(".") or None
+
+
+def camera_host_refusal(request: Any) -> tuple[int, dict[str, Any], None] | None:
+    """``(421, body, None)`` when a camera request's Host header is not one of the gate's own
+    names, else None. Allowed: 127.0.0.1, [::1], localhost (any port), the host the gate was
+    bound to, the address this connection reached (the server socket's own address), and this
+    machine's host name (with ``.local``). A page on a name an attacker rebinds to 127.0.0.1
+    carries that name in Host, so it gets no frame (FIXLIST-091-2, DNS rebinding)."""
+    from .hitl import deny_body
+
+    name = _host_header_name(request.headers.get("host") or "")
+    if name is not None:
+        allowed = set(LOOPBACK_HOST_NAMES)
+        state = getattr(getattr(request, "app", None), "state", None)
+        bind = getattr(state, "bind_host", None)
+        if bind:
+            allowed.add(str(bind).strip().lower().strip("[]"))
+        server = (getattr(request, "scope", None) or {}).get("server")
+        if server and server[0]:
+            allowed.add(str(server[0]).strip().lower().strip("[]"))
+        try:
+            own = socket.gethostname().strip().lower()
+        except OSError:
+            own = ""
+        if own:
+            allowed.update({own, f"{own}.local"})
+        if name in allowed:
+            return None
+    return 421, deny_body("CAMERA_HOST_NOT_ALLOWED", CAMERA_HOST_WORDS), None
+
+
 def device_camera_refusal(request: Any, runtime: Any, path: str) -> tuple[int, dict[str, Any], dict[str, str] | None] | None:
     """Who may use a camera route, decided for a device bearer on every bind (FIXLIST-091 C1, C2).
 
-    ``(status, body, headers)`` to refuse, or None to serve. A caller with no device bearer (the
+    ``(status, body, headers)`` to refuse, or None to serve. First, for every caller, the Host
+    header must be one of the gate's own names (:func:`camera_host_refusal`, 421). A caller with no device bearer (the
     workbench and the chess bridge on this machine, or the GRAFT_API_TOKEN holder) is not decided
     here: the gate's middleware already did. A device bearer needs the camera scope (the
     middleware checks it only for callers from another machine, so it is checked again here for
@@ -298,6 +345,9 @@ def device_camera_refusal(request: Any, runtime: Any, path: str) -> tuple[int, d
     from .device_auth import TOKEN_PREFIX, provisional_allows, required_scope
     from .hitl import deny_body
 
+    host_refused = camera_host_refusal(request)
+    if host_refused is not None:  # every caller, first: a rebound name gets nothing
+        return host_refused
     device = getattr(request.state, "device", None)
     if device is None:
         scheme, _, presented = (request.headers.get("authorization") or "").strip().partition(" ")
