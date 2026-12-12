@@ -3030,28 +3030,40 @@ class _PairRun:
                 for pid in self.pairing_ids:
                     with contextlib.suppress(OSError, ValueError):
                         pl.close_pairing_window(self.pdir, pairing_id=pid)
-            self._cancel_sessions()
             try:
-                revoked, failed = self._sweep()
+                cancel_revoked = self._cancel_sessions()
+            except Exception:  # noqa: BLE001 - the revoke below still runs, and its result is read back
+                cancel_revoked = set()
+            try:
+                revoked, failed, unproven = self._sweep(cancel_revoked)
             except Exception as exc:  # noqa: BLE001 - say what is left instead of stopping here
-                revoked = []
+                revoked, unproven = [], []
                 failed = [(d, type(exc).__name__) for d in sorted(self.devices_seen - {self.enrolled_device or ""})]
             if revoked:
                 ids = ", ".join(revoked)
-                self.mark(OK, f"The device that used this run's pairing QR ({ids}) can no longer reach the robot.")
+                if len(revoked) == 1:
+                    self.mark(OK, f"The device that used this run's pairing QR ({ids}) can no longer reach the robot.")
+                else:
+                    self.mark(OK, f"The devices that used this run's pairing QR ({ids}) can no longer reach the robot.")
             for dev, reason in failed:
                 self.mark(BAD, f"The gate still trusts {dev}: the revoke did not go through ({reason}).")
+                self.term.line(f"   When the gate answers, run: robot-gate phone remove {dev}")
+            for dev in unproven:
+                self.mark(BAD, f"The gate answered that {dev} was revoked, but its device list did not show it, so this "
+                               "command cannot say that the device is shut out.")
                 self.term.line(f"   When the gate answers, run: robot-gate phone remove {dev}")
             if self.token is not None:
                 self.token.clear()
 
-    def _cancel_sessions(self) -> None:
+    def _cancel_sessions(self) -> set[str]:
         """End this run's pairing sessions at the gate too (POST /v1/pair/cancel), so a code
-        from this run's QR stops working everywhere, not only at the phone link. A 404 means
-        this gate has no such route (or no such session any more): the window is closed and the
-        session runs out by itself within 2 minutes."""
+        from this run's QR stops working everywhere, not only at the phone link. The gate also
+        revokes the provisional device of each session it ends; their ids are returned. A 404
+        means this gate has no such route: the window is closed, the session runs out by itself
+        within 2 minutes, and :meth:`_sweep` revokes the device."""
+        gone: set[str] = set()
         if not self.pairing_ids or self.token is None or not self.token.get():
-            return
+            return gone
         for pid in self.pairing_ids:
             if pid == self.enrolled_pid:
                 continue
@@ -3061,35 +3073,70 @@ class _PairRun:
                 self.mark(NOTE, f"The gate did not end this run's pairing session ({_clean(exc, 120)}). It ends by "
                                 "itself within 2 minutes.")
                 continue
-            if status not in (200, 404):
+            if status == 200:
+                listed = doc.get("revoked") if isinstance(doc.get("revoked"), list) else []
+                gone.update(d for d in listed if isinstance(d, str) and pl._DEVICE_ID.fullmatch(d))
+            elif status != 404:
                 self.mark(NOTE, f"The gate did not end this run's pairing session (HTTP {status} "
                                 f"{_clean(doc.get('code'), 40)}). It ends by itself within 2 minutes.".replace(" )", ")"))
+        return gone
 
-    def _sweep(self) -> tuple[list[str], list[tuple[str, str]]]:
-        if not self.pairing_ids or self.token is None or not self.token.get():
-            return [], []
+    def _run_devices(self) -> dict[str, dict[str, Any]] | None:
+        """This run's devices in the gate's device list (by id), or None when the list cannot be
+        read."""
         devs = self.get_json("/v1/pair/devices")
-        if devs is not None:
-            targets = {d["device_id"] for d in (devs.get("devices") or [])
-                       if _device_doc(d) and d.get("pairing_id") in self.pairing_ids and not d.get("revoked")}
-        else:
-            targets = set(self.devices_seen)
+        if devs is None or not isinstance(devs.get("devices"), list):
+            return None
+        return {d["device_id"]: d for d in devs["devices"]
+                if _device_doc(d) and d.get("pairing_id") in self.pairing_ids}
+
+    def _sweep(self, cancel_revoked: set[str]) -> tuple[list[str], list[tuple[str, str]], list[str]]:
+        """Revoke every device that used one of this run's codes and was not enrolled, then read
+        the gate's device list back. Returns (shown revoked by the list, not revoked with why,
+        revoked by the gate's answer but not shown by a list read). A device is reported shut
+        out only when a read of the gate's device list shows it revoked."""
+        if not self.pairing_ids or self.token is None or not self.token.get():
+            return [], [], []
+        mine = self._run_devices()
+        targets = set(self.devices_seen) | set(cancel_revoked) | set(mine or {})
         targets.discard(self.enrolled_device or "")
-        revoked: list[str] = []
-        failed: list[tuple[str, str]] = []
+        answered = set(cancel_revoked)  # the gate answered that these are revoked
+        why_not: dict[str, str] = {}
+        unknown: set[str] = set()
         for dev in sorted(targets):
+            if mine is not None and mine.get(dev, {}).get("revoked") is True:
+                continue
             try:
                 status, doc = self.console("POST", "/v1/pair/revoke",
                                            {"device_id": dev, "reason": "phone_pair_not_enrolled"}, timeout=5.0)
             except pl.ConsoleRequestFailed as exc:
-                failed.append((dev, _clean(exc, 120)))
+                why_not[dev] = _clean(exc, 120)
                 continue
-            if status == 200 or status == 404:
-                if status == 200:
-                    revoked.append(dev)
+            if status == 200:
+                answered.add(dev)
+            elif status == 404:
+                unknown.add(dev)  # the gate does not know this device, so its bearer reaches nothing
+            else:
+                why_not[dev] = f"HTTP {status} {_clean(doc.get('code'), 40)}".strip()
+        shown = {d for d, rec in (mine or {}).items() if rec.get("revoked") is True}
+        if targets - shown - unknown:
+            again = self._run_devices()  # the proof is the gate's own list, read after every call
+            if again is not None:
+                mine = again
+                shown = {d for d, rec in mine.items() if rec.get("revoked") is True}
+        revoked = sorted(targets & shown)
+        failed: list[tuple[str, str]] = []
+        unproven: list[str] = []
+        for dev in sorted(targets - shown):
+            if dev in why_not and dev not in answered:
+                failed.append((dev, why_not[dev]))
+            elif dev in answered:
+                unproven.append(dev)
+            elif dev in unknown and (mine is None or dev not in mine):
                 continue
-            failed.append((dev, f"HTTP {status} {_clean(doc.get('code'), 40)}".strip()))
-        return revoked, failed
+            else:
+                failed.append((dev, "the gate's device list still shows it"))
+        return revoked, failed, unproven
 
 
 class SimpleArgs:

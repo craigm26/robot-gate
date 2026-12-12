@@ -261,7 +261,8 @@ def test_a_closed_terminal_revokes_and_closes(rig: RealGateRig, tmp_path: Path) 
         if child.proc.poll() is None:
             child.proc.kill()
     (dev,) = [d for d in rig.devices() if d.get("pairing_id") == out["pairing_id"]]
-    assert dev["revoked"] is True and dev["revoke_reason"] == "phone_pair_not_enrolled"
+    # The cancel call ends the gate's session and revokes its provisional device.
+    assert dev["revoked"] is True and dev["revoke_reason"] == "pairing_cancelled"
     assert not (rig.phone_dir / pl.PAIR_WINDOW_NAME).exists()
     assert rig.approver_count() == 2
 

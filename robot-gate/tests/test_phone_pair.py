@@ -531,9 +531,10 @@ def test_stopping_at_each_stage_cleans_up(rig: RealGateRig, stage: str, kind: st
         assert rig.links == []
     if stage in ("just-paired", "code"):
         (dev,) = device_for(rig, person.result["pairing_id"])
-        assert dev["revoked"] is True
-        if True:
-            assert f"[ok] The device that used this run's pairing QR ({dev['device_id']}) can no longer reach the robot." in text
+        # POST /v1/pair/cancel ends the session and revokes its provisional device at the gate;
+        # the command says so only after the gate's device list shows it revoked.
+        assert dev["revoked"] is True and dev["revoke_reason"] == "pairing_cancelled"
+        assert f"[ok] The device that used this run's pairing QR ({dev['device_id']}) can no longer reach the robot." in text
     assert signal.getsignal(signal.SIGTERM) is not None and signal.getsignal(signal.SIGTERM) != signal.SIG_IGN
 
 
@@ -608,12 +609,13 @@ def test_an_error_still_cleans_up(rig: RealGateRig, monkeypatch: pytest.MonkeyPa
 
 
 def test_a_failed_revoke_says_so_with_the_command_to_retry(rig: RealGateRig, monkeypatch: pytest.MonkeyPatch) -> None:
-    """B3 red team M1: a revoke that does not go through is never reported as done."""
+    """B3 red team M1: a revoke that does not go through is never reported as done. Neither the
+    cancel nor the revoke gets through here, so the gate still trusts the device."""
     person = Person(rig, Phone("approver-new-phone"))
     real = pl.console_call
 
     def no_revoke(method, path, body, token, port, timeout=5.0):
-        if path == "/v1/pair/revoke":
+        if path in ("/v1/pair/revoke", "/v1/pair/cancel"):
             return 503, {"code": "BUSY"}
         return real(method, path, body, token, port, timeout=timeout)
 
@@ -632,6 +634,93 @@ def test_a_failed_revoke_says_so_with_the_command_to_retry(rig: RealGateRig, mon
     assert f"[!!] The gate still trusts {dev['device_id']}: the revoke did not go through (HTTP 503 BUSY)." in text
     assert f"   When the gate answers, run: robot-gate phone remove {dev['device_id']}" in text
     assert "can no longer reach" not in text
+
+
+def _stop_at_the_code(person: "Person") -> Callable[[FakeTerm, str], str | None]:
+    def handler(term: FakeTerm, ctx: str) -> str | None:
+        if ctx == "code":
+            raise KeyboardInterrupt
+        return person(term, ctx)
+
+    return handler
+
+
+def test_a_cancel_that_does_not_go_through_is_backed_by_the_revoke(rig: RealGateRig,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    """The cancel does not get through, the revoke does: the device is revoked by the revoke
+    call (reason phone_pair_not_enrolled), and the gate's list shows it."""
+    person = Person(rig, Phone("approver-new-phone"))
+    real = pl.console_call
+
+    def no_cancel(method, path, body, token, port, timeout=5.0):
+        if path == "/v1/pair/cancel":
+            return 503, {"code": "BUSY"}
+        return real(method, path, body, token, port, timeout=timeout)
+
+    monkeypatch.setattr(pl, "console_call", no_cancel)
+    rc, term = run(rig, _stop_at_the_code(person))
+    text = plain(term.text())
+    assert rc == 1
+    (dev,) = device_for(rig, person.result["pairing_id"])
+    assert dev["revoked"] is True and dev["revoke_reason"] == "phone_pair_not_enrolled"
+    assert "[--] The gate did not end this run's pairing session (HTTP 503 BUSY). It ends by itself within 2 minutes." in text
+    assert f"[ok] The device that used this run's pairing QR ({dev['device_id']}) can no longer reach the robot." in text
+    assert "still trusts" not in text
+
+
+def test_a_gate_without_the_cancel_route_still_revokes(rig: RealGateRig, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 0.8.0 gate answers 404 to POST /v1/pair/cancel: the run goes on as it did, and the revoke
+    call shuts the device out (reason phone_pair_not_enrolled)."""
+    person = Person(rig, Phone("approver-new-phone"))
+    real = pl.console_call
+    cancels: list[str] = []
+
+    def old_gate(method, path, body, token, port, timeout=5.0):
+        if path == "/v1/pair/cancel":
+            cancels.append(path)
+            return 404, {"detail": "Not Found"}
+        return real(method, path, body, token, port, timeout=timeout)
+
+    monkeypatch.setattr(pl, "console_call", old_gate)
+    rc, term = run(rig, _stop_at_the_code(person))
+    text = plain(term.text())
+    assert rc == 1 and cancels
+    (dev,) = device_for(rig, person.result["pairing_id"])
+    assert dev["revoked"] is True and dev["revoke_reason"] == "phone_pair_not_enrolled"
+    assert f"[ok] The device that used this run's pairing QR ({dev['device_id']}) can no longer reach the robot." in text
+    assert "did not end this run's pairing session" not in text
+    assert "still trusts" not in text
+
+
+def test_shut_out_is_said_only_when_the_device_list_shows_it(rig: RealGateRig,
+                                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    """The gate answers the cancel and the revoke, but its device list cannot be read at the end:
+    the command never says the device can no longer reach the robot, and gives the command to
+    run when the gate answers."""
+    person = Person(rig, Phone("approver-new-phone"))
+    real_get = phone_cli._PairRun.get_json
+    real_finish = phone_cli._PairRun.finish
+
+    def get_json(self: Any, path: str) -> Any:
+        if getattr(self, "_test_finishing", False) and path == "/v1/pair/devices":
+            return None
+        return real_get(self, path)
+
+    def finish(self: Any, why: Any) -> None:
+        self._test_finishing = True
+        real_finish(self, why)
+
+    monkeypatch.setattr(phone_cli._PairRun, "get_json", get_json)
+    monkeypatch.setattr(phone_cli._PairRun, "finish", finish)
+    rc, term = run(rig, _stop_at_the_code(person))
+    text = plain(term.text())
+    assert rc == 1
+    (dev,) = device_for(rig, person.result["pairing_id"])
+    assert dev["revoked"] is True  # the gate did revoke it
+    assert "can no longer reach" not in text
+    assert (f"[!!] The gate answered that {dev['device_id']} was revoked, but its device list did not show it, so "
+            "this command cannot say that the device is shut out.") in text
+    assert f"   When the gate answers, run: robot-gate phone remove {dev['device_id']}" in text
 
 
 # --- Refusals before anything happens ----------------------------------------------------------
