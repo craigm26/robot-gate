@@ -626,6 +626,34 @@ def pick_address(
 # --- Certificate ----------------------------------------------------------------
 
 
+def check_host_arg(host: str | None) -> str | None:
+    """``--host``: a host name (or IP address) a certificate can carry, else LinkSetupError.
+    Checked on every run, not only when a certificate is made."""
+    if host is None:
+        return None
+    value = host.strip() if isinstance(host, str) else ""
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        pass
+    if not (value and len(value) <= 253 and _DNS_NAME.fullmatch(value)):
+        raise LinkSetupError(f"--host takes a host name such as robot.local, not {host!r}")
+    return value.lower()
+
+
+def check_ip_arg(ip: str | None) -> str | None:
+    """``--ip``: an IP address, else LinkSetupError. Checked on every run."""
+    if ip is None:
+        return None
+    try:
+        parsed = ipaddress.ip_address(ip.strip() if isinstance(ip, str) else "")
+    except ValueError:
+        raise LinkSetupError(f"--ip takes an IP address such as 192.168.1.20, not {ip!r}") from None
+    if parsed.is_unspecified:
+        raise LinkSetupError("--ip takes this computer's address on the robot's network, not 0.0.0.0 or ::")
+    return str(parsed)
+
+
 def split_names(values: Iterable[str]) -> tuple[list[str], list[str]]:
     """(DNS names, IP addresses) for the certificate. Raises ValueError on anything else."""
     dns: list[str] = []
@@ -650,16 +678,19 @@ def split_names(values: Iterable[str]) -> tuple[list[str], list[str]]:
 
 
 def ensure_link_cert(pdir: Path, *, names: Iterable[str] = (), new: bool = False) -> tuple[Path, Path, str, bool]:
-    """Make the link's self-signed P-256 certificate once; reuse it afterwards.
+    """Make the link's self-signed P-256 certificate when there is none; reuse it afterwards.
 
     Made with ``device_auth.ensure_self_signed_cert`` (no openssl call) and stored as
     ``cert.pem`` and ``key.pem`` (0600) in the link's folder (0700). ``names`` (host names and
     IP addresses) go into the certificate when it is made and are fixed after that; the phone
     checks the pin, not the name.
 
-    An existing certificate is always reused. Only ``new=True`` (``phone on --new-certificate``)
-    replaces it: the pin changes and every phone must pair again. A folder that holds only one
-    of the two files is refused rather than silently given a new pin.
+    An existing pair of files is always reused. A certificate is made when the folder has
+    neither file (the first run, or both were deleted), and replaced only with ``new=True``
+    (``phone on --new-certificate``). Either way ``created`` is True and the pin is new: a link
+    that is running still presents the old certificate until it is restarted, and every phone
+    must pair again. A folder that holds only one of the two files is refused rather than
+    silently given a new pin.
 
     Returns (cert_path, key_path, tls_sha256, created).
     """
@@ -1231,6 +1262,8 @@ def read_listen_info(pdir: Path) -> dict[str, Any] | None:
 
 class PhoneLink:
     def __init__(self, cfg: Config) -> None:
+        check_host_arg(cfg.host_name)
+        check_ip_arg(cfg.ip)
         self.cfg = cfg
         self.cell_dir = Path(cfg.cell_dir)
         self.phone_dir = Path(cfg.state_dir) if cfg.state_dir is not None else phone_dir(self.cell_dir)
@@ -2553,6 +2586,7 @@ def run_link(cfg: Config, *, out: TextIO | None = None) -> int:
         out.write(f"made a new certificate in {link.phone_dir}\n")
     shown = f"[{link.bound_host}]" if ":" in (link.bound_host or "") else link.bound_host
     out.write(f"robot-gate phone link on https://{shown}:{port} -> http://{UPSTREAM_HOST}:{cfg.upstream_port}\n")
+    out.write(f"interface: {interface_of(link.bound_host or '') or 'not found'} ({link.bound_host})\n")
     out.write(f"phones are given: https://{link.address}:{port}\n")
     out.write(f"certificate SHA-256 (the phone's tls_sha256): {link.pin}\n")
     out.write("Software HOLD (0 PL/SIL). Use the red E-stop for emergencies.\n")

@@ -1921,6 +1921,7 @@ class TestDeployment(unittest.TestCase):
             lines.append(proc.stderr.read())
             proc.stderr.close()
         self.assertIn("Software HOLD (0 PL/SIL). Use the red E-stop for emergencies.", "".join(lines))
+        self.assertIn("interface: lo (127.0.0.1)\n", lines)  # RT3-17: the interface it chose
         self.assertFalse((pl.phone_dir(self.cell) / pl.LISTEN_NAME).exists())
 
     def test_serve_refuses_another_cell(self):

@@ -43,17 +43,26 @@ def _private_temp_folder(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pyte
 
 
 class FakeSystemd:
-    """Records every service-tool call. ``restart`` of the phone unit publishes listen.json, as the
-    real unit does once it listens."""
+    """Records every service-tool call. ``restart`` of the phone unit starts a real phone link on
+    a random loopback port in front of the mock gate (it publishes listen.json, as the real unit
+    does once it listens); ``disable --now`` stops it."""
 
-    def __init__(self, cell: Path, *, manager: str = "running", active: str = "inactive", linger: str = "no",
-                 fail: str | None = None) -> None:
+    def __init__(self, cell: Path, *, gate_port: int = 0, manager: str = "running", active: str = "inactive",
+                 linger: str = "no", fail: str | None = None) -> None:
         self.cell = cell
+        self.gate_port = gate_port
         self.manager = manager
         self.active = active
         self.linger = linger
         self.fail = fail
         self.calls: list[list[str]] = []
+        self.link: pl.PhoneLink | None = None
+        self.link_port: int | None = None
+
+    def stop_link(self) -> None:
+        if self.link is not None:
+            self.link.stop()
+            self.link = None
 
     def __call__(self, argv: list[str], **kw: Any) -> phone_cli.ToolResult:
         # The same guard the real function applies.
@@ -69,14 +78,14 @@ class FakeSystemd:
         if verb == "is-active":
             return phone_cli.ToolResult(0 if self.active == "active" else 3, self.active + "\n")
         if verb == "restart":
-            pdir = pl.phone_dir(self.cell)
-            pin = pl.cert_pin(pdir / pl.CERT_NAME)
-            (pdir / pl.LISTEN_NAME).write_text(json.dumps({
-                "schema": pl.LISTEN_SCHEMA, "address": "cell.local", "bind": "192.168.1.20", "port": 8795,
-                "tls_sha256": pin, "gate_url": "http://127.0.0.1:8785", "pid": 1, "version": "x",
-            }))
+            self.stop_link()
+            self.link = pl.PhoneLink(pl.Config(cell_dir=self.cell, bind="127.0.0.1", port=0,
+                                               upstream_port=self.gate_port, advertise="cell.local",
+                                               detect_lan=False, detect_mdns=False, log_stream=io.StringIO()))
+            self.link_port = self.link.start()
             self.active = "active"
         if verb == "disable":
+            self.stop_link()
             self.active = "inactive"
         return phone_cli.ToolResult(0, "")
 
@@ -98,7 +107,7 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     # The gate keeps its state folder closed (0.9.0 makes it so); the mock's folder follows the umask.
     if (cell / ".robot-gate").is_dir():
         os.chmod(cell / ".robot-gate", 0o700)
-    fake = FakeSystemd(cell)
+    fake = FakeSystemd(cell, gate_port=gate.port)
     monkeypatch.setattr(phone_cli, "run_service_tool", fake)
     monkeypatch.setattr(phone_cli, "find_gate_unit", lambda port: "robot-gate.service")
     monkeypatch.setattr(phone_cli, "robot_gate_executable", lambda: "/opt/rg/bin/robot-gate")
@@ -109,6 +118,7 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     try:
         yield SimpleNamespace(home=home, cell=cell, gate=gate, fake=fake, tmp=tmp_path)
     finally:
+        fake.stop_link()
         gate.close()
 
 
@@ -304,9 +314,11 @@ def test_on_writes_the_unit_and_starts_only_the_link(env) -> None:
     assert all(r["method"] == "GET" for r in env.gate.requests)
     pdir = pl.phone_dir(env.cell)
     pin = pl.cert_pin(pdir / pl.CERT_NAME)
+    assert pin == env.fake.link.pin  # the pin shown is the one the running link presents
     assert out.splitlines() == [
         "Phone link on.",
-        "  Address:     https://cell.local:8795",
+        f"  Address:     https://cell.local:{env.fake.link_port}",
+        "  Interface:   lo (127.0.0.1)",
         f"  Certificate: {pl.grouped(pin)}  (new)",
         f"  Service:     {UNIT} (systemd user unit, starts and stops with robot-gate.service)",
         "  Linger is off: the phone link stops when you log out and does not start at boot.",
@@ -438,7 +450,8 @@ def test_on_reports_a_failed_start(env) -> None:
 
 
 def test_off_stops_and_disables_only_the_link(env) -> None:
-    env.fake.active = "active"
+    assert run(phone_cli.cmd_on, args(env), wait_s=2.0)[0] == 0
+    env.fake.calls.clear()
     pl.write_pairing_window(pl.phone_dir(env.cell), pairing_id="p", expires_at_ms=2**41, code_sha256="0" * 64)
     rc, out = run(phone_cli.cmd_off, args(env))
     assert rc == 0
@@ -858,3 +871,268 @@ def test_serve_warns_about_loose_secrets(env, monkeypatch: pytest.MonkeyPatch) -
     out = io.StringIO()
     assert phone_cli.cmd_serve(args(env, pose=None), out) == 0
     assert f"Close it: chmod 700 {keys}" in out.getvalue()
+
+
+# --- Section C of the 0.9.0 fix list: the commands -------------------------------------------------
+
+
+def test_commands_never_use_a_proxy_from_the_environment(env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """RT3-04: the GETs to 127.0.0.1 go straight to the gate, whatever http_proxy says."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    seen: list[str] = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            seen.append(self.path)
+            data = json.dumps({"ok": True, "version": "proxy", "workspace": "/elsewhere"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *a):
+            pass
+
+    import urllib.request
+
+    proxy = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    # urlopen keeps one opener made on first use: start from none, as a fresh command does.
+    monkeypatch.setattr(urllib.request, "_opener", None)
+    try:
+        for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
+            monkeypatch.setenv(name, f"http://127.0.0.1:{proxy.server_address[1]}")
+        for name in ("no_proxy", "NO_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+        doc, err = phone_cli.fetch_json(f"{env.gate.url}/v1/health")
+        assert err is None and doc["version"] == "0.0.0-test"
+        rc, out = run(phone_cli.cmd_status, args(env))
+        assert "proxy" not in out and "/elsewhere" not in out
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+    assert seen == []
+
+
+def test_on_never_trusts_the_workspace_of_an_unchecked_listener(env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """RT3-04: what answers on the gate port names a folder only after the listener check."""
+    env.gate.workspace = str(env.tmp / "elsewhere")
+    monkeypatch.setattr(pl, "gate_listener_state", lambda port, uid: "unknown")
+    rc, out = run(phone_cli.cmd_on, args(env, dir=str(env.cell)), wait_s=2.0)
+    assert "elsewhere" not in out
+    assert rc == 1
+    assert out.splitlines()[0] == "Phone link not working: HOLD from a phone cannot reach the gate."
+    assert "does not show who listens on 127.0.0.1" in out
+
+
+def test_on_says_on_only_after_a_hello_through_the_running_link(env) -> None:
+    """RT3-05 with V-03: a stale listen.json and an active unit are not "on"."""
+    assert run(phone_cli.cmd_on, args(env), wait_s=2.0)[0] == 0
+    env.fake.stop_link()  # the process is gone; the unit still says active
+    pdir = pl.phone_dir(env.cell)
+    (pdir / pl.LISTEN_NAME).write_text(json.dumps({
+        "schema": pl.LISTEN_SCHEMA, "address": "cell.local", "bind": "127.0.0.1", "port": 9,
+        "tls_sha256": pl.cert_pin(pdir / pl.CERT_NAME), "pid": 999999}))
+    env.fake.calls.clear()
+    rc, out = run(phone_cli.cmd_on, args(env), wait_s=1.0)
+    assert rc == 1
+    assert out.splitlines()[:2] == ["Phone link not working: HOLD from a phone cannot reach the gate.",
+                                    "  Why: the phone link does not answer at https://127.0.0.1:9."]
+    rc, out = run(phone_cli.cmd_on, args(env, json=True), wait_s=1.0)
+    doc = json.loads(out)
+    assert rc == 1 and doc["ok"] is False and doc["hold_reaches_gate"] is False
+
+
+@pytest.mark.parametrize("state", ["other", "none", "unknown"])
+def test_status_and_on_say_why_hold_cannot_reach_the_gate(env, monkeypatch: pytest.MonkeyPatch, state: str) -> None:
+    """RT3-05 with V-03: the link answers hello, but the gate listener check fails."""
+    assert run(phone_cli.cmd_on, args(env), wait_s=2.0)[0] == 0
+    monkeypatch.setattr(pl, "gate_listener_state", lambda port, uid: state)
+    rc, out = run(phone_cli.cmd_status, args(env, dir=str(env.cell)))
+    assert rc == 1
+    lines = out.splitlines()
+    assert lines[0] == "Phone link: running, but HOLD from a phone cannot reach the gate"
+    assert lines[1].startswith("  HOLD from a phone cannot reach the gate: ")
+    rc, out = run(phone_cli.cmd_status, args(env, dir=str(env.cell), json=True))
+    doc = json.loads(out)
+    assert doc["link"]["on"] is False and doc["link"]["hold_reaches_gate"] is False and doc["link"]["problem"]
+    rc, out = run(phone_cli.cmd_on, args(env, dir=str(env.cell)), wait_s=2.0)
+    assert rc == 1
+    if state == "other":
+        assert "is held by another user" in out  # refused before anything is changed
+    else:
+        assert out.startswith("Phone link not working: HOLD from a phone cannot reach the gate.")
+
+
+def test_status_shows_no_facts_from_another_users_listener(env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """e06: what another user's process says is not shown as the gate's facts."""
+    rec, _tok = env.gate.store.issue(label="Test iPhone", kind="phone")
+    env.gate.devices[rec.device_id] = {"revoked": False, "kind": "phone", "label": "Test iPhone"}
+    monkeypatch.setattr(pl, "gate_listener_state", lambda port, uid: "other")
+    rc, out = run(phone_cli.cmd_status, args(env, dir=str(env.cell)))
+    assert rc == 1
+    assert rec.device_id not in out and "Phones paired: 0" in out.splitlines()
+    assert f"Gate: something answers at {env.gate.url}, but 127.0.0.1:{env.gate.port} is held by another user" in out
+    rc, out = run(phone_cli.cmd_list, args(env))
+    assert rc == 1 and rec.device_id not in out
+
+
+def test_a_new_certificate_always_restarts_the_link(env) -> None:
+    """RT3-06 with V-02: certificate files deleted while the unit runs: phone on makes a new one,
+    restarts the link, and prints the pin the running link presents."""
+    assert run(phone_cli.cmd_on, args(env), wait_s=2.0)[0] == 0
+    old_pin = env.fake.link.pin
+    pdir = pl.phone_dir(env.cell)
+    for name in (pl.CERT_NAME, pl.KEY_NAME):
+        (pdir / name).unlink()
+    env.fake.calls.clear()
+    rc, out = run(phone_cli.cmd_on, args(env), wait_s=2.0)
+    assert rc == 0, out
+    assert ("restart", UNIT) in env.fake.verbs()
+    new_pin = pl.cert_pin(pdir / pl.CERT_NAME)
+    assert new_pin != old_pin and env.fake.link.pin == new_pin
+    assert f"  Certificate: {pl.grouped(new_pin)}" in out
+    assert pl.grouped(old_pin) not in out
+    assert "  This is a new certificate: every phone must pair again (robot-gate phone pair)." in out.splitlines()
+
+
+def test_ensure_link_cert_docstring_says_a_made_certificate_needs_a_restart() -> None:
+    doc = pl.ensure_link_cert.__doc__ or ""
+    assert "Only ``new=True``" not in doc
+    assert "restarted" in doc and "neither file" in doc
+
+
+@pytest.mark.parametrize("flag,value", [
+    ("host", "not a host/../x?y#z"), ("host", "-rf"), ("host", "a" * 254), ("host", "robot local"),
+    ("ip", "nope"), ("ip", "0.0.0.0"), ("ip", "192.168.1.300"), ("bind", "no such address"), ("bind", "::"),
+])
+def test_host_bind_and_ip_checked_on_every_run(env, flag: str, value: str) -> None:
+    """RT3-10: the certificate exists already, and a bad --host, --bind or --ip is still refused."""
+    assert run(phone_cli.cmd_on, args(env), wait_s=2.0)[0] == 0
+    unit = env.home / ".config" / "systemd" / "user" / UNIT
+    before = unit.read_text()
+    env.fake.calls.clear()
+    rc, out = run(phone_cli.cmd_on, args(env, **{flag: value}), wait_s=2.0)
+    assert rc == 2, out
+    assert f"--{flag}" in out or "every interface" in out
+    assert unit.read_text() == before
+    assert env.fake.calls == []
+
+
+def test_link_refuses_a_bad_host_or_ip(tmp_path: Path) -> None:
+    for kw in ({"host_name": "not a host/../x"}, {"ip": "nope"}):
+        with pytest.raises(pl.LinkSetupError):
+            pl.PhoneLink(pl.Config(cell_dir=tmp_path, bind="127.0.0.1", port=0, upstream_port=9,
+                                   detect_lan=False, detect_mdns=False, log_stream=io.StringIO(), **kw))
+    assert pl.check_host_arg("Robot.Local") == "robot.local"
+    assert pl.check_host_arg("10.0.0.7") == "10.0.0.7"
+    assert pl.check_ip_arg(" 192.168.1.20 ") == "192.168.1.20"
+
+
+@pytest.mark.parametrize("exc", [EOFError, KeyboardInterrupt])
+def test_remove_eof_or_ctrl_c_at_the_prompt(env, exc) -> None:
+    """RT3-13: no traceback; it says nothing was removed."""
+    rec, _tok = env.gate.store.issue(label="Test iPhone", kind="phone")
+    env.gate.devices[rec.device_id] = {"revoked": False, "kind": "phone", "label": "Test iPhone"}
+
+    def ask():
+        raise exc()
+
+    out = io.StringIO()
+    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=env.gate.port, device_id=rec.device_id), out,
+                              stdin=_Tty(), stdout=_Tty(), env={}, read_token=ask)
+    assert rc == 1
+    assert out.getvalue().rstrip().splitlines()[-1] == "Nothing was removed."
+    assert env.gate.devices[rec.device_id]["revoked"] is False
+    assert all(r["path"] != "/v1/pair/revoke" for r in env.gate.requests)
+
+
+@pytest.mark.parametrize("exc", [EOFError, KeyboardInterrupt])
+def test_loose_secret_prompt_eof_or_ctrl_c(tmp_path: Path, exc) -> None:
+    """RT3-13: EOF or Ctrl-C at "Close it now?" changes nothing more and prints the chmod lines."""
+    cell = _loose_cell(tmp_path)
+
+    def ask(_q):
+        raise exc()
+
+    out = io.StringIO()
+    ok = phone_cli.close_loose_secrets(cell, "robot-gate phone on", out, stdin=_Tty(), stdout=_Tty(), ask=ask)
+    assert ok is False
+    text = out.getvalue()
+    assert "Stopped at the prompt. Nothing more was changed." in text
+    assert f"  chmod 700 {cell / '.robot-gate' / 'keys'}" in text.splitlines()
+    assert oct(os.stat(cell / ".robot-gate" / "keys").st_mode & 0o777) == "0o755"
+
+
+def test_off_never_uses_the_current_folder(env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """RT3-18: with the gate down, no --dir and no unit, phone off clears nothing in the current
+    folder's cell; with the unit, it clears the unit's cell."""
+    here = env.tmp / "here"
+    here_pdir = pl.phone_dir(here)
+    here_pdir.mkdir(parents=True)
+    (here / "gate.yaml").write_text("robot_id: here\n")
+    (here_pdir / pl.LISTEN_NAME).write_text("{}")
+    pl.write_pairing_window(here_pdir, pairing_id="pair-here", expires_at_ms=2**41, code_sha256="0" * 64)
+    monkeypatch.chdir(here)
+    env.gate.close()
+    rc, _out = run(phone_cli.cmd_off, args(env))
+    assert rc == 0
+    assert (here_pdir / pl.LISTEN_NAME).exists() and (here_pdir / pl.PAIR_WINDOW_NAME).exists()
+
+
+def test_off_finds_the_cell_from_the_unit(env, monkeypatch: pytest.MonkeyPatch) -> None:
+    sdir = env.tmp / "state dir $x"
+    assert run(phone_cli.cmd_on, args(env, state_dir=str(sdir)), wait_s=2.0)[0] in (0, 1)
+    unit = env.home / ".config" / "systemd" / "user" / UNIT
+    assert phone_cli.unit_exec_argv(unit.read_text())[3:9] == [
+        "--dir", str(env.cell), "--gate-port", str(env.gate.port), "--port", "8795"]
+    sdir.mkdir(parents=True, exist_ok=True)
+    pl.write_pairing_window(sdir, pairing_id="pair-x", expires_at_ms=2**41, code_sha256="0" * 64)
+    monkeypatch.chdir(env.tmp)
+    env.gate.close()
+    assert run(phone_cli.cmd_off, args(env))[0] == 0
+    assert not (sdir / pl.PAIR_WINDOW_NAME).exists()
+
+
+def test_pair_gives_the_ipv4_address_when_a_name_makes_the_link_too_long(monkeypatch: pytest.MonkeyPatch) -> None:
+    """From the app build: a pairing link over 160 characters cannot be read by the app, so the
+    QR carries the IPv4 address instead of a long host name."""
+    from robot_gate import pairing
+
+    long_name = "robot-" + "x" * 45 + ".local"
+    assert pl.link_host_ok(long_name)
+    assert len(phone_cli._sample_link(long_name, 8795)) > pairing.PAIRING_LINK_MAX_LEN
+    assert len(phone_cli._sample_link("192.168.100.200", 65535)) <= pairing.PAIRING_LINK_MAX_LEN
+    monkeypatch.setattr(pl, "detect_lan_address", lambda: "192.168.1.20")
+    out = io.StringIO()
+    run = phone_cli._PairRun(SimpleNamespace(host=None, ip=None), phone_cli.PairTerminal(io.StringIO(), out, {}))
+    assert run.qr_host({"address": long_name, "bind": "10.0.0.7", "port": 8795}) == "10.0.0.7"
+    assert run.qr_host({"address": long_name, "bind": "127.0.0.1", "port": 8795}) == "192.168.1.20"
+    assert "makes the pairing link too long" in out.getvalue()
+    run = phone_cli._PairRun(SimpleNamespace(host=long_name.upper(), ip=None),
+                             phone_cli.PairTerminal(io.StringIO(), io.StringIO(), {}))
+    assert run.qr_host({"address": "cell.local", "bind": "10.0.0.7", "port": 8795}) == "10.0.0.7"
+    # A name that fits is kept.
+    run = phone_cli._PairRun(SimpleNamespace(host=None, ip=None), phone_cli.PairTerminal(io.StringIO(), io.StringIO(), {}))
+    assert run.qr_host({"address": "cell.local", "bind": "10.0.0.7", "port": 8795}) == "cell.local"
+    # No IPv4 address to fall back to: refused, with --ip as the way out.
+    monkeypatch.setattr(pl, "detect_lan_address", lambda: None)
+    out = io.StringIO()
+    run = phone_cli._PairRun(SimpleNamespace(host=None, ip=None), phone_cli.PairTerminal(io.StringIO(), out, {}))
+    with pytest.raises(phone_cli.PairFailed):
+        run.qr_host({"address": long_name, "bind": "127.0.0.1", "port": 8795})
+    assert "Pass --ip ADDRESS" in out.getvalue()
+
+
+def test_pair_refuses_a_bad_host_or_ip_before_anything(monkeypatch: pytest.MonkeyPatch) -> None:
+    """RT3-10: phone pair checks --host and --ip on every run too."""
+    for kw in ({"host": "not a host/x", "ip": None}, {"host": None, "ip": "nope"}):
+        out = io.StringIO()
+        run = phone_cli._PairRun(SimpleNamespace(gate_port=1, dir=None, **kw),
+                                 phone_cli.PairTerminal(io.StringIO(), out, {}))
+        with pytest.raises(phone_cli.PairFailed) as cm:
+            run.main()
+        assert cm.value.code == 2
+        assert ("--host" if kw["host"] else "--ip") in out.getvalue()
