@@ -103,6 +103,8 @@ from .bounded_bridge import (
     verify_envelope_signature,
 )
 from .fingerprint import compute_fingerprint
+from . import sequence as bob_sequence
+from .gate_decisions import ALLOW as _GD_ALLOW
 from .hitl import (
     CODE_PLAN_MISMATCH,
     CODE_REQUIRED,
@@ -954,6 +956,56 @@ class FeetechSTS3215Bus:
                         os.close(fd)
                     except OSError:
                         pass
+
+    def open_gripper_bounded(
+        self,
+        *,
+        target_steps: int,
+        port: str | None = None,
+        lock_timeout_s: float = 0.5,
+    ) -> bool:
+        """The HOLD path's one gripper-open write (decision 2 of 2026-12-12): Servo ID 6 only.
+
+        Called only by :meth:`RobotGateRuntime.hold_gripper_release`, after the HOLD latch is
+        set, while a ``bob.sequence`` runs and holds a piece. Bounded in time: it waits at most
+        ``lock_timeout_s`` for the bus, sends the goal-position packets with no settle sleep and
+        no readback, and gives up (False) on any error. It is not one of the guarded write
+        methods; nothing else calls it."""
+        sid = GRIPPER_SERVO_ID
+        clamped_steps = max(self.close_steps, min(self.open_steps, int(target_steps)))
+        speed = GRIPPER_DEFAULT_SPEED_STEPS_S
+        torque = max(100, min(450, int(GRIPPER_TORQUE_LIMIT_RAW)))
+        try:
+            target_port = self.resolve_port(port)
+        except Exception:  # noqa: BLE001 - a HOLD never fails on this step
+            return False
+        if not Path(target_port).exists():
+            return False
+        if not self._bus_lock.acquire(timeout=max(0.0, float(lock_timeout_s))):
+            return False
+        fd: int | None = None
+        try:
+            fd = self._open_port(target_port)
+            assert termios is not None
+            for body in (
+                [sid, 0x05, 0x03, 0x30, torque & 0xFF, (torque >> 8) & 0xFF],
+                [sid, 0x04, 0x03, 0x28, 0x01],
+                [sid, 0x09, 0x03, 0x2A, clamped_steps & 0xFF, (clamped_steps >> 8) & 0xFF, 0x00, 0x00,
+                 speed & 0xFF, (speed >> 8) & 0xFF],
+            ):
+                termios.tcflush(fd, termios.TCIOFLUSH)
+                os.write(fd, bytes([0xFF, 0xFF, *body, _sts3215_checksum(body)]))
+                _read_exact_nonblocking(fd, 8, 0.04)
+            return True
+        except Exception:  # noqa: BLE001 - a HOLD never fails on this step
+            return False
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self._bus_lock.release()
 
     def joint_deg_to_steps(self, joint_name: str, deg: float) -> tuple[int, float]:
         """Convert joint angle in degrees to strictly clamped STS3215 steps (0..4095)."""
@@ -2018,6 +2070,14 @@ class RobotGateRuntime:
         self._last_commanded_gripper_pct: float | None = None
         self.active_frozen_skill_hash: str | None = None
         self.active_frozen_skill_name: str | None = None
+        # bob.sequence: what Bob is doing (GET /v1/activity) and the one sequence running now.
+        self.activity = bob_sequence.Activity()
+        self._sequence_run: bob_sequence.SequenceRun | None = None
+        self._sequence_start_lock = threading.Lock()
+        #: Longest wait for one step's motion to finish before the next step is sent (seconds).
+        self.sequence_settle_max_s: float = 10.0
+        #: How long the HOLD path's one gripper-open write may wait for the servo bus (seconds).
+        self.hold_gripper_lock_timeout_s: float = 0.5
 
         # Envelope 0.3 Universal Dual-Projection Sensor Fabric & Multi-Robot Interop Gate
         self.sensor_fabric = SensorFabric()
@@ -4145,6 +4205,9 @@ class RobotGateRuntime:
         # The motors are disarmed: let go of the check lock taken for arming.
         self._drop_armed_check_lock()
         step_errors: list[str] = []
+        # After the latch, never before it: in the middle of a bob.sequence that holds a piece,
+        # ONE bounded gripper-open write. Every other servo write is refused by the latch.
+        gripper_released = self.hold_gripper_release()
 
         def step(name: str, fn: Any, default: Any = None) -> Any:
             try:
@@ -4194,6 +4257,7 @@ class RobotGateRuntime:
                         "reason": reason,
                         "watchdog_notified": watchdog_notified,
                         "hold_step_errors": list(step_errors),
+                        "gripper_released": gripper_released,
                         "safety_note": SAFETY_BOUNDARY_STATEMENT,
                     },
                 ),
@@ -4212,6 +4276,7 @@ class RobotGateRuntime:
                 "audit_hash": rec["hash"] if rec else None,
                 "audit_error": audit_error,
                 "hold_step_errors": step_errors,
+                "gripper_released": gripper_released,
                 "safety_note": SAFETY_BOUNDARY_STATEMENT,
             }
 
@@ -4603,6 +4668,347 @@ class RobotGateRuntime:
                 source=f"gate:{kind}",
                 evidence=evidence,
             )
+
+    # --- bob.sequence: one approval per chain at L2 (see sequence.py) ----------------------------
+
+    def dry_run_bob_sequence(self, plan: dict[str, Any]) -> dict[str, Any]:
+        """Check every step of a canonical ``bob.sequence`` as a single ``bob.move`` would be
+        (``move_bob(preview_only=True)``), each from the previous step's target, so the swept
+        path between steps is checked too. Nothing moves and no state changes."""
+        with self._lock:
+            prev = self._last_bob_pose
+        verdicts: list[dict[str, Any]] = []
+        failures: list[str] = []
+        margins: list[float] = []
+        caps: dict[str, Any] = {}
+        for i, step in enumerate(plan["steps"]):
+            code, v = self.move_bob(
+                **bob_sequence.step_move_kwargs(plan, i), preview_only=True, _sequence={"preview_from": prev}
+            )
+            ok = code == 200 and v.get("decision") == "ALLOW"
+            reason = None if ok else str(v.get("reason") or v.get("detail") or "denied")
+            verdicts.append(
+                {
+                    "index": i,
+                    "name": step["name"],
+                    "decision": "ALLOW" if ok else "DENY",
+                    "margin_m": v.get("margin_m"),
+                    "target_xyz_m": v.get("target_xyz_m"),
+                    "gripper_pct": v.get("gripper_pct"),
+                    "reason": reason,
+                }
+            )
+            if ok:
+                if isinstance(v.get("margin_m"), (int, float)):
+                    margins.append(float(v["margin_m"]))
+                caps = {k: v.get(k) for k in ("speed_cap_pct", "torque_cap_pct", "trust_level_name")}
+            else:
+                failures.append(f"step {i + 1} ({step['name']}): {reason}")
+            tgt = v.get("target_xyz_m")
+            if isinstance(tgt, (list, tuple)) and len(tgt) == 3:
+                prev = (float(tgt[0]), float(tgt[1]), float(tgt[2]))
+        return {
+            "approved": not failures,
+            "verdicts": verdicts,
+            "failures": failures,
+            "min_margin_m": round(min(margins), 4) if margins and not failures else None,
+            **caps,
+        }
+
+    def start_bob_sequence(self, item: Any, authorization: Any) -> tuple[int, dict[str, Any]]:
+        """``POST /v1/plan/execute`` for the pending ``bob.sequence``: check the tier and the
+        AUTHORIZE, then run the steps on the gate's own thread. The approval is spent once, at
+        the first step's dispatch. Returns at once; ``GET /v1/activity`` follows each step."""
+        plan = dict(item.plan)
+        plan_hash = str(item.plan_hash)
+        proposer = str(item.proposer_id)
+        kind = bob_sequence.PLAN_KIND_SEQUENCE
+        audit_path = self.root / self.config.audit_path
+
+        def refuse(code: str, reason: str, *, touch_activity: bool = True) -> tuple[int, dict[str, Any]]:
+            words = bob_sequence.words_for(code)
+            if touch_activity:
+                self.activity.refused(plan, plan_hash, proposer, code=code, words=words)
+            try:
+                append_audit_record(
+                    audit_path,
+                    event="bob.sequence",
+                    decision="DENY",
+                    details={"plan_hash": plan_hash[:16], "code": code, "reason": reason[:240], "moved": False},
+                )
+            except Exception:  # noqa: BLE001 - the refusal stands without its row
+                pass
+            return 200, deny_body(code, reason, succeeded=False, plan_kind=kind, plan_hash=plan_hash,
+                                  state="refused", words=words)
+
+        if self.hitl.trust_tier() != int(TrustLevel.L2_SUPERVISED_CHAIN):
+            return refuse(
+                bob_sequence.CODE_NEEDS_L2,
+                f"the robot is at {self.hitl.trust_tier_name()}; a bob.sequence runs under one approval only at "
+                "L2_SUPERVISED_CHAIN (at L1 each move needs its own approval)",
+            )
+        running = self._sequence_run
+        if running is not None and running.running:
+            return refuse(bob_sequence.CODE_RUNNING, "another bob.sequence is running", touch_activity=False)
+        try:
+            approval = self.hitl.check_plan(authorization, plan_kind=kind, plan_bytes=item.plan_bytes)
+        except HitlDenied as exc:
+            return refuse(exc.code, exc.reason)
+        with self._sequence_start_lock:
+            running = self._sequence_run
+            if running is not None and running.running:
+                return refuse(bob_sequence.CODE_RUNNING, "another bob.sequence is running", touch_activity=False)
+            md_sha, env_sha = self.hitl.manifest_hashes()
+            pose_grip = {k: float(v["gripper_pct"]) for k, v in BOB_NAMED_POSES.items() if "gripper_pct" in v}
+            run = bob_sequence.SequenceRun(
+                plan=plan,
+                plan_hash=plan_hash,
+                approval=approval,
+                proposer_id=proposer,
+                started_ms=int(time.time() * 1000),
+                deadline_monotonic=time.monotonic() + bob_sequence.SEQUENCE_DEADLINE_S,
+                gripper_after=bob_sequence.gripper_after_each_step(plan, pose_grip),
+                open_pct=bob_sequence.open_pct_for(plan),
+                md_sha=md_sha,
+                env_sha=env_sha,
+            )
+            self._sequence_run = run
+        self.activity.running(run)
+        n = len(plan["steps"])
+        try:
+            append_audit_record(
+                audit_path,
+                event="bob.sequence",
+                decision="START",
+                details={"plan_hash": plan_hash[:16], "goal": plan.get("goal"), "steps": n,
+                         "principal": approval.principal_id, "authority": approval.message_id},
+            )
+        except Exception:  # noqa: BLE001 - the steps write their own rows
+            pass
+        threading.Thread(target=self._run_bob_sequence, args=(run,), name="bob-sequence", daemon=True).start()
+        return 200, {
+            "decision": "ALLOW",
+            "allowed": True,
+            "accepted": True,
+            "state": "running",
+            "plan_kind": kind,
+            "plan_hash": plan_hash,
+            "goal": plan.get("goal"),
+            "total_steps": n,
+            "executed_on_hardware": False,
+            "reason": "The gate is running the sequence now, one step at a time. GET /v1/activity shows each step.",
+            "is_hardware_estop": False,
+            "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
+        }
+
+    def _sequence_stop_reason(self, run: Any) -> tuple[str, str, bool] | None:
+        """Why the chain must stop before its next step: ``(code, words, fault)`` or None. A
+        fault after a step has moved latches HOLD; a HOLD, a disarm or a demotion does not."""
+        if self.estop_latched:
+            return "SOFTWARE_HOLD_LATCHED", "HOLD latched", False
+        if self.mode != "armed":
+            return "SEQUENCE_DISARMED", "The motors were turned off", False
+        if self.hitl.trust_tier() != int(TrustLevel.L2_SUPERVISED_CHAIN):
+            return "SEQUENCE_DEMOTED", "The robot is no longer at L2", False
+        try:
+            md_sha, env_sha = self.hitl.manifest_hashes()
+        except Exception:  # noqa: BLE001 - an unreadable ROBOT.md is a change
+            md_sha, env_sha = "", ""
+        if (md_sha, env_sha) != (run.md_sha, run.env_sha):
+            return "MANIFEST_CHANGED", "ROBOT.md or the envelope changed", True
+        if time.monotonic() > run.deadline_monotonic:
+            return "SEQUENCE_TIMEOUT", "It did not finish within 120 s of the approval", True
+        return None
+
+    def _sequence_end(self, run: Any, index: int, code: str, words: str, *, fault: bool, detail: str = "") -> None:
+        """Stop the chain at ``index``: refused when nothing moved yet, else stopped (HOLD on a fault)."""
+        audit_path = self.root / self.config.audit_path
+        name = str(run.plan["steps"][index].get("name") or "") if 0 <= index < len(run.plan["steps"]) else ""
+        moved = run.last_executed >= 0
+        hold = None
+        if moved and fault and not self.estop_latched:
+            try:
+                hold = self.engage_hold(f"bob.sequence stopped at step {index + 1} ({name}): {words}")
+            except Exception:  # noqa: BLE001 - the latch flags are set first inside engage_hold
+                self.latch_hold_flags(f"bob.sequence stopped at step {index + 1}")
+        if moved:
+            self.activity.stopped(run, index, code=code, words=words)
+        else:
+            self.activity.refused(run.plan, run.plan_hash, run.proposer_id, code=code, words=words)
+        try:
+            append_audit_record(
+                audit_path,
+                event="bob.sequence",
+                decision="STOPPED" if moved else "DENY",
+                details={
+                    "plan_hash": run.plan_hash[:16],
+                    "step": index,
+                    "step_name": name,
+                    "code": code,
+                    "words": words,
+                    "detail": detail[:240],
+                    "moved": moved,
+                    "hold_latched_by_sequence": hold is not None,
+                    "gripper_released": (hold or {}).get("gripper_released"),
+                },
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _sequence_settle(self, run: Any, prev_joints: dict[str, float], prev_grip: float | None,
+                         body: dict[str, Any]) -> None:
+        """Wait for one step's motion to finish before the next is sent: the largest joint (or
+        gripper) travel at the step's speed, plus a margin, at most ``sequence_settle_max_s``.
+        A HOLD or a disarm ends the wait at once."""
+        cap = float(self.sequence_settle_max_s)
+        if cap <= 0:
+            return
+        speed = max(50.0, float(body.get("speed_steps_s") or 100))
+        travel = 0.0
+        for jn, deg in (body.get("joints_deg") or {}).items():
+            before = prev_joints.get(jn)
+            d_steps = 2048.0 if before is None else abs(float(deg) - float(before)) / 360.0 * 4096.0
+            travel = max(travel, d_steps / speed)
+        grip = body.get("gripper_pct")
+        if grip is not None:
+            g_speed = max(50.0, min(speed, float(GRIPPER_MAX_SPEED_STEPS_S)))
+            if prev_grip is None:
+                g_steps = float(abs(self.servo_bus.open_steps - self.servo_bus.close_steps))
+            else:
+                g_steps = float(abs(self.servo_bus.pct_to_gripper_steps(float(grip))
+                                    - self.servo_bus.pct_to_gripper_steps(float(prev_grip))))
+            travel = max(travel, g_steps / g_speed)
+        wait = max(0.0, min(cap, travel + 0.3 - 0.25, run.deadline_monotonic - time.monotonic()))
+        end = time.monotonic() + wait
+        while True:
+            left = end - time.monotonic()
+            if left <= 0 or self.estop_latched or self.mode != "armed":
+                return
+            time.sleep(min(0.02, left))
+
+    def _run_bob_sequence(self, run: Any) -> None:
+        """The sequence's own thread: each step through ``move_bob``'s live path, checked again
+        right before it is sent; stop at the first that fails, a HOLD, a disarm, a demotion, a
+        changed ROBOT.md or envelope, or the time limit."""
+        plan = run.plan
+        n = len(plan["steps"])
+        index = 0
+        try:
+            for index in range(n):
+                stop = self._sequence_stop_reason(run)
+                if stop is not None:
+                    self._sequence_end(run, index, stop[0], stop[1], fault=stop[2])
+                    return
+                run.current = index
+                self.activity.at_step(run, index)
+                with self._lock:
+                    prev_joints = dict(self._last_commanded_joints_deg)
+                    prev_grip = self._last_commanded_gripper_pct
+                code, body = self.move_bob(
+                    **bob_sequence.step_move_kwargs(plan, index),
+                    live_hardware=True,
+                    _sequence={"run": run, "index": index},
+                )
+                if not (code == 200 and body.get("allowed") is True and body.get("executed_on_hardware") is True):
+                    reason = str(body.get("reason") or body.get("detail") or "refused")
+                    if self.estop_latched:
+                        s_code, words, fault = "SOFTWARE_HOLD_LATCHED", "HOLD latched", False
+                    else:
+                        s_code = str(body.get("code") or bob_sequence.code_of(reason))
+                        words, fault = bob_sequence.words_for(s_code), True
+                    self._sequence_end(run, index, s_code, words, fault=fault, detail=reason)
+                    return
+                run.last_executed = index
+                self._sequence_settle(run, prev_joints, prev_grip, body)
+            run.current = None
+            rec = append_audit_record(
+                self.root / self.config.audit_path,
+                event="bob.sequence",
+                decision="ALLOW",
+                details={
+                    "plan_hash": run.plan_hash[:16],
+                    "goal": plan.get("goal"),
+                    "steps": n,
+                    "principal": run.approval.principal_id,
+                    "authority": run.approval.message_id,
+                    "executed_on_hardware": True,
+                },
+            )
+            # One finished sequence is one clean run (decision 4 of 2026-12-12), never one per step.
+            self.record_gate_run(
+                "execute_receipt",
+                {
+                    "audit_hash": rec["hash"],
+                    "plan_kind": bob_sequence.PLAN_KIND_SEQUENCE,
+                    "plan_hash": run.plan_hash,
+                    "authority": run.approval.message_id,
+                    "steps": n,
+                },
+            )
+            self.activity.done(run)
+        except Exception as exc:  # noqa: BLE001 - never leave a sequence running on an error
+            self._sequence_end(run, index, "SEQUENCE_ERROR", "The gate hit an error", fault=True,
+                               detail=f"{type(exc).__name__}: {exc}")
+        finally:
+            run.running = False
+            run.current = None
+
+    @contextlib.contextmanager
+    def _sequence_dispatch(self, run: Any, index: int, cmd: dict[str, Any]) -> Any:
+        """Allow servo bus writes on this thread for one step of an approved sequence. The first
+        step spends the approval (write-ahead, once); every step writes its own gate-decision
+        ALLOW naming the person and the AUTHORIZE. A HOLD or disarm refuses the write."""
+        hitl = self.hitl
+        if not run.spent:
+            hitl.spend(run.approval)
+            run.spent = True
+        else:
+            step_cmd = {**cmd, "plan_kind": bob_sequence.PLAN_KIND_SEQUENCE, "plan_hash": run.plan_hash,
+                        "sequence_step": index}
+            hitl.record_decision(
+                principal=run.approval.principal_id,
+                authority=run.approval.message_id,
+                cmd=step_cmd,
+                decision=_GD_ALLOW,
+                applied=step_cmd,
+                strict=True,
+            )
+        hitl._refuse_if_stopped("sequence_dispatch")
+        hitl._tls.ticket = f"sequence:{run.approval.thought_id}:{index}"
+        hitl._enter_dispatch()
+        try:
+            yield
+        finally:
+            hitl._tls.ticket = None
+            hitl._leave_dispatch()
+
+    def hold_gripper_release(self) -> Any:
+        """The HOLD path's gripper step (decision 2 of 2026-12-12), run after the latch is set.
+
+        Only while a ``bob.sequence`` runs and its current or last executed step holds a piece:
+        ONE bounded gripper-open write (``open_gripper_bounded``). Returns True or False for that
+        write, or ``"not_needed"``. Never raises."""
+        try:
+            run = self._sequence_run
+            if run is None or not run.running:
+                return "not_needed"
+            if run.release_tried:
+                return run.release_result if run.release_result is not None else "not_needed"
+            if not run.holds_piece() or not run.claim_release():
+                return "not_needed"
+            try:
+                ok = bool(
+                    self.servo_bus.open_gripper_bounded(
+                        target_steps=self.servo_bus.pct_to_gripper_steps(run.open_pct),
+                        lock_timeout_s=self.hold_gripper_lock_timeout_s,
+                    )
+                )
+            except Exception:  # noqa: BLE001 - a HOLD never fails on this step
+                ok = False
+            run.release_result = ok
+            return ok
+        except Exception:  # noqa: BLE001
+            return False
 
     def _trust_promote_rehearsal(
         self,
@@ -6131,8 +6537,14 @@ class RobotGateRuntime:
         port: str | None = None,
         authorization: Any = None,
         preview_only: bool = False,
+        _sequence: dict[str, Any] | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """Safe bounded Bob (SO-ARM101) arm execution with Envelope 0.2, 6/6 servo pre-flight, and L1/L2/L3 caps.
+
+        ``_sequence`` is gate-internal (``bob.sequence``): ``{"preview_from": xyz or None}`` for a
+        dry-run step (the swept path starts at the previous step's target), or ``{"run": run,
+        "index": i}`` for a live step under the sequence's one approval, which the step loop
+        checked and the first step's dispatch spends.
 
         Live hardware needs `authorization`: a signed RCAN AUTHORIZE for the pending `bob.move` plan
         with these exact arguments (`POST /v1/plan/dry-run` with `kind: "bob.move"`).
@@ -6468,6 +6880,8 @@ class RobotGateRuntime:
 
         with self._lock:
             prev_bob_pose = self._last_bob_pose
+        if preview_only and _sequence is not None and "preview_from" in _sequence:
+            prev_bob_pose = _sequence["preview_from"]
         swept_waypoints: list[tuple[float, float, float]] = (
             [prev_bob_pose, resolved_xyz_tuple] if prev_bob_pose is not None else [resolved_xyz_tuple]
         )
@@ -6642,6 +7056,22 @@ class RobotGateRuntime:
                 auto_dem=auto_dem,
             )
 
+        seq_run = _sequence.get("run") if _sequence is not None else None
+        seq_index = int(_sequence.get("index", 0)) if _sequence is not None else 0
+        running_seq = self._sequence_run
+        if seq_run is None and running_seq is not None and running_seq.running:
+            # One approved sequence at a time, and no other live move in the middle of it.
+            return _err_resp(
+                200,
+                reason=f"{bob_sequence.CODE_RUNNING}: a bob.sequence is running; wait for it to finish or press HOLD",
+                hint="Read GET /v1/activity; send this move again when the sequence is done.",
+                resolved_pose=resolved_pose,
+                resolved_joints=resolved_joints,
+                resolved_xyz=resolved_xyz_list,
+                margin_m=margin_m,
+                code=bob_sequence.CODE_RUNNING,
+            )
+
         # Human second factor: a signed RCAN AUTHORIZE bound to exactly this move. The old
         # `confirm_hardware_estop` boolean is ignored; the bound E-stop attestation replaces it.
         try:
@@ -6658,13 +7088,13 @@ class RobotGateRuntime:
             move_bytes = canonical_bytes(move_plan)
             approval = None
             lease_ticket = None
-            if authorization is None or authorization == {}:
+            if seq_run is None and (authorization is None or authorization == {}):
                 # Full auto: inside an active lease a move that is one step of the leased frozen
                 # skill needs no per-move signature. The lease checks the motion, not the label.
                 lease_ticket = self.full_auto.lease_ticket(
                     skill_hash, action="plan.execute", motion=(PLAN_KIND_BOB_MOVE, move_plan["args"])
                 )
-            if lease_ticket is None:
+            if lease_ticket is None and seq_run is None:
                 approval = self.hitl.check_plan(authorization, plan_kind=PLAN_KIND_BOB_MOVE, plan_bytes=move_bytes)
         except (HitlDenied, ValueError) as exc:
             h_code = exc.code if isinstance(exc, HitlDenied) else CODE_PLAN_MISMATCH
@@ -6747,13 +7177,17 @@ class RobotGateRuntime:
             max(60, int(round(caps["max_speed_steps_s"] * (capped_speed_pct / max(1.0, float(speed_cap_pct)))))),
         )
         try:
-            with (
-                self.hitl.dispatch(approval)
-                if approval is not None
-                else self.full_auto.dispatch(
+            if seq_run is not None:
+                dispatch_ctx: Any = self._sequence_dispatch(
+                    seq_run, seq_index, {"plan_kind": PLAN_KIND_BOB_MOVE, "args": move_plan["args"]}
+                )
+            elif approval is not None:
+                dispatch_ctx = self.hitl.dispatch(approval)
+            else:
+                dispatch_ctx = self.full_auto.dispatch(
                     lease_ticket, {"plan_kind": PLAN_KIND_BOB_MOVE, "plan_hash": plan_hash_of(move_bytes)}
                 )
-            ):
+            with dispatch_ctx:
                 hw_res = self.servo_bus.write_arm_goal_positions(
                     joints_deg=resolved_joints,
                     gripper_pct=resolved_gripper_pct,
@@ -6800,7 +7234,15 @@ class RobotGateRuntime:
             if isinstance(hw_res.get("readback_servos"), list) and self.latest_servo_telemetry is not None:
                 self.latest_servo_telemetry["servos"] = hw_res["readback_servos"]
 
-        auth_info = _authority_details(approval, lease_ticket, plan_hash_of(move_bytes))
+        if seq_run is not None:
+            auth_info = {
+                **_authority_details(seq_run.approval, None, seq_run.plan_hash),
+                "plan_kind": bob_sequence.PLAN_KIND_SEQUENCE,
+                "sequence_step": seq_index,
+                "sequence_step_name": str(seq_run.plan["steps"][seq_index].get("name") or ""),
+            }
+        else:
+            auth_info = _authority_details(approval, lease_ticket, plan_hash_of(move_bytes))
         reason = (
             f"LIVE_ARM_EXECUTED: Bob moved to {resolved_pose or resolved_xyz_list} at {trust_name} "
             f"(speed<={capped_speed_pct}% [{hw_res['speed_steps_s']} steps/s], torque<={torque_cap_pct}%, "
@@ -6828,15 +7270,17 @@ class RobotGateRuntime:
                 **auth_info,
             },
         )
-        self.record_gate_run(
-            "execute_receipt",
-            {
-                "audit_hash": rec["hash"],
-                "plan_kind": "bob.move",
-                "plan_hash": auth_info["plan_hash"],
-                "authority": auth_info["authority"],
-            },
-        )
+        if seq_run is None:
+            # A step of a bob.sequence is not a run of its own: the whole sequence is one.
+            self.record_gate_run(
+                "execute_receipt",
+                {
+                    "audit_hash": rec["hash"],
+                    "plan_kind": "bob.move",
+                    "plan_hash": auth_info["plan_hash"],
+                    "authority": auth_info["authority"],
+                },
+            )
         with self._lock:
             self.last_arm_move = {
                 "ts_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -7283,6 +7727,31 @@ class RobotGateRuntime:
                 },
                 include_auto_dem=True,
                 auto_dem=auto_dem,
+            )
+
+        running_seq = self._sequence_run
+        if running_seq is not None and running_seq.running:
+            # No gripper command in the middle of an approved bob.sequence (it may hold a piece).
+            reason = f"{bob_sequence.CODE_RUNNING}: a bob.sequence is running; wait for it to finish or press HOLD"
+            return _grip_resp(
+                200,
+                act_val=act,
+                req_pct=pct,
+                t_steps=target_steps,
+                j_width=jaw_width_mm,
+                trust_rec_override=trust_rec,
+                hw_eligible=True,
+                hand_hal_val=hal_dict,
+                reason=reason,
+                hint="Read GET /v1/activity; send this command again when the sequence is done.",
+                audit_details={
+                    "mode": "blocked",
+                    "action": act,
+                    "position_pct": pct,
+                    "trust_level": trust_name,
+                    "reason": reason,
+                },
+                code=bob_sequence.CODE_RUNNING,
             )
 
         # Case B: human second factor. A signed RCAN AUTHORIZE bound to exactly this command;
@@ -9002,7 +9471,12 @@ def create_app(
     def post_pending_reject(payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
         """A person's signed REJECT of the pending item. Drops it and counts toward the agent throttle."""
         try:
-            return JSONResponse(status_code=200, content=runtime.hitl.reject(payload.get("authorization")))
+            item = runtime.hitl.current_pending()
+            out = runtime.hitl.reject(payload.get("authorization"))
+            if item is not None and item.plan_kind == bob_sequence.PLAN_KIND_SEQUENCE:
+                runtime.activity.card_gone(item.plan_hash, code="HITL_AUTHORIZATION_REJECTED",
+                                           words="It was rejected on the phone")
+            return JSONResponse(status_code=200, content=out)
         except HitlDenied as exc:
             return JSONResponse(status_code=403, content=deny_body(exc.code, exc.reason))
 
@@ -9177,6 +9651,25 @@ def create_app(
             data = None
         reason = data.get("reason") if isinstance(data, dict) else None
         return clean_hold_reason(reason, default) if reason else default
+
+    @app.get("/v1/activity")
+    def get_activity() -> dict[str, Any]:
+        """What Bob is doing: the running ``bob.sequence`` (goal, steps done, current and next,
+        the last result in words), from the gate's own record. Read only and cheap: no servo
+        read, no runtime or approval lock (a HOLD never waits on it), no picture."""
+        view = runtime.activity.view()
+        if view["state"] == "waiting_approval":
+            # The card may have gone another way (a promotion request, an E-stop statement):
+            # read the one pending item without its lock.
+            try:
+                waiting = [i for i in list(runtime.hitl._pending.values()) if i.plan_hash == view["plan_hash"]]
+                now_ms = runtime.hitl.now_ms()
+                if not any(now_ms <= i.expires_at_ms for i in waiting):
+                    runtime.activity.card_gone(view["plan_hash"], code="CARD_GONE", words="The card is no longer waiting")
+                    view = runtime.activity.view()
+            except Exception:  # noqa: BLE001 - a read never fails on this
+                pass
+        return {"schema": "robot-gate.activity/0.1", **view}
 
     @app.post("/v1/hold")
     async def post_hold(request: Request) -> dict[str, Any]:
@@ -10161,7 +10654,91 @@ def create_app(
                 "canonical_plan_bytes": base64.b64encode(plan_bytes).decode("ascii"),
                 "plan_kind": plan_kind,
             }
+        if plan_kind == bob_sequence.PLAN_KIND_SEQUENCE:
+            runtime.activity.waiting(plan, str(item.plan_hash), item.proposer_id, item.expires_at_ms)
+        else:
+            # A newer card replaced a sequence card that was waiting: it was not run.
+            runtime.activity.card_gone(None, code="CARD_REPLACED", words="A newer card replaced it")
         return item.public_view()
+
+    def _dry_run_sequence(request: Request, payload: dict[str, Any], proposer: str) -> JSONResponse:
+        """A ``bob.sequence`` dry run: every step and the path between steps checked; at L2 and
+        all ALLOW, one card for the whole chain (see sequence.py)."""
+        kind = bob_sequence.PLAN_KIND_SEQUENCE
+        if getattr(request.state, "device", None) is not None:
+            return JSONResponse(
+                status_code=422,
+                content=deny_body(
+                    bob_sequence.CODE_DEVICE,
+                    "a bob.sequence is proposed on the robot (for example by the chess bridge), never through "
+                    "the phone link; the phone only approves it",
+                    approved=False,
+                ),
+            )
+        try:
+            plan_doc = bob_sequence.canonical_sequence(payload)
+        except bob_sequence.SequenceInvalid as exc:
+            return JSONResponse(status_code=422, content=deny_body(bob_sequence.CODE_INVALID, str(exc), approved=False))
+        prov_ok, prov_msg = runtime._verify_manifest_and_envelope_provenance()
+        if not prov_ok:
+            runtime.hitl.record_outcome(proposer, denied=True)
+            return JSONResponse(status_code=200, content=deny_body("MANIFEST_PROVENANCE_INVALID", str(prov_msg), approved=False))
+        res = runtime.dry_run_bob_sequence(plan_doc)
+        plan_bytes = canonical_bytes(plan_doc)
+        p_hash = plan_hash_of(plan_bytes)
+        tier = runtime.hitl.trust_tier_name()
+        body: dict[str, Any] = {
+            "approved": bool(res["approved"]),
+            "decision": "ALLOW" if res["approved"] else "DENY",
+            "plan_kind": kind,
+            "plan_hash": p_hash,
+            "goal": plan_doc["goal"],
+            "total_steps": len(plan_doc["steps"]),
+            "verdicts": res["verdicts"],
+            "min_margin_m": res["min_margin_m"],
+            "speed_cap_pct": res.get("speed_cap_pct"),
+            "torque_cap_pct": res.get("torque_cap_pct"),
+            "trust_tier": tier,
+            "failures": res["failures"],
+        }
+        if not res["approved"]:
+            runtime.hitl.record_outcome(proposer, denied=True)
+            return JSONResponse(status_code=200, content=body)
+        if tier != TrustLevel.L2_SUPERVISED_CHAIN.name:
+            # Not a preflight DENY of the plan: it does not count toward the proposer pause.
+            reason = (
+                f"the robot is at {tier}; a bob.sequence runs under one approval only at L2_SUPERVISED_CHAIN "
+                "(at L1 each move needs its own approval)"
+            )
+            body.update(
+                approved=False,
+                decision="DENY",
+                code=bob_sequence.CODE_NEEDS_L2,
+                reason=f"{bob_sequence.CODE_NEEDS_L2}: {reason}",
+                failures=[f"{bob_sequence.CODE_NEEDS_L2}: {reason}"],
+                pending_auth=None,
+            )
+            return JSONResponse(status_code=200, content=body)
+        runtime.hitl.record_outcome(proposer, denied=False)
+        body.update(
+            _hold_for_approval(
+                request,
+                payload,
+                plan_kind=kind,
+                plan=plan_doc,
+                plan_bytes=plan_bytes,
+                display={
+                    "verdict": "ALLOW",
+                    "goal": plan_doc["goal"],
+                    "steps": len(plan_doc["steps"]),
+                    "margin_m": res["min_margin_m"],
+                    "trust_tier": tier,
+                    "speed_cap_pct": res.get("speed_cap_pct"),
+                    "torque_cap_pct": res.get("torque_cap_pct"),
+                },
+            )
+        )
+        return JSONResponse(status_code=200, content=body)
 
     @app.post("/v1/plan/dry-run")
     def post_plan_dry_run(request: Request, payload: dict[str, Any] = Body(...)) -> JSONResponse:
@@ -10177,6 +10754,8 @@ def create_app(
         except HitlDenied as exc:
             return JSONResponse(status_code=429, content=deny_body(exc.code, exc.reason, approved=False))
         kind = str(payload.get("kind") or PLAN_KIND_INTENT)
+        if kind == bob_sequence.PLAN_KIND_SEQUENCE:
+            return _dry_run_sequence(request, payload, proposer)
         if kind in (PLAN_KIND_BOB_MOVE, PLAN_KIND_GRIPPER):
             args = dict(payload.get("args")) if isinstance(payload.get("args"), dict) else {}
             if "xyz_m" not in args and "target_xyz_m" in args:
@@ -10354,6 +10933,9 @@ def create_app(
                     **gripper_kwargs(item.plan), live_hardware=True, authorization=authorization
                 )
                 return JSONResponse(status_code=code, content={**body, "plan_hash": item.plan_hash})
+            if item.plan_kind == bob_sequence.PLAN_KIND_SEQUENCE:
+                code, body = runtime.start_bob_sequence(item, authorization)
+                return JSONResponse(status_code=code, content=body)
             payload = dict(item.plan)
         try:
             plan = IntentPlan.from_dict(payload)
