@@ -2729,6 +2729,54 @@ class TestCeilingAlwaysAdmitsAStop(LinkCase):
             self.assertNotIn("conn-limit", self.log.getvalue())
 
 
+class TestStopLatchFlag(LinkCase):
+    """RT3-04 and H3: a 2xx is a hold only with a true latch flag; the hold's own facts pass through."""
+
+    def test_success_without_a_true_latch_flag_is_502(self):
+        _dev, bearer = self.pair()
+        for doc in ({}, {"ok": True}, {"hold_latched": False}, {"hold_latched": "true"}, {"hold_latched": 1},
+                    [], "latched"):
+            for status in (200, 202):
+                for b in (None, bearer):
+                    with self.subTest(doc=doc, status=status, paired=b is not None):
+                        self.gate.answers["/v1/hold"] = (status, doc)
+                        r = self.req("POST", "/v1/hold", body=b"{}", bearer=b)
+                        self.assertEqual(r.status, 502)
+                        self.assertEqual(r.json()["code"], "LINK_HOLD_NOT_CONFIRMED")
+                        self.assertIs(r.json()["hold_latched"], False)
+
+    def test_estop_latched_alone_counts(self):
+        self.gate.answers["/v1/estop"] = (200, {"estop_latched": True})
+        r = self.req("POST", "/v1/estop", body=b"{}")
+        self.assertEqual(r.status, 200)
+        self.assertEqual(r.json(), {"estop_latched": True})
+
+    def test_gate_refusals_pass_through_with_their_own_flags(self):
+        self.gate.answers["/v1/hold"] = (500, {"hold_latched": False, "detail": "x"})
+        r = self.req("POST", "/v1/hold", body=b"{}")
+        self.assertEqual(r.status, 500)
+        self.assertEqual(r.json(), {"hold_latched": False})
+
+    def test_hold_complete_and_watchdog_notified_pass_through(self):
+        full = {"hold_latched": True, "estop_latched": True, "rate_limited": False, "hold_complete": True,
+                "watchdog_notified": False, "already_latched": False, "audit_hash": "b" * 64,
+                "is_hardware_estop": False, "reason": "x", "mode": "SIMULATION", "watchdog": {"url": "u"},
+                "auto_demote": {}, "new_member": 1}
+        self.gate.answers["/v1/hold"] = (200, full)
+        r = self.req("POST", "/v1/hold", body=b"{}")
+        self.assertEqual(r.json(), {"hold_latched": True, "estop_latched": True, "rate_limited": False,
+                                    "hold_complete": True, "watchdog_notified": False})
+        _dev, bearer = self.pair()
+        r = self.req("POST", "/v1/hold", body=b"{}", bearer=bearer)
+        self.assertEqual(set(r.json()), {"hold_latched", "estop_latched", "rate_limited", "hold_complete",
+                                         "watchdog_notified", "already_latched", "audit_hash", "is_hardware_estop"})
+        # Without them (the 0.8.0 gate) nothing is made up.
+        del self.gate.answers["/v1/hold"]
+        r = self.req("POST", "/v1/hold", body=b"{}")
+        self.assertNotIn("hold_complete", r.json())
+        self.assertNotIn("watchdog_notified", r.json())
+
+
 class TestNoRealPorts(unittest.TestCase):
     """RT3-20: no test can reach the real gate (8785) or phone link (8795). The real socket calls
     are replaced by a recorder here, so even a broken guard sends nothing."""

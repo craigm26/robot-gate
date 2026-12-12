@@ -206,8 +206,10 @@ MAX_PROPOSER = 128
 #: Connection are set by the link itself).
 FORWARDED_HEADERS = ("authorization", "content-type", "accept", "user-agent")
 
-#: What a stop's reply may carry back. Unpaired callers learn only whether the cell is latched.
-STOP_REPLY_KEYS = ("decision", "allowed", "hold_latched", "estop_latched", "rate_limited")
+#: What a stop's reply may carry back. Unpaired callers learn only whether the cell is latched,
+#: whether the hold finished and whether the watchdog was told.
+STOP_REPLY_KEYS = ("decision", "allowed", "hold_latched", "estop_latched", "rate_limited", "hold_complete",
+                   "watchdog_notified")
 STOP_REPLY_KEYS_PAIRED = STOP_REPLY_KEYS + ("code", "already_latched", "audit_hash", "is_hardware_estop")
 
 _REQUEST_LINE = re.compile(rb"([A-Z]{1,16}) ([\x21-\x7e]{1,2048}) HTTP/1\.[01]")
@@ -1912,6 +1914,14 @@ class PhoneLink:
             doc = None
         keys = STOP_REPLY_KEYS_PAIRED if device is not None else STOP_REPLY_KEYS
         out = {k: doc[k] for k in keys if k in doc} if isinstance(doc, dict) else {}
+        latched = isinstance(doc, dict) and (doc.get("hold_latched") is True or doc.get("estop_latched") is True)
+        if 200 <= status < 300 and not latched:
+            # A success without a true latch flag is not a hold: never pass it on as one.
+            self._send(conn, 502, deny("LINK_HOLD_NOT_CONFIRMED", "the gate did not confirm the hold; "
+                                       "use the red E-stop", hold_latched=False))
+            self._log(ip, port, req.method, req.target, 502, t0, logged + f" not-latched upstream={status}",
+                      stop=True)
+            return
         self._send(conn, status, out)
         self._log(ip, port, req.method, req.target, status, t0, logged, stop=True)
 

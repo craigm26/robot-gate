@@ -49,6 +49,9 @@ class MockGate:
         self.ready_doc: dict | None = None  # served on GET /v1/ready when ready_status is 200
         self.issue_provisional = False  # pair/complete marks the new device provisional, as 0.9.0 does
         self.qr: dict | None = None
+        #: path -> (status, body): answer that path with this instead (an impostor's or a failing
+        #: gate's answer, or a gate that adds members).
+        self.answers: dict[str, tuple[int, Any]] = {}
         # A model of robot-gate's runtime lock: routes in lock_s hold it that long; the stops take it too.
         self.lock_s: dict[str, float] = {}
         self.runtime_lock = threading.Lock()
@@ -100,6 +103,8 @@ class MockGate:
             def do_GET(self):
                 self._record(b"")
                 work(self.path)
+                if self.path in gate.answers:
+                    return self._reply(*gate.answers[self.path])
                 if self.path == "/v1/pair/devices":
                     with gate.lock:
                         devs = [{"device_id": k, **v} for k, v in gate.devices.items()]
@@ -125,6 +130,8 @@ class MockGate:
                 self._record(body)
                 p = self.path
                 work(p)
+                if p in gate.answers:
+                    return self._reply(*gate.answers[p])
                 if p in ("/v1/hold", "/v1/estop"):
                     with gate.runtime_lock:  # engage_hold / latch_estop take the runtime lock
                         pass
