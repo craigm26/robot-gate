@@ -361,8 +361,28 @@ nothing.
   the console routes still need the clear token, which the phone link never forwards.
 - A secret folder that is a symbolic link is reported when the gate starts, but `phone on`,
   `phone pair` and `go-live` do not refuse it yet.
-- A rollback to 0.8.0 reads a phone that was paired but not confirmed as a full device. Do
-  not roll back while a pairing is open, and after a rollback revoke every device that was
-  never confirmed.
+- After a rollback to 0.8.0, pair every phone again: 0.8.0 does not tell a phone that was
+  paired but not confirmed from a full one, and it does not read the HOLD file. Stop a pairing
+  in progress before a rollback.
 - The 0.8.0 console pairing, without a match code, cannot complete behind the phone link.
 - A local caller can choose the proposer name a card shows.
+- The first HOLD writes its file on the gate's event loop, so on slow storage its reply and
+  other requests wait for that write. The latch never waits.
+- While an enrollment is being written, the rest of a HOLD and its reply wait for it: about
+  40 ms, longer on slow storage, and without limit if another process of the same user holds
+  the device file's lock. The latch never waits, and servo writes are refused at once.
+- A lower trust tier written to the trust file on disk takes effect at the gate's next action.
+  Until then `/v1/ready` can show L0 and armed together. No move runs at the old tier.
+- An arm-only card approved at L0 arms the cell at L0. Moves stay simulated, and a live check
+  is refused while it is armed.
+- `serve --tls` on a port that is taken can leave a new TLS certificate behind while it says
+  that nothing was changed.
+- A HOLD step that fails on file permissions can show that file's full path in the HOLD reply
+  and in `/v1/status` on loopback.
+- The trust file is written through one fixed temporary name with no lock, so two writes at the
+  same moment in one gate can lose one of them.
+- The match code proves which device the person is looking at, not that the device holds the
+  private key. A device that presents a pinned key's public half, and whose code the person
+  types, reads as that approver's phone and replaces it. It cannot sign. Proof of possession at
+  pairing comes in a later release.
+- A ROBOT.md that is a symbolic link is replaced by a regular file when it is signed again.
