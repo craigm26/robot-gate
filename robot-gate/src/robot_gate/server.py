@@ -2194,6 +2194,11 @@ class RobotGateRuntime:
             self._last_commit_refusal = CODE_CHECK_NOT_NOW
             return False
         self.mode = "armed"
+        if self._mode == "armed" and fcntl is not None and self._armed_lock_fd is None:
+            # Armed without this gate holding the check lock: never left so.
+            self.mode = "sim"
+            self._last_commit_refusal = CODE_CHECK_NOT_NOW
+            return False
         if self._mode == "armed" and not self.estop_latched:
             return True
         self.mode = "sim"  # a HOLD latched during the write: it wins (and the lock is let go)
@@ -3852,8 +3857,9 @@ class RobotGateRuntime:
             why = self.busy_reason()
             if why is not None:
                 return not_now(f"the robot cannot run a check now: {why}")
-            if self._mode != "armed":
-                self._drop_armed_check_lock()  # never held while disarmed
+            # The check lock taken for arming is let go only by a disarm (every path that leaves
+            # armed drops it), never here: an arm that commits at this moment keeps its lock,
+            # and this check is then refused below (CheckBusy).
             provider = self.live_telemetry_provider() if live else None
             try:
                 receipt = run_gate_check(
