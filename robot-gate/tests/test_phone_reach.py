@@ -178,6 +178,221 @@ def test_n2_a_listen_json_gate_url_that_is_not_loopback_is_not_used(env, tmp_pat
         assert got == (want if want is not None else 8123), url
 
 
+# --- P1: phone off judges every gate the link can forward to (FIXLIST-gate-4 P1, LV3-1) ------------
+
+_DISABLE = ["systemctl", "--user", "disable", "--now", phone_cli.UNIT_NAME]
+
+
+def _stale_listen(folder: Path, port: int, *, state_dir: bool = False) -> Path:
+    """A listen.json left from an earlier link, naming 127.0.0.1:``port``. ``folder`` is a cell
+    (its phone folder gets the file) or, with ``state_dir``, a link state folder itself."""
+    if state_dir:
+        pdir = folder
+        pdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    else:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "gate.yaml").write_text("robot_id: other\n")
+        pdir = pl.phone_dir(folder)
+        pdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (pdir / pl.LISTEN_NAME).write_text(json.dumps({"schema": pl.LISTEN_SCHEMA,
+                                                   "gate_url": f"http://127.0.0.1:{port}"}))
+    return pdir
+
+
+class _NotAGate:
+    """Something on 127.0.0.1 that is not a gate: every GET gets a 404."""
+
+    def __init__(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class _H(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *a: Any) -> None:
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture()
+def default_port(monkeypatch: pytest.MonkeyPatch):
+    """The default gate port moved to a free test port (tests never touch 8785). Yields a setter."""
+    def set_to(port: int) -> int:
+        monkeypatch.setattr(phone_cli, "DEFAULT_GATE_PORT", port)
+        return port
+
+    set_to(_free_port())
+    return set_to
+
+
+def test_p1_off_with_dir_of_another_cell_whose_listen_json_is_stale(env, tmp_path: Path) -> None:
+    """LV3-1: the link serves this cell and forwards to the armed gate. phone off --dir names
+    another cell whose listen.json names a port where nothing listens. It refuses."""
+    assert cli_run(phone_cli.cmd_on, cli_args(env), wait_s=2.0)[0] == 0
+    assert env.fake.link is not None
+    env.gate.mode = "armed"
+    other = tmp_path / "old-cell"
+    _stale_listen(other, _free_port())
+    env.fake.calls.clear()
+    rc, out = cli_run(phone_cli.cmd_off, cli_args(env, dir=str(other)))
+    assert rc == 1, out
+    assert out.splitlines()[0] == phone_cli.ARMED_SENTENCE
+    assert _DISABLE not in env.fake.calls, env.fake.calls
+    assert env.fake.link is not None
+
+
+def test_p1_plain_off_and_off_with_the_links_own_cell_refuse_while_armed(env) -> None:
+    """The second look's variants: as before, plain phone off and phone off --dir <the link's own
+    cell> refuse while the gate is armed."""
+    assert cli_run(phone_cli.cmd_on, cli_args(env), wait_s=2.0)[0] == 0
+    env.gate.mode = "armed"
+    env.fake.calls.clear()
+    for d in (None, str(env.cell)):
+        rc, out = cli_run(phone_cli.cmd_off, cli_args(env, dir=d))
+        assert rc == 1 and out.splitlines() == [phone_cli.ARMED_SENTENCE,
+                                                "Next: robot-gate phone off (once the robot is disarmed)"], out
+    assert _DISABLE not in env.fake.calls
+    env.gate.mode = "sim"
+    rc, out = cli_run(phone_cli.cmd_off, cli_args(env))
+    assert rc == 0 and _DISABLE in env.fake.calls, out
+    assert not (pl.phone_dir(env.cell) / pl.LISTEN_NAME).exists()
+
+
+def test_p1_off_with_state_dir_of_an_old_state_folder(env, tmp_path: Path, default_port) -> None:
+    """The second look's variant: the same cell, --state-dir an old state folder whose listen.json
+    names a free port. No --gate-port given: the unit's gate is armed, so it refuses and names it."""
+    assert cli_run(phone_cli.cmd_on, cli_args(env), wait_s=2.0)[0] == 0
+    env.gate.mode = "armed"
+    sd = _stale_listen(tmp_path / "oldstate", _free_port(), state_dir=True)
+    env.fake.calls.clear()
+    for gate_port in (None, phone_cli.DEFAULT_GATE_PORT):  # not given, or the parser's default
+        rc, out = cli_run(phone_cli.cmd_off, cli_args(env, dir=str(env.cell), state_dir=str(sd),
+                                                      gate_port=gate_port))
+        assert rc == 1, out
+        assert out.splitlines()[:2] == [phone_cli.ARMED_SENTENCE,
+                                        f"  The phone link forwards to the gate on {env.gate.url}."], out
+    assert _DISABLE not in env.fake.calls, env.fake.calls
+    assert (sd / pl.LISTEN_NAME).is_file()  # nothing was cleared
+
+
+def test_p1_a_disarmed_gate_in_the_named_folder_does_not_hide_the_armed_one(env, tmp_path: Path,
+                                                                            default_port) -> None:
+    """The named folder's listen.json names a second gate that is disarmed; the gate the unit
+    forwards to is armed. phone off refuses and names the armed gate."""
+    from phone_link_support import MockGate
+
+    assert cli_run(phone_cli.cmd_on, cli_args(env), wait_s=2.0)[0] == 0
+    env.gate.mode = "armed"
+    other = tmp_path / "cell-b"
+    other.mkdir()
+    gate_b = MockGate(other, workspace=str(other))
+    try:
+        gate_b.mode = "sim"
+        _stale_listen(other, gate_b.port)
+        env.fake.calls.clear()
+        rc, out = cli_run(phone_cli.cmd_off, cli_args(env, dir=str(other), gate_port=None))
+        assert rc == 1, out
+        assert out.splitlines()[:2] == [phone_cli.ARMED_SENTENCE,
+                                        f"  The phone link forwards to the gate on {env.gate.url}."], out
+        assert _DISABLE not in env.fake.calls
+        # Only GETs reached either gate: no HOLD, no demote.
+        for g in (env.gate, gate_b):
+            assert all(r.get("method", "GET") == "GET" for r in g.requests), g.requests
+    finally:
+        gate_b.close()
+
+
+def test_p1_the_named_folders_armed_gate_refuses_too(env, tmp_path: Path, default_port) -> None:
+    """The unit's gate is disarmed, the gate named by --dir's listen.json is armed: refused."""
+    from phone_link_support import MockGate
+
+    assert cli_run(phone_cli.cmd_on, cli_args(env), wait_s=2.0)[0] == 0
+    env.gate.mode = "sim"
+    other = tmp_path / "cell-b"
+    other.mkdir()
+    gate_b = MockGate(other, workspace=str(other))
+    try:
+        gate_b.mode = "armed"
+        _stale_listen(other, gate_b.port)
+        env.fake.calls.clear()
+        rc, out = cli_run(phone_cli.cmd_off, cli_args(env, dir=str(other), gate_port=None))
+        assert rc == 1 and out.splitlines()[0] == phone_cli.ARMED_SENTENCE, out
+        assert f"  The phone link forwards to the gate on {gate_b.url}." in out.splitlines()
+        assert _DISABLE not in env.fake.calls
+    finally:
+        gate_b.close()
+
+
+def test_p1_no_gate_anywhere_goes_ahead(env, tmp_path: Path, default_port) -> None:
+    """A dead cell still turns off: nothing listens on any candidate port."""
+    assert cli_run(phone_cli.cmd_on, cli_args(env), wait_s=2.0)[0] == 0
+    other = tmp_path / "old-cell"
+    _stale_listen(other, _free_port())
+    env.fake.stop_link()
+    env.gate.close()
+    env.fake.calls.clear()
+    rc, out = cli_run(phone_cli.cmd_off, cli_args(env, dir=str(other), gate_port=_free_port()))
+    assert rc == 0, out
+    assert _DISABLE in env.fake.calls
+    assert not (pl.phone_dir(other) / pl.LISTEN_NAME).exists()  # the named folder is what is cleared
+
+
+def test_p1_the_default_port_is_a_candidate_only_when_nothing_else_names_one(env, default_port) -> None:
+    """The unit forwards to a disarmed gate on another port; something that is not a gate holds
+    the default port. With no --gate-port given, phone off goes ahead (the default port is not a
+    candidate). A port the person typed is always one: a non-gate there keeps the link on."""
+    not_gate = _NotAGate()
+    typed = _NotAGate()
+    try:
+        assert cli_run(phone_cli.cmd_on, cli_args(env), wait_s=2.0)[0] == 0
+        default_port(not_gate.port)
+        env.gate.mode = "sim"
+        env.fake.calls.clear()
+        rc, out = cli_run(phone_cli.cmd_off, cli_args(env, gate_port=typed.port))
+        assert rc == 1, out
+        # The port the person asked about made it refuse, so no other gate is named.
+        assert out.splitlines() == [phone_cli.OFF_UNKNOWN_SENTENCE,
+                                    "Next: robot-gate phone status, then robot-gate phone off again"], out
+        assert _DISABLE not in env.fake.calls
+        rc, out = cli_run(phone_cli.cmd_off, cli_args(env, gate_port=phone_cli.DEFAULT_GATE_PORT))
+        assert rc == 0, out
+        assert _DISABLE in env.fake.calls
+    finally:
+        not_gate.close()
+        typed.close()
+
+
+def test_p1_with_no_unit_and_no_folder_the_default_port_is_judged(env, default_port) -> None:
+    """Nothing names a port (no unit, no listen.json): the default port is the one judged."""
+    default_port(env.gate.port)
+    env.gate.mode = "armed"
+    assert phone_cli.link_gate_ports_for_off(None, None) == [env.gate.port]
+    rc, out = cli_run(phone_cli.cmd_off, cli_args(env, gate_port=None))
+    assert rc == 1 and out.splitlines() == [phone_cli.ARMED_SENTENCE,
+                                            "Next: robot-gate phone off (once the robot is disarmed)"], out
+    assert _DISABLE not in env.fake.calls
+
+
+def test_p1_candidates_are_listed_once_in_order(env, tmp_path: Path, default_port) -> None:
+    assert cli_run(phone_cli.cmd_on, cli_args(env), wait_s=2.0)[0] == 0
+    other = _stale_listen(tmp_path / "old", 4567, state_dir=True)
+    g = env.gate.port
+    assert phone_cli.link_gate_ports_for_off(other, None) == [g, 4567]
+    assert phone_cli.link_gate_ports_for_off(other, phone_cli.DEFAULT_GATE_PORT) == [g, 4567]
+    assert phone_cli.link_gate_ports_for_off(other, 4568) == [g, 4567, 4568]
+    assert phone_cli.link_gate_ports_for_off(pl.phone_dir(env.cell), g) == [g]
+
+
 # --- N3: a link that forwards elsewhere is its own state ------------------------------------------
 
 
