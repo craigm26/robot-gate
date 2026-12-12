@@ -4148,6 +4148,18 @@ class RobotGateRuntime:
             return "a card is already waiting on the phone"
         return None
 
+    def _disarm_for_fault(self, code: str) -> None:
+        """Disarm because of a fault (a tripped or silent watchdog, a live check no longer valid),
+        from any request. A ``bob.sequence`` running now reads it as its fault (HOLD after motion,
+        the one gripper open while a piece is held), not as a person's disarm. Plain reads."""
+        try:
+            run = self._sequence_run
+            if run is not None and run.running and self._mode == "armed" and run.disarm_fault is None:
+                run.disarm_fault = (code, bob_sequence.words_for(code), True)
+        except Exception:  # noqa: BLE001 - the disarm below always happens
+            pass
+        self.mode = "sim"
+
     def disarm(self) -> None:
         with self._lock:
             self.mode = "sim"
@@ -4487,7 +4499,7 @@ class RobotGateRuntime:
             wd_blocked, wd_reason, _ = self._watchdog_blocks_motion()
             if wd_blocked:
                 if self.mode == "armed":
-                    self.mode = "sim"
+                    self._disarm_for_fault(bob_sequence.code_of(wd_reason))
                 reason = f"watchdog stop-lane active ({wd_reason})"
                 rec = append_audit_record(
                     audit_path,
@@ -4501,7 +4513,7 @@ class RobotGateRuntime:
             if self.mode == "armed":
                 ok, latch_msg, _ = self.validate_latch()
                 if not ok:
-                    self.mode = "sim"
+                    self._disarm_for_fault("HARD_RECEIPT_LATCH_INVALID")
                     reason = f"auto-disarmed: {latch_msg}"
                     rec = append_audit_record(
                         audit_path,
@@ -4938,6 +4950,10 @@ class RobotGateRuntime:
         if self.estop_latched:
             return "SOFTWARE_HOLD_LATCHED", "HOLD latched", False
         if self.mode != "armed":
+            # Disarmed by a fault (any request's watchdog or live-check refusal): a fault.
+            disarm_fault = getattr(run, "disarm_fault", None)
+            if disarm_fault is not None:
+                return disarm_fault
             return "SEQUENCE_DISARMED", "The motors were turned off", False
         if self.hitl.trust_tier() != int(TrustLevel.L2_SUPERVISED_CHAIN):
             return "SEQUENCE_DEMOTED", "The robot is no longer at L2", False
@@ -5089,14 +5105,16 @@ class RobotGateRuntime:
                 )
                 if not (code == 200 and body.get("allowed") is True and body.get("executed_on_hardware") is True):
                     reason = str(body.get("reason") or body.get("detail") or "refused")
-                    stop = self._sequence_stop_reason(run)
+                    own = str(body.get("code") or bob_sequence.code_of(reason))
+                    # The step's own code wins. Only a stop code (HOLD, disarm, demotion, the bus
+                    # guard, a re-check before the write) hands over to the stop reason, with its
+                    # code and fault rule. move_bob's own faults (a watchdog, a live check no
+                    # longer valid, ...) disarm too, but they are faults: HOLD after motion.
+                    stop = self._sequence_stop_reason(run) if bob_sequence.step_code_is_stop(own, reason) else None
                     if stop is not None:
-                        # A stop (HOLD, disarm, demotion, ROBOT.md, E-stop statement, time) is
-                        # why the step went out unwritten: its own code and fault rule apply.
                         s_code, words, fault = stop
                     else:
-                        s_code = str(body.get("code") or bob_sequence.code_of(reason))
-                        words, fault = bob_sequence.words_for(s_code), True
+                        s_code, words, fault = own, bob_sequence.words_for(own), True
                     self._sequence_end(run, index, s_code, words, fault=fault, detail=reason)
                     return
                 run.last_executed = index
@@ -6269,7 +6287,7 @@ class RobotGateRuntime:
         if pre_latch_ok:
             return True, None, None
         with self._lock:
-            self.mode = "sim"
+            self._disarm_for_fault("HARD_RECEIPT_LATCH_INVALID")
         auto_dem = self._autodemote_if_l3(active_rid, reason=f"{event_tag}:{pre_latch_msg}")
         return False, f"HARD_RECEIPT_LATCH_INVALID (auto-disarmed): {pre_latch_msg}", auto_dem
 
@@ -7057,7 +7075,7 @@ class RobotGateRuntime:
         if wd_blocked:
             with self._lock:
                 if self.mode == "armed":
-                    self.mode = "sim"
+                    self._disarm_for_fault(bob_sequence.code_of(wd_reason))
             auto_dem = self._autodemote_if_l3(emb.name, reason=f"watchdog_tripped_blocked_move:{wd_reason}")
             return _err_resp(
                 200,
@@ -7306,7 +7324,7 @@ class RobotGateRuntime:
         latch_ok, latch_msg, _ = self.validate_latch()
         if not latch_ok:
             with self._lock:
-                self.mode = "sim"
+                self._disarm_for_fault("HARD_RECEIPT_LATCH_INVALID")
             auto_dem = self._autodemote_if_l3(emb.name, reason=f"hard_latch_invalid_live_move:{latch_msg}")
             return _err_resp(
                 200,
@@ -7793,7 +7811,7 @@ class RobotGateRuntime:
         if wd_blocked:
             with self._lock:
                 if self.mode == "armed":
-                    self.mode = "sim"
+                    self._disarm_for_fault(bob_sequence.code_of(wd_reason))
             reason = (
                 f"{wd_reason}: gripper motion blocked while graft-watchdog is TRIPPED/unavailable; "
                 f"maintain_grasp active."
@@ -7965,7 +7983,7 @@ class RobotGateRuntime:
         latch_ok, latch_msg, _ = self.validate_latch()
         if not latch_ok:
             with self._lock:
-                self.mode = "sim"
+                self._disarm_for_fault("HARD_RECEIPT_LATCH_INVALID")
             auto_dem = self._autodemote_if_l3(emb.name, reason=f"hard_latch_invalid_live_gripper:{latch_msg}")
             reason = f"HARD_RECEIPT_LATCH_INVALID (auto-disarmed): {latch_msg}"
             cur_trust = self.trust_ladder.get(emb.name)
