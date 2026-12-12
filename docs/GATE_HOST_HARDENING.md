@@ -397,3 +397,7 @@ nothing.
   types, reads as that approver's phone and replaces it. It cannot sign. Proof of possession at
   pairing comes in a later release.
 - A ROBOT.md that is a symbolic link is replaced by a regular file when it is signed again.
+- Two gates run by the same user share one clear token file, in that user's runtime folder. It
+  holds the token of the gate that started last, and the other gate's token is then in no file.
+  Run one gate per user, or give each gate its own `GRAFT_CLEAR_TOKEN` and type it with
+  `--ask-token`.

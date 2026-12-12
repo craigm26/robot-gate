@@ -1228,7 +1228,7 @@ class TestStopBodyAndReply(LinkCase):
         cases = [b"\r\nPOST /v1/hold HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
                  b"\r\n\r\nPOST /v1/estop HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
                  b"POST https://robot.local:8795/v1/hold HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
-                 b"POST http://192.168.68.94/v1/estop HTTP/1.1\r\n\r\n"]
+                 b"POST http://192.168.1.20/v1/estop HTTP/1.1\r\n\r\n"]
         for data in cases:
             with self.subTest(data=data[:50]):
                 self.assertEqual(self.raw(data).status, 200)

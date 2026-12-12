@@ -162,7 +162,7 @@ def test_match_code_typing_rules() -> None:
     "url,expected",
     [
         ("https://robot.local:8795", "ROBOT.LOCAL:8795"),
-        ("https://192.168.68.94:8795", "192.168.68.94:8795"),
+        ("https://192.168.1.20:8795", "192.168.1.20:8795"),
         ("https://bob-arm.local:1", "BOB-ARM.LOCAL:1"),
         ("https://robot.local", "ROBOT.LOCAL:443"),
         ("http://robot.local:8795", None),  # not https
