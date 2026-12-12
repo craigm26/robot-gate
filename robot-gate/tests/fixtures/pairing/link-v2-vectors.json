@@ -1,0 +1,18 @@
+{
+  "_source": "SPEC-PAIRING v2 (2026-12-11) section 3.1 test vector. Not real keys. HearAura's kit carries the same values.",
+  "secret_hex": "101112131415161718191a1b1c1d1e1f",
+  "SECRET": "CAIREEYUCULBOGAZDINRYHI6D4",
+  "one_time_code": "Z3UNQZTDGHDGQKB4",
+  "one_time_code_sha256": "5f30c44fc3032c32b25cd09407fd93b2f2d99b87b88ef2695a7a5da017434e45",
+  "match_key_hex": "a8aae3464abc1998e6f8af6b62040e69b46f2723975b5f1eef5a089d7a99e287",
+  "ruri": "rcan://local.rcan/graft/robot-gate/0123456789abcdef",
+  "cell_ed25519_pub_base64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+  "cell_ml_dsa_pub_sha256": "d41fd6c381694e115b26d4a5d512a4444420fad1b4d059600c511671232dfbe5",
+  "cell_pin_sha256": "c2581d9a20315f07971e22ac1c8280dfa208ff5df3d6be7cfcaa670c89046062",
+  "CELL": "YJMB3GRAGFPQPFY6EKWBZAUA34",
+  "certificate_der_ascii": "phone-link-certificate-der",
+  "tls_sha256": "918ffa94ca7b8e0c86ba2df5749bbecc78033129f9c8b3384d1885e94cccb5c2",
+  "TLS": "SGH7VFGKPOHAZBV2FX2XJG56ZQ",
+  "host_port": "ROBOT.LOCAL:8795",
+  "link": "hearaura://robot/pair/2/ROBOT.LOCAL:8795/CAIREEYUCULBOGAZDINRYHI6D4/SGH7VFGKPOHAZBV2FX2XJG56ZQ/YJMB3GRAGFPQPFY6EKWBZAUA34"
+}

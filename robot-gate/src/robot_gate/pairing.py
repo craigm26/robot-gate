@@ -22,6 +22,16 @@ the raw SHA-256 of the ML-DSA-65 public key. When the ``robot_md`` package is
 installed its parser and manifest writer are used (comments kept); otherwise the
 same checks run here and the manifest is rewritten with PyYAML.
 
+Pairing 0.2 (robot-gate 0.9.0, SPEC-PAIRING sections 3.1 to 3.3): every session
+makes a 16-byte secret. The QR carries it (``hearaura://robot/pair/2/...``) and
+it never crosses the network. From it both sides derive the one-time code the
+phone sends and a match key that neither side sends. A phone that says it can
+(``client.match_code: 1``) gets a provisional bearer and a random nonce; it
+shows a 6-digit match code computed from the match key, the nonce and its own
+key's fingerprint, and a person types that code at the robot. Only then is the
+key pinned and the bearer made full. Three wrong codes lock the enrollment and
+the gate revokes the device.
+
 Software with no safety rating (0 PL/SIL); never a replacement for the hardwired
 ISO 13850 emergency stop.
 """
@@ -38,6 +48,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 ENROLLMENT_SCHEMA = "rcan-hitl-approver-enrollment/0.1"
 PAIRING_QR_SCHEMA = "robot-gate.pairing/0.1"
@@ -45,6 +56,20 @@ APPROVER_PURPOSE = "hitl_approver"
 ML_DSA_65_PUBLIC_KEY_BYTES = 1952
 PAIRING_TTL_S = 120.0
 ENROLLMENT_TTL_S = 600.0
+
+# --- Pairing 0.2 (SPEC-PAIRING 3.1 to 3.3) ---------------------------------------
+PAIRING_LINK_PREFIX = "hearaura://robot/pair/"
+PAIRING_LINK_VERSION = "2"
+PAIRING_LINK_MAX_LEN = 160
+PAIRING_SECRET_BYTES = 16
+PAIR_CODE_LABEL = b"robot-gate.pair-code/1"
+MATCH_KEY_LABEL = b"robot-gate.match-key/1"
+MATCH_CODE_LABEL = "robot-gate.match/1"
+CELL_PIN_LABEL = b"robot-gate.cell-pin/1\n"
+ONE_TIME_CODE_LEN = 16
+MATCH_DIGITS = 6
+#: Wrong codes (match code or fingerprint form, shared) before an enrollment locks.
+MATCH_ATTEMPTS = 3
 
 #: RCAN approver ``key_storage`` vocabulary (rcan-spec HiTL approval assurance P1/P3),
 #: plus ``x-`` values. robot-md's enrollment schema uses the same list.
@@ -169,40 +194,316 @@ def entry_from_enrollment(payload: dict[str, Any]) -> tuple[dict[str, str], str]
 
 def add_approver_to_manifest_text(text: str, entry: dict[str, str]) -> str:
     """``text`` with ``entry`` appended to ``safety.hitl_approvers`` and the signature footer
-    dropped (the caller re-signs). Refuses a key or principal that is already listed."""
+    dropped (the caller re-signs). Refuses a key or principal that is already listed.
+
+    A ``---`` manifest goes through robot-md's own writer when robot-md is installed, so the two
+    tools cannot disagree; everything else (a plain YAML manifest from ``robot-gate init``, or
+    no robot-md) goes through :func:`edit_manifest_safety_text`."""
     try:
         from robot_md.approval import add_approver_to_manifest_text as _rm_add  # type: ignore[import-not-found]
     except Exception:
         _rm_add = None
-    # robot-md's helper edits only frontmatter manifests ("---" first). robot-gate's own `init`
-    # writes a plain YAML manifest, which the local path below handles, so use robot-md's helper
-    # only for the form it accepts.
+    # robot-md's helper edits only frontmatter manifests ("---" first).
     if _rm_add is not None and text.startswith("---"):
         return _rm_add(text, entry)
+    return edit_manifest_safety_text(text, _approver_edit(entry))
+
+
+# --- Pairing 0.2: secret, one-time code, match key, match code, link -------------
+
+
+def b32_nopad(raw: bytes) -> str:
+    """RFC 4648 base32 without padding (``A-Z2-7``)."""
+    return base64.b32encode(bytes(raw)).decode("ascii").rstrip("=")
+
+
+def _hmac(key: bytes, msg: bytes) -> bytes:
+    return hmac.new(bytes(key), msg, hashlib.sha256).digest()
+
+
+def secret_text(secret: bytes) -> str:
+    """The 26-character QR form of a 16-byte pairing secret."""
+    if len(secret) != PAIRING_SECRET_BYTES:
+        raise ValueError("a pairing secret is 16 bytes")
+    return b32_nopad(secret)
+
+
+def derive_one_time_code(secret: bytes) -> str:
+    """The first 16 characters of base32(HMAC-SHA256(secret, "robot-gate.pair-code/1"))."""
+    return b32_nopad(_hmac(secret, PAIR_CODE_LABEL))[:ONE_TIME_CODE_LEN]
+
+
+def derive_match_key(secret: bytes) -> bytes:
+    """HMAC-SHA256(secret, "robot-gate.match-key/1"), 32 bytes. Never sent by either side."""
+    return _hmac(secret, MATCH_KEY_LABEL)
+
+
+def normalize_one_time_code(code: str) -> str:
+    """The gate uppercases a one-time code before hashing it (3.1)."""
+    return code.upper()
+
+
+def one_time_code_sha256(code: str) -> str:
+    return hashlib.sha256(normalize_one_time_code(code).encode("utf-8")).hexdigest()
+
+
+def match_code(match_key: bytes, pairing_id: str, match_nonce: str, fingerprint: str) -> str:
+    """The 6-digit match code (3.3): the first 8 bytes, big endian, of
+    HMAC-SHA256(match_key, "robot-gate.match/1\n" + pairing_id + "\n" + match_nonce + "\n" +
+    fingerprint), mod 10^6, zero padded."""
+    msg = "\n".join((MATCH_CODE_LABEL, pairing_id, match_nonce, fingerprint)).encode("utf-8")
+    value = int.from_bytes(_hmac(match_key, msg)[:8], "big") % (10**MATCH_DIGITS)
+    return f"{value:0{MATCH_DIGITS}d}"
+
+
+def normalize_match_code(text: Any) -> str | None:
+    """Six digits with any spaces removed, or None when it is not that."""
+    if not isinstance(text, str):
+        return None
+    digits = text.replace(" ", "")
+    return digits if re.fullmatch(r"[0-9]{%d}" % MATCH_DIGITS, digits) else None
+
+
+def cell_pin(ruri: str, ed25519_pub: bytes, ml_dsa_pub_sha256: bytes) -> bytes:
+    """SHA-256 of the cell pin preimage (3.1); the link carries its first 16 bytes."""
+    if len(ed25519_pub) != 32 or len(ml_dsa_pub_sha256) != 32:
+        raise ValueError("cell pin needs a 32-byte Ed25519 key and a 32-byte ML-DSA key hash")
+    return hashlib.sha256(
+        CELL_PIN_LABEL + ruri.encode("utf-8") + b"\n" + bytes(ed25519_pub) + bytes(ml_dsa_pub_sha256)
+    ).digest()
+
+
+def cell_pin_text(cell_key: dict[str, Any] | None, ruri: str) -> str | None:
+    """The link's CELL part for the cell's public key, or None when the key is not known."""
+    if not cell_key:
+        return None
+    try:
+        ed = base64.b64decode(str(cell_key.get("ed25519_pub") or ""), validate=True)
+        ml = bytes.fromhex(str(cell_key.get("ml_dsa_pub_sha256") or ""))
+        return b32_nopad(cell_pin(ruri, ed, ml)[:16])
+    except (ValueError, TypeError):
+        return None
+
+
+def tls_pin_text(tls_sha256_hex: str) -> str:
+    """The link's TLS part: base32 of the first 16 bytes of the leaf certificate's SHA-256."""
+    raw = bytes.fromhex(tls_sha256_hex)
+    if len(raw) != 32:
+        raise ValueError("tls_sha256 must be 64 hex characters")
+    return b32_nopad(raw[:16])
+
+
+_LINK_LABEL_RE = re.compile(r"^[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?$")
+_IPV4_OCTET_RE = re.compile(r"^(?:0|[1-9][0-9]{0,2})$")
+
+
+def link_host_ok(host: str) -> bool:
+    """HOST rules of 3.1, on the uppercased host: four decimal octets 0-255 without leading
+    zeros, or DNS labels ``[A-Z0-9-]`` of 1 to 63 characters (no leading or trailing dash) with
+    a letter in the last label; at most 63 characters; no IPv6."""
+    if not host or len(host) > 63 or host.startswith(".") or host.endswith("."):
+        return False
+    parts = host.split(".")
+    if len(parts) == 4 and all(_IPV4_OCTET_RE.match(p) for p in parts):
+        return all(int(p) <= 255 for p in parts)
+    if not all(_LINK_LABEL_RE.match(p) for p in parts):
+        return False
+    return any(c.isalpha() for c in parts[-1])
+
+
+def link_host_port(gate_url: str) -> str | None:
+    """``HOST:PORT`` for the link from an ``https`` gate URL, uppercased, or None when the URL
+    is not https or its host does not fit the link's rules (3.1)."""
+    try:
+        parts = urlsplit(str(gate_url or "").strip())
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme.lower() != "https" or not parts.hostname:
+        return None
+    if parts.path not in ("", "/") or parts.query or parts.fragment or parts.username or parts.password:
+        return None
+    host = parts.hostname.upper()
+    port = 443 if port is None else port
+    if not link_host_ok(host) or not 1 <= port <= 65535:
+        return None
+    return f"{host}:{port}"
+
+
+def pairing_link(*, host_port: str, secret: bytes, tls_sha256_hex: str, cell: str) -> str:
+    """``hearaura://robot/pair/2/<HOST>:<PORT>/<SECRET>/<TLS>/<CELL>`` (3.1)."""
+    link = PAIRING_LINK_PREFIX + "/".join(
+        (PAIRING_LINK_VERSION, host_port, secret_text(secret), tls_pin_text(tls_sha256_hex), cell)
+    )
+    if len(link) > PAIRING_LINK_MAX_LEN:
+        raise ValueError("pairing link is longer than 160 characters")
+    return link
+
+
+# --- Manifest edits (enrollment and the E-stop declaration) -----------------------
+
+
+def _split_frontmatter(text: str) -> tuple[str, str] | None:
+    """(YAML, the rest from the closing marker on) for a ``---`` manifest, else None."""
+    if not text.startswith("---"):
+        return None
+    end = text.find("\n---", 3)
+    if end < 0:
+        raise ValueError("manifest has no closing '---' frontmatter marker")
+    return text[3:end].lstrip("\n"), text[end + 4 :]
+
+
+def _round_trip_yaml() -> Any:
+    """ruamel.yaml in round-trip mode when installed (keeps comments and layout), else None."""
+    try:
+        from ruamel.yaml import YAML  # type: ignore[import-not-found]
+    except Exception:  # noqa: BLE001 - optional: PyYAML is the fallback
+        return None
+    y = YAML()
+    y.preserve_quotes = True
+    y.indent(mapping=2, sequence=4, offset=2)
+    y.width = 4096
+    return y
+
+
+def edit_manifest_safety_text(text: str, edit: Callable[[Any], None]) -> str:
+    """``text`` with ``edit(safety)`` applied to its ``safety`` mapping and the signature footer
+    dropped (the caller re-signs). The one manifest writer for enrollment and ``estop add``.
+
+    Works on both manifest shapes: YAML between ``---`` markers followed by Markdown (the
+    shape robot-md writes) and a plain YAML file (the shape ``robot-gate init`` writes); the
+    output keeps the shape it was given. With ruamel.yaml installed (robot-md brings it)
+    comments, key order and quoting are kept; without it the file is rewritten with PyYAML
+    (keys and their order kept, comments lost). ``edit`` raises ``ValueError`` to refuse; a
+    missing ``safety`` mapping is created. Raises ``ValueError``.
+    """
+    import io
 
     import yaml
 
     from .manifest import _strip_sig_footer
 
     body, _, _ = _strip_sig_footer(text)
-    m = re.match(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", body, re.DOTALL)
-    data = yaml.safe_load(m.group(1) if m else body) or {}
+    split = _split_frontmatter(body)
+    yaml_src, rest = split if split is not None else (body, None)
+    rt = _round_trip_yaml()
+    if rt is not None:
+        data = rt.load(yaml_src)
+    else:
+        data = yaml.safe_load(yaml_src)
+    if data is None:
+        data = {}
     if not isinstance(data, dict):
         raise ValueError("ROBOT.md is not a YAML mapping")
-    safety = data.get("safety") if isinstance(data.get("safety"), dict) else {}
-    existing = list(safety.get("hitl_approvers") or [])
-    for e in existing:
-        if not isinstance(e, dict):
-            continue
-        if e.get("ed25519_pub") == entry["ed25519_pub"]:
-            raise ValueError("this approver key is already listed")
-        if e.get("principal_id") == entry["principal_id"]:
-            raise ValueError(f"principal {entry['principal_id']!r} is already listed with another key")
-    existing.append(dict(entry))
-    safety["hitl_approvers"] = existing
-    data["safety"] = safety
-    dumped = yaml.safe_dump(data, sort_keys=False)
-    return f"---\n{dumped}---\n{m.group(2)}" if m else dumped
+    safety = data.get("safety")
+    if safety is None:
+        safety = {}
+        data["safety"] = safety
+    if not isinstance(safety, dict):
+        raise ValueError("safety must be a mapping")
+    edit(safety)
+    if rt is not None:
+        buf = io.StringIO()
+        rt.dump(data, buf)
+        dumped = buf.getvalue()
+    else:
+        dumped = yaml.safe_dump(data, sort_keys=False, allow_unicode=True, width=4096)
+    if rest is None:
+        return dumped
+    return "---\n" + dumped.rstrip("\n") + "\n---" + rest
+
+
+def _approver_edit(entry: dict[str, str]) -> Callable[[Any], None]:
+    def edit(safety: Any) -> None:
+        approvers = safety.get("hitl_approvers")
+        if approvers is None:
+            approvers = []
+            safety["hitl_approvers"] = approvers
+        if not isinstance(approvers, list):
+            raise ValueError("safety.hitl_approvers must be a list")
+        try:
+            approvers.fa.set_block_style()  # ruamel: `hitl_approvers: []` would stay flow style
+        except AttributeError:
+            pass
+        for e in approvers:
+            if not isinstance(e, dict):
+                continue
+            if e.get("ed25519_pub") == entry["ed25519_pub"]:
+                raise ValueError("this approver key is already listed")
+            if e.get("principal_id") == entry["principal_id"]:
+                raise ValueError(f"principal {entry['principal_id']!r} is already listed with another key")
+        approvers.append(dict(entry))
+
+    return edit
+
+
+ESTOP_ID_RE = re.compile(r"^estop-([1-9][0-9]{0,5})$")
+_ESTOP_TEXT_MAX = 120
+
+
+def _clean_estop_text(value: Any, what: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"the E-stop {what} is required")
+    text = value.strip()
+    if len(text) > _ESTOP_TEXT_MAX:
+        raise ValueError(f"the E-stop {what} is longer than {_ESTOP_TEXT_MAX} characters")
+    if any(not ch.isprintable() for ch in text):
+        raise ValueError(f"the E-stop {what} has a control character")
+    return text
+
+
+def next_estop_id(existing_ids: list[str]) -> str:
+    """The lowest ``estop-N`` (N from 1) that is not taken."""
+    taken = set(existing_ids)
+    n = 1
+    while f"estop-{n}" in taken:
+        n += 1
+    return f"estop-{n}"
+
+
+def add_estop_device_to_manifest_text(
+    text: str, *, label: str, location: str, device_id: str | None = None
+) -> tuple[str, str]:
+    """``text`` with ``{id, label, location}`` appended to ``safety.estop.devices`` and the
+    signature footer dropped (the caller re-signs, as ``robot-gate sign`` does). Returns
+    (new text, the device id).
+
+    Keeps every other key of ``safety.estop`` (and comments where ruamel.yaml is installed).
+    ``device_id`` defaults to the next free ``estop-N``; an id that is already declared is
+    refused. Same writer as enrollment, so both manifest shapes work with and without
+    robot-md installed. Raises ``ValueError``.
+    """
+    label = _clean_estop_text(label, "label")
+    location = _clean_estop_text(location, "location")
+    if device_id is not None and (not isinstance(device_id, str) or not ESTOP_ID_RE.match(device_id)):
+        raise ValueError("an E-stop id looks like estop-1")
+    chosen: dict[str, str] = {}
+
+    def edit(safety: Any) -> None:
+        estop = safety.get("estop")
+        if estop is None:
+            estop = {}
+            safety["estop"] = estop
+        if not isinstance(estop, dict):
+            raise ValueError("safety.estop must be a mapping")
+        devices = estop.get("devices")
+        if devices is None:
+            devices = []
+            estop["devices"] = devices
+        if not isinstance(devices, list):
+            raise ValueError("safety.estop.devices must be a list")
+        try:
+            devices.fa.set_block_style()
+        except AttributeError:
+            pass
+        ids = [str(d.get("id")) for d in devices if isinstance(d, dict) and d.get("id") is not None]
+        new_id = device_id or next_estop_id(ids)
+        if new_id in ids:
+            raise ValueError(f"an E-stop with id {new_id!r} is already declared")
+        devices.append({"id": new_id, "label": label, "location": location})
+        chosen["id"] = new_id
+
+    return edit_manifest_safety_text(text, edit), chosen["id"]
 
 
 # --- Sessions -------------------------------------------------------------------
@@ -217,6 +518,12 @@ class PairingSession:
     expires_s: float
     qr: dict[str, Any]
     used: bool = False
+    #: Derived from the session's secret; in memory only, never sent, logged or audited.
+    match_key: bytes = field(default=b"", repr=False)
+    #: Begun by ``robot-gate phone pair``: only a match-code client may complete it.
+    require_match_code: bool = False
+    #: The pin the session was begun with (the phone link's certificate), or None.
+    tls_sha256: str | None = None
 
 
 @dataclass
@@ -228,8 +535,18 @@ class PendingEnrollment:
     created_s: float
     expires_s: float
     done: bool = False
+    #: True when the phone sent ``client.match_code: 1``: only the match code confirms it.
+    match_code_supported: bool = False
+    #: Random per enrollment (32 hex); sent to the phone in its pair-complete reply only.
+    match_nonce: str | None = field(default=None, repr=False)
+    match_key: bytes = field(default=b"", repr=False)
+    #: The enrollment's keys equal a pinned approver's (decided at pair/complete).
+    already_pinned: bool = False
+    attempts_left: int = MATCH_ATTEMPTS
 
     def public_view(self) -> dict[str, Any]:
+        """What ``GET /v1/pair/enrollments`` shows: public keys and counters only, never the
+        nonce, the match key or the match code."""
         return {
             "pairing_id": self.pairing_id,
             "device_id": self.device_id,
@@ -239,28 +556,83 @@ class PendingEnrollment:
             "fingerprint": self.fingerprint,
             "fingerprint_display": format_fingerprint(self.fingerprint),
             "expires_in_s": max(0, round(self.expires_s - time.time())),
+            "match_code_supported": self.match_code_supported,
+            "attempts_left": self.attempts_left,
         }
+
+    def expected_match_code(self) -> str:
+        if not self.match_code_supported or not self.match_nonce or not self.match_key:
+            raise ValueError("this enrollment has no match code")
+        return match_code(self.match_key, self.pairing_id, self.match_nonce, self.fingerprint)
+
+
+class EnrollmentLocked(PairingError):
+    """The third wrong code: the enrollment is gone and its device must be revoked."""
+
+    def __init__(self, pe: PendingEnrollment) -> None:
+        super().__init__(
+            "ENROLLMENT_LOCKED",
+            "three wrong codes: nothing was enrolled and this pairing is closed; pair the phone again",
+            409,
+        )
+        self.enrollment = pe
+
+
+def _random_secret() -> bytes:
+    return secrets.token_bytes(PAIRING_SECRET_BYTES)
+
+
+def _random_pairing_id() -> str:
+    return "pair-" + secrets.token_hex(6)
+
+
+def _random_nonce() -> str:
+    return secrets.token_hex(16)
 
 
 @dataclass
 class PairingManager:
-    """One-time pairing sessions and enrollments waiting for the console's confirmation."""
+    """One-time pairing sessions and enrollments waiting for the console's confirmation.
+
+    ``secret_source``, ``pairing_id_source`` and ``nonce_source`` exist so tests can use the
+    contract's fixed vectors; the gate uses the random defaults."""
 
     clock: Callable[[], float] = time.time
+    secret_source: Callable[[], bytes] = _random_secret
+    pairing_id_source: Callable[[], str] = _random_pairing_id
+    nonce_source: Callable[[], str] = _random_nonce
     _sessions: dict[str, PairingSession] = field(default_factory=dict)
     _enrollments: dict[str, PendingEnrollment] = field(default_factory=dict)
     _lock: threading.RLock = field(default_factory=threading.RLock)
 
-    def begin(self, *, gate_url: str, tls_sha256: str | None, ruri: str, cell_key: dict[str, Any] | None) -> tuple[PairingSession, str]:
+    def begin(
+        self,
+        *,
+        gate_url: str,
+        tls_sha256: str | None,
+        ruri: str,
+        cell_key: dict[str, Any] | None,
+        require_match_code: bool = False,
+    ) -> tuple[PairingSession, str, bytes]:
+        """Start a session. Returns (session, one-time code, the 16-byte secret).
+
+        The secret is returned for the QR only: the session keeps the code's SHA-256 and the
+        match key, never the secret. A new session voids every older one."""
         now = self.clock()
-        code = secrets.token_urlsafe(12)
+        secret = bytes(self.secret_source())
+        if len(secret) != PAIRING_SECRET_BYTES:
+            raise ValueError("a pairing secret is 16 bytes")
+        code = derive_one_time_code(secret)
         sess = PairingSession(
-            pairing_id="pair-" + secrets.token_hex(6),
-            code_sha256=hashlib.sha256(code.encode()).hexdigest(),
+            pairing_id=str(self.pairing_id_source()),
+            code_sha256=one_time_code_sha256(code),
             auth_qr_session_id="authqr-" + secrets.token_hex(8),
             created_s=now,
             expires_s=now + PAIRING_TTL_S,
             qr={},
+            match_key=derive_match_key(secret),
+            require_match_code=bool(require_match_code),
+            tls_sha256=tls_sha256,
         )
         sess.qr = {
             "schema": PAIRING_QR_SCHEMA,
@@ -278,13 +650,14 @@ class PairingManager:
         with self._lock:
             # One live session at a time: a new QR voids the old one.
             self._sessions = {sess.pairing_id: sess}
-        return sess, code
+        return sess, code, secret
 
     def take(self, one_time_code: str) -> PairingSession:
-        """Consume the session for ``one_time_code`` (single use, 120 s)."""
+        """Consume the session for ``one_time_code`` (single use, 120 s). The code is
+        uppercased before it is hashed."""
         if not isinstance(one_time_code, str) or not one_time_code:
             raise PairingError("PAIRING_CODE_REQUIRED", "a one-time code from the console QR is required", 401)
-        want = hashlib.sha256(one_time_code.encode()).hexdigest()
+        want = one_time_code_sha256(one_time_code)
         now = self.clock()
         with self._lock:
             for sess in self._sessions.values():
@@ -297,7 +670,16 @@ class PairingManager:
                     return sess
         raise PairingError("PAIRING_CODE_INVALID", "unknown pairing code", 401)
 
-    def hold_enrollment(self, sess: PairingSession, device_id: str, entry: dict[str, str], fingerprint: str) -> PendingEnrollment:
+    def hold_enrollment(
+        self,
+        sess: PairingSession,
+        device_id: str,
+        entry: dict[str, str],
+        fingerprint: str,
+        *,
+        match_code_supported: bool = False,
+        already_pinned: bool = False,
+    ) -> PendingEnrollment:
         now = self.clock()
         pe = PendingEnrollment(
             pairing_id=sess.pairing_id,
@@ -306,6 +688,10 @@ class PairingManager:
             fingerprint=fingerprint,
             created_s=now,
             expires_s=now + ENROLLMENT_TTL_S,
+            match_code_supported=bool(match_code_supported),
+            match_nonce=str(self.nonce_source()) if match_code_supported else None,
+            match_key=sess.match_key if match_code_supported else b"",
+            already_pinned=bool(already_pinned),
         )
         with self._lock:
             self._enrollments[sess.pairing_id] = pe
@@ -316,21 +702,82 @@ class PairingManager:
         with self._lock:
             return [e for e in self._enrollments.values() if not e.done and now <= e.expires_s]
 
-    def confirm(self, pairing_id: str, fingerprint: str) -> PendingEnrollment:
+    def take_expired(self) -> list[PendingEnrollment]:
+        """Remove and return the enrollments whose 600 s ran out before they were confirmed."""
+        now = self.clock()
+        with self._lock:
+            gone = [e for e in self._enrollments.values() if not e.done and now > e.expires_s]
+            for e in gone:
+                self._enrollments.pop(e.pairing_id, None)
+        return gone
+
+    def drop_for_devices(self, device_ids: set[str]) -> list[PendingEnrollment]:
+        """Remove (and return) the waiting enrollments held for ``device_ids``."""
+        with self._lock:
+            gone = [e for e in self._enrollments.values() if not e.done and e.device_id in device_ids]
+            for e in gone:
+                self._enrollments.pop(e.pairing_id, None)
+        return gone
+
+    def confirm(self, pairing_id: str, fingerprint: str | None = None, *, match_code: Any = None) -> PendingEnrollment:
+        """Check the code a person typed at the robot. Does not mark the enrollment done: the
+        caller calls :meth:`finish` once the manifest write succeeded.
+
+        * An enrollment from a match-code client takes only ``match_code`` (409
+          ``MATCH_CODE_REQUIRED`` for the fingerprint form; no attempt used).
+        * A wrong match code (409 ``MATCH_CODE_MISMATCH``) or fingerprint (409
+          ``FINGERPRINT_MISMATCH``) uses one of the same 3 attempts. The third raises
+          :class:`EnrollmentLocked` (409 ``ENROLLMENT_LOCKED``) and removes the enrollment;
+          later calls are 404 ``ENROLLMENT_NOT_FOUND``.
+        * Codes are compared in constant time.
+        """
         now = self.clock()
         with self._lock:
             pe = self._enrollments.get(pairing_id)
             if pe is None or pe.done or now > pe.expires_s:
                 raise PairingError("ENROLLMENT_NOT_FOUND", "no enrollment is waiting for this pairing id", 404)
-            given = re.sub(r"[^0-9a-f]", "", str(fingerprint or "").lower())
-            if not hmac.compare_digest(given, pe.fingerprint):
-                raise PairingError(
+            if match_code is not None:
+                if not pe.match_code_supported:
+                    raise PairingError(
+                        "MATCH_CODE_NOT_SUPPORTED",
+                        "this phone did not offer a match code; confirm its fingerprint instead",
+                        409,
+                    )
+                typed = normalize_match_code(match_code) or ""
+                expected = pe.expected_match_code()
+                ok = hmac.compare_digest(typed.encode("ascii"), expected.encode("ascii"))
+                wrong_code, wrong_reason = (
+                    "MATCH_CODE_MISMATCH",
+                    "the code typed at the robot does not match the phone's; nothing written",
+                )
+            else:
+                if pe.match_code_supported:
+                    raise PairingError(
+                        "MATCH_CODE_REQUIRED",
+                        "this phone shows a 6-digit match code; type that code (match_code), not the fingerprint",
+                        409,
+                    )
+                given = re.sub(r"[^0-9a-f]", "", str(fingerprint or "").lower())
+                ok = hmac.compare_digest(given.encode("ascii"), pe.fingerprint.encode("ascii"))
+                wrong_code, wrong_reason = (
                     "FINGERPRINT_MISMATCH",
                     "the fingerprint typed at the console does not match the phone's; nothing written",
-                    409,
                 )
+            if ok:
+                return pe
+            pe.attempts_left -= 1
+            if pe.attempts_left <= 0:
+                self._enrollments.pop(pe.pairing_id, None)
+                raise EnrollmentLocked(pe)
+            err = PairingError(wrong_code, wrong_reason, 409)
+            err.attempts_left = pe.attempts_left  # type: ignore[attr-defined]
+            raise err
+
+    def finish(self, pe: PendingEnrollment) -> None:
+        """Mark an enrollment done (after its manifest write succeeded, or it was already pinned)."""
+        with self._lock:
             pe.done = True
-            return pe
+            self._enrollments.pop(pe.pairing_id, None)
 
     def auth_qr_session_ids(self) -> set[str]:
         with self._lock:
@@ -339,6 +786,25 @@ class PairingManager:
 
 __all__ = [
     "APPROVER_PURPOSE",
+    "EnrollmentLocked",
+    "MATCH_ATTEMPTS",
+    "MATCH_DIGITS",
+    "PAIRING_LINK_PREFIX",
+    "add_estop_device_to_manifest_text",
+    "b32_nopad",
+    "cell_pin",
+    "cell_pin_text",
+    "derive_match_key",
+    "derive_one_time_code",
+    "edit_manifest_safety_text",
+    "link_host_ok",
+    "link_host_port",
+    "match_code",
+    "next_estop_id",
+    "normalize_match_code",
+    "pairing_link",
+    "secret_text",
+    "tls_pin_text",
     "ENROLLMENT_SCHEMA",
     "PAIRING_QR_SCHEMA",
     "PAIRING_TTL_S",

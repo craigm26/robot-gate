@@ -64,16 +64,24 @@ from .device_auth import (
     STOP_ROUTES,
     DeviceBearerStore,
     HoldRateLimiter,
+    provisional_allows,
     required_scope,
 )
 from .device_auth import format_fingerprint as format_tls_fingerprint
 from .full_auto import FullAutoController
 from .pairing import (
+    MATCH_DIGITS,
+    EnrollmentLocked,
     PairingError,
     PairingManager,
     add_approver_to_manifest_text,
+    cell_pin_text,
     decode_enrollment,
     entry_from_enrollment,
+    format_fingerprint as format_approver_fingerprint,
+    link_host_port,
+    pairing_link,
+    secret_text,
 )
 from .bounded_bridge import (
     bounded_embodiment_version,
@@ -1711,6 +1719,9 @@ class RobotGateRuntime:
         # Refusals that need no credentials (unknown device bearer, wrong pairing code, wrong
         # clear token, console call from another host) write coalesced rows, never one each.
         self.refusal_rows = RefusalRowLimiter(self.root / self.config.audit_path)
+        # Enrollments live in memory: a provisional bearer left from an earlier run can never be
+        # confirmed, so it is revoked now.
+        self.revoke_provisional_devices("gate_restarted")
 
         # Optional background WatchdogHeartbeatPusher daemon (ONLY when configured + opted in)
         if self.enable_watchdog_pusher and self.watchdog_url:
@@ -2487,18 +2498,75 @@ class RobotGateRuntime:
             )
             return True, "armed"
 
-    def enroll_approver(self, *, pairing_id: str, fingerprint: str, operator: str) -> tuple[bool, dict[str, Any]]:
-        """Pin a paired phone's approver key after the console fingerprint compare (RG-5).
+    def enroll_approver(
+        self,
+        *,
+        pairing_id: str,
+        operator: str,
+        fingerprint: str | None = None,
+        match_code: str | None = None,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Pin a paired phone's approver key after a person at the robot confirmed it (RG-5).
 
-        Writes ``safety.hitl_approvers``, re-signs ROBOT.md with the cell key and drops the cell
-        to L0 (disarmed, E-stop attestation void). Raises :class:`PairingError`."""
+        By match code (a phone that offered one) or by fingerprint (older phones, the console
+        page); both share 3 attempts, and the third wrong one revokes the device (audited
+        ``pair.revoke``, reason ``match_code_locked``) and raises ``ENROLLMENT_LOCKED``.
+
+        On a right code: a key that is already pinned only makes the device's bearer full
+        (ROBOT.md is not rewritten or re-signed, so the live check and the E-stop statement
+        stand). Otherwise the entry is written into ``safety.hitl_approvers``, ROBOT.md is
+        re-signed with the cell key, the cell drops to L0 (disarmed, E-stop statement void), and
+        only then is the enrollment marked done and the bearer made full. Raises
+        :class:`PairingError`."""
         from .gate import _resolve_signing_key_path
 
         with self._lock:
             key_path, _src = _resolve_signing_key_path(self.root, self.config.private_key_path)
             if key_path is None or not Path(key_path).exists():
                 raise PairingError("CELL_KEY_UNAVAILABLE", "no cell signing key to re-sign ROBOT.md", 409)
-            pe = self.pairing.confirm(pairing_id, fingerprint)
+            try:
+                pe = self.pairing.confirm(pairing_id, fingerprint, match_code=match_code)
+            except EnrollmentLocked as exc:
+                self._revoke_device_for_pairing(exc.enrollment.device_id, "match_code_locked")
+                raise
+            device = self.device_bearers.get(pe.device_id)
+            if pe.match_code_supported and (device is None or device.revoked):
+                self.pairing.finish(pe)
+                raise PairingError("ENROLLMENT_NOT_FOUND", "the device of this enrollment was revoked; pair again", 404)
+            audit_path = self.root / self.config.audit_path
+            rid = self._active_robot_id()
+            pinned = self._pinned_approver_for(pe.entry) if pe.match_code_supported else None
+            if pinned is not None:
+                self.device_bearers.confirm(pe.device_id, pinned.principal_id)
+                self.pairing.finish(pe)
+                rec = append_audit_record(
+                    audit_path,
+                    event="approvers.enroll",
+                    decision="ALLOW",
+                    details={
+                        "pairing_id": pe.pairing_id,
+                        "device_id": pe.device_id,
+                        "principal_id": pinned.principal_id,
+                        "fingerprint": pe.fingerprint,
+                        "key_storage": pe.entry.get("key_storage"),
+                        "operator": operator[:80],
+                        "confirmed_by": "match_code",
+                        "already_pinned": True,
+                        "manifest_resigned": False,
+                    },
+                )
+                return True, {
+                    "enrolled": True,
+                    "already_pinned": True,
+                    "principal_id": pinned.principal_id,
+                    "fingerprint": pe.fingerprint,
+                    "device_id": pe.device_id,
+                    "manifest_resigned": False,
+                    "trust_level": self.trust_ladder.get(rid).level.name,
+                    "mode": self.mode,
+                    "audit_hash": rec["hash"],
+                    "note": "This key was already pinned. ROBOT.md was not changed; the phone's access is now full.",
+                }
             md_path = self.root / self.config.manifest_path
             try:
                 new_text = add_approver_to_manifest_text(md_path.read_text(encoding="utf-8"), pe.entry)
@@ -2506,30 +2574,33 @@ class RobotGateRuntime:
                 raise PairingError("ENROLLMENT_REFUSED", str(exc), 409) from exc
             md_path.write_text(new_text, encoding="utf-8")
             sign_manifest(md_path, Path(key_path), self.config.signing_kid)
-            rid = self._active_robot_id()
+            # The manifest write succeeded: only now is the enrollment done.
+            self.pairing.finish(pe)
             if self.mode == "armed":
                 self.disarm()
             dem = None
             if self.trust_ladder.get(rid).level > TrustLevel.L0_OBSERVE:
                 dem = self.trust_ladder.demote_on_fault(rid, reason="approvers_changed", target_level=TrustLevel.L0_OBSERVE)
             self.hitl.void_attestation("approvers_changed")
-            self.device_bearers.set_principal(pe.device_id, pe.entry["principal_id"])
-            rec = append_audit_record(
-                self.root / self.config.audit_path,
-                event="approvers.enroll",
-                decision="ALLOW",
-                details={
-                    "pairing_id": pe.pairing_id,
-                    "device_id": pe.device_id,
-                    "principal_id": pe.entry["principal_id"],
-                    "fingerprint": pe.fingerprint,
-                    "key_storage": pe.entry.get("key_storage"),
-                    "operator": operator[:80],
-                    "manifest_resigned": True,
-                    "demoted_to": TrustLevel.L0_OBSERVE.name if dem else None,
-                },
-            )
-            return True, {
+            if pe.match_code_supported:
+                self.device_bearers.confirm(pe.device_id, pe.entry["principal_id"])
+            else:
+                self.device_bearers.set_principal(pe.device_id, pe.entry["principal_id"])
+            details = {
+                "pairing_id": pe.pairing_id,
+                "device_id": pe.device_id,
+                "principal_id": pe.entry["principal_id"],
+                "fingerprint": pe.fingerprint,
+                "key_storage": pe.entry.get("key_storage"),
+                "operator": operator[:80],
+                "manifest_resigned": True,
+                "demoted_to": TrustLevel.L0_OBSERVE.name if dem else None,
+            }
+            if pe.match_code_supported:
+                details["confirmed_by"] = "match_code"
+                details["already_pinned"] = False
+            rec = append_audit_record(audit_path, event="approvers.enroll", decision="ALLOW", details=details)
+            body = {
                 "enrolled": True,
                 "principal_id": pe.entry["principal_id"],
                 "fingerprint": pe.fingerprint,
@@ -2539,6 +2610,62 @@ class RobotGateRuntime:
                 "audit_hash": rec["hash"],
                 "note": "ROBOT.md was re-signed; run POST /v1/check before arming again.",
             }
+            if pe.match_code_supported:
+                body["already_pinned"] = False
+                body["device_id"] = pe.device_id
+            return True, body
+
+    def _revoke_device_for_pairing(self, device_id: str, reason: str) -> bool:
+        """Revoke one device for a pairing reason and audit it as ``pair.revoke``. The revoke
+        happens even when the audit row cannot be written."""
+        rec = self.device_bearers.get(device_id)
+        if rec is None or rec.revoked:
+            return False
+        self.device_bearers.revoke(device_id, reason=reason)
+        try:
+            append_audit_record(
+                self.root / self.config.audit_path,
+                event="pair.revoke",
+                decision="ALLOW",
+                details={"device_id": device_id, "pairing_id": rec.pairing_id, "reason": reason},
+            )
+        except Exception:  # noqa: BLE001 - the revoke stands without its row
+            pass
+        return True
+
+    def revoke_provisional_devices(self, reason: str, *, device_ids: set[str] | None = None) -> list[str]:
+        """Revoke live provisional devices (all, or those in ``device_ids``) and drop the
+        enrollments held for them. Full devices are never touched here."""
+        ids = set(self.device_bearers.provisional_device_ids())
+        if device_ids is not None:
+            ids &= set(device_ids)
+        revoked = [d for d in sorted(ids) if self._revoke_device_for_pairing(d, reason)]
+        if revoked:
+            self.pairing.drop_for_devices(set(revoked))
+        return revoked
+
+    def expire_pairing_enrollments(self) -> list[str]:
+        """Drop enrollments whose 600 s ran out and revoke their provisional devices."""
+        gone = self.pairing.take_expired()
+        ids = {e.device_id for e in gone if e.match_code_supported}
+        return self.revoke_provisional_devices("enrollment_expired", device_ids=ids) if ids else []
+
+    def _pinned_approver_for(self, entry: dict[str, str]) -> Any:
+        """The pinned approver whose Ed25519 key and ML-DSA key hash equal ``entry``'s, or None
+        (also None when the signed approvers cannot be read)."""
+        try:
+            ed = base64.b64decode(str(entry.get("ed25519_pub") or ""), validate=True)
+        except (ValueError, TypeError):
+            return None
+        pq = str(entry.get("pq_pub_sha256") or "").lower()
+        try:
+            approvers = self.hitl.approvers()
+        except Exception:  # noqa: BLE001 - no readable approvers: not pinned
+            return None
+        for a in approvers:
+            if bytes(a.ed25519_pub) == ed and str(a.pq_pub_sha256).lower() == pq:
+                return a
+        return None
 
     def disarm(self) -> None:
         with self._lock:
@@ -6842,6 +6969,9 @@ def create_app(
         auth_header = (request.headers.get("authorization") or "").strip()
         _scheme, _, presented = auth_header.partition(" ")
         presented = presented.strip() if _scheme.lower() == "bearer" else ""
+        if presented.startswith("rgd_"):
+            # An enrollment that ran out revokes its provisional device before any check.
+            runtime.expire_pairing_enrollments()
         device = runtime.device_bearers.verify(presented) if presented.startswith("rgd_") else None
         bearer_checked = False
 
@@ -6879,6 +7009,22 @@ def create_app(
                         else f"this device bearer has no '{need or 'console'}' scope for {path}",
                     ),
                     headers={"WWW-Authenticate": "Bearer"} if device is None else None,
+                )
+            if device.provisional and not provisional_allows(method, path):
+                # Paired, but nobody has typed its match code at the robot yet: the bearer is
+                # honoured for nothing that changes state (stops need no bearer at all).
+                runtime.refusal_rows.note(
+                    "device.bearer",
+                    "DEVICE_PROVISIONAL",
+                    _stop_source(request),
+                    {"endpoint": path, "code": "DEVICE_PROVISIONAL", "device_id": device.device_id},
+                )
+                return JSONResponse(
+                    status_code=403,
+                    content=deny_body(
+                        "DEVICE_PROVISIONAL",
+                        "this phone is paired but not confirmed yet: type its match code at the robot first",
+                    ),
                 )
             request.state.device = device
             bearer_checked = True
@@ -7608,16 +7754,46 @@ def create_app(
         fp = getattr(app.state, "tls_sha256", None)
         return {"tls": bool(fp), "sha256": fp, "display": format_tls_fingerprint(fp) if fp else None}
 
+    _HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
+
     @app.post("/v1/pair/begin")
-    def post_pair_begin(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+    def post_pair_begin(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
         """Start a pairing session and return its QR (gate URL, TLS pin, RURI, cell key, one-time
-        code, Auth QR session). Console only."""
+        code, Auth QR session). Console only.
+
+        Pairing 0.2: every session makes a 16-byte secret; the reply carries it (``secret``) and
+        the pairing link (``link``, when ``gate_url`` is https) once. Neither is logged or
+        audited. ``tls_sha256`` (64 hex, the phone link's certificate) fills the QR's pin;
+        ``require_match_code: true`` lets only a match-code client complete. A new session
+        revokes every provisional device (paired, match code not typed yet)."""
         _require_console(request, action_label="start pairing")
         gate_url = str(payload.get("gate_url") or "").strip() or str(request.base_url).rstrip("/")
-        tls_sha = getattr(app.state, "tls_sha256", None)
-        sess, _code = runtime.pairing.begin(
-            gate_url=gate_url, tls_sha256=tls_sha, ruri=runtime.hitl.ruri(), cell_key=runtime.hitl.cell_public()
+        req_tls = payload.get("tls_sha256")
+        if req_tls is not None and not (isinstance(req_tls, str) and _HEX64.match(req_tls)):
+            return JSONResponse(
+                status_code=422, content=deny_body("PAIRING_BAD_REQUEST", "tls_sha256 must be 64 hex characters")
+            )
+        require_match = payload.get("require_match_code", False)
+        if not isinstance(require_match, bool):
+            return JSONResponse(
+                status_code=422, content=deny_body("PAIRING_BAD_REQUEST", "require_match_code must be true or false")
+            )
+        tls_sha = req_tls.lower() if isinstance(req_tls, str) else getattr(app.state, "tls_sha256", None)
+        runtime.expire_pairing_enrollments()
+        revoked = runtime.revoke_provisional_devices("new_pairing_begun")
+        ruri = runtime.hitl.ruri()
+        cell_key = runtime.hitl.cell_public()
+        sess, _code, secret = runtime.pairing.begin(
+            gate_url=gate_url, tls_sha256=tls_sha, ruri=ruri, cell_key=cell_key, require_match_code=require_match
         )
+        link = None
+        host_port = link_host_port(gate_url)
+        cell = cell_pin_text(cell_key, ruri)
+        if host_port and tls_sha and cell:
+            try:
+                link = pairing_link(host_port=host_port, secret=secret, tls_sha256_hex=tls_sha, cell=cell)
+            except ValueError:
+                link = None
         qr_text = base64.urlsafe_b64encode(json.dumps(sess.qr, separators=(",", ":")).encode()).decode().rstrip("=")
         qr_svg = None
         try:
@@ -7630,24 +7806,52 @@ def create_app(
             workspace_root / config.audit_path,
             event="pair.begin",
             decision="ALLOW",
-            details={"pairing_id": sess.pairing_id, "tls": bool(tls_sha), "gate_url": gate_url},
+            details={
+                "pairing_id": sess.pairing_id,
+                "tls": bool(tls_sha),
+                "gate_url": gate_url,
+                "require_match_code": require_match,
+                "link": link is not None,
+                "revoked_provisional": revoked,
+            },
         )
         warn = None
         if not tls_sha and not _is_loopback_host(urlparse(gate_url).hostname or ""):
             warn = "This gate has no TLS. The phone refuses to pair with a non-loopback gate without TLS (serve --tls)."
-        return {
-            "pairing_id": sess.pairing_id,
-            "qr": sess.qr,
-            "qr_text": qr_text,
-            "qr_svg_data_uri": qr_svg,
-            "expires_at_ms": sess.qr["expires_at_ms"],
-            "warning": warn,
-        }
+        return JSONResponse(
+            status_code=200,
+            content={
+                "pairing_id": sess.pairing_id,
+                "qr": sess.qr,
+                "qr_text": qr_text,
+                "qr_svg_data_uri": qr_svg,
+                "expires_at_ms": sess.qr["expires_at_ms"],
+                "warning": warn,
+                "secret": secret_text(secret),
+                "link": link,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    def _pair_complete_refusal(sess: Any, status: int, code: str, reason: str) -> JSONResponse:
+        append_audit_record(
+            workspace_root / config.audit_path,
+            event="pair.complete",
+            decision="DENY",
+            details={"pairing_id": sess.pairing_id, "code": code},
+        )
+        return JSONResponse(status_code=status, content=deny_body(code, reason))
 
     @app.post("/v1/pair/complete")
     def post_pair_complete(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
         """The phone finishes pairing with the one-time code. Returns its device bearer once and
-        holds its approver enrollment until a person confirms the fingerprint at the console."""
+        holds its approver enrollment until a person confirms it at the robot.
+
+        With ``client.match_code: 1`` (required for a session begun with ``require_match_code``)
+        an enrollment is required, the bearer is provisional (honoured only for ``GET
+        /v1/ready`` until the match code is typed at the robot), and the reply carries the
+        pairing id, the pin, the cell key and the enrollment's nonce. Without ``client``: the
+        0.8.0 behaviour."""
         try:
             sess = runtime.pairing.take(str(payload.get("one_time_code") or ""))
         except PairingError as exc:
@@ -7655,7 +7859,20 @@ def create_app(
             runtime.refusal_rows.note("pair.complete", exc.code, _stop_source(request), {"code": exc.code})
             return JSONResponse(status_code=exc.status, content=deny_body(exc.code, exc.reason))
         kind = str(payload.get("kind") or "phone")
-        enrollment_view = None
+        client = payload.get("client")
+        client_mc = client.get("match_code") if isinstance(client, dict) else None
+        match_mode = isinstance(client_mc, int) and not isinstance(client_mc, bool) and client_mc == 1
+        if sess.require_match_code and not match_mode:
+            return _pair_complete_refusal(
+                sess,
+                422,
+                "MATCH_CODE_CLIENT_REQUIRED",
+                "this robot pairs only with an app that shows a match code. Update HearAura.",
+            )
+        if match_mode and payload.get("enrollment") is None:
+            return _pair_complete_refusal(
+                sess, 422, "ENROLLMENT_REQUIRED", "pairing with a match code needs the phone's approver enrollment"
+            )
         entry = fp = None
         if payload.get("enrollment") is not None:
             try:
@@ -7664,24 +7881,50 @@ def create_app(
                 return JSONResponse(status_code=422, content=deny_body("ENROLLMENT_INVALID", str(exc)[:240]))
         try:
             rec, token = runtime.device_bearers.issue(
-                label=str(payload.get("device_label") or kind), kind=kind, principal_id=entry["principal_id"] if entry else None
+                label=str(payload.get("device_label") or kind),
+                kind=kind,
+                # A match-code device gets its principal only when its code is typed at the robot.
+                principal_id=None if match_mode else (entry["principal_id"] if entry else None),
+                pairing_id=sess.pairing_id,
+                provisional=match_mode,
             )
         except ValueError as exc:
             return JSONResponse(status_code=422, content=deny_body("PAIRING_BAD_REQUEST", str(exc)))
+        pe = None
+        already_pinned = False
         if entry is not None and fp is not None:
-            enrollment_view = runtime.pairing.hold_enrollment(sess, rec.device_id, entry, fp).public_view()
-        append_audit_record(
-            workspace_root / config.audit_path,
-            event="pair.complete",
-            decision="ALLOW",
-            details={
-                "pairing_id": sess.pairing_id,
-                "device_id": rec.device_id,
-                "kind": kind,
-                "scopes": list(rec.scopes),
-                "enrollment_fingerprint": fp,
-            },
-        )
+            already_pinned = match_mode and runtime._pinned_approver_for(entry) is not None
+            pe = runtime.pairing.hold_enrollment(
+                sess, rec.device_id, entry, fp, match_code_supported=match_mode, already_pinned=already_pinned
+            )
+        details: dict[str, Any] = {
+            "pairing_id": sess.pairing_id,
+            "device_id": rec.device_id,
+            "kind": kind,
+            "scopes": list(rec.scopes),
+            "enrollment_fingerprint": fp,
+        }
+        if match_mode:
+            details.update({"provisional": True, "match_code": True, "already_pinned": already_pinned})
+        append_audit_record(workspace_root / config.audit_path, event="pair.complete", decision="ALLOW", details=details)
+        legacy_view = None
+        if pe is not None:
+            legacy_view = {
+                k: v for k, v in pe.public_view().items() if k not in ("match_code_supported", "attempts_left")
+            }
+        if not match_mode:
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "device_id": rec.device_id,
+                    "bearer": token,
+                    "scopes": list(rec.scopes),
+                    "auth_qr_session_id": sess.auth_qr_session_id,
+                    "enrollment": legacy_view,
+                    "note": "The bearer is shown once. It lets the device in; it never approves anything.",
+                },
+            )
+        assert pe is not None and legacy_view is not None  # match mode always holds an enrollment
         return JSONResponse(
             status_code=200,
             content={
@@ -7689,27 +7932,51 @@ def create_app(
                 "bearer": token,
                 "scopes": list(rec.scopes),
                 "auth_qr_session_id": sess.auth_qr_session_id,
-                "enrollment": enrollment_view,
-                "note": "The bearer is shown once. It lets the device in; it never approves anything.",
+                "pairing_id": sess.pairing_id,
+                "provisional": True,
+                "tls_sha256": sess.tls_sha256,
+                "cell": {
+                    "ruri": sess.qr.get("ruri"),
+                    "cell_id": runtime.hitl.cell_id(),
+                    "cell_pq_kid": sess.qr.get("cell_pq_kid"),
+                    "cell_ed25519_pub": sess.qr.get("cell_ed25519_pub"),
+                    "cell_ml_dsa_pub_sha256": sess.qr.get("cell_ml_dsa_pub_sha256"),
+                },
+                "enrollment": {
+                    **legacy_view,
+                    "status": "waiting",
+                    "already_pinned": already_pinned,
+                    "match_nonce": pe.match_nonce,
+                    "match_digits": MATCH_DIGITS,
+                },
+                "note": (
+                    "The bearer is shown once. It is provisional: until the match code is typed at "
+                    "the robot it reads only GET /v1/ready. It never approves anything."
+                ),
             },
+            headers={"Cache-Control": "no-store"},
         )
 
     @app.get("/v1/pair/enrollments")
     def get_pair_enrollments() -> dict[str, Any]:
-        """Enrollments waiting for a person to compare fingerprints at the console (public keys only)."""
+        """Enrollments waiting for a person to confirm them at the robot (public keys and counters
+        only; never the nonce, the match key or the match code)."""
+        runtime.expire_pairing_enrollments()
         return {"enrollments": [e.public_view() for e in runtime.pairing.pending_enrollments()]}
 
     @app.get("/v1/pair/devices")
     def get_pair_devices() -> dict[str, Any]:
+        runtime.expire_pairing_enrollments()
         return {"devices": runtime.device_bearers.devices()}
 
     @app.post("/v1/pair/revoke")
     def post_pair_revoke(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
-        """Revoke a device bearer. Console only."""
+        """Revoke a device bearer. Console only. An enrollment still waiting for it is dropped."""
         _require_console(request, action_label="revoke a device")
         rec = runtime.device_bearers.revoke(str(payload.get("device_id") or ""), reason=str(payload.get("reason") or "revoked_at_console"))
         if rec is None:
             return JSONResponse(status_code=404, content=deny_body("DEVICE_NOT_FOUND", "no such device"))
+        runtime.pairing.drop_for_devices({rec.device_id})
         append_audit_record(
             workspace_root / config.audit_path, event="pair.revoke", decision="ALLOW", details={"device_id": rec.device_id}
         )
@@ -7717,15 +7984,20 @@ def create_app(
 
     @app.post("/v1/approvers/enroll")
     def post_approvers_enroll(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
-        """A person at the console confirms the fingerprint (clear token, tier=commission). The gate
-        pins the key in ROBOT.md safety.hitl_approvers, re-signs ROBOT.md, and drops the cell to L0."""
+        """A person at the robot confirms a held enrollment (clear token, tier=commission): by
+        ``match_code`` (the 6 digits the phone shows; spaces ignored) or, for phones without
+        match codes, by ``fingerprint``. The gate pins the key in ROBOT.md
+        safety.hitl_approvers, re-signs ROBOT.md, and drops the cell to L0; a key that is
+        already pinned only makes the device's bearer full."""
         _require_console(request, action_label="enroll an approver")
         if str(payload.get("tier") or "") != "commission":
             return JSONResponse(status_code=403, content=deny_body("COMMISSION_TIER_REQUIRED", "enrollment requires tier='commission'"))
+        raw_mc = payload.get("match_code")
         try:
             ok, body = runtime.enroll_approver(
                 pairing_id=str(payload.get("pairing_id") or ""),
-                fingerprint=str(payload.get("fingerprint") or ""),
+                fingerprint=None if raw_mc is not None else str(payload.get("fingerprint") or ""),
+                match_code=None if raw_mc is None else str(raw_mc),
                 operator=str(payload.get("operator") or "console"),
             )
         except PairingError as exc:
@@ -7735,7 +8007,11 @@ def create_app(
                 decision="DENY",
                 details={"code": exc.code, "pairing_id": str(payload.get("pairing_id") or "")[:40]},
             )
-            return JSONResponse(status_code=exc.status, content=deny_body(exc.code, exc.reason))
+            content = deny_body(exc.code, exc.reason)
+            left = getattr(exc, "attempts_left", None)
+            if isinstance(left, int):
+                content["attempts_left"] = left
+            return JSONResponse(status_code=exc.status, content=content)
         return JSONResponse(status_code=200 if ok else 409, content=body)
 
     @app.get("/v1/autonomy/runner")
