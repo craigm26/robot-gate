@@ -108,6 +108,50 @@ def test_init_no_sign_and_sign_flags(tmp_path: Path, capsys: pytest.CaptureFixtu
     assert parser.parse_args(["init", "--no-sign"]).sign is False
 
 
+def test_init_signs_under_the_manifest_lock(tmp_path: Path, capsys: pytest.CaptureFixture[str],
+                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """init holds the lock every writer of ROBOT.md holds (FIXLIST-gate-2, shared names) while it
+    signs and replaces ROBOT.md, and the result verifies. A held lock makes it say so plainly."""
+    import fcntl
+    import os
+
+    from robot_gate import golive
+    from robot_gate.manifest import verify_manifest_signature
+
+    held: list[bool] = []
+    real = golive.sign_manifest_text
+
+    def probe(text: str, key: Path, kid: str) -> str:
+        fd = os.open(str(ws / ".robot-gate" / "manifest.lock"), os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held.append(False)
+        except BlockingIOError:
+            held.append(True)
+        finally:
+            os.close(fd)
+        return real(text, key, kid)
+
+    monkeypatch.setattr(golive, "sign_manifest_text", probe)
+    ws = tmp_path / "cell"
+    assert cli.main(["init", "--dir", str(ws)]) == 0
+    assert held == [True]
+    keys = sorted((ws / ".robot-gate" / "keys").iterdir())
+    pub = next(p for p in keys if ".pub." in p.name)
+    assert verify_manifest_signature(ws / "ROBOT.md", pub).valid
+    assert stat.S_IMODE((ws / ".robot-gate" / "manifest.lock").stat().st_mode) == 0o600
+    # Another writer holds the lock: init waits, then says so (no traceback).
+    monkeypatch.setattr(golive, "MANIFEST_LOCK_WAIT_S", 0.2)
+    fd = os.open(str(ws / ".robot-gate" / "manifest.lock"), os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        capsys.readouterr()
+        assert cli.main(["init", "--dir", str(ws), "--force"]) == 2
+    finally:
+        os.close(fd)
+    assert "another program is changing ROBOT.md now (it holds the manifest lock)" in capsys.readouterr().err
+
+
 # --- install-systemd --user-unit ----------------------------------------------------------------
 
 

@@ -98,17 +98,21 @@ class ScriptTerm(pc.PairTerminal):
     """A terminal whose person types ``answers`` in order, one per prompt. When they run out,
     the input ends (as a closed terminal)."""
 
-    def __init__(self, answers: list[str] | None = None, *, tty: bool = True) -> None:
+    def __init__(self, answers: list[str] | None = None, *, tty: bool = True,
+                 on_prompt: Callable[[str], None] | None = None) -> None:
         cls = _TtyIO if tty else io.StringIO
         super().__init__(cls(), cls(), {"TERM": "xterm-256color"})
         self.answers = list(answers or [])
         self.prompts: list[str] = []
+        self.on_prompt = on_prompt
 
     def text(self) -> str:
         return self.out.getvalue()
 
     def read_line(self, timeout: float | None) -> str | None:
         self.prompts.append(self.text().rsplit("\n", 1)[-1])
+        if self.on_prompt is not None:
+            self.on_prompt(self.prompts[-1])  # what happens elsewhere while the person reads it
         if not self.answers:
             raise EOFError
         got = self.answers.pop(0)
@@ -132,8 +136,8 @@ def go(rig: Any, answers: list[str] | None = None, *, env: dict[str, str] | None
 
 
 def estop_add(rig: Any, answers: list[str] | None = None, *, env: dict[str, str] | None = None, tty: bool = True,
-              **kw: Any) -> tuple[int, ScriptTerm]:
-    term = ScriptTerm(answers, tty=tty)
+              on_prompt: Callable[[str], None] | None = None, **kw: Any) -> tuple[int, ScriptTerm]:
+    term = ScriptTerm(answers, tty=tty, on_prompt=on_prompt)
     rc = golive.cmd_estop_add(args(gate_port=rig.gate_port, **kw), term=term, env=env or {})
     return rc, term
 
@@ -971,3 +975,195 @@ def test_gate_not_running(tmp_path: Path) -> None:
 def test_safe_text() -> None:
     assert golive.safe_text("a\x1b[31mb\u202ec\u200bd\x07 é\u2028f") == "a[31mbcd éf"
     assert golive.safe_text(None) == "" and golive.safe_text("x" * 500, 10) == "x" * 10
+
+
+# --- RS4-01, RS4-06, RS4-V01, RS4-10: estop add signs only what it verified, under the lock ----------
+
+
+def _md(rig: Any) -> Path:
+    return rig.root / "ROBOT.md"
+
+
+def _sig_ok(rig: Any) -> bool:
+    return verify_manifest_signature(_md(rig), rig.root / rig.cell.cfg.public_key_path,
+                                     expected_kid=rig.cell.cfg.signing_kid).valid
+
+
+def test_rs4_01_a_file_without_a_signature_is_never_signed(rig, sent) -> None:
+    """The reviewer's case: an edited ROBOT.md with its footer taken off was signed and called
+    verified."""
+    from robot_gate.manifest import _strip_sig_footer
+
+    body, _, _ = _strip_sig_footer(_md(rig).read_text(encoding="utf-8"))
+    tampered = body.replace("organization:", "organization: Changed777  #", 1)
+    assert tampered != body
+    _md(rig).write_text(tampered, encoding="utf-8")
+    before = _md(rig).read_bytes()
+    rc, term = estop_add(rig, ["Red E-stop", "bench edge"])
+    out = term.text()
+    assert rc == 1, out
+    assert (f"[!!] ROBOT.md is not signed, so estop add will not sign it: that would sign text nobody checked. "
+            f"Check it, then sign it yourself: robot-gate sign --dir {rig.root.resolve()}") in out
+    assert term.prompts == [] and _md(rig).read_bytes() == before
+
+
+def test_rs4_01_the_text_verified_is_the_text_signed(rig, sent, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The verifier's case: the file read does not verify, and the good file is put back only
+    when 0.8.0 verified the file a second time. Now the one buffer read is the one verified."""
+    import robot_gate.manifest as man
+
+    good = _md(rig).read_text(encoding="utf-8")
+    bad = good.replace("organization:", "organization: Changed555  #", 1)
+    assert bad != good
+    _md(rig).write_text(bad, encoding="utf-8")
+    assert not _sig_ok(rig)
+    real = man.verify_manifest_signature
+
+    def swap_back(path: Any, *a: Any, **k: Any) -> Any:
+        import traceback
+
+        if any(f.name == "add_estop" for f in traceback.extract_stack()):  # not the gate's own reads
+            Path(path).write_text(good, encoding="utf-8")
+        return real(path, *a, **k)
+
+    monkeypatch.setattr(man, "verify_manifest_signature", swap_back)
+    rc, term = estop_add(rig, ["Red E-stop", "bench edge"])
+    assert rc == 1, term.text()
+    assert "ROBOT.md's signature does not verify now" in term.text()
+    assert "Changed555" not in _md(rig).read_text() or _md(rig).read_text() == bad
+    assert "Declared" not in term.text() and term.prompts == []
+
+
+def test_rs4_v01_an_enrollment_during_the_prompt_is_not_lost(rig, sent) -> None:
+    """The verifier's case: a phone enrolls while "Where is it?" waits. estop add refuses and
+    ROBOT.md stays exactly as the enrollment left it."""
+    seen: dict[str, Any] = {}
+
+    def on_prompt(p: str) -> None:
+        if "Where is it?" in p and not seen:
+            pair_phone(rig.cell, Phone("approver-new"), confirm=True)
+            seen["after_enroll"] = _md(rig).read_bytes()
+
+    before = ready(rig)["approvers"]["count"]
+    rc, term = estop_add(rig, ["Red E-stop", "bench edge"], on_prompt=on_prompt)
+    out = term.text()
+    assert rc == 1, out
+    assert f"[!!] {golive.CHANGED_WHILE_TYPING}" in out
+    assert _md(rig).read_bytes() == seen["after_enroll"]
+    assert b"approver-new" in _md(rig).read_bytes() and _sig_ok(rig)
+    assert ready(rig)["approvers"]["count"] == before + 1
+    assert "Declared" not in out
+
+
+def test_rs4_v01_a_removed_approver_does_not_come_back(rig, sent) -> None:
+    seen: dict[str, Any] = {}
+
+    def drop_last(safety: Any) -> None:
+        lst = safety.get("hitl_approvers")
+        seen["removed"] = lst[-1].get("principal_id") if isinstance(lst[-1], dict) else lst[-1]
+        del lst[-1]
+
+    def on_prompt(p: str) -> None:
+        if "Where is it?" in p and not seen:
+            _md(rig).write_text(pg.edit_manifest_safety_text(_md(rig).read_text(encoding="utf-8"), drop_last),
+                                encoding="utf-8")
+            sign_manifest(_md(rig), rig.root / rig.cell.cfg.private_key_path, rig.cell.cfg.signing_kid)
+            seen["after_removal"] = _md(rig).read_bytes()
+
+    rc, term = estop_add(rig, ["Red E-stop", "bench edge"], on_prompt=on_prompt)
+    assert rc == 1 and golive.CHANGED_WHILE_TYPING in term.text()
+    assert _md(rig).read_bytes() == seen["after_removal"]
+    assert str(seen["removed"]).encode() not in _md(rig).read_bytes()
+
+
+def test_rs4_06_a_key_that_cannot_sign_leaves_the_file_as_it_was(rig, sent) -> None:
+    """The verifier's case, without any patch: the cell key file exists but is not a key."""
+    from robot_gate import gate as gate_mod
+
+    _no_estop(rig)
+    before = _md(rig).read_bytes()
+    key, _src = gate_mod._resolve_signing_key_path(rig.root, rig.cell.cfg.private_key_path)
+    Path(key).write_text("{ not a key", encoding="utf-8")
+    rc, term = estop_add(rig, ["Red E-stop", "bench edge"])
+    out = term.text()
+    assert rc == 1, out
+    assert "[!!] ROBOT.md was not changed: signing or writing it failed (ValueError)." in out
+    assert "Traceback" not in out and "Declared" not in out
+    assert _md(rig).read_bytes() == before and _sig_ok(rig)
+
+
+def test_rs4_06_any_failure_while_writing_leaves_the_file_as_it_was(rig, sent, monkeypatch: pytest.MonkeyPatch) -> None:
+    from robot_gate import gate as gate_mod
+
+    _no_estop(rig)
+    before = _md(rig).read_bytes()
+
+    def boom(path: Any, text: str) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(gate_mod, "atomic_write_text", boom)
+    rc, term = estop_add(rig, ["Red E-stop", "bench edge"])
+    assert rc == 1 and "ROBOT.md was not changed: signing or writing it failed (OSError)." in term.text()
+    assert _md(rig).read_bytes() == before
+
+
+def test_rs4_v01_estop_add_writes_under_the_manifest_lock(rig, sent, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cell made by 0.8.0 has no lock file: estop add makes it (0600). It holds the lock while it
+    reads again, signs and replaces; another holder makes it wait, then refuse."""
+    import fcntl
+    import os
+    import stat
+
+    lock = rig.root / ".robot-gate" / "manifest.lock"
+    if lock.exists():
+        lock.unlink()
+    _no_estop(rig)
+    held: list[bool] = []
+    real_sign = golive.sign_manifest_text
+
+    def sign_and_probe(*a: Any, **k: Any) -> str:
+        fd = os.open(str(lock), os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held.append(False)
+        except BlockingIOError:
+            held.append(True)
+        finally:
+            os.close(fd)
+        return real_sign(*a, **k)
+
+    monkeypatch.setattr(golive, "sign_manifest_text", sign_and_probe)
+    rc, term = estop_add(rig, ["Red E-stop", "bench edge"])
+    assert rc == 0, term.text()
+    assert held == [True]
+    assert stat.S_IMODE(lock.stat().st_mode) == 0o600
+    # Another writer holds the lock: estop add waits, then refuses and changes nothing.
+    monkeypatch.setattr(golive, "MANIFEST_LOCK_WAIT_S", 0.3)
+    before = _md(rig).read_bytes()
+    fd = os.open(str(lock), os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        rc, term = estop_add(rig, label="Second red button", location="by the door")
+    finally:
+        os.close(fd)
+    assert rc == 1 and "Another program is changing ROBOT.md now (it holds the manifest lock)." in term.text()
+    assert _md(rig).read_bytes() == before
+
+
+def test_rs4_10_says_declared_only_for_an_entry_the_gate_counts(rig, sent) -> None:
+    """A placeholder whose id is not a string is not filled in (the gate would not count it);
+    a typed location starting with TODO is asked again."""
+    md = _md(rig)
+    md.write_text(pg.edit_manifest_safety_text(
+        md.read_text(), lambda s: s["estop"].__setitem__("devices", [{"id": 1, "label": "x", "location": "TODO: where"}])))
+    sign_manifest(md, rig.root / rig.cell.cfg.private_key_path, rig.cell.cfg.signing_kid)
+    assert ready(rig)["estop"]["declared"] is False
+    rc, term = estop_add(rig, ["Red E-stop", "TODO check later", "bench edge"])
+    out = term.text()
+    assert rc == 0, out
+    assert "[!!] An E-stop location starting with TODO does not count as declared; type where the red button is. " \
+           "Type it again." in out
+    assert '[ok] Declared the red E-stop estop-1: "Red E-stop", bench edge.' in out
+    assert ready(rig)["estop"]["declared"] is True and rig.runtime.hitl.estop_device_ids() == ["estop-1"]
+    rc, term = estop_add(rig, label="Another", location="TODO later")
+    assert rc == 2 and "starting with TODO does not count as declared" in term.text()

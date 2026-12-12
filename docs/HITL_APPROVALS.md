@@ -336,7 +336,11 @@ the match code stop mistakes, not a hostile agent. Only a separate gate user sto
 `robot-gate estop add` (a person at the robot) writes the red E-stop to
 `safety.estop.devices` in ROBOT.md and re-signs it with the cell key. Like any ROBOT.md
 change, that voids the live check, the E-stop statement and any approval that was bound to
-the old ROBOT.md. It refuses while the robot is armed or in full auto.
+the old ROBOT.md. It refuses while the robot is armed or in full auto, and when ROBOT.md
+is not signed or does not verify (signing an unchecked file is the person's own act:
+`robot-gate sign`). It signs only the text it verified, refuses when ROBOT.md changed while
+the person was typing, and replaces the file in one step under the manifest lock
+(`.robot-gate/manifest.lock`) that every writer of ROBOT.md holds.
 
 `robot-gate go-live` approves nothing and signs nothing on an approver's behalf. At L0
 only, with evidence missing, no card waiting and no HOLD latched, it sends one dry run of

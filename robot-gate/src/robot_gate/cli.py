@@ -395,7 +395,7 @@ def _adopt_existing_manifest(
         priv = root / cfg.private_key_path  # type: ignore[operator]
         pub = root / cfg.public_key_path  # type: ignore[operator]
         generate_ed25519_keypair(priv, pub)
-        sign_manifest(manifest_path, priv, cfg.signing_kid)
+        _init_sign_manifest(root, manifest_path, priv, cfg.signing_kid)
         # Initialize default fail-closed L0_OBSERVE trust ladder ledger
         trust_path = root / ".robot-gate" / "trust_ladder.json"
         if not trust_path.is_file():
@@ -414,6 +414,26 @@ def _adopt_existing_manifest(
     return 0
 
 
+def _init_write_manifest(root: Path, manifest_path: Path, text: str) -> None:
+    """Write ROBOT.md in one replace, under the manifest lock every writer of it holds."""
+    from .gate import atomic_write_text
+    from .golive import manifest_lock
+
+    with manifest_lock(root):
+        atomic_write_text(manifest_path, text)
+
+
+def _init_sign_manifest(root: Path, manifest_path: Path, priv: Path, kid: str, *, text: str | None = None) -> None:
+    """Sign ROBOT.md (``text``, or the file as it is) with the new cell key, in memory, and
+    write it in one replace, all under the manifest lock."""
+    from .gate import atomic_write_text
+    from .golive import manifest_lock, sign_manifest_text
+
+    with manifest_lock(root):
+        body = manifest_path.read_text(encoding="utf-8") if text is None else text
+        atomic_write_text(manifest_path, sign_manifest_text(body, priv, kid))
+
+
 def _close_state_dir(root: Path) -> None:
     """Take group and other write off ``<cell>/.robot-gate`` (only ever removes bits), so the
     phone commands do not stop at a folder ``init`` itself left open under a 002 umask."""
@@ -430,6 +450,17 @@ def _close_state_dir(root: Path) -> None:
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
+    from .golive import ManifestBusy
+
+    try:
+        return _cmd_init_locked(args)
+    except ManifestBusy:
+        print("error: another program is changing ROBOT.md now (it holds the manifest lock). Run init again.",
+              file=sys.stderr)
+        return 2
+
+
+def _cmd_init_locked(args: argparse.Namespace) -> int:
     root = Path(args.dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
     manifest_path = root / "ROBOT.md"
@@ -443,9 +474,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
     # A new cell is signed unless --no-sign.
     args.sign = True if requested is None else bool(requested)
 
-    manifest_path.write_text(
-        render_preset_manifest(args.preset, organization=args.org), encoding="utf-8"
-    )
+    preset_text = render_preset_manifest(args.preset, organization=args.org)
     integrations = build_integrations_config(
         with_gateway=bool(getattr(args, "with_gateway", False)),
         with_robot_md=bool(getattr(args, "with_robot_md", False)),
@@ -466,11 +495,13 @@ def _cmd_init(args: argparse.Namespace) -> int:
         priv = root / cfg.private_key_path  # type: ignore[operator]
         pub = root / cfg.public_key_path  # type: ignore[operator]
         generate_ed25519_keypair(priv, pub)
-        sign_manifest(manifest_path, priv, cfg.signing_kid)
+        _init_sign_manifest(root, manifest_path, priv, cfg.signing_kid, text=preset_text)
         # Initialize default fail-closed L0_OBSERVE trust ladder ledger
         trust_path = root / ".robot-gate" / "trust_ladder.json"
         if not trust_path.is_file():
             TrustLadder(state_path=trust_path).get(cfg.embodiment)
+    else:
+        _init_write_manifest(root, manifest_path, preset_text)
     cfg.save(gate_yaml)
 
     # Also capture an initial offline baseline snapshot so `robot-gate check --sim-only` works immediately
