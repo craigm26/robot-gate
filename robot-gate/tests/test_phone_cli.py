@@ -262,6 +262,8 @@ def test_exec_start_is_the_installed_command(tmp_path: Path, monkeypatch: pytest
     monkeypatch.delenv("UV_CACHE_DIR", raising=False)
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
     tool = home / ".local" / "bin" / "robot-gate"
+    monkeypatch.setattr(phone_cli, "_running_commands", lambda: [])  # not started as robot-gate
+    monkeypatch.setattr(phone_cli, "_command_version", lambda path: phone_cli.__version__)
     monkeypatch.setattr(phone_cli.shutil, "which", lambda name: str(tool) if name == "robot-gate" else None)
     assert phone_cli.robot_gate_executable() == str(tool)
     monkeypatch.setattr(phone_cli.shutil, "which", lambda name: None)
@@ -285,7 +287,16 @@ def test_exec_start_refused_inside_a_uv_cache(tmp_path: Path, monkeypatch: pytes
         path = tmp_path / "xc" / "uv" / "environments-v2" / "y" / "bin" / "robot-gate"
     else:
         path = tmp_path / "elsewhere" / "uv" / "archive-v0" / "z" / "bin" / "robot-gate"
+    monkeypatch.setattr(phone_cli, "_running_commands", lambda: [])
     monkeypatch.setattr(phone_cli.shutil, "which", lambda name: str(path))
+    with pytest.raises(pl.LinkSetupError) as exc:
+        phone_cli.robot_gate_executable()
+    assert str(exc.value) == phone_cli.UV_CACHE_SENTENCE
+    # The same when this process itself runs from the cache (uvx).
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n")
+    path.chmod(0o755)
+    monkeypatch.setattr(phone_cli, "_running_commands", lambda: [path])
     with pytest.raises(pl.LinkSetupError) as exc:
         phone_cli.robot_gate_executable()
     assert str(exc.value) == phone_cli.UV_CACHE_SENTENCE
@@ -1398,3 +1409,43 @@ def test_rs4_07_closing_never_follows_a_link(tmp_path: Path, monkeypatch: pytest
                                          ask=lambda q: "y") is False
     assert "Could not change it (" in out.getvalue()
     assert oct(os.stat(target).st_mode & 0o777) == "0o777"
+
+
+
+# --- RS4-11: the unit runs the robot-gate that wrote it ---------------------------------------------
+
+
+def test_rs4_11_exec_start_is_the_running_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reviewer's case: run from a venv, the unit named the robot-gate first on PATH, another
+    installation."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("UV_CACHE_DIR", raising=False)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    venv_cmd = tmp_path / "project" / ".venv" / "bin" / "robot-gate"
+    venv_cmd.parent.mkdir(parents=True)
+    venv_cmd.write_text("#!/bin/sh\n")
+    venv_cmd.chmod(0o755)
+    on_path = tmp_path / "home" / ".local" / "bin" / "robot-gate"
+    monkeypatch.setattr(phone_cli.shutil, "which", lambda name: str(on_path))
+    monkeypatch.setattr(phone_cli, "_command_version", lambda path: pytest.fail("the running command needs no check"))
+    monkeypatch.setattr(phone_cli.sys, "argv", [str(venv_cmd), "install-systemd"])
+    assert phone_cli.robot_gate_executable() == str(venv_cmd)
+    # python -m robot_gate.cli: the robot-gate next to this Python.
+    monkeypatch.setattr(phone_cli.sys, "argv", ["/x/robot_gate/cli.py"])
+    monkeypatch.setattr(phone_cli.sys, "executable", str(venv_cmd.parent / "python3"))
+    assert phone_cli.robot_gate_executable() == str(venv_cmd)
+
+
+def test_rs4_11_another_version_on_path_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("UV_CACHE_DIR", raising=False)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    on_path = tmp_path / "home" / ".local" / "bin" / "robot-gate"
+    monkeypatch.setattr(phone_cli, "_running_commands", lambda: [])
+    monkeypatch.setattr(phone_cli.shutil, "which", lambda name: str(on_path))
+    monkeypatch.setattr(phone_cli, "_command_version", lambda path: "0.0.1")
+    with pytest.raises(pl.LinkSetupError) as exc:
+        phone_cli.robot_gate_executable()
+    assert str(exc.value) == (f"the robot-gate on this computer's PATH ({on_path}) is 0.0.1 and this command is "
+                              f"{phone_cli.__version__}, so a service started from it would not match. Run this "
+                              "command as the robot-gate the service should use, by its full path")

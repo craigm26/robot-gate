@@ -504,9 +504,41 @@ def in_uv_cache(path: str | Path) -> bool:
     return False
 
 
+def _running_commands() -> list[Path]:
+    """The ``robot-gate`` command this process runs as: ``sys.argv[0]`` when it is that command,
+    then the one next to this Python (``python -m robot_gate.cli`` in a tool or venv). Tests
+    replace this function."""
+    out: list[Path] = []
+    argv0 = sys.argv[0] if sys.argv else ""
+    if argv0 and Path(argv0).name == "robot-gate":
+        out.append(Path(argv0).absolute())
+    if getattr(sys, "executable", ""):
+        out.append(Path(sys.executable).absolute().parent / "robot-gate")
+    return out
+
+
+def _command_version(path: Path) -> str | None:
+    """What ``<path> --version`` says (``robot-gate X``), or None. Tests replace this function."""
+    try:
+        r = subprocess.run([str(path), "--version"], capture_output=True, text=True, timeout=30,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.fullmatch(r"robot-gate (\S{1,40})", (r.stdout or "").strip())
+    return m.group(1) if m else None
+
+
 def robot_gate_executable() -> str:
-    """The absolute path of the installed ``robot-gate`` command for a unit's ExecStart
-    (``shutil.which``). Raises pl.LinkSetupError when it is missing or lives in uv's cache."""
+    """The absolute path of the ``robot-gate`` command for a unit's ExecStart: the command that
+    is running now (RS4-11), so the service runs the same installation as the person who wrote
+    it. Only when this process was not started as that command, the one on PATH, and only when
+    it says the same version. Raises pl.LinkSetupError when there is none, it lives in uv's
+    cache, or the one on PATH is another version."""
+    for cand in globals()["_running_commands"]():
+        if cand.is_file() and os.access(cand, os.X_OK):
+            if in_uv_cache(cand):
+                raise pl.LinkSetupError(UV_CACHE_SENTENCE)
+            return str(cand)
     found = shutil.which("robot-gate")
     if not found:
         raise pl.LinkSetupError(
@@ -516,6 +548,12 @@ def robot_gate_executable() -> str:
     path = Path(found).absolute()
     if in_uv_cache(path):
         raise pl.LinkSetupError(UV_CACHE_SENTENCE)
+    seen = globals()["_command_version"](path)
+    if seen != __version__:
+        raise pl.LinkSetupError(
+            f"the robot-gate on this computer's PATH ({path}) is {seen or 'of a version it did not say'} and this "
+            f"command is {__version__}, so a service started from it would not match. Run this command as the "
+            "robot-gate the service should use, by its full path")
     return str(path)
 
 
