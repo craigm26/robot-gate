@@ -53,6 +53,7 @@ import re
 import secrets
 import socket
 import ssl
+import stat
 import struct
 import sys
 import tempfile
@@ -99,6 +100,10 @@ MAX_STOP_BODY = 1024
 MAX_HEAD = 16 * 1024
 MAX_HEADERS = 64
 MAX_RESPONSE = 4 * 1024 * 1024
+GATE_DEVICES_TIMEOUT = 5.0  # GET /v1/pair/devices; never on a stop's path
+#: Used pairing codes the link remembers (memory only), and for how long after their expiry.
+PAIR_USED_MAX = 32
+PAIR_USED_KEEP_S = 3600
 MAX_LEADING_CRLF = 8  # RFC 9112 2.2: ignore at least one empty line before the request line
 MAX_JSON_DEPTH = 32
 MAX_JSON_INT = 2**53
@@ -204,8 +209,10 @@ MAX_PROPOSER = 128
 #: Connection are set by the link itself).
 FORWARDED_HEADERS = ("authorization", "content-type", "accept", "user-agent")
 
-#: What a stop's reply may carry back. Unpaired callers learn only whether the cell is latched.
-STOP_REPLY_KEYS = ("decision", "allowed", "hold_latched", "estop_latched", "rate_limited")
+#: What a stop's reply may carry back. Unpaired callers learn only whether the cell is latched,
+#: whether the hold finished and whether the watchdog was told.
+STOP_REPLY_KEYS = ("decision", "allowed", "hold_latched", "estop_latched", "rate_limited", "hold_complete",
+                   "watchdog_notified")
 STOP_REPLY_KEYS_PAIRED = STOP_REPLY_KEYS + ("code", "already_latched", "audit_hash", "is_hardware_estop")
 
 _REQUEST_LINE = re.compile(rb"([A-Z]{1,16}) ([\x21-\x7e]{1,2048}) HTTP/1\.[01]")
@@ -619,6 +626,34 @@ def pick_address(
 # --- Certificate ----------------------------------------------------------------
 
 
+def check_host_arg(host: str | None) -> str | None:
+    """``--host``: a host name (or IP address) a certificate can carry, else LinkSetupError.
+    Checked on every run, not only when a certificate is made."""
+    if host is None:
+        return None
+    value = host.strip() if isinstance(host, str) else ""
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        pass
+    if not (value and len(value) <= 253 and _DNS_NAME.fullmatch(value)):
+        raise LinkSetupError(f"--host takes a host name such as robot.local, not {host!r}")
+    return value.lower()
+
+
+def check_ip_arg(ip: str | None) -> str | None:
+    """``--ip``: an IP address, else LinkSetupError. Checked on every run."""
+    if ip is None:
+        return None
+    try:
+        parsed = ipaddress.ip_address(ip.strip() if isinstance(ip, str) else "")
+    except ValueError:
+        raise LinkSetupError(f"--ip takes an IP address such as 192.168.1.20, not {ip!r}") from None
+    if parsed.is_unspecified:
+        raise LinkSetupError("--ip takes this computer's address on the robot's network, not 0.0.0.0 or ::")
+    return str(parsed)
+
+
 def split_names(values: Iterable[str]) -> tuple[list[str], list[str]]:
     """(DNS names, IP addresses) for the certificate. Raises ValueError on anything else."""
     dns: list[str] = []
@@ -643,16 +678,19 @@ def split_names(values: Iterable[str]) -> tuple[list[str], list[str]]:
 
 
 def ensure_link_cert(pdir: Path, *, names: Iterable[str] = (), new: bool = False) -> tuple[Path, Path, str, bool]:
-    """Make the link's self-signed P-256 certificate once; reuse it afterwards.
+    """Make the link's self-signed P-256 certificate when there is none; reuse it afterwards.
 
     Made with ``device_auth.ensure_self_signed_cert`` (no openssl call) and stored as
     ``cert.pem`` and ``key.pem`` (0600) in the link's folder (0700). ``names`` (host names and
     IP addresses) go into the certificate when it is made and are fixed after that; the phone
     checks the pin, not the name.
 
-    An existing certificate is always reused. Only ``new=True`` (``phone on --new-certificate``)
-    replaces it: the pin changes and every phone must pair again. A folder that holds only one
-    of the two files is refused rather than silently given a new pin.
+    An existing pair of files is always reused. A certificate is made when the folder has
+    neither file (the first run, or both were deleted), and replaced only with ``new=True``
+    (``phone on --new-certificate``). Either way ``created`` is True and the pin is new: a link
+    that is running still presents the old certificate until it is restarted, and every phone
+    must pair again. A folder that holds only one of the two files is refused rather than
+    silently given a new pin.
 
     Returns (cert_path, key_path, tls_sha256, created).
     """
@@ -771,72 +809,173 @@ class BearerDevice:
     provisional: bool
 
 
+class _ParsedBearerStore(DeviceBearerStore):
+    """The gate's own ``DeviceBearerStore``, parsed from text the link has already read, so the
+    file is opened once per reload and never by the store itself. The link only calls ``verify``."""
+
+    def __init__(self, path: Path, text: str) -> None:
+        self._text = text
+        super().__init__(path)
+
+    def _load(self) -> None:
+        real = self.path
+        self.path = _TextOnly(self._text)  # type: ignore[assignment]
+        try:
+            super()._load()
+        finally:
+            self.path = real
+
+
+class _TextOnly:
+    def __init__(self, text: str) -> None:
+        self._text = text
+
+    def exists(self) -> bool:
+        return True
+
+    def read_text(self, encoding: str = "utf-8") -> str:
+        return self._text
+
+
+@dataclass(frozen=True)
+class _BearerSnapshot:
+    sig: tuple[int, int, int, int] | None
+    store: DeviceBearerStore | None
+    provisional: dict[str, bool]
+
+
+_NO_BEARERS = _BearerSnapshot(None, None, {})
+
+
 class BearerFile:
     """The gate's bearer file (``<cell>/.robot-gate/device_bearers.json`` or ``--bearers-file``),
     read again whenever its (inode, size, mtime_ns) changes. The identity is checked on every
-    call, so a revoke the gate writes counts from the link's next request. The link keeps no
-    bearer data of its own: the file holds token hashes only, compared in constant time by the
-    gate's own ``DeviceBearerStore``.
+    bearer request, so a revoke the gate writes counts from the link's next request. The link
+    keeps no bearer data of its own: the file holds token hashes only, compared in constant time
+    by the gate's own ``DeviceBearerStore``.
 
     A device is provisional when its record says so (``"provisional": true``, written by the gate
     for a phone whose match code has not been typed at the robot yet). Records without the member
-    (older gates) are not provisional. A missing, unreadable or corrupt file honours nothing.
+    (older gates) are not provisional. A missing, unreadable, oversized or corrupt file, or one
+    that is not a regular file, honours nothing: any error while it is read or parsed means "not
+    paired".
+
+    What was read last is kept as one snapshot, replaced whole. ``peek`` answers from it with no
+    file access and no lock of this class, so a stop never waits on the file.
     """
+
+    MAX_BYTES = 8 * 1024 * 1024
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self._lock = threading.Lock()
-        self._sig: tuple[int, int, int, int] | None = None
-        self._store: DeviceBearerStore | None = None
-        self._provisional: dict[str, bool] = {}
+        self._snap: _BearerSnapshot = _NO_BEARERS
         self.loads = 0
 
     def _stat(self) -> tuple[int, int, int, int] | None:
         try:
             st = os.stat(self.path)
-        except OSError:
+        except (OSError, ValueError):
             return None
         return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
-    def _reload(self) -> None:
-        for _ in range(3):
-            before = self._stat()
-            if before is None:
-                self._sig, self._store, self._provisional = None, None, {}
-                return
-            store = DeviceBearerStore(self.path)
-            try:
-                doc = json.loads(self.path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                doc = None
-            if self._stat() != before:
-                continue  # replaced while it was read: read again
+    def _read(self) -> tuple[tuple[int, int, int, int], bytes | None] | None:
+        """(identity, bytes) of the file as opened now; bytes None when it is not a regular file or
+        is too large. Opened without blocking, so a FIFO or a device in its place never waits."""
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOCTTY", 0)
+        try:
+            fd = os.open(self.path, flags)
+        except (OSError, ValueError):
+            return None
+        try:
+            st = os.fstat(fd)
+            sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > self.MAX_BYTES:
+                return sig, None
+            chunks: list[bytes] = []
+            total = 0
+            while total <= self.MAX_BYTES:
+                chunk = os.read(fd, min(1 << 20, self.MAX_BYTES + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            if total > self.MAX_BYTES:
+                return sig, None
+            return sig, b"".join(chunks)
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _parse(sig: tuple[int, int, int, int], raw: bytes | None, path: Path) -> _BearerSnapshot:
+        if raw is None:
+            return _BearerSnapshot(sig, None, {})
+        try:
+            text = raw.decode("utf-8")
+            doc = json.loads(text)
+            if not isinstance(doc, dict):
+                return _BearerSnapshot(sig, None, {})
             flags: dict[str, bool] = {}
-            for raw in (doc.get("devices") or []) if isinstance(doc, dict) else []:
-                if isinstance(raw, dict) and isinstance(raw.get("device_id"), str):
-                    flags[raw["device_id"]] = raw.get("provisional") is True
-            self._sig, self._store, self._provisional = before, store, flags
+            for item in doc.get("devices") or []:
+                if isinstance(item, dict) and isinstance(item.get("device_id"), str):
+                    flags[item["device_id"]] = item.get("provisional") is True
+            return _BearerSnapshot(sig, _ParsedBearerStore(path, text), flags)
+        except Exception:  # noqa: BLE001 - any error at all means "not paired", never a stuck request
+            return _BearerSnapshot(sig, None, {})
+
+    def _reload_locked(self) -> None:
+        for _ in range(3):
+            got = self._read()
+            if got is None:
+                self._snap = _NO_BEARERS
+                return
+            sig, raw = got
+            snap = self._parse(sig, raw, self.path)
+            if self._stat() != sig:
+                continue  # replaced while it was read: read again
+            self._snap = snap
             self.loads += 1
             return
-        self._sig, self._store, self._provisional = None, None, {}
+        self._snap = _NO_BEARERS
 
-    def device(self, bearer: str) -> BearerDevice | None:
-        with self._lock:
+    def refresh(self, *, wait: bool = True) -> None:
+        """Read the file again if its identity changed. ``wait=False`` returns at once when another
+        thread is already reading it."""
+        if not self._lock.acquire(blocking=wait):
+            return
+        try:
             sig = self._stat()
             if sig is None:
-                self._sig, self._store, self._provisional = None, None, {}
-                return None
-            if sig != self._sig or self._store is None:
-                self._reload()
-            store = self._store
-            if store is None:
-                return None
-            rec = store.verify(bearer)
+                self._snap = _NO_BEARERS
+            elif sig != self._snap.sig:
+                self._reload_locked()
+        except Exception:  # noqa: BLE001
+            self._snap = _NO_BEARERS
+        finally:
+            self._lock.release()
+
+    def peek(self, bearer: str) -> BearerDevice | None:
+        """The device for ``bearer`` from the last read of the file: no file access, no lock of
+        this class, never raises. For the stops."""
+        snap = self._snap
+        if snap.store is None:
+            return None
+        try:
+            rec = snap.store.verify(bearer)
             if rec is None:
                 return None
             flag = getattr(rec, "provisional", None)
-            provisional = bool(flag) if isinstance(flag, bool) else self._provisional.get(rec.device_id, False)
+            provisional = bool(flag) if isinstance(flag, bool) else snap.provisional.get(rec.device_id, False)
             return BearerDevice(rec.device_id, provisional)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def device(self, bearer: str) -> BearerDevice | None:
+        """The device for ``bearer`` from the file as it is now (read again if it changed)."""
+        self.refresh()
+        return self.peek(bearer)
 
 
 # --- The gate's listener -------------------------------------------------------------
@@ -1003,6 +1142,11 @@ class _Evicted(Exception):
     """The connection was closed by the link (ceiling or lifetime); nothing more to do."""
 
 
+def _no_window_reply() -> _Reply:
+    return _Reply(403, deny("LINK_NO_PAIRING_WINDOW", "no pairing is open at the robot; run "
+                            "robot-gate phone pair at the robot and scan the new code"), "no-pairing-window")
+
+
 @dataclass
 class _Request:
     method: str
@@ -1118,6 +1262,8 @@ def read_listen_info(pdir: Path) -> dict[str, Any] | None:
 
 class PhoneLink:
     def __init__(self, cfg: Config) -> None:
+        check_host_arg(cfg.host_name)
+        check_ip_arg(cfg.ip)
         self.cfg = cfg
         self.cell_dir = Path(cfg.cell_dir)
         self.phone_dir = Path(cfg.state_dir) if cfg.state_dir is not None else phone_dir(self.cell_dir)
@@ -1156,15 +1302,22 @@ class PhoneLink:
         self._next_cid = 0
         self._conn_total = 0
         self._conn_by_ip: dict[str, int] = {}
+        # The gate's device list: a dict replaced whole, so a stop reads it with no lock. The lock
+        # guards the bookkeeping only and is never held across a gate call.
         self._gate_devices: dict[str, bool] = {}
         self._gate_devices_at = float("-inf")
         self._gate_devices_lock = threading.Lock()
+        self._gate_devices_refresh: threading.Event | None = None
+        self._gate_devices_failed_at = float("-inf")
         self._listener_lock = threading.Lock()
         self._listener_state = "unknown"
         self._listener_at = float("-inf")
         self._pair_lock = threading.Lock()
         self._pair_wrong: dict[str, int] = {}  # wrong codes answered per window
         self._pair_done: set[str] = set()
+        # code_sha256 -> expires_at_ms of windows whose right code was forwarded, so the same code
+        # again is answered as used (or expired), never as "no window". Memory only, bounded.
+        self._pair_used: dict[str, int] = {}
         self._log_lock = threading.Lock()
         self._stops_log_lock = threading.Lock()
         self._log_budget = RateLimiter(cfg.log_lines_per_s, cfg.log_burst)
@@ -1175,6 +1328,7 @@ class PhoneLink:
         self._stopping = threading.Event()
         self._thread: threading.Thread | None = None
         self._reaper: threading.Thread | None = None
+        self._bearer_thread: threading.Thread | None = None
 
     # -- lifecycle --
 
@@ -1233,6 +1387,10 @@ class PhoneLink:
         if self._reaper is None:
             self._reaper = threading.Thread(target=self._reap_loop, daemon=True)
             self._reaper.start()
+        if self._bearer_thread is None:
+            self.bearers.refresh()
+            self._bearer_thread = threading.Thread(target=self._bearer_loop, daemon=True)
+            self._bearer_thread.start()
         while not self._stopping.is_set():
             try:
                 raw, addr = self._sock.accept()
@@ -1274,13 +1432,17 @@ class PhoneLink:
             self._thread.join(timeout=3)
         if self._reaper is not None:
             self._reaper.join(timeout=3)
+        if self._bearer_thread is not None:
+            self._bearer_thread.join(timeout=3)
 
     # -- connection slots --
     # Every connection is in the table with a phase and an absolute deadline. When an address is
     # at its cap, its own oldest evictable connection makes room. When the link is full, the
-    # oldest evictable connection of the address that holds the most connections makes room, but
-    # only if that address holds more than the newcomer's. A connection that has sent a stop's
-    # request line is never evicted for room. A reaper closes anything past its deadline.
+    # newcomer's own oldest evictable connection makes room; if it has none, the oldest evictable
+    # connection of any address does, whatever the counts. Answered (draining) connections go
+    # first. So a new connection, and with it a stop, always gets in while anything is evictable.
+    # A connection that has sent a stop's request line, or is waiting on the gate, is never
+    # evicted for room. A reaper closes anything past its deadline.
 
     def _admit(self, raw: socket.socket, addr: tuple) -> tuple[_Conn | None, list[_Conn]]:
         ip, port = addr[0], addr[1]
@@ -1299,10 +1461,7 @@ class PhoneLink:
                 for c in self._conns.values():
                     if c.phase not in EVICTABLE:
                         continue
-                    cnt = self._conn_by_ip.get(c.ip, 0)
-                    if cnt <= mine:
-                        continue
-                    key = (-cnt, c.phase != "drain", c.t0)
+                    key = (c.ip != ip, c.phase != "drain", c.t0)  # own first, answered first, oldest
                     if best is None or key < best[0]:
                         best = (key, c)
                 if best is None:
@@ -1359,6 +1518,12 @@ class PhoneLink:
             rec.phase = phase
             rec.deadline = time.monotonic() + seconds
             return rec.cid in self._conns
+
+    def _bearer_loop(self) -> None:
+        """Keep the bearer snapshot the stops read current (a stat every reap_interval; the file is
+        read again only when it changed). Its own thread, so the reaper never touches a file."""
+        while not self._stopping.wait(self.cfg.reap_interval):
+            self.bearers.refresh(wait=False)
 
     def _reap_loop(self) -> None:
         last_summary = time.monotonic()
@@ -1702,6 +1867,19 @@ class PhoneLink:
                 self._listener_at = now
             return self._listener_state
 
+    def _listener_for_stop(self) -> str:
+        """The same check for a stop, without the lock: the cached answer when it is under 1 s old,
+        else one read of /proc in this thread. Never waits for another request."""
+        now = time.monotonic()
+        if now - self._listener_at < 1.0:
+            return self._listener_state
+        try:
+            state = gate_listener_state(self.cfg.upstream_port, self.gate_uid)
+        except Exception:  # noqa: BLE001 - unknown: the stop still goes
+            return "unknown"
+        self._listener_state, self._listener_at = state, now
+        return state
+
     def _require_gate_listener(self) -> None:
         state = self._listener()
         if state != "ok":
@@ -1713,7 +1891,13 @@ class PhoneLink:
     def _stop(self, conn: ssl.SSLSocket, ip: str, port: int, t0: float, req: _Request) -> None:
         """Forward a stop with a body the link writes and answer with a filtered reply. The
         client's own reason is used only from a device the gate honours, and only if it is a short
-        plain token."""
+        plain token.
+
+        A stop never waits on another request: it takes no lock that a gate call can hold and reads
+        no file. The device for the reason text comes from data already in memory (the last read
+        of the bearer file and the gate's last device list), or is left out. The only waits are on
+        the caller's own bytes (stop_body_timeout) and on the gate's own reply
+        (stop_upstream_timeout)."""
         self._set_phase("stop", self._stop_lifetime())
         note = ""
         device = None
@@ -1723,11 +1907,10 @@ class PhoneLink:
         else:
             m = _DEVICE_BEARER.fullmatch(self._header(h, "authorization") or "")
             if m:
-                device = self._device_for(m.group(1))  # local file only: never waits on the gate
-                if device is not None:
-                    with self._gate_devices_lock:
-                        if self._gate_devices.get(device) is False:
-                            device = None  # the gate listed it as revoked
+                dev = self.bearers.peek(m.group(1))  # memory only: never waits on the file or the gate
+                device = dev.device_id if dev is not None else None
+                if device is not None and self._gate_devices.get(device) is False:
+                    device = None  # the gate listed it as revoked (a dict replaced whole: no lock)
         client_reason = None
         consumed = False
         if device is not None and h is not None:
@@ -1747,7 +1930,7 @@ class PhoneLink:
         reason = f"{client_reason or 'phone_' + kind}:via-phone-link:{who}"
         body = json.dumps({"reason": reason}, separators=(",", ":")).encode("utf-8")
         logged = ("stop " + (f"device={device} " if device else "unpaired ") + note).strip()
-        if self._listener() == "other":
+        if self._listener_for_stop() == "other":
             # Something other than robot-gate owns the port: never pretend a hold latched.
             self._send(conn, 502, deny("LINK_GATE_UNREACHABLE", "the gate is not what listens on loopback; "
                                        "use the red E-stop", hold_latched=False))
@@ -1775,6 +1958,14 @@ class PhoneLink:
             doc = None
         keys = STOP_REPLY_KEYS_PAIRED if device is not None else STOP_REPLY_KEYS
         out = {k: doc[k] for k in keys if k in doc} if isinstance(doc, dict) else {}
+        latched = isinstance(doc, dict) and (doc.get("hold_latched") is True or doc.get("estop_latched") is True)
+        if 200 <= status < 300 and not latched:
+            # A success without a true latch flag is not a hold: never pass it on as one.
+            self._send(conn, 502, deny("LINK_HOLD_NOT_CONFIRMED", "the gate did not confirm the hold; "
+                                       "use the red E-stop", hold_latched=False))
+            self._log(ip, port, req.method, req.target, 502, t0, logged + f" not-latched upstream={status}",
+                      stop=True)
+            return
         self._send(conn, status, out)
         self._log(ip, port, req.method, req.target, status, t0, logged, stop=True)
 
@@ -1788,29 +1979,64 @@ class PhoneLink:
     def _bearer_device(self, bearer: str) -> BearerDevice | None:
         try:
             return self.bearers.device(bearer)
-        except OSError:
+        except Exception:  # noqa: BLE001 - any error reading the file means "not paired"
             return None
+
+    def _fetch_gate_devices(self) -> dict[str, bool]:
+        status, _ct, data = self._upstream("GET", "/v1/pair/devices", [("Accept", "application/json")], None,
+                                           GATE_DEVICES_TIMEOUT)
+        if status != 200:
+            raise OSError(f"gate device list HTTP {status}")
+        doc = json.loads(data.decode("utf-8"))
+        listed = doc.get("devices") if isinstance(doc, dict) else None
+        if not isinstance(listed, list):
+            raise ValueError("gate device list has no devices array")
+        return {str(d.get("device_id")): not bool(d.get("revoked")) for d in listed if isinstance(d, dict)}
 
     def _gate_device_live(self, device_id: str) -> bool:
         """True if the running gate lists ``device_id`` and it is not revoked (GET /v1/pair/devices).
-        Cached for device_cache_s (at most 1 s); refreshed on a miss. This also catches a link
-        pointed at a different cell than the running gate's."""
-        with self._gate_devices_lock:
-            now = time.monotonic()
-            fresh = now - self._gate_devices_at < self.cfg.device_cache_s
-            if not fresh or device_id not in self._gate_devices:
-                status, _ct, data = self._upstream("GET", "/v1/pair/devices", [("Accept", "application/json")], None, 5.0)
-                if status != 200:
-                    raise OSError(f"gate device list HTTP {status}")
-                doc = json.loads(data.decode("utf-8"))
-                listed = doc.get("devices") if isinstance(doc, dict) else None
-                if not isinstance(listed, list):
-                    raise ValueError("gate device list has no devices array")
-                self._gate_devices = {
-                    str(d.get("device_id")): not bool(d.get("revoked")) for d in listed if isinstance(d, dict)
-                }
-                self._gate_devices_at = now
-            return self._gate_devices.get(device_id, False)
+        Cached for device_cache_s (at most 1 s); refreshed on a miss with a list asked for after
+        this request began. This also catches a link pointed at a different cell than the running
+        gate's.
+
+        One request at a time asks the gate; the others wait for that answer (bounded). The lock
+        guards the bookkeeping only and is never held across the gate call, so a stop, which
+        reads ``_gate_devices`` without it, never waits here."""
+        asked = time.monotonic()
+        give_up = asked + GATE_DEVICES_TIMEOUT + 1.0
+        while True:
+            with self._gate_devices_lock:
+                # Fresh: asked for less than device_cache_s before this request began.
+                fresh = asked - self._gate_devices_at < self.cfg.device_cache_s
+                if self._gate_devices_at >= asked or (fresh and device_id in self._gate_devices):
+                    # A list asked for after this request began, or a fresh one that names the device.
+                    return self._gate_devices.get(device_id, False)
+                if self._gate_devices_failed_at >= asked:
+                    raise OSError("gate device list failed")
+                event = self._gate_devices_refresh
+                mine = event is None
+                if mine:
+                    event = self._gate_devices_refresh = threading.Event()
+            assert event is not None
+            if not mine:
+                if not event.wait(max(0.0, give_up - time.monotonic())):
+                    raise OSError("gate device list timed out")
+                continue
+            started = time.monotonic()
+            try:
+                listed = self._fetch_gate_devices()
+            except BaseException:
+                with self._gate_devices_lock:
+                    self._gate_devices_failed_at = started
+                    self._gate_devices_refresh = None
+                event.set()
+                raise
+            with self._gate_devices_lock:
+                self._gate_devices = listed
+                self._gate_devices_at = started
+                self._gate_devices_refresh = None
+            event.set()
+            return listed.get(device_id, False)
 
     def _check_bearer(self, headers: list[tuple[str, str]], route: tuple[str, str]) -> tuple[str, str]:
         raw = self._header(headers, "authorization")
@@ -2042,8 +2268,39 @@ class PhoneLink:
                 self._pair_done.clear()
             self._pair_done.add(wid)
             self._pair_wrong.pop(wid, None)
+            self._remember_used_locked(window["code_sha256"], int(window["expires_at_ms"]))
         close_pairing_window(self.phone_dir, pairing_id=wid)
         return True
+
+    def _remember_used_locked(self, code_sha256: str, expires_at_ms: int) -> None:
+        now_ms = time.time() * 1000
+        keep = PAIR_USED_KEEP_S * 1000
+        for k in [k for k, exp in self._pair_used.items() if exp + keep < now_ms]:
+            del self._pair_used[k]
+        while len(self._pair_used) >= PAIR_USED_MAX:
+            del self._pair_used[next(iter(self._pair_used))]
+        self._pair_used[code_sha256] = expires_at_ms
+
+    def _has_used_codes(self) -> bool:
+        with self._pair_lock:
+            return bool(self._pair_used)
+
+    def _answer_without_window(self, code: Any) -> _Reply:
+        """No window is open. The right code of a window already used is answered as used until
+        that window's expiry and as expired after it; anything else gets "no window"."""
+        got = pairing_code_sha256(code) if isinstance(code, str) and code else ""
+        found = None
+        with self._pair_lock:
+            for k, exp in self._pair_used.items():
+                if got and hmac.compare_digest(got, k):
+                    found = exp
+        if found is not None:
+            if time.time() * 1000 < found:
+                return _Reply(401, deny("PAIRING_CODE_USED", "this pairing code was already used; run robot-gate "
+                                        "phone pair at the robot for a new one"), "pair-code-used")
+            return _Reply(401, deny("PAIRING_CODE_EXPIRED", "this pairing code expired; run robot-gate phone pair "
+                                    "at the robot for a new one"), "pair-code-expired")
+        return _no_window_reply()
 
     @contextlib.contextmanager
     def _slots(self, route: tuple[str, str], ip: str):
@@ -2123,8 +2380,16 @@ class PhoneLink:
         if route == PAIR_COMPLETE:
             window = self._open_window()
             if window is None:
-                raise _Reply(403, deny("LINK_NO_PAIRING_WINDOW", "no pairing is open at the robot; run "
-                                       "robot-gate phone pair at the robot and scan the new code"), "no-pairing-window")
+                if not self._has_used_codes():
+                    raise _no_window_reply()
+                # Read the body only to tell a used code from any other: nothing is forwarded.
+                self._set_phase("body", self.cfg.body_timeout + 1.0)
+                got = self._read_body(conn, req.leftover, n, self.cfg.body_timeout) if n else b""
+                code = None
+                with contextlib.suppress(Exception):
+                    doc = json.loads(got.decode("utf-8")) if got else None
+                    code = doc.get("one_time_code") if isinstance(doc, dict) else None
+                raise self._answer_without_window(code)
 
         body = None
         if req.method == "POST":
@@ -2151,18 +2416,34 @@ class PhoneLink:
         fwd.extend(self._passthrough_headers(h))
         with self._slots(route, ip):
             if window is not None and not self._take_window(window):
-                raise _Reply(403, deny("LINK_NO_PAIRING_WINDOW", "this pairing code has been used; run "
-                                       "robot-gate phone pair at the robot again"), "pairing-window-used")
+                raise _Reply(401, deny("PAIRING_CODE_USED", "this pairing code was already used; run robot-gate "
+                                       "phone pair at the robot for a new one"), "pair-code-used")
             timeout = self.cfg.upstream_timeout
+            turn = None
             if route == CHECK:
                 timeout = self.cfg.check_timeout
-                self._take_check_turn(device_id)
-            if not self._set_phase("busy", timeout + self.cfg.write_timeout + 5.0):
-                raise _Evicted()
+                turn = self._take_check_turn(device_id)
             try:
-                status, ctype, data = self._upstream(req.method, req.target, fwd, body, timeout)
-            except (OSError, http.client.HTTPException):
-                raise _Reply(502, deny("LINK_GATE_UNREACHABLE", "the gate did not answer"), "upstream") from None
+                if not self._set_phase("busy", timeout + self.cfg.write_timeout + 5.0):
+                    raise _Evicted()
+                try:
+                    status, ctype, data = self._upstream(req.method, req.target, fwd, body, timeout)
+                except (socket.timeout, TimeoutError):
+                    if route == CHECK:
+                        # The gate may still be running it, so this keeps the turn.
+                        turn = None
+                        raise _Reply(504, deny("LINK_CHECK_TIMEOUT", f"the live check took longer than "
+                                               f"{int(self.cfg.check_timeout)} s; its result is in the gate's "
+                                               "audit log"), "check-timeout") from None
+                    raise _Reply(502, deny("LINK_GATE_UNREACHABLE", "the gate did not answer"), "upstream") from None
+                except (OSError, http.client.HTTPException):
+                    raise _Reply(502, deny("LINK_GATE_UNREACHABLE", "the gate did not answer"), "upstream") from None
+            except BaseException:
+                if turn is not None:
+                    self._give_back_check_turn(*turn)  # never reached the gate, or failed there
+                raise
+            if turn is not None and status >= 500:
+                self._give_back_check_turn(*turn)  # a check that failed upstream costs no turn
 
         note = f"device={device_id}" if device_id else ""
         if route == PAIR_COMPLETE:
@@ -2170,6 +2451,7 @@ class PhoneLink:
             # (as a hash) in its own file; the link records nothing.
             with self._gate_devices_lock:
                 self._gate_devices_at = float("-inf")
+            self.bearers.refresh()  # so the new phone's first HOLD already names it
             note = "paired" if status == 200 else "pair-forwarded"
         self._send(conn, status, data, ctype)
         return status, note
@@ -2184,7 +2466,7 @@ class PhoneLink:
         anyone on the network which release runs here)."""
         return {"schema": HELLO_SCHEMA, "pairing_open": self.pairing_open()}
 
-    def _take_check_turn(self, device_id: str | None) -> None:
+    def _take_check_turn(self, device_id: str | None) -> tuple[str, float]:
         """At most one live check per device in check_interval_s (called holding the check slot)."""
         key = device_id or "-"
         now = time.monotonic()
@@ -2198,6 +2480,12 @@ class PhoneLink:
             if len(self._check_last) > 1024:
                 self._check_last.clear()
             self._check_last[key] = now
+        return key, now
+
+    def _give_back_check_turn(self, key: str, at: float) -> None:
+        with self._check_lock:
+            if self._check_last.get(key) == at:
+                del self._check_last[key]
 
 
 # --- Console helpers (run at the robot by a person) ----------------------------------
@@ -2298,6 +2586,7 @@ def run_link(cfg: Config, *, out: TextIO | None = None) -> int:
         out.write(f"made a new certificate in {link.phone_dir}\n")
     shown = f"[{link.bound_host}]" if ":" in (link.bound_host or "") else link.bound_host
     out.write(f"robot-gate phone link on https://{shown}:{port} -> http://{UPSTREAM_HOST}:{cfg.upstream_port}\n")
+    out.write(f"interface: {interface_of(link.bound_host or '') or 'not found'} ({link.bound_host})\n")
     out.write(f"phones are given: https://{link.address}:{port}\n")
     out.write(f"certificate SHA-256 (the phone's tls_sha256): {link.pin}\n")
     out.write("Software HOLD (0 PL/SIL). Use the red E-stop for emergencies.\n")

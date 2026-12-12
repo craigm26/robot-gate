@@ -31,6 +31,7 @@ from __future__ import annotations
 import contextlib
 import getpass
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -52,7 +53,7 @@ from pathlib import Path
 from typing import Any, Callable, TextIO
 
 from . import __version__
-from . import pair_qr
+from . import pair_qr, pairing
 from . import phone_link as pl
 from .device_auth import DEVICE_BEARERS_REL
 
@@ -175,11 +176,16 @@ def resolve_gate_port(arg: Any) -> tuple[str, int]:
     return pl.gate_url(port), port
 
 
+#: Every GET the phone commands send goes straight to 127.0.0.1: no proxy from the environment
+#: (http_proxy and the like) is ever used.
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def fetch_json(url: str, *, timeout: float = 2.5) -> tuple[dict[str, Any] | None, str | None]:
-    """GET ``url`` and parse a JSON object; (data, None) or (None, why)."""
+    """GET ``url`` (never through a proxy) and parse a JSON object; (data, None) or (None, why)."""
     req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _DIRECT.open(req, timeout=timeout) as resp:
             data = json.loads(resp.read(pl.MAX_RESPONSE).decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as exc:
         return None, f"HTTP {exc.code}"
@@ -250,6 +256,18 @@ def bearers_file_for(cell: Path, arg: str | None) -> Path:
 def gate_listener_state_ok(port: int) -> bool:
     """True when this user is what listens on 127.0.0.1:``port``."""
     return pl.gate_listener_state(port, os.getuid()) == "ok"
+
+
+def listener_problem(state: str, port: int) -> str | None:
+    """Why the link cannot forward to 127.0.0.1:``port``, from the listener check; None when it can."""
+    if state == "ok":
+        return None
+    if state == "other":
+        return f"127.0.0.1:{port} is held by another user, so the link forwards nothing to it"
+    if state == "none":
+        return f"no gate listens on 127.0.0.1:{port}"
+    return (f"this computer does not show who listens on 127.0.0.1:{port} (/proc/net/tcp), so the link "
+            "cannot check that it is the gate")
 
 
 def gate_motion(gate_url: str) -> tuple[bool | None, bool | None]:
@@ -754,7 +772,14 @@ def close_loose_secrets(cell: Path, command: str, out: TextIO, *, state_dir: Pat
                   f"(mode {item.mode:04o}).\n")
         out.flush()
         if tty:
-            answer = (ask("Close it now? [Y/n] ") or "").strip().lower()
+            try:
+                answer = (ask("Close it now? [Y/n] ") or "").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                answer = "stopped"  # the input ended or Ctrl-C: nothing more is changed
+            if answer == "stopped":
+                out.write("\nStopped at the prompt. Nothing more was changed.\n")
+                left.extend(loose[loose.index(item):])
+                break
             if answer in ("", "y", "yes"):
                 try:
                     os.chmod(item.path, item.target_mode)
@@ -1057,6 +1082,11 @@ def cmd_serve(args: Any, out: TextIO | None = None) -> int:
         _url, port = resolve_gate_port(getattr(args, "gate_port", None))
         gate = probe_gate(port, uid=gate_uid)
         person, model = _surfaces(args)
+        # --port 0 means any free port (tests); it is never read as the default 8795.
+        listen_port = getattr(args, "port", None)
+        listen_port = pl.DEFAULT_PORT if listen_port is None else listen_port
+        if listen_port != 0:
+            pl.check_port(listen_port, what="--port")
     except pl.LinkSetupError as exc:
         out.write(f"robot-gate phone serve: {exc}\n")
         return 2
@@ -1090,7 +1120,7 @@ def cmd_serve(args: Any, out: TextIO | None = None) -> int:
     cfg = pl.Config(
         cell_dir=cell, state_dir=Path(sdir).expanduser().resolve() if sdir else None,
         bearers_file=Path(bfile).expanduser().resolve() if bfile else None,
-        bind=getattr(args, "bind", None) or pl.DEFAULT_BIND, port=int(getattr(args, "port", None) or pl.DEFAULT_PORT),
+        bind=getattr(args, "bind", None) or pl.DEFAULT_BIND, port=listen_port,
         upstream_port=gate.port, gate_uid=gate_uid, host_name=getattr(args, "host", None), ip=getattr(args, "ip", None),
         pose_names=tuple(getattr(args, "pose", None) or ()) or None, **kw,
     )
@@ -1120,6 +1150,8 @@ def cmd_on(args: Any, out: TextIO | None = None, *, wait_s: float = 10.0, stdin:
         gate = _probe(args)
         person, model = _surfaces(args)
         port = pl.check_port(int(getattr(args, "port", None) or pl.DEFAULT_PORT), what="--port")
+        host = pl.check_host_arg(getattr(args, "host", None))
+        ip = pl.check_ip_arg(getattr(args, "ip", None))
     except pl.LinkSetupError as exc:
         return _setup_fail(str(exc), as_json, out)
     if gate.health is None or gate.listener == "other":
@@ -1129,7 +1161,7 @@ def cmd_on(args: Any, out: TextIO | None = None, *, wait_s: float = 10.0, stdin:
                                      "then run robot-gate phone on",
                            code=1)
     cell = resolve_cell_dir(getattr(args, "dir", None), gate.trusted_health)
-    ws = gate.health.get("workspace")
+    ws = (gate.trusted_health or {}).get("workspace")  # only from a listener this user holds
     if isinstance(ws, str) and ws and not _same_dir(ws, cell):
         return _setup_fail(f"the gate on {gate.url} serves {ws}, not {cell}", as_json, out,
                            next_step=f"robot-gate phone on --dir {ws}")
@@ -1154,9 +1186,9 @@ def cmd_on(args: Any, out: TextIO | None = None, *, wait_s: float = 10.0, stdin:
         bind_addr = pl.resolve_bind_address(bind, lan_ip, lan_problem)
     except pl.LinkSetupError as exc:
         return _setup_fail(str(exc), as_json, out)
-    host, ip = getattr(args, "host", None), getattr(args, "ip", None)
     new_cert = bool(getattr(args, "new_certificate", False))
     had_cert = (pdir / pl.CERT_NAME).exists()
+    prev_pin = (pl.read_listen_info(pdir) or {}).get("tls_sha256")
     try:
         names = [pl.mdns_name(), *(n for n in (host, ip, lan_ip, bind_addr) if n)]
         _cert, _key, pin, created = pl.ensure_link_cert(pdir, names=names, new=new_cert)
@@ -1164,7 +1196,8 @@ def cmd_on(args: Any, out: TextIO | None = None, *, wait_s: float = 10.0, stdin:
         return _setup_fail(str(exc), as_json, out)
     except (OSError, ValueError) as exc:
         return _setup_fail(f"could not make the phone link's certificate in {pdir}: {exc}", as_json, out)
-    replaced = created and had_cert
+    # Phones paired before must pair again when a certificate replaced one they pinned.
+    replaced = created and (had_cert or (isinstance(prev_pin, str) and prev_pin != pin))
     extra_dirs = dict(state_dir=pdir if sdir_arg else None,
                       bearers_file=bearers_file_for(cell, bfile_arg) if bfile_arg else None)
     serve_line = " ".join(shlex.quote(a) for a in serve_argv(
@@ -1199,7 +1232,9 @@ def cmd_on(args: Any, out: TextIO | None = None, *, wait_s: float = 10.0, stdin:
         return _setup_fail(f"could not write {unit_path}: {exc}", as_json, out)
     if changed:
         _svc("systemctl", "--user", "daemon-reload")
-    must_start = changed or replaced or not unit_active()
+    # A certificate made or replaced always restarts the link: a running link keeps presenting
+    # the certificate it started with.
+    must_start = changed or created or not unit_active()
     if must_start:
         others = [h for h in port_holders(port, addresses={bind_addr}) if h.get("unit") != UNIT_NAME]
         if others:
@@ -1228,20 +1263,40 @@ def cmd_on(args: Any, out: TextIO | None = None, *, wait_s: float = 10.0, stdin:
         why = f"; port {port} is taken by {describe_holder(others[0])}" if others else ""
         return _setup_fail(f"the phone link did not report its address within {int(wait_s)} s{why}", as_json, out,
                            next_step=f"journalctl --user -u {UNIT_NAME} -n 50", code=1)
+    # "On" only when a hello through the running link works and the gate is what listens on
+    # 127.0.0.1. The pin shown is the one the running link presents.
+    live = running_link(pdir)
+    problem = None
+    if live is None:
+        problem = f"the phone link does not answer at https://{_clean(info.get('bind'))}:{_clean(info.get('port'), 8)}"
+    else:
+        problem = listener_problem(pl.gate_listener_state(gate.port, os.getuid()), gate.port)
+    if problem is not None:
+        nxt = f"journalctl --user -u {UNIT_NAME} -n 50"
+        payload = {"ok": False, "link": "not working", "hold_reaches_gate": False, "error": problem,
+                   "tls_sha256": (live or {}).get("tls_sha256"), "unit": str(unit_path), "next": nxt}
+        _emit(payload, ["Phone link not working: HOLD from a phone cannot reach the gate.",
+                        f"  Why: {problem}.", HOLD_LINE, f"Next: {nxt}"], as_json, out)
+        return 1
+    assert live is not None
     user = getpass.getuser()
     linger = linger_enabled(user)
     url = f"https://{info.get('address')}:{info.get('port')}"
+    live_bind = str(live.get("bind") or "")
+    iface = pl.interface_of(live_bind)
     payload = {
-        "ok": True, "link": "on", "address": info.get("address"), "port": info.get("port"), "url": url,
-        "bind": info.get("bind"), "tls_sha256": info.get("tls_sha256"), "certificate_created": created,
-        "certificate_replaced": replaced, "unit": str(unit_path), "unit_changed": changed, "gate_unit": gate_unit,
-        "linger": linger, "next": "robot-gate phone pair",
+        "ok": True, "link": "on", "hold_reaches_gate": True, "address": info.get("address"),
+        "port": info.get("port"), "url": url, "bind": live_bind, "interface": iface,
+        "tls_sha256": live["tls_sha256"], "certificate_created": created, "certificate_replaced": replaced,
+        "unit": str(unit_path), "unit_changed": changed, "gate_unit": gate_unit, "linger": linger,
+        "next": "robot-gate phone pair",
     }
     cert_note = "  (new)" if created and not replaced else ""
     lines = [
         "Phone link on.",
         f"  Address:     {url}",
-        f"  Certificate: {pl.grouped(str(info.get('tls_sha256')))}{cert_note}",
+        f"  Interface:   {_clean(iface) or 'not found'} ({_clean(live_bind)})",
+        f"  Certificate: {pl.grouped(str(live['tls_sha256']))}{cert_note}",
     ]
     if replaced:
         lines.append("  This is a new certificate: every phone must pair again (robot-gate phone pair).")
@@ -1270,17 +1325,17 @@ def cmd_off(args: Any, out: TextIO | None = None) -> int:
     if not user_manager_running():
         return _setup_fail("this computer has no systemd user manager. If you started the link with "
                            "robot-gate phone serve, press Ctrl-C in that terminal.", as_json, out)
+    pdir = link_dir_for_off(getattr(args, "dir", None), getattr(args, "state_dir", None))
     r = _svc("systemctl", "--user", "disable", "--now", UNIT_NAME)
     if r.returncode != 0:
         why = _clean((r.stderr or r.stdout).strip(), 200)
         return _setup_fail(f"systemctl --user disable --now {UNIT_NAME} failed: {why}", as_json, out, code=1)
-    cell = resolve_cell_dir(getattr(args, "dir", None), gate.trusted_health)
-    pdir = state_dir_for(cell, getattr(args, "state_dir", None))
-    try:
-        (pdir / pl.LISTEN_NAME).unlink()
-    except OSError:
-        pass
-    pl.close_pairing_window(pdir)
+    if pdir is not None:
+        try:
+            (pdir / pl.LISTEN_NAME).unlink()
+        except OSError:
+            pass
+        pl.close_pairing_window(pdir)
     payload = {"ok": True, "link": "off", "certificate_kept": True, "next": "robot-gate phone on"}
     lines = ["Phone link off. Phones can no longer reach this robot, including their HOLD button.",
              "Use the red E-stop for emergencies. The gate itself was not touched and keeps running for this computer.",
@@ -1290,8 +1345,49 @@ def cmd_off(args: Any, out: TextIO | None = None) -> int:
     return 0
 
 
-def link_state(cell: Path, state_dir: Path | None = None) -> dict[str, Any]:
-    """Whether the link is on, from the service manager, listen.json and a hello probe."""
+def unit_exec_argv(text: str) -> list[str] | None:
+    """The ExecStart argv of a unit ``render_unit`` wrote, or None."""
+    for line in text.splitlines():
+        if line.startswith("ExecStart="):
+            try:
+                parts = shlex.split(line[len("ExecStart="):])
+            except ValueError:
+                return None
+            return [a.replace("$$", "$").replace("%%", "%") for a in parts]
+    return None
+
+
+def link_dir_for_off(arg_dir: str | None, arg_state_dir: str | None) -> Path | None:
+    """The folder whose listen.json and pairing window ``phone off`` clears: from --dir and
+    --state-dir when given, else from the link unit's own ExecStart (--dir, --state-dir). Never
+    the current folder: None when neither says."""
+    if arg_dir:
+        return state_dir_for(resolve_cell_dir(arg_dir, None), arg_state_dir)
+    if arg_state_dir:
+        return state_dir_for(Path("."), arg_state_dir)
+    try:
+        argv = unit_exec_argv((user_unit_dir() / UNIT_NAME).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not argv:
+        return None
+    found: dict[str, str] = {}
+    for flag in ("--dir", "--state-dir"):
+        if flag in argv[:-1]:
+            found[flag] = argv[argv.index(flag) + 1]
+    if "--state-dir" in found:
+        return Path(found["--state-dir"]).expanduser().resolve()
+    if "--dir" in found:
+        return pl.phone_dir(Path(found["--dir"]).expanduser().resolve())
+    return None
+
+
+def link_state(cell: Path, state_dir: Path | None = None, *, gate_port: int | None = None) -> dict[str, Any]:
+    """Whether the link is on, from the service manager, listen.json and a hello probe.
+
+    "on" means a hello through the running link works and, with ``gate_port``, this user's gate
+    is what listens on 127.0.0.1:``gate_port``. Otherwise "problem" says why HOLD from a phone
+    cannot reach the gate."""
     pdir = state_dir if state_dir is not None else pl.phone_dir(cell)
     info = pl.read_listen_info(pdir)
     manager = user_manager_running()
@@ -1303,8 +1399,21 @@ def link_state(cell: Path, state_dir: Path | None = None) -> dict[str, Any]:
             pin = pl.cert_pin(pdir / pl.CERT_NAME)
         except (OSError, ValueError):
             pin = None
+    if hello is None:
+        if info is None and not active:
+            problem = "the phone link is off"
+        else:
+            where = f" at https://{_clean((info or {}).get('bind'))}:{_clean((info or {}).get('port'), 8)}" if info else ""
+            problem = f"the phone link does not answer{where}"
+    elif gate_port is not None:
+        problem = listener_problem(pl.gate_listener_state(gate_port, os.getuid()), gate_port)
+    else:
+        problem = None
     return {
-        "on": hello is not None,
+        "on": hello is not None and problem is None,
+        "running": hello is not None,
+        "hold_reaches_gate": hello is not None and problem is None,
+        "problem": problem,
         "service": UNIT_NAME if manager else None,
         "service_active": active,
         "address": (info or {}).get("address") if hello else None,
@@ -1334,13 +1443,11 @@ def cmd_status(args: Any, out: TextIO | None = None) -> int:
         gate = _probe(args)
     except pl.LinkSetupError as exc:
         return _setup_fail(str(exc), as_json, out)
-    facts = gate_facts(gate.url)
-    if gate.listener != "ok":
-        facts["workspace"] = None
+    facts = gate_facts(gate.url) if gate.listener == "ok" else _untrusted_facts(gate)
     cell = resolve_cell_dir(getattr(args, "dir", None), {"workspace": facts["workspace"]})
     pdir = state_dir_for(cell, getattr(args, "state_dir", None))
-    link = link_state(cell, pdir)
-    if not link["on"]:
+    link = link_state(cell, pdir, gate_port=gate.port)
+    if not link["running"]:
         nxt = "robot-gate phone on"
     elif not facts["gate_ok"]:
         nxt = "start the gate (robot-gate install-systemd --user-unit --dir <cell> --now)"
@@ -1353,17 +1460,26 @@ def cmd_status(args: Any, out: TextIO | None = None) -> int:
         "gate_url", "gate_ok", "gate_error", "gate_version")}, "devices": facts["devices"],
         "phones_paired": facts["phones_paired"], "approvers": facts["approvers"],
         "approvers_problem": facts["approvers_problem"], "next": nxt}
-    lines = [f"Phone link: {'on' if link['on'] else 'off'}"]
     if link["on"]:
+        lines = ["Phone link: on"]
+    elif link["running"]:
+        lines = ["Phone link: running, but HOLD from a phone cannot reach the gate"]
+    else:
+        lines = ["Phone link: off"]
+    if link["problem"]:
+        lines.append(f"  HOLD from a phone cannot reach the gate: {link['problem']}.")
+    if link["running"]:
         lines.append(f"  Address:     https://{link['address']}:{link['port']}")
     if link["tls_sha256"]:
         lines.append(f"  Certificate: {pl.grouped(link['tls_sha256'])}")
     if link["service"]:
         lines.append(f"  Service:     {UNIT_NAME} {'active' if link['service_active'] else 'not active'}")
-    if link["on"]:
+    if link["running"]:
         lines.append(f"  Pairing:     {'open' if link['pairing_open'] else 'closed'}")
     if facts["gate_ok"]:
         lines.append(f"Gate: {gate.url} (robot-gate {facts['gate_version'] or '?'}), cell {cell}")
+    elif gate.health is not None and gate.listener != "ok":
+        lines.append(f"Gate: something answers at {gate.url}, but {facts['gate_error']}")
     else:
         lines.append(f"Gate: no answer at {gate.url} ({facts['gate_error']})")
     lines.append(f"Phones paired: {facts['phones_paired']}")
@@ -1374,6 +1490,14 @@ def cmd_status(args: Any, out: TextIO | None = None) -> int:
     return 0 if ok else 1
 
 
+def _untrusted_facts(gate: GateProbe) -> dict[str, Any]:
+    """No facts: what answers on the gate port is not known to be this user's gate."""
+    why = listener_problem(gate.listener, gate.port) if gate.health is not None else gate.error
+    return {"gate_url": gate.url, "gate_ok": False, "gate_error": why, "gate_version": None, "workspace": None,
+            "devices": [], "devices_error": None, "phones_paired": 0, "approvers": None,
+            "approvers_problem": None, "pending_error": None}
+
+
 def cmd_list(args: Any, out: TextIO | None = None) -> int:
     out = out or sys.stdout
     as_json = bool(getattr(args, "json", False))
@@ -1381,7 +1505,7 @@ def cmd_list(args: Any, out: TextIO | None = None) -> int:
         gate = _probe(args)
     except pl.LinkSetupError as exc:
         return _setup_fail(str(exc), as_json, out)
-    facts = gate_facts(gate.url)
+    facts = gate_facts(gate.url) if gate.listener == "ok" else _untrusted_facts(gate)
     if not facts["gate_ok"]:
         return _setup_fail(f"no gate answers at {gate.url} ({facts['gate_error']})", as_json, out,
                            next_step="start the gate (robot-gate install-systemd --user-unit --dir <cell> --now)",
@@ -1439,7 +1563,13 @@ def cmd_remove(args: Any, out: TextIO | None = None, *, stdin: TextIO | None = N
                     return _removed(out, doc, str(args.device_id))
         out.write(f"robot-gate phone remove: could not use the gate's clear token file: {why}.\n")
         out.flush()
-        token.replace((ask() or "").strip(), "typed")
+        try:
+            typed = ask()
+        except (EOFError, KeyboardInterrupt):
+            out.write("\nrobot-gate phone remove: stopped at the prompt.\nNothing was removed.\n")
+            return 1
+        token.replace((typed or "").strip(), "typed")
+        typed = ""
         doc = revoke_device(port, str(args.device_id), clear_token=token.get())
     except pl.LinkSetupError as exc:
         out.write(f"robot-gate phone remove: {exc}\n")
@@ -1805,6 +1935,8 @@ class _PairRun:
     def main(self) -> int:
         t, args = self.term, self.args
         try:
+            pl.check_host_arg(getattr(args, "host", None))
+            pl.check_ip_arg(getattr(args, "ip", None))
             _url, self.port = resolve_gate_port(getattr(args, "gate_port", None))
             gate = probe_gate(self.port)
         except pl.LinkSetupError as exc:
@@ -1945,6 +2077,16 @@ class _PairRun:
             except pl.LinkSetupError as exc:
                 raise self.fail(f"{exc}.", 2) from None
         low = host.lower()
+        port = int(link["port"])
+        if len(_sample_link(low, port)) > pairing.PAIRING_LINK_MAX_LEN and not _is_ipv4(low):
+            ipv4 = next((c for c in (link.get("bind"), pl.detect_lan_address())
+                         if isinstance(c, str) and _is_ipv4(c) and not c.startswith(("127.", "0."))), None)
+            if ipv4 is None:
+                raise self.fail(f"The name {host} makes the pairing link longer than {pairing.PAIRING_LINK_MAX_LEN} "
+                                "characters, and this computer has no IPv4 address on the robot's network. "
+                                "Pass --ip ADDRESS.", 2)
+            self.mark(NOTE, f"The name {host} makes the pairing link too long, so the QR gives the address {ipv4}.")
+            low = ipv4
         if low == "localhost" or low.endswith(".localhost") or low.startswith("127.") or low.startswith("0."):
             raise self.fail(f"The phone link gives phones the address {host}, which points a phone at itself. "
                             "Pass --ip ADDRESS or --host NAME with this computer's address on the robot's network.", 2)
@@ -2312,6 +2454,13 @@ def base64_b32(text: str) -> bytes:
     import base64
 
     return base64.b32decode(text + "=" * (-len(text) % 8))
+
+
+def _is_ipv4(text: str) -> bool:
+    try:
+        return ipaddress.ip_address(text).version == 4
+    except ValueError:
+        return False
 
 
 def _sample_link(host: str, port: int) -> str:

@@ -912,8 +912,8 @@ class TestPairingWindow(LinkCase):
         before = self.gate.count()
         for _ in range(3):
             r = self._attempt(GOOD_CODE)
-            self.assertEqual(r.status, 403)
-            self.assertEqual(r.json()["code"], "LINK_NO_PAIRING_WINDOW")
+            self.assertEqual(r.status, 401)
+            self.assertEqual(r.json()["code"], "PAIRING_CODE_USED")  # the gate's own code for it
         self.assertEqual(self.gate.count(), before)
         self.assertEqual(self.gate.seen("/v1/pair/complete"), 1)
         self.assertFalse((self.pdir / pl.PAIR_WINDOW_NAME).exists())
@@ -924,7 +924,9 @@ class TestPairingWindow(LinkCase):
             r = self._attempt(GOOD_CODE)
         self.assertEqual(r.status, 401)  # the mock gate's own answer
         self.assertEqual(self.gate.seen("/v1/pair/complete"), 1)
-        self.assertEqual(self._attempt(GOOD_CODE).status, 403)
+        r = self._attempt(GOOD_CODE)
+        self.assertEqual(r.status, 401)
+        self.assertEqual(r.json()["code"], "PAIRING_CODE_USED")
         self.assertEqual(self.gate.seen("/v1/pair/complete"), 1)
 
     def test_contract_example_body_passes_byte_for_byte(self):
@@ -954,7 +956,10 @@ class TestPairingWindow(LinkCase):
     def test_window_closes_after_a_pairing(self):
         self.pair()
         before = self.gate.count()
-        self.assertEqual(self._attempt(GOOD_CODE).status, 403)
+        r = self._attempt(GOOD_CODE)
+        self.assertEqual((r.status, r.json()["code"]), (401, "PAIRING_CODE_USED"))
+        r = self._attempt(WRONG_CODE)
+        self.assertEqual((r.status, r.json()["code"]), (403, "LINK_NO_PAIRING_WINDOW"))
         self.assertEqual(self.gate.count(), before)
 
     def test_expired_or_bogus_window_is_closed(self):
@@ -1436,8 +1441,8 @@ class TestLiveCheck(LinkCase):
         self.gate.slow_paths["/v1/check"] = 2.0
         t0 = time.monotonic()
         r = self.req("POST", "/v1/check", body=b"{}", bearer=bearer)
-        self.assertEqual(r.status, 502)
-        self.assertEqual(r.json()["code"], "LINK_GATE_UNREACHABLE")
+        self.assertEqual(r.status, 504)
+        self.assertEqual(r.json()["code"], "LINK_CHECK_TIMEOUT")
         self.assertLess(time.monotonic() - t0, 1.8)
 
 
@@ -1902,6 +1907,7 @@ class TestDeployment(unittest.TestCase):
                 if m:
                     pin = m.group(1)
             self.assertIsNotNone(port, "".join(lines))
+            self.assertNotIn(port, (8785, 8795), "--port 0 must be a free port, never the real link's")
             raw = socket.create_connection(("127.0.0.1", port), timeout=5)
             with client_ctx().wrap_socket(raw) as s:
                 self.assertEqual(hashlib.sha256(s.getpeercert(binary_form=True)).hexdigest(), pin)
@@ -1915,6 +1921,7 @@ class TestDeployment(unittest.TestCase):
             lines.append(proc.stderr.read())
             proc.stderr.close()
         self.assertIn("Software HOLD (0 PL/SIL). Use the red E-stop for emergencies.", "".join(lines))
+        self.assertIn("interface: lo (127.0.0.1)\n", lines)  # RT3-17: the interface it chose
         self.assertFalse((pl.phone_dir(self.cell) / pl.LISTEN_NAME).exists())
 
     def test_serve_refuses_another_cell(self):
@@ -2410,3 +2417,495 @@ class TestDirectHoldDeadline(LinkCase):
                          f"answered max {worst_all:.3f} s, all {[round(t, 3) for _, t in self.timings]}, "
                          f"(free shared slots, free costly slot) before each: {busy_at} "
                          f"(phone: 2 s connect, 4 s in all; the mock gate's runtime lock is held 0.4 s per status)\n")
+
+
+# --- Section C of the 0.9.0 fix list: the stop path, the ceiling, the latch flag, pairing codes -------
+
+#: The shipped values of every setting a stop's timing depends on.
+SHIPPED_STOP = {k: getattr(pl.Config(), k) for k in (
+    "device_cache_s", "stop_upstream_timeout", "stop_body_timeout", "head_timeout", "handshake_timeout",
+    "write_timeout", "upstream_timeout")}
+
+
+def _wait_for(cond, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return cond()
+
+
+class TestStopNeverWaits(LinkCase):
+    """RT3-01: a paired HOLD never waits on a gate call, a lock or the bearer file. Shipped cache
+    and stop timeouts (device_cache_s 1.0, stop_upstream_timeout 10)."""
+
+    cfg_overrides = dict(SHIPPED_STOP)
+
+    def test_settings_are_the_shipped_ones(self):
+        self.assertEqual(self.link.cfg.device_cache_s, 1.0)
+        self.assertEqual(self.link.cfg.stop_upstream_timeout, 10.0)
+        self.assertEqual(self.link.cfg.stop_body_timeout, 1.0)
+
+    def _polls(self, bearer: str, n: int) -> list[threading.Thread]:
+        ts = [threading.Thread(target=lambda: self.req("GET", "/v1/status", bearer=bearer), daemon=True)
+              for _ in range(n)]
+        for t in ts:
+            t.start()
+            time.sleep(0.05)
+        return ts
+
+    def test_paired_hold_while_the_device_list_is_slow_and_three_polls_wait(self):
+        dev, bearer = self.pair()
+        self.assertEqual(self.req("GET", "/v1/status", bearer=bearer).status, 200)
+        time.sleep(1.2)  # the 1 s device cache is stale: the next poll asks the gate
+        self.gate.slow_paths["/v1/pair/devices"] = 6.0
+        polls = self._polls(bearer, 3)
+        self.assertTrue(_wait_for(lambda: self.gate.active.get("/v1/pair/devices", 0) >= 1))
+        try:
+            for body, kind in ((b'{"reason":"phone_hold"}', "hold"), (b"{}", "hold")):
+                before = self.gate.seen("/v1/hold")
+                t0 = time.monotonic()
+                r = self.req("POST", "/v1/hold", body=body, bearer=bearer)
+                took = time.monotonic() - t0
+                self.assertEqual(r.status, 200, r.body)
+                self.assertIs(r.json()["hold_latched"], True)
+                self.assertLess(took, 1.0, "a paired HOLD waited behind the device list")
+                self.assertEqual(self.gate.seen("/v1/hold"), before + 1)
+                self.assertEqual(json.loads(self.gate.last("/v1/hold")["body"])["reason"],
+                                 f"phone_{kind}:via-phone-link:{dev}")
+            t0 = time.monotonic()
+            self.assertEqual(self.req("POST", "/v1/hold", body=b"{}").status, 200)  # unpaired too
+            self.assertLess(time.monotonic() - t0, 1.0)
+        finally:
+            self.gate.slow_paths.pop("/v1/pair/devices", None)
+            for t in polls:
+                t.join(15)
+
+    def test_one_gate_call_for_waiting_polls(self):
+        """The device list is asked for once while it is slow; the other polls wait for that answer."""
+        _dev, bearer = self.pair()
+        time.sleep(1.2)
+        self.gate.slow_paths["/v1/pair/devices"] = 1.0
+        before = self.gate.seen("/v1/pair/devices")
+        polls = self._polls(bearer, 3)
+        for t in polls:
+            t.join(15)
+        self.assertEqual(self.gate.seen("/v1/pair/devices") - before, 1)
+        self.assertEqual(self.gate.max_active["/v1/pair/devices"], 1)
+
+    def test_paired_hold_while_another_request_holds_the_bearer_file_lock(self):
+        dev, bearer = self.pair()
+        with self.link.bearers._lock:  # a reload in progress, however long it takes
+            t0 = time.monotonic()
+            r = self.req("POST", "/v1/hold", body=b'{"reason":"phone_hold"}', bearer=bearer)
+            took = time.monotonic() - t0
+        self.assertEqual(r.status, 200, r.body)
+        self.assertLess(took, 1.0)
+        self.assertEqual(json.loads(self.gate.last("/v1/hold")["body"])["reason"], f"phone_hold:via-phone-link:{dev}")
+
+    def test_paired_hold_while_another_request_holds_the_device_list_lock(self):
+        dev, bearer = self.pair()
+        self.assertEqual(self.req("GET", "/v1/status", bearer=bearer).status, 200)
+        with self.link._gate_devices_lock, self.link._listener_lock:
+            t0 = time.monotonic()
+            r = self.req("POST", "/v1/hold", body=b'{"reason":"phone_hold"}', bearer=bearer)
+            took = time.monotonic() - t0
+        self.assertEqual(r.status, 200, r.body)
+        self.assertLess(took, 1.0)
+        self.assertEqual(json.loads(self.gate.last("/v1/hold")["body"])["reason"], f"phone_hold:via-phone-link:{dev}")
+
+    def test_a_slow_gate_hold_is_forwarded_at_once_and_answered_when_the_gate_answers(self):
+        """RT3-20: the slow-gate HOLD. The gate gets it at once; the phone hears the gate's own
+        answer, or 502 with hold_latched false when the gate takes longer than stop_upstream_timeout."""
+        _dev, bearer = self.pair()
+        self.gate.slow_paths["/v1/hold"] = 2.0
+        got: dict = {}
+
+        def hold():
+            t0 = time.monotonic()
+            got["r"] = self.req("POST", "/v1/hold", body=b"{}", bearer=bearer)
+            got["took"] = time.monotonic() - t0
+
+        before = self.gate.seen("/v1/hold")
+        t = threading.Thread(target=hold)
+        t0 = time.monotonic()
+        t.start()
+        self.assertTrue(_wait_for(lambda: self.gate.seen("/v1/hold") > before, 1.0), "not forwarded at once")
+        self.assertLess(time.monotonic() - t0, 1.0)
+        t.join(15)
+        self.assertEqual(got["r"].status, 200)
+        self.assertGreaterEqual(got["took"], 1.9)
+        self.link.cfg.stop_upstream_timeout = 0.5
+        t0 = time.monotonic()
+        r = self.req("POST", "/v1/hold", body=b"{}", bearer=bearer)
+        self.assertEqual(r.status, 502)
+        self.assertEqual(r.json()["code"], "LINK_GATE_UNREACHABLE")
+        self.assertIs(r.json()["hold_latched"], False)
+        self.assertLess(time.monotonic() - t0, 1.5)
+
+
+class TestBearerFileNeverStopsAStop(LinkCase):
+    """RT3-03: a bearer file the link cannot use, for any reason, means "not paired": every stop is
+    still forwarded and answered, and bearer requests are answered too."""
+
+    cfg_overrides = dict(SHIPPED_STOP)
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.dev, self.bearer = self.pair()
+        self.store_path = self.gate.store.path
+
+    def _put(self, data: bytes) -> None:
+        tmp = self.store_path.with_name(self.store_path.name + ".tmp-test")
+        tmp.write_bytes(data)
+        tmp.chmod(0o600)
+        tmp.replace(self.store_path)
+
+    def _hold_answers(self, label: str) -> None:
+        before = self.gate.seen("/v1/hold")
+        t0 = time.monotonic()
+        r = self.req("POST", "/v1/hold", body=b'{"reason":"phone_hold"}', bearer=self.bearer)
+        took = time.monotonic() - t0
+        self.assertEqual(r.status, 200, f"{label}: {r.body!r}")
+        self.assertIs(r.json()["hold_latched"], True, label)
+        self.assertLess(took, 1.0, label)
+        self.assertEqual(self.gate.seen("/v1/hold"), before + 1, label)
+        r = self.req("GET", "/v1/status", bearer=self.bearer)  # answered, whatever the file holds
+        self.assertIn(r.status, (200, 401), label)
+
+    def test_malformed_files(self):
+        good = self.store_path.read_bytes()
+        doc = json.loads(good)
+        deep_label = dict(doc["devices"][0], label=json.loads("[" * 900 + "]" * 900))
+        cases = {
+            "deeply nested": b"[" * 100000,
+            "nested object": b'{"devices":' + b"[" * 50000,
+            "deep member": json.dumps({"devices": [deep_label]}).encode(),
+            "truncated": good[: len(good) // 2],
+            "binary": bytes(range(256)) * 8,
+            "not utf-8": b'{"devices":[{"device_id":"\xff\xfe"}]}',
+            "a list": b"[1,2,3]",
+            "devices a number": b'{"devices":5}',
+            "devices of odd things": b'{"devices":[1,"x",null,[],{"device_id":7}]}',
+            "huge number": b'{"devices":[{"device_id":"d","token_sha256":' + b"1" * 5000 + b"}]}",
+            "empty": b"",
+            "too large": b'{"devices":[]' + b" " * (pl.BearerFile.MAX_BYTES + 10) + b"}",
+        }
+        for label, data in cases.items():
+            with self.subTest(case=label):
+                self._put(data)
+                self._hold_answers(label)
+        self._put(good)
+        self.assertTrue(_wait_for(lambda: self.req("GET", "/v1/status", bearer=self.bearer).status == 200))
+
+    def test_not_a_regular_file(self):
+        os.unlink(self.store_path)
+        os.mkfifo(self.store_path, 0o600)
+        try:
+            self._hold_answers("a FIFO")
+        finally:
+            with contextlib.suppress(OSError):  # wake any reader still blocked on it
+                os.close(os.open(self.store_path, os.O_WRONLY | os.O_NONBLOCK))
+            os.unlink(self.store_path)
+        os.mkdir(self.store_path)
+        self._hold_answers("a folder")
+        os.rmdir(self.store_path)
+        os.symlink(self.store_path.name, self.store_path)  # a symlink loop
+        self._hold_answers("a symlink loop")
+        os.unlink(self.store_path)
+        self._hold_answers("missing")
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a mode 000 file")
+    def test_unreadable_file(self):
+        os.chmod(self.store_path, 0)
+        try:
+            self._hold_answers("mode 000")
+        finally:
+            os.chmod(self.store_path, 0o600)
+
+    def test_file_rewritten_while_stops_arrive(self):
+        good = self.store_path.read_bytes()
+        stop = threading.Event()
+
+        def churn():
+            i = 0
+            while not stop.is_set():
+                self._put([good, b"[" * 20000, good[:40], b"{}"][i % 4])
+                i += 1
+
+        t = threading.Thread(target=churn, daemon=True)
+        t.start()
+        try:
+            for i in range(10):
+                self._hold_answers(f"rewrite {i}")
+        finally:
+            stop.set()
+            t.join(5)
+
+    def test_snapshot_reads_need_no_file(self):
+        """The stop's lookup is memory only: it answers from the last read even with the file gone."""
+        self.assertEqual(self.link.bearers.peek(self.bearer).device_id, self.dev)
+        with mock.patch.object(pl.os, "stat", side_effect=AssertionError("file access")), \
+                mock.patch.object(pl.os, "open", side_effect=AssertionError("file access")):
+            self.assertEqual(self.link.bearers.peek(self.bearer).device_id, self.dev)
+            self.assertIsNone(self.link.bearers.peek(self.bearer + "x"))
+
+
+class TestCeilingAlwaysAdmitsAStop(LinkCase):
+    """RT3-02 with V-01: at the ceiling (the shipped 256), the newcomer's own oldest idle or
+    answered connection makes room, else the oldest idle or answered one of any address,
+    whatever the counts."""
+
+    cfg_overrides = {"handshake_timeout": 30.0, "max_inflight": 4}
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.assertEqual(self.link.cfg.max_connections, 256)
+        self.held: list[socket.socket] = []
+        self.polls: list[threading.Thread] = []
+
+    def tearDown(self) -> None:
+        for h in self.held:
+            with contextlib.suppress(OSError):
+                h.close()
+        self.gate.slow_paths.pop("/v1/pending", None)
+        for t in self.polls:
+            t.join(20)
+        super().tearDown()
+
+    def _busy_polls(self, bearer: str, n: int) -> None:
+        self.gate.slow_paths["/v1/pending"] = 6.0
+        for _ in range(n):
+            t = threading.Thread(target=lambda: self.req("GET", "/v1/pending", bearer=bearer), daemon=True)
+            t.start()
+            self.polls.append(t)
+        self.assertTrue(_wait_for(lambda: self.gate.active.get("/v1/pending", 0) >= n))
+        self.assertTrue(_wait_for(lambda: self.link._conn_total == n))  # the pairing's drain is over
+
+    def _fill(self, per_address: int) -> int:
+        need = self.link.cfg.max_connections - self.link._conn_total
+        made: list[socket.socket] = []
+        i = 0
+        while len(made) < need:
+            src = f"127.0.{1 + i // 200}.{1 + i % 200}"
+            i += 1
+            for _ in range(min(per_address, need - len(made))):
+                made.append(_raw_from(src, self.port))
+        self.held.extend(made)
+        self.assertTrue(_wait_for(lambda: self.link._conn_total == self.link.cfg.max_connections))
+        return i
+
+    def _three_holds(self) -> None:
+        for n in range(3):
+            t0 = time.monotonic()
+            r = self.req("POST", "/v1/hold", body=b"{}")
+            with self.subTest(hold=n):
+                self.assertEqual(r.status, 200)
+                self.assertLess(time.monotonic() - t0, 2.0)
+
+    def test_255_addresses_and_one_phone_poll(self):
+        _d, bearer = self.pair()
+        self._busy_polls(bearer, 1)
+        self.assertEqual(self._fill(1), 255)
+        self._three_holds()
+        self.assertNotIn("conn-limit", self.log.getvalue())
+
+    def test_127_addresses_by_two_and_two_phone_polls(self):
+        _d, bearer = self.pair()
+        self._busy_polls(bearer, 2)
+        self.assertEqual(self._fill(2), 127)
+        self._three_holds()
+        self.assertNotIn("conn-limit", self.log.getvalue())
+
+    def test_the_newcomers_own_oldest_goes_first(self):
+        phone_idle = _raw_from("127.0.0.1", self.port)  # the oldest connection on the link
+        time.sleep(0.1)
+        self.held.append(phone_idle)
+        self._fill(15)
+        noisy = self.held[1]
+        src = noisy.getsockname()[0]
+        newcomer = _raw_from(src, self.port)
+        self.held.append(newcomer)
+        try:
+            self.assertTrue(_closed(noisy, 2.0), "the newcomer's own oldest connection should make room")
+            self.assertFalse(_closed(phone_idle, 0.3), "another address's older connection should stay")
+            self.assertFalse(_closed(newcomer, 0.3))
+        finally:
+            self.assertNotIn("conn-limit", self.log.getvalue())
+
+
+class TestStopLatchFlag(LinkCase):
+    """RT3-04 and H3: a 2xx is a hold only with a true latch flag; the hold's own facts pass through."""
+
+    def test_success_without_a_true_latch_flag_is_502(self):
+        _dev, bearer = self.pair()
+        for doc in ({}, {"ok": True}, {"hold_latched": False}, {"hold_latched": "true"}, {"hold_latched": 1},
+                    [], "latched"):
+            for status in (200, 202):
+                for b in (None, bearer):
+                    with self.subTest(doc=doc, status=status, paired=b is not None):
+                        self.gate.answers["/v1/hold"] = (status, doc)
+                        r = self.req("POST", "/v1/hold", body=b"{}", bearer=b)
+                        self.assertEqual(r.status, 502)
+                        self.assertEqual(r.json()["code"], "LINK_HOLD_NOT_CONFIRMED")
+                        self.assertIs(r.json()["hold_latched"], False)
+
+    def test_estop_latched_alone_counts(self):
+        self.gate.answers["/v1/estop"] = (200, {"estop_latched": True})
+        r = self.req("POST", "/v1/estop", body=b"{}")
+        self.assertEqual(r.status, 200)
+        self.assertEqual(r.json(), {"estop_latched": True})
+
+    def test_gate_refusals_pass_through_with_their_own_flags(self):
+        self.gate.answers["/v1/hold"] = (500, {"hold_latched": False, "detail": "x"})
+        r = self.req("POST", "/v1/hold", body=b"{}")
+        self.assertEqual(r.status, 500)
+        self.assertEqual(r.json(), {"hold_latched": False})
+
+    def test_hold_complete_and_watchdog_notified_pass_through(self):
+        full = {"hold_latched": True, "estop_latched": True, "rate_limited": False, "hold_complete": True,
+                "watchdog_notified": False, "already_latched": False, "audit_hash": "b" * 64,
+                "is_hardware_estop": False, "reason": "x", "mode": "SIMULATION", "watchdog": {"url": "u"},
+                "auto_demote": {}, "new_member": 1}
+        self.gate.answers["/v1/hold"] = (200, full)
+        r = self.req("POST", "/v1/hold", body=b"{}")
+        self.assertEqual(r.json(), {"hold_latched": True, "estop_latched": True, "rate_limited": False,
+                                    "hold_complete": True, "watchdog_notified": False})
+        _dev, bearer = self.pair()
+        r = self.req("POST", "/v1/hold", body=b"{}", bearer=bearer)
+        self.assertEqual(set(r.json()), {"hold_latched", "estop_latched", "rate_limited", "hold_complete",
+                                         "watchdog_notified", "already_latched", "audit_hash", "is_hardware_estop"})
+        # Without them (the 0.8.0 gate) nothing is made up.
+        del self.gate.answers["/v1/hold"]
+        r = self.req("POST", "/v1/hold", body=b"{}")
+        self.assertNotIn("hold_complete", r.json())
+        self.assertNotIn("watchdog_notified", r.json())
+
+
+class TestUsedPairingCode(LinkCase):
+    """AR1-06, F3, AR4-11: a used code is answered as used, then as expired; anything else with no
+    window stays 403 LINK_NO_PAIRING_WINDOW. None of them reaches the gate."""
+
+    def _attempt(self, code):
+        return self.req("POST", "/v1/pair/complete", body=json.dumps({"one_time_code": code, "kind": "phone"}).encode())
+
+    def test_used_then_expired(self):
+        wid = "pair-" + secrets.token_hex(4)
+        pl.write_pairing_window(self.pdir, pairing_id=wid, expires_at_ms=int((time.time() + 2.0) * 1000),
+                                code_sha256=GOOD_CODE_SHA256)
+        self.assertEqual(self._attempt(GOOD_CODE).status, 200)
+        before = self.gate.count()
+        for _ in range(2):
+            r = self._attempt(GOOD_CODE)
+            self.assertEqual(r.status, 401)
+            self.assertEqual(r.json()["code"], "PAIRING_CODE_USED")
+        for code in (WRONG_CODE, "", None, 7):
+            with self.subTest(code=code):
+                r = self._attempt(code)
+                self.assertEqual(r.status, 403)
+                self.assertEqual(r.json()["code"], "LINK_NO_PAIRING_WINDOW")
+        r = self.req("POST", "/v1/pair/complete", body=b"not json")
+        self.assertEqual(r.json()["code"], "LINK_NO_PAIRING_WINDOW")
+        time.sleep(2.1)
+        r = self._attempt(GOOD_CODE)
+        self.assertEqual(r.status, 401)
+        self.assertEqual(r.json()["code"], "PAIRING_CODE_EXPIRED")
+        self.assertEqual(self.gate.count(), before)
+
+    def test_two_at_once_one_is_used(self):
+        self.open_window()
+        window = self.link._open_window()
+        self.assertTrue(self.link._take_window(window))
+        self.assertFalse(self.link._take_window(window))
+        r = self._attempt(GOOD_CODE)
+        self.assertEqual(r.status, 401)
+        self.assertEqual(r.json()["code"], "PAIRING_CODE_USED")
+        self.assertEqual(self.gate.count(), 0)
+
+    def test_memory_is_bounded(self):
+        for i in range(pl.PAIR_USED_MAX + 10):
+            with self.link._pair_lock:
+                self.link._remember_used_locked(f"{i:064x}", int(time.time() * 1000) + 60000)
+        self.assertLessEqual(len(self.link._pair_used), pl.PAIR_USED_MAX)
+
+
+class TestCheckTurn(LinkCase):
+    """RT3-14: a check that failed upstream gives its turn back; one past the check timeout is 504."""
+
+    cfg_overrides = {"check_interval_s": 20.0}
+
+    def test_5xx_gives_the_turn_back(self):
+        _d, bearer = self.pair()
+        for status in (500, 502, 503):
+            with self.subTest(status=status):
+                self.gate.answers["/v1/check"] = (status, {"detail": "x"})
+                self.assertEqual(self.req("POST", "/v1/check", body=b"{}", bearer=bearer).status, status)
+        del self.gate.answers["/v1/check"]
+        self.assertEqual(self.req("POST", "/v1/check", body=b"{}", bearer=bearer).status, 200)
+        r = self.req("POST", "/v1/check", body=b"{}", bearer=bearer)
+        self.assertEqual(r.status, 429)
+        self.assertEqual(r.json()["code"], "LINK_CHECK_RATE_LIMITED")
+
+    def test_gate_down_gives_the_turn_back(self):
+        _d, bearer = self.pair()
+        self.assertEqual(self.req("GET", "/v1/status", bearer=bearer).status, 200)
+        with mock.patch.object(self.link, "_upstream", side_effect=ConnectionRefusedError()):
+            # the bearer check needs the device list: answer it from a fresh cache
+            self.link._gate_devices_at = time.monotonic() + 3600
+            r = self.req("POST", "/v1/check", body=b"{}", bearer=bearer)
+        self.assertEqual(r.status, 502)
+        self.assertEqual(r.json()["code"], "LINK_GATE_UNREACHABLE")
+        self.assertEqual(self.req("POST", "/v1/check", body=b"{}", bearer=bearer).status, 200)
+
+    def test_past_the_check_timeout_is_504_and_keeps_the_turn(self):
+        self.link.cfg.check_timeout = 0.5
+        _d, bearer = self.pair()
+        self.gate.slow_paths["/v1/check"] = 2.0
+        t0 = time.monotonic()
+        r = self.req("POST", "/v1/check", body=b"{}", bearer=bearer)
+        self.assertEqual(r.status, 504)
+        self.assertEqual(r.json()["code"], "LINK_CHECK_TIMEOUT")
+        self.assertLess(time.monotonic() - t0, 1.8)
+        self.gate.slow_paths.pop("/v1/check")
+        r = self.req("POST", "/v1/check", body=b"{}", bearer=bearer)
+        self.assertEqual(r.json()["code"], "LINK_CHECK_RATE_LIMITED")
+
+
+class TestNoRealPorts(unittest.TestCase):
+    """RT3-20: no test can reach the real gate (8785) or phone link (8795). The real socket calls
+    are replaced by a recorder here, so even a broken guard sends nothing."""
+
+    def test_connect_and_bind_refused_before_any_packet(self):
+        import http.client
+
+        import port_guard
+
+        calls: list = []
+        with mock.patch.object(port_guard, "_real_connect", lambda _s, a: calls.append(a)), \
+                mock.patch.object(port_guard, "_real_connect_ex", lambda _s, a: calls.append(a) or 0), \
+                mock.patch.object(port_guard, "_real_bind", lambda _s, a: calls.append(a)):
+            for port in sorted(port_guard.REAL_PORTS):
+                for host in ("127.0.0.1", "localhost", "192.168.1.20"):
+                    with self.subTest(host=host, port=port), socket.socket() as s:
+                        with self.assertRaises(PermissionError):
+                            s.connect((host, port))
+                        with self.assertRaises(PermissionError):
+                            s.connect_ex((host, port))
+                        with self.assertRaises(PermissionError):
+                            s.bind((host, port))
+                with self.assertRaises(PermissionError):
+                    socket.create_connection(("127.0.0.1", port), timeout=1)
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+                with self.assertRaises(PermissionError):
+                    c.request("GET", "/v1/health")
+                c.close()
+            with socket.socket() as s:
+                s.connect(("127.0.0.1", 9))  # any other port reaches the (recorded) real call
+        self.assertEqual(calls, [("127.0.0.1", 9)])
+        self.assertEqual(port_guard.REAL_PORTS, {8785, 8795})
+
+
+def test_graft_cell_url_is_not_in_a_tests_environment():
+    """RT3-20: conftest removes it from every test, so nothing a test runs finds the real gate."""
+    assert "GRAFT_CELL_URL" not in os.environ
