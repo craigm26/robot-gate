@@ -2,6 +2,55 @@
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-12
+
+### Added
+
+- **`bob.sequence`: one approval for a named chain of steps.** A goal of at most 80 characters
+  and 1 to 24 named steps (a point or a named pose, an optional gripper percentage, an optional
+  chess move). One AUTHORIZE at L2 runs the whole chain; at L1 the gate answers
+  `SEQUENCE_NEEDS_L2`. The gate runs the chain on its own thread and checks every step again
+  right before it is sent: trust tier, armed state, ROBOT.md, the E-stop statement, the
+  envelope and the swept path. While a chain runs, other moves get `SEQUENCE_RUNNING`. A step
+  goes out only after the servos read back within 5 degrees of the last one
+  (`SEQUENCE_NOT_ARRIVED` otherwise), and a step that changes the gripper waits for the jaw.
+- **`GET /v1/activity`:** what the arm is doing now, in plain words: `idle`,
+  `waiting_approval`, `running` (step i of N, its name and the next one), `done`, `refused`
+  or `stopped`. Paired phones read it through the phone link.
+- **A HOLD during a chain opens the gripper first if a piece is held.** The HOLD latches first,
+  then the gate sends one bounded gripper-open write (at most 0.5 s). The HOLD reply, including
+  a phone's stop through the link, carries `gripper_released`: `true`, `false`,
+  `"not_needed"`, or `"in_progress"` for a second HOLD while the first open is in flight.
+  A fault in the middle of a chain (a tripped or silent watchdog, a live check that is no
+  longer valid, the envelope, an unreachable point, a write error) is handled the same way.
+  A person's own disarm or demotion stops the chain with no HOLD and no gripper open.
+- **Camera frames for paired phones.** `GET /v1/camera/frame.jpg?source=wrist|oakd`, with the
+  frame's age in `X-Camera-Frame-Age-Ms`; `/v1/ready` reports `camera.offered` and the sources.
+  The camera is off unless the cell's `gate.yaml` says `phone_link: {camera: true}`. The gate
+  and the link read that on every request, so turning it on or off takes effect at once, and an
+  open stream from a phone ends when it is turned off. A phone needs the new `camera` scope.
+  Frames are never stored. Camera routes answer only requests addressed to the robot itself
+  (loopback names, the bind address or this machine's host name); any other Host gets 421
+  `CAMERA_HOST_NOT_ALLOWED`.
+
+### Changed
+
+- **A move the arm cannot reach is refused.** When the inverse kinematics lands more than 5 mm
+  from the requested point, the gate answers `IK_UNREACHABLE` instead of moving somewhere
+  else. The envelope and swept-path checks use the forward kinematics of the joints that would
+  actually be sent.
+- `go-live`'s check run uses the cell's own pick tool name (such as `arm.reach`), not only
+  `arm.move_bounded`.
+- `phone on --camera` and `phone serve --camera` no longer turn the camera on by themselves;
+  `gate.yaml` decides.
+
+### Notes
+
+- On an arm whose kinematic model is not calibrated, many points are now refused with
+  `IK_UNREACHABLE` that 0.9.0 would have sent to a different place. That is the intended
+  change. Calibrate the link lengths and joint zeros before relying on point moves.
+- New holes are listed in `docs/GATE_HOST_HARDENING.md` under "Remaining holes".
+
 ## [0.9.0] - 2026-12-12
 
 ### Added

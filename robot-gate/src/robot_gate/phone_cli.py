@@ -1599,8 +1599,8 @@ def cmd_serve(args: Any, out: TextIO | None = None) -> int:
         kw["person_surfaces"] = person
     if model is not None:
         kw["model_surfaces"] = model
-    # Off unless turned on at the robot: --camera, or gate.yaml phone_link.camera: true (read once,
-    # at start; a change counts from the link's next start).
+    # Reported in the link's hello only. Whether a frame is served is decided on each request by
+    # gate.yaml phone_link.camera: true, at the link and again at the gate.
     kw["camera"] = bool(getattr(args, "camera", False)) or camera_in_gate_yaml(cell)
     cfg = pl.Config(
         cell_dir=cell, state_dir=Path(sdir).expanduser().resolve() if sdir else None,

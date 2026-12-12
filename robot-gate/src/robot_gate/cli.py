@@ -6104,8 +6104,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--camera",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Let paired phones view the robot's camera (one frame at a time, never stored); --no-camera "
-        "turns it off (default: keep what the link's service says; off on a new one)",
+        help="Let the phone link pass camera frames to paired phones (one frame at a time, never stored). "
+        "The camera is on only while gate.yaml says phone_link: camera: true, read on each request; this "
+        "flag alone turns nothing on. --no-camera stops the link passing frames (default: keep what the "
+        "link's service says; off on a new one)",
     )
     p_pon.set_defaults(func=_cmd_phone_on)
 
@@ -6182,7 +6184,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_psv.add_argument(
         "--camera",
         action="store_true",
-        help="Let paired phones view the robot's camera (also on when gate.yaml says phone_link: camera: true)",
+        help="Let the link pass camera frames to paired phones. The camera is on only while gate.yaml "
+        "says phone_link: camera: true; this flag alone turns nothing on",
     )
     p_psv.set_defaults(func=_cmd_phone_serve)
 
