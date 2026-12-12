@@ -145,6 +145,9 @@ class TrustLadder:
         self.primary_robot_id: str | None = None
         self._disk_sig: tuple[int, int] | None = None
         self._syncing = False
+        #: Called after every demotion with ``(robot_id, reason)``. The gate disarms there: any
+        #: demote leaves the motors disarmed, whoever asked for it.
+        self.on_demote: Any = None
         if state_path is not None and state_path.exists():
             self._load()
 
@@ -421,11 +424,17 @@ class TrustLadder:
         rec.demotions += 1
         rec.last_event = f"demoted:{prev.name}->{new_lvl.name} ({reason})"
         rec.updated_at = time.time()
-        sha = self._record_event(
-            robot_id,
-            "trust.auto_demote",
-            {"from": prev.name, "to": new_lvl.name, "reason": reason},
-        )
+        try:
+            sha = self._record_event(
+                robot_id,
+                "trust.auto_demote",
+                {"from": prev.name, "to": new_lvl.name, "reason": reason},
+            )
+        finally:
+            # The level is lowered in memory above; the motors are disarmed even when the file
+            # write fails.
+            if self.on_demote is not None:
+                self.on_demote(robot_id, reason)
         return {
             "robot_id": robot_id,
             "from": prev.name,

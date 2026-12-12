@@ -1810,6 +1810,8 @@ class RobotGateRuntime:
         # The server ladder is the one authoritative trust store (RG-6); its record for this cell
         # is mirrored at the top of trust_ladder.json for the Workbench and hooks to read.
         self.trust_ladder.primary_robot_id = self._active_robot_id()
+        # Any demote disarms (the route, a HOLD, a fault, full auto ending, a lower tier on disk).
+        self.trust_ladder.on_demote = self._disarm_on_demote
         self.semantic_registry = SemanticWorldRegistry()
         self._inbox_path = state_dir / "ratchet_inbox.json"
         self.ratchet_inbox: list[dict[str, Any]] = self._load_or_init_inbox()
@@ -1949,6 +1951,15 @@ class RobotGateRuntime:
             hitl = getattr(self, "hitl", None)
             if hitl is not None:
                 hitl.void_attestation(f"left_armed_mode:{value}")
+
+    def _disarm_on_demote(self, robot_id: str, reason: str) -> None:
+        """Called by the trust ladder after every demotion: the motors are disarmed. Leaving
+        armed voids the E-stop statement (the mode setter does it), so the next arm needs a new
+        statement and a new approval."""
+        try:
+            self.mode = "sim"
+        finally:
+            self._mode = "sim"
 
     def _commit_armed(self) -> bool:
         """Set the mode to armed unless a HOLD is latched (the caller holds the lock). Returns
@@ -3208,7 +3219,8 @@ class RobotGateRuntime:
             "live_check": bool(latch_ok),
             "estop_statement": att is not None,
             "evidence": rec.level > TrustLevel.L0_OBSERVE or have >= needed,
-            "arm": mode == "armed",
+            # Armed counts only at L1 or higher: at L0 no live move is possible.
+            "arm": mode == "armed" and rec.level >= TrustLevel.L1_ATOMIC_ASSIST,
         }
         steps = [{"id": sid, "done": bool(done[sid]), "where": where} for sid, where in READY_STEPS]
         blocked_by: str | None = None
@@ -4378,7 +4390,7 @@ class RobotGateRuntime:
                 self.active_frozen_skill_hash = resolved_skill_hash
                 self.active_frozen_skill_name = resolved_skill_name
 
-            disarmed_unapproved = False  # only a sim_only rehearsal disarms, and it returned above
+            disarmed_unapproved = False  # the sim_only rehearsal path returned above
 
             armed_now = False
             arm_error: str | None = None
@@ -4412,6 +4424,13 @@ class RobotGateRuntime:
                         decision="DENY",
                         details={"reason": arm_msg, "with_promotion": True},
                     )
+            # A promotion arms only through its own approved arm above: without one it never
+            # leaves the cell armed at the new tier.
+            disarmed_without_arm = False
+            if not armed_now and self._mode == "armed":
+                self.mode = "sim"
+                self._mode = "sim"
+                disarmed_without_arm = True
             # What stood in for the hardwired E-stop check. Live: the signed E-stop attestation bound
             # into the approval (a person's statement, not machine verification). Sim rehearsal:
             # the operator booleans, which grant nothing live.
@@ -4457,6 +4476,7 @@ class RobotGateRuntime:
                     "servo_max_t": servo_preflight.get("max_temp_c") if servo_preflight else None,
                     "trust_sha256": res["sha256"],
                     **hitl_fields,
+                    "disarmed_promotion_without_arm": disarmed_without_arm,
                 },
             )
             return True, 200, {

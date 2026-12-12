@@ -723,6 +723,9 @@ def test_bob_l0_to_l3_progression_live_arm_speed_caps_and_autodemote(tmp_path: P
     assert p2.status_code == 200
     assert p2.json()["to"] == "L2_SUPERVISED_CHAIN"
     assert p2.json()["speed_cap_pct"] == 60
+    # A promotion without arm leaves the motors disarmed at the new tier: arm again, approved.
+    assert p2.json()["armed"] is False and runtime.mode == "sim"
+    assert ck.arm().status_code == 200
 
     # L2 enforces <= 60% speed cap even when caller requests 95%, and table move STILL DENYs!
     m_l2 = ck.live_move({"pose": "home", "speed_pct": 95, "live_hardware": True, "confirm_hardware_estop": True})
