@@ -1871,6 +1871,49 @@ def _normalize_plan_args(args: dict[str, Any]) -> tuple[dict[str, Any], str | No
     return out, None
 
 
+def _hold_serving_gate(reason: str, *, timeout_s: float = 3.0) -> dict[str, Any]:
+    """POST /v1/hold to the gate on the cell URL (GRAFT_CELL_URL, default 127.0.0.1:8785).
+    Says whether a gate answered and whether it reports the HOLD latched. Never raises."""
+    import os
+    import urllib.error
+    import urllib.request
+
+    url = (os.environ.get("GRAFT_CELL_URL") or "http://127.0.0.1:8785").strip().rstrip("/")
+    out: dict[str, Any] = {"url": url, "answered": False, "hold_latched": False, "status": None, "error": None}
+    req = urllib.request.Request(
+        f"{url}/v1/hold",
+        data=json.dumps({"reason": reason}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            status, raw = int(getattr(resp, "status", 200)), resp.read()
+    except urllib.error.HTTPError as exc:
+        status, raw = int(exc.code), exc.read() if exc.fp is not None else b""
+    except Exception as exc:  # noqa: BLE001 - nothing answered; said so below
+        out["error"] = f"{type(exc).__name__}: {exc}"[:240]
+        out["say"] = f"no gate answered at {url} ({out['error']}); only this MCP server's own runtime is held"
+        return out
+    out["answered"] = True
+    out["status"] = status
+    try:
+        body = json.loads(raw or b"{}")
+    except ValueError:
+        body = {}
+    latched = bool(200 <= status < 300 and isinstance(body, dict) and body.get("hold_latched") is True)
+    out["hold_latched"] = latched
+    if isinstance(body, dict):
+        out["hold_complete"] = body.get("hold_complete")
+    out["say"] = (
+        f"the gate at {url} reports the HOLD latched"
+        if latched
+        else f"something answered at {url} (HTTP {status}) but did not report a latched HOLD"
+    )
+    return out
+
+
 class RobotGateMCPServer:
     """Stateful MCP JSON-RPC 2.0 handler backed by RobotGateRuntime."""
 
@@ -2043,7 +2086,14 @@ class RobotGateMCPServer:
             }
 
         if name == "robot_estop":
-            return self.runtime.latch_estop(str(args.get("reason", "mcp_agent_estop")))
+            reason = str(args.get("reason", "mcp_agent_estop"))
+            pusher_sent_before = self.runtime._pusher_stop_sent_for_current_hold()
+            self.runtime.latch_hold_flags(reason)
+            # The gate that serves the cell (and owns the servo bus) is a separate process: latch
+            # it too, then finish this runtime's own HOLD. Both results are reported.
+            serving = _hold_serving_gate(reason)
+            out = self.runtime.latch_estop(reason, _pusher_sent_before=pusher_sent_before)
+            return {**out, "serving_gate": serving}
 
         if name == "robot_verify_audit":
             ver = verify_audit_chain(self.root / self.config.audit_path)
