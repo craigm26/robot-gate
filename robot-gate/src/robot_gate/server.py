@@ -357,6 +357,8 @@ STOP_BODY_WAIT_S = 1.0
 CODE_LIVE_CHECK_INVALID = "LIVE_CHECK_INVALID"
 CODE_EVIDENCE_INCOMPLETE = "EVIDENCE_INCOMPLETE"
 CODE_WATCHDOG_BLOCKED = "WATCHDOG_BLOCKED"
+#: The margin over the jaw's travel estimate a sequence step that changes the gripper waits.
+SEQUENCE_JAW_MARGIN_S = 0.1
 #: The live check (or the baseline capture) cannot run now: armed, full auto, the autonomy
 #: runner on, a move in flight, or another check running.
 CODE_CHECK_NOT_NOW = "CHECK_NOT_NOW"
@@ -5021,8 +5023,9 @@ class RobotGateRuntime:
     def _sequence_settle(self, run: Any, prev_joints: dict[str, float], prev_grip: float | None,
                          body: dict[str, Any]) -> None:
         """Wait until the servos read one step's commanded arm joints, within
-        ``sequence_arrive_tolerance_deg`` (the gripper is left out: a piece stops it), before the
-        next step is sent. Bounded by the step's travel estimate (the largest joint or gripper
+        ``sequence_arrive_tolerance_deg`` (the gripper is left out: a piece stops it), and, when
+        the step changes the gripper, for at least the jaw's travel estimate plus a margin (at most
+        ``sequence_settle_max_s``), before the next step is sent. Bounded by the step's travel estimate (the largest joint or gripper
         travel at the step's speed) plus ``sequence_arrive_margin_s``, and by the 120 s limit.
         The stop reasons are checked while waiting; a stop ends the wait at once. Not reached by
         the bound: the run records a fault (``SEQUENCE_NOT_ARRIVED``), which stops the chain with
@@ -5034,6 +5037,7 @@ class RobotGateRuntime:
             d_steps = 2048.0 if before is None else abs(float(deg) - float(before)) / 360.0 * 4096.0
             travel = max(travel, d_steps / speed)
         grip = body.get("gripper_pct")
+        jaw_s = 0.0
         if grip is not None:
             g_speed = max(50.0, min(speed, float(GRIPPER_MAX_SPEED_STEPS_S)))
             if prev_grip is None:
@@ -5041,23 +5045,33 @@ class RobotGateRuntime:
             else:
                 g_steps = float(abs(self.servo_bus.pct_to_gripper_steps(float(grip))
                                     - self.servo_bus.pct_to_gripper_steps(float(prev_grip))))
-            travel = max(travel, g_steps / g_speed)
-        end = min(time.monotonic() + travel + float(self.sequence_arrive_margin_s), run.deadline_monotonic)
+            jaw_s = g_steps / g_speed
+            travel = max(travel, jaw_s)
+        start = time.monotonic()
+        end = min(start + travel + float(self.sequence_arrive_margin_s), run.deadline_monotonic)
+        # A step that changes the gripper also waits for the jaw: its travel estimate plus a
+        # margin, at most sequence_settle_max_s (FIXLIST-091-2 N2). The arm read cannot tell.
+        jaw_end = start
+        if jaw_s > 0:
+            jaw_end = start + max(0.0, min(jaw_s + SEQUENCE_JAW_MARGIN_S, float(self.sequence_settle_max_s)))
         targets: dict[str, int] = {}
         for jn, deg in (body.get("joints_deg") or {}).items():
             if jn == "gripper" or jn not in BOB_JOINT_ZERO_STEPS:
                 continue
             targets[jn] = int(self.servo_bus.joint_deg_to_steps(jn, float(deg))[0])
         tol_steps = float(self.sequence_arrive_tolerance_deg) / 360.0 * 4096.0
+        arrived = False
         while True:
             stop = self._sequence_stop_reason(run)
             if stop is not None:
                 if stop[2] and getattr(run, "fault", None) is None:
                     run.fault = stop  # a fault seen while waiting is the run's, also after the last step
                 return
-            if self._servos_at(targets, tol_steps):
-                return
-            if time.monotonic() >= end:
+            arrived = arrived or self._servos_at(targets, tol_steps)
+            if arrived:
+                if time.monotonic() >= jaw_end:
+                    return
+            elif time.monotonic() >= end:
                 if getattr(run, "fault", None) is None:
                     run.fault = ("SEQUENCE_NOT_ARRIVED", bob_sequence.words_for("SEQUENCE_NOT_ARRIVED"), True)
                 return
