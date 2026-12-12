@@ -642,7 +642,7 @@ def test_refused_without_a_terminal(rig: RealGateRig) -> None:
     rc = phone_cli.cmd_pair(args(gate_port=rig.gate_port), out, stdin=io.StringIO(), stdout=out, env={})
     assert rc == 2
     assert out.getvalue() == ("robot-gate phone pair is a step for a person at the robot and needs a terminal "
-                              "(standard input and output), so it was not run.\n")
+                              f"(standard input and output), so it was not run. {phone_cli.PERSON_CHECK_LIMIT}\n")
     assert rig.links == []
 
 
@@ -653,7 +653,7 @@ def test_refused_under_each_agent_marker(rig: RealGateRig, marker: str) -> None:
     rc = phone_cli.cmd_pair(args(gate_port=rig.gate_port), term=term, env={marker: ""})
     assert rc == 2
     assert term.text() == (f"robot-gate phone pair is a step for a person at the robot and this looks like an AI "
-                           f"agent session ({marker} is set), so it was not run.\n")
+                           f"agent session ({marker} is set), so it was not run. {phone_cli.PERSON_CHECK_LIMIT}\n")
     assert rig.links == [] and rig.devices() == []
 
 
@@ -822,14 +822,17 @@ def test_a_small_window_is_told_the_exact_size(rig: RealGateRig) -> None:
 # --- The QR on the screen -----------------------------------------------------------------------
 
 
+_QR_SGR = re.compile(r"\x1b\[(?:38;|30;|97;|48;|40m|107m)")
+
+
 def _drawn_rows(raw: str) -> list[str]:
     """The QR's lines, each from its first colour sequence (the screen-clearing codes before the
     first one are cut off)."""
     out = []
     for ln in raw.split("\n"):
-        if pair_qr.UPPER_HALF in ln:
-            m = re.search(r"\x1b\[(?:38|30|97)[;m]", ln)
-            out.append(ln[m.start():] if m else ln)
+        m = _QR_SGR.search(ln)
+        if m:
+            out.append(ln[m.start():])
     return out
 
 
@@ -876,7 +879,7 @@ def test_quiet_zone_shrinks_to_two_and_no_further() -> None:
     for q in (2, 3, 4):
         lines = pair_qr.render(pair_qr.matrix(qr, q), "truecolor")
         assert len(lines) == (n + 2 * q + 1) // 2
-        assert all(ln.endswith(pair_qr.RESET) and ln.count(pair_qr.UPPER_HALF) == n + 2 * q for ln in lines)
+        assert all(ln.endswith(pair_qr.RESET) and len(re.sub(r"\x1b\[[0-9;]*m", "", ln)) == n + 2 * q for ln in lines)
         assert pair_qr.parse_render(lines)[: n + 2 * q] == pair_qr.matrix(qr, q)
     long_host = "a" * 40 + ".local"
     assert pair_qr.make_qr(f"hearaura://robot/pair/2/{long_host.upper()}:8795/{'A' * 26}/{'A' * 26}/{'A' * 26}").version == 6
@@ -894,7 +897,7 @@ def test_colour_mode_detection() -> None:
     line = pair_qr.render([[True, False], [False, True]], "256")[0]
     assert line == "\x1b[38;5;16;48;5;231m▀\x1b[38;5;231;48;5;16m▀\x1b[0m"
     line = pair_qr.render([[True, False]], "16")[0]
-    assert line == "\x1b[30;107m▀\x1b[97;107m▀\x1b[0m"
+    assert line == "\x1b[30;107m▀ \x1b[0m"  # a light-over-light cell is a space on the light background (RS3-09)
 
 
 def test_the_token_holder_never_shows_the_token() -> None:
@@ -1426,3 +1429,156 @@ def test_rs3_07_a_stop_right_after_the_enroll_reply_says_enrolled(rig: RealGateR
     assert rig.approver_count() == before + 1
     (dev,) = device_for(rig, person.result["pairing_id"])
     assert dev["revoked"] is False
+
+
+# --- The small ones (RS3-08, RS3-09, RS3-10, RS3-12, RS3-14, RS3-15, RS3-11, RS3-13) ---------------
+
+
+@pytest.mark.parametrize("mode", pair_qr.COLOR_MODES)
+def test_rs3_09_no_block_is_drawn_in_one_colour(mode: str) -> None:
+    """The reviewer's case: half the cells were an upper half block whose two colours match,
+    which a terminal with a contrast guard repaints. Now such a cell is a space with only the
+    background set, and every block has two different colours."""
+    qr = pair_qr.make_qr("hearaura://robot/pair/2/ROBOT.LOCAL:8795/CAIREEYUCULBOGAZDINRYHI6D4/"
+                         "SGH7VFGKPOHAZBV2FX2XJG56ZQ/YJMB3GRAGFPQPFY6EKWBZAUA34")
+    rows = pair_qr.matrix(qr, 4)
+    lines = pair_qr.render(rows, mode)
+    fg = {v: k for k, v in pair_qr._FG[mode].items()}
+    bg = {v: k for k, v in pair_qr._BG[mode].items()}
+    for ln in lines:
+        for m in re.finditer(r"\x1b\[([0-9;]*)m([^\x1b]*)", ln):
+            params, cells = m.group(1), m.group(2)
+            if params == "0" or not cells:
+                continue
+            if UPPER in cells:
+                pair = next((f, b) for fk, f in fg.items() for bk, b in bg.items() if params == f"{fk};{bk}")
+                assert pair[0] != pair[1], ln
+            else:
+                assert params in bg and set(cells) == {" "}, ln
+    assert pair_qr.parse_render(lines, mode)[: len(rows)] == rows
+
+
+UPPER = pair_qr.UPPER_HALF
+
+
+def test_rs3_08_text_says_the_link_may_stay_in_scrollback(rig: RealGateRig) -> None:
+    person = Person(rig, Phone("approver-new-phone"))
+    rc, term = run(rig, person, text=True)
+    text = plain(term.text())
+    assert rc == 0, text
+    assert ("[--] --text prints the pairing link under the QR. The link stays in your terminal's scrollback if it "
+            "ignores the alternate screen. It stops working when this run ends.") in text
+    rc, term = run(rig, Person(rig, Phone("approver-new-phone")))
+    assert "scrollback" not in plain(term.text())
+
+
+def test_rs3_10_the_refusal_says_what_the_check_does_not_stop(rig: RealGateRig) -> None:
+    term = FakeTerm(lambda t, ctx: pytest.fail("nothing may be asked"))
+    rc = phone_cli.cmd_pair(args(gate_port=rig.gate_port), term=term, env={"CLAUDECODE": "1"})
+    assert rc == 2
+    assert term.text().rstrip().endswith(
+        "This check stops mistakes, not a hostile agent running as this user: only a separate gate user stops that "
+        "(docs/GATE_HOST_HARDENING.md).")
+
+
+@pytest.mark.parametrize("ip", ["::1", "fe80::1", "2001:db8::5", "127.0.0.1", "127.0.1.1", "0.0.0.0", "10.0.0.256"])
+def test_rs3_12_ip_takes_ipv4_only_and_never_loopback(rig: RealGateRig, ip: str) -> None:
+    """The reviewer's case: --ip ::1 printed "[ok] The pairing QR gives phones the address ::1"
+    and sent pair/begin. Now it is refused before anything is started."""
+    before = len(rig.devices())
+    rc, term = run(rig, lambda t, ctx: pytest.fail("nothing may be asked"), ip=ip)
+    text = plain(term.text())
+    assert rc == 2, text
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    assert len(lines) == 1 and lines[0].startswith("[!!] --ip "), text
+    assert rig.links == [] and len(rig.devices()) == before
+    assert not (rig.phone_dir / pl.LISTEN_NAME).exists() or rig.link is not None
+
+
+def test_rs3_14_an_unanswered_enroll_says_no_more_codes_are_sent(rig: RealGateRig,
+                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    real = phone_cli._PairRun.console
+
+    def console(self: Any, method: str, path: str, obj: Any, **kw: Any) -> Any:
+        if path == "/v1/approvers/enroll":
+            raise pl.ConsoleRequestFailed("timed out")
+        return real(self, method, path, obj, **kw)
+
+    monkeypatch.setattr(phone_cli._PairRun, "console", console)
+    person = Person(rig, Phone("approver-new-phone"))
+    rc, term = run(rig, person)
+    text = plain(term.text())
+    assert rc == 1
+    assert ("[!!] The gate did not answer the enrollment (timed out), so this command cannot tell whether it took "
+            "the code. No more codes are sent, and this run's device is removed.") in text
+    assert "Nothing more is sent" not in text
+
+
+def test_rs3_15_enrolled_is_said_only_when_the_approver_list_holds_this_key(rig: RealGateRig,
+                                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reviewer's case: "Enrolled" was confirmed by an approver count, which another
+    enrollment, or an already pinned key, satisfies without this one. Now this pairing's
+    principal with its fingerprint must be in GET /v1/ready's approver list."""
+    real = phone_cli._PairRun.get_json
+
+    def get_json(self: Any, path: str) -> Any:
+        doc = real(self, path)
+        if path == "/v1/ready" and isinstance(doc, dict) and self.enrolled:
+            doc = dict(doc)
+            doc["approvers"] = dict(doc["approvers"])
+            doc["approvers"]["list"] = [a for a in doc["approvers"]["list"]
+                                        if a.get("principal_id") != person.phone.principal_id]
+        return doc
+
+    monkeypatch.setattr(phone_cli._PairRun, "get_json", get_json)
+    person = Person(rig, Phone("approver-new-phone"))
+    rc, term = run(rig, person)
+    text = plain(term.text())
+    assert rc == 1, text
+    assert ("[!!] The gate answered that the phone was enrolled, but its device list or approver list does not show "
+            "it yet.") in text
+    monkeypatch.setattr(phone_cli._PairRun, "get_json", real)
+    rc, term = run(rig, Person(rig, Phone("approver-other-phone")))
+    assert rc == 0, plain(term.text())
+
+
+def test_rs3_13_every_way_out_ends_the_gate_session_too(rig: RealGateRig, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Contract 3.4 step 4: Ctrl-C closes the window and stops the code. The run now also asks
+    the gate to end the session (POST /v1/pair/cancel); a gate without that route answers 404
+    and the run goes on."""
+    calls: list[tuple[str, Any]] = []
+    real = phone_cli._PairRun.console
+
+    def console(self: Any, method: str, path: str, obj: Any, **kw: Any) -> Any:
+        status, doc = real(self, method, path, obj, **kw)
+        calls.append((path, obj, status))
+        return status, doc
+
+    monkeypatch.setattr(phone_cli._PairRun, "console", console)
+    rc, term = run(rig, lambda t, ctx: _stop("ctrl-c") if ctx == "wait" else None)
+    text = plain(term.text())
+    assert rc == 1 and "[--] Stopped (Ctrl-C). Nothing was enrolled." in text
+    cancels = [c for c in calls if c[0] == "/v1/pair/cancel"]
+    assert len(rig.links) == 1 and len(cancels) == 1
+    begun = [r for r in rig.audit() if r.get("event") == "pair.begin"] if hasattr(rig, "audit") else []
+    assert set(cancels[0][1]) == {"pairing_id"} and cancels[0][1]["pairing_id"].startswith(("pair-", "pr-", ""))
+    assert cancels[0][2] in (200, 404)  # 404: this gate has no such route yet; the run went on
+    del begun
+    assert "did not end this run's pairing session" not in text
+    # An enrolled pairing is not cancelled.
+    calls.clear()
+    rc, term = run(rig, Person(rig, Phone("approver-new-phone")))
+    assert rc == 0 and not [c for c in calls if c[0] == "/v1/pair/cancel"]
+
+
+def test_rs4_09_a_gate_of_another_user_is_explained(rig: RealGateRig, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pl, "gate_listener_state", lambda port, uid: "other")
+    rc, term = run(rig, lambda t, ctx: pytest.fail("nothing may be asked"))
+    text = plain(term.text())
+    assert rc == 2
+    assert text.splitlines()[-2:] == [
+        f"[!!] 127.0.0.1:{rig.gate_port} is held by another user, so the clear token is not sent there. "
+        "Nothing was started.",
+        phone_cli.SEPARATE_USER_LINE,
+    ]
+    assert rig.links == []

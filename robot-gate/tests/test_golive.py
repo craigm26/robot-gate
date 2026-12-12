@@ -711,7 +711,7 @@ def test_estop_add_refusals_without_a_terminal_or_with_an_agent(rig, sent) -> No
     rc, term = estop_add(rig, label="x", location="y", tty=False)
     assert rc == 2 and term.text().strip() == (
         "robot-gate estop add is a step for a person at the robot and needs a terminal (standard input and "
-        "output), so it was not run.")
+        f"output), so it was not run. {pc.PERSON_CHECK_LIMIT}")
     rc, term = estop_add(rig, label="x", location="y", env={"CLAUDECODE": "1"})
     assert rc == 2 and "this looks like an AI agent session (CLAUDECODE is set)" in term.text()
     assert md.read_bytes() == before and posts(sent) == [] and [x for x in sent] == []
@@ -1292,3 +1292,21 @@ def test_rs4_14_an_out_of_range_time_never_crashes() -> None:
     for until in (1e300, 2.0 ** 70, 9.2e18, -9.2e18, float("inf"), float("nan")):
         assert golive.until_text(1000, until) is None
     assert golive.until_text(0, 60_000) is not None
+
+
+# --- RS4-09: the hardened, separate-user setup is told plainly -------------------------------------
+
+
+def test_rs4_09_a_gate_of_another_user_is_explained(rig, sent, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reviewer's case: a gate run as its own user (the hardened setup the docs recommend)
+    was refused with "held by another user" and no word that this setup cannot use the phone
+    flow in this release."""
+    monkeypatch.setattr(pl, "gate_listener_state", lambda port, uid: "other")
+    rc, term = go(rig)
+    assert rc == 2
+    assert pc.SEPARATE_USER_LINE in term.text().splitlines()
+    rc, term = estop_add(rig, label="x", location="y")
+    assert rc == 2
+    assert pc.SEPARATE_USER_LINE in term.text().splitlines()
+    assert pc.SEPARATE_USER_LINE == ("   A gate run as its own user (docs/GATE_HOST_HARDENING.md) cannot use phone pair, "
+                                     "phone on, go-live or estop add in this release.")

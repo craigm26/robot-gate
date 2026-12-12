@@ -24,7 +24,7 @@ robot-gate go-live           # checklist; does what it can, says what is left
 
 `init` makes a signed cell in L0 (motors locked) and prints the next line. `install-systemd --user-unit --now` writes `~/.config/systemd/user/robot-gate.service`, which runs the gate as you on `127.0.0.1:8785`, and starts it.
 
-`robot-gate phone pair` is for a person at the robot. It turns the phone link on if it is off, draws a pairing QR that works once, for 2 minutes, and asks for the match code: the 6 digits the phone shows after it scans. When they match, the gate pins that phone's key in `ROBOT.md` as an approver. Pairing a phone lets the device in and approves nothing.
+`robot-gate phone pair` is for a person at the robot. Its terminal check stops mistakes, not a hostile agent running as the same user: only a separate gate user stops that ([docs/GATE_HOST_HARDENING.md](docs/GATE_HOST_HARDENING.md)). It turns the phone link on if it is off, draws a pairing QR that works once, for 2 minutes, and asks for the match code: the 6 digits the phone shows after it scans. When they match, the gate pins that phone's key in `ROBOT.md` as an approver. Pairing a phone lets the device in and approves nothing.
 
 `robot-gate go-live` prints the checklist before a real move and does what a command can do: it turns the phone link on, records the rest pose and runs the live check when you say the arm is ready. It stops at the first thing only a person can do, such as the signed E-stop statement on the phone. Without a terminal it only reads.
 

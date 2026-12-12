@@ -925,6 +925,7 @@ def cmd_estop_add(args: Any, out: TextIO | None = None, *, stdin: Any = None, st
             return 2
         if probe.listener == "other":
             term.line(f"{BAD} 127.0.0.1:{gate.port} is held by another user. Nothing was changed.")
+            term.line(pc.SEPARATE_USER_LINE)
             return 2
         g: Gate | None = gate
         if probe.health is None:
@@ -1055,7 +1056,8 @@ class _GoLive:
         arg_dir = getattr(args, "dir", None)
         shown_dir = shlex.quote(str(Path(arg_dir).expanduser().resolve() if arg_dir else Path(".").resolve()))
         if probe.listener == "other":
-            raise self.fail(f"127.0.0.1:{self.gate.port} is held by another user, not this one. Nothing was done.", 2)
+            raise self.fail(f"127.0.0.1:{self.gate.port} is held by another user, not this one. Nothing was done.", 2,
+                            extra=[pc.SEPARATE_USER_LINE])
         if probe.health is None:
             raise self.fail("The gate is not running. Start it: robot-gate install-systemd --user-unit "
                             f"--dir {shown_dir} --now", 2)

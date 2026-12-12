@@ -600,7 +600,7 @@ def test_remove_refused_without_a_terminal(env) -> None:
                               read_token=lambda: pytest.fail("token asked"))
     assert rc == 2
     assert out.getvalue() == ("robot-gate phone remove is a step for a person at the robot and needs a terminal "
-                              "(standard input and output), so it was not run.\n")
+                              f"(standard input and output), so it was not run. {phone_cli.PERSON_CHECK_LIMIT}\n")
     assert env.gate.requests == []
 
 
@@ -625,8 +625,10 @@ def test_remove_at_a_terminal_revokes_at_the_gate(env) -> None:
     assert CLEAR not in out.getvalue()
     assert env.gate.devices[rec.device_id]["revoked"] is True
     assert out.getvalue().rstrip().splitlines()[-1] == "Next: robot-gate phone status"
+    other, _tok = env.gate.store.issue(label="Other iPhone", kind="phone")
+    env.gate.devices[other.device_id] = {"revoked": False, "kind": "phone", "label": "Other iPhone"}
     bad = io.StringIO()
-    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=env.gate.port, device_id=rec.device_id, ask_token=True), bad,
+    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=env.gate.port, device_id=other.device_id, ask_token=True), bad,
                               stdin=_Tty(), stdout=_Tty(), env={}, read_token=lambda: "wrong-token")
     assert rc == 1 and "did not accept the clear token" in bad.getvalue() and "wrong-token" not in bad.getvalue()
 
@@ -695,7 +697,7 @@ def test_no_real_unit_or_home_touched(env) -> None:
 def test_person_only_refuses_each_agent_marker(marker: str, _never_undumpable: list[int]) -> None:
     got = phone_cli.person_only("robot-gate phone pair", stdin=_Tty(), stdout=_Tty(), env={marker: "1", "HOME": "/h"})
     assert got == ("robot-gate phone pair is a step for a person at the robot and this looks like an AI agent "
-                   f"session ({marker} is set), so it was not run.")
+                   f"session ({marker} is set), so it was not run." + " " + phone_cli.PERSON_CHECK_LIMIT)
     assert "\n" not in got
     assert _never_undumpable == [1]
 
@@ -705,7 +707,7 @@ def test_person_only_needs_a_terminal(tty_in: bool, tty_out: bool, _never_undump
     got = phone_cli.person_only("robot-gate phone pair", stdin=_Tty() if tty_in else io.StringIO(),
                                 stdout=_Tty() if tty_out else io.StringIO(), env={})
     assert got == ("robot-gate phone pair is a step for a person at the robot and needs a terminal (standard input "
-                   "and output), so it was not run.")
+                   "and output), so it was not run." + " " + phone_cli.PERSON_CHECK_LIMIT)
     assert _never_undumpable == [1]
 
 
@@ -1214,3 +1216,109 @@ def test_rs4_08_status_says_on_only_after_a_hello_at_the_address_phones_use(env)
         assert doc["link"]["on"] is False and doc["link"]["address"] is None
     finally:
         link.stop()
+
+
+# --- RS4-04: phone off refuses when it cannot learn whether the robot is armed ------------------
+
+
+@pytest.mark.parametrize("gap", ["no_full_auto", "no_mode", "no_answer"])
+def test_rs4_04_off_refuses_when_the_gate_does_not_say(env, gap: str) -> None:
+    """The reviewer's case: a gate that did not answer the motion reads was taken as disarmed,
+    and the link (every phone's HOLD path) was turned off."""
+    assert run(phone_cli.cmd_on, args(env), wait_s=2.0)[0] == 0
+    env.fake.calls.clear()
+    if gap == "no_full_auto":
+        env.gate.answers["/v1/autonomy/full-auto"] = (500, {"detail": "busy"})
+    elif gap == "no_mode":
+        env.gate.answers["/v1/health"] = (200, {"ok": True, "version": env.gate.version})
+    else:
+        env.gate.answers["/v1/health"] = (500, {"detail": "busy"})
+        env.gate.answers["/v1/autonomy/full-auto"] = (500, {"detail": "busy"})
+    rc, out = run(phone_cli.cmd_off, args(env))
+    assert rc == 1, out
+    assert out.splitlines() == [
+        "The gate did not say whether the robot is armed or in full auto, so the phone link stays on. "
+        "Phones keep their HOLD button.",
+        "Next: robot-gate phone status, then robot-gate phone off again",
+    ]
+    assert env.fake.calls == []
+    assert all(r["method"] == "GET" for r in env.gate.requests)
+
+
+def test_rs4_04_off_goes_ahead_when_no_gate_listens(env) -> None:
+    assert run(phone_cli.cmd_on, args(env), wait_s=2.0)[0] == 0
+    env.gate.close()
+    rc, out = run(phone_cli.cmd_off, args(env))
+    assert rc == 0, out
+    assert out.splitlines()[0] == "Phone link off. Phones can no longer reach this robot, including their HOLD button."
+
+
+# --- RS3-11: phone remove while armed, and a device already removed ------------------------------
+
+
+def _approver_device(env) -> str:
+    rec, _tok = env.gate.store.issue(label="Test iPhone", kind="phone")
+    env.gate.devices[rec.device_id] = {"revoked": False, "kind": "phone", "label": "Test iPhone",
+                                       "principal_id": "approver-test", "provisional": False}
+    return rec.device_id
+
+
+@pytest.mark.parametrize("state,first", [("armed", "The robot is armed."), ("full_auto", "Full auto is on."),
+                                         ("unknown", "The gate did not say whether the robot is armed or in full auto.")])
+@pytest.mark.parametrize("answer", ["", "n", "y"])
+def test_rs3_11_remove_asks_before_taking_an_approver_phone_while_armed(env, state: str, first: str,
+                                                                        answer: str) -> None:
+    """The reviewer's case: removing an approver's phone while armed said nothing; that phone
+    could then no longer disarm, drop to L0 or end full auto."""
+    dev = _approver_device(env)
+    if state == "armed":
+        env.gate.mode = "armed"
+    elif state == "full_auto":
+        env.gate.full_auto = True
+    else:
+        env.gate.answers["/v1/autonomy/full-auto"] = (500, {"detail": "busy"})
+    asked: list[str] = []
+
+    def ask(q: str) -> str:
+        asked.append(q)
+        return answer
+
+    out = io.StringIO()
+    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=env.gate.port, device_id=dev, ask_token=True), out,
+                              stdin=_Tty(), stdout=_Tty(), env={}, read_token=lambda: CLEAR, ask=ask)
+    assert asked == [f"{first} This phone will only be able to send HOLD. Remove it anyway? [y/N] "]
+    if answer == "y":
+        assert rc == 0 and env.gate.devices[dev]["revoked"] is True
+    else:
+        assert rc == 1 and out.getvalue().splitlines() == ["Nothing was removed."]
+        assert env.gate.devices[dev]["revoked"] is False
+        assert all(r["path"] != "/v1/pair/revoke" for r in env.gate.requests)
+
+
+def test_rs3_11_remove_does_not_ask_while_disarmed_or_for_a_phone_without_a_key(env) -> None:
+    dev = _approver_device(env)
+    out = io.StringIO()
+    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=env.gate.port, device_id=dev, ask_token=True), out,
+                              stdin=_Tty(), stdout=_Tty(), env={}, read_token=lambda: CLEAR,
+                              ask=lambda q: pytest.fail("asked while disarmed"))
+    assert rc == 0, out.getvalue()
+    env.gate.mode = "armed"
+    rec, _tok = env.gate.store.issue(label="Viewer", kind="phone")
+    env.gate.devices[rec.device_id] = {"revoked": False, "kind": "phone", "label": "Viewer"}
+    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=env.gate.port, device_id=rec.device_id, ask_token=True),
+                              io.StringIO(), stdin=_Tty(), stdout=_Tty(), env={}, read_token=lambda: CLEAR,
+                              ask=lambda q: pytest.fail("asked for a phone that is not an approver's"))
+    assert rc == 0
+
+
+def test_rs3_11_a_device_already_removed_is_said_so(env) -> None:
+    dev = _approver_device(env)
+    env.gate.devices[dev]["revoked"] = True
+    out = io.StringIO()
+    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=env.gate.port, device_id=dev), out,
+                              stdin=_Tty(), stdout=_Tty(), env={}, read_token=lambda: pytest.fail("token asked"),
+                              ask=lambda q: pytest.fail("asked"))
+    assert rc == 0
+    assert out.getvalue().splitlines() == [f"{dev} was already removed. It cannot reach the gate. Nothing was changed.",
+                                           "Next: robot-gate phone status"]
+    assert all(r["method"] == "GET" for r in env.gate.requests)

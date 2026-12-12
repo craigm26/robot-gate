@@ -5736,8 +5736,8 @@ def build_parser() -> argparse.ArgumentParser:
             "--bind",
             default="lan",
             metavar="ADDRESS",
-            help="Address to listen on (default: the LAN address of the default route; never 0.0.0.0, "
-            "never a VPN or tailnet interface)",
+            help="Address to listen on (default: the LAN address of the default route, which is never a VPN or "
+            "tailnet interface; an address given here is used as given, but never 0.0.0.0 or ::)",
         )
         p.add_argument(
             "--bearers-file",
@@ -5747,7 +5747,8 @@ def build_parser() -> argparse.ArgumentParser:
             "(default: <cell>/.robot-gate/device_bearers.json)",
         )
         p.add_argument("--host", default=None, metavar="NAME", help="Name phones are given (default: <hostname>.local when it answers by mDNS)")
-        p.add_argument("--ip", default=None, metavar="ADDRESS", help="Give phones this IP address instead of a name")
+        p.add_argument("--ip", default=None, metavar="ADDRESS",
+                       help="Give phones this IPv4 address instead of a name (the address the link listens on)")
         p.add_argument(
             "--surface",
             action="append",
