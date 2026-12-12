@@ -2646,6 +2646,89 @@ class TestBearerFileNeverStopsAStop(LinkCase):
             self.assertIsNone(self.link.bearers.peek(self.bearer + "x"))
 
 
+class TestCeilingAlwaysAdmitsAStop(LinkCase):
+    """RT3-02 with V-01: at the ceiling (the shipped 256), the newcomer's own oldest idle or
+    answered connection makes room, else the oldest idle or answered one of any address,
+    whatever the counts."""
+
+    cfg_overrides = {"handshake_timeout": 30.0, "max_inflight": 4}
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.assertEqual(self.link.cfg.max_connections, 256)
+        self.held: list[socket.socket] = []
+        self.polls: list[threading.Thread] = []
+
+    def tearDown(self) -> None:
+        for h in self.held:
+            with contextlib.suppress(OSError):
+                h.close()
+        self.gate.slow_paths.pop("/v1/pending", None)
+        for t in self.polls:
+            t.join(20)
+        super().tearDown()
+
+    def _busy_polls(self, bearer: str, n: int) -> None:
+        self.gate.slow_paths["/v1/pending"] = 6.0
+        for _ in range(n):
+            t = threading.Thread(target=lambda: self.req("GET", "/v1/pending", bearer=bearer), daemon=True)
+            t.start()
+            self.polls.append(t)
+        self.assertTrue(_wait_for(lambda: self.gate.active.get("/v1/pending", 0) >= n))
+        self.assertTrue(_wait_for(lambda: self.link._conn_total == n))  # the pairing's drain is over
+
+    def _fill(self, per_address: int) -> int:
+        need = self.link.cfg.max_connections - self.link._conn_total
+        made: list[socket.socket] = []
+        i = 0
+        while len(made) < need:
+            src = f"127.0.{1 + i // 200}.{1 + i % 200}"
+            i += 1
+            for _ in range(min(per_address, need - len(made))):
+                made.append(_raw_from(src, self.port))
+        self.held.extend(made)
+        self.assertTrue(_wait_for(lambda: self.link._conn_total == self.link.cfg.max_connections))
+        return i
+
+    def _three_holds(self) -> None:
+        for n in range(3):
+            t0 = time.monotonic()
+            r = self.req("POST", "/v1/hold", body=b"{}")
+            with self.subTest(hold=n):
+                self.assertEqual(r.status, 200)
+                self.assertLess(time.monotonic() - t0, 2.0)
+
+    def test_255_addresses_and_one_phone_poll(self):
+        _d, bearer = self.pair()
+        self._busy_polls(bearer, 1)
+        self.assertEqual(self._fill(1), 255)
+        self._three_holds()
+        self.assertNotIn("conn-limit", self.log.getvalue())
+
+    def test_127_addresses_by_two_and_two_phone_polls(self):
+        _d, bearer = self.pair()
+        self._busy_polls(bearer, 2)
+        self.assertEqual(self._fill(2), 127)
+        self._three_holds()
+        self.assertNotIn("conn-limit", self.log.getvalue())
+
+    def test_the_newcomers_own_oldest_goes_first(self):
+        phone_idle = _raw_from("127.0.0.1", self.port)  # the oldest connection on the link
+        time.sleep(0.1)
+        self.held.append(phone_idle)
+        self._fill(15)
+        noisy = self.held[1]
+        src = noisy.getsockname()[0]
+        newcomer = _raw_from(src, self.port)
+        self.held.append(newcomer)
+        try:
+            self.assertTrue(_closed(noisy, 2.0), "the newcomer's own oldest connection should make room")
+            self.assertFalse(_closed(phone_idle, 0.3), "another address's older connection should stay")
+            self.assertFalse(_closed(newcomer, 0.3))
+        finally:
+            self.assertNotIn("conn-limit", self.log.getvalue())
+
+
 class TestNoRealPorts(unittest.TestCase):
     """RT3-20: no test can reach the real gate (8785) or phone link (8795). The real socket calls
     are replaced by a recorder here, so even a broken guard sends nothing."""

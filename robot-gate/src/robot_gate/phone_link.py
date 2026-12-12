@@ -1392,9 +1392,11 @@ class PhoneLink:
     # -- connection slots --
     # Every connection is in the table with a phase and an absolute deadline. When an address is
     # at its cap, its own oldest evictable connection makes room. When the link is full, the
-    # oldest evictable connection of the address that holds the most connections makes room, but
-    # only if that address holds more than the newcomer's. A connection that has sent a stop's
-    # request line is never evicted for room. A reaper closes anything past its deadline.
+    # newcomer's own oldest evictable connection makes room; if it has none, the oldest evictable
+    # connection of any address does, whatever the counts. Answered (draining) connections go
+    # first. So a new connection, and with it a stop, always gets in while anything is evictable.
+    # A connection that has sent a stop's request line, or is waiting on the gate, is never
+    # evicted for room. A reaper closes anything past its deadline.
 
     def _admit(self, raw: socket.socket, addr: tuple) -> tuple[_Conn | None, list[_Conn]]:
         ip, port = addr[0], addr[1]
@@ -1413,10 +1415,7 @@ class PhoneLink:
                 for c in self._conns.values():
                     if c.phase not in EVICTABLE:
                         continue
-                    cnt = self._conn_by_ip.get(c.ip, 0)
-                    if cnt <= mine:
-                        continue
-                    key = (-cnt, c.phase != "drain", c.t0)
+                    key = (c.ip != ip, c.phase != "drain", c.t0)  # own first, answered first, oldest
                     if best is None or key < best[0]:
                         best = (key, c)
                 if best is None:
