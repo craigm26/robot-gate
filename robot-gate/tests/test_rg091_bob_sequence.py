@@ -283,9 +283,10 @@ def test_an_unauthorized_sequence_is_refused_with_no_hold(l2) -> None:
     r = l2.client.post("/v1/plan/execute", json={"plan_hash": view["plan_hash"]})
     body = r.json()
     assert body["allowed"] is False and body["code"] == "HITL_AUTHORIZATION_REQUIRED" and body["state"] == "refused"
+    assert body["words"] == "No approval came with it"
+    # The card still waits for the phone, so /v1/activity still says so (FIXLIST-091 S10).
     act = l2.client.get("/v1/activity").json()
-    assert act["state"] == "refused" and act["last_result"]["code"] == "HITL_AUTHORIZATION_REQUIRED"
-    assert act["last_result"]["words"] == "No approval came with it"
+    assert act["state"] == "waiting_approval" and act["plan_hash"] == view["plan_hash"]
     assert l2.runtime.estop_latched is False and arm_writes(l2) == []
 
 
