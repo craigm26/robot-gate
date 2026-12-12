@@ -11,7 +11,9 @@ Key properties:
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import functools
 from urllib.parse import urlparse
 import hmac
 import io
@@ -26,6 +28,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -45,7 +48,14 @@ except ImportError:  # pragma: no cover - optional server extra
     Request = Any  # type: ignore[misc,assignment]
 
 from . import SAFETY_BOUNDARY_STATEMENT, __version__
-from .audit import append_audit_record, verify_audit_chain
+from .audit import (
+    AuditChainCheck,
+    RefusalRowLimiter,
+    append_audit_record,
+    check_audit_chain_cached,
+    read_audit_tail_records,
+    verify_audit_chain,
+)
 from .autonomy_runner import LocalAutonomyRunner
 from .device_auth import (
     DEVICE_BEARERS_REL,
@@ -1380,6 +1390,10 @@ class WatchdogHeartbeatPusher:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._stop_sent_for_hold: bool = False
+        # Held by whoever sends the stop for the current hold (this loop or notify_hold_engaged),
+        # so a caller that finds the stop already sent sees the finished result.
+        self._stop_send_lock = threading.Lock()
+        self.last_hold_stop_ok: bool = False
         self.heartbeats_sent: int = 0
         self.heartbeats_failed: int = 0
         self.stops_sent: int = 0
@@ -1421,18 +1435,23 @@ class WatchdogHeartbeatPusher:
             t.join(timeout=max(0.0, float(timeout_s)))
 
     def notify_hold_engaged(self, reason: str = "estop_latched") -> bool:
-        """Immediately halt heartbeating and dispatch fail-safe `POST /stop`."""
-        with self._lock:
-            already_sent = self._stop_sent_for_hold
-            self._stop_sent_for_hold = True
-        self._wake_event.set()
-        if already_sent or not self._runtime.watchdog_url:
-            return False
-        ok = self._runtime._notify_watchdog_stop(reason)
-        if ok:
+        """Immediately halt heartbeating and dispatch fail-safe `POST /stop`.
+
+        Returns False when a stop was already sent for this hold (``last_hold_stop_ok`` then says
+        whether that one reached the watchdog)."""
+        with self._stop_send_lock:
             with self._lock:
-                self.stops_sent += 1
-        return ok
+                already_sent = self._stop_sent_for_hold
+                self._stop_sent_for_hold = True
+            self._wake_event.set()
+            if already_sent or not self._runtime.watchdog_url:
+                return False
+            ok = self._runtime._notify_watchdog_stop(reason)
+            with self._lock:
+                self.last_hold_stop_ok = ok
+                if ok:
+                    self.stops_sent += 1
+            return ok
 
     def notify_stop(self, reason: str = "estop_latched") -> bool:
         """Alias for `notify_hold_engaged(reason)` halting heartbeats and posting `/stop`."""
@@ -1460,16 +1479,19 @@ class WatchdogHeartbeatPusher:
                 continue
 
             if self._is_hold_or_estop_active():
-                should_send_stop = False
-                with self._lock:
-                    if not self._stop_sent_for_hold:
-                        self._stop_sent_for_hold = True
-                        should_send_stop = True
-                if should_send_stop:
-                    reason = self._runtime.estop_reason or "software_hold_latched"
-                    if self._runtime._notify_watchdog_stop(reason):
+                with self._stop_send_lock:
+                    should_send_stop = False
+                    with self._lock:
+                        if not self._stop_sent_for_hold:
+                            self._stop_sent_for_hold = True
+                            should_send_stop = True
+                    if should_send_stop:
+                        reason = self._runtime.estop_reason or "software_hold_latched"
+                        ok = self._runtime._notify_watchdog_stop(reason)
                         with self._lock:
-                            self.stops_sent += 1
+                            self.last_hold_stop_ok = ok
+                            if ok:
+                                self.stops_sent += 1
                 next_tick = time.monotonic() + self.interval_s
                 continue
 
@@ -1623,6 +1645,9 @@ class RobotGateRuntime:
         self.device_bearers = DeviceBearerStore(self.root / DEVICE_BEARERS_REL)
         self.pairing = PairingManager()
         self.hold_limiter = HoldRateLimiter()
+        # Refusals that need no credentials (unknown device bearer, wrong pairing code, wrong
+        # clear token, console call from another host) write coalesced rows, never one each.
+        self.refusal_rows = RefusalRowLimiter(self.root / self.config.audit_path)
 
         # Optional background WatchdogHeartbeatPusher daemon (ONLY when configured + opted in)
         if self.enable_watchdog_pusher and self.watchdog_url:
@@ -2462,39 +2487,96 @@ class RobotGateRuntime:
                 details={"mode": "sim"},
             )
 
-    def latch_estop(self, reason: str = "operator_estop") -> dict[str, Any]:
+    def latch_hold_flags(self, reason: str) -> bool:
+        """Latch the software HOLD now, before any lock or audit write.
+
+        The bus guard reads these flags without a lock (``HitlGate.stop_problem``), so from here
+        on no servo write is allowed. The rest of the HOLD (watchdog stop, full-auto end, runner
+        pause, records) is done by :meth:`latch_estop`. Returns True when the latch was clear.
+        """
+        was_clear = not self.estop_latched
+        self.estop_latched = True
+        self.estop_reason = reason
+        # Disarm without the ``mode`` setter: its E-stop statement void writes an audit row,
+        # which latch_estop does later (best effort) for every HOLD.
+        self._mode = "sim"
+        return was_clear
+
+    def latch_estop(self, reason: str = "operator_estop", *, _pusher_sent_before: bool | None = None) -> dict[str, Any]:
+        """Software HOLD (0 PL/SIL; not an ISO 13850 E-stop).
+
+        Order: the latch flags first (no lock); then, under the runtime lock, the side effects
+        (watchdog stop, zone lease revoke, autonomy runner HOLD, full-auto end); then the records
+        (E-stop statement void, gate-decision STOP, ``harness.estop`` audit row). Every step is
+        best effort: a failing step, including any audit write, is reported in the reply
+        (``hold_step_errors``, ``audit_error``) and never skips a later step or turns the HOLD
+        into an error.
+        """
+        pusher = self.watchdog_pusher
+        if _pusher_sent_before is None:
+            _pusher_sent_before = bool(pusher is not None and pusher._stop_sent_for_hold)
+        self.latch_hold_flags(reason)
+        step_errors: list[str] = []
+
+        def step(name: str, fn: Any, default: Any = None) -> Any:
+            try:
+                return fn()
+            except Exception as exc:  # noqa: BLE001 - a HOLD never fails on one of its steps
+                step_errors.append(f"{name}: {type(exc).__name__}: {exc}"[:240])
+                return default
+
         with self._lock:
-            self.estop_latched = True
-            self.estop_reason = reason
-            self.mode = "sim"
-            self.hitl.void_attestation(f"hold:{reason}")
-            self.hitl.record_stop(reason)
-            if self.watchdog_pusher is not None:
-                watchdog_notified = self.watchdog_pusher.notify_stop(reason=reason)
+            # Again under the lock, so an arm or clear that held the lock cannot undo the latch.
+            self.latch_hold_flags(reason)
+            if pusher is not None:
+                watchdog_notified = bool(step("watchdog_stop", lambda: pusher.notify_stop(reason=reason), False))
+                if not watchdog_notified and not _pusher_sent_before:
+                    # The pusher's own loop saw the latch first and sent this hold's stop.
+                    watchdog_notified = bool(pusher.last_hold_stop_ok)
             elif self.watchdog_url:
-                watchdog_notified = self._notify_watchdog_stop(reason)
+                watchdog_notified = bool(step("watchdog_stop", lambda: self._notify_watchdog_stop(reason), False))
             else:
                 watchdog_notified = False
-            self.zone_lease_manager.revoke_holder(self._active_robot_id(), reason=f"estop:{reason}")
-            if getattr(self, "autonomy_runner", None) is not None:
-                self.autonomy_runner.on_software_hold(reason=reason)
-            if getattr(self, "full_auto", None) is not None:
-                self.full_auto.on_hold(reason)
-            rec = append_audit_record(
-                self.root / self.config.audit_path,
-                event="harness.estop",
-                decision="LATCHED",
-                details={
-                    "reason": reason,
-                    "watchdog_notified": watchdog_notified,
-                    "safety_note": SAFETY_BOUNDARY_STATEMENT,
-                },
+            step(
+                "zone_lease_revoke",
+                lambda: self.zone_lease_manager.revoke_holder(self._active_robot_id(), reason=f"estop:{reason}"),
             )
+            if getattr(self, "autonomy_runner", None) is not None:
+                step("autonomy_runner_hold", lambda: self.autonomy_runner.on_software_hold(reason=reason))
+            if getattr(self, "full_auto", None) is not None:
+                step("full_auto_end", lambda: self.full_auto.on_hold(reason))
+
+            # Records, after every side effect above.
+            step("estop_statement_void", lambda: self.hitl.void_attestation(f"hold:{reason}"))
+            stop_rec = step("gate_decision_stop", lambda: self.hitl.record_stop(reason))
+            if stop_rec is None and not any(e.startswith("gate_decision_stop") for e in step_errors):
+                step_errors.append("gate_decision_stop: the STOP record could not be written")
+            rec = step(
+                "audit_row",
+                lambda: append_audit_record(
+                    self.root / self.config.audit_path,
+                    event="harness.estop",
+                    decision="LATCHED",
+                    details={
+                        "reason": reason,
+                        "watchdog_notified": watchdog_notified,
+                        "hold_step_errors": list(step_errors),
+                        "safety_note": SAFETY_BOUNDARY_STATEMENT,
+                    },
+                ),
+            )
+            audit_error = None
+            if rec is None:
+                audit_error = "the HOLD is latched, but its audit row could not be written: " + next(
+                    (e for e in step_errors if e.startswith("audit_row")), "unknown error"
+                )
             return {
                 "estop_latched": True,
                 "mode": self.mode,
                 "watchdog_notified": watchdog_notified,
-                "audit_hash": rec["hash"],
+                "audit_hash": rec["hash"] if rec else None,
+                "audit_error": audit_error,
+                "hold_step_errors": step_errors,
                 "safety_note": SAFETY_BOUNDARY_STATEMENT,
             }
 
@@ -2633,11 +2715,21 @@ class RobotGateRuntime:
                 "audit_hash": rec["hash"],
             }
 
-    def status(self) -> dict[str, Any]:
+    def audit_check(self) -> AuditChainCheck:
+        """The audit chain check for status screens (cached; see ``check_audit_chain_cached``).
+        Never call it while holding the runtime lock: a HOLD needs that lock."""
+        return check_audit_chain_cached(self.root / self.config.audit_path)
+
+    def status(self, *, audit_check: AuditChainCheck | None = None) -> dict[str, Any]:
+        chk = audit_check if audit_check is not None else self.audit_check()
+        audit_res = chk.result
+        try:
+            self.refusal_rows.flush()
+        except Exception:  # noqa: BLE001 - a status read never fails on a held-back count
+            pass
         with self._lock:
             latch_ok, latch_msg, receipt = self.validate_latch()
             sim_latch_ok, _, _ = self.validate_latch(allow_sim_only=True)
-            audit_res = verify_audit_chain(self.root / self.config.audit_path)
             return {
                 "version": __version__,
                 "mode": self.mode,
@@ -2650,6 +2742,8 @@ class RobotGateRuntime:
                 "receipt_fingerprint": receipt.fingerprint if receipt else None,
                 "audit_valid": audit_res.valid,
                 "audit_records": audit_res.record_count,
+                "audit_error": audit_res.error,
+                "audit_checked_at": chk.checked_at_utc,
                 "watchdog": self._watchdog_status(),
                 "safety_boundary": SAFETY_BOUNDARY_STATEMENT,
             }
@@ -2699,12 +2793,17 @@ class RobotGateRuntime:
 
     def engage_hold(self, reason: str = "operator_software_hold") -> dict[str, Any]:
         """Engage deterministic software HOLD latch (paired with hardwired ISO 13850 shop E-stops)."""
+        pusher_already_stopped = bool(
+            self.watchdog_pusher is not None and self.watchdog_pusher._stop_sent_for_hold
+        )
+        self.latch_hold_flags(reason)
         with self._lock:
-            pusher_already_stopped = bool(
-                self.watchdog_pusher is not None and self.watchdog_pusher._stop_sent_for_hold
-            )
-            res = self.latch_estop(reason=reason)
-            auto_dem = self._autodemote_if_l3(None, reason=f"software_hold:{reason}")
+            res = self.latch_estop(reason=reason, _pusher_sent_before=pusher_already_stopped)
+            try:
+                auto_dem = self._autodemote_if_l3(None, reason=f"software_hold:{reason}")
+            except Exception as exc:  # noqa: BLE001 - the trust demotion happens before its audit row
+                res["hold_step_errors"].append(f"auto_demote: {type(exc).__name__}: {exc}"[:240])
+                auto_dem = None
             if self.watchdog_pusher is not None:
                 watchdog_notified = (
                     bool(res.get("watchdog_notified"))
@@ -3520,34 +3619,35 @@ class RobotGateRuntime:
         limit: int = 50,
         decision: str | None = None,
         event_prefix: str | None = None,
+        audit_check: AuditChainCheck | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
-            audit_path = self.root / self.config.audit_path
-            ver = verify_audit_chain(audit_path)
-            records: list[dict[str, Any]] = []
-            if audit_path.exists():
-                for ln in audit_path.read_text(encoding="utf-8").splitlines():
-                    if not ln.strip():
-                        continue
-                    rec = json.loads(ln)
-                    if decision and str(rec.get("decision", "")).upper() != decision.upper():
-                        continue
-                    if event_prefix and not str(rec.get("event", "")).startswith(event_prefix):
-                        continue
-                    records.append(rec)
-            rec_path = self.root / self.config.receipt_path
-            latest_gate = GateReceipt.load(rec_path).to_dict() if rec_path.exists() else None
-            return {
-                "schema": "graft-audit-receipts/0.1",
-                "canonicalization": "RFC-8785-JCS",
-                "hash_algorithm": "SHA-256",
-                "chain_valid": ver.valid,
-                "record_count": ver.record_count,
-                "head_hash": ver.head_hash,
-                "error": ver.error,
-                "latest_gate_receipt": latest_gate,
-                "receipts": records[-max(1, int(limit)):],
-            }
+        """The newest audit rows and the chain check. File work only: no runtime lock."""
+        audit_path = self.root / self.config.audit_path
+        chk = audit_check if audit_check is not None else self.audit_check()
+        ver = chk.result
+
+        def _match(rec: dict[str, Any]) -> bool:
+            if decision and str(rec.get("decision", "")).upper() != decision.upper():
+                return False
+            if event_prefix and not str(rec.get("event", "")).startswith(event_prefix):
+                return False
+            return True
+
+        records = read_audit_tail_records(audit_path, limit=max(1, int(limit)), predicate=_match)
+        rec_path = self.root / self.config.receipt_path
+        latest_gate = GateReceipt.load(rec_path).to_dict() if rec_path.exists() else None
+        return {
+            "schema": "graft-audit-receipts/0.1",
+            "canonicalization": "RFC-8785-JCS",
+            "hash_algorithm": "SHA-256",
+            "chain_valid": ver.valid,
+            "record_count": ver.record_count,
+            "head_hash": ver.head_hash,
+            "error": ver.error,
+            "checked_at": chk.checked_at_utc,
+            "latest_gate_receipt": latest_gate,
+            "receipts": records,
+        }
 
     def _gate_decisions_export(self) -> dict[str, Any]:
         """The Bounded Embodiment ``gate-decision-0.1`` chain, as exported in EV-03 bundles."""
@@ -3572,16 +3672,18 @@ class RobotGateRuntime:
 
     def export_ev03_bundle(self) -> dict[str, Any]:
         """Build an offline-verifiable RFC 8785 JSON receipt summary bundle (EV-03)."""
+        # The full chain check and the read of every row are file work: done before the runtime
+        # lock, so a HOLD never waits for an export.
+        audit_path = self.root / self.config.audit_path
+        ver = verify_audit_chain(audit_path)
+        all_records: list[dict[str, Any]] = []
+        if audit_path.exists():
+            for ln in audit_path.read_text(encoding="utf-8").splitlines():
+                if ln.strip():
+                    all_records.append(json.loads(ln))
         with self._lock:
             manifest = load_manifest(self.root / self.config.manifest_path)
             emb = manifest.get_embodiment(self.config.embodiment)
-            audit_path = self.root / self.config.audit_path
-            ver = verify_audit_chain(audit_path)
-            all_records: list[dict[str, Any]] = []
-            if audit_path.exists():
-                for ln in audit_path.read_text(encoding="utf-8").splitlines():
-                    if ln.strip():
-                        all_records.append(json.loads(ln))
 
             rec_path = self.root / self.config.receipt_path
             latest_gate = GateReceipt.load(rec_path).to_dict() if rec_path.exists() else None
@@ -3643,19 +3745,25 @@ class RobotGateRuntime:
         """Unified Graft Cell Console snapshot for the local shop-floor UI and MCP Workbench."""
         from .telemetry import HardwareSnapshot
 
+        # One chain check per poll, before the runtime lock (a HOLD needs that lock).
+        chk = self.audit_check()
+        receipts_bundle = self.get_audit_receipts(limit=25, audit_check=chk)
+        try:
+            self.refusal_rows.flush()
+        except Exception:  # noqa: BLE001
+            pass
         with self._lock:
             manifest = load_manifest(self.root / self.config.manifest_path)
             emb = manifest.get_embodiment(self.config.embodiment)
             rid = emb.name
             self.trust_ladder.get(rid)
 
-            st = self.status()
+            st = self.status(audit_check=chk)
             prof_path = self.root / self.config.hardware_profile_path
             prof = HardwareSnapshot.load(prof_path).to_dict() if prof_path.exists() else None
             rec_path = self.root / self.config.receipt_path
             latest_gate = GateReceipt.load(rec_path).to_dict() if rec_path.exists() else None
             sensors_list, stale_sensors = self._sensor_snapshot()
-            receipts_bundle = self.get_audit_receipts(limit=25)
             trust_snap = self.trust_ladder.snapshot()
             active_trust = trust_snap["robots"].get(rid, {})
 
@@ -6364,7 +6472,6 @@ def create_app(
     from fastapi import Body, FastAPI, HTTPException, Request
     from fastapi.middleware.cors import CORSMiddleware
     from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
-    from starlette.concurrency import run_in_threadpool
 
     from .compliance_pack import generate_compliance_pack, verify_compliance_pack
     from .telemetry import ActuatorReading, HardwareSnapshot, evaluate_hardware_drift
@@ -6431,7 +6538,9 @@ def create_app(
     app.state.clear_token = _resolve_clear_token(runtime)
     app.state.tls_sha256 = tls_sha256
 
-    def _audit_clear_denial(path: str, reason: str, details: dict[str, Any] | None = None) -> None:
+    def _audit_clear_denial(
+        path: str, reason: str, details: dict[str, Any] | None = None, *, source: str | None = None
+    ) -> None:
         if path == "/v1/release":
             event_name = "hold.release.denied"
         elif path == "/v1/interop/peers":
@@ -6441,6 +6550,10 @@ def create_app(
         rec_details = {"endpoint": path, "reason": reason}
         if details:
             rec_details.update(details)
+        if source is not None:
+            # A refusal without credentials: coalesced per source (see RefusalRowLimiter).
+            runtime.refusal_rows.note(event_name, reason, source, rec_details)
+            return
         append_audit_record(
             workspace_root / config.audit_path,
             event=event_name,
@@ -6458,7 +6571,9 @@ def create_app(
                 "UNAUTHORIZED: valid `X-Graft-Clear-Token` or `Authorization: Bearer <token>` "
                 f"header is required to {action_label}."
             )
-            _audit_clear_denial(path, "UNAUTHORIZED_CLEAR_TOKEN", {"token_present": bool(provided)})
+            _audit_clear_denial(
+                path, "UNAUTHORIZED_CLEAR_TOKEN", {"token_present": bool(provided)}, source=_stop_source(request)
+            )
             raise HTTPException(
                 status_code=401,
                 detail=msg,
@@ -6522,17 +6637,22 @@ def create_app(
                 need = required_scope(method, path)
                 if device is None or need is None or need not in device.scopes:
                     code = "DEVICE_BEARER_INVALID" if device is None else "DEVICE_SCOPE_DENIED"
-                    append_audit_record(
-                        workspace_root / config.audit_path,
-                        event="device.bearer",
-                        decision="DENY",
-                        details={
-                            "endpoint": path,
-                            "code": code,
-                            "device_id": device.device_id if device else None,
-                            "scope_needed": need,
-                        },
-                    )
+                    bearer_details = {
+                        "endpoint": path,
+                        "code": code,
+                        "device_id": device.device_id if device else None,
+                        "scope_needed": need,
+                    }
+                    if device is None:
+                        # No valid credential: coalesced per source.
+                        runtime.refusal_rows.note("device.bearer", code, _stop_source(request), bearer_details)
+                    else:
+                        append_audit_record(
+                            workspace_root / config.audit_path,
+                            event="device.bearer",
+                            decision="DENY",
+                            details=bearer_details,
+                        )
                     return JSONResponse(
                         status_code=401 if device is None else 403,
                         content=deny_body(
@@ -6549,7 +6669,9 @@ def create_app(
             if not bearer_checked and path.startswith("/v1/") and (configured or non_loopback):
                 if not configured:
                     if request.url.path in ("/v1/estop/clear", "/v1/release", "/v1/interop/peers"):
-                        _audit_clear_denial(request.url.path, "GRAFT_API_TOKEN_REQUIRED")
+                        _audit_clear_denial(
+                            request.url.path, "GRAFT_API_TOKEN_REQUIRED", source=_stop_source(request)
+                        )
                     return JSONResponse(
                         status_code=401,
                         content={
@@ -6567,6 +6689,7 @@ def create_app(
                             request.url.path,
                             "UNAUTHORIZED_API_TOKEN",
                             {"token_present": bool(provided.strip())},
+                            source=_stop_source(request),
                         )
                     return JSONResponse(
                         status_code=401,
@@ -6793,11 +6916,14 @@ def create_app(
         host = (request.client.host if request.client else "") or "unknown"
         return host
 
-    def _rate_limited_stop(request: Request, kind: str, reason: str, run: Any) -> dict[str, Any]:
+    def _rate_limited_stop(
+        request: Request, kind: str, reason: str, run: Any, *, latch_was_clear: bool | None = None
+    ) -> dict[str, Any]:
         """Stops need no bearer and are never refused. Over the per-source limit, a stop that
         would not change the latch (it is already latched) skips its repeat work and audit row."""
         source = _stop_source(request)
-        process, suppressed = runtime.hold_limiter.admit(source, latch_clear=not runtime.estop_latched)
+        latch_clear = (not runtime.estop_latched) if latch_was_clear is None else latch_was_clear
+        process, suppressed = runtime.hold_limiter.admit(source, latch_clear=latch_clear)
         if not process:
             return {
                 "hold_latched": True,
@@ -6808,15 +6934,37 @@ def create_app(
                 "is_hardware_estop": False,
                 "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
             }
-        if suppressed:
-            append_audit_record(
-                workspace_root / config.audit_path,
-                event=f"{kind}.rate_limited",
-                decision="LATCHED",
-                details={"source": source, "suppressed": suppressed},
-            )
         out = run(reason)
+        if suppressed:
+            try:
+                append_audit_record(
+                    workspace_root / config.audit_path,
+                    event=f"{kind}.rate_limited",
+                    decision="LATCHED",
+                    details={"source": source, "suppressed": suppressed},
+                )
+            except Exception:  # noqa: BLE001 - the stop is done; the count is best effort
+                pass
         return {**out, "rate_limited": False}
+
+    # Stops run on their own small thread pool, never queued behind the shared worker threads
+    # that every sync route uses. The latch itself is set in the async handler, before any
+    # thread is needed.
+    stop_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="robot-gate-stop")
+    app.state.stop_executor = stop_executor
+
+    async def _run_stop(request: Request, kind: str, default_reason: str, run: Any) -> dict[str, Any]:
+        # Latch before reading the body or waiting for a thread. An already-latched HOLD keeps
+        # its reason; the full HOLD below records this request's reason.
+        latch_was_clear = not runtime.estop_latched
+        if latch_was_clear:
+            runtime.latch_hold_flags(default_reason)
+        reason = await _lenient_stop_reason(request, default_reason)
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            stop_executor,
+            functools.partial(_rate_limited_stop, request, kind, reason, run, latch_was_clear=latch_was_clear),
+        )
 
     async def _lenient_stop_reason(request: Request, default: str) -> str:
         """Read a stop's optional reason without ever failing: any body (none, not JSON, not an
@@ -6831,8 +6979,7 @@ def create_app(
 
     @app.post("/v1/hold")
     async def post_hold(request: Request) -> dict[str, Any]:
-        reason = await _lenient_stop_reason(request, "operator_software_hold")
-        return await run_in_threadpool(_rate_limited_stop, request, "hold", reason, runtime.engage_hold)
+        return await _run_stop(request, "hold", "operator_software_hold", runtime.engage_hold)
 
     @app.post("/v1/release")
     def post_release(
@@ -7201,11 +7348,11 @@ def create_app(
     def _require_console(request: Request, *, action_label: str) -> None:
         host = (request.client.host if request.client else "") or ""
         if not _is_loopback_host(host):
-            append_audit_record(
-                workspace_root / config.audit_path,
-                event="console.denied",
-                decision="DENY",
-                details={"endpoint": str(request.url.path), "reason": "CONSOLE_LOOPBACK_ONLY"},
+            runtime.refusal_rows.note(
+                "console.denied",
+                "CONSOLE_LOOPBACK_ONLY",
+                host or "unknown",
+                {"endpoint": str(request.url.path), "reason": "CONSOLE_LOOPBACK_ONLY"},
             )
             raise HTTPException(status_code=403, detail=f"CONSOLE_LOOPBACK_ONLY: {action_label} only at the cell console")
         _verify_admin_clear_token(request, action_label=action_label)
@@ -7254,15 +7401,14 @@ def create_app(
         }
 
     @app.post("/v1/pair/complete")
-    def post_pair_complete(payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
+    def post_pair_complete(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
         """The phone finishes pairing with the one-time code. Returns its device bearer once and
         holds its approver enrollment until a person confirms the fingerprint at the console."""
         try:
             sess = runtime.pairing.take(str(payload.get("one_time_code") or ""))
         except PairingError as exc:
-            append_audit_record(
-                workspace_root / config.audit_path, event="pair.complete", decision="DENY", details={"code": exc.code}
-            )
+            # No valid code means no credential: coalesced per source.
+            runtime.refusal_rows.note("pair.complete", exc.code, _stop_source(request), {"code": exc.code})
             return JSONResponse(status_code=exc.status, content=deny_body(exc.code, exc.reason))
         kind = str(payload.get("kind") or "phone")
         enrollment_view = None
@@ -7515,8 +7661,7 @@ def create_app(
 
     @app.post("/v1/estop")
     async def post_estop(request: Request) -> dict[str, Any]:
-        reason = await _lenient_stop_reason(request, "operator_estop")
-        return await run_in_threadpool(_rate_limited_stop, request, "estop", reason, runtime.latch_estop)
+        return await _run_stop(request, "estop", "operator_estop", runtime.latch_estop)
 
     @app.post("/v1/estop/clear")
     def post_clear_estop(
@@ -7547,11 +7692,9 @@ def create_app(
 
     @app.get("/v1/audit/tail")
     def get_audit_tail(limit: int = 30) -> dict[str, Any]:
+        # Read backward from the end: the cost follows ``limit``, not the size of the log.
         audit_path = workspace_root / config.audit_path
-        if not audit_path.exists():
-            return {"records": []}
-        lines = [ln for ln in audit_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        return {"records": [json.loads(ln) for ln in lines[-limit:]]}
+        return {"records": read_audit_tail_records(audit_path, limit=max(0, int(limit)))}
 
     @app.get("/v1/audit/gate-decisions")
     def get_gate_decisions() -> dict[str, Any]:

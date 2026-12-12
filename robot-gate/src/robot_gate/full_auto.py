@@ -745,9 +745,13 @@ class FullAutoController:
     def on_hold(self, reason: str) -> None:
         """Called by the runtime when any software HOLD latches."""
         with self._lock:
-            if self.session is not None:
-                self._end_after_hold(reason)
-            self._request = None
+            try:
+                if self.session is not None:
+                    self._end_after_hold(reason)
+            finally:
+                # The session is cleared before any record is written, so a failed audit write
+                # still leaves full auto ended; the request is dropped either way.
+                self._request = None
 
     def end(self, reason: str = "operator_ended") -> dict[str, Any]:
         """A person turns full auto off: lease revoked, back to L2 (not a fault)."""
