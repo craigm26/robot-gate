@@ -346,6 +346,8 @@ CODE_DRY_RUN_STATE_CHANGED = "DRY_RUN_STATE_CHANGED"
 #: ROBOT.md is not signed or its signature does not verify: the gate changes and signs nothing
 #: until a person checks the change and runs ``robot-gate sign``.
 CODE_MANIFEST_SIGNATURE_INVALID = "MANIFEST_SIGNATURE_INVALID"
+#: A live snapshot where a servo did not answer or reports a fault: no baseline is recorded.
+CODE_SNAPSHOT_INCOMPLETE = "SNAPSHOT_INCOMPLETE"
 
 #: How long /v1/ready (and the request-time refusals) reuse a signature or receipt result
 #: whose files have not changed.
@@ -438,12 +440,48 @@ READY_STEPS: tuple[tuple[str, str], ...] = (
 SYNTHETIC_BASELINE_SOURCE = "offline_synthetic_baseline"
 
 
+def _servo_word(s: dict[str, Any]) -> str:
+    raw = str(s.get("name") or s.get("id") or "servo")
+    return "".join(ch for ch in raw if ch.isalnum() or ch == "_")[:32] or "servo"
+
+
+def snapshot_problem(read_res: dict[str, Any]) -> str | None:
+    """Why a live servo read cannot be a baseline (None when it can): a servo that did not
+    answer, or one that reports a fault (status, checksum or hardware error byte)."""
+    servos = [s for s in (read_res.get("servos") or []) if isinstance(s, dict)]
+    raw_expected = read_res.get("expected_servos")
+    expected = raw_expected if isinstance(raw_expected, int) and not isinstance(raw_expected, bool) else len(servos)
+    expected = max(expected, len(servos))
+    silent = [_servo_word(s) for s in servos if not s.get("online")]
+    answered = len(servos) - len(silent)
+    if answered < expected:
+        names = f" (no answer from: {', '.join(silent)})" if silent else ""
+        return (
+            f"the baseline was not recorded: {answered} of {expected} servos answered{names}. "
+            "Check the servo cables and power, then record it again."
+        )
+    faulted = [
+        _servo_word(s)
+        for s in servos
+        if str(s.get("status") or "OK").upper() in ("FAULT", "CHECKSUM_FAULT")
+        or s.get("checksum_valid") is False
+        or int(s.get("hardware_error") or 0) != 0
+    ]
+    if faulted:
+        return (
+            f"the baseline was not recorded: servo {', '.join(faulted)} reports a fault. "
+            "Clear the fault, then record it again."
+        )
+    return None
+
+
 def baseline_state(profile_path: Path) -> dict[str, Any]:
     """Whether hardware_profile.json is a recorded baseline, from the file itself.
 
     ``{"recorded": bool, "source": word}`` with word ``live`` (a baseline read from hardware),
     ``synthetic`` (the all-zero placeholder ``robot-gate init`` writes, source
-    ``offline_synthetic_baseline``), ``missing`` or ``unreadable``."""
+    ``offline_synthetic_baseline``), ``missing`` or ``unreadable``. A live baseline with an
+    actuator that was offline is not recorded (``live``, recorded false): it must be redone."""
     try:
         doc = json.loads(Path(profile_path).read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -454,6 +492,8 @@ def baseline_state(profile_path: Path) -> dict[str, Any]:
         return {"recorded": False, "source": "unreadable"}
     if str(doc.get("source") or "") == SYNTHETIC_BASELINE_SOURCE:
         return {"recorded": False, "source": "synthetic"}
+    if any(isinstance(a, dict) and a.get("online") is False for a in doc["actuators"]):
+        return {"recorded": False, "source": "live"}
     return {"recorded": True, "source": "live"}
 
 
@@ -3564,6 +3604,17 @@ class RobotGateRuntime:
                 )
                 if not read_res["connected"]:
                     raise RuntimeError(read_res.get("error") or f"no servos responded on {port}")
+                # A baseline needs every servo: one recorded from a partial read would make
+                # every later live check fail on the joints that did not answer.
+                problem = snapshot_problem(read_res)
+                if problem is not None:
+                    append_audit_record(
+                        self.root / self.config.audit_path,
+                        event="harness.snapshot",
+                        decision="DENY",
+                        details={"code": CODE_SNAPSHOT_INCOMPLETE, "reason": problem, "live": True},
+                    )
+                    return 409, deny_body(CODE_SNAPSHOT_INCOMPLETE, problem)
                 snap = self.servo_bus.to_hardware_snapshot(emb.name, read_res)
                 with self._lock:
                     self.latest_servo_telemetry = read_res
