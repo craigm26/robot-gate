@@ -388,8 +388,11 @@ def try_load_public_keys(src: Any) -> tuple[PublicKeys | None, str | None]:
 
 def write_key_files(key: SigningKey, private_key_path: Path, public_key_path: Path | None) -> None:
     """Write the private key JSON (mode 0600) and the public key JSON."""
+    from .secret_modes import make_private_dir
+
     private_key_path = Path(private_key_path)
-    private_key_path.parent.mkdir(parents=True, exist_ok=True)
+    # A key folder the gate creates is owner-only (0700); an existing one is left as it is.
+    make_private_dir(private_key_path.parent)
     data = (json.dumps(key.to_json(), indent=2) + "\n").encode("utf-8")
     fd = os.open(private_key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as fh:

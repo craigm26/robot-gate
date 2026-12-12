@@ -366,7 +366,9 @@ def ensure_self_signed_cert(
     if cert_path.exists() and key_path.exists():
         return cert_path, key_path, cert_fingerprint_sha256(cert_path), False
 
-    tls_dir.mkdir(parents=True, exist_ok=True)
+    from .secret_modes import make_private_dir
+
+    make_private_dir(tls_dir)
     try:
         os.chmod(tls_dir, 0o700)
     except OSError:

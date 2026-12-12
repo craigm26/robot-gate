@@ -41,6 +41,7 @@ import yaml
 
 from . import pqsig
 from .bounded_bridge import canonical_json_bytes
+from .secret_modes import make_private_dir
 from .fingerprint import sha256_file
 from .gate import resolve_key_file
 
@@ -102,8 +103,17 @@ def _normalize_sha256_hex(raw: Any) -> str | None:
     return None
 
 
-def _atomic_write_json(path: Path, doc: Mapping[str, Any]) -> None:
+def _ensure_memory_parent(path: Path) -> None:
+    """Create ``path``'s folder; a ``.robot-gate/memory`` folder the gate creates is 0700."""
+    for anc in (path.parent, *path.parent.parents):
+        if anc.name == "memory" and anc.parent.name == ".robot-gate":
+            make_private_dir(anc)
+            break
     path.parent.mkdir(parents=True, exist_ok=True)
+
+
+def _atomic_write_json(path: Path, doc: Mapping[str, Any]) -> None:
+    _ensure_memory_parent(path)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{time.time_ns()}")
     payload = json.dumps(doc, indent=2) + "\n"
     tmp.write_text(payload, encoding="utf-8")
@@ -854,6 +864,7 @@ def init_cell_memory(
     safe_pack_id = _validate_safe_id(pack_id, "pack_id")
     active_p = active_memory_path(root)
     named_p = pack_path(root, safe_pack_id)
+    make_private_dir(memory_dir(root))
     adapters_dir(root).mkdir(parents=True, exist_ok=True)
     packs_dir(root).mkdir(parents=True, exist_ok=True)
 
@@ -1520,7 +1531,7 @@ def export_training_jsonl(
         if out_path is not None
         else (memory_dir(root) / f"consolidation_{doc.get('pack_id', 'default')}.jsonl")
     )
-    target.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_memory_parent(target)
 
     records: list[dict[str, Any]] = []
     for entry in doc.get("entries") or []:
