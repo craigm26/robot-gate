@@ -6047,8 +6047,9 @@ def build_parser() -> argparse.ArgumentParser:
             "--bind",
             default="lan",
             metavar="ADDRESS",
-            help="Address to listen on (default: the LAN address of the default route, which is never a VPN or "
-            "tailnet interface; an address given here is used as given, but never 0.0.0.0 or ::)",
+            help="Address to listen on (default: the LAN address of the default route, refused when it is in the "
+            "tailnet range or on an interface whose name marks a VPN, tunnel or container; an address given here "
+            "is used as given, but never 0.0.0.0 or ::)",
         )
         p.add_argument(
             "--bearers-file",

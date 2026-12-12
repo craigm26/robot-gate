@@ -293,8 +293,9 @@ inside an AI agent session, and it turns the phone link on if it is off.
    this robot", then confirms with Face ID. A link or a QR never pairs by itself: it only
    fills that sheet. The phone makes its approver key behind Face ID and sends the code
    and its `rcan-hitl-approver-enrollment/0.1` payload through the phone link. The gate
-   gives it a device bearer, held as provisional until the match code is typed: a
-   provisional device can only read `GET /v1/ready`.
+   gives it a device bearer, held as provisional until the match code is typed: through
+   the phone link and from other machines, a provisional device can read only
+   `GET /v1/ready`.
 3. The phone shows a 6-digit match code. It computes the code from its own key, the match
    key it read from the QR, and the pairing id and nonce in its own reply. It never shows
    a number the gate sent, and it never sends the code.
@@ -303,8 +304,10 @@ inside an AI agent session, and it turns the phone link on if it is off.
    `safety.hitl_approvers` and re-signs ROBOT.md with the cell key, which drops the cell
    to L0 and disarms it: the live check and the E-stop statement must be done again.
    `robot-gate phone pair` therefore refuses while the robot is armed or in full auto,
-   and above L0 it says this and asks before the enroll call. A key that is already
-   pinned changes nothing. Three wrong tries, Ctrl-C or the timeout close the window,
+   and above L0 it says this and asks before the enroll call. It reads the robot's state
+   again right before the enroll call, after the last question and also for a key that is
+   already pinned, and sends nothing when the robot is armed, in full auto, or the gate
+   does not say. A key that is already pinned changes nothing. Three wrong tries, Ctrl-C or the timeout close the window,
    revoke exactly that device, and enroll nothing.
 
 The match code is what ties the key to the person's phone. The phone link sees every
@@ -319,6 +322,10 @@ RCAN AUTHORIZE the gate verifies, as described above.
 
 `robot-gate phone remove ID` revokes a device's access. It can still send HOLD. Its
 approver key stays in ROBOT.md until you take it out and re-sign.
+
+A phone paired with 0.8.0 keeps its bearer for reads and for HOLD. The gate treats it as
+an approver's phone again once it pairs with `robot-gate phone pair` (same key: six
+digits, ROBOT.md is not changed).
 
 The console page (its pairing QR, its typed one-time code and its fingerprint compare)
 stays as it was in 0.8.0, for apps without match codes. See
@@ -340,10 +347,15 @@ the old ROBOT.md. It refuses while the robot is armed or in full auto, and when 
 is not signed or does not verify (signing an unchecked file is the person's own act:
 `robot-gate sign`). It signs only the text it verified, refuses when ROBOT.md changed while
 the person was typing, and replaces the file in one step under the manifest lock
-(`.robot-gate/manifest.lock`) that the gate's enrollment, `robot-gate sign` and `init` also
-hold.
+(`.robot-gate/manifest.lock`). The gate's enrollment, `robot-gate sign`, `init` and the
+commands that write a new cell (`packs install`, `onboard`, `handover`, the MCP scaffold)
+take the same lock. `robot-gate sign` signs what is there without checking it first: that
+is its job. The live check fails on a ROBOT.md whose signature does not verify, whatever
+gate.yaml says.
 
-`robot-gate go-live` approves nothing and signs nothing on an approver's behalf. At L0
+`robot-gate go-live` approves nothing and signs nothing on an approver's behalf. It never
+sends a demote or a HOLD, and it never asks for the rest pose while the motors are on: it
+points to the phone instead (Drop to L0 and disarm, or press HOLD). At L0
 only, with evidence missing, no card waiting and no HOLD latched, it sends one dry run of
 a slow point inside the envelope with `expect_tier: L0_OBSERVE`, `expect_no_card: true`
 and `draw_card: false`. That records the one clean run L0 needs and puts no card on the
