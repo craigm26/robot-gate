@@ -3655,16 +3655,21 @@ class RobotGateRuntime:
             )
         now_ms = int(time.time() * 1000)
         facts = self._ready_cell_facts()
-        approvers = self._ready_approvers()
-        phone: dict[str, Any] | None = None
+        # The device's own state first, the approvers after it: an enrollment that lands between
+        # the two reads then gives "still waiting", never "confirmed, not an approver".
+        provisional = waiting = False
         if device is not None:
+            provisional = bool(device.provisional)
             waiting = any(
                 e.device_id == device.device_id for e in self.pairing.pending_enrollments()
             )
+        approvers = self._ready_approvers()
+        phone: dict[str, Any] | None = None
+        if device is not None:
             phone = {
                 "device_id": device.device_id,
-                "provisional": bool(device.provisional),
-                "approver": bool(not device.provisional and not waiting and _device_is_pinned_approver(device, approvers)),
+                "provisional": provisional,
+                "approver": bool(not provisional and not waiting and _device_is_pinned_approver(device, approvers)),
             }
         # For callers without a bearer, "paired" means a phone that is paired and whose key this
         # gate confirmed (a record made by 0.8.0 carries none and does not count).
@@ -3725,9 +3730,9 @@ class RobotGateRuntime:
                 blocked_by = "l3_not_offered"
                 if nxt == "arm":
                     nxt = "l3_not_offered"
-        if device is not None and device.provisional:
+        if device is not None and provisional:
             # A phone that is paired but not confirmed reads only the steps, its own state and
-            # the robot's name.
+            # the robot's name (judged on the one read above, so the reply agrees with itself).
             return {
                 "schema": READY_SCHEMA,
                 "ts_ms": now_ms,
