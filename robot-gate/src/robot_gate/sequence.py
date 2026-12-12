@@ -227,6 +227,9 @@ class SequenceRun:
     release_mark: Any = None
     #: A fault the sequence's own wait found (``(code, words, True)``), e.g. a step not reached.
     fault: tuple[str, str, bool] | None = None
+    #: A fault that disarmed the motors while this run ran (a tripped or silent watchdog, a live
+    #: check no longer valid), from any request: the run reads it as a fault, not a disarm.
+    disarm_fault: tuple[str, str, bool] | None = None
     _release_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def holds_piece(self) -> bool:
@@ -277,7 +280,32 @@ _WORDS = {
     "ESTOP_STATEMENT_EXPIRED": "The E-stop statement is no longer current",
     "IK_UNREACHABLE": "Bob cannot reach a step's point",
     "SEQUENCE_NOT_ARRIVED": "Bob did not reach a step's position in time",
+    "WATCHDOG_TRIPPED": "The watchdog stopped the motors",
+    "WATCHDOG_UNREACHABLE": "The watchdog did not answer, so the motors were stopped",
 }
+
+#: Step codes that say something stopped the chain (a HOLD, a disarm or demotion, the guard, or a
+#: re-check before the write): the chain's stop reason then decides the code and the HOLD rule.
+#: Every other code is the step's own fault (``move_bob``'s WATCHDOG_*, HARD_RECEIPT_LATCH_INVALID,
+#: BUS_PREFLIGHT_FAILED, ENVELOPE_*, IK_UNREACHABLE, HARDWARE_WRITE_ERROR, ...): HOLD after motion.
+STOP_CODES = frozenset({
+    "SOFTWARE_HOLD_LATCHED", "HITL_HOLD_DURING_DISPATCH", "BUS_GUARD_REFUSED", "HITL_BUS_GUARD",
+    "HARD_RECEIPT_LATCH_DISARMED", "MANIFEST_CHANGED", "ESTOP_STATEMENT_EXPIRED", "SEQUENCE_TIMEOUT",
+    "SEQUENCE_DISARMED", "SEQUENCE_DEMOTED", "SEQUENCE_NOT_ARRIVED",
+    # move_bob reads the trust tier before the armed check: an owner's demotion to L0 inside a
+    # step's window comes back as this code, and it is the owner's stop, not a fault.
+    "L0_OBSERVE_LIVE_REFUSED",
+})
+
+
+def step_code_is_stop(code: str, reason: Any) -> bool:
+    """True when a step came back unwritten because something stopped the chain, not because of
+    its own fault. A HARDWARE_WRITE_ERROR is a stop only when the bus or its guard refused the
+    write for a HOLD or a disarm."""
+    if code == "HARDWARE_WRITE_ERROR":
+        text = str(reason or "")
+        return "BUS_GUARD_REFUSED" in text or "HITL_BUS_GUARD" in text
+    return code in STOP_CODES
 
 
 def words_for(code: str | None, fallback: str = "The gate refused it") -> str:

@@ -54,6 +54,11 @@ SCOPES_090_PHONE = ("read", "propose", "authorize", "heartbeat", "hold")
 class CameraOn(LinkCase):
     cfg_overrides = {"camera": True}
 
+    def setUp(self) -> None:
+        super().setUp()
+        # The camera is on only in gate.yaml; the link's flag alone serves nothing (FIXLIST-091-2 R2-1).
+        (self.cell / "gate.yaml").write_text("phone_link:\n  camera: true\n", encoding="utf-8")
+
     def frames_seen(self) -> list[str]:
         with self.gate.lock:
             return [r["path"] for r in self.gate.requests if r["path"].startswith(FRAME)]

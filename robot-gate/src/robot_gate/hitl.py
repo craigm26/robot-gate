@@ -1500,6 +1500,11 @@ class HitlGate:
                     if stop is not None:
                         problem = stop
                 if problem is None:
+                    # The dispatch's own last check (a running bob.sequence: its stop reasons),
+                    # under this lock, right before the packets. It raises HitlDenied to refuse.
+                    pre_write = getattr(self._tls, "pre_write", None)
+                    if pre_write is not None:
+                        pre_write()
                     return orig(*args, **kwargs)
             self._audit("hitl.bus_guard", "DENY", {"method": name, "code": CODE_BUS_GUARD, "reason": problem})
             self.record_decision(
