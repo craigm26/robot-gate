@@ -385,10 +385,11 @@ nothing.
   not, unless a request that carries a phone's bearer arrives during the write: that request
   waits on the gate's event loop, and every other request waits behind it, HOLDs included.
 - If another process of the gate's user holds the device file's lock
-  (`.robot-gate/device_bearers.lock`), that wait has no limit: after a request that carries a
-  phone's bearer, the gate answers nothing, HOLDs included, until the process lets go. Only the
-  serving gate takes that lock, for the moment of a write. A process that can hold it can also
-  stop the gate outright. Use the red E-stop.
+  (`.robot-gate/device_bearers.lock`), that wait has no limit: once the gate has a write to make
+  (a pairing, a removal, an enrollment that ran out) and a request that carries a phone's bearer
+  arrives, the gate answers nothing, HOLDs included, until the process lets go. Only the serving
+  gate takes that lock, for the moment of a write. A process that can hold it can also stop the
+  gate outright. Use the red E-stop.
 - A lower trust tier written to the trust file on disk takes effect at the gate's next action.
   Until then `/v1/ready` can show L0 and armed together. No move runs at the old tier.
 - An arm-only card approved at L0 arms the cell at L0. Moves stay simulated, and a live check
