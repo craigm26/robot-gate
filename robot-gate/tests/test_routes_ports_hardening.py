@@ -82,16 +82,19 @@ def _rows(root: Path, cfg: GateConfig) -> list[dict[str, Any]]:
 
 
 def _fake_uvicorn(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """serve runs ``uvicorn.Server(config).run(sockets=[the socket it bound])``: record it and
+    serve nothing."""
     import uvicorn
 
     started: list[dict[str, Any]] = []
 
-    def fake_run(app: Any, **kw: Any) -> None:
-        started.append(kw)
-        app.state.runtime.shutdown()
-        app.state.runtime.full_auto.stop_watchdog()
+    def fake_run(server: Any, sockets: Any = None) -> None:
+        cfg = server.config
+        started.append({"host": cfg.host, "port": cfg.port, "proxy_headers": cfg.proxy_headers, "sockets": sockets})
+        cfg.app.state.runtime.shutdown()
+        cfg.app.state.runtime.full_auto.stop_watchdog()
 
-    monkeypatch.setattr(uvicorn, "run", fake_run)
+    monkeypatch.setattr(uvicorn.Server, "run", fake_run)
     return started
 
 
@@ -152,7 +155,7 @@ def test_serve_refuses_an_empty_host(
 ) -> None:
     started = _fake_uvicorn(monkeypatch)
     for host in ("", " "):
-        assert cli.main(["serve", "--dir", str(cell.root), "--host", host, "--port", "18990"]) == 2
+        assert cli.main(["serve", "--dir", str(cell.root), "--host", host, "--port", "0"]) == 2
     assert started == []
     assert "--host is empty" in capsys.readouterr().err
     # The network rule applies to an app built with an empty host: a LAN read needs a token.
@@ -450,7 +453,7 @@ def test_a_bad_serial_port_in_gate_yaml_is_refused(
     with pytest.raises(ValueError):
         choose_servo_port(value, environ={})
     started = _fake_uvicorn(monkeypatch)
-    assert cli.main(["serve", "--dir", str(cell.root), "--port", "18991"]) == 2
+    assert cli.main(["serve", "--dir", str(cell.root), "--port", "0"]) == 2
     assert started == [] and "serial_port" in capsys.readouterr().err
 
 
@@ -472,7 +475,7 @@ def test_a_symlink_loop_at_a_secret_folder_is_reported_and_serve_starts(
     keys.symlink_to(keys)
     monkeypatch.setenv("GRAFT_SIGNING_KEY_PATH", str(moved / "robot_gate.key.json"))
     started = _fake_uvicorn(monkeypatch)
-    rc = cli.main(["serve", "--dir", str(cell.root), "--port", "18992"])
+    rc = cli.main(["serve", "--dir", str(cell.root), "--port", "0"])
     err = capsys.readouterr().err
     assert rc == 0 and len(started) == 1, err
     assert any("points back to itself" in ln for ln in err.splitlines() if ln.startswith("WARNING:")), err
@@ -495,7 +498,7 @@ def test_a_linked_secret_folder_is_reported(
     assert make_private_dir(tls).is_symlink()
     assert stat.S_IMODE(shared.stat().st_mode) == 0o777
     started = _fake_uvicorn(monkeypatch)
-    assert cli.main(["serve", "--dir", str(cell.root), "--port", "18993"]) == 0 and started
+    assert cli.main(["serve", "--dir", str(cell.root), "--port", "0"]) == 0 and started
     err = capsys.readouterr().err
     assert any(str(tls) in ln and "symbolic link" in ln for ln in err.splitlines() if ln.startswith("WARNING:")), err
 

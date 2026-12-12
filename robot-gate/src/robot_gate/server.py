@@ -115,12 +115,18 @@ from .hitl import (
 )
 from .gate import resolve_key_file as _rkf
 from .gate import (
+    CODE_GATE_ALREADY_SERVING,
+    SERVE_LOCK_REL,
     CheckBusy,
+    GateAlreadyServing,
     GateConfig,
     GateReceipt,
+    ServeLock,
+    acquire_serve_lock,
     atomic_write_text,
     check_single_flight,
     run_gate_check,
+    serving_gate_info,
     verify_receipt_signature,
 )
 from .interop import (
@@ -1693,9 +1699,16 @@ class RobotGateRuntime:
         watchdog_url: str | None = None,
         enable_watchdog_pusher: bool = False,
         watchdog_heartbeat_interval_s: float = 0.1,
+        serving: bool = False,
     ) -> None:
+        """``serving=True`` only for the gate that ``robot-gate serve`` runs (``create_app``).
+        Only that runtime does start-of-gate work: it writes the clear token file, revokes
+        provisional devices left from an earlier run, retires a full-auto lease and writes the
+        rows that say so. Any other runtime on the cell (the MCP server's, a command's) reads
+        the bearer file but never writes it, and changes none of those files."""
         self.root = workspace_root.resolve()
         self.config = config
+        self.serving: bool = bool(serving)
         try:
             # .robot-gate without group or other write, whatever the umask (an existing one is
             # left as it is and reported).
@@ -1720,9 +1733,11 @@ class RobotGateRuntime:
         self._configured_api_token: str | None = None
         self._ephemeral_clear_token: str = secrets.token_urlsafe(32)
         self._clear_token_file: Path | None = None
-        if not (os.environ.get("GRAFT_CLEAR_TOKEN") or "").strip() and not (
+        if self.serving and not (os.environ.get("GRAFT_CLEAR_TOKEN") or "").strip() and not (
             os.environ.get("GRAFT_API_TOKEN") or ""
         ).strip():
+            # Only the serving gate writes the clear token file: the commands read it to prove
+            # a person at the robot, and it must hold the token that gate answers to.
             self._clear_token_file = _write_ephemeral_clear_token(self._ephemeral_clear_token)
 
         # Persistent Cell Console state kept under `.robot-gate/` (outside watched_paths)
@@ -1817,9 +1832,13 @@ class RobotGateRuntime:
         # Full auto: the existing autonomy lease, issued only on a fresh signed AUTHORIZE and kept
         # alive only by the phone's signed heartbeat. A lease from an earlier run never resumes.
         self.full_auto = FullAutoController(self)
-        self.full_auto.retire_stale_lease()
+        if self.serving:
+            # A lease from an earlier run of this gate never resumes. Another runtime on the
+            # cell leaves the serving gate's lease alone.
+            self.full_auto.retire_stale_lease()
         # RG-4 / RG-5: per-device bearers (transport only, never authority), console pairing.
-        self.device_bearers = DeviceBearerStore(self.root / DEVICE_BEARERS_REL)
+        # Only the serving gate writes the bearer file; any other runtime only reads it.
+        self.device_bearers = DeviceBearerStore(self.root / DEVICE_BEARERS_REL, read_only=not self.serving)
         self.pairing = PairingManager()
         self.hold_limiter = HoldRateLimiter()
         # Refusals that need no credentials (unknown device bearer, wrong pairing code, wrong
@@ -1837,8 +1856,10 @@ class RobotGateRuntime:
         # Signature and receipt results for GET /v1/ready and the request-time refusals.
         self._ready_cache = _StatKeyedCache()
         # Enrollments live in memory: a provisional bearer left from an earlier run can never be
-        # confirmed, so it is revoked now.
-        self.revoke_provisional_devices("gate_restarted")
+        # confirmed, so the serving gate revokes it now. Another runtime never does: it would
+        # knock off a phone the serving gate is waiting for.
+        if self.serving:
+            self.revoke_provisional_devices("gate_restarted")
 
         # Optional background WatchdogHeartbeatPusher daemon (ONLY when configured + opted in)
         if self.enable_watchdog_pusher and self.watchdog_url:
@@ -1966,7 +1987,9 @@ class RobotGateRuntime:
             load_errors.extend(file_errors)
 
         self._trusted_peer_load_errors = list(load_errors)
-        for err in load_errors:
+        # The rows are the serving gate's start-of-gate record; another runtime keeps the
+        # errors in memory only.
+        for err in load_errors if self.serving else []:
             append_audit_record(
                 audit_path,
                 event="interop.peer.load_denied",
@@ -2873,7 +2896,10 @@ class RobotGateRuntime:
 
     def revoke_provisional_devices(self, reason: str, *, device_ids: set[str] | None = None) -> list[str]:
         """Revoke live provisional devices (all, or those in ``device_ids``) and drop the
-        enrollments held for them. Full devices are never touched here."""
+        enrollments held for them. Full devices are never touched here. Only the serving gate
+        revokes (any other runtime returns an empty list)."""
+        if self.device_bearers.read_only:
+            return []
         ids = set(self.device_bearers.provisional_device_ids())
         if device_ids is not None:
             ids &= set(device_ids)
@@ -7722,8 +7748,13 @@ def create_app(
     watchdog_heartbeat_interval_s: float = 0.1,
     tls_sha256: str | None = None,
     full_auto_watchdog_interval_s: float | None = None,
+    serving: bool = True,
 ):
     """Build the FastAPI app for `robot-gate serve` (API + Offline Graft Cell Console UI).
+
+    ``serving`` (default True): this app is the cell's serving gate and its runtime does the
+    start-of-gate work (see :class:`RobotGateRuntime`). ``serve`` builds it only while it holds
+    the cell's serve lock and after it bound its port.
 
     ``tls_sha256``: fingerprint of the serving certificate (``serve --tls``), shown on the console
     and put in the pairing QR. ``full_auto_watchdog_interval_s``: run the full-auto dead-man check
@@ -7745,6 +7776,7 @@ def create_app(
         watchdog_url=watchdog_url,
         enable_watchdog_pusher=enable_watchdog_pusher,
         watchdog_heartbeat_interval_s=watchdog_heartbeat_interval_s,
+        serving=serving,
     )
     if api_token is not None and api_token.strip():
         runtime._configured_api_token = api_token.strip()

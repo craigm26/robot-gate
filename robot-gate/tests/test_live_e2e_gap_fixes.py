@@ -192,9 +192,10 @@ def test_gap1_cli_serve_auto_enables_watchdog_pusher_while_create_app_stays_opt_
         # 1b. Stock `robot-gate serve` auto-enables WatchdogHeartbeatPusher when GRAFT_WATCHDOG_URL is set
         captured: dict[str, Any] = {}
 
-        def _fake_uvicorn_run(app: Any, host: str, port: int, **kwargs: Any) -> None:
-            captured["host"] = host
-            captured["port"] = port
+        def _fake_uvicorn_run(server: Any, sockets: Any = None) -> None:
+            app = server.config.app
+            captured["host"] = server.config.host
+            captured["port"] = server.config.port
             try:
                 client = TestClient(app)
                 captured["health"] = client.get("/v1/health").json()
@@ -210,8 +211,8 @@ def test_gap1_cli_serve_auto_enables_watchdog_pusher_while_create_app_stays_opt_
 
         import uvicorn
 
-        monkeypatch.setattr(uvicorn, "run", _fake_uvicorn_run)
-        rc = cli.main(["serve", "--dir", str(tmp_path), "--port", "8791"])
+        monkeypatch.setattr(uvicorn.Server, "run", _fake_uvicorn_run)
+        rc = cli.main(["serve", "--dir", str(tmp_path), "--port", "0"])
         assert rc == 0
         assert captured["health"]["watchdog"]["pusher_running"] is True
         assert captured["status"]["watchdog"]["pusher_running"] is True
@@ -223,15 +224,16 @@ def test_gap1_cli_serve_auto_enables_watchdog_pusher_while_create_app_stays_opt_
         # 1c. Explicit `--no-watchdog-pusher` disables pusher even with GRAFT_WATCHDOG_URL set
         captured_disabled: dict[str, Any] = {}
 
-        def _fake_uvicorn_run_disabled(app: Any, host: str, port: int, **kwargs: Any) -> None:
+        def _fake_uvicorn_run_disabled(server: Any, sockets: Any = None) -> None:
+            app = server.config.app
             try:
                 client = TestClient(app)
                 captured_disabled["health"] = client.get("/v1/health").json()
             finally:
                 app.state.runtime.shutdown()
 
-        monkeypatch.setattr(uvicorn, "run", _fake_uvicorn_run_disabled)
-        rc_dis = cli.main(["serve", "--dir", str(tmp_path), "--no-watchdog-pusher"])
+        monkeypatch.setattr(uvicorn.Server, "run", _fake_uvicorn_run_disabled)
+        rc_dis = cli.main(["serve", "--dir", str(tmp_path), "--port", "0", "--no-watchdog-pusher"])
         assert rc_dis == 0
         assert captured_disabled["health"]["watchdog"]["pusher_running"] is False
     finally:

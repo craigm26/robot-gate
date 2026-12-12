@@ -131,6 +131,130 @@ def check_single_flight(root: Path, *, wait: bool = True) -> Iterator[None]:
         os.close(fd)
 
 
+#: The serve lock: ``robot-gate serve`` holds an exclusive ``flock`` on this file for its life.
+#: Anything that needs to know "is a gate serving this cell" tries it.
+SERVE_LOCK_REL = ".robot-gate/serve.lock"
+CODE_GATE_ALREADY_SERVING = "GATE_ALREADY_SERVING"
+
+
+class GateAlreadyServing(RuntimeError):
+    """Another process holds this cell's serve lock. ``info`` is what it wrote (pid, host,
+    port), or an empty dict when that could not be read."""
+
+    def __init__(self, info: dict[str, Any]) -> None:
+        self.info = dict(info)
+        pid, port = self.info.get("pid"), self.info.get("port")
+        where = ", ".join(x for x in (f"pid {pid}" if pid else "", f"port {port}" if port else "") if x)
+        super().__init__(
+            f"{CODE_GATE_ALREADY_SERVING}: a gate already serves this cell"
+            + (f" ({where})" if where else "")
+            + ". Nothing was changed."
+        )
+
+
+def _read_serve_info(fd: int) -> dict[str, Any]:
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        raw = os.read(fd, 4096)
+        doc = json.loads(raw.decode("utf-8") or "{}")
+    except (OSError, ValueError, UnicodeDecodeError):
+        return {}
+    if not isinstance(doc, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key in ("pid", "port"):
+        if isinstance(doc.get(key), int) and not isinstance(doc.get(key), bool):
+            out[key] = doc[key]
+    if isinstance(doc.get("host"), str):
+        out["host"] = doc["host"][:255]
+    return out
+
+
+class ServeLock:
+    """The serve lock, held by ``serve`` from before its runtime is built until it exits."""
+
+    def __init__(self, path: Path, fd: int) -> None:
+        self.path = path
+        self._fd: int | None = fd
+
+    def write_info(self, *, host: str, port: int) -> None:
+        """Record who serves (pid, host, port) for the commands that ask."""
+        if self._fd is None:
+            return
+        doc = json.dumps({"pid": os.getpid(), "host": str(host), "port": int(port)}).encode("utf-8")
+        try:
+            os.ftruncate(self._fd, 0)
+            os.lseek(self._fd, 0, os.SEEK_SET)
+            os.write(self._fd, doc + b"\n")
+        except OSError:
+            pass
+
+    def release(self) -> None:
+        fd, self._fd = self._fd, None
+        if fd is None:
+            return
+        with contextlib.suppress(OSError):
+            os.ftruncate(fd, 0)
+        os.close(fd)  # closing the descriptor lets go of the flock
+
+    def __enter__(self) -> "ServeLock":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.release()
+
+
+def acquire_serve_lock(root: Path, *, wait_s: float = 1.0) -> ServeLock:
+    """Take this cell's serve lock (exclusive, without waiting on a gate that holds it).
+
+    Raises :class:`GateAlreadyServing` when another process serves the cell, and ``OSError``
+    when the lock file cannot be opened. A command that only looks (a shared probe) can hold
+    the lock for a moment, so a free-looking lock is tried for up to ``wait_s``."""
+    from .secret_modes import make_private_dir
+
+    lock_path = Path(root) / SERVE_LOCK_REL
+    make_private_dir(lock_path.parent)
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(str(lock_path), flags, 0o600)
+    if fcntl is None:  # pragma: no cover - non-POSIX: no cross-process lock
+        return ServeLock(lock_path, fd)
+    deadline = time.monotonic() + max(0.0, wait_s)
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return ServeLock(lock_path, fd)
+        except BlockingIOError:
+            info = _read_serve_info(fd)
+            if info or time.monotonic() >= deadline:
+                os.close(fd)
+                raise GateAlreadyServing(info) from None
+            time.sleep(0.05)
+
+
+def serving_gate_info(root: Path) -> dict[str, Any] | None:
+    """None when no gate serves this cell (its serve lock is free or has never existed), else
+    what the serving gate wrote (pid, host, port; empty when unreadable). Only looks: a shared
+    lock for a moment, nothing written. A lock file this user cannot open counts as serving."""
+    lock_path = Path(root) / SERVE_LOCK_REL
+    try:
+        fd = os.open(str(lock_path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {}
+    try:
+        if fcntl is None:  # pragma: no cover
+            return None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return _read_serve_info(fd)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return None
+    finally:
+        os.close(fd)
+
+
 @dataclass(frozen=True)
 class GateConfig:
     manifest_path: str = "ROBOT.md"

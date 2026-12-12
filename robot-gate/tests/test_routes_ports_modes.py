@@ -346,13 +346,14 @@ def test_serve_runs_uvicorn_without_proxy_headers(cell: SimpleNamespace, monkeyp
 
     seen: dict[str, Any] = {}
 
-    def fake_run(app: Any, **kw: Any) -> None:
-        seen.update(kw)
-        app.state.runtime.shutdown()
-        app.state.runtime.full_auto.stop_watchdog()
+    def fake_run(server: Any, sockets: Any = None) -> None:
+        cfg = server.config
+        seen.update({"host": cfg.host, "port": cfg.port, "proxy_headers": cfg.proxy_headers, "sockets": sockets})
+        cfg.app.state.runtime.shutdown()
+        cfg.app.state.runtime.full_auto.stop_watchdog()
 
-    monkeypatch.setattr(uvicorn, "run", fake_run)
-    assert cli.main(["serve", "--dir", str(cell.root), "--port", "18999"]) == 0
+    monkeypatch.setattr(uvicorn.Server, "run", fake_run)
+    assert cli.main(["serve", "--dir", str(cell.root), "--port", "0"]) == 0
     assert seen["proxy_headers"] is False
     assert seen["host"] == "127.0.0.1"
 
@@ -506,14 +507,14 @@ def test_serve_warns_about_a_loose_key_folder_and_still_starts(
     os.chmod(keys, 0o777)
     started: list[bool] = []
 
-    def fake_run(app: Any, **kw: Any) -> None:
+    def fake_run(server: Any, sockets: Any = None) -> None:
         started.append(True)
-        app.state.runtime.shutdown()
-        app.state.runtime.full_auto.stop_watchdog()
+        server.config.app.state.runtime.shutdown()
+        server.config.app.state.runtime.full_auto.stop_watchdog()
 
-    monkeypatch.setattr(uvicorn, "run", fake_run)
+    monkeypatch.setattr(uvicorn.Server, "run", fake_run)
     try:
-        assert cli.main(["serve", "--dir", str(cell.root), "--port", "18998"]) == 0
+        assert cli.main(["serve", "--dir", str(cell.root), "--port", "0"]) == 0
     finally:
         os.chmod(keys, 0o700)
     err = capsys.readouterr().err

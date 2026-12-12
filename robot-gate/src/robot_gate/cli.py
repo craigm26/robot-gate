@@ -1405,9 +1405,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     if not _server_extra_available():
         print(SERVER_EXTRA_HINT.format(dir=f'"{Path(args.dir).resolve()}"'), file=sys.stderr)
         return 2
-    import uvicorn
-
-    from .server import _is_loopback_host, create_app
+    from .server import _is_loopback_host
 
     if not str(args.host or "").strip():
         # An empty host listens on every interface, so it is never taken as loopback.
@@ -1424,6 +1422,63 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         )
         return 2
 
+    root = Path(args.dir).resolve()
+    try:
+        cfg = GateConfig.load(root / "gate.yaml")
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    # One serving gate per cell: the serve lock comes before anything is built or written, and
+    # is held for the life of this process. A second serve on the cell changes nothing.
+    from .gate import GateAlreadyServing, acquire_serve_lock
+
+    try:
+        serve_lock = acquire_serve_lock(root)
+    except GateAlreadyServing as exc:
+        print(f"ERROR: {exc} Stop that gate first, or use it.", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(
+            f"ERROR: could not open the serve lock .robot-gate/serve.lock ({type(exc).__name__}: "
+            f"{exc.strerror or exc}). Nothing was changed.",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        return _serve_locked(args, root, cfg, serve_lock)
+    finally:
+        serve_lock.release()
+
+
+def _bind_serve_socket(host: str, port: int) -> Any:
+    """Bind and listen on ``host:port`` before the gate's runtime is built, so a port that is
+    taken stops ``serve`` before any start-of-gate work."""
+    import socket
+
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
+    last: OSError | None = None
+    for family, socktype, proto, _canon, addr in infos:
+        sock = socket.socket(family, socktype, proto)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if family == getattr(socket, "AF_INET6", None):
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            sock.bind(addr)
+            sock.listen(2048)
+            sock.set_inheritable(True)
+            return sock
+        except OSError as exc:
+            last = exc
+            sock.close()
+    raise last or OSError(f"could not bind {host}:{port}")
+
+
+def _serve_locked(args: argparse.Namespace, root: Path, cfg: GateConfig, serve_lock: Any) -> int:
+    import os
+
+    import uvicorn
+
     from .device_auth import (
         TLS_DIR_REL,
         ensure_self_signed_cert,
@@ -1431,13 +1486,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         gate_secret_paths,
         secret_file_problems,
     )
-
-    root = Path(args.dir).resolve()
-    try:
-        cfg = GateConfig.load(root / "gate.yaml")
-    except ValueError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 2
+    from .server import _is_loopback_host, create_app
 
     # Refuse to serve while a secret file is readable by its group or by others (RG-5).
     problems = secret_file_problems(gate_secret_paths(root, cfg))
@@ -1488,17 +1537,35 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     enable_watchdog_pusher = bool(watchdog_url) and not bool(
         getattr(args, "no_watchdog_pusher", False)
     )
-    app = create_app(
-        root,
-        cfg,
-        bind_host=args.host,
-        watchdog_url=watchdog_url or None,
-        enable_watchdog_pusher=enable_watchdog_pusher,
-        tls_sha256=tls_sha,
-        full_auto_watchdog_interval_s=1.0,
-    )
+    # The port is bound before the runtime is built: a port that is taken stops here, before the
+    # clear token file, the bearer file or the audit log is touched.
+    try:
+        sock = _bind_serve_socket(args.host, int(args.port))
+    except OSError as exc:
+        print(
+            f"ERROR: could not listen on {args.host}:{args.port} ({exc.strerror or exc}). "
+            "Nothing was changed.",
+            file=sys.stderr,
+        )
+        return 3
+    bound_port = int(sock.getsockname()[1])
+    serve_lock.write_info(host=str(args.host), port=bound_port)
+    try:
+        app = create_app(
+            root,
+            cfg,
+            bind_host=args.host,
+            watchdog_url=watchdog_url or None,
+            enable_watchdog_pusher=enable_watchdog_pusher,
+            tls_sha256=tls_sha,
+            full_auto_watchdog_interval_s=1.0,
+            serving=True,
+        )
+    except BaseException:
+        sock.close()
+        raise
     scheme = "https" if tls_files else "http"
-    print(f"Graft Robotics Cell Console -> {scheme}://{args.host}:{args.port}/")
+    print(f"Graft Robotics Cell Console -> {scheme}://{args.host}:{bound_port}/")
     choice = getattr(app.state.runtime, "servo_port_choice", None)
     if choice is not None:
         print(f"Servo port: {choice.port} ({choice.source})")
@@ -1517,20 +1584,16 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     try:
         # proxy_headers=False: the gate decides "this caller is on this machine" from the socket
         # peer, so no X-Forwarded-For header may change it (uvicorn trusts them by default).
+        # uvicorn serves on the socket bound above.
+        ssl_kw: dict[str, Any] = {}
         if tls_files is not None:
-            uvicorn.run(
-                app,
-                host=args.host,
-                port=args.port,
-                ssl_certfile=str(tls_files[0]),
-                ssl_keyfile=str(tls_files[1]),
-                proxy_headers=False,
-            )
-        else:
-            uvicorn.run(app, host=args.host, port=args.port, proxy_headers=False)
+            ssl_kw = {"ssl_certfile": str(tls_files[0]), "ssl_keyfile": str(tls_files[1])}
+        config = uvicorn.Config(app, host=args.host, port=bound_port, proxy_headers=False, **ssl_kw)
+        uvicorn.Server(config).run(sockets=[sock])
     finally:
         if timer is not None:
             timer.cancel()
+        sock.close()
     return 0
 
 
