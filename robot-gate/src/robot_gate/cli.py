@@ -711,6 +711,17 @@ def _check_refusal_now(root: Path) -> tuple[str, str] | None:
     return None
 
 
+def _serving_refusal(root: Path) -> tuple[str, str] | None:
+    """For a command that writes a new ROBOT.md and cell key into ``root``: refused while a gate
+    serves that folder (it holds the serve lock), so nothing is replaced under it."""
+    if serving_gate_info(root) is None:
+        return None
+    return "GATE_ALREADY_SERVING", (
+        f"No files were written, because a gate serves {root} now (it holds {root / SERVE_LOCK_REL}). "
+        "Use another folder, or stop that gate first."
+    )
+
+
 def _say_check_refused(refusal: tuple[str, str], *, as_json: bool) -> int:
     """Print a refused check as one sentence (or, with --json, as the MCP tool reports it) and
     return exit code 2."""
@@ -1868,7 +1879,7 @@ def _run_ros2_zero_install_demo(args: argparse.Namespace) -> int:
         root = Path("./graft-demo").resolve()
         root.mkdir(parents=True, exist_ok=True)
         temp_created = False
-    refusal = _check_refusal_now(root)
+    refusal = _serving_refusal(root) or _check_refusal_now(root)
     if refusal is not None:
         return _say_check_refused(refusal, as_json=bool(getattr(args, "json", False)))
 
@@ -1915,8 +1926,11 @@ def _run_ros2_zero_install_demo(args: argparse.Namespace) -> int:
         },
     }
     manifest_path = root / "ROBOT.md"
-    manifest_path.write_text(yaml.safe_dump(manifest_doc, sort_keys=False), encoding="utf-8")
-    cfg, emb, _ = _sign_cell_and_envelope(root, manifest_path, emb_name, signing_kid=kid, label="Demo")
+    from .manifest import manifest_lock as _manifest_lock
+
+    with _manifest_lock(root):  # the lock every writer of ROBOT.md holds
+        manifest_path.write_text(yaml.safe_dump(manifest_doc, sort_keys=False), encoding="utf-8")
+        cfg, emb, _ = _sign_cell_and_envelope(root, manifest_path, emb_name, signing_kid=kid, label="Demo")
 
     # Scaffold minimal bounded YAML skill so ai_self_evolving_behavior_bounding is PASS (8/8 controls)
     skills_dir = root / "skills"
@@ -3649,7 +3663,7 @@ def _cmd_connect(args: argparse.Namespace) -> int:
 
     vault_enabled = bool(args.vault) and (not airgapped)
     root = Path(args.out).resolve()
-    refusal = _check_refusal_now(root)
+    refusal = _serving_refusal(root) or _check_refusal_now(root)
     if refusal is not None:
         return _say_check_refused(refusal, as_json=bool(args.json))
     root.mkdir(parents=True, exist_ok=True)
@@ -3722,10 +3736,13 @@ def _cmd_connect(args: argparse.Namespace) -> int:
     manifest_doc["embodiments"] = {emb_name: emb_entry}
 
     manifest_path = root / "ROBOT.md"
-    manifest_path.write_text(yaml.safe_dump(manifest_doc, sort_keys=False), encoding="utf-8")
-    cfg, emb, envelope_path = _sign_cell_and_envelope(
-        root, manifest_path, emb_name, signing_kid=f"connect-{robot}-1", label="Generated"
-    )
+    from .manifest import manifest_lock as _manifest_lock
+
+    with _manifest_lock(root):  # the lock every writer of ROBOT.md holds
+        manifest_path.write_text(yaml.safe_dump(manifest_doc, sort_keys=False), encoding="utf-8")
+        cfg, emb, envelope_path = _sign_cell_and_envelope(
+            root, manifest_path, emb_name, signing_kid=f"connect-{robot}-1", label="Generated"
+        )
 
     # Initialize Trust Ladder explicitly in L0_OBSERVE
     TrustLadder(state_path=root / ".robot-gate" / "trust_ladder.json").get(emb_name)

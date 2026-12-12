@@ -13,6 +13,8 @@ device is opened and no real gate is reached.
 
 from __future__ import annotations
 
+import contextlib
+
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -38,8 +40,12 @@ def _run(argv: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, str,
     return rc, out.out, out.err
 
 
-def _assert_refused(rc: int, out: str, err: str, code: str, *, as_json: bool) -> None:
+def _assert_refused(rc: int, out: str, err: str, code: str, *, as_json: bool, root: Path | None = None) -> None:
     sentence = cli.CHECK_NOT_NOW_SENTENCE if code == "CHECK_NOT_NOW" else None
+    if code == "GATE_ALREADY_SERVING":
+        assert root is not None
+        sentence = (f"No files were written, because a gate serves {root.resolve()} now (it holds "
+                    f"{root.resolve() / '.robot-gate' / 'serve.lock'}). Use another folder, or stop that gate first.")
     assert rc == 2, (out, err)
     assert "Traceback" not in out + err
     assert "could not read the arm" not in out + err
@@ -183,11 +189,7 @@ def busy_folder(tmp_path: Path):
 
 
 @pytest.mark.parametrize("argv", [
-    ["demo", "--ros2", "--dir", "{root}"],
-    ["demo", "--ros2", "--dir", "{root}", "--json"],
     ["demo", "--dir", "{root}"],
-    ["connect", "--out", "{root}"],
-    ["connect", "--out", "{root}", "--json"],
     ["handover", "--dir", "{root}"],
     ["handover", "--dir", "{root}", "--json"],
 ])
@@ -204,14 +206,44 @@ def test_commands_that_make_a_cell_change_nothing_when_the_check_cannot_run(
 
 
 @pytest.mark.parametrize("argv", [
+    ["demo", "--ros2", "--dir", "{root}"],
+    ["demo", "--ros2", "--dir", "{root}", "--json"],
+    ["connect", "--out", "{root}"],
+    ["connect", "--out", "{root}", "--json"],
+])
+@pytest.mark.parametrize("busy", [True, False])
+def test_commands_that_write_a_new_robot_md_never_write_into_a_served_folder(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], argv: list[str], busy: bool
+) -> None:
+    """connect and demo --ros2 write a new ROBOT.md and cell key: into a folder a gate serves
+    they write nothing, whether or not a check of it runs."""
+    root = tmp_path / "served"
+    root.mkdir()
+    (root / "ROBOT.md").write_text("the served cell's own file\n", encoding="utf-8")
+    serve = acquire_serve_lock(root)
+    try:
+        with contextlib.ExitStack() as stack:
+            if busy:
+                stack.enter_context(check_single_flight(root, wait=False))
+            before = _tree(root)
+            rc, out, err = _run([a.format(root=root) for a in argv], capsys)
+            after = _tree(root)
+    finally:
+        serve.release()
+    _assert_refused(rc, out, err, "GATE_ALREADY_SERVING", as_json="--json" in argv, root=root)
+    assert after == before
+
+
+@pytest.mark.parametrize("argv", [
     ["demo", "--ros2", "--dir", "{root}", "--json"],
     ["connect", "--out", "{root}", "--json"],
 ])
 def test_commands_that_make_a_cell_refused_at_the_check_itself(
     busy_folder: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, argv: list[str]
 ) -> None:
-    """When a check starts after the look, the cell files are already written; the command still
-    says plainly that no check was run, and shows no traceback."""
+    """When a gate starts serving and a check starts after the look, the cell files are already
+    written; the command still says plainly that no check was run, and shows no traceback."""
+    monkeypatch.setattr(cli, "_serving_refusal", lambda root: None)
     monkeypatch.setattr(cli, "_check_refusal_now", lambda root: None)
     rc, out, err = _run([a.format(root=busy_folder) for a in argv], capsys)
     _assert_refused(rc, out, err, "CHECK_NOT_NOW", as_json=True)
