@@ -4097,6 +4097,12 @@ class RobotGateRuntime:
         """
         was_clear = not self.estop_latched
         self.estop_latched = True
+        # Right after the latch (plain attribute reads, no lock): does a running bob.sequence
+        # hold a piece now? The rest of the HOLD opens the gripper once if so (decision 2), even
+        # when the sequence's own thread has seen the latch and ended by then.
+        seq_run = getattr(self, "_sequence_run", None)
+        if seq_run is not None and seq_run.running and seq_run.holds_piece():
+            seq_run.release_wanted = True
         self.estop_reason = clean_hold_reason(reason, "operator_estop")
         # Disarm without the ``mode`` setter: its E-stop statement void writes an audit row,
         # which latch_estop does later (best effort) for every HOLD. The setter refuses
@@ -4180,8 +4186,13 @@ class RobotGateRuntime:
         *,
         _pusher_sent_before: bool | None = None,
         _repeat_stop: bool = True,
+        _gripper_released: Any = None,
     ) -> dict[str, Any]:
         """Software HOLD (0 PL/SIL; not an ISO 13850 E-stop).
+
+        Right after the latch, before the runtime lock, the gripper step of decision 2
+        (:meth:`hold_gripper_release`); ``_gripper_released`` is its result when the caller
+        (:meth:`engage_hold`) already ran it outside the lock.
 
         Order: the latch flags first (no lock); then, under the runtime lock, the side effects
         (watchdog stop, zone lease revoke, autonomy runner HOLD, full-auto end); then the records
@@ -4205,9 +4216,10 @@ class RobotGateRuntime:
         # The motors are disarmed: let go of the check lock taken for arming.
         self._drop_armed_check_lock()
         step_errors: list[str] = []
-        # After the latch, never before it: in the middle of a bob.sequence that holds a piece,
-        # ONE bounded gripper-open write. Every other servo write is refused by the latch.
-        gripper_released = self.hold_gripper_release()
+        # After the latch, never before it, and outside the runtime lock (so the bus guard keeps
+        # refusing every other servo write at once): in the middle of a bob.sequence that holds
+        # a piece, ONE bounded gripper-open write.
+        gripper_released = self.hold_gripper_release() if _gripper_released is None else _gripper_released
 
         def step(name: str, fn: Any, default: Any = None) -> Any:
             try:
@@ -4552,8 +4564,15 @@ class RobotGateRuntime:
         if _pusher_sent_before is None:
             _pusher_sent_before = self._pusher_stop_sent_for_current_hold()
         self.latch_hold_flags(reason)
+        # Decision 2: the one bounded gripper-open step, after the latch and before the lock.
+        gripper_released = self.hold_gripper_release()
         with self._lock:
-            res = self.latch_estop(reason=reason, _pusher_sent_before=_pusher_sent_before, _repeat_stop=True)
+            res = self.latch_estop(
+                reason=reason,
+                _pusher_sent_before=_pusher_sent_before,
+                _repeat_stop=True,
+                _gripper_released=gripper_released,
+            )
             try:
                 auto_dem = self._autodemote_if_l3(None, reason=f"software_hold:{reason}")
             except Exception as exc:  # noqa: BLE001 - the trust demotion happens before its audit row
@@ -4989,12 +5008,12 @@ class RobotGateRuntime:
         ONE bounded gripper-open write (``open_gripper_bounded``). Returns True or False for that
         write, or ``"not_needed"``. Never raises."""
         try:
-            run = self._sequence_run
-            if run is None or not run.running:
+            run = getattr(self, "_sequence_run", None)
+            if run is None or not (run.running or run.release_wanted):
                 return "not_needed"
             if run.release_tried:
                 return run.release_result if run.release_result is not None else "not_needed"
-            if not run.holds_piece() or not run.claim_release():
+            if not (run.release_wanted or run.holds_piece()) or not run.claim_release():
                 return "not_needed"
             try:
                 ok = bool(

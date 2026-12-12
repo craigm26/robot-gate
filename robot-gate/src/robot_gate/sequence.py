@@ -214,6 +214,8 @@ class SequenceRun:
     last_executed: int = -1
     spent: bool = False
     running: bool = True
+    #: Set by the HOLD latch itself when this run held a piece at that moment.
+    release_wanted: bool = False
     #: The HOLD path's one gripper-open attempt for this run, and its result.
     release_tried: bool = False
     release_result: Any = None
