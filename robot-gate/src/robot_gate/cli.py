@@ -473,6 +473,14 @@ def _cmd_init_locked(args: argparse.Namespace) -> int:
     gate_yaml = root / "gate.yaml"
     requested = getattr(args, "sign", None)
 
+    if args.force and serving_gate_info(root) is not None:
+        # --force replaces ROBOT.md and the cell key. Never under a gate that serves the cell.
+        print(
+            f"error: a gate serves {root} now (it holds {root / SERVE_LOCK_REL}), so init --force replaced "
+            "nothing. Stop that gate first, then run init again.",
+            file=sys.stderr,
+        )
+        return 2
     if manifest_path.exists() and not args.force:
         # An existing ROBOT.md is never rewritten unless --sign is given.
         args.sign = bool(requested)

@@ -1348,6 +1348,57 @@ def test_at_l3_with_the_motors_off_phone_pair_reads_the_tier_and_asks(rig: RealG
         assert (rig.root / "ROBOT.md").read_bytes() == md_before
 
 
+def _tamper_robot_md(rig: RealGateRig) -> bytes:
+    """Edit a bound after signing, as someone with write access to the folder could."""
+    md = rig.root / "ROBOT.md"
+    text = md.read_text(encoding="utf-8")
+    assert "max_contact_force_n: 25.0" in text
+    md.write_text(text.replace("max_contact_force_n: 25.0", "max_contact_force_n: 999.0", 1), encoding="utf-8")
+    rig.runtime._ready_cache.clear()
+    return md.read_bytes()
+
+
+def test_real_gate_manifest_invalid_stops_phone_pair_before_the_qr(rig: RealGateRig) -> None:
+    """GET /v1/ready of a real gate whose ROBOT.md no longer verifies (next manifest_invalid)."""
+    before = _tamper_robot_md(rig)
+    assert rig.cell.client.get("/v1/ready").json()["next"] == "manifest_invalid"
+    rc, term = run(rig, lambda t, ctx: pytest.fail("nothing may be asked"))
+    text = plain(term.text())
+    assert rc == 1
+    assert text.rstrip().splitlines()[-2:] == [
+        f"[!!] {phone_cli.MANIFEST_INVALID_SENTENCE.format(dir=rig.root)}", "   Nothing was started."]
+    assert rig.links == [] and (rig.root / "ROBOT.md").read_bytes() == before
+
+
+def test_real_gate_manifest_signature_invalid_at_enroll(rig: RealGateRig, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ROBOT.md is changed after phone pair read /v1/ready and before it enrolls: the real gate
+    refuses the enrollment with MANIFEST_SIGNATURE_INVALID, and phone pair says it plainly."""
+    real_console = phone_cli._PairRun.console
+    seen: dict[str, Any] = {}
+
+    def console(self: Any, method: str, path: str, obj: Any, **kw: Any) -> Any:
+        if path == "/v1/approvers/enroll" and "before" not in seen:
+            seen["before"] = _tamper_robot_md(rig)
+        status, doc = real_console(self, method, path, obj, **kw)
+        if path == "/v1/approvers/enroll":
+            seen.setdefault("replies", []).append((status, doc.get("code")))
+        return status, doc
+
+    monkeypatch.setattr(phone_cli._PairRun, "console", console)
+    person = Person(rig, Phone("approver-new-phone"))
+    rc, term = run(rig, person)
+    text = plain(term.text())
+    assert rc == 1, text
+    assert seen["replies"] == [(409, "MANIFEST_SIGNATURE_INVALID")]
+    assert f"[!!] {phone_cli.MANIFEST_INVALID_SENTENCE.format(dir=rig.root)}" in text.splitlines()
+    assert "   Nothing was enrolled." in text.splitlines()
+    assert "MANIFEST_SIGNATURE_INVALID" not in text
+    assert (rig.root / "ROBOT.md").read_bytes() == seen["before"]
+    assert b"approver-new-phone" not in seen["before"]
+    (dev,) = device_for(rig, person.result["pairing_id"])
+    assert dev["revoked"] is True
+
+
 # --- RS3-03: a slow gate is never read as a wrong phone ------------------------------------------------
 
 
