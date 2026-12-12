@@ -272,7 +272,7 @@ def test_software_hold_release_and_ev03_export(tmp_path: Path, monkeypatch) -> N
     cfg = _make_workspace(tmp_path)
     app = create_app(tmp_path, cfg)
     monkeypatch.setattr(app.state.runtime.servo_bus, "read_all_servos", _mock_healthy_servos)
-    client = TestClient(app)
+    client = TestClient(app, client=("127.0.0.1", 50000))  # release and clear answer only on loopback
     ck = Cockpit(client, TEST_PHONE)
     clear_hdrs = {"X-Graft-Clear-Token": app.state.clear_token}
 

@@ -192,7 +192,7 @@ def test_gap1_cli_serve_auto_enables_watchdog_pusher_while_create_app_stays_opt_
         # 1b. Stock `robot-gate serve` auto-enables WatchdogHeartbeatPusher when GRAFT_WATCHDOG_URL is set
         captured: dict[str, Any] = {}
 
-        def _fake_uvicorn_run(app: Any, host: str, port: int) -> None:
+        def _fake_uvicorn_run(app: Any, host: str, port: int, **kwargs: Any) -> None:
             captured["host"] = host
             captured["port"] = port
             try:
@@ -223,7 +223,7 @@ def test_gap1_cli_serve_auto_enables_watchdog_pusher_while_create_app_stays_opt_
         # 1c. Explicit `--no-watchdog-pusher` disables pusher even with GRAFT_WATCHDOG_URL set
         captured_disabled: dict[str, Any] = {}
 
-        def _fake_uvicorn_run_disabled(app: Any, host: str, port: int) -> None:
+        def _fake_uvicorn_run_disabled(app: Any, host: str, port: int, **kwargs: Any) -> None:
             try:
                 client = TestClient(app)
                 captured_disabled["health"] = client.get("/v1/health").json()
@@ -424,7 +424,7 @@ def test_gap3_authenticated_post_interop_peers_and_cli_add_peer_zero_wrapper(
 
     # 3a. Authenticated POST /v1/interop/peers
     app = create_app(tmp_path, cfg)
-    client = TestClient(app)
+    client = TestClient(app, client=("127.0.0.1", 50000))  # release and clear answer only on loopback
 
     peer_payload = {
         "peer_id": "ur5e_api_leader",

@@ -272,7 +272,7 @@ def test_refusals_without_credentials_are_coalesced_and_accepted_events_are_not(
     for _ in range(40):
         assert cell.client.post("/v1/pair/complete", json={"one_time_code": "000000"}).status_code in (401, 403, 404, 410)
         assert cell.client.post("/v1/plan/dry-run", json={}, headers={"Authorization": "Bearer rgd_not_a_device"}).status_code == 401
-        assert cell.client.post("/v1/release", json={}, headers={"X-Graft-Clear-Token": "wrong"}).status_code == 401
+        assert console.post("/v1/release", json={}, headers={"X-Graft-Clear-Token": "wrong"}).status_code == 401
         assert cell.client.post("/v1/pair/begin", json={}, headers=clear).status_code == 403  # not at the console
     for _ in range(3):
         assert console.post("/v1/pair/begin", json={}, headers=clear).status_code == 200

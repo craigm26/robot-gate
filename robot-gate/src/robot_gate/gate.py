@@ -77,6 +77,10 @@ class GateConfig:
     foreseen_public_key_path: str | None = None
     # Strictly opt-in open-source ecosystem integrations (all enabled: false by default).
     integrations: dict[str, dict[str, Any]] = field(default_factory=default_integrations_config)
+    # The one serial port this gate drives (prefer a /dev/serial/by-id path). Unset: the
+    # BOB_SERIAL_PORT environment variable, then the only /dev/serial/by-id device, then
+    # /dev/ttyACM0 (see serial_port.choose_servo_port). Older gates ignore this key.
+    serial_port: str | None = None
 
     @classmethod
     def load(cls, path: Path) -> GateConfig:
@@ -97,7 +101,11 @@ class GateConfig:
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(yaml.safe_dump(asdict(self), sort_keys=False), encoding="utf-8")
+        data = asdict(self)
+        if data.get("serial_port") is None:
+            # Unset keys stay out of gate.yaml, so a saved file is the same as before the key existed.
+            data.pop("serial_port", None)
+        path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
 
 
 @dataclass(frozen=True)

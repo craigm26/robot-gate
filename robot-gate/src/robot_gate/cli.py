@@ -551,6 +551,28 @@ def _serial_port_users(port: Path) -> list[str]:
     return users
 
 
+def _choose_live_probe_port(args: argparse.Namespace, *, by_id_dir: Path | None = None) -> str:
+    """Without --port, use the port the gate itself drives (gate.yaml serial_port, then
+    BOB_SERIAL_PORT, then the only /dev/serial/by-id device), by its stable by-id name, and say
+    where it came from. Never opens a device."""
+    from .serial_port import BY_ID_DIR, SOURCE_DEFAULT, choose_servo_port
+
+    if args.port != "/dev/ttyACM0":
+        return args.port
+    cfg_port = None
+    try:
+        cfg_port = GateConfig.load(Path(args.dir).resolve() / "gate.yaml").serial_port
+    except Exception:  # noqa: BLE001 - no gate.yaml yet: the other sources still apply
+        cfg_port = None
+    choice = choose_servo_port(cfg_port, by_id_dir=by_id_dir or BY_ID_DIR)
+    args.port = choice.port
+    if choice.source == SOURCE_DEFAULT:
+        print(f"Using serial port {args.port} (the default; set \"serial_port\" in gate.yaml or pass --port)")
+    else:
+        print(f"Using serial port {args.port} (from {choice.source})")
+    return args.port
+
+
 def _prepare_live_probe(args: argparse.Namespace) -> int | None:
     """Check what a live SO-ARM101 read needs, with plain fixes. Returns an exit code on failure."""
     try:
@@ -560,12 +582,10 @@ def _prepare_live_probe(args: argparse.Namespace) -> int | None:
         print('Run: uvx --from "robot-gate[so-arm101]" robot-gate ' + " ".join(sys.argv[1:]), file=sys.stderr)
         print('(or install once: uv tool install "robot-gate[so-arm101]")', file=sys.stderr)
         return 2
-    by_id = Path("/dev/serial/by-id")
-    candidates = sorted(by_id.iterdir()) if by_id.is_dir() else []
-    if args.port == "/dev/ttyACM0" and len(candidates) == 1:
-        # A stable name beats ttyACM0, which can point at a different USB device after a replug.
-        args.port = str(candidates[0])
-        print(f"Using serial port {args.port}")
+    from .serial_port import by_id_links
+
+    candidates = by_id_links()
+    _choose_live_probe_port(args)
     port = Path(args.port)
     if not port.exists():
         print(f"error: serial port {args.port} not found.", file=sys.stderr)
@@ -1172,7 +1192,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
     if not _is_loopback_host(args.host) and not (os.environ.get("GRAFT_API_TOKEN") or "").strip():
         print(
-            "ERROR: Non-loopback --host binding requires GRAFT_API_TOKEN to be set for mutating /v1/* routes."
+            "ERROR: Non-loopback --host binding requires GRAFT_API_TOKEN to be set (every request from another machine needs it)."
         )
         return 2
 
@@ -1195,6 +1215,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             print(f"  - {msg}", file=sys.stderr)
         print("Fix the modes (chmod 600) or see docs/GATE_HOST_HARDENING.md.", file=sys.stderr)
         return 2
+    # Secret folders open to group or others: a warning in this release, a refusal in the next.
+    from .secret_modes import loose_secret_folders
+
+    for loose in loose_secret_folders(root, cfg):
+        print(f"WARNING: {loose.message()}", file=sys.stderr)
 
     tls_files: tuple[Path, Path] | None = None
     tls_sha: str | None = None
@@ -1242,12 +1267,19 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     if getattr(args, "open", False):
         timer = _schedule_browser_open(args.host, int(args.port))
     try:
+        # proxy_headers=False: the gate decides "this caller is on this machine" from the socket
+        # peer, so no X-Forwarded-For header may change it (uvicorn trusts them by default).
         if tls_files is not None:
             uvicorn.run(
-                app, host=args.host, port=args.port, ssl_certfile=str(tls_files[0]), ssl_keyfile=str(tls_files[1])
+                app,
+                host=args.host,
+                port=args.port,
+                ssl_certfile=str(tls_files[0]),
+                ssl_keyfile=str(tls_files[1]),
+                proxy_headers=False,
             )
         else:
-            uvicorn.run(app, host=args.host, port=args.port)
+            uvicorn.run(app, host=args.host, port=args.port, proxy_headers=False)
     finally:
         if timer is not None:
             timer.cancel()

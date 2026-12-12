@@ -138,6 +138,7 @@ from .semantic_guard import (
     SemanticActionProposal,
     SemanticWorldRegistry,
 )
+from .serial_port import choose_servo_port
 from .sensor_fabric import (
     ISO_13850_SAFETY_BOUNDARY as SENSOR_FABRIC_ISO_13850_BOUNDARY,
     SensorFabric,
@@ -295,8 +296,21 @@ def _sts3215_checksum(payload: list[int]) -> int:
     return (~sum(payload)) & 0xFF
 
 
+PORT_NOT_CONFIGURED = "PORT_NOT_CONFIGURED"
+
+
+class PortNotConfigured(ValueError):
+    """A caller named a serial port that is not the one this gate was started with."""
+
+    code = PORT_NOT_CONFIGURED
+
+
 class FeetechSTS3215Bus:
     """Thread-safe Feetech STS3215 serial manager for Bob (SO-ARM101).
+
+    - Drives one port, fixed when the gate starts (``default_port``). Every method that takes a
+      ``port`` goes through :meth:`resolve_port`, which accepts only that port or a name it had
+      at start (``port_aliases``) and refuses anything else before any file is looked at.
 
     - Serializes ALL `/dev/ttyACM0` operations behind a `threading.Lock` so concurrent
       console requests never collide on the half-duplex TTL bus.
@@ -313,12 +327,39 @@ class FeetechSTS3215Bus:
         baud: int = 1_000_000,
         close_steps: int = GRIPPER_CLOSE_STEPS,
         open_steps: int = GRIPPER_OPEN_STEPS,
+        port_aliases: tuple[str, ...] | list[str] = (),
+        port_source: str | None = None,
     ) -> None:
         self.default_port = default_port
+        self.port_source = port_source
+        # Names accepted for the configured port: computed once here, never from a caller.
+        self._port_names = frozenset({default_port, *(str(a) for a in port_aliases if a)})
         self.baud = baud
         self.close_steps = int(close_steps)
         self.open_steps = int(open_steps)
         self._bus_lock = threading.Lock()
+
+    def port_refusal_message(self) -> str:
+        return (
+            f"{PORT_NOT_CONFIGURED}: this gate drives only its configured servo port "
+            f"({self.default_port}). Set it with \"serial_port\" in gate.yaml (or BOB_SERIAL_PORT) "
+            "and restart the gate; a request cannot choose another port."
+        )
+
+    def resolve_port(self, port: Any = None) -> str:
+        """The port to open for a request that named ``port`` (or none).
+
+        Returns the configured port when ``port`` is empty or names it; raises
+        :class:`PortNotConfigured` for anything else. String compare only: the caller's text is
+        never looked up on disk.
+        """
+        if port is None:
+            return self.default_port
+        if isinstance(port, str):
+            text = port.strip()
+            if not text or text in self._port_names:
+                return self.default_port
+        raise PortNotConfigured(self.port_refusal_message())
 
     def _open_port(self, port: str) -> int:
         if termios is None:
@@ -430,8 +471,27 @@ class FeetechSTS3215Bus:
         max_temp_c: float = 65.0,
     ) -> dict[str, Any]:
         """Thread-safe, 100% read-only PING + READ telemetry sweep across Servo IDs 1..6."""
-        target_port = port or self.default_port
         now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        try:
+            target_port = self.resolve_port(port)
+        except PortNotConfigured as exc:
+            return {
+                "ok": False,
+                "connected": False,
+                "port": self.default_port,
+                "port_exists": None,
+                "source": f"bob_sts3215_readonly:{self.default_port}",
+                "captured_at": now_iso,
+                "online_servos": 0,
+                "expected_servos": len(BOB_STS3215_JOINTS),
+                "all_healthy": False,
+                "min_voltage_v": 0.0,
+                "max_temp_c": 0.0,
+                "gripper_position_pct": None,
+                "servos": [],
+                "error": str(exc),
+                "code": PORT_NOT_CONFIGURED,
+            }
         base: dict[str, Any] = {
             "ok": False,
             "connected": False,
@@ -537,7 +597,7 @@ class FeetechSTS3215Bus:
         clamped_steps = max(self.close_steps, min(self.open_steps, int(target_steps)))
         clamped_speed = max(50, min(GRIPPER_MAX_SPEED_STEPS_S, int(speed_steps_s)))
         clamped_torque = max(100, min(450, int(torque_limit)))
-        target_port = port or self.default_port
+        target_port = self.resolve_port(port)
 
         if not Path(target_port).exists():
             raise RuntimeError(f"serial port {target_port} not present")
@@ -627,7 +687,7 @@ class FeetechSTS3215Bus:
         port: str | None = None,
     ) -> dict[str, Any]:
         """Thread-safe, speed/torque-clamped STS3215 Goal Position write across Bob's arm joints."""
-        target_port = port or self.default_port
+        target_port = self.resolve_port(port)
         if not Path(target_port).exists():
             raise RuntimeError(f"serial port {target_port} not present")
 
@@ -1615,8 +1675,13 @@ class RobotGateRuntime:
         # Human approvals (RCAN AUTHORIZE) checked at the bus choke point. The bus write
         # methods are wrapped so they refuse unless an accepted approval is being dispatched.
         self.hitl = HitlGate(self)
+        # One servo port, chosen here at start: gate.yaml serial_port, then BOB_SERIAL_PORT, then
+        # the only /dev/serial/by-id device, then /dev/ttyACM0 (by-id name preferred).
+        self.servo_port_choice = choose_servo_port(getattr(self.config, "serial_port", None))
         self.servo_bus = FeetechSTS3215Bus(
-            default_port=(os.environ.get("BOB_SERIAL_PORT") or "/dev/ttyACM0").strip() or "/dev/ttyACM0"
+            default_port=self.servo_port_choice.port,
+            port_aliases=self.servo_port_choice.aliases,
+            port_source=self.servo_port_choice.source,
         )
         self.camera = GripperCameraManager()
         self.ollama_url: str = (os.environ.get("GRAFT_OLLAMA_URL") or "http://127.0.0.1:11434").rstrip("/")
@@ -2496,7 +2561,7 @@ class RobotGateRuntime:
         """
         was_clear = not self.estop_latched
         self.estop_latched = True
-        self.estop_reason = reason
+        self.estop_reason = clean_hold_reason(reason, "operator_estop")
         # Disarm without the ``mode`` setter: its E-stop statement void writes an audit row,
         # which latch_estop does later (best effort) for every HOLD.
         self._mode = "sim"
@@ -2512,6 +2577,7 @@ class RobotGateRuntime:
         (``hold_step_errors``, ``audit_error``) and never skips a later step or turns the HOLD
         into an error.
         """
+        reason = clean_hold_reason(reason, "operator_estop")
         pusher = self.watchdog_pusher
         if _pusher_sent_before is None:
             _pusher_sent_before = bool(pusher is not None and pusher._stop_sent_for_hold)
@@ -2793,6 +2859,7 @@ class RobotGateRuntime:
 
     def engage_hold(self, reason: str = "operator_software_hold") -> dict[str, Any]:
         """Engage deterministic software HOLD latch (paired with hardwired ISO 13850 shop E-stops)."""
+        reason = clean_hold_reason(reason, "operator_software_hold")
         pusher_already_stopped = bool(
             self.watchdog_pusher is not None and self.watchdog_pusher._stop_sent_for_hold
         )
@@ -3075,8 +3142,8 @@ class RobotGateRuntime:
                     check_servo_health = True
 
             # Without an AUTHORIZE the booleans only gate a sim_only rehearsal; a live promotion is
-            # refused with HITL_AUTHORIZATION_REQUIRED below, after the structural checks, so the
-            # caller sees a hold, a broken latch or hot servos first.
+            # refused with HITL_AUTHORIZATION_REQUIRED below, after the structural checks (so the
+            # caller sees a hold or a broken latch first) and before any servo is read.
             if sim_only and not estop_ok:
                 return _deny(
                     412,
@@ -3099,41 +3166,7 @@ class RobotGateRuntime:
                     audit_extra={"requested_target": int(target_level)},
                 )
 
-            # Live 6/6 STS3215 servo health pre-flight (>= 10.5 V, < 60.0 C) when requested or when bench/confirm flow is used
-            should_check_servos = (
-                bool(check_servo_health)
-                if check_servo_health is not None
-                else bool(
-                    operator_override_for_bench_test
-                    or confirm_hardware_estop is not None
-                    or (self.latest_servo_telemetry is not None)
-                )
-            )
             servo_preflight: dict[str, Any] | None = None
-            if should_check_servos:
-                servo_preflight = self.servo_bus.read_all_servos(
-                    port=port,
-                    min_voltage_v=BOB_LIVE_PREFLIGHT_MIN_V,
-                    max_temp_c=BOB_LIVE_PREFLIGHT_MAX_TEMP_C,
-                )
-                self.latest_servo_telemetry = servo_preflight
-                if self._servos_unhealthy(servo_preflight):
-                    return _deny(
-                        412,
-                        f"SERVO_HEALTH_PREFLIGHT_FAILED: live 6/6 STS3215 health check failed for L{cur_lvl}->L{next_lvl} "
-                        f"(online={servo_preflight.get('online_servos', 0)}/6, "
-                        f"min_V={servo_preflight.get('min_voltage_v', 0.0)}V [req>={BOB_LIVE_PREFLIGHT_MIN_V}V], "
-                        f"max_T={servo_preflight.get('max_temp_c', 0.0)}C [req<{BOB_LIVE_PREFLIGHT_MAX_TEMP_C}C], "
-                        f"error={servo_preflight.get('error')}).",
-                        audit_extra={
-                            "from": cur_rec.level.name,
-                            "attempted_to": TrustLevel(next_lvl).name,
-                            "online_servos": servo_preflight.get("online_servos", 0),
-                            "min_voltage_v": servo_preflight.get("min_voltage_v", 0.0),
-                            "max_temp_c": servo_preflight.get("max_temp_c", 0.0),
-                        },
-                        resp_extra={"servo_preflight": servo_preflight},
-                    )
 
             # Rung-specific evidence & sign-off rules:
             # L0 -> L1: clean run OR operator_override_for_bench_test (cleanly audited)
@@ -3255,6 +3288,34 @@ class RobotGateRuntime:
                     ignored_overrides=bool(operator_override_for_bench_test or operator_signoff),
                     audit_path=audit_path,
                 )
+            # Live 6/6 STS3215 servo health pre-flight (>= 10.5 V, < 60.0 C). Only here, after the
+            # AUTHORIZE was accepted and every structural check passed, and only on the configured
+            # port: a promotion without an accepted approval never reads a servo or opens a device.
+            if check_servo_health is not False:
+                servo_preflight = self.servo_bus.read_all_servos(
+                    port=port,
+                    min_voltage_v=BOB_LIVE_PREFLIGHT_MIN_V,
+                    max_temp_c=BOB_LIVE_PREFLIGHT_MAX_TEMP_C,
+                )
+                self.latest_servo_telemetry = servo_preflight
+                if self._servos_unhealthy(servo_preflight):
+                    return _deny(
+                        412,
+                        f"SERVO_HEALTH_PREFLIGHT_FAILED: live 6/6 STS3215 health check failed for L{cur_lvl}->L{next_lvl} "
+                        f"(online={servo_preflight.get('online_servos', 0)}/6, "
+                        f"min_V={servo_preflight.get('min_voltage_v', 0.0)}V [req>={BOB_LIVE_PREFLIGHT_MIN_V}V], "
+                        f"max_T={servo_preflight.get('max_temp_c', 0.0)}C [req<{BOB_LIVE_PREFLIGHT_MAX_TEMP_C}C], "
+                        f"error={servo_preflight.get('error')}).",
+                        audit_extra={
+                            "from": cur_rec.level.name,
+                            "attempted_to": TrustLevel(next_lvl).name,
+                            "online_servos": servo_preflight.get("online_servos", 0),
+                            "min_voltage_v": servo_preflight.get("min_voltage_v", 0.0),
+                            "max_temp_c": servo_preflight.get("max_temp_c", 0.0),
+                        },
+                        resp_extra={"servo_preflight": servo_preflight},
+                    )
+
             try:
                 self.hitl.spend(approval)
             except HitlDenied as exc:
@@ -3878,6 +3939,14 @@ class RobotGateRuntime:
             force_range_n=(1.5, 18.0),
         )
 
+    def port_problem(self, port: Any) -> str | None:
+        """None when ``port`` is empty or names the configured servo port; else the refusal text."""
+        try:
+            self.servo_bus.resolve_port(port)
+        except PortNotConfigured as exc:
+            return str(exc)
+        return None
+
     @staticmethod
     def _servos_unhealthy(
         telemetry: dict[str, Any],
@@ -4042,7 +4111,23 @@ class RobotGateRuntime:
         port: str | None = None,
         save_baseline: bool = False,
     ) -> dict[str, Any]:
-        """Thread-safe, strictly read-only STS3215 servo read across IDs 1..6."""
+        """Thread-safe, strictly read-only STS3215 servo read across IDs 1..6.
+
+        A ``port`` other than the configured one is refused before anything is read or recorded
+        (``code: PORT_NOT_CONFIGURED``). ``save_baseline`` is for in-process callers only; the
+        HTTP baseline is ``POST /v1/snapshot``.
+        """
+        port_problem = self.port_problem(port)
+        if port_problem is not None:
+            return {
+                "ok": False,
+                "connected": False,
+                "port": self.servo_bus.default_port,
+                "error": port_problem,
+                "code": PORT_NOT_CONFIGURED,
+                "servos": [],
+                "snapshot_updated": False,
+            }
         manifest = load_manifest(self.root / self.config.manifest_path)
         emb = manifest.get_embodiment(self.config.embodiment)
 
@@ -4399,6 +4484,10 @@ class RobotGateRuntime:
         active_rid = self._active_robot_id()
         if preview_only:
             live_hardware = False
+        # A request may name only the configured servo port (dry run, preview and live alike).
+        port_problem = self.port_problem(port)
+        if port_problem is not None:
+            return 400, deny_body(PORT_NOT_CONFIGURED, port_problem.split(": ", 1)[-1])
 
         # Pre-parse Hard Receipt Latch verification when armed + live_hardware=True so even
         # YAML-corrupting ROBOT.md tampering cleanly auto-disarms and fails closed!
@@ -5154,6 +5243,10 @@ class RobotGateRuntime:
         active_rid = self._active_robot_id()
         if preview_only:
             live_hardware = False
+        # A request may name only the configured servo port (dry run, preview and live alike).
+        port_problem = self.port_problem(port)
+        if port_problem is not None:
+            return 400, deny_body(PORT_NOT_CONFIGURED, port_problem.split(": ", 1)[-1])
 
         def _grip_resp(
             http_code: int,
@@ -6067,7 +6160,11 @@ class RobotGateRuntime:
             }
             servos_data = self.read_live_servos(port=port, save_baseline=False)
             gate_verdict = "ALLOW"
-            if servos_data["connected"]:
+            if servos_data.get("code") == PORT_NOT_CONFIGURED:
+                gate_verdict = "DENY"
+                reason = str(servos_data.get("error"))
+                assistant_reply = reason
+            elif servos_data["connected"]:
                 reason = (
                     f"Read {servos_data['online_servos']}/{servos_data['expected_servos']} STS3215 servos "
                     f"(min {servos_data['min_voltage_v']}V, max {servos_data['max_temp_c']}C, healthy={servos_data['all_healthy']})."
@@ -6375,9 +6472,94 @@ def _confidence(raw: Any) -> float:
     return max(0.0, min(1.0, float(raw)))
 
 
+HOLD_REASON_MAX_CHARS = 160
+
+
+def clean_hold_reason(raw: Any, default: str = "operator_software_hold") -> str:
+    """A HOLD reason as stored and shown: control and format characters (newlines, escapes,
+    direction overrides) become spaces, runs of spaces collapse, and the text is cut to
+    ``HOLD_REASON_MAX_CHARS``. An empty result is ``default``."""
+    import unicodedata
+
+    text = raw if isinstance(raw, str) else ("" if raw is None else str(raw))
+    text = text[: HOLD_REASON_MAX_CHARS * 4]
+    cleaned = "".join(" " if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") else ch for ch in text)
+    cleaned = " ".join(cleaned.split())[:HOLD_REASON_MAX_CHARS].strip()
+    return cleaned or default
+
+
+class _BodyRefused(Exception):
+    """A request body value the gate refuses (answered with 4xx and a plain reason, never a 500)."""
+
+    def __init__(self, code: str, reason: str, status: int = 422) -> None:
+        super().__init__(f"{code}: {reason}")
+        self.code = code
+        self.reason = reason
+        self.status = status
+
+
+def _parse_trust_level(raw: Any, field: str, *, code: str = "BODY_INVALID") -> int | None:
+    """A trust level from a request body: 0-3, ``"L0"``-``"L3"`` or a level name like
+    ``"L1_ATOMIC_ASSIST"``; None when absent. Anything else, including infinity and NaN, is
+    refused with 422."""
+    if raw is None:
+        return None
+    bad = _BodyRefused(code, f"{field} must be 0-3 or L0-L3")
+    if isinstance(raw, bool):
+        raise bad
+    value: int
+    if isinstance(raw, str):
+        s = raw.strip().upper()
+        if s.startswith("L") and len(s) >= 2 and s[1].isdigit():
+            value = int(s[1])
+        elif s.isdigit():
+            value = int(s)
+        else:
+            raise bad
+    elif isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            raise bad
+        value = int(raw)
+    elif isinstance(raw, int):
+        value = raw
+    else:
+        raise bad
+    if not 0 <= value <= 3:
+        raise bad
+    return value
+
+
 def _is_loopback_host(host: str | None) -> bool:
     h = (host or "127.0.0.1").strip().lower()
     return h in _ALLOWED_LOOPBACK_HOSTS
+
+
+def _peer_is_loopback(host: str | None) -> bool:
+    """True only when a request's socket peer address is a loopback address (127.0.0.0/8, ::1,
+    or an IPv4-mapped loopback). A missing or non-address peer is not loopback.
+
+    This reads the socket peer, never a forwarded header: ``serve`` runs uvicorn with
+    ``proxy_headers=False``."""
+    import ipaddress
+
+    text = (host or "").strip()
+    if not text:
+        return False
+    try:
+        addr = ipaddress.ip_address(text.split("%", 1)[0])
+    except ValueError:
+        return False
+    mapped = getattr(addr, "ipv4_mapped", None)
+    return bool(addr.is_loopback or (mapped is not None and mapped.is_loopback))
+
+
+def _request_is_loopback(request: Any) -> bool:
+    client = getattr(request, "client", None)
+    return _peer_is_loopback(client.host if client is not None else None)
+
+
+#: Paths a caller off the robot may reach without a credential on a network bind.
+REMOTE_OPEN_PATHS = frozenset({*STOP_ROUTES, PAIRING_COMPLETE_ROUTE, "/v1/health"})
 
 
 def _is_allowed_loopback_origin(origin: str) -> bool:
@@ -6580,12 +6762,28 @@ def create_app(
                 headers={"WWW-Authenticate": "Bearer"},
             )
 
+    def _require_loopback_caller(request: Request, *, action_label: str) -> None:
+        """Console-only routes answer only a caller on this machine, decided from the socket
+        peer of this request (never the bind address, never a forwarded header)."""
+        if _request_is_loopback(request):
+            return
+        host = (request.client.host if request.client else "") or "unknown"
+        runtime.refusal_rows.note(
+            "console.denied",
+            "CONSOLE_LOOPBACK_ONLY",
+            host,
+            {"endpoint": str(request.url.path), "reason": "CONSOLE_LOOPBACK_ONLY"},
+        )
+        raise HTTPException(status_code=403, detail=f"CONSOLE_LOOPBACK_ONLY: {action_label} only at the cell console")
+
     def _verify_clear_auth_and_attestation(
         request: Request,
         payload: dict[str, Any],
     ) -> tuple[str, str, bool]:
-        """Enforce always-on clear token (constant-time) + commissioning attestation on clear/release."""
+        """Enforce loopback caller + always-on clear token (constant-time) + commissioning
+        attestation on clear/release."""
         path = str(request.url.path)
+        _require_loopback_caller(request, action_label="clear software E-stop/hold latch")
         _verify_admin_clear_token(request, action_label="clear software E-stop/hold latch")
 
         raw_tier = payload.get("tier")
@@ -6614,100 +6812,134 @@ def create_app(
 
     @app.middleware("http")
     async def _bearer_auth_for_mutations(request: Request, call_next):
+        """Who may call what, decided per request from the caller's own address.
+
+        * A caller on this machine (loopback peer) is treated as before: GETs are open, and
+          mutating /v1/ and /api/ routes need GRAFT_API_TOKEN only when one is configured.
+        * On a network bind, a caller from another machine needs a credential for every
+          request, GETs included: the configured GRAFT_API_TOKEN, or a device bearer whose
+          scope covers the route. Only the stop routes, pairing completion and /v1/health
+          are open to it.
+        * A gate bound to loopback only ever sees loopback callers, so nothing changes there.
+        """
         method = request.method.upper()
-        if method in {"POST", "PUT", "PATCH", "DELETE"}:
-            configured = (
-                api_token if api_token is not None else (os.environ.get("GRAFT_API_TOKEN") or "")
-            ).strip()
-            non_loopback = not _is_loopback_host(bind_host)
-            path = request.url.path
-            auth_header = (request.headers.get("authorization") or "").strip()
-            _scheme, _, presented = auth_header.partition(" ")
-            presented = presented.strip() if _scheme.lower() == "bearer" else ""
-            device = runtime.device_bearers.verify(presented) if presented.startswith("rgd_") else None
-            request.state.device = None
-            bearer_checked = False
+        path = request.url.path
+        mutating = method in {"POST", "PUT", "PATCH", "DELETE"}
+        non_loopback_bind = not _is_loopback_host(bind_host)
+        remote = non_loopback_bind and not _request_is_loopback(request)
+        request.state.caller_loopback = _request_is_loopback(request)
+        request.state.device = None
+        guarded_prefix = path.startswith(("/v1/", "/api/"))
+        if not mutating and not remote:
+            return await call_next(request)
+        if not mutating and (
+            path in REMOTE_OPEN_PATHS
+            or (method == "OPTIONS" and request.headers.get("access-control-request-method"))
+        ):
+            # A CORS preflight carries no credential and runs no route.
+            return await call_next(request)
+        configured = (
+            api_token if api_token is not None else (os.environ.get("GRAFT_API_TOKEN") or "")
+        ).strip()
+        auth_header = (request.headers.get("authorization") or "").strip()
+        _scheme, _, presented = auth_header.partition(" ")
+        presented = presented.strip() if _scheme.lower() == "bearer" else ""
+        device = runtime.device_bearers.verify(presented) if presented.startswith("rgd_") else None
+        bearer_checked = False
 
-            if path in STOP_ROUTES or path == PAIRING_COMPLETE_ROUTE:
-                # A stop never needs a bearer (rate-limited and audited in the route). Pairing
-                # completion is gated by the one-time code from the console QR.
-                bearer_checked = True
-            elif path.startswith("/v1/") and presented.startswith("rgd_"):
-                # A per-device bearer: transport only, limited to its scopes, never authority.
-                need = required_scope(method, path)
-                if device is None or need is None or need not in device.scopes:
-                    code = "DEVICE_BEARER_INVALID" if device is None else "DEVICE_SCOPE_DENIED"
-                    bearer_details = {
-                        "endpoint": path,
-                        "code": code,
-                        "device_id": device.device_id if device else None,
-                        "scope_needed": need,
-                    }
-                    if device is None:
-                        # No valid credential: coalesced per source.
-                        runtime.refusal_rows.note("device.bearer", code, _stop_source(request), bearer_details)
-                    else:
-                        append_audit_record(
-                            workspace_root / config.audit_path,
-                            event="device.bearer",
-                            decision="DENY",
-                            details=bearer_details,
-                        )
-                    return JSONResponse(
-                        status_code=401 if device is None else 403,
-                        content=deny_body(
-                            code,
-                            "unknown or revoked device bearer"
-                            if device is None
-                            else f"this device bearer has no '{need or 'console'}' scope for {path}",
-                        ),
-                        headers={"WWW-Authenticate": "Bearer"} if device is None else None,
+        if mutating and (path in STOP_ROUTES or path == PAIRING_COMPLETE_ROUTE):
+            # A stop never needs a bearer (rate-limited and audited in the route). Pairing
+            # completion is gated by the one-time code from the console QR.
+            bearer_checked = True
+        elif (guarded_prefix or remote) and presented.startswith("rgd_"):
+            # A per-device bearer: transport only, limited to its scopes, never authority.
+            need = required_scope(method, path)
+            if device is None or need is None or need not in device.scopes:
+                code = "DEVICE_BEARER_INVALID" if device is None else "DEVICE_SCOPE_DENIED"
+                bearer_details = {
+                    "endpoint": path,
+                    "code": code,
+                    "device_id": device.device_id if device else None,
+                    "scope_needed": need,
+                }
+                if device is None or not mutating:
+                    # No valid credential, or a read: coalesced per source.
+                    runtime.refusal_rows.note("device.bearer", code, _stop_source(request), bearer_details)
+                else:
+                    append_audit_record(
+                        workspace_root / config.audit_path,
+                        event="device.bearer",
+                        decision="DENY",
+                        details=bearer_details,
                     )
-                request.state.device = device
-                bearer_checked = True
+                return JSONResponse(
+                    status_code=401 if device is None else 403,
+                    content=deny_body(
+                        code,
+                        "unknown or revoked device bearer"
+                        if device is None
+                        else f"this device bearer has no '{need or 'console'}' scope for {path}",
+                    ),
+                    headers={"WWW-Authenticate": "Bearer"} if device is None else None,
+                )
+            request.state.device = device
+            bearer_checked = True
 
-            if not bearer_checked and path.startswith("/v1/") and (configured or non_loopback):
-                if not configured:
-                    if request.url.path in ("/v1/estop/clear", "/v1/release", "/v1/interop/peers"):
-                        _audit_clear_denial(
-                            request.url.path, "GRAFT_API_TOKEN_REQUIRED", source=_stop_source(request)
-                        )
-                    return JSONResponse(
-                        status_code=401,
-                        content={
-                            "detail": (
-                                "GRAFT_API_TOKEN_REQUIRED: non-loopback server binding requires "
-                                "GRAFT_API_TOKEN to be configured for mutating /v1/* routes."
-                            )
-                        },
+        needs_token = remote or (mutating and guarded_prefix and bool(configured))
+        if not bearer_checked and needs_token:
+            what = "every request from another machine" if remote else "mutating /v1/* and /api/* routes"
+            if not configured:
+                if path in ("/v1/estop/clear", "/v1/release", "/v1/interop/peers"):
+                    _audit_clear_denial(path, "GRAFT_API_TOKEN_REQUIRED", source=_stop_source(request))
+                elif remote:
+                    runtime.refusal_rows.note(
+                        "remote.denied",
+                        "GRAFT_API_TOKEN_REQUIRED",
+                        _stop_source(request),
+                        {"endpoint": path, "method": method},
                     )
-                auth_header = (request.headers.get("authorization") or "").strip()
-                scheme, _, provided = auth_header.partition(" ")
-                if scheme.lower() != "bearer" or not provided or not hmac.compare_digest(provided.strip(), configured):
-                    if request.url.path in ("/v1/estop/clear", "/v1/release", "/v1/interop/peers"):
-                        _audit_clear_denial(
-                            request.url.path,
-                            "UNAUTHORIZED_API_TOKEN",
-                            {"token_present": bool(provided.strip())},
-                            source=_stop_source(request),
+                return JSONResponse(
+                    status_code=401,
+                    content={
+                        "detail": (
+                            "GRAFT_API_TOKEN_REQUIRED: a gate on a network address needs "
+                            f"GRAFT_API_TOKEN configured for {what}."
                         )
-                    return JSONResponse(
-                        status_code=401,
-                        content={
-                            "detail": (
-                                "UNAUTHORIZED: valid `Authorization: Bearer <GRAFT_API_TOKEN>` header "
-                                "is required for mutating /v1/* routes."
-                            )
-                        },
-                        headers={"WWW-Authenticate": "Bearer"},
+                    },
+                )
+            if not presented or not hmac.compare_digest(presented, configured):
+                if path in ("/v1/estop/clear", "/v1/release", "/v1/interop/peers"):
+                    _audit_clear_denial(
+                        path,
+                        "UNAUTHORIZED_API_TOKEN",
+                        {"token_present": bool(presented)},
+                        source=_stop_source(request),
                     )
+                elif remote:
+                    runtime.refusal_rows.note(
+                        "remote.denied",
+                        "UNAUTHORIZED_API_TOKEN",
+                        _stop_source(request),
+                        {"endpoint": path, "method": method, "token_present": bool(presented)},
+                    )
+                return JSONResponse(
+                    status_code=401,
+                    content={
+                        "detail": (
+                            "UNAUTHORIZED: valid `Authorization: Bearer <GRAFT_API_TOKEN>` header "
+                            f"is required for {what}."
+                        )
+                    },
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
 
+        if mutating:
             # Stops skip the CSRF guard too: the worst a forged stop can do is stop the robot,
             # so a cross-origin, sendBeacon or text/plain HOLD is honoured, never refused.
             csrf_err = None if path in STOP_ROUTES else _validate_loopback_csrf(
                 method=method,
                 headers=request.headers,
-                require_loopback_origin=(not non_loopback) or (not configured),
+                require_loopback_origin=(not non_loopback_bind) or (not configured),
             )
             if csrf_err is not None:
                 code, msg = csrf_err
@@ -6747,6 +6979,23 @@ def create_app(
             },
         )
 
+    def _body_robot_id(payload: dict[str, Any]) -> str | None:
+        """A ``robot_id`` from a request body names a robot the ladder already knows (or this
+        cell's own), or the request is refused: a body never creates a trust record."""
+        raw = payload.get("robot_id")
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            return None
+        if not isinstance(raw, str) or len(raw.strip()) > 128:
+            raise _BodyRefused("UNKNOWN_ROBOT_ID", "robot_id must name a robot this gate already tracks")
+        rid = raw.strip()
+        if rid == runtime._active_robot_id() or rid in runtime.trust_ladder.robots:
+            return rid
+        raise _BodyRefused(
+            "UNKNOWN_ROBOT_ID",
+            "robot_id must name a robot this gate already tracks (leave it out for this cell)",
+            status=404,
+        )
+
     @app.post("/v1/trust/promote")
     def post_trust_promote(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
         if payload.get("force_demo"):
@@ -6758,19 +7007,20 @@ def create_app(
                 details={"operator": str(payload.get("operator") or "shop_operator"), "reason": msg},
             )
             raise HTTPException(status_code=403, detail=msg)
-        raw_target = payload.get("target_level")
-        parsed_target: int | None = None
-        if raw_target is not None:
-            if isinstance(raw_target, str) and raw_target.strip().upper().startswith("L"):
-                parsed_target = int(raw_target.strip()[1])
-            else:
-                parsed_target = int(raw_target)
+        port_problem = runtime.port_problem(payload.get("port"))
+        if port_problem is not None:
+            return JSONResponse(status_code=400, content=deny_body(PORT_NOT_CONFIGURED, port_problem.split(": ", 1)[-1]))
+        try:
+            parsed_target = _parse_trust_level(payload.get("target_level"), "target_level")
+            body_rid = _body_robot_id(payload)
+        except _BodyRefused as exc:
+            return JSONResponse(status_code=exc.status, content=deny_body(exc.code, exc.reason))
         raw_confirm = payload.get("confirm_hardware_estop")
         confirm_estop: bool | None = bool(raw_confirm) if raw_confirm is not None else None
         raw_check_servos = payload.get("check_servo_health")
         check_servos: bool | None = bool(raw_check_servos) if raw_check_servos is not None else None
         ok, status_code, res = runtime.trust_promote(
-            robot_id=payload.get("robot_id"),
+            robot_id=body_rid,
             operator=str(payload.get("operator") or "shop_operator"),
             hardware_estop_verified=bool(payload.get("hardware_estop_verified", False)),
             confirm_hardware_estop=confirm_estop,
@@ -6795,17 +7045,10 @@ def create_app(
     ) -> JSONResponse:
         """Hold a promotion (or, with `to_level` equal to the current tier and `arm: true`, an arm)
         as the cell's one pending item. A person approves it with a signed AUTHORIZE."""
-        raw_to = payload.get("to_level")
-        to_level: int | None = None
-        if raw_to is not None:
-            try:
-                to_level = (
-                    int(str(raw_to).strip().upper().lstrip("L")[0])
-                    if isinstance(raw_to, str)
-                    else int(raw_to)
-                )
-            except (ValueError, IndexError):
-                return JSONResponse(status_code=422, content=deny_body("HITL_BAD_REQUEST", "to_level must be 0-3 or L0-L3"))
+        try:
+            to_level = _parse_trust_level(payload.get("to_level"), "to_level", code="HITL_BAD_REQUEST")
+        except _BodyRefused as exc:
+            return JSONResponse(status_code=exc.status, content=deny_body(exc.code, exc.reason))
         try:
             item = runtime.hitl.request_promotion(
                 arm=bool(payload.get("arm", False)),
@@ -6856,20 +7099,14 @@ def create_app(
         )
 
     @app.post("/v1/trust/demote")
-    def post_trust_demote(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-        raw_target = payload.get("target_level")
-        target: int | None = None
-        if raw_target is not None:
-            if isinstance(raw_target, str):
-                s = raw_target.strip().upper()
-                if s.startswith("L") and len(s) >= 2 and s[1].isdigit():
-                    target = int(s[1])
-                else:
-                    target = int(s)
-            else:
-                target = int(raw_target)
+    def post_trust_demote(payload: dict[str, Any] = Body(default_factory=dict)) -> Any:
+        try:
+            target = _parse_trust_level(payload.get("target_level"), "target_level")
+            body_rid = _body_robot_id(payload)
+        except _BodyRefused as exc:
+            return JSONResponse(status_code=exc.status, content=deny_body(exc.code, exc.reason))
         return runtime.trust_demote(
-            robot_id=payload.get("robot_id"),
+            robot_id=body_rid,
             operator=str(payload.get("operator") or "shop_operator"),
             reason=str(payload.get("reason") or "operator_demote"),
             target_level=target,
@@ -6975,7 +7212,7 @@ def create_app(
         except Exception:
             data = None
         reason = data.get("reason") if isinstance(data, dict) else None
-        return str(reason)[:500] if reason else default
+        return clean_hold_reason(reason, default) if reason else default
 
     @app.post("/v1/hold")
     async def post_hold(request: Request) -> dict[str, Any]:
@@ -7137,6 +7374,7 @@ def create_app(
         request: Request,
         payload: dict[str, Any] = Body(...),
     ) -> JSONResponse:
+        _require_loopback_caller(request, action_label="register trusted interop peers")
         _verify_admin_clear_token(request, action_label="register trusted interop peers")
         persist = bool(payload.get("persist", False)) if isinstance(payload, dict) else False
         status_code, body = runtime.register_interop_peer(payload, persist=persist)
@@ -7206,9 +7444,25 @@ def create_app(
         }
 
     @app.get("/v1/servos/read")
-    def get_servos_read(port: str | None = None, save_baseline: bool = False) -> dict[str, Any]:
-        """Thread-safe, strictly read-only Feetech STS3215 telemetry read across IDs 1..6."""
-        return runtime.read_live_servos(port=port, save_baseline=save_baseline)
+    def get_servos_read(port: str | None = None, save_baseline: bool = False) -> Any:
+        """Thread-safe, strictly read-only Feetech STS3215 telemetry read across IDs 1..6.
+
+        A read never changes the hardware baseline: that is ``POST /v1/snapshot`` with
+        ``{"live": true}``. A ``port`` other than the configured one is refused.
+        """
+        if save_baseline:
+            return JSONResponse(
+                status_code=400,
+                content=deny_body(
+                    "BASELINE_NEEDS_POST",
+                    "a GET never writes the hardware baseline; send POST /v1/snapshot with "
+                    '{"live": true} to save one.',
+                ),
+            )
+        res = runtime.read_live_servos(port=port)
+        if res.get("code") == PORT_NOT_CONFIGURED:
+            return JSONResponse(status_code=400, content=res)
+        return res
 
     @app.get("/v1/camera/status")
     def get_camera_status() -> dict[str, Any]:
@@ -7346,15 +7600,7 @@ def create_app(
     # answer only on loopback and only with the clear token a person types at the console.
     # ------------------------------------------------------------------
     def _require_console(request: Request, *, action_label: str) -> None:
-        host = (request.client.host if request.client else "") or ""
-        if not _is_loopback_host(host):
-            runtime.refusal_rows.note(
-                "console.denied",
-                "CONSOLE_LOOPBACK_ONLY",
-                host or "unknown",
-                {"endpoint": str(request.url.path), "reason": "CONSOLE_LOOPBACK_ONLY"},
-            )
-            raise HTTPException(status_code=403, detail=f"CONSOLE_LOOPBACK_ONLY: {action_label} only at the cell console")
+        _require_loopback_caller(request, action_label=action_label)
         _verify_admin_clear_token(request, action_label=action_label)
 
     @app.get("/v1/console/tls")
@@ -7545,8 +7791,11 @@ def create_app(
     def post_check(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
         live = bool(payload.get("live", False))
         provider = None
+        port_problem = runtime.port_problem(payload.get("port"))
+        if port_problem is not None:
+            return JSONResponse(status_code=400, content=deny_body(PORT_NOT_CONFIGURED, port_problem.split(": ", 1)[-1]))
         if live:
-            port = str(payload.get("port") or runtime.servo_bus.default_port)
+            port = runtime.servo_bus.default_port
             provider = FeetechDirectTelemetryProvider(runtime.servo_bus, port=port)
         receipt = run_gate_check(
             workspace_root,
@@ -7560,12 +7809,15 @@ def create_app(
     def post_snapshot(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
         """Capture baseline hardware_profile.json (thread-safe read-only live STS3215 or offline baseline)."""
         live = bool(payload.get("live", False))
+        port_problem = runtime.port_problem(payload.get("port"))
+        if port_problem is not None:
+            return JSONResponse(status_code=400, content=deny_body(PORT_NOT_CONFIGURED, port_problem.split(": ", 1)[-1]))
         manifest = load_manifest(workspace_root / config.manifest_path)
         emb = manifest.get_embodiment(config.embodiment)
         live_servos_list: list[dict[str, Any]] | None = None
         try:
             if live:
-                port = str(payload.get("port") or runtime.servo_bus.default_port)
+                port = runtime.servo_bus.default_port
                 read_res = runtime.servo_bus.read_all_servos(
                     port=port,
                     min_voltage_v=emb.min_bus_voltage_v,
@@ -7683,11 +7935,17 @@ def create_app(
         raw_xyz = payload.get("target_xyz_m")
         if not isinstance(raw_xyz, (list, tuple)) or len(raw_xyz) != 3:
             raise HTTPException(status_code=422, detail="target_xyz_m must be a 3-element [x, y, z] list")
+        try:
+            nums = [float(v) for v in (*raw_xyz, payload.get("force_n", 0.0), payload.get("velocity_mps", 0.0))]
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="target_xyz_m, force_n and velocity_mps must be numbers") from None
+        if not all(math.isfinite(v) for v in nums):
+            raise HTTPException(status_code=422, detail="target_xyz_m, force_n and velocity_mps must be finite numbers")
         return runtime.invoke(
             tool=str(payload.get("tool", "arm.move_bounded")),
-            target_xyz_m=(float(raw_xyz[0]), float(raw_xyz[1]), float(raw_xyz[2])),
-            force_n=float(payload.get("force_n", 0.0)),
-            velocity_mps=float(payload.get("velocity_mps", 0.0)),
+            target_xyz_m=(nums[0], nums[1], nums[2]),
+            force_n=nums[3],
+            velocity_mps=nums[4],
         )
 
     @app.get("/v1/audit/tail")

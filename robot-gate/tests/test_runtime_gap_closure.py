@@ -336,7 +336,7 @@ def test_trust_promote_refuses_tampered_robot_md_and_envelope_and_logs_audit(
     cfg = _make_workspace(ws_live, run_live_check=True, with_signed_envelope=True)
     app = create_app(ws_live, cfg)
     monkeypatch.setattr(app.state.runtime.servo_bus, "read_all_servos", _mock_healthy_servos)
-    client = TestClient(app)
+    client = TestClient(app, client=("127.0.0.1", 50000))  # release and clear answer only on loopback
     ck = Cockpit(client, TEST_PHONE)
 
     record_gate_run(client)

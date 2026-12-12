@@ -281,7 +281,7 @@ def test_gripper_fail_closed_l0_guard_clamping_and_l1_live_write(tmp_path: Path,
         "read_all_servos",
         lambda **kw: _fake_servos_payload(voltage_v=11.9, temp_c=29.0),
     )
-    client = TestClient(app)
+    client = TestClient(app, client=("127.0.0.1", 50000))  # release and clear answer only on loopback
     ck = Cockpit(client, BOB_PHONE)
 
     # 1. Fail-closed NaN / Inf / bool / out-of-range / invalid action rejection (HTTP 422 + DENY + audit)
@@ -526,7 +526,7 @@ def test_bob_l0_to_l3_progression_live_arm_speed_caps_and_autodemote(tmp_path: P
     cfg = _make_bob_workspace(tmp_path)
     app = create_app(tmp_path, cfg)
     runtime = app.state.runtime
-    client = TestClient(app)
+    client = TestClient(app, client=("127.0.0.1", 50000))  # release and clear answer only on loopback
     ck = Cockpit(client, BOB_PHONE)
 
     arm_writes: list[dict[str, Any]] = []
@@ -624,7 +624,10 @@ def test_bob_l0_to_l3_progression_live_arm_speed_caps_and_autodemote(tmp_path: P
     assert r_l0_grip.json()["executed_on_hardware"] is False
     assert len(arm_writes) == 0 and len(grip_writes) == 0
 
-    # 2. L0 -> L1 fails if servo temp spike (>= 60C) or voltage sag (< 10.5V)
+    # 2. L0 -> L1 fails if servo temp spike (>= 60C) or voltage sag (< 10.5V). The servos are read
+    # only after a signed AUTHORIZE is accepted, so the promotion is signed. The bench override no
+    # longer stands in for gate-recorded evidence, so one clean run is recorded first.
+    record_gate_run(client)
     servo_state["temp_c"] = 62.0
     r_hot = ck.promote(**{
             "operator": "craig",
@@ -634,10 +637,8 @@ def test_bob_l0_to_l3_progression_live_arm_speed_caps_and_autodemote(tmp_path: P
     assert r_hot.status_code == 412
     assert "SERVO_HEALTH_PREFLIGHT_FAILED" in r_hot.json()["detail"]
 
-    # Restore healthy 6/6 servos -> L0 -> L1 with a signed AUTHORIZE. The bench override no longer
-    # stands in for gate-recorded evidence, so one clean run is recorded first.
+    # Restore healthy 6/6 servos -> L0 -> L1 with a signed AUTHORIZE.
     servo_state["temp_c"] = 29.0
-    record_gate_run(client)
     p1 = ck.promote(**{
             "operator": "craig",
             "confirm_hardware_estop": True,
