@@ -28,6 +28,7 @@ Commands:
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import re
 import shlex
@@ -395,7 +396,7 @@ def _adopt_existing_manifest(
         priv = root / cfg.private_key_path  # type: ignore[operator]
         pub = root / cfg.public_key_path  # type: ignore[operator]
         generate_ed25519_keypair(priv, pub)
-        sign_manifest(manifest_path, priv, cfg.signing_kid)
+        _init_sign_manifest(root, manifest_path, priv, cfg.signing_kid)
         # Initialize default fail-closed L0_OBSERVE trust ladder ledger
         trust_path = root / ".robot-gate" / "trust_ladder.json"
         if not trust_path.is_file():
@@ -414,6 +415,26 @@ def _adopt_existing_manifest(
     return 0
 
 
+def _init_write_manifest(root: Path, manifest_path: Path, text: str) -> None:
+    """Write ROBOT.md in one replace, under the manifest lock every writer of it holds."""
+    from .gate import atomic_write_text
+    from .golive import manifest_lock
+
+    with manifest_lock(root):
+        atomic_write_text(manifest_path, text)
+
+
+def _init_sign_manifest(root: Path, manifest_path: Path, priv: Path, kid: str, *, text: str | None = None) -> None:
+    """Sign ROBOT.md (``text``, or the file as it is) with the new cell key, in memory, and
+    write it in one replace, all under the manifest lock."""
+    from .gate import atomic_write_text
+    from .golive import manifest_lock, sign_manifest_text
+
+    with manifest_lock(root):
+        body = manifest_path.read_text(encoding="utf-8") if text is None else text
+        atomic_write_text(manifest_path, sign_manifest_text(body, priv, kid))
+
+
 def _close_state_dir(root: Path) -> None:
     """Take group and other write off ``<cell>/.robot-gate`` (only ever removes bits), so the
     phone commands do not stop at a folder ``init`` itself left open under a 002 umask."""
@@ -430,6 +451,17 @@ def _close_state_dir(root: Path) -> None:
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
+    from .golive import ManifestBusy
+
+    try:
+        return _cmd_init_locked(args)
+    except ManifestBusy:
+        print("error: another program is changing ROBOT.md now (it holds the manifest lock). Run init again.",
+              file=sys.stderr)
+        return 2
+
+
+def _cmd_init_locked(args: argparse.Namespace) -> int:
     root = Path(args.dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
     manifest_path = root / "ROBOT.md"
@@ -443,9 +475,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
     # A new cell is signed unless --no-sign.
     args.sign = True if requested is None else bool(requested)
 
-    manifest_path.write_text(
-        render_preset_manifest(args.preset, organization=args.org), encoding="utf-8"
-    )
+    preset_text = render_preset_manifest(args.preset, organization=args.org)
     integrations = build_integrations_config(
         with_gateway=bool(getattr(args, "with_gateway", False)),
         with_robot_md=bool(getattr(args, "with_robot_md", False)),
@@ -466,11 +496,13 @@ def _cmd_init(args: argparse.Namespace) -> int:
         priv = root / cfg.private_key_path  # type: ignore[operator]
         pub = root / cfg.public_key_path  # type: ignore[operator]
         generate_ed25519_keypair(priv, pub)
-        sign_manifest(manifest_path, priv, cfg.signing_kid)
+        _init_sign_manifest(root, manifest_path, priv, cfg.signing_kid, text=preset_text)
         # Initialize default fail-closed L0_OBSERVE trust ladder ledger
         trust_path = root / ".robot-gate" / "trust_ladder.json"
         if not trust_path.is_file():
             TrustLadder(state_path=trust_path).get(cfg.embodiment)
+    else:
+        _init_write_manifest(root, manifest_path, preset_text)
     cfg.save(gate_yaml)
 
     # Also capture an initial offline baseline snapshot so `robot-gate check --sim-only` works immediately
@@ -1174,9 +1206,10 @@ def _render_systemd_unit(
     host: str = "127.0.0.1",
     user: str | None = None,
 ) -> str:
+    from .phone_cli import _unit_quote
+
     ws_str = str(workspace_dir)
-    if any(ch in ws_str for ch in ("\n", "\r")):
-        raise ValueError("Workspace directory path must not contain newlines")
+    _check_unit_path(ws_str)
     if not (1 <= int(port) <= 65535):
         raise ValueError(f"Port must be between 1 and 65535 (got {port})")
     user_line = ""
@@ -1196,13 +1229,14 @@ def _render_systemd_unit(
         "[Service]\n"
         "Type=simple\n"
         f"{user_line}"
-        f"WorkingDirectory={ws_str}\n"
+        f"WorkingDirectory={ws_str.replace('%', '%%')}\n"
         "Environment=PYTHONDONTWRITEBYTECODE=1\n"
         "# Optional isolated signing-key custody (recommended in production, chmod 0400):\n"
         "# Environment=GRAFT_SIGNING_KEY_PATH=/etc/robot-gate/keys/robot_gate.key.pem\n"
         "# No pre-start check: it would replace a live receipt with a simulated one at every start.\n"
         "# Arming re-checks the receipt anyway.\n"
-        f'ExecStart=/usr/bin/env robot-gate serve --dir "{ws_str}" --host {host} --port {int(port)}\n'
+        f"ExecStart=/usr/bin/env robot-gate serve --dir {_unit_quote(ws_str)} --host {_unit_quote(str(host))} "
+        f"--port {int(port)}\n"
         "Restart=on-failure\n"
         "RestartSec=3\n"
         "NoNewPrivileges=true\n"
@@ -1213,14 +1247,22 @@ def _render_systemd_unit(
     )
 
 
+def _check_unit_path(text: str) -> None:
+    """A path a unit file carries: no backslash and no control character (RS4-17). A line that
+    ends in a backslash would join the next line of the unit to it."""
+    if "\\" in text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError(f"the path {text!r} has a backslash or a control character, which a unit file cannot "
+                         "carry safely. Use a folder whose path has neither")
+
+
 def _render_user_systemd_unit(*, workspace_dir: Path, port: int, host: str, exec_path: str) -> str:
     """The gate as a systemd user unit of this user (``install-systemd --user-unit``): an absolute
     ExecStart, no ``User=``, no pre-start check."""
     from .phone_cli import _unit_quote
 
     ws_str = str(workspace_dir)
-    if any(ch in ws_str for ch in ("\n", "\r", "\0")):
-        raise ValueError("Workspace directory path must not contain newlines")
+    _check_unit_path(ws_str)
+    _check_unit_path(str(exec_path))
     if not (1 <= int(port) <= 65535):
         raise ValueError(f"Port must be between 1 and 65535 (got {port})")
     if not Path(exec_path).is_absolute():
@@ -1252,6 +1294,51 @@ def _render_user_systemd_unit(*, workspace_dir: Path, port: int, host: str, exec
         "[Install]\n"
         "WantedBy=default.target\n"
     )
+
+
+SERVE_LOCK_REL = Path(".robot-gate") / "serve.lock"
+
+
+def _serve_lock_held(root: Path) -> bool:
+    """True when a gate serving ``root`` holds its serve lock (``<cell>/.robot-gate/serve.lock``,
+    held by ``robot-gate serve`` for its whole life). The lock is tried and released at once;
+    the file is never created here. A gate of 0.8.0 holds no such lock."""
+    import fcntl
+
+    try:
+        fd = os.open(str(root / SERVE_LOCK_REL), os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)  # closing the file releases a lock this call took
+    return False
+
+
+def _is_loopback_host(host: str) -> bool:
+    text = host.strip().lower()
+    if text == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(text).is_loopback
+    except ValueError:
+        return False
+
+
+def _install_ask(question: str) -> str | None:
+    """Ask at a terminal; None without one (then the command refuses instead). Tests replace it."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return None
+    try:
+        return input(question)
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return ""
 
 
 def _wait_for_gate_health(port: int, timeout_s: float) -> dict[str, Any] | None:
@@ -1294,6 +1381,12 @@ def _install_user_unit(args: argparse.Namespace, root: Path, *, wait_s: float = 
                     f"{pc.user_unit_dir() / pc.GATE_UNIT_NAME}. Leave out one of them.", 2)
     if not (root / "gate.yaml").is_file():
         return fail(f"{root} is not a robot-gate cell (no gate.yaml)", 2, f"robot-gate init --dir {root}")
+    if not _is_loopback_host(str(args.host)):
+        return fail(f"--host {args.host} would let other computers reach the gate. The user unit listens on this "
+                    "computer only (127.0.0.1), and phones reach it through the phone link. A gate other computers "
+                    "reach needs its own user, a token and TLS: see docs/GATE_HOST_HARDENING.md.", 2,
+                    f"robot-gate install-systemd --user-unit --dir {shlex.quote(str(root))}"
+                    + (" --now" if args.now else ""))
     try:
         exe = pc.robot_gate_executable()
         text = _render_user_systemd_unit(workspace_dir=root, port=int(args.port), host=str(args.host), exec_path=exe)
@@ -1304,6 +1397,28 @@ def _install_user_unit(args: argparse.Namespace, root: Path, *, wait_s: float = 
         return fail("this computer has no systemd user manager, so the gate cannot run as a user service here. "
                     "Run it yourself in a terminal and keep that terminal open.", 1, serve_line)
     unit_path = pc.user_unit_dir() / pc.GATE_UNIT_NAME
+    # A running gate's unit is replaced only after a yes (RS4-13): a changed unit takes effect at
+    # the next start, and the gate would then serve another cell or port without a word.
+    try:
+        old_text = unit_path.read_text(encoding="utf-8") if unit_path.is_file() else None
+    except OSError:
+        old_text = None
+    if old_text is not None and old_text != text and pc.unit_active(pc.GATE_UNIT_NAME):
+        old_argv = pc.unit_exec_argv(old_text) or []
+
+        def opt(name: str) -> str | None:
+            return old_argv[old_argv.index(name) + 1] if name in old_argv[:-1] else None
+
+        what = (f"{pc.GATE_UNIT_NAME} is running and serves {opt('--dir') or 'a cell'} on "
+                f"{opt('--host') or '127.0.0.1'}:{opt('--port') or '?'}")
+        answer = None if as_json else globals()["_install_ask"](
+            f"{what}. Replace its unit with this one? It takes effect when the gate next starts. [y/N] ")
+        if answer is None:
+            return fail(f"{what}, so its unit was not changed.", 1,
+                        f"systemctl --user stop {pc.GATE_UNIT_NAME}, then run this again")
+        if answer.strip().lower() not in ("y", "yes"):
+            print("Nothing was changed.")
+            return 1
     try:
         changed = pc.write_unit_file(unit_path, text)
     except OSError as exc:
@@ -1318,6 +1433,10 @@ def _install_user_unit(args: argparse.Namespace, root: Path, *, wait_s: float = 
         if pc.unit_active(pc.GATE_UNIT_NAME):
             already = True  # never restarted by this command
         else:
+            if _serve_lock_held(root):
+                return fail(f"a gate already serves {root} (it holds {root / SERVE_LOCK_REL}), so a second one "
+                            "was not started. The unit was written.", 1,
+                            "robot-gate phone status (to see which gate runs), or stop that gate first")
             holders = pc.port_holders(int(args.port))
             if holders:
                 health, _err = pc.fetch_json(f"http://127.0.0.1:{int(args.port)}/v1/health")
@@ -5799,8 +5918,8 @@ def build_parser() -> argparse.ArgumentParser:
             "--bind",
             default="lan",
             metavar="ADDRESS",
-            help="Address to listen on (default: the LAN address of the default route; never 0.0.0.0, "
-            "never a VPN or tailnet interface)",
+            help="Address to listen on (default: the LAN address of the default route, which is never a VPN or "
+            "tailnet interface; an address given here is used as given, but never 0.0.0.0 or ::)",
         )
         p.add_argument(
             "--bearers-file",
@@ -5810,7 +5929,8 @@ def build_parser() -> argparse.ArgumentParser:
             "(default: <cell>/.robot-gate/device_bearers.json)",
         )
         p.add_argument("--host", default=None, metavar="NAME", help="Name phones are given (default: <hostname>.local when it answers by mDNS)")
-        p.add_argument("--ip", default=None, metavar="ADDRESS", help="Give phones this IP address instead of a name")
+        p.add_argument("--ip", default=None, metavar="ADDRESS",
+                       help="Give phones this IPv4 address instead of a name (the address the link listens on)")
         p.add_argument(
             "--surface",
             action="append",

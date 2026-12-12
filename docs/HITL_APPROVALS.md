@@ -300,9 +300,12 @@ inside an AI agent session, and it turns the phone link on if it is off.
    a number the gate sent, and it never sends the code.
 4. The person types those 6 digits at the robot. The gate computes the code from the
    enrollment it holds. When they match, the gate pins the key in
-   `safety.hitl_approvers`, re-signs ROBOT.md with the cell key and leaves the cell at
-   L0, disarmed. Three wrong tries, Ctrl-C or the timeout close the window, revoke
-   exactly that device, and enroll nothing.
+   `safety.hitl_approvers` and re-signs ROBOT.md with the cell key, which drops the cell
+   to L0 and disarms it: the live check and the E-stop statement must be done again.
+   `robot-gate phone pair` therefore refuses while the robot is armed or in full auto,
+   and above L0 it says this and asks before the enroll call. A key that is already
+   pinned changes nothing. Three wrong tries, Ctrl-C or the timeout close the window,
+   revoke exactly that device, and enroll nothing.
 
 The match code is what ties the key to the person's phone. The phone link sees every
 byte between the phone and the gate but never sees the match key, so it cannot make the
@@ -333,7 +336,11 @@ the match code stop mistakes, not a hostile agent. Only a separate gate user sto
 `robot-gate estop add` (a person at the robot) writes the red E-stop to
 `safety.estop.devices` in ROBOT.md and re-signs it with the cell key. Like any ROBOT.md
 change, that voids the live check, the E-stop statement and any approval that was bound to
-the old ROBOT.md. It refuses while the robot is armed or in full auto.
+the old ROBOT.md. It refuses while the robot is armed or in full auto, and when ROBOT.md
+is not signed or does not verify (signing an unchecked file is the person's own act:
+`robot-gate sign`). It signs only the text it verified, refuses when ROBOT.md changed while
+the person was typing, and replaces the file in one step under the manifest lock
+(`.robot-gate/manifest.lock`) that every writer of ROBOT.md holds.
 
 `robot-gate go-live` approves nothing and signs nothing on an approver's behalf. At L0
 only, with evidence missing, no card waiting and no HOLD latched, it sends one dry run of

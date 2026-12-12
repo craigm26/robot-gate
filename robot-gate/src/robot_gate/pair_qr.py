@@ -116,7 +116,10 @@ def text_rows(size: int) -> int:
 
 
 def render(rows: list[list[bool]], mode: str = "truecolor") -> list[str]:
-    """One string per terminal row: upper half blocks, explicit colours, a reset at the end."""
+    """One string per terminal row, a reset at the end. A cell whose two modules differ is an
+    upper half block with both colours set; a cell whose two modules are the same is a space
+    with only the background set, so no terminal can repaint a block whose colours match
+    (RS3-09)."""
     if mode not in COLOR_MODES:
         raise ValueError(f"unknown colour mode {mode!r}")
     fg, bg = _FG[mode], _BG[mode]
@@ -126,13 +129,19 @@ def render(rows: list[list[bool]], mode: str = "truecolor") -> list[str]:
         top = rows[r]
         bottom = rows[r + 1] if r + 1 < len(rows) else [False] * width
         parts: list[str] = []
-        last: tuple[bool, bool] | None = None
+        cur: tuple[bool | None, bool] | None = None  # the last colours set: (foreground or None, background)
         for c in range(width):
-            pair = (top[c], bottom[c])
-            if pair != last:
-                parts.append(f"\x1b[{fg[pair[0]]};{bg[pair[1]]}m")
-                last = pair
-            parts.append(UPPER_HALF)
+            t, b = top[c], bottom[c]
+            if t == b:
+                if cur is None or cur[1] is not b:
+                    parts.append(f"\x1b[{bg[b]}m")
+                    cur = (None, b)
+                parts.append(" ")
+            else:
+                if cur != (t, b):
+                    parts.append(f"\x1b[{fg[t]};{bg[b]}m")
+                    cur = (t, b)
+                parts.append(UPPER_HALF)
         out.append("".join(parts) + RESET)
     return out
 
@@ -142,7 +151,8 @@ _SGR = re.compile(r"\x1b\[([0-9;]*)m")
 
 def parse_render(lines: Iterable[str], mode: str = "truecolor") -> list[list[bool]]:
     """The modules back from :func:`render`'s output (used by tests to check the drawing module by
-    module). Every character must be an upper half block under an explicit colour pair."""
+    module). Every character must be an upper half block under explicit colours that differ, or
+    a space under an explicit background."""
     fg = {v: k for k, v in _FG[mode].items()}
     bg = {v: k for k, v in _BG[mode].items()}
     out: list[list[bool]] = []
@@ -152,26 +162,34 @@ def parse_render(lines: Iterable[str], mode: str = "truecolor") -> list[list[boo
         body = line[: -len(RESET)]
         top: list[bool] = []
         bottom: list[bool] = []
-        cur: tuple[bool, bool] | None = None
+        cur_fg: bool | None = None
+        cur_bg: bool | None = None
         i = 0
         while i < len(body):
             m = _SGR.match(body, i)
             if m:
                 params = m.group(1)
-                found = None
-                for fk, fv in fg.items():
-                    for bk, bv in bg.items():
-                        if params == f"{fk};{bk}":
-                            found = (fv, bv)
-                if found is None:
-                    raise ValueError(f"unexpected colour {params!r}")
-                cur = found
+                if params in bg:
+                    cur_fg, cur_bg = None, bg[params]
+                else:
+                    found = None
+                    for fk, fv in fg.items():
+                        for bk, bv in bg.items():
+                            if params == f"{fk};{bk}":
+                                found = (fv, bv)
+                    if found is None:
+                        raise ValueError(f"unexpected colour {params!r}")
+                    cur_fg, cur_bg = found
                 i = m.end()
                 continue
-            if body[i] != UPPER_HALF or cur is None:
+            if body[i] == " " and cur_bg is not None:
+                top.append(cur_bg)
+                bottom.append(cur_bg)
+            elif body[i] == UPPER_HALF and cur_fg is not None and cur_bg is not None and cur_fg != cur_bg:
+                top.append(cur_fg)
+                bottom.append(cur_bg)
+            else:
                 raise ValueError("unexpected character in the drawing")
-            top.append(cur[0])
-            bottom.append(cur[1])
             i += 1
         out += [top, bottom]
     return out

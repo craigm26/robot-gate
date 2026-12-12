@@ -28,6 +28,15 @@ any hook. The user boundary below is the control.
 
 ## One-time setup (Linux)
 
+Choose first. In this release a gate run as its own user, as below, cannot use
+`robot-gate phone pair`, `phone on`, `go-live` or `estop add`: each of them refuses a gate
+held by another user, and the phone link refuses a gate served with `--tls`. In that setup
+no phone pairs through the phone link (HearAura 1.8.1 pairs only through it); only the
+console page's pairing flow for older apps works. The separate user is what stops a hostile
+agent running as your own user from enrolling a key of its own; the phone flow is what makes
+pairing easy. Today you get one or the other. This changes when the gate can share its
+bearer hashes and its pairing window with a link run as another user.
+
 Run these yourself as an administrator. robot-gate never runs them.
 
 ```bash
@@ -148,8 +157,8 @@ becomes an approver when the person types the match code the phone shows (see
 3. The console shows the enrollment fingerprint. Compare every group with the phone.
    If they match, press **Fingerprints match: enroll** (`POST /v1/approvers/enroll`,
    clear token, `tier: commission`). The gate pins the key in
-   `safety.hitl_approvers`, re-signs ROBOT.md with the cell key and drops the cell to
-   L0, disarmed.
+   `safety.hitl_approvers`, re-signs ROBOT.md with the cell key, and drops the cell to
+   L0 and disarms it.
 
 Bearer scopes by device kind:
 
@@ -174,7 +183,9 @@ itself keeps listening on `127.0.0.1` only.
 What it exposes:
 
 - One TLS port (8795 by default) on the LAN address of the default route. Never
-  `0.0.0.0`, never a VPN or tailnet interface; `--bind ADDRESS` picks another address.
+  `0.0.0.0` or `::`. The default never picks a VPN or tailnet interface; `--bind ADDRESS`
+  listens where you say. The address phones are given must lead to the address it listens
+  on: `phone on`, `phone pair` and `go-live` refuse an address that does not.
   Its own self-signed certificate and key live in its state folder
   (`<cell>/.robot-gate/phone/`, 0700, key 0600). The certificate is reused until
   `phone on --new-certificate` replaces it, and then every phone must pair again.

@@ -30,6 +30,7 @@ E-stop stays within reach.
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import math
@@ -66,7 +67,7 @@ CHECK_PASSED = "Live check passed. Good until {until}."
 DRIFT_NEXT = "The arm is not in its rest pose."
 POWER_NEXT = "Check that the arm's power is on (the servo supply, not only USB)."
 CHECK_RUN_DONE = "Recorded a check run at the gate. Nothing moved."
-HOLD_LATCHED = "HOLD is latched. Clear it on the robot's own screen (robot-gate console, with the clear token)."
+HOLD_LATCHED = "HOLD is latched. Clear it at the robot: on the gate's console page, with the clear token."
 ALL_DONE = "Ready for a real move."
 VOIDS = "This voids the live check and the E-stop statement."
 
@@ -140,9 +141,12 @@ def until_text(ts_ms: Any, until_ms: Any) -> str | None:
     if not isinstance(ts_ms, (int, float)) or not isinstance(until_ms, (int, float)):
         return None
     left_s = (float(until_ms) - float(ts_ms)) / 1000.0
-    if not math.isfinite(left_s):
+    if not math.isfinite(left_s) or abs(left_s) > 400 * 24 * 3600:
+        return None  # no gate deadline is more than a year away
+    try:
+        return time.strftime("%H:%M", time.localtime(globals()["now"]() + left_s))
+    except (OverflowError, OSError, ValueError):
         return None
-    return time.strftime("%H:%M", time.localtime(globals()["now"]() + left_s))
 
 
 # --- Talking to the gate --------------------------------------------------------------------
@@ -286,8 +290,9 @@ class SerialCheck:
     port: str
     source: str
     candidates: int
-    problem: str | None  # None, "unknown", "missing" or "ambiguous"
+    problem: str | None  # None, "unknown", "missing", "ambiguous" or "not_chosen"
     by_id: list[str] = field(default_factory=list)
+    not_chosen: str = ""  # the gate's serial_not_chosen_reason, when it fell back to its default
 
     def row(self) -> Row:
         words = SOURCE_WORDS.get(self.source, "the default")
@@ -298,6 +303,9 @@ class SerialCheck:
         if self.problem == "ambiguous":
             return Row("serial_port", BAD, f"Serial port: {self.port} ({words}), with {self.candidates} serial "
                                            "devices in /dev/serial/by-id. The gate cannot tell which one is the arm")
+        if self.problem == "not_chosen":
+            return Row("serial_port", BAD, f"Serial port: {self.port} ({words}). The gate did not choose the serial "
+                                           f"device by itself: {self.not_chosen}")
         return Row("serial_port", OK, f"Serial port: {self.port} ({words})")
 
 
@@ -313,15 +321,18 @@ def serial_check(ready: dict[str, Any], *, exists: Callable[[str], bool] | None 
     source = lc.get("serial_port_source") if lc.get("serial_port_source") in SOURCE_WORDS else "fallback"
     cands = _count(lc.get("serial_candidates"))
     links = [str(p) for p in by_id_links(by_id_dir or BY_ID_DIR)]
+    not_chosen = safe_text(lc.get("serial_not_chosen_reason"), 300) if source == "fallback" else ""
     if not port:
         problem: str | None = "unknown"
     elif not exists(port):
         problem = "missing"
     elif cands > 1 and source == "fallback":
         problem = "ambiguous"
+    elif not_chosen:
+        problem = "not_chosen"
     else:
         problem = None
-    return SerialCheck(port, source, cands, problem, links)
+    return SerialCheck(port, source, cands, problem, links, not_chosen)
 
 
 def serial_fix_lines(sc: SerialCheck, cell: Path, gate_unit: str | None) -> list[str]:
@@ -346,7 +357,7 @@ def serial_fix_lines(sc: SerialCheck, cell: Path, gate_unit: str | None) -> list
 
 
 def checklist(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list[Any],
-              serial: SerialCheck) -> list[Row]:
+              serial: SerialCheck, link_problem: str | None = None, cell: Path | None = None) -> list[Row]:
     """The rows: a symbol and words each, the step words of 4.2 where they apply."""
     rows: list[Row] = []
     gate = ready.get("gate") if isinstance(ready.get("gate"), dict) else {}
@@ -355,18 +366,21 @@ def checklist(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
         rows.append(Row("approvals", BAD, f"Approvals are not available at this gate ({problem})"))
     if loose:
         for item in loose:
-            rows.append(Row("folders", BAD, f"The secret {item.kind} {item.path} is open to group or others: "
-                                            f"{item.chmod_line()}"))
+            rows.append(Row("folders", BAD, f"{item.describe()}: {item.chmod_line()}"))
     else:
         rows.append(Row("folders", OK, "The cell's secret folders and files are closed to other users"))
     if link:
         rows.append(Row("phone_link", OK, f"The phone link is on: https://{safe_text(link.get('address'), 120)}:"
                                           f"{safe_text(link.get('port'), 8)}"))
+    elif link_problem:
+        rows.append(Row("phone_link", BAD, f"{pc.NOT_ITSELF_SENTENCE}: {safe_text(link_problem, 240)}"))
     else:
         rows.append(Row("phone_link", NOTE, "The phone link is off. Phones cannot reach this robot, including "
                                             "their HOLD button"))
     if ready.get("hold_latched") is True:
         rows.append(Row("hold_latched", BAD, HOLD_LATCHED.rstrip(".")))
+    if pc.manifest_invalid(ready):
+        rows.append(Row("manifest_invalid", BAD, "ROBOT.md does not verify. Someone changed it after it was signed"))
     if ready.get("blocked_by") == "watchdog":
         rows.append(Row("watchdog", BAD, "The watchdog the gate is set to use does not answer, so the motors "
                                          "cannot be turned on"))
@@ -450,13 +464,17 @@ def checklist(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
 
 
 def next_line(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list[Any],
-              serial: SerialCheck) -> str | None:
+              serial: SerialCheck, link_problem: str | None = None, cell: Path | None = None) -> str | None:
     """The one "Next:" step for the read-only checklist, or None when ready."""
     nxt = ready.get("next")
     if loose:
         return f"close the folders above ({loose[0].chmod_line()}), then robot-gate go-live"
+    if link_problem:
+        return "robot-gate phone status (the phone link is not answering as itself)"
     if nxt == "hold_latched":
-        return "clear the HOLD on the robot's own screen (robot-gate console, with the clear token)"
+        return "clear the HOLD at the robot: on the gate's console page, with the clear token"
+    if pc.manifest_invalid(ready):
+        return pc.MANIFEST_INVALID_SENTENCE.format(dir=shlex.quote(str(cell)) if cell is not None else "<cell folder>")
     if nxt == "watchdog":
         return "start the watchdog the gate is set to use, then robot-gate go-live"
     if nxt in ("pair", "enroll"):
@@ -651,12 +669,20 @@ class EstopResult:
     signature_ok: bool
 
 
-def _ask_text(term: Any, prompt: str, what: str, given: str | None, default: str | None = None) -> str:
+def _ask_text(term: Any, prompt: str, what: str, given: str | None, default: str | None = None, *,
+              placeholder_ok: bool = True) -> str:
     from .pairing import _clean_estop_text
+
+    def clean(value: Any) -> str:
+        got = _clean_estop_text(value, what)
+        if not placeholder_ok and _is_placeholder(got):
+            raise ValueError(f"an E-stop {what} starting with TODO does not count as declared; type where the red "
+                             "button is")
+        return got
 
     if given is not None:
         try:
-            return _clean_estop_text(given, what)
+            return clean(given)
         except ValueError as exc:
             raise EstopRefused(f"{exc}. Nothing was changed.", 2) from None
     for _ in range(3):
@@ -664,7 +690,7 @@ def _ask_text(term: Any, prompt: str, what: str, given: str | None, default: str
         if not got and default:
             return default
         try:
-            return _clean_estop_text(got, what)
+            return clean(got)
         except ValueError as exc:
             term.line(f"{BAD} {str(exc)[0].upper()}{str(exc)[1:]}. Type it again.")
     raise EstopRefused(f"No usable E-stop {what} was typed. Nothing was changed.", 2)
@@ -678,17 +704,88 @@ def gate_motion_now(gate: Gate | None) -> tuple[bool | None, bool | None, bool]:
     return armed, full_auto, armed is not None or full_auto is not None
 
 
+#: The lock every writer of ROBOT.md holds around its read, change, sign and replace: the gate's
+#: enrollment, ``estop add``, ``robot-gate sign`` and ``init`` (an exclusive flock).
+MANIFEST_LOCK_REL = Path(".robot-gate") / "manifest.lock"
+MANIFEST_LOCK_WAIT_S = 10.0
+CHANGED_WHILE_TYPING = "ROBOT.md changed while you were typing. Nothing was changed. Run robot-gate estop add again."
+
+
+class ManifestBusy(Exception):
+    """Another writer held the manifest lock for longer than the wait."""
+
+
+@contextlib.contextmanager
+def manifest_lock(cell: Path, *, wait_s: float | None = None):
+    """Hold the exclusive manifest lock (``<cell>/.robot-gate/manifest.lock``) inside. The file
+    is made when missing (a cell made by 0.8.0 has none). Raises ManifestBusy after ``wait_s``
+    and OSError when the file cannot be opened."""
+    import fcntl
+
+    path = Path(cell) / MANIFEST_LOCK_REL
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        deadline = time.monotonic() + max(0.0, MANIFEST_LOCK_WAIT_S if wait_s is None else wait_s)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise ManifestBusy(str(path)) from None
+                time.sleep(0.05)
+        yield
+    finally:
+        os.close(fd)  # closing the descriptor releases the lock
+
+
+def sign_manifest_text(text: str, key_path: Path, kid: str) -> str:
+    """``text`` signed with a v=3 (pqc-hybrid-v1) footer, in memory, exactly as
+    ``manifest.sign_manifest`` writes it. Nothing is read but the key; nothing is written."""
+    from . import pqsig
+    from .manifest import _strip_sig_footer, manifest_preimage
+
+    body, _, _ = _strip_sig_footer(text)
+    body = body.rstrip("\n")
+    key = pqsig.load_signing_key(Path(key_path))
+    sig_value = key.sign(manifest_preimage(body))
+    return f"{body}\n<!-- ROBOT-MD-SIG v=3 kid={kid} pq_kid={key.pq_kid} sig={sig_value} -->\n"
+
+
+def estop_counts(device: dict[str, Any]) -> bool:
+    """The gate's own rule (``HitlState.estop_device_ids``): a string id, and a location that
+    does not start with "TODO"."""
+    did = device.get("id")
+    return isinstance(did, str) and bool(did) and not _is_placeholder(device.get("location"))
+
+
 def add_estop(cell: Path, term: Any, *, gate: Gate | None, label: str | None = None,
               location: str | None = None) -> EstopResult:
     """Declare the red E-stop in ROBOT.md and re-sign it, as GC-A1 section 4 says: the device
     through ``pairing.add_estop_device_to_manifest_text`` (or, for a device whose location still
     starts with "TODO", that device filled in through ``pairing.edit_manifest_safety_text``),
-    the file written, then ``manifest.sign_manifest`` with the key from
-    ``gate._resolve_signing_key_path``. Refused while the gate reports armed or full auto, and
-    when ROBOT.md's signature does not verify now (re-signing would sign a change nobody
-    checked). Raises :class:`EstopRefused`."""
+    then signed with the key from ``gate._resolve_signing_key_path``.
+
+    What it guarantees (FIXLIST-gate-2 RS4-01, RS4-06, RS4-10, RS4-V01):
+
+    * ROBOT.md is read once, under the manifest lock, and that same text must carry a footer
+      that verifies with the cell's public key; otherwise nothing is changed (signing an
+      unverified file is the person's own act: ``robot-gate sign``).
+    * After the prompts, under the lock again, the file must still be those exact bytes;
+      otherwise "ROBOT.md changed while you were typing" and nothing is changed.
+    * The new text is signed in memory and verified before one atomic replace, still under
+      the lock. Any failure leaves the file as it was and raises EstopRefused with a plain
+      sentence.
+    * A typed location starting with "TODO" is refused, so every entry written is one the
+      gate counts.
+
+    Refused while the gate reports armed or full auto, or does not answer while something
+    holds its port. Raises :class:`EstopRefused`."""
+    from . import pqsig
     from .gate import GateConfig, _resolve_signing_key_path, atomic_write_text, resolve_key_file
-    from .manifest import SIG_RE, sign_manifest, verify_manifest_signature
+    from .manifest import SIG_RE, verify_manifest_text
     from .pairing import add_estop_device_to_manifest_text
 
     def refuse_if_moving() -> None:
@@ -702,33 +799,53 @@ def add_estop(cell: Path, term: Any, *, gate: Gate | None, label: str | None = N
 
     refuse_if_moving()
     cell = Path(cell)
+    shown = shlex.quote(str(cell))
     try:
         cfg = GateConfig.load(cell / "gate.yaml")
     except (OSError, ValueError) as exc:
         raise EstopRefused(f"{cell} is not a robot-gate cell ({type(exc).__name__}). "
-                           f"Run: robot-gate init --dir {shlex.quote(str(cell))}", 2) from None
+                           f"Run: robot-gate init --dir {shown}", 2) from None
     md = cell / cfg.manifest_path
-    try:
-        text = md.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise EstopRefused(f"Could not read {md} ({type(exc).__name__}).", 2) from None
     key_path, _src = _resolve_signing_key_path(cell, cfg.private_key_path)
     if key_path is None or not Path(key_path).exists():
         raise EstopRefused("The cell has no signing key, so ROBOT.md cannot be re-signed. "
                            "Run: robot-gate init --sign", 2)
-    pub = resolve_key_file(cell / cfg.public_key_path) if cfg.public_key_path else None
-    if SIG_RE.search(text):
-        before = verify_manifest_signature(md, pub, expected_kid=cfg.signing_kid)
-        if not before.valid:
-            raise EstopRefused(
-                "ROBOT.md's signature does not verify now, so estop add did not re-sign it: that would sign a "
-                f"change nobody checked. If the change is yours: robot-gate sign --dir {shlex.quote(str(cell))}", 1)
+    pub_path = resolve_key_file(cell / cfg.public_key_path) if cfg.public_key_path else None
+    pub, pub_problem = pqsig.try_load_public_keys(pub_path)
+    if pub is None:
+        raise EstopRefused(f"The cell's public key cannot be read ({safe_text(pub_problem, 120)}), so ROBOT.md's "
+                           "signature cannot be checked. Nothing was changed.", 2)
+
+    def read_locked() -> bytes:
+        try:
+            with manifest_lock(cell):
+                return md.read_bytes()
+        except ManifestBusy:
+            raise EstopRefused("Another program is changing ROBOT.md now (it holds the manifest lock). Nothing was "
+                               "changed. Run robot-gate estop add again.", 1) from None
+        except OSError as exc:
+            raise EstopRefused(f"Could not read {md} ({type(exc).__name__}). Nothing was changed.", 2) from None
+
+    first = read_locked()
+    try:
+        text = first.decode("utf-8")
+    except UnicodeDecodeError:
+        raise EstopRefused("ROBOT.md is not UTF-8 text. Nothing was changed.", 2) from None
+    if not SIG_RE.search(text):
+        raise EstopRefused("ROBOT.md is not signed, so estop add will not sign it: that would sign text nobody "
+                           f"checked. Check it, then sign it yourself: robot-gate sign --dir {shown}", 1)
+    before = verify_manifest_text(text, pub, expected_kid=cfg.signing_kid)
+    if not before.valid:
+        raise EstopRefused(
+            "ROBOT.md's signature does not verify now, so estop add did not re-sign it: that would sign a "
+            f"change nobody checked. Check it, then sign it yourself: robot-gate sign --dir {shown}", 1)
     try:
         devices = estop_devices_in(text)
     except Exception as exc:  # noqa: BLE001 - a manifest that does not parse is refused in one line
         raise EstopRefused(f"ROBOT.md does not parse ({type(exc).__name__}). Nothing was changed.", 2) from None
-    placeholder = next((d for d in devices if _is_placeholder(d.get("location")) and d.get("id")), None)
-    declared = [d for d in devices if not _is_placeholder(d.get("location"))]
+    placeholder = next((d for d in devices if _is_placeholder(d.get("location"))
+                        and isinstance(d.get("id"), str) and d.get("id")), None)
+    declared = [d for d in devices if estop_counts(d)]
     for d in declared:
         term.line(f"{NOTE} Already declared: {safe_text(d.get('id'), 40)} "
                   f"\"{safe_text(d.get('label'), 64)}\", {safe_text(d.get('location'), 120)}.")
@@ -738,7 +855,8 @@ def add_estop(cell: Path, term: Any, *, gate: Gate | None, label: str | None = N
                   + (f" \"{old_label}\"" if old_label else "") + ". This fills it in.")
     label = _ask_text(term, "Name of the red E-stop (for example: Red E-stop on the bench)"
                       + (f" [{old_label}]" if old_label else "") + ": ", "label", label, old_label or None)
-    location = _ask_text(term, "Where is it? (for example: bench edge, left of the arm): ", "location", location)
+    location = _ask_text(term, "Where is it? (for example: bench edge, left of the arm): ", "location", location,
+                         placeholder_ok=False)
     try:
         if placeholder:
             dev_id = str(placeholder["id"])
@@ -748,11 +866,34 @@ def add_estop(cell: Path, term: Any, *, gate: Gate | None, label: str | None = N
     except ValueError as exc:
         raise EstopRefused(f"ROBOT.md was not changed: {safe_text(exc, 200)}.", 2) from None
     refuse_if_moving()  # once more, right before the write
-    with pc._signals_ignored():  # Ctrl-C cannot leave ROBOT.md written but not signed
-        atomic_write_text(md, new_text)
-        sign_manifest(md, Path(key_path), cfg.signing_kid)
-    after = verify_manifest_signature(md, pub, expected_kid=cfg.signing_kid)
-    return EstopResult(dev_id, label, location, bool(placeholder), bool(after.valid))
+    with pc._signals_ignored():  # Ctrl-C cannot cut the replace short
+        try:
+            with manifest_lock(cell):
+                if md.read_bytes() != first:
+                    raise EstopRefused(CHANGED_WHILE_TYPING, 1)
+                signed = sign_manifest_text(new_text, Path(key_path), cfg.signing_kid)
+                check = verify_manifest_text(signed, pub, expected_kid=cfg.signing_kid)
+                if not check.valid:
+                    raise EstopRefused("The new signature does not verify with the cell's public key, so ROBOT.md "
+                                       "was not changed. Check the cell's key files.", 1)
+                written = [d for d in estop_devices_in(signed) if str(d.get("id")) == dev_id]
+                if not (written and estop_counts(written[0])):
+                    raise EstopRefused("The new entry would not count as a declared E-stop, so ROBOT.md was not "
+                                       "changed.", 1)
+                atomic_write_text(md, signed)
+        except EstopRefused:
+            raise
+        except ManifestBusy:
+            raise EstopRefused("Another program is changing ROBOT.md now (it holds the manifest lock). Nothing was "
+                               "changed. Run robot-gate estop add again.", 1) from None
+        except Exception as exc:  # noqa: BLE001 - the replace is the last step: before it nothing changed
+            raise EstopRefused(f"ROBOT.md was not changed: signing or writing it failed ({type(exc).__name__}).",
+                               1) from None
+    try:
+        after_ok = verify_manifest_text(md.read_text(encoding="utf-8"), pub, expected_kid=cfg.signing_kid).valid
+    except (OSError, ValueError):
+        after_ok = False
+    return EstopResult(dev_id, label, location, bool(placeholder), bool(after_ok))
 
 
 def _estop_lines(res: EstopResult) -> list[str]:
@@ -794,6 +935,7 @@ def cmd_estop_add(args: Any, out: TextIO | None = None, *, stdin: Any = None, st
             return 2
         if probe.listener == "other":
             term.line(f"{BAD} 127.0.0.1:{gate.port} is held by another user. Nothing was changed.")
+            term.line(pc.SEPARATE_USER_LINE)
             return 2
         g: Gate | None = gate
         if probe.health is None:
@@ -828,6 +970,9 @@ def cmd_estop_add(args: Any, out: TextIO | None = None, *, stdin: Any = None, st
     except KeyboardInterrupt:
         term.line("")
         term.line(f"{NOTE} Stopped. ROBOT.md was not changed.")
+        return 1
+    except Exception as exc:  # noqa: BLE001 - add_estop changes ROBOT.md only in its last, guarded step
+        term.line(f"{BAD} {ESTOP_ADD} stopped on an unexpected error ({type(exc).__name__}). ROBOT.md was not changed.")
         return 1
     for ln in _estop_lines(res):
         term.line(ln)
@@ -882,6 +1027,7 @@ class _GoLive:
         self.cell = Path(".")
         self.pdir = Path(".")
         self.link: dict[str, Any] | None = None
+        self.link_problem: str | None = None
         self.loose: list[Any] = []
         self.json_out: Any = term
 
@@ -920,7 +1066,8 @@ class _GoLive:
         arg_dir = getattr(args, "dir", None)
         shown_dir = shlex.quote(str(Path(arg_dir).expanduser().resolve() if arg_dir else Path(".").resolve()))
         if probe.listener == "other":
-            raise self.fail(f"127.0.0.1:{self.gate.port} is held by another user, not this one. Nothing was done.", 2)
+            raise self.fail(f"127.0.0.1:{self.gate.port} is held by another user, not this one. Nothing was done.", 2,
+                            extra=[pc.SEPARATE_USER_LINE])
         if probe.health is None:
             raise self.fail("The gate is not running. Start it: robot-gate install-systemd --user-unit "
                             f"--dir {shown_dir} --now", 2)
@@ -946,7 +1093,9 @@ class _GoLive:
             self.loose = pc.loose_secrets(self.cell, state_dir=self.pdir)
         except OSError:
             self.loose = []
-        self.link = pc.running_link(self.pdir)
+        chk = pc.check_link(self.pdir)
+        self.link = chk.link
+        self.link_problem = chk.problem if chk.state == "not_itself" else None
         return r.doc
 
     def header(self) -> list[str]:
@@ -954,7 +1103,8 @@ class _GoLive:
         return [f"{OK} The gate answers at {self.gate.url} (robot-gate {__version__}), cell {self.cell}."]
 
     def print_checklist(self, ready: dict[str, Any]) -> list[Row]:
-        rows = checklist(ready, link=self.link, loose=self.loose, serial=self.serial(ready))
+        rows = checklist(ready, link=self.link, loose=self.loose, serial=self.serial(ready), cell=self.cell,
+                         link_problem=self.link_problem)
         for ln in self.header():
             self.term.line(ln)
         for row in rows:
@@ -966,16 +1116,18 @@ class _GoLive:
     def read_only(self, ready: dict[str, Any], *, as_json: bool, why: str | None) -> int:
         serial = self.serial(ready)
         is_ready = ready.get("next") == "ready" and not self.loose
-        nxt = next_line(ready, link=self.link, loose=self.loose, serial=serial)
+        nxt = next_line(ready, link=self.link, loose=self.loose, serial=serial, link_problem=self.link_problem,
+                        cell=self.cell)
         if as_json:
-            rows = checklist(ready, link=self.link, loose=self.loose, serial=serial)
+            rows = checklist(ready, link=self.link, loose=self.loose, serial=serial, link_problem=self.link_problem,
+                             cell=self.cell)
             payload = {
                 "ok": is_ready, "ready": is_ready, "read_only": True,
                 "gate": self.gate.url if self.gate else None, "cell": str(self.cell),
                 "next": safe_text(ready.get("next"), 40), "next_step": nxt,
                 "rows": [r.as_json() for r in rows],
                 "phone_link": ({"on": True, "address": self.link.get("address"), "port": self.link.get("port")}
-                               if self.link else {"on": False}),
+                               if self.link else {"on": False, "problem": self.link_problem}),
                 "folders_to_close": [item.chmod_line() for item in self.loose],
                 "serial_port": {"path": serial.port, "source": serial.source, "candidates": serial.candidates,
                                 "problem": serial.problem},
@@ -1007,19 +1159,25 @@ class _GoLive:
                             'them: uv tool install --reinstall "robot-gate[robot]", then restart the gate.', 2)
         if ready.get("hold_latched") is True:
             raise self.fail(HOLD_LATCHED, 1, ["Next: robot-gate go-live, after the HOLD is cleared"])
+        if pc.manifest_invalid(ready):
+            raise self.fail(pc.MANIFEST_INVALID_SENTENCE.format(dir=shlex.quote(str(self.cell))), 1,
+                            ["   Nothing was done."])
         if ready.get("blocked_by") == "watchdog":
             raise self.fail("The watchdog the gate is set to use does not answer, so the motors cannot be turned on.",
                             1, ["Next: start that watchdog, then robot-gate go-live"])
 
-        # The phone link.
+        # The phone link: only this cell's own, answering as itself.
+        if self.link_problem is not None:
+            raise self.fail(f"{pc.NOT_ITSELF_SENTENCE}: {safe_text(self.link_problem, 240)}. Nothing more was done.",
+                            1, ["   Check it with robot-gate phone status."])
         if self.link is None:
             self.turn_link_on()
 
         # A phone and an approver.
         approvers = ready.get("approvers") if isinstance(ready.get("approvers"), dict) else {}
         if step_done(ready, "enroll") is False and safe_text(approvers.get("problem"), 40) == "failed":
-            raise self.fail("ROBOT.md's signature does not verify, so its approvers do not count. If you changed it "
-                            f"on purpose: robot-gate sign --dir {shlex.quote(str(self.cell))}", 1)
+            raise self.fail(pc.MANIFEST_INVALID_SENTENCE.format(dir=shlex.quote(str(self.cell))), 1,
+                            ["   Its approvers do not count until then."])
         if step_done(ready, "pair") is False or step_done(ready, "enroll") is False:
             t.line(RUN_PAIR)
             raise Stop(1)
@@ -1083,21 +1241,46 @@ class _GoLive:
                 t.line(f"   {ln}")
         if rc != 0:
             raise self.fail("The phone link did not start, so phones cannot reach this robot.", 2 if rc == 2 else 1)
-        self.link = pc.running_link(self.pdir)
+        chk = pc.check_link(self.pdir)
+        self.link = chk.link
+        if chk.state == "not_itself":
+            raise self.fail(f"{pc.NOT_ITSELF_SENTENCE}: {safe_text(chk.problem, 240)}. Nothing more was done.", 1,
+                            ["   Check it with robot-gate phone status."])
         if self.link is None:
             raise self.fail("The phone link does not answer on its address.", 1,
                             [f"   See: journalctl --user -u {pc.UNIT_NAME} -n 50"])
         self.mark(OK, f"The phone link is on: https://{safe_text(self.link.get('address'), 120)}:"
                       f"{safe_text(self.link.get('port'), 8)}.")
 
-    def _prompt(self, sentence: str) -> None:
-        got = self.term.ask(sentence + ": ").strip().lower()
-        if got in ("q", "quit", "stop"):
-            raise KeyboardInterrupt
+    def _prompt(self, sentence: str, doing: str) -> None:
+        """Ask, and go on only on a yes: an empty line (Enter), y or yes. n, no, q, quit or stop
+        stop the run; anything else is asked again (RS4-03). Then read /v1/ready again and stop
+        when what was true before the question is not true now (RS4-02): the robot armed, full
+        auto on, a HOLD latched or a card waiting on the phone. ``doing`` names what was not sent."""
+        question = sentence + ": "
+        while True:
+            got = self.term.ask(question).strip().lower()
+            if got in ("", "y", "yes"):
+                break
+            if got in ("n", "no", "q", "quit", "stop"):
+                raise KeyboardInterrupt
+            self.mark(NOTE, "Press Enter (or type y) to go on, or type n to stop.")
+        now = self.ready()
+        why = None
+        if now.get("hold_latched") is True:
+            why = HOLD_LATCHED
+        elif now.get("mode") == "armed":
+            why = ARMED_SENTENCE
+        elif now.get("full_auto") is True:
+            why = pc.FULL_AUTO_SENTENCE
+        elif isinstance(now.get("card"), dict) and now["card"].get("waiting") is True:
+            why = "A card is waiting on the phone. Approve or reject it there first."
+        if why:
+            raise self.fail(f"{why} {doing}", 1, ["Next: robot-gate go-live, when that is done"])
 
     def baseline(self) -> None:
         assert self.gate is not None
-        self._prompt(BASELINE_PROMPT)
+        self._prompt(BASELINE_PROMPT, "The rest pose was not recorded.")
         self.mark(NOTE, "Recording the rest pose (the gate reads its own servo bus; nothing moves).")
         try:
             r = self.gate.post("/v1/snapshot", {"live": True}, timeout=SNAPSHOT_TIMEOUT_S)
@@ -1114,6 +1297,9 @@ class _GoLive:
                 self.mark(OK, "Recorded the arm's rest pose. A live check from before no longer counts.")
                 return
             raise self.fail("The gate answered, but it does not count the rest pose as recorded.", 1)
+        plain_words = pc.code_sentence(r.code(), self.cell)
+        if plain_words:
+            raise self.fail(plain_words, 1)
         if r.status == 503:
             raise self.fail("The servos did not answer, so the rest pose was not recorded. " + POWER_NEXT, 1)
         if r.status == 409:
@@ -1122,7 +1308,7 @@ class _GoLive:
 
     def live_check(self) -> None:
         assert self.gate is not None
-        self._prompt(CHECK_PROMPT)
+        self._prompt(CHECK_PROMPT, "No live check was run.")
         self.mark(NOTE, "Running the live check (the gate reads its own hardware and signs a receipt).")
         try:
             r = self.gate.post("/v1/check", {"live": True}, timeout=CHECK_TIMEOUT_S)
@@ -1134,6 +1320,9 @@ class _GoLive:
         tok = token_sentence(self.gate, r)
         if tok:
             raise self.fail(tok, 1)
+        plain_words = pc.code_sentence(r.code(), self.cell)
+        if plain_words:
+            raise self.fail(plain_words, 1)
         if r.status == 409:
             raise self.fail(f"The gate did not run the live check now: {r.reason()}", 1,
                             ["Next: robot-gate go-live, when the other check is done"])
@@ -1150,6 +1339,9 @@ class _GoLive:
             raise self.fail("The live check passed, but the gate does not count it "
                             f"({safe_text(lc.get('status'), 24) or 'unknown'}). Run robot-gate go-live again.", 1)
         name, detail, nxt = self.failure(receipt)
+        if after.get("mode") == "armed" or after.get("full_auto") is True:
+            # Never tell a person to move an arm by hand while its motors are on.
+            nxt = "The motors are on now. On the phone: Drop to L0 and disarm. Then run robot-gate go-live again."
         raise self.fail(f"Live check failed at {name}: {detail}", 1, [f"     {nxt}"])
 
     def failure(self, receipt: dict[str, Any]) -> tuple[str, str, str]:
@@ -1211,6 +1403,9 @@ class _GoLive:
         doc = r.doc or {}
         allowed = r.status == 200 and doc.get("approved") is True and doc.get("decision") == "ALLOW"
         if not allowed:
+            plain_words = pc.code_sentence(r.code(), self.cell)
+            if plain_words:
+                raise self.fail(plain_words, 1, ["   No check run was recorded."])
             raise self.fail(f"The gate did not record the check run: {r.reason()}", 1)
         after = self.ready()
         ev = after.get("evidence") if isinstance(after.get("evidence"), dict) else {}

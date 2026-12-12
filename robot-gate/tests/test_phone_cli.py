@@ -7,6 +7,7 @@ config folders are temporary; the gate is a mock on a random loopback port.
 from __future__ import annotations
 
 import io
+import ipaddress
 import json
 import os
 import re
@@ -115,8 +116,19 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(phone_cli, "port_holders", lambda port, addresses=None: [])
     monkeypatch.setattr(pl, "detect_lan_address", lambda: "192.168.1.20")
     monkeypatch.setattr(pl, "mdns_name", lambda: "cell.local")
+    # The test network: cell.local leads to the loopback address the test links listen on.
+    names = {"cell.local": ["127.0.0.1"]}
+
+    def resolve(name: str) -> list[str]:
+        text = str(name or "").strip().lower().rstrip(".")
+        try:
+            return [str(ipaddress.ip_address(text))]
+        except ValueError:
+            return list(names.get(text, []))
+
+    monkeypatch.setattr(phone_cli, "resolve_link_name", resolve, raising=False)
     try:
-        yield SimpleNamespace(home=home, cell=cell, gate=gate, fake=fake, tmp=tmp_path)
+        yield SimpleNamespace(home=home, cell=cell, gate=gate, fake=fake, tmp=tmp_path, names=names)
     finally:
         fake.stop_link()
         gate.close()
@@ -250,6 +262,8 @@ def test_exec_start_is_the_installed_command(tmp_path: Path, monkeypatch: pytest
     monkeypatch.delenv("UV_CACHE_DIR", raising=False)
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
     tool = home / ".local" / "bin" / "robot-gate"
+    monkeypatch.setattr(phone_cli, "_running_commands", lambda: [])  # not started as robot-gate
+    monkeypatch.setattr(phone_cli, "_command_version", lambda path: phone_cli.__version__)
     monkeypatch.setattr(phone_cli.shutil, "which", lambda name: str(tool) if name == "robot-gate" else None)
     assert phone_cli.robot_gate_executable() == str(tool)
     monkeypatch.setattr(phone_cli.shutil, "which", lambda name: None)
@@ -273,7 +287,16 @@ def test_exec_start_refused_inside_a_uv_cache(tmp_path: Path, monkeypatch: pytes
         path = tmp_path / "xc" / "uv" / "environments-v2" / "y" / "bin" / "robot-gate"
     else:
         path = tmp_path / "elsewhere" / "uv" / "archive-v0" / "z" / "bin" / "robot-gate"
+    monkeypatch.setattr(phone_cli, "_running_commands", lambda: [])
     monkeypatch.setattr(phone_cli.shutil, "which", lambda name: str(path))
+    with pytest.raises(pl.LinkSetupError) as exc:
+        phone_cli.robot_gate_executable()
+    assert str(exc.value) == phone_cli.UV_CACHE_SENTENCE
+    # The same when this process itself runs from the cache (uvx).
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n")
+    path.chmod(0o755)
+    monkeypatch.setattr(phone_cli, "_running_commands", lambda: [path])
     with pytest.raises(pl.LinkSetupError) as exc:
         phone_cli.robot_gate_executable()
     assert str(exc.value) == phone_cli.UV_CACHE_SENTENCE
@@ -588,7 +611,7 @@ def test_remove_refused_without_a_terminal(env) -> None:
                               read_token=lambda: pytest.fail("token asked"))
     assert rc == 2
     assert out.getvalue() == ("robot-gate phone remove is a step for a person at the robot and needs a terminal "
-                              "(standard input and output), so it was not run.\n")
+                              f"(standard input and output), so it was not run. {phone_cli.PERSON_CHECK_LIMIT}\n")
     assert env.gate.requests == []
 
 
@@ -607,14 +630,16 @@ def test_remove_at_a_terminal_revokes_at_the_gate(env) -> None:
     rec, _tok = env.gate.store.issue(label="Test iPhone", kind="phone")
     env.gate.devices[rec.device_id] = {"revoked": False, "kind": "phone", "label": "Test iPhone"}
     out = io.StringIO()
-    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=env.gate.port, device_id=rec.device_id), out,
+    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=env.gate.port, device_id=rec.device_id, ask_token=True), out,
                               stdin=_Tty(), stdout=_Tty(), env={}, read_token=lambda: CLEAR)
     assert rc == 0, out.getvalue()
     assert CLEAR not in out.getvalue()
     assert env.gate.devices[rec.device_id]["revoked"] is True
     assert out.getvalue().rstrip().splitlines()[-1] == "Next: robot-gate phone status"
+    other, _tok = env.gate.store.issue(label="Other iPhone", kind="phone")
+    env.gate.devices[other.device_id] = {"revoked": False, "kind": "phone", "label": "Other iPhone"}
     bad = io.StringIO()
-    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=env.gate.port, device_id=rec.device_id), bad,
+    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=env.gate.port, device_id=other.device_id, ask_token=True), bad,
                               stdin=_Tty(), stdout=_Tty(), env={}, read_token=lambda: "wrong-token")
     assert rc == 1 and "did not accept the clear token" in bad.getvalue() and "wrong-token" not in bad.getvalue()
 
@@ -683,7 +708,7 @@ def test_no_real_unit_or_home_touched(env) -> None:
 def test_person_only_refuses_each_agent_marker(marker: str, _never_undumpable: list[int]) -> None:
     got = phone_cli.person_only("robot-gate phone pair", stdin=_Tty(), stdout=_Tty(), env={marker: "1", "HOME": "/h"})
     assert got == ("robot-gate phone pair is a step for a person at the robot and this looks like an AI agent "
-                   f"session ({marker} is set), so it was not run.")
+                   f"session ({marker} is set), so it was not run." + " " + phone_cli.PERSON_CHECK_LIMIT)
     assert "\n" not in got
     assert _never_undumpable == [1]
 
@@ -693,7 +718,7 @@ def test_person_only_needs_a_terminal(tty_in: bool, tty_out: bool, _never_undump
     got = phone_cli.person_only("robot-gate phone pair", stdin=_Tty() if tty_in else io.StringIO(),
                                 stdout=_Tty() if tty_out else io.StringIO(), env={})
     assert got == ("robot-gate phone pair is a step for a person at the robot and needs a terminal (standard input "
-                   "and output), so it was not run.")
+                   "and output), so it was not run." + " " + phone_cli.PERSON_CHECK_LIMIT)
     assert _never_undumpable == [1]
 
 
@@ -813,25 +838,33 @@ def test_version_problem() -> None:
 
 
 def test_running_link_pin_comes_from_the_live_certificate(env) -> None:
+    """RS3-01: the link is "on" only when the certificate it presents, listen.json's pin and the
+    certificate file in its folder are the same certificate."""
     link = _running_link(env)
     try:
         pdir = pl.phone_dir(env.cell)
         got = phone_cli.running_link(pdir)
         assert got is not None
-        assert got["tls_sha256"] == link.pin and got["pairing_open"] is False
-        # listen.json says another pin: the QR still carries what the link presents.
-        info = json.loads((pdir / pl.LISTEN_NAME).read_text())
+        assert got["tls_sha256"] == link.pin == got["listen_tls_sha256"] and got["pairing_open"] is False
+        assert phone_cli.check_link(pdir).state == "on"
+        # listen.json says another pin: not the link's own certificate, so no QR address at all.
+        good = (pdir / pl.LISTEN_NAME).read_text()
+        info = json.loads(good)
         info["tls_sha256"] = "0" * 64
         (pdir / pl.LISTEN_NAME).write_text(json.dumps(info))
+        assert phone_cli.running_link(pdir) is None
+        chk = phone_cli.check_link(pdir)
+        assert chk.state == "not_itself" and "another certificate" in chk.problem
+        (pdir / pl.LISTEN_NAME).write_text(good)
         got = phone_cli.running_link(pdir)
-        assert got["tls_sha256"] == link.pin and got["listen_tls_sha256"] == "0" * 64
         assert phone_cli.qr_address(got) == "cell.local"
         assert phone_cli.qr_address(got, ip="192.168.1.20") == "192.168.1.20"
         assert phone_cli.qr_address(got, host="Bob-Arm.local") == "bob-arm.local"
-        # A name outside the link's alphabet falls back to the IPv4 address.
+        # A name outside the link's alphabet falls back to the IPv4 address it listens on.
         assert phone_cli.qr_address({"address": "bob_arm.local", "bind": "192.168.1.20"}) == "192.168.1.20"
-        assert phone_cli.qr_address({"address": "x" * 70 + ".local", "bind": "0.0.0.0"},
-                                    lan_ip="10.0.0.7") == "10.0.0.7"
+        # Never to another address, and never to a loopback or unspecified one.
+        with pytest.raises(pl.LinkSetupError):
+            phone_cli.qr_address({"address": "x" * 70 + ".local", "bind": "127.0.0.1"})
     finally:
         link.stop()
     assert phone_cli.running_link(pl.phone_dir(env.cell)) is None
@@ -1041,7 +1074,7 @@ def test_remove_eof_or_ctrl_c_at_the_prompt(env, exc) -> None:
         raise exc()
 
     out = io.StringIO()
-    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=env.gate.port, device_id=rec.device_id), out,
+    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=env.gate.port, device_id=rec.device_id, ask_token=True), out,
                               stdin=_Tty(), stdout=_Tty(), env={}, read_token=ask)
     assert rc == 1
     assert out.getvalue().rstrip().splitlines()[-1] == "Nothing was removed."
@@ -1109,7 +1142,6 @@ def test_pair_gives_the_ipv4_address_when_a_name_makes_the_link_too_long(monkeyp
     out = io.StringIO()
     run = phone_cli._PairRun(SimpleNamespace(host=None, ip=None), phone_cli.PairTerminal(io.StringIO(), out, {}))
     assert run.qr_host({"address": long_name, "bind": "10.0.0.7", "port": 8795}) == "10.0.0.7"
-    assert run.qr_host({"address": long_name, "bind": "127.0.0.1", "port": 8795}) == "192.168.1.20"
     assert "makes the pairing link too long" in out.getvalue()
     run = phone_cli._PairRun(SimpleNamespace(host=long_name.upper(), ip=None),
                              phone_cli.PairTerminal(io.StringIO(), io.StringIO(), {}))
@@ -1117,8 +1149,8 @@ def test_pair_gives_the_ipv4_address_when_a_name_makes_the_link_too_long(monkeyp
     # A name that fits is kept.
     run = phone_cli._PairRun(SimpleNamespace(host=None, ip=None), phone_cli.PairTerminal(io.StringIO(), io.StringIO(), {}))
     assert run.qr_host({"address": "cell.local", "bind": "10.0.0.7", "port": 8795}) == "cell.local"
-    # No IPv4 address to fall back to: refused, with --ip as the way out.
-    monkeypatch.setattr(pl, "detect_lan_address", lambda: None)
+    # The link listens on no IPv4 address of the network (RS4-08: never the LAN address of a
+    # link that listens elsewhere): refused, with --ip as the way out.
     out = io.StringIO()
     run = phone_cli._PairRun(SimpleNamespace(host=None, ip=None), phone_cli.PairTerminal(io.StringIO(), out, {}))
     with pytest.raises(phone_cli.PairFailed):
@@ -1136,3 +1168,304 @@ def test_pair_refuses_a_bad_host_or_ip_before_anything(monkeypatch: pytest.Monke
             run.main()
         assert cm.value.code == 2
         assert ("--host" if kw["host"] else "--ip") in out.getvalue()
+
+
+# --- RS4-08: the address phones are given is one the link listens on ---------------------------------
+
+
+def test_rs4_08_on_refuses_a_loopback_bind_with_another_address_for_phones(env) -> None:
+    rc, out = run(phone_cli.cmd_on, args(env, bind="127.0.0.1"))
+    assert rc == 2, out
+    assert ("the phone link would listen on 127.0.0.1, which only this computer reaches, while phones would be given "
+            "another address") in out
+    rc, out = run(phone_cli.cmd_on, args(env, bind="192.168.1.20", ip="192.168.1.21"))
+    assert rc == 2 and "--ip 192.168.1.21 is not the address the phone link listens on (192.168.1.20)" in out
+    rc, out = run(phone_cli.cmd_on, args(env, bind="192.168.1.20", host="cell.local"))
+    assert rc == 2 and "--host cell.local does not lead to 192.168.1.20" in out
+    assert not any(c[2] in ("enable", "restart", "start") for c in env.fake.calls if c[0] == "systemctl")
+    assert not (env.home / ".config" / "systemd" / "user" / phone_cli.UNIT_NAME).exists()
+
+
+def test_rs4_08_advertised_bind_problem() -> None:
+    p = phone_cli.advertised_bind_problem
+    assert p("127.0.0.1", host=None, ip="127.0.0.1") is None  # tests on this computer only
+    assert p("127.0.0.1", host="localhost", ip=None) is None
+    assert p("127.0.0.1", host=None, ip=None) is not None
+    assert p("192.168.1.20", host=None, ip=None) is None
+    assert p("192.168.1.20", host=None, ip="192.168.1.20") is None
+    assert p("192.168.1.20", host=None, ip="10.0.0.7") is not None
+
+
+def test_rs4_08_the_link_never_gives_phones_an_address_it_does_not_listen_on(env) -> None:
+    with pytest.raises(pl.LinkSetupError, match="listens on 127.0.0.1 but would give phones 192.168.1.20"):
+        pl.PhoneLink(pl.Config(cell_dir=env.cell, bind="127.0.0.1", port=0, upstream_port=env.gate.port,
+                               detect_lan=False, detect_mdns=False, ip="192.168.1.20",
+                               log_stream=io.StringIO())).start()
+    assert pl.read_listen_info(pl.phone_dir(env.cell)) is None
+    # The LAN address it found by itself is not where it listens: phones get the address it listens on.
+    link = pl.PhoneLink(pl.Config(cell_dir=env.cell, bind="127.0.0.1", port=0, upstream_port=env.gate.port,
+                                  detect_lan=False, lan_ip="192.168.1.20", detect_mdns=False,
+                                  log_stream=io.StringIO()))
+    link.start()
+    try:
+        assert pl.read_listen_info(pl.phone_dir(env.cell))["address"] == "127.0.0.1"
+    finally:
+        link.stop()
+
+
+def test_rs4_08_status_says_on_only_after_a_hello_at_the_address_phones_use(env) -> None:
+    env.fake.active = "active"
+    link = _running_link(env)
+    try:
+        assert run(phone_cli.cmd_status, args(env))[1].startswith("Phone link: on")
+        env.names["cell.local"] = ["192.168.1.99"]
+        rc, out = run(phone_cli.cmd_status, args(env))
+        assert rc == 1 and not out.startswith("Phone link: on"), out
+        assert ("the phone link is not answering as itself: phones are given cell.local, which points to "
+                "192.168.1.99, but the link listens on 127.0.0.1") in out
+        doc = json.loads(run(phone_cli.cmd_status, args(env, json=True))[1])
+        assert doc["link"]["on"] is False and doc["link"]["address"] is None
+    finally:
+        link.stop()
+
+
+# --- RS4-04: phone off refuses when it cannot learn whether the robot is armed ------------------
+
+
+@pytest.mark.parametrize("gap", ["no_full_auto", "no_mode", "no_answer"])
+def test_rs4_04_off_refuses_when_the_gate_does_not_say(env, gap: str) -> None:
+    """The reviewer's case: a gate that did not answer the motion reads was taken as disarmed,
+    and the link (every phone's HOLD path) was turned off."""
+    assert run(phone_cli.cmd_on, args(env), wait_s=2.0)[0] == 0
+    env.fake.calls.clear()
+    if gap == "no_full_auto":
+        env.gate.answers["/v1/autonomy/full-auto"] = (500, {"detail": "busy"})
+    elif gap == "no_mode":
+        env.gate.answers["/v1/health"] = (200, {"ok": True, "version": env.gate.version})
+    else:
+        env.gate.answers["/v1/health"] = (500, {"detail": "busy"})
+        env.gate.answers["/v1/autonomy/full-auto"] = (500, {"detail": "busy"})
+    rc, out = run(phone_cli.cmd_off, args(env))
+    assert rc == 1, out
+    assert out.splitlines() == [
+        "The gate did not say whether the robot is armed or in full auto, so the phone link stays on. "
+        "Phones keep their HOLD button.",
+        "Next: robot-gate phone status, then robot-gate phone off again",
+    ]
+    assert env.fake.calls == []
+    assert all(r["method"] == "GET" for r in env.gate.requests)
+
+
+def test_rs4_04_off_goes_ahead_when_no_gate_listens(env) -> None:
+    assert run(phone_cli.cmd_on, args(env), wait_s=2.0)[0] == 0
+    env.gate.close()
+    rc, out = run(phone_cli.cmd_off, args(env))
+    assert rc == 0, out
+    assert out.splitlines()[0] == "Phone link off. Phones can no longer reach this robot, including their HOLD button."
+
+
+# --- RS3-11: phone remove while armed, and a device already removed ------------------------------
+
+
+def _approver_device(env) -> str:
+    rec, _tok = env.gate.store.issue(label="Test iPhone", kind="phone")
+    env.gate.devices[rec.device_id] = {"revoked": False, "kind": "phone", "label": "Test iPhone",
+                                       "principal_id": "approver-test", "provisional": False}
+    return rec.device_id
+
+
+@pytest.mark.parametrize("state,first", [("armed", "The robot is armed."), ("full_auto", "Full auto is on."),
+                                         ("unknown", "The gate did not say whether the robot is armed or in full auto.")])
+@pytest.mark.parametrize("answer", ["", "n", "y"])
+def test_rs3_11_remove_asks_before_taking_an_approver_phone_while_armed(env, state: str, first: str,
+                                                                        answer: str) -> None:
+    """The reviewer's case: removing an approver's phone while armed said nothing; that phone
+    could then no longer disarm, drop to L0 or end full auto."""
+    dev = _approver_device(env)
+    if state == "armed":
+        env.gate.mode = "armed"
+    elif state == "full_auto":
+        env.gate.full_auto = True
+    else:
+        env.gate.answers["/v1/autonomy/full-auto"] = (500, {"detail": "busy"})
+    asked: list[str] = []
+
+    def ask(q: str) -> str:
+        asked.append(q)
+        return answer
+
+    out = io.StringIO()
+    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=env.gate.port, device_id=dev, ask_token=True), out,
+                              stdin=_Tty(), stdout=_Tty(), env={}, read_token=lambda: CLEAR, ask=ask)
+    assert asked == [f"{first} This phone will only be able to send HOLD. Remove it anyway? [y/N] "]
+    if answer == "y":
+        assert rc == 0 and env.gate.devices[dev]["revoked"] is True
+    else:
+        assert rc == 1 and out.getvalue().splitlines() == ["Nothing was removed."]
+        assert env.gate.devices[dev]["revoked"] is False
+        assert all(r["path"] != "/v1/pair/revoke" for r in env.gate.requests)
+
+
+def test_rs3_11_remove_does_not_ask_while_disarmed_or_for_a_phone_without_a_key(env) -> None:
+    dev = _approver_device(env)
+    out = io.StringIO()
+    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=env.gate.port, device_id=dev, ask_token=True), out,
+                              stdin=_Tty(), stdout=_Tty(), env={}, read_token=lambda: CLEAR,
+                              ask=lambda q: pytest.fail("asked while disarmed"))
+    assert rc == 0, out.getvalue()
+    env.gate.mode = "armed"
+    rec, _tok = env.gate.store.issue(label="Viewer", kind="phone")
+    env.gate.devices[rec.device_id] = {"revoked": False, "kind": "phone", "label": "Viewer"}
+    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=env.gate.port, device_id=rec.device_id, ask_token=True),
+                              io.StringIO(), stdin=_Tty(), stdout=_Tty(), env={}, read_token=lambda: CLEAR,
+                              ask=lambda q: pytest.fail("asked for a phone that is not an approver's"))
+    assert rc == 0
+
+
+def test_rs3_11_a_device_already_removed_is_said_so(env) -> None:
+    dev = _approver_device(env)
+    env.gate.devices[dev]["revoked"] = True
+    out = io.StringIO()
+    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=env.gate.port, device_id=dev), out,
+                              stdin=_Tty(), stdout=_Tty(), env={}, read_token=lambda: pytest.fail("token asked"),
+                              ask=lambda q: pytest.fail("asked"))
+    assert rc == 0
+    assert out.getvalue().splitlines() == [f"{dev} was already removed. It cannot reach the gate. Nothing was changed.",
+                                           "Next: robot-gate phone status"]
+    assert all(r["method"] == "GET" for r in env.gate.requests)
+
+
+# --- RS4-07: the folder check looks through links and at owners -----------------------------------
+
+
+def _tidy_cell(tmp_path: Path) -> Path:
+    cell = tmp_path / "cell"
+    keys = cell / ".robot-gate" / "keys"
+    keys.mkdir(parents=True)
+    (cell / "gate.yaml").write_text("robot_id: test\n")
+    os.chmod(cell / ".robot-gate", 0o755)
+    os.chmod(keys, 0o700)
+    return cell
+
+
+@pytest.mark.parametrize("which", ["keys", "state"])
+def test_rs4_07_a_secret_folder_that_is_a_link_is_reported(tmp_path: Path, which: str) -> None:
+    """The reviewer's case: `.robot-gate` (or `keys`) linked to a 0777 folder on another disk
+    passed the check, and go-live said the secret folders were closed to other users."""
+    cell = _tidy_cell(tmp_path)
+    shared = tmp_path / "usb"
+    shared.mkdir()
+    os.chmod(shared, 0o777)
+    if which == "keys":
+        link = cell / ".robot-gate" / "keys"
+        link.rmdir()
+    else:
+        link = cell / ".robot-gate"
+        (shared / "keys").mkdir()
+        os.chmod(shared / "keys", 0o700)
+        (link / "keys").rmdir()
+        link.rmdir()
+    link.symlink_to(shared)
+    loose = phone_cli.loose_secrets(cell)
+    linked = [i for i in loose if i.path == link]
+    assert linked and not linked[0].fixable
+    assert linked[0].describe() == f"The secret folder {link} is a symbolic link to {shared}, so its mode protects nothing"
+    assert linked[0].chmod_line() == f"replace the link {link} with a real folder (mode 700) that holds the same files"
+    out = _Tty()
+    assert phone_cli.close_loose_secrets(cell, "robot-gate phone on", out, stdin=_Tty(), stdout=out,
+                                         ask=lambda q: pytest.fail("a link is never offered a chmod")) is False
+    text = out.getvalue()
+    assert f"robot-gate phone on: the secret folder {link} is a symbolic link to {shared}" in text
+    assert "Fix it first, then run this again:" in text or "Fix them first, then run this again:" in text
+    assert oct(os.stat(shared).st_mode & 0o777) == "0o777"
+
+
+def test_rs4_07_a_secret_folder_of_another_user_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reviewer's case: a secret folder owned by another user, mode 0755, passed."""
+    cell = _tidy_cell(tmp_path)
+    real_uid = os.getuid()
+    monkeypatch.setattr(phone_cli.os, "getuid", lambda: real_uid + 4242)
+    loose = phone_cli.loose_secrets(cell)
+    keys = [i for i in loose if i.path == cell / ".robot-gate" / "keys"]
+    assert keys and not keys[0].fixable
+    assert keys[0].describe() == f"The secret folder {cell / '.robot-gate' / 'keys'} belongs to another user (uid {real_uid})"
+    assert "sudo chown" in keys[0].chmod_line()
+
+
+def test_rs4_07_closing_never_follows_a_link(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The folder is replaced by a link between the check and the chmod: the chmod refuses and
+    the link's target keeps its mode."""
+    cell = _tidy_cell(tmp_path)
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    os.chmod(target, 0o777)
+    keys = cell / ".robot-gate" / "keys"
+    keys.rmdir()
+    keys.symlink_to(target)
+    item = phone_cli.LooseSecret(keys, "folder", 0o777, 0o077)
+    monkeypatch.setattr(phone_cli, "loose_secrets", lambda c, state_dir=None: [item])
+    out = _Tty()
+    assert phone_cli.close_loose_secrets(cell, "robot-gate phone on", out, stdin=_Tty(), stdout=out,
+                                         ask=lambda q: "y") is False
+    assert "Could not change it (" in out.getvalue()
+    assert oct(os.stat(target).st_mode & 0o777) == "0o777"
+
+
+
+# --- RS4-11: the unit runs the robot-gate that wrote it ---------------------------------------------
+
+
+def test_rs4_11_exec_start_is_the_running_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reviewer's case: run from a venv, the unit named the robot-gate first on PATH, another
+    installation."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("UV_CACHE_DIR", raising=False)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    venv_cmd = tmp_path / "project" / ".venv" / "bin" / "robot-gate"
+    venv_cmd.parent.mkdir(parents=True)
+    venv_cmd.write_text("#!/bin/sh\n")
+    venv_cmd.chmod(0o755)
+    on_path = tmp_path / "home" / ".local" / "bin" / "robot-gate"
+    monkeypatch.setattr(phone_cli.shutil, "which", lambda name: str(on_path))
+    monkeypatch.setattr(phone_cli, "_command_version", lambda path: pytest.fail("the running command needs no check"))
+    monkeypatch.setattr(phone_cli.sys, "argv", [str(venv_cmd), "install-systemd"])
+    assert phone_cli.robot_gate_executable() == str(venv_cmd)
+    # python -m robot_gate.cli: the robot-gate next to this Python.
+    monkeypatch.setattr(phone_cli.sys, "argv", ["/x/robot_gate/cli.py"])
+    monkeypatch.setattr(phone_cli.sys, "executable", str(venv_cmd.parent / "python3"))
+    assert phone_cli.robot_gate_executable() == str(venv_cmd)
+
+
+def test_rs4_11_another_version_on_path_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("UV_CACHE_DIR", raising=False)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    on_path = tmp_path / "home" / ".local" / "bin" / "robot-gate"
+    monkeypatch.setattr(phone_cli, "_running_commands", lambda: [])
+    monkeypatch.setattr(phone_cli.shutil, "which", lambda name: str(on_path))
+    monkeypatch.setattr(phone_cli, "_command_version", lambda path: "0.0.1")
+    with pytest.raises(pl.LinkSetupError) as exc:
+        phone_cli.robot_gate_executable()
+    assert str(exc.value) == (f"the robot-gate on this computer's PATH ({on_path}) is 0.0.1 and this command is "
+                              f"{phone_cli.__version__}, so a service started from it would not match. Run this "
+                              "command as the robot-gate the service should use, by its full path")
+
+
+def test_rs4_16_never_a_vpn_is_said_only_of_the_default_bind() -> None:
+    """--bind ADDRESS listens where it is told; only the default never picks a VPN or tailnet."""
+    import argparse
+
+    from robot_gate import cli
+
+    parser = cli.build_parser()
+    sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    phone = sub.choices["phone"]
+    phone_sub = next(a for a in phone._actions if isinstance(a, argparse._SubParsersAction))
+    bind = next(a for a in phone_sub.choices["on"]._actions if "--bind" in a.option_strings)
+    assert "default route, which is never a VPN or tailnet interface;" in bind.help
+    assert "an address given here is used as given" in bind.help
+    repo = Path(__file__).resolve().parents[2]
+    for doc in (repo / "README.md", repo / "robot-gate" / "README.md", repo / "docs" / "GATE_HOST_HARDENING.md"):
+        text = " ".join(doc.read_text().split())
+        assert "never on a VPN or tailnet interface" not in text, doc
+        assert "never a VPN or tailnet interface; `--bind ADDRESS` picks" not in text, doc

@@ -34,8 +34,37 @@ from robot_gate import phone_link as pl
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux pseudo-terminals")
 
 LINK = re.compile(r"hearaura://robot/pair/2/[A-Z0-9.:-]+/[A-Z2-7]{26}/[A-Z2-7]{26}/[A-Z2-7]{26}")
-_CHILD = ("import fcntl, os, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
-          "os.execv(sys.executable, [sys.executable, '-m', 'robot_gate.cli'] + sys.argv[1:])")
+# The child makes the pty its controlling terminal, then runs the command. robot.local is the
+# test link's name and leads to its loopback address here (never asked of the real network).
+_CHILD = ("import fcntl, os, runpy, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
+          "import robot_gate.phone_cli as pc; "
+          "pc.resolve_link_name = lambda n: ['127.0.0.1'] if str(n).lower().rstrip('.') in "
+          "('robot.local', '127.0.0.1') else []; "
+          "sys.argv = ['robot-gate'] + sys.argv[1:]; runpy.run_module('robot_gate.cli', run_name='__main__')")
+
+
+# As a job of an interactive shell: the session leader stays as the "shell" and the command
+# runs in its own foreground process group, so Ctrl-Z can stop it (a process group whose
+# parent is in another session is orphaned, and Linux drops stop signals sent to one). The
+# shell writes "stopped" next to the test when the command stops, then lets it go on.
+_CHILD_JOB = (
+    "import fcntl, os, runpy, signal, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
+    "marker = os.environ.pop('PAIR_TEST_STOP_MARKER'); pid = os.fork()\n"
+    "if pid == 0:\n"
+    "    os.setpgid(0, 0); signal.signal(signal.SIGTTOU, signal.SIG_IGN); os.tcsetpgrp(0, os.getpgrp())\n"
+    "    signal.signal(signal.SIGTTOU, signal.SIG_DFL)\n"
+    "    import robot_gate.phone_cli as pc\n"
+    "    pc.resolve_link_name = lambda n: ['127.0.0.1'] if str(n).lower().rstrip('.') in "
+    "('robot.local', '127.0.0.1') else []\n"
+    "    sys.argv = ['robot-gate'] + sys.argv[1:]; runpy.run_module('robot_gate.cli', run_name='__main__')\n"
+    "else:\n"
+    "    open(marker + '.pid', 'w').write(str(pid))\n"
+    "    while True:\n"
+    "        _p, st = os.waitpid(pid, os.WUNTRACED)\n"
+    "        if os.WIFSTOPPED(st):\n"
+    "            open(marker, 'a').write('stopped\\n'); os.kill(pid, signal.SIGCONT); continue\n"
+    "        sys.exit(os.WEXITSTATUS(st) if os.WIFEXITED(st) else 128 + os.WTERMSIG(st))\n"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -61,7 +90,8 @@ def set_size(fd: int, cols: int, rows: int) -> None:
 class Child:
     """`robot-gate phone pair --text` on a pseudo-terminal."""
 
-    def __init__(self, rig: RealGateRig, tmp: Path, *, cols: int = 160, rows: int = 60) -> None:
+    def __init__(self, rig: RealGateRig, tmp: Path, *, cols: int = 160, rows: int = 60, launcher: str = "",
+                 extra_env: dict[str, str] | None = None) -> None:
         self.master, slave = os.openpty()
         set_size(self.master, cols, rows)
         home = tmp / "home"
@@ -78,7 +108,11 @@ class Child:
             "LANG": "C.UTF-8",
             "BOB_SERIAL_PORT": "/nonexistent/robot-gate-test-serial",
         }
-        self.argv = [sys.executable, "-c", _CHILD, "phone", "pair", "--gate-port", str(rig.gate_port), "--text"]
+        if os.environ.get("PYTHONPATH"):  # the child runs the same robot_gate as the test
+            self.env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        self.env.update(extra_env or {})
+        self.argv = [sys.executable, "-c", launcher or _CHILD, "phone", "pair", "--gate-port", str(rig.gate_port),
+                     "--text"]
         self.proc = subprocess.Popen(self.argv, stdin=slave, stdout=slave, stderr=slave, env=self.env,
                                      start_new_session=True, close_fds=True)
         os.close(slave)
@@ -283,3 +317,63 @@ def test_no_terminal_no_run(rig: RealGateRig, tmp_path: Path) -> None:
     assert p.returncode == 2
     assert b"needs a terminal" in p.stdout
     assert rig.devices() == []
+
+
+# --- RS3-04: every way to stop cleans up ---------------------------------------------------------------
+
+
+def _state(pid: int) -> str:
+    text = Path(f"/proc/{pid}/stat").read_text()
+    return text.rsplit(")", 1)[1].split()[0]
+
+
+def test_rs3_04_ctrl_backslash_while_the_qr_is_up_cleans_up(rig: RealGateRig, tmp_path: Path) -> None:
+    """The reviewer's case: Ctrl-\\ killed the command with the QR on screen, the window open and
+    the device that used the code still trusted."""
+    child = Child(rig, tmp_path)
+    try:
+        link = child.read_until(LINK).group(0)
+        child.proc.send_signal(signal.SIGSTOP)  # the command cannot look while the phone pairs
+        out = pair_phone(rig, link, Phone("approver-pty-phone"))
+        child.type("\x1c")  # Ctrl-\ on the terminal: SIGQUIT to the foreground group
+        child.proc.send_signal(signal.SIGCONT)
+        rc = child.finish()
+    finally:
+        if child.proc.poll() is None:
+            child.proc.kill()
+    raw = child.text()
+    assert rc == 1, raw[-2000:]
+    assert "Stopped by Ctrl-\\ (SIGQUIT). Nothing was enrolled." in raw
+    assert raw.count(pair_qr.ALT_SCREEN_ON) == raw.count(pair_qr.ALT_SCREEN_OFF)
+    assert raw.rfind(pair_qr.ALT_SCREEN_OFF) > raw.rfind(pair_qr.UPPER_HALF)
+    (dev,) = [d for d in rig.devices() if d.get("pairing_id") == out["pairing_id"]]
+    assert dev["revoked"] is True
+    assert not (rig.phone_dir / pl.PAIR_WINDOW_NAME).exists()
+
+
+def test_rs3_04_ctrl_z_is_ignored_while_the_qr_or_a_prompt_is_up(rig: RealGateRig, tmp_path: Path) -> None:
+    """The reviewer's case: Ctrl-Z in an interactive shell left the job stopped with the QR drawn
+    and the window open. Here the command runs as a shell's job and is never stopped."""
+    marker = tmp_path / "stop-marker"
+    child = Child(rig, tmp_path, launcher=_CHILD_JOB, extra_env={"PAIR_TEST_STOP_MARKER": str(marker)})
+    try:
+        link = child.read_until(LINK).group(0)
+        job = int(Path(str(marker) + ".pid").read_text())
+        child.type("\x1a")  # Ctrl-Z with the QR up
+        time.sleep(0.5)
+        assert not marker.exists() and _state(job) != "T"
+        assert pl.read_pairing_window(rig.phone_dir) is not None
+        out = pair_phone(rig, link, Phone("approver-pty-phone"))
+        child.read_until(re.escape(phone_cli.CODE_PROMPT))
+        child.type("\x1a")  # and at the code prompt
+        time.sleep(0.5)
+        assert not marker.exists() and _state(job) != "T"
+        child.type(out["match_code"] + "\r")
+        rc = child.finish()
+    finally:
+        if child.proc.poll() is None:
+            child.proc.kill()
+    raw = child.text()
+    assert rc == 0, raw[-2000:]
+    assert not marker.exists()
+    assert "Enrolled. This phone can approve on" in raw

@@ -63,6 +63,45 @@ GATE_UNIT_NAME = "robot-gate.service"
 DEFAULT_GATE_PORT = pl.DEFAULT_UPSTREAM_PORT
 HOLD_LINE = "Software HOLD (0 PL/SIL). Use the red E-stop for emergencies."
 ARMED_SENTENCE = "The robot is armed. Disarm it or press HOLD first."
+SEPARATE_USER_LINE = ("   A gate run as its own user (docs/GATE_HOST_HARDENING.md) cannot use phone pair, phone on, "
+                      "go-live or estop add in this release.")
+#: GET /v1/ready's ``next: manifest_invalid`` (``blocked_by: "manifest_signature"``), in the
+#: words of FIXLIST-gate-2. ``{dir}`` is the cell folder.
+MANIFEST_INVALID_SENTENCE = ("ROBOT.md does not verify. Someone changed it after it was signed. Check it, then sign "
+                             "it yourself: robot-gate sign --dir {dir}")
+
+#: A plain sentence for each refusal code a 0.9.0 gate adds (FIXLIST-gate-2, shared names).
+#: ``{dir}`` is the cell folder.
+CODE_SENTENCES = {
+    "MANIFEST_SIGNATURE_INVALID": MANIFEST_INVALID_SENTENCE,
+    "SNAPSHOT_INCOMPLETE": ("Not every servo answered, or one reports a fault, so the gate did not record the rest "
+                            "pose. Check that the arm's power is on (the servo supply, not only USB) and that every "
+                            "servo is connected."),
+    "CHECK_LOCK_UNAVAILABLE": ("The gate could not use its check lock file ({dir}/.robot-gate/check.lock), so no "
+                               "live check was run. Check that this user owns that file and can write it."),
+    "APPROVALS_UNAVAILABLE": ("The gate cannot read the approvers in ROBOT.md now, so nothing that needs an "
+                              "approval can go on. Run robot-gate go-live to see why."),
+    "GATE_ALREADY_SERVING": ("Another gate already serves this cell. Only one gate may serve a cell: stop the "
+                             "second one."),
+}
+
+
+def code_sentence(code: Any, cell: Path | str | None) -> str | None:
+    """The plain sentence for a refusal code from the gate, or None when this command has none."""
+    text = CODE_SENTENCES.get(str(code or ""))
+    if text is None:
+        return None
+    return text.format(dir=shlex.quote(str(cell)) if cell is not None else "<cell folder>")
+
+
+def manifest_invalid(ready: dict[str, Any] | None) -> bool:
+    """True when GET /v1/ready says ROBOT.md does not verify."""
+    return isinstance(ready, dict) and (ready.get("next") == "manifest_invalid"
+                                        or ready.get("blocked_by") == "manifest_signature")
+
+
+OFF_UNKNOWN_SENTENCE = ("The gate did not say whether the robot is armed or in full auto, so the phone link stays on. "
+                        "Phones keep their HOLD button.")
 
 #: Environment markers set by AI agent sessions (Claude Code, Gemini CLI, Antigravity). Not a
 #: security boundary: it keeps person-only commands out of agent sessions by accident.
@@ -271,17 +310,23 @@ def listener_problem(state: str, port: int) -> str | None:
 
 
 def gate_motion(gate_url: str) -> tuple[bool | None, bool | None]:
-    """(armed, full_auto) as the running gate reports them; None where it does not answer.
+    """(armed, full_auto) as the running gate reports them; None where it does not say.
 
     Reads GET /v1/ready when the gate has it, else GET /v1/health (mode) and
-    GET /v1/autonomy/full-auto. GET only."""
+    GET /v1/autonomy/full-auto. A field missing or of the wrong type is None, never a guess.
+    GET only."""
     ready, _err = fetch_json(f"{gate_url}/v1/ready")
+    armed: bool | None = None
     if ready is not None and isinstance(ready.get("mode"), str):
-        return ready.get("mode") == "armed", ready.get("full_auto") is True
-    health, _err = fetch_json(f"{gate_url}/v1/health")
-    armed = None if health is None else health.get("mode") == "armed"
+        armed = ready.get("mode") == "armed"
+        if isinstance(ready.get("full_auto"), bool):
+            return armed, ready["full_auto"]
+    else:
+        health, _err = fetch_json(f"{gate_url}/v1/health")
+        if health is not None and isinstance(health.get("mode"), str):
+            armed = health.get("mode") == "armed"
     fa_doc, _err = fetch_json(f"{gate_url}/v1/autonomy/full-auto")
-    full_auto = None if fa_doc is None else fa_doc.get("full_auto_on") is True
+    full_auto = fa_doc.get("full_auto_on") if fa_doc is not None and isinstance(fa_doc.get("full_auto_on"), bool) else None
     return armed, full_auto
 
 
@@ -494,9 +539,41 @@ def in_uv_cache(path: str | Path) -> bool:
     return False
 
 
+def _running_commands() -> list[Path]:
+    """The ``robot-gate`` command this process runs as: ``sys.argv[0]`` when it is that command,
+    then the one next to this Python (``python -m robot_gate.cli`` in a tool or venv). Tests
+    replace this function."""
+    out: list[Path] = []
+    argv0 = sys.argv[0] if sys.argv else ""
+    if argv0 and Path(argv0).name == "robot-gate":
+        out.append(Path(argv0).absolute())
+    if getattr(sys, "executable", ""):
+        out.append(Path(sys.executable).absolute().parent / "robot-gate")
+    return out
+
+
+def _command_version(path: Path) -> str | None:
+    """What ``<path> --version`` says (``robot-gate X``), or None. Tests replace this function."""
+    try:
+        r = subprocess.run([str(path), "--version"], capture_output=True, text=True, timeout=30,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.fullmatch(r"robot-gate (\S{1,40})", (r.stdout or "").strip())
+    return m.group(1) if m else None
+
+
 def robot_gate_executable() -> str:
-    """The absolute path of the installed ``robot-gate`` command for a unit's ExecStart
-    (``shutil.which``). Raises pl.LinkSetupError when it is missing or lives in uv's cache."""
+    """The absolute path of the ``robot-gate`` command for a unit's ExecStart: the command that
+    is running now (RS4-11), so the service runs the same installation as the person who wrote
+    it. Only when this process was not started as that command, the one on PATH, and only when
+    it says the same version. Raises pl.LinkSetupError when there is none, it lives in uv's
+    cache, or the one on PATH is another version."""
+    for cand in globals()["_running_commands"]():
+        if cand.is_file() and os.access(cand, os.X_OK):
+            if in_uv_cache(cand):
+                raise pl.LinkSetupError(UV_CACHE_SENTENCE)
+            return str(cand)
     found = shutil.which("robot-gate")
     if not found:
         raise pl.LinkSetupError(
@@ -506,6 +583,12 @@ def robot_gate_executable() -> str:
     path = Path(found).absolute()
     if in_uv_cache(path):
         raise pl.LinkSetupError(UV_CACHE_SENTENCE)
+    seen = globals()["_command_version"](path)
+    if seen != __version__:
+        raise pl.LinkSetupError(
+            f"the robot-gate on this computer's PATH ({path}) is {seen or 'of a version it did not say'} and this "
+            f"command is {__version__}, so a service started from it would not match. Run this command as the "
+            "robot-gate the service should use, by its full path")
     return str(path)
 
 
@@ -668,6 +751,10 @@ def person_problem(*, stdin: TextIO | None = None, stdout: TextIO | None = None,
     return None
 
 
+PERSON_CHECK_LIMIT = ("This check stops mistakes, not a hostile agent running as this user: only a separate gate "
+                      "user stops that (docs/GATE_HOST_HARDENING.md).")
+
+
 def person_only(command: str, *, stdin: TextIO | None = None, stdout: TextIO | None = None,
                 env: dict[str, str] | None = None) -> str | None:
     """The one check for steps only a person at the robot may take (``phone pair``,
@@ -683,10 +770,10 @@ def person_only(command: str, *, stdin: TextIO | None = None, stdout: TextIO | N
         return None
     if problem == "terminal":
         return (f"{command} is a step for a person at the robot and needs a terminal (standard input and "
-                "output), so it was not run.")
+                f"output), so it was not run. {PERSON_CHECK_LIMIT}")
     marker = problem.split(":", 1)[1]
     return (f"{command} is a step for a person at the robot and this looks like an AI agent session "
-            f"({marker} is set), so it was not run.")
+            f"({marker} is set), so it was not run. {PERSON_CHECK_LIMIT}")
 
 
 # --- Secret folders and files ---------------------------------------------------------------
@@ -698,12 +785,27 @@ class LooseSecret:
     kind: str  # "folder" or "file"
     mode: int
     forbidden: int  # the mode bits that must go
+    problem: str | None = None  # set when a chmod cannot fix it: a link, or another owner
+    fix: str | None = None  # what to do instead of a chmod
 
     @property
     def target_mode(self) -> int:
         return self.mode & ~self.forbidden
 
+    @property
+    def fixable(self) -> bool:
+        return self.problem is None
+
+    def describe(self) -> str:
+        """One plain sentence, without the fix, starting with a capital letter."""
+        if self.problem is not None:
+            return f"The secret {self.kind} {self.path} {self.problem}"
+        return f"The secret {self.kind} {self.path} is open to group or others (mode {self.mode:04o})"
+
     def chmod_line(self) -> str:
+        """The exact fix: a chmod line, or for a link or another owner what to do instead."""
+        if self.fix is not None:
+            return self.fix
         how = "go-w" if self.forbidden == 0o022 else ("700" if self.kind == "folder" else "600")
         return f"chmod {how} {shlex.quote(str(self.path))}"
 
@@ -717,15 +819,53 @@ def _gate_config(cell: Path) -> Any:
         return None
 
 
+def _owner_problem(path: Path, st: os.stat_result, kind: str) -> LooseSecret | None:
+    """A secret folder or file that belongs to another user (root excepted) can be changed by
+    that user, whatever its mode (RS4-07)."""
+    if st.st_uid in (os.getuid(), 0):
+        return None
+    where = shlex.quote(str(path))
+    fix = (f"as an administrator, make this user its owner (sudo chown {_user_name()} {where}), or remove it "
+           "if this user did not make it")
+    return LooseSecret(path, kind, stat.S_IMODE(st.st_mode), 0, problem=f"belongs to another user (uid {st.st_uid})",
+                       fix=fix)
+
+
+def _user_name() -> str:
+    try:
+        import pwd
+
+        return pwd.getpwuid(os.getuid()).pw_name
+    except (ImportError, KeyError, OSError):
+        return str(os.getuid())
+
+
 def loose_secrets(cell: Path, *, state_dir: Path | None = None) -> list[LooseSecret]:
-    """Every secret folder and file of the cell that group or others can reach: the gate's
-    (``secret_modes.loose_secret_paths``) and the phone link's own folder and key."""
-    from .secret_modes import loose_secret_paths
+    """Every secret folder and file of the cell that another user can reach or change: open to
+    group or others (``secret_modes.loose_secret_paths``), a secret folder or file that is a
+    symbolic link (its own mode then protects nothing), or one that belongs to another user.
+    The phone link's own folder and key are checked the same way. Only ``lstat`` is used: no
+    secret is read."""
+    from .device_auth import gate_secret_paths
+    from .secret_modes import linked_secret_folders, loose_secret_paths, secret_folders
 
     cell = Path(cell)
+    cfg = _gate_config(cell)
     out: list[LooseSecret] = []
     seen: set[Path] = set()
-    for lp in loose_secret_paths(cell, _gate_config(cell)):
+    for lf in linked_secret_folders(cell, cfg):
+        seen.add(lf.path)
+        where = shlex.quote(str(lf.path))
+        if lf.loop:
+            out.append(LooseSecret(lf.path, "folder", 0, 0, problem="is a symbolic link that points back to itself",
+                                   fix=f"remove the link {where} and make a real folder (mode 700)"))
+        else:
+            out.append(LooseSecret(lf.path, "folder", 0, 0,
+                                   problem=f"is a symbolic link to {_clean(lf.target, 200)}, so its mode protects "
+                                           "nothing",
+                                   fix=f"replace the link {where} with a real folder (mode 700) that holds the "
+                                       "same files"))
+    for lp in loose_secret_paths(cell, cfg):
         if lp.kind == "file":
             forbidden = 0o077
         else:
@@ -734,33 +874,72 @@ def loose_secrets(cell: Path, *, state_dir: Path | None = None) -> list[LooseSec
             seen.add(lp.path)
             out.append(LooseSecret(lp.path, lp.kind, lp.mode, forbidden))
     sdir = state_dir if state_dir is not None else pl.phone_dir(cell)
-    for path, kind in ((sdir, "folder"), (sdir / pl.KEY_NAME, "file")):
+    folders = [p for p, _f in secret_folders(cell, cfg)] + [sdir]
+    files: list[Path] = []
+    try:
+        files = [Path(p) for p in gate_secret_paths(cell, cfg) if p is not None]
+    except Exception:  # noqa: BLE001 - a report, never a crash: the folders are still checked
+        files = []
+    files.append(sdir / pl.KEY_NAME)
+    for path, kind in [*((f, "folder") for f in folders), *((f, "file") for f in files)]:
         if path in seen:
             continue
         try:
             st = path.lstat()
         except OSError:
             continue
+        if stat.S_ISLNK(st.st_mode):
+            seen.add(path)
+            out.append(LooseSecret(path, kind, 0, 0, problem="is a symbolic link, so its own mode protects nothing",
+                                   fix=f"replace the link {shlex.quote(str(path))} with the real {kind}"))
+            continue
         if kind == "folder" and not stat.S_ISDIR(st.st_mode):
             continue
         if kind == "file" and not stat.S_ISREG(st.st_mode):
             continue
-        mode = stat.S_IMODE(st.st_mode)
-        if mode & 0o077:
+        other = _owner_problem(path, st, kind)
+        if other is not None:
             seen.add(path)
-            out.append(LooseSecret(path, kind, mode, 0o077))
+            out.append(other)
+            continue
+        if path in (sdir, sdir / pl.KEY_NAME):
+            mode = stat.S_IMODE(st.st_mode)
+            if mode & 0o077:
+                seen.add(path)
+                out.append(LooseSecret(path, kind, mode, 0o077))
     return out
+
+
+def _close_one(item: LooseSecret) -> int:
+    """Take the forbidden bits away from ``item`` without following a link, and only on a
+    folder or file of this user. Returns the new mode. Raises OSError."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_DIRECTORY", 0) if item.kind == "folder" else os.O_NONBLOCK
+    fd = os.open(str(item.path), flags)
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.getuid():
+            raise PermissionError("not this user's")
+        if (item.kind == "folder") != stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError("changed while checked")
+        mode = stat.S_IMODE(st.st_mode) & ~item.forbidden
+        os.fchmod(fd, mode)
+        return mode
+    finally:
+        os.close(fd)
 
 
 def close_loose_secrets(cell: Path, command: str, out: TextIO, *, state_dir: Path | None = None,
                         stdin: TextIO | None = None, stdout: TextIO | None = None,
                         ask: Callable[[str], str] | None = None) -> bool:
-    """Refuse while a secret folder or file of the cell is open to group or others.
+    """Refuse while a secret folder or file of the cell is open to group or others, is a
+    symbolic link, or belongs to another user.
 
-    With a terminal it offers to close each one ("Close it now? [Y/n]"); closing only ever takes
-    bits away (the group and other bits, or group and other write on ``.robot-gate``). Without a
-    terminal, or when the person says no, it prints the exact chmod line. True when nothing is
-    left open."""
+    For one that is only open, with a terminal it offers to close it ("Close it now? [Y/n]");
+    closing only ever takes bits away (the group and other bits, or group and other write on
+    ``.robot-gate``), never follows a link and never touches another user's folder or file.
+    Without a terminal, or when the person says no, it prints the exact chmod line. A link or
+    another owner is never changed here: it says what to do. True when nothing is left."""
     loose = loose_secrets(cell, state_dir=state_dir)
     if not loose:
         return True
@@ -768,6 +947,11 @@ def close_loose_secrets(cell: Path, command: str, out: TextIO, *, state_dir: Pat
     ask = ask or input
     left: list[LooseSecret] = []
     for item in loose:
+        if not item.fixable:
+            out.write(f"{command}: {item.describe()[0].lower()}{item.describe()[1:]}.\n")
+            out.flush()
+            left.append(item)
+            continue
         out.write(f"{command}: the secret {item.kind} {item.path} is open to group or others "
                   f"(mode {item.mode:04o}).\n")
         out.flush()
@@ -782,16 +966,17 @@ def close_loose_secrets(cell: Path, command: str, out: TextIO, *, state_dir: Pat
                 break
             if answer in ("", "y", "yes"):
                 try:
-                    os.chmod(item.path, item.target_mode)
+                    mode = _close_one(item)
                 except OSError as exc:
                     out.write(f"Could not change it ({type(exc).__name__}).\n")
                     left.append(item)
                     continue
-                out.write(f"Closed: {item.path} is now mode {item.target_mode:04o}.\n")
+                out.write(f"Closed: {item.path} is now mode {mode:04o}.\n")
                 continue
         left.append(item)
     if left:
-        out.write("Close " + ("it" if len(left) == 1 else "them") + " first, then run this again:\n")
+        word = "Close" if all(i.fixable for i in left) else "Fix"
+        out.write(f"{word} " + ("it" if len(left) == 1 else "them") + " first, then run this again:\n")
         for item in left:
             out.write(f"  {item.chmod_line()}\n")
         out.flush()
@@ -807,11 +992,13 @@ _TOKEN_FILE_MAX = 1024
 
 
 class ClearToken:
-    """The gate's clear token for one command run, held in this one object and nowhere else.
+    """The gate's clear token for one command run, kept in memory only.
 
-    It is read by this process only (from the file the gate writes, or typed once without
-    echo), sent only in the header of a loopback console call, and never printed, logged, put in
-    argv or in the environment. Its repr never shows it, so a traceback cannot either."""
+    It is read by this process only (from the file the gate writes, or typed once with
+    --ask-token, without echo), sent only in the header of a loopback console call, and never
+    printed, logged, saved, put in argv or in the environment. Its repr never shows it, so a
+    traceback cannot either. Copies the HTTP client made may stay in freed memory until the
+    process ends; the process is undumpable and writes no core file."""
 
     __slots__ = ("_value", "source")
 
@@ -835,29 +1022,50 @@ class ClearToken:
         self._value = ""
 
 
-def read_clear_token_file(paths: list[Path] | None = None) -> tuple[str | None, str]:
-    """The gate's clear token from the file it writes, or (None, why not).
+TOKEN_RESTART_LINES = [
+    "   The gate writes its clear token file only when it starts, so a file from an earlier run does not work.",
+    "   Restarting the gate fixes it: systemctl --user restart robot-gate (then run this again).",
+    "   If you have the token another way, run this again with --ask-token to type it.",
+]
 
-    The places come from ``device_auth.clear_token_paths()``, the one list the gate writes to
-    and ``gate_secret_paths`` checks. A file counts only when it is a regular file (no link
-    followed), owned by this user, closed to group and others, at most 1024 bytes, and holds one
-    token. When several do, the newest wins (an older one is from an earlier run)."""
+
+def _token_paths() -> list[Path]:
+    """The places the gate writes its clear token (``device_auth.clear_token_paths()``). Tests
+    replace this function."""
     from .device_auth import clear_token_paths
 
-    candidates = list(paths) if paths is not None else clear_token_paths()
-    best: tuple[int, str] | None = None
-    unsafe: list[str] = []
+    return clear_token_paths()
+
+
+def clear_token_candidates(paths: list[Path] | None = None) -> tuple[list[tuple[str, str]], list[str]]:
+    """Every usable clear token file, newest first, as (token, path), and one plain sentence for
+    each file that was there but not used.
+
+    A file counts only when it is a regular file (a link is never followed), owned by this user,
+    closed to group and others, at most 1024 bytes, and holds one token."""
+    candidates = list(paths) if paths is not None else globals()["_token_paths"]()
+    found: list[tuple[int, str, str]] = []
+    skipped: list[str] = []
     uid = os.getuid()
     for path in candidates:
+        where = _clean(str(path), 200)
+        try:
+            if stat.S_ISLNK(os.lstat(str(path)).st_mode):
+                skipped.append(f"the clear token file {where} is a link, so it was not used")
+                continue
+        except OSError:
+            continue
         try:
             fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
         except OSError:
+            skipped.append(f"the clear token file {where} could not be opened, so it was not used")
             continue
         try:
             st = os.fstat(fd)
             if (not stat.S_ISREG(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o077)
                     or st.st_size > _TOKEN_FILE_MAX):
-                unsafe.append(str(path))
+                skipped.append(f"the clear token file {where} is not a private file of this user holding one "
+                               "token, so it was not used")
                 continue
             raw = os.read(fd, _TOKEN_FILE_MAX + 1)
         except OSError:
@@ -867,20 +1075,61 @@ def read_clear_token_file(paths: list[Path] | None = None) -> tuple[str | None, 
         try:
             text = raw.decode("ascii").strip()
         except UnicodeDecodeError:
-            unsafe.append(str(path))
-            continue
+            text = ""
         if not _TOKEN_TEXT.fullmatch(text):
-            unsafe.append(str(path))
+            skipped.append(f"the clear token file {where} is not a private file of this user holding one token, "
+                           "so it was not used")
             continue
-        if best is None or st.st_mtime_ns > best[0]:
-            best = (st.st_mtime_ns, text)
-    if best is not None:
-        return best[1], ""
-    if unsafe:
-        return None, (f"the clear token file {_clean(unsafe[0], 200)} is not a private file of this user "
-                      "holding one token, so it was not used")
+        found.append((st.st_mtime_ns, text, str(path)))
+    found.sort(key=lambda item: item[0], reverse=True)
+    return [(tok, path) for _m, tok, path in found], skipped
+
+
+def read_clear_token_file(paths: list[Path] | None = None) -> tuple[str | None, str]:
+    """The newest usable clear token file's token, or (None, why not). A command that can ask
+    the gate uses :func:`find_clear_token`, which tries every file."""
+    found, skipped = clear_token_candidates(paths)
+    if found:
+        return found[0][0], ""
+    if skipped:
+        return None, skipped[0]
     return None, ("the gate wrote no clear token file where robot-gate looks for one (a gate given "
                   "GRAFT_CLEAR_TOKEN or GRAFT_API_TOKEN by its service writes none)")
+
+
+def find_clear_token(prove: Callable[[str], int], paths: list[Path] | None = None) -> tuple[str | None, int | None, str]:
+    """Try every usable clear token file, newest first, with ``prove`` (GET /v1/console/tls with
+    that token: a console route with no side effect). Returns (token, 200, "") for the first the
+    gate accepts. Otherwise (None, status, why): status is the gate's answer when it was neither
+    200 nor 401 (the search stops there), else None."""
+    found, skipped = clear_token_candidates(paths)
+    tried: list[str] = []
+    for token, path in found:
+        status = prove(token)
+        if status == 200:
+            return token, 200, ""
+        if status != 401:
+            return None, status, ""
+        tried.append(_clean(path, 200))
+    if tried:
+        files = ", ".join(tried)
+        why = (f"the gate did not accept the clear token in {'its file' if len(tried) == 1 else 'any of its files'} "
+               f"({files})")
+        if skipped:
+            why += "; " + "; ".join(skipped)
+        return None, None, why
+    if skipped:
+        return None, None, "; ".join(skipped)
+    return None, None, ("the gate wrote no clear token file where robot-gate looks for one (a gate given "
+                        "GRAFT_CLEAR_TOKEN or GRAFT_API_TOKEN by its service writes none)")
+
+
+def prove_clear_token(port: int, token: str) -> int:
+    """The gate's answer to GET /v1/console/tls with ``token``, after the check that this user
+    holds the port. Raises ``ConsoleRequestFailed`` when the gate cannot be reached."""
+    pl.check_gate_listener(port, None)
+    status, _doc = pl.console_call("GET", "/v1/console/tls", None, token, port)
+    return status
 
 
 def limit_core_dumps() -> None:
@@ -982,34 +1231,152 @@ def hello_probe(info: dict[str, Any], *, timeout: float = 2.0) -> dict[str, Any]
     return doc if doc.get("schema") == pl.HELLO_SCHEMA else None
 
 
-def running_link(state_dir: Path, *, timeout: float = 2.0) -> dict[str, Any] | None:
-    """The phone link that is running now: listen.json's bind, port and address, and
-    ``tls_sha256`` hashed from the certificate it presents (SPEC-PAIRING 2.4: the QR's TLS comes
-    from the running link, not from listen.json). None when it does not answer hello."""
-    info = pl.read_listen_info(state_dir)
+def resolve_link_name(name: str) -> list[str]:
+    """The IPv4 addresses a phone on this network would reach for ``name``: the address itself
+    for an IP address, an mDNS answer for a ``.local`` name, else the system resolver. Empty when
+    nothing answers. Tests replace this function."""
+    text = str(name or "").strip().lower().rstrip(".")
+    try:
+        return [str(ipaddress.ip_address(text))]
+    except ValueError:
+        pass
+    if not text:
+        return []
+    found: list[str] = []
+    if text.endswith(".local"):
+        with contextlib.suppress(OSError, ValueError):
+            found += [a for a in pl.mdns_lookup(text) if _is_ipv4(a)]
+    if not found:
+        try:
+            infos = socket.getaddrinfo(text, None, socket.AF_INET, socket.SOCK_STREAM)
+        except (OSError, UnicodeError, ValueError):
+            infos = []
+        found += [str(i[4][0]) for i in infos if i and len(i) > 4 and i[4]]
+    return sorted(set(found))
+
+
+def _link_listener_uids(bind: str, port: int) -> list[int] | None:
+    """The uids of every listening socket a connection to ``bind``:``port`` could reach (that
+    address, or a wildcard on the port). None when this computer does not show it (/proc)."""
+    try:
+        Path("/proc/net/tcp").read_bytes()
+    except OSError:
+        return None
+    want = {bind, f"::ffff:{bind}", "0.0.0.0", "::"}
+    return [int(s["uid"]) for s in _proc_listeners(int(port)) if s["address"] in want]
+
+
+#: What `phone pair` and go-live say when the phone link does not answer as itself.
+NOT_ITSELF_SENTENCE = "The phone link is not answering as itself"
+
+
+@dataclass
+class LinkCheck:
+    """The phone link as it is now. ``state`` is "on" (it answers as this cell's link, at the
+    address it gives phones), "off" (nothing listens where listen.json says) or "not_itself"
+    (something answers there, but not as this cell's link). ``problem`` says why it is not on."""
+
+    state: str
+    link: dict[str, Any] | None = None
+    problem: str | None = None
+
+    @property
+    def on(self) -> bool:
+        return self.state == "on"
+
+
+def check_link(state_dir: Path, *, timeout: float = 2.0, resolve: bool = True,
+               expect: dict[str, Any] | None = None) -> LinkCheck:
+    """Is the phone link of this cell running, and is it what phones would reach?
+
+    "on" only when all of these hold (SPEC-PAIRING 2.4, FIXLIST-gate-2 RS3-01 and RS4-08):
+
+    * listen.json names an IP address and a port, and every listener a connection there could
+      reach belongs to this user;
+    * the certificate it presents, the pin in listen.json and the certificate file in the state
+      folder are the same certificate;
+    * it answers hello with the link's schema;
+    * with ``resolve``, the address it gives phones reaches the address it listens on (an IP
+      address equal to it, or a name that resolves to it). So "on" is said only after a hello to
+      the address phones use.
+
+    With ``expect`` (a link this command checked before), the address, port and pin must still
+    be those. GET only; nothing is changed."""
+    sdir = Path(state_dir)
+    info = pl.read_listen_info(sdir)
     if info is None:
-        return None
+        return LinkCheck("off", problem="the phone link is off")
+    bind = str(info.get("bind") or "")
+    try:
+        port = int(info.get("port"))
+        bind = str(ipaddress.ip_address(bind))
+        if not 1 <= port <= 65535:
+            raise ValueError
+    except (TypeError, ValueError):
+        return LinkCheck("not_itself", problem="its listen.json does not name an address and a port")
+    where = f"https://{_clean(bind)}:{port}"
+    uids = globals()["_link_listener_uids"](bind, port)
+    if uids is None:
+        return LinkCheck("not_itself", problem=f"this computer does not show who listens at {where} (/proc/net/tcp)")
+    if not uids:
+        return LinkCheck("off", problem=f"the phone link does not answer at {where}")
+    if any(u != os.getuid() for u in uids):
+        return LinkCheck("not_itself", problem=f"{where} is held by another user, not this one")
+    try:
+        file_pin = pl.cert_pin(sdir / pl.CERT_NAME)
+    except (OSError, ValueError):
+        return LinkCheck("not_itself", problem="the certificate file in its folder cannot be read")
+    if info.get("tls_sha256") != file_pin:
+        return LinkCheck("not_itself", problem="its listen.json names another certificate than the one in its folder")
     pin, status, doc = link_get(info, timeout=timeout)
-    if pin is None or status != 200 or not isinstance(doc, dict) or doc.get("schema") != pl.HELLO_SCHEMA:
-        return None
-    return {"address": info.get("address"), "bind": info.get("bind"), "port": info.get("port"),
-            "tls_sha256": pin, "listen_tls_sha256": info.get("tls_sha256"),
+    if pin is None:
+        return LinkCheck("not_itself", problem=f"what listens at {where} does not answer over TLS")
+    if pin != file_pin:
+        return LinkCheck("not_itself", problem=f"what answers at {where} presents another certificate than the "
+                                               "phone link's own")
+    if status != 200 or not isinstance(doc, dict) or doc.get("schema") != pl.HELLO_SCHEMA:
+        return LinkCheck("not_itself", problem=f"what answers at {where} does not answer as the phone link")
+    address = info.get("address")
+    if not (isinstance(address, str) and address.strip()):
+        return LinkCheck("not_itself", problem="its listen.json does not say which address phones are given")
+    address = address.strip().lower()
+    if expect is not None and (str(expect.get("bind")) != bind or int(expect.get("port") or 0) != port
+                               or expect.get("tls_sha256") != pin
+                               or str(expect.get("address") or "").lower() != address):
+        return LinkCheck("not_itself", problem="the phone link now answers with another address or certificate")
+    if resolve:
+        reached = globals()["resolve_link_name"](address)
+        if bind not in reached:
+            if not reached:
+                why = f"phones are given {_clean(address, 120)}, which does not resolve here"
+            else:
+                why = (f"phones are given {_clean(address, 120)}, which points to {_clean(', '.join(reached), 120)}, "
+                       f"but the link listens on {bind}")
+            return LinkCheck("not_itself", problem=why)
+    link = {"address": address, "bind": bind, "port": port, "tls_sha256": pin, "listen_tls_sha256": file_pin,
             "pairing_open": bool(doc.get("pairing_open"))}
+    return LinkCheck("on", link=link)
 
 
-def qr_address(link: dict[str, Any], *, host: str | None = None, ip: str | None = None,
-               lan_ip: str | None = None) -> str:
+def running_link(state_dir: Path, *, timeout: float = 2.0) -> dict[str, Any] | None:
+    """The phone link that is running now, when :func:`check_link` says it is on: listen.json's
+    bind, port and address, and ``tls_sha256`` hashed from the certificate it presents (the
+    same as listen.json's and the certificate file's). None otherwise."""
+    return check_link(state_dir, timeout=timeout).link
+
+
+def qr_address(link: dict[str, Any], *, host: str | None = None, ip: str | None = None) -> str:
     """The HOST the pairing QR carries (SPEC-PAIRING 2.4, 3.1): ``--ip`` forces an address,
     ``--host`` a name; else the address the link gives phones (``<hostname>.local`` when it
     answers by mDNS). A name that does not fit the link's alphabet falls back to the IPv4
-    address the link listens on (or ``lan_ip``)."""
+    address the link listens on. The caller checks that the result reaches the link."""
     if ip:
         return pl.pick_address(ip=ip)  # type: ignore[return-value]
     for cand in (host, link.get("address")):
         if isinstance(cand, str) and cand and pl.link_host_ok(cand):
             return cand.lower()
-    for cand in (link.get("bind"), lan_ip):
-        if isinstance(cand, str) and cand not in ("0.0.0.0", "127.0.0.1") and pl.link_host_ok(cand):
+    for cand in (link.get("bind"),):
+        if isinstance(cand, str) and _is_ipv4(cand) and not cand.startswith(("0.", "127.")) and pl.link_host_ok(cand):
             return cand
     raise pl.LinkSetupError("the phone link has no address that fits a pairing code; pass --ip ADDRESS")
 
@@ -1110,8 +1477,8 @@ def cmd_serve(args: Any, out: TextIO | None = None) -> int:
     except OSError:
         loose = []
     for item in loose:  # serve only warns in this release; phone on refuses
-        out.write(f"robot-gate phone serve: warning: the secret {item.kind} {item.path} is open to group or "
-                  f"others. Close it: {item.chmod_line()}\n")
+        out.write(f"robot-gate phone serve: warning: {item.describe()[0].lower()}{item.describe()[1:]}. "
+                  f"{'Close it' if item.fixable else 'Fix'}: {item.chmod_line()}\n")
     kw: dict[str, Any] = {}
     if person is not None:
         kw["person_surfaces"] = person
@@ -1125,6 +1492,39 @@ def cmd_serve(args: Any, out: TextIO | None = None) -> int:
         pose_names=tuple(getattr(args, "pose", None) or ()) or None, **kw,
     )
     return pl.run_link(cfg, out=out)
+
+
+def _is_loopback(text: str) -> bool:
+    low = str(text or "").strip().lower()
+    if low == "localhost" or low.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(low).is_loopback
+    except ValueError:
+        return False
+
+
+def advertised_bind_problem(bind_addr: str, *, host: str | None, ip: str | None) -> str | None:
+    """Why phones would not reach a link that listens on ``bind_addr`` at the address it gives
+    them, before anything is written (FIXLIST-gate-2 RS4-08); None when nothing is wrong.
+
+    A loopback listener needs a loopback ``--ip`` or ``--host`` (only for tests on this
+    computer); ``--ip`` must be the address the link listens on; ``--host`` must resolve to it."""
+    if _is_loopback(bind_addr):
+        if (ip and _is_loopback(ip)) or (host and _is_loopback(host)):
+            return None
+        return (f"the phone link would listen on {bind_addr}, which only this computer reaches, while phones would "
+                "be given another address. Pass --bind with this computer's address on the robot's network")
+    if ip and str(ipaddress.ip_address(ip)) != bind_addr:
+        return (f"--ip {ip} is not the address the phone link listens on ({bind_addr}), so phones given it would not "
+                "reach the link. Pass the same address to --bind and --ip")
+    if host and not ip:
+        reached = globals()["resolve_link_name"](host)
+        if bind_addr not in reached:
+            where = f"it resolves to {', '.join(reached)}" if reached else "it does not resolve here"
+            return (f"--host {host} does not lead to {bind_addr}, where the phone link listens ({where}), so phones "
+                    "given it would not reach the link")
+    return None
 
 
 def _wait_for_listen(pdir: Path, *, after: float, timeout_s: float) -> dict[str, Any] | None:
@@ -1184,8 +1584,12 @@ def cmd_on(args: Any, out: TextIO | None = None, *, wait_s: float = 10.0, stdin:
     lan_problem = pl.find_lan_address()[1] if bind == "lan" and lan_ip is None else None
     try:
         bind_addr = pl.resolve_bind_address(bind, lan_ip, lan_problem)
+        advertised_problem = advertised_bind_problem(bind_addr, host=host, ip=ip)
     except pl.LinkSetupError as exc:
         return _setup_fail(str(exc), as_json, out)
+    if advertised_problem:
+        return _setup_fail(advertised_problem, as_json, out,
+                           next_step="robot-gate phone on --bind ADDRESS (this computer's address on the robot's network)")
     new_cert = bool(getattr(args, "new_certificate", False))
     had_cert = (pdir / pl.CERT_NAME).exists()
     prev_pin = (pl.read_listen_info(pdir) or {}).get("tls_sha256")
@@ -1265,10 +1669,12 @@ def cmd_on(args: Any, out: TextIO | None = None, *, wait_s: float = 10.0, stdin:
                            next_step=f"journalctl --user -u {UNIT_NAME} -n 50", code=1)
     # "On" only when a hello through the running link works and the gate is what listens on
     # 127.0.0.1. The pin shown is the one the running link presents.
-    live = running_link(pdir)
+    chk = check_link(pdir)
+    live = chk.link
     problem = None
     if live is None:
-        problem = f"the phone link does not answer at https://{_clean(info.get('bind'))}:{_clean(info.get('port'), 8)}"
+        problem = (chk.problem if chk.state == "not_itself" else
+                   f"the phone link does not answer at https://{_clean(info.get('bind'))}:{_clean(info.get('port'), 8)}")
     else:
         problem = listener_problem(pl.gate_listener_state(gate.port, os.getuid()), gate.port)
     if problem is not None:
@@ -1315,12 +1721,20 @@ def cmd_off(args: Any, out: TextIO | None = None) -> int:
         gate = _probe(args)
     except pl.LinkSetupError as exc:
         return _setup_fail(str(exc), as_json, out)
-    if gate.health is not None:
-        armed, full_auto = gate_motion(gate.url)
+    # Go ahead only when no gate listens on the port, or when the gate says it is disarmed and
+    # not in full auto. A gate that does not say keeps the link on: phones keep their HOLD (RS4-04).
+    if gate.listener != "none":
+        armed, full_auto = gate_motion(gate.url) if gate.health is not None else (None, None)
         if armed or full_auto:
             payload = {"ok": False, "error": ARMED_SENTENCE, "armed": armed, "full_auto": full_auto,
                        "next": "robot-gate phone off (once the robot is disarmed)"}
             _emit(payload, [ARMED_SENTENCE, "Next: robot-gate phone off (once the robot is disarmed)"], as_json, out)
+            return 1
+        if armed is None or full_auto is None:
+            payload = {"ok": False, "error": OFF_UNKNOWN_SENTENCE, "armed": armed, "full_auto": full_auto,
+                       "next": "robot-gate phone status, then robot-gate phone off again"}
+            _emit(payload, [OFF_UNKNOWN_SENTENCE, "Next: robot-gate phone status, then robot-gate phone off again"],
+                  as_json, out)
             return 1
     if not user_manager_running():
         return _setup_fail("this computer has no systemd user manager. If you started the link with "
@@ -1392,8 +1806,9 @@ def link_state(cell: Path, state_dir: Path | None = None, *, gate_port: int | No
     info = pl.read_listen_info(pdir)
     manager = user_manager_running()
     active = unit_active() if manager else None
-    hello = hello_probe(info) if info else None
-    pin = (info or {}).get("tls_sha256")
+    chk = check_link(pdir)
+    hello = chk.link
+    pin = (hello or {}).get("tls_sha256")
     if pin is None and (pdir / pl.CERT_NAME).exists():
         try:
             pin = pl.cert_pin(pdir / pl.CERT_NAME)
@@ -1402,9 +1817,10 @@ def link_state(cell: Path, state_dir: Path | None = None, *, gate_port: int | No
     if hello is None:
         if info is None and not active:
             problem = "the phone link is off"
+        elif chk.state == "not_itself":
+            problem = f"{NOT_ITSELF_SENTENCE[0].lower()}{NOT_ITSELF_SENTENCE[1:]}: {chk.problem}"
         else:
-            where = f" at https://{_clean((info or {}).get('bind'))}:{_clean((info or {}).get('port'), 8)}" if info else ""
-            problem = f"the phone link does not answer{where}"
+            problem = chk.problem or "the phone link does not answer"
     elif gate_port is not None:
         problem = listener_problem(pl.gate_listener_state(gate_port, os.getuid()), gate_port)
     else:
@@ -1416,8 +1832,8 @@ def link_state(cell: Path, state_dir: Path | None = None, *, gate_port: int | No
         "problem": problem,
         "service": UNIT_NAME if manager else None,
         "service_active": active,
-        "address": (info or {}).get("address") if hello else None,
-        "port": (info or {}).get("port") if hello else None,
+        "address": hello.get("address") if hello else None,
+        "port": hello.get("port") if hello else None,
         "tls_sha256": pin,
         "pairing_open": bool(hello.get("pairing_open")) if hello else None,
     }
@@ -1524,15 +1940,30 @@ def cmd_list(args: Any, out: TextIO | None = None) -> int:
     return 0
 
 
+REMOVE_QUESTION_END = "This phone will only be able to send HOLD. Remove it anyway? [y/N] "
+
+
+def _ask_line(question: str, stdin: TextIO | None, out: TextIO) -> str:
+    out.write(question)
+    out.flush()
+    line = (stdin if stdin is not None else sys.stdin).readline()
+    if not line:
+        raise EOFError
+    return line
+
+
 def cmd_remove(args: Any, out: TextIO | None = None, *, stdin: TextIO | None = None,
                stdout: TextIO | None = None, env: dict[str, str] | None = None,
-               read_token: Callable[[], str] | None = None) -> int:
+               read_token: Callable[[], str] | None = None, ask: Callable[[str], str] | None = None) -> int:
     """Revoke one phone's access (a person at the robot only).
 
-    The clear token is found the way ``phone pair`` finds it (the file the gate writes, through
-    ``device_auth.clear_token_paths()``), so nothing is typed in the normal case. When there is
-    no usable file, when the gate does not accept it, or with ``--ask-token``, it is asked once
-    without echo (``read_token`` replaces that prompt in tests)."""
+    A device the gate already lists as removed is not removed again: the command says so. An
+    approver's phone (or a device the gate does not describe) while the robot is armed or in
+    full auto, or while the gate does not say, is removed only after a yes: that phone can then
+    only send HOLD. The clear token is found the way ``phone pair`` finds it (every file the gate
+    may have written, newest first), so nothing is typed in the normal case; it is asked once
+    without echo only with ``--ask-token`` (``read_token`` replaces that prompt in tests,
+    ``ask`` the yes/no question)."""
     out = out or sys.stdout
     refusal = person_only("robot-gate phone remove", stdin=stdin,
                           stdout=stdout if stdout is not None else out, env=env)
@@ -1540,31 +1971,56 @@ def cmd_remove(args: Any, out: TextIO | None = None, *, stdin: TextIO | None = N
         out.write(refusal + "\n")
         return 2
     globals()["limit_core_dumps"]()
-    ask = read_token or _ask_clear_token
+    read_typed = read_token or _ask_clear_token
     token = ClearToken("", "none")
     try:
-        _url, port = resolve_gate_port(getattr(args, "gate_port", None))
-        if not pl._DEVICE_ID.fullmatch(str(args.device_id or "")):
+        url, port = resolve_gate_port(getattr(args, "gate_port", None))
+        device_id = str(args.device_id or "")
+        if not pl._DEVICE_ID.fullmatch(device_id):
             raise pl.ConsoleRequestFailed("that is not a device id (see robot-gate phone status)")
-        why = "--ask-token was given"
-        if not getattr(args, "ask_token", False):
-            value, why = read_clear_token_file()
-            if value:
-                token.replace(value, "file")
-                value = ""
+        pl.check_gate_listener(port, None)
+        devs, _err = fetch_json(f"{url}/v1/pair/devices")
+        listed = [d for d in ((devs or {}).get("devices") or []) if _device_doc(d) and d["device_id"] == device_id]
+        rec = listed[0] if listed else None
+        if rec is not None and rec.get("revoked"):
+            out.write(f"{device_id} was already removed. It cannot reach the gate. Nothing was changed.\n")
+            out.write("Next: robot-gate phone status\n")
+            return 0
+        approver = rec is None or (bool(rec.get("principal_id")) and rec.get("provisional") is not True)
+        if approver:
+            armed, full_auto = gate_motion(url)
+            why = None
+            if armed:
+                why = "The robot is armed."
+            elif full_auto:
+                why = "Full auto is on."
+            elif armed is None or full_auto is None:
+                why = "The gate did not say whether the robot is armed or in full auto."
+            if why:
                 try:
-                    doc = revoke_device(port, str(args.device_id), clear_token=token.get())
-                except pl.ConsoleRequestFailed as exc:
-                    if "did not accept the clear token" not in str(exc):
-                        raise
-                    why = "the gate did not accept the clear token in its file (it may be from an earlier run)"
-                    token.clear()
-                else:
-                    return _removed(out, doc, str(args.device_id))
-        out.write(f"robot-gate phone remove: could not use the gate's clear token file: {why}.\n")
+                    answer = (ask or (lambda q: _ask_line(q, stdin, out)))(f"{why} {REMOVE_QUESTION_END}")
+                except (EOFError, KeyboardInterrupt):
+                    out.write("\nrobot-gate phone remove: stopped at the question.\nNothing was removed.\n")
+                    return 1
+                if answer.strip().lower() not in ("y", "yes"):
+                    out.write("Nothing was removed.\n")
+                    return 1
+        if not getattr(args, "ask_token", False):
+            value, status, why = find_clear_token(lambda tok: prove_clear_token(port, tok))
+            if not value:
+                if status is not None:
+                    raise pl.ConsoleRequestFailed(f"the gate did not answer the token check (HTTP {status})")
+                out.write(f"robot-gate phone remove: could not use the gate's clear token file: {why}.\n")
+                out.write("\n".join(ln.strip() for ln in TOKEN_RESTART_LINES) + "\nNothing was removed.\n")
+                return 2
+            token.replace(value, "file")
+            value = ""
+            doc = revoke_device(port, str(args.device_id), clear_token=token.get())
+            return _removed(out, doc, str(args.device_id))
+        out.write("robot-gate phone remove: asking for the clear token, because --ask-token was given.\n")
         out.flush()
         try:
-            typed = ask()
+            typed = read_typed()
         except (EOFError, KeyboardInterrupt):
             out.write("\nrobot-gate phone remove: stopped at the prompt.\nNothing was removed.\n")
             return 1
@@ -1599,6 +2055,8 @@ OK, BAD, NOTE = "[ok]", "[!!]", "[--]"
 SCAN_LINE = ("Scan with the iPhone Camera, or in HearAura: Robot, Go live, Scan the robot's code. "
              "Needs HearAura 1.8.1.")
 CODE_PROMPT = "Type the 6 digits your phone shows: "
+TEXT_SCROLLBACK_LINE = ("--text prints the pairing link under the QR. The link stays in your terminal's scrollback if "
+                        "it ignores the alternate screen. It stops working when this run ends.")
 ALREADY_PINNED_LINE = ("This phone is already an approver. Type the 6 digits anyway, so the robot knows it is "
                        "your phone.")
 NO_MATCH_LINE = ("The code did not match. Nothing was enrolled. If you did not mistype, another device used "
@@ -1606,6 +2064,13 @@ NO_MATCH_LINE = ("The code did not match. Nothing was enrolled. If you did not m
 RESTARTED_LINE = "The robot restarted during pairing. Nothing was enrolled. Run robot-gate phone pair again."
 ANOTHER_OPEN_LINE = "Another pairing is open at this robot."
 ALREADY_PAIRED_QUESTION = "A phone is already paired. Pair this phone again, or another phone? [y/N] "
+LINK_STOPPED_LINE = "The phone link stopped. Phones cannot reach this robot, including their HOLD button."
+FULL_AUTO_SENTENCE = "Full auto is on. End it on the phone or press HOLD first."
+MOTION_UNKNOWN_SENTENCE = "The gate did not say whether the robot is armed or in full auto, so this command does not pair now."
+#: Said before the QR when the cell is above L0, and asked before a new key is enrolled (RS3-02).
+DROPS_TO_L0_LINE = ("Enrolling a new phone re-signs ROBOT.md, which drops the cell to L0 and disarms it. The live "
+                    "check and the E-stop statement must then be done again (robot-gate go-live).")
+ENROLL_QUESTION = "Enroll this phone and drop the cell to L0? [y/N] "
 #: Fresh codes offered after the first one runs out ("a few times").
 FRESH_CODES = 3
 #: How often the gate's device and enrollment lists are read while the QR is up.
@@ -1616,6 +2081,10 @@ NO_ENROLLMENT_GRACE_S = 2.0
 USED_GRACE_S = 3.0
 #: The gate not answering for this long while the QR is up ends the run.
 GATE_DOWN_S = 10.0
+#: How often the link is checked again while the QR is up (RS3-06).
+LINK_CHECK_S = 1.0
+UPDATE_HEARAURA_LINE = ("A device used the pairing QR, but the robot did not let it in. Pairing needs HearAura 1.8.1 "
+                        "or later, which shows a match code. Update HearAura on the phone.")
 ERASE_PREVIOUS_LINE = "\x1b[1A\x1b[2K\r"
 
 
@@ -1755,19 +2224,29 @@ class PairTerminal:
                 termios.tcsetattr(fd, termios.TCSANOW, old)
 
 
+def _above_l0(tier: Any) -> bool:
+    """True for a trust tier above L0 (L1_..., L2_...); an unknown tier counts as above."""
+    return not (isinstance(tier, str) and tier.startswith("L0"))
+
+
 def _main_thread() -> bool:
     return threading.current_thread() is threading.main_thread()
 
 
+def _signals(*names: str) -> list[Any]:
+    return [getattr(signal, n) for n in names if hasattr(signal, n)]
+
+
 @contextlib.contextmanager
 def _signals_ignored():
-    """Ctrl-C, SIGHUP and SIGTERM are ignored inside, so a second press cannot cut a revoke or
-    the enrollment call short. Each call inside has its own time limit."""
+    """Ctrl-C, Ctrl-\\, Ctrl-Z, SIGHUP, SIGTERM and SIGTTOU are ignored inside, so a second press
+    cannot cut a revoke or the enrollment call short, and putting the terminal back never stops
+    the process. Each call inside has its own time limit."""
     if not _main_thread():
         yield
         return
     old = {}
-    for s in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+    for s in _signals("SIGINT", "SIGHUP", "SIGTERM", "SIGQUIT", "SIGTSTP", "SIGTTOU"):
         with contextlib.suppress(OSError, ValueError):
             old[s] = signal.signal(s, signal.SIG_IGN)
     try:
@@ -1825,14 +2304,24 @@ class _PairRun:
         self.devices_seen: set[str] = set()
         self.enrolled = False
         self.enrolled_device: str | None = None
+        self.enrolled_pid: str | None = None
         self.screen = False
         self.resized = False
         self.said_end = False
+        self.link: dict[str, Any] | None = None
+        self.asked_drop = False
 
     # -- output --
 
     def mark(self, sign: str, text: str) -> None:
         self.term.line(f"{sign} {text}")
+
+    def refuse(self, why: str, tail: str) -> PairFailed:
+        """A refusal with what was not done. A sentence that ends in a command (no full stop)
+        keeps its own line, so the command can be copied as it is."""
+        if why.endswith("."):
+            return self.fail(f"{why} {tail}", 1)
+        return self.fail(why, 1, extra=[f"   {tail}"])
 
     def fail(self, text: str, code: int = 1, *, sign: str = BAD, extra: list[str] | None = None) -> PairFailed:
         self.leave_screen()
@@ -1858,8 +2347,9 @@ class _PairRun:
     def console(self, method: str, path: str, obj: dict[str, Any] | None, *,
                 timeout: float = 8.0) -> tuple[int, dict[str, Any]]:
         """A console call on the loopback gate with the clear token, after the check that this
-        user holds the port. On 401 the token is read again once (a restarted gate writes a new
-        one); with --ask-token it is asked again once."""
+        user holds the port. On 401 with a token from a file, the files are tried again once (a
+        restarted gate writes a new one). A typed token (--ask-token) is not asked again: the 401
+        is returned."""
         assert self.token is not None
         pl.check_gate_listener(self.port, None)
         body = None if obj is None else json.dumps(obj, separators=(",", ":")).encode("utf-8")
@@ -1867,7 +2357,7 @@ class _PairRun:
         if status != 401:
             return status, doc
         if self.token.source == "file" and not getattr(self.args, "ask_token", False):
-            value, _why = read_clear_token_file()
+            value, _status, _why = find_clear_token(lambda tok: prove_clear_token(self.port, tok))
             if not value or value == self.token.get():
                 return status, doc
             self.token.replace(value, "file")
@@ -1890,45 +2380,63 @@ class _PairRun:
         doc, _err = fetch_json(f"{pl.gate_url(self.port)}{path}")
         return doc
 
+    def motion_state(self) -> tuple[str | None, str | None]:
+        """(why pairing must not go on now, the cell's tier), from GET /v1/ready. Unknown counts
+        as a reason: this command never guesses that the robot is still."""
+        ready = self.get_json("/v1/ready")
+        if ready is None or not isinstance(ready.get("mode"), str) or not isinstance(ready.get("full_auto"), bool):
+            return MOTION_UNKNOWN_SENTENCE, None
+        tier = ready.get("tier") if isinstance(ready.get("tier"), str) else None
+        if manifest_invalid(ready):
+            return MANIFEST_INVALID_SENTENCE.format(dir=shlex.quote(str(self.cell or "."))), tier
+        if ready.get("mode") == "armed":
+            return ARMED_SENTENCE, tier
+        if ready.get("full_auto") is True:
+            return FULL_AUTO_SENTENCE, tier
+        return None, tier
+
+    def ask_drop(self, tier: str | None) -> None:
+        """Above L0, enrolling a new key drops the cell to L0: ask first."""
+        self.asked_drop = True
+        self.term.line(f"The cell is at {_clean(tier, 24)}. {DROPS_TO_L0_LINE}")
+        answer = self.term.ask(ENROLL_QUESTION).strip().lower()
+        if answer not in ("y", "yes"):
+            raise self.fail(f"Nothing was enrolled. The cell stays at {_clean(tier, 24)}.", 1)
+
     # -- the token (step 3) --
 
     def get_token(self) -> None:
-        why = "--ask-token was given"
+        """Every clear token file is tried, newest first, against the gate (RS3-05). A token is
+        asked for only with --ask-token: nobody has another copy of the gate's token, so asking
+        without it would only invite a guess."""
         if not getattr(self.args, "ask_token", False):
-            value, why = read_clear_token_file()
+            value, status, why = find_clear_token(self.prove_token)
             if value:
                 self.token = ClearToken(value, "file")
                 value = ""
-                status = self.prove_token()
-                if status == 200:
-                    self.mark(OK, "Read the gate's clear token from its file (not shown, not saved).")
-                    return
-                if status != 401:
-                    raise self.fail(f"The gate did not answer the token check (HTTP {status}). Nothing was started.", 1)
-                why = "the gate did not accept the clear token in its file (it may be from an earlier run of the gate)"
-                self.token.clear()
-            self.mark(NOTE, f"Could not use the gate's clear token file: {why}.")
-        else:
-            self.mark(NOTE, "Asking for the clear token, because --ask-token was given.")
+                self.mark(OK, "Read the gate's clear token from its file (not shown, not saved).")
+                return
+            if status is not None:
+                raise self.fail(f"The gate did not answer the token check (HTTP {status}). Nothing was started.", 1)
+            raise self.fail(f"Could not use the gate's clear token file: {why}. Nothing was started.", 2,
+                            extra=TOKEN_RESTART_LINES)
+        self.mark(NOTE, "Asking for the clear token, because --ask-token was given.")
         typed = self.term.read_secret("Type the gate's clear token once (not shown): ").strip()
         if not _TOKEN_TEXT.fullmatch(typed or ""):
             raise self.fail("No usable clear token was typed. Nothing was started.", 2)
         self.token = ClearToken(typed, "typed")
         typed = ""
-        status = self.prove_token()
+        status = self.prove_token(self.token.get())
         if status != 200:
             raise self.fail("The gate did not accept that clear token. Nothing was started.", 2)
         self.mark(OK, "The gate accepted the clear token (not shown, not saved).")
 
-    def prove_token(self) -> int:
-        """GET /v1/console/tls with the token: a console route with no side effect."""
-        assert self.token is not None
+    def prove_token(self, token: str) -> int:
+        """GET /v1/console/tls with ``token``: a console route with no side effect."""
         try:
-            pl.check_gate_listener(self.port, None)
-            status, _doc = pl.console_call("GET", "/v1/console/tls", None, self.token.get(), self.port)
+            return prove_clear_token(self.port, token)
         except pl.ConsoleRequestFailed as exc:
             raise self.fail(f"The token check did not reach the gate: {_clean(exc, 200)}. Nothing was started.", 1) from None
-        return status
 
     # -- the steps --
 
@@ -1936,16 +2444,21 @@ class _PairRun:
         t, args = self.term, self.args
         try:
             pl.check_host_arg(getattr(args, "host", None))
-            pl.check_ip_arg(getattr(args, "ip", None))
+            ip = pl.check_ip_arg(getattr(args, "ip", None))
+            if ip is not None and (not _is_ipv4(ip) or _is_loopback(ip) or ip.startswith("0.")):
+                raise pl.LinkSetupError(
+                    f"--ip takes this computer's IPv4 address on the robot's network, such as 192.168.1.20, "
+                    f"not {ip}. The pairing QR carries no IPv6 address, and a loopback address points a phone "
+                    "at itself. Nothing was started")
             _url, self.port = resolve_gate_port(getattr(args, "gate_port", None))
             gate = probe_gate(self.port)
         except pl.LinkSetupError as exc:
-            raise self.fail(str(exc), 2) from None
+            raise self.fail(f"{str(exc).rstrip('.')}.", 2) from None
         arg_dir = getattr(args, "dir", None)
         shown_dir = shlex.quote(str(Path(arg_dir).expanduser().resolve() if arg_dir else Path(".").resolve()))
         if gate.listener == "other":
             raise self.fail(f"127.0.0.1:{self.port} is held by another user, so the clear token is not sent there. "
-                            "Nothing was started.", 2)
+                            "Nothing was started.", 2, extra=[SEPARATE_USER_LINE])
         if gate.health is None:
             raise self.fail("The gate is not running. Start it: robot-gate install-systemd --user-unit "
                             f"--dir {shown_dir} --now", 2)
@@ -1975,16 +2488,25 @@ class _PairRun:
         name = _clean(pending.get("cell_id"), 64)
         if name:
             self.robot = name
+        # Pairing never disarms a robot by surprise (RS3-02).
+        why, tier = self.motion_state()
+        if why:
+            raise self.refuse(why, "Nothing was started.")
+        if _above_l0(tier):
+            self.mark(NOTE, f"The cell is at {_clean(tier, 24)}. {DROPS_TO_L0_LINE}")
         if not close_loose_secrets(cell, PAIR_COMMAND, t, state_dir=self.pdir, stdin=t.inp, stdout=t.out,  # type: ignore[arg-type]
                                    ask=t.ask):
             self.said_end = True
             raise PairFailed(2)
         self.mark(OK, "The cell's secret folders and files are closed to other users.")
         link = self.ensure_link()
+        self.link = link
         self.mark(OK, f"The phone link is on: https://{link['address']}:{link['port']}.")
         host = self.qr_host(link)
         port = int(link["port"])
         self.mark(OK, f"The pairing QR gives phones the address {host}:{port}.")
+        if getattr(args, "text", False):
+            self.mark(NOTE, TEXT_SCROLLBACK_LINE)
 
         # A phone already paired: ask before anything changes.
         devices = (self.get_json("/v1/pair/devices") or {}).get("devices") or []
@@ -2005,6 +2527,12 @@ class _PairRun:
         n = pair_qr.modules(pair_qr.make_qr(_sample_link(host, port)))
         for round_no in range(FRESH_CODES + 1):
             self.wait_for_room(n)
+            if round_no:
+                # Before each fresh code: the same link, still answering as itself.
+                chk = check_link(self.pdir, expect=self.link, resolve=False)
+                if not chk.on:
+                    raise self.not_itself(chk.problem, during=True) if chk.state == "not_itself" \
+                        else self.link_stopped(chk.problem)
             pid, plink, expires_at_ms = self.begin(host, port, link["tls_sha256"])
             outcome = self.show_and_wait(pid, plink, expires_at_ms)
             plink = ""
@@ -2021,12 +2549,31 @@ class _PairRun:
             if kind == "gate_down":
                 raise self.fail("The gate stopped answering during pairing. Nothing was enrolled.", 1,
                                 extra=["   Check the gate (robot-gate phone status), then run robot-gate phone pair again."])
+            if kind == "link_stopped":
+                raise self.link_stopped(outcome[1])
+            if kind == "not_itself":
+                raise self.not_itself(outcome[1], during=True)
             if kind == "no_enrollment":
                 raise self.fail("A device used the pairing QR without an approver key. HearAura always sends one, so "
                                 "it was not your phone. Nothing was enrolled.")
-            if kind == "used":
-                self.mark(BAD, "A device used the pairing QR, but the robot did not let it in. Pairing needs "
-                               "HearAura 1.8.1 or later, which shows a match code. Update HearAura on the phone.")
+            if kind == "unknown_device":
+                raise self.fail("A device used the pairing QR, but the gate did not answer clearly in time, so this "
+                                "command cannot tell whether it was your phone. Nothing was enrolled.", 1,
+                                extra=["   Check the gate (robot-gate phone status), then run robot-gate phone pair "
+                                       "again."])
+            if kind == "window_gone":
+                self.mark(BAD, "The phone link was turned off or restarted during pairing, so this pairing QR no "
+                               "longer works. Nothing was enrolled.")
+            elif kind == "used":
+                status, code = outcome[1], outcome[2]
+                if code == "MATCH_CODE_CLIENT_REQUIRED":
+                    self.mark(BAD, UPDATE_HEARAURA_LINE)
+                elif status is None or status == 200:
+                    self.mark(BAD, "A device used the pairing QR, but the gate does not list it. Nothing was enrolled.")
+                else:
+                    why = _clean(code, 40) or f"HTTP {status}"
+                    self.mark(BAD, f"A device used the pairing QR, but the robot refused its request ({why}). "
+                                   "Nothing was enrolled.")
                 self.mark(NOTE, "If your phone did not scan this code, another device used it.")
             else:
                 self.mark(NOTE, "The pairing QR ran out and no phone paired with it. It no longer works.")
@@ -2045,11 +2592,27 @@ class _PairRun:
         # Step 6 and 7: the match code, then enroll.
         return self.confirm_and_enroll(dev, enrollment)
 
+    def not_itself(self, problem: str | None, *, during: bool = False) -> PairFailed:
+        """The phone link does not answer as itself: no QR is shown (or the one shown is gone)."""
+        tail = "Nothing was enrolled." if during else "No pairing QR was shown. Nothing was started."
+        return self.fail(f"{NOT_ITSELF_SENTENCE}: {_clean(problem, 240) or 'it did not pass the checks'}. {tail}", 1,
+                         extra=["   Check it with robot-gate phone status. robot-gate phone on --new-certificate "
+                                "starts it again with a fresh certificate."])
+
+    def link_stopped(self, problem: str | None) -> PairFailed:
+        """The phone link stopped while this run used it (RS3-06): say so, and what it means for HOLD."""
+        why = f" ({_clean(problem, 200)})" if problem else ""
+        first, rest = LINK_STOPPED_LINE.split(". ", 1)
+        return self.fail(f"{first}{why}. {rest} Nothing was enrolled.", 1,
+                         extra=["   Run robot-gate phone status, then robot-gate phone pair again."])
+
     def ensure_link(self) -> dict[str, Any]:
         assert self.pdir is not None
-        link = running_link(self.pdir)
-        if link is not None:
-            return link
+        chk = check_link(self.pdir)
+        if chk.state == "not_itself":
+            raise self.not_itself(chk.problem)
+        if chk.link is not None:
+            return chk.link
         self.mark(NOTE, "The phone link is off. Turning it on now.")
         buf = _Lines()
         on_args = SimpleArgs(self.args, json=False, new_certificate=False)
@@ -2060,36 +2623,41 @@ class _PairRun:
         if rc != 0:
             raise self.fail("The phone link did not start, so no phone can reach this robot. Nothing was started.",
                             2 if rc == 2 else 1)
-        link = running_link(self.pdir)
-        if link is None:
+        chk = check_link(self.pdir)
+        if chk.state == "not_itself":
+            raise self.not_itself(chk.problem)
+        if chk.link is None:
             raise self.fail("The phone link does not answer on its address. Nothing was started.", 1,
                             extra=[f"   See: journalctl --user -u {UNIT_NAME} -n 50"])
-        return link
+        return chk.link
 
     def qr_host(self, link: dict[str, Any]) -> str:
+        """The address the QR gives phones. It must lead to the address the link listens on,
+        which the link check already proved for the link's own address."""
         args = self.args
         try:
             host = qr_address(link, host=getattr(args, "host", None), ip=getattr(args, "ip", None))
-        except pl.LinkSetupError:
-            try:
-                host = qr_address(link, host=getattr(args, "host", None), ip=getattr(args, "ip", None),
-                                  lan_ip=pl.detect_lan_address())
-            except pl.LinkSetupError as exc:
-                raise self.fail(f"{exc}.", 2) from None
+        except pl.LinkSetupError as exc:
+            raise self.fail(f"{exc}.", 2) from None
         low = host.lower()
         port = int(link["port"])
+        bind = str(link.get("bind") or "")
         if len(_sample_link(low, port)) > pairing.PAIRING_LINK_MAX_LEN and not _is_ipv4(low):
-            ipv4 = next((c for c in (link.get("bind"), pl.detect_lan_address())
-                         if isinstance(c, str) and _is_ipv4(c) and not c.startswith(("127.", "0."))), None)
-            if ipv4 is None:
+            if not (_is_ipv4(bind) and not bind.startswith(("127.", "0."))):
                 raise self.fail(f"The name {host} makes the pairing link longer than {pairing.PAIRING_LINK_MAX_LEN} "
-                                "characters, and this computer has no IPv4 address on the robot's network. "
-                                "Pass --ip ADDRESS.", 2)
-            self.mark(NOTE, f"The name {host} makes the pairing link too long, so the QR gives the address {ipv4}.")
-            low = ipv4
-        if low == "localhost" or low.endswith(".localhost") or low.startswith("127.") or low.startswith("0."):
+                                "characters, and the phone link does not listen on an IPv4 address of the robot's "
+                                "network. Pass --ip ADDRESS.", 2)
+            self.mark(NOTE, f"The name {host} makes the pairing link too long, so the QR gives the address {bind}.")
+            low = bind
+        if _is_loopback(low) or low.startswith("0."):
             raise self.fail(f"The phone link gives phones the address {host}, which points a phone at itself. "
                             "Pass --ip ADDRESS or --host NAME with this computer's address on the robot's network.", 2)
+        if low != str(link.get("address") or "").lower():
+            reached = globals()["resolve_link_name"](low)
+            if bind not in reached:
+                where = f"it leads to {', '.join(reached)}" if reached else "it does not resolve here"
+                raise self.fail(f"The address {host} does not lead to the phone link, which listens on {bind} "
+                                f"({where}). No pairing QR was shown. Nothing was started.", 2)
         return low
 
     def wait_for_room(self, n: int) -> None:
@@ -2126,6 +2694,9 @@ class _PairRun:
         if status == 401:
             raise self.fail("The gate did not accept the clear token any more. Nothing was started.", 2)
         if status != 200:
+            plain_words = code_sentence(doc.get("code"), self.cell)
+            if plain_words:
+                raise self.refuse(plain_words, "Nothing was started.")
             raise self.fail(f"The gate did not start a pairing (HTTP {status} {_clean(doc.get('code'), 40)}).")
         pid = doc.get("pairing_id")
         plink = doc.get("link")
@@ -2155,6 +2726,16 @@ class _PairRun:
         pl.write_pairing_window(self.pdir, pairing_id=pid, expires_at_ms=expires,
                                 code_sha256=pg.one_time_code_sha256(code))
         code = ""
+        # The QR is drawn only once this cell's own link says, through its own certificate, that
+        # it holds the window (RS3-01).
+        chk = check_link(self.pdir, expect=self.link, resolve=False)
+        if not chk.on or chk.link is None or chk.link.get("pairing_open") is not True:
+            pl.close_pairing_window(self.pdir, pairing_id=pid)
+            if not chk.on:
+                raise self.not_itself(chk.problem) if chk.state == "not_itself" else self.link_stopped(chk.problem)
+            raise self.fail("The phone link did not open the pairing window, so a phone could not pair through it. "
+                            "No pairing QR was shown. Nothing was enrolled.", 1,
+                            extra=["   Check it with robot-gate phone status, then run robot-gate phone pair again."])
         return pid, plink, expires
 
     def show_and_wait(self, pid: str, plink: str, expires_at_ms: int) -> tuple[Any, ...]:
@@ -2222,9 +2803,22 @@ class _PairRun:
         t.write(self._countdown(left, cols))
 
     def poll(self, pid: str, expires_at_ms: int, state: dict[str, Any], *, final: bool = False) -> tuple[Any, ...] | None:
-        """One look at the gate's device and enrollment lists and at the link's window."""
+        """One look at the gate's device and enrollment lists, at the link, and at the link's
+        window. A read that fails is "unknown" and never counts as evidence (RS3-03)."""
         assert self.pdir is not None
         now = time.monotonic()
+        # The link, once a second: is it still this cell's own link, the same one as at the start?
+        if now >= state.get("link_next", 0.0) or final:
+            state["link_next"] = now + LINK_CHECK_S
+            chk = check_link(self.pdir, expect=self.link, resolve=False)
+            if chk.on:
+                state["link_bad"] = 0
+            else:
+                state["link_bad"] = state.get("link_bad", 0) + 1
+                if chk.state == "not_itself" and chk.problem and "another address or certificate" in chk.problem:
+                    return ("not_itself", chk.problem)
+                if state["link_bad"] >= 2 or final:
+                    return ("link_stopped", chk.problem) if chk.state == "off" else ("not_itself", chk.problem)
         devs = self.get_json("/v1/pair/devices")
         if devs is None:
             if state["down_since"] is None:
@@ -2239,28 +2833,47 @@ class _PairRun:
         live = [d for d in mine if not d.get("revoked")]
         if live:
             dev = live[0]
-            enrs = (self.get_json("/v1/pair/enrollments") or {}).get("enrollments") or []
+            enr_doc = self.get_json("/v1/pair/enrollments")
+            if enr_doc is None:
+                return ("unknown_device",) if final and state.get("no_enr_reads", 0) < 2 else None
+            enrs = enr_doc.get("enrollments") or []
             entry = next((e for e in enrs if isinstance(e, dict) and e.get("pairing_id") == pid
                           and e.get("device_id") == dev["device_id"]), None)
             if entry is not None and entry.get("match_code_supported") is not False:
                 return ("phone", dev, entry)
+            # A good read that lists the device without its enrollment.
+            state["no_enr_reads"] = state.get("no_enr_reads", 0) + 1
             if state["no_enr_since"] is None:
                 state["no_enr_since"] = now
-            if now - state["no_enr_since"] >= NO_ENROLLMENT_GRACE_S or final:
+            if state["no_enr_reads"] >= 2 and (now - state["no_enr_since"] >= NO_ENROLLMENT_GRACE_S or final):
                 return ("no_enrollment",)
+            if final:
+                return ("unknown_device",)
             return None
         if mine:
             return ("restarted",) if self.gate_restarted() else ("replaced",)
         window = pl.read_pairing_window(self.pdir)
         if window is not None and window.get("pairing_id") != pid:
             return ("replaced",)
-        if window is None and time.time() * 1000 < expires_at_ms - 1000:
-            # The link closed the window: the right code was forwarded once (or the link was
-            # turned off). Give the gate a moment to list the device.
+        if window is None and (time.time() * 1000 < expires_at_ms - 1000 or final):
+            # The window is gone before its time. Only the link's own record says a code went
+            # to the gate; without it the link was turned off or restarted (RS3-06, V-01).
+            fwd = pl.read_pair_forwarded(self.pdir, pid)
+            if fwd is None:
+                if time.time() * 1000 >= expires_at_ms - 1000:
+                    return None  # it ran out by itself
+                chk = check_link(self.pdir, expect=self.link, resolve=False)
+                if chk.on:
+                    return ("window_gone",)
+                return ("not_itself", chk.problem) if chk.state == "not_itself" else ("link_stopped", chk.problem)
             if state["closed_at"] is None:
                 state["closed_at"] = now
-            if now - state["closed_at"] >= USED_GRACE_S or final:
-                return ("restarted",) if self.gate_restarted() else ("used",)
+            if fwd["status"] is not None and fwd["status"] != 200:
+                return ("restarted",) if self.gate_restarted() else ("used", fwd["status"], fwd["code"])
+            # Forwarded, and the gate let it in (or has not answered yet): wait for the device.
+            if now - state["closed_at"] >= USED_GRACE_S + (pl.Config.upstream_timeout if fwd["status"] is None else 0) \
+                    or final:
+                return ("restarted",) if self.gate_restarted() else ("used", fwd["status"], fwd["code"])
         return None
 
     def ask_code(self, deadline: float) -> str:
@@ -2298,26 +2911,45 @@ class _PairRun:
         except (TypeError, ValueError):
             ttl = 600.0
         deadline = time.monotonic() + max(5.0, min(ttl, 600.0) - 2.0)
-        before = (self.get_json("/v1/pending") or {}).get("approvers")
+        pinned = enrollment.get("already_pinned") is True
+        if not pinned:
+            why, tier = self.motion_state()
+            if why:
+                raise self.refuse(why, "Nothing was enrolled.")
+            if _above_l0(tier):
+                self.ask_drop(tier)
         while True:
             try:
                 code = self.ask_code(deadline)
             except _CodeTimeout:
                 raise self.fail("No code was typed in time. Nothing was enrolled.") from None
+            if not pinned:
+                # Once more, right before the enroll call: the robot may have been armed meanwhile.
+                # A key already pinned changes nothing at the gate, so it needs neither check.
+                why, tier = self.motion_state()
+                if why:
+                    code = ""
+                    raise self.refuse(why, "Nothing was enrolled.")
+                if _above_l0(tier) and not self.asked_drop:
+                    self.ask_drop(tier)
             try:
                 with _signals_ignored():
                     status, doc = self.console("POST", "/v1/approvers/enroll", {
                         "pairing_id": pid, "match_code": code, "tier": "commission", "operator": "phone pair"},
                         timeout=15.0)
+                    # Read inside the block: a stop that lands right after the reply cannot make
+                    # the last sentence say "Nothing was enrolled" (RS3-07).
+                    if status == 200 and doc.get("enrolled") is True:
+                        self.enrolled = True
+                        self.enrolled_device = dev_id
+                        self.enrolled_pid = pid
             except pl.ConsoleRequestFailed as exc:
                 raise self.fail(f"The gate did not answer the enrollment ({_clean(exc, 120)}), so this command "
-                                "cannot tell whether it took the code. Nothing more is sent; this run's device "
-                                "is removed.", extra=["   Run robot-gate phone status, then robot-gate phone pair again."]) from None
+                                "cannot tell whether it took the code. No more codes are sent, and this run's "
+                                "device is removed.", extra=["   Run robot-gate phone status, then robot-gate phone pair again."]) from None
             code = ""
             err = _clean(doc.get("code"), 40)
-            if status == 200 and doc.get("enrolled") is True:
-                self.enrolled = True
-                self.enrolled_device = dev_id
+            if self.enrolled:
                 break
             if status == 409 and err == "MATCH_CODE_MISMATCH":
                 left = doc.get("attempts_left")
@@ -2335,19 +2967,21 @@ class _PairRun:
             if status == 401:
                 raise self.fail("The gate did not accept the clear token any more. Nothing was enrolled.", 1,
                                 extra=["   Run robot-gate phone pair again."])
+            plain_words = code_sentence(err, self.cell)
+            if plain_words:
+                raise self.refuse(plain_words, "Nothing was enrolled.")
             why = _clean(doc.get("reason") or doc.get("detail") or err or f"HTTP {status}", 200)
             raise self.fail(f"The robot did not enroll this phone: {why}. Nothing was enrolled.")
 
-        # Step 7: confirm with a GET that the gate now treats this device as a full approver's.
+        # Step 7: confirm with GETs that the gate now treats this device as a full approver's, and
+        # that its signed approver list holds this pairing's principal with this key (RS3-15).
         already = doc.get("already_pinned") is True
         devs = (self.get_json("/v1/pair/devices") or {}).get("devices") or []
         rec = next((d for d in devs if _device_doc(d) and d["device_id"] == dev_id), None)
         pend = self.get_json("/v1/pending") or {}
-        count = pend.get("approvers")
         full = rec is not None and not rec.get("revoked") and rec.get("provisional") is False and bool(rec.get("principal_id"))
-        counted = isinstance(count, int) and count >= 1 and (already or not isinstance(before, int) or count > before)
-        if not (full and counted):
-            raise self.fail("The gate answered that the phone was enrolled, but its device list or approver count "
+        if not (full and self.approver_listed(doc, enrollment)):
+            raise self.fail("The gate answered that the phone was enrolled, but its device list or approver list "
                             "does not show it yet.", 1, extra=["   Run robot-gate phone status to see what the gate holds."])
         if already:
             self.mark(OK, "Enrolled. This phone can approve again.")
@@ -2363,6 +2997,21 @@ class _PairRun:
         t.line("Next: robot-gate go-live")
         self.said_end = True
         return 0
+
+    def approver_listed(self, reply: dict[str, Any], enrollment: dict[str, Any]) -> bool:
+        """True when GET /v1/ready's approver list (read from the signed ROBOT.md) holds the
+        principal the gate enrolled, with the first 8 characters of this enrollment's key
+        fingerprint."""
+        principal = reply.get("principal_id") or enrollment.get("principal_id")
+        fp = str(reply.get("fingerprint") or enrollment.get("fingerprint") or "").lower()
+        if not isinstance(principal, str) or not principal or len(fp) < 8:
+            return False
+        short = f"{fp[0:4]} {fp[4:8]}"
+        ready = self.get_json("/v1/ready") or {}
+        approvers = ready.get("approvers") if isinstance(ready.get("approvers"), dict) else {}
+        listed = approvers.get("list") if isinstance(approvers.get("list"), list) else []
+        return any(isinstance(a, dict) and a.get("principal_id") == principal
+                   and str(a.get("fingerprint_short") or "").lower() == short for a in listed)
 
     # -- the end, however it comes --
 
@@ -2381,6 +3030,7 @@ class _PairRun:
                 for pid in self.pairing_ids:
                     with contextlib.suppress(OSError, ValueError):
                         pl.close_pairing_window(self.pdir, pairing_id=pid)
+            self._cancel_sessions()
             try:
                 revoked, failed = self._sweep()
             except Exception as exc:  # noqa: BLE001 - say what is left instead of stopping here
@@ -2394,6 +3044,26 @@ class _PairRun:
                 self.term.line(f"   When the gate answers, run: robot-gate phone remove {dev}")
             if self.token is not None:
                 self.token.clear()
+
+    def _cancel_sessions(self) -> None:
+        """End this run's pairing sessions at the gate too (POST /v1/pair/cancel), so a code
+        from this run's QR stops working everywhere, not only at the phone link. A 404 means
+        this gate has no such route (or no such session any more): the window is closed and the
+        session runs out by itself within 2 minutes."""
+        if not self.pairing_ids or self.token is None or not self.token.get():
+            return
+        for pid in self.pairing_ids:
+            if pid == self.enrolled_pid:
+                continue
+            try:
+                status, doc = self.console("POST", "/v1/pair/cancel", {"pairing_id": pid}, timeout=5.0)
+            except pl.ConsoleRequestFailed as exc:
+                self.mark(NOTE, f"The gate did not end this run's pairing session ({_clean(exc, 120)}). It ends by "
+                                "itself within 2 minutes.")
+                continue
+            if status not in (200, 404):
+                self.mark(NOTE, f"The gate did not end this run's pairing session (HTTP {status} "
+                                f"{_clean(doc.get('code'), 40)}). It ends by itself within 2 minutes.".replace(" )", ")"))
 
     def _sweep(self) -> tuple[list[str], list[tuple[str, str]]]:
         if not self.pairing_ids or self.token is None or not self.token.get():
@@ -2477,25 +3147,30 @@ def make_pairing_qr(link: str) -> Any:
 
 @contextlib.contextmanager
 def _pair_signals(run: _PairRun):
-    """While inside: SIGTERM and SIGHUP stop the run like Ctrl-C, so every cleanup step runs; a
-    window size change asks for a redraw."""
+    """While inside: SIGTERM, SIGHUP and SIGQUIT (Ctrl-\\) stop the run like Ctrl-C, so every
+    cleanup step runs; Ctrl-Z (SIGTSTP) and SIGTTOU are ignored, so the run is never left stopped
+    with the QR up and the window open (RS3-04); a window size change asks for a redraw."""
     if not _main_thread():
         yield
         return
 
     def stop(signum: int, _frame: Any) -> None:
-        for s in (signal.SIGHUP, signal.SIGTERM):
+        for s in _signals("SIGHUP", "SIGTERM", "SIGQUIT"):
             with contextlib.suppress(OSError, ValueError):
                 signal.signal(s, signal.SIG_IGN)  # one is enough; the cleanup must not be cut short
         # A hung-up terminal makes the writes fail, and PairTerminal then drops them; a SIGHUP
         # sent by hand leaves the terminal working, so the screen is still put back.
-        raise Stopped("SIGHUP" if signum == signal.SIGHUP else "SIGTERM")
+        names = {getattr(signal, "SIGHUP", None): "SIGHUP", getattr(signal, "SIGQUIT", None): "SIGQUIT"}
+        raise Stopped(names.get(signum, "SIGTERM"))
 
     def winch(_signum: int, _frame: Any) -> None:
         run.resized = True
 
     old: dict[int, Any] = {}
-    for s, h in ((signal.SIGHUP, stop), (signal.SIGTERM, stop), (signal.SIGWINCH, winch)):
+    handlers = [(s, stop) for s in _signals("SIGHUP", "SIGTERM", "SIGQUIT")]
+    handlers += [(s, signal.SIG_IGN) for s in _signals("SIGTSTP", "SIGTTOU")]
+    handlers += [(s, winch) for s in _signals("SIGWINCH")]
+    for s, h in handlers:
         with contextlib.suppress(OSError, ValueError, AttributeError):
             old[s] = signal.signal(s, h)
     try:
@@ -2510,6 +3185,7 @@ _STOP_WORDS = {
     "q": "Stopped.",
     "SIGTERM": "Stopped by SIGTERM.",
     "SIGHUP": "Stopped: the terminal hung up (SIGHUP).",
+    "SIGQUIT": "Stopped by Ctrl-\\ (SIGQUIT).",
     "the input ended": "Stopped: the input ended.",
 }
 
