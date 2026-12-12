@@ -375,6 +375,28 @@ READY_SCHEMA = "robot-gate.ready/0.1"
 HOLD_FILE_REL = ".robot-gate/hold.json"
 
 
+class _RequestRefusal(tuple):
+    """``(code, reason)`` of a request-time refusal, with the full ``detail`` for the audit row
+    (the reason is fixed words; the detail may name files)."""
+
+    detail: str
+
+    def __new__(cls, code: str, reason: str, *, detail: str | None = None) -> "_RequestRefusal":
+        obj = super().__new__(cls, (code, reason))
+        obj.detail = reason if detail is None else str(detail)
+        return obj
+
+
+#: One plain sentence per live check word, for replies that reach a phone.
+LIVE_CHECK_WORD_SENTENCES = {
+    "missing": "there is no live check yet. Run the live check.",
+    "expired": "the live check has expired. Run the live check again.",
+    "failed": "the last live check did not pass, or cannot be read. Put the arm at rest and run the live check again.",
+    "workspace_changed": "the cell's files changed after the live check. Run the live check again.",
+    "not_measured": "the last check did not read the servos. Run the live check.",
+}
+
+
 class ReadyBearerInvalid(Exception):
     """GET /v1/ready was sent a device bearer the gate does not know, has revoked, or revoked
     during this request (its enrollment ran out). Answered 401 ``DEVICE_BEARER_INVALID``."""
@@ -3273,19 +3295,6 @@ class RobotGateRuntime:
     def _ready_paths(self) -> dict[str, Any]:
         root = self.root
         cfg = self.config
-        watched: list[Path] = []
-        for raw in cfg.watched_paths:
-            p = Path(raw)
-            p = p if p.is_absolute() else root / p
-            if p.is_dir():
-                try:
-                    watched.extend(
-                        sorted(c for c in p.rglob("*") if c.is_file() and "__pycache__" not in c.parts)
-                    )
-                except OSError:
-                    watched.append(p)
-            else:
-                watched.append(p)
         pub = _rkf(root / cfg.public_key_path) if cfg.public_key_path else None
         return {
             "manifest": root / cfg.manifest_path,
@@ -3294,8 +3303,30 @@ class RobotGateRuntime:
             "receipt": root / cfg.receipt_path,
             "gate_yaml": root / "gate.yaml",
             "profile": root / cfg.hardware_profile_path,
-            "watched": watched,
         }
+
+    def _ready_watched_key(self) -> tuple[Any, ...]:
+        """The (inode, size, mtime) of every file under the watched paths. The walk is part of
+        the 2 s cache: a folder with thousands of skill files is walked at most once per 2 s
+        however often /v1/ready is read. The live check and the approval step walk it fresh."""
+
+        def compute() -> tuple[Any, ...]:
+            watched: list[Path] = []
+            for raw in self.config.watched_paths:
+                p = Path(raw)
+                p = p if p.is_absolute() else self.root / p
+                if p.is_dir():
+                    try:
+                        watched.extend(
+                            sorted(c for c in p.rglob("*") if c.is_file() and "__pycache__" not in c.parts)
+                        )
+                    except OSError:
+                        watched.append(p)
+                else:
+                    watched.append(p)
+            return _StatKeyedCache.stat_key(watched)
+
+        return self._ready_cache.get("watched_walk", ("walk",), compute)
 
     @staticmethod
     def _present(paths: Any) -> list[Path]:
@@ -3304,11 +3335,14 @@ class RobotGateRuntime:
     def ready_latch(self) -> tuple[bool, str, str, int | None]:
         """``(valid, latch message, status word, valid_until_ms)`` for the live receipt, cached."""
         paths = self._ready_paths()
-        key = _StatKeyedCache.stat_key(
-            self._present(
-                [paths["receipt"], paths["public_key"], *paths["envelopes"], paths["manifest"],
-                 paths["gate_yaml"], paths["profile"], *paths["watched"]]
-            )
+        key = (
+            _StatKeyedCache.stat_key(
+                self._present(
+                    [paths["receipt"], paths["public_key"], *paths["envelopes"], paths["manifest"],
+                     paths["gate_yaml"], paths["profile"]]
+                )
+            ),
+            self._ready_watched_key(),
         )
 
         def compute() -> tuple[bool, str, str, int | None]:
@@ -3466,8 +3500,10 @@ class RobotGateRuntime:
         revoked, or revoked by this read (its enrollment ran out) raises
         :class:`ReadyBearerInvalid` (401). ``next`` is ``hold_latched``, ``manifest_invalid``,
         ``watchdog``, the first step not done, or ``ready``; at L3 and disarmed the arm step is
-        ``l3_not_offered`` (``blocked_by`` says so). Holds no runtime lock (see the section
-        comment)."""
+        ``l3_not_offered`` (``blocked_by`` says so). A provisional device reads only
+        ``schema``, ``ts_ms``, ``robot``, ``phone``, ``steps`` and ``next``. Holds no runtime
+        lock (see the section comment) and writes nothing; the one exception, in the contract,
+        is that an enrollment whose time ran out revokes its provisional device."""
         # A device bearer is verified first: an unknown or revoked one is refused (401), never
         # answered with the view for callers without a bearer.
         token = (bearer or "").strip()
@@ -3507,7 +3543,7 @@ class RobotGateRuntime:
         latch_ok, _latch_msg, latch_word, valid_until = self.ready_latch()
         att = self.hitl.current_attestation()
         rid = self.hitl.cell_id()
-        rec = self.trust_ladder.get(rid)
+        rec = self.trust_ladder.peek(rid)  # reads only: /v1/ready writes nothing
         pol = TRUST_POLICIES[rec.level]
         have = int(rec.clean_runs_at_level)
         needed = int(pol.runs_needed_to_graduate)
@@ -3553,6 +3589,17 @@ class RobotGateRuntime:
                 blocked_by = "l3_not_offered"
                 if nxt == "arm":
                     nxt = "l3_not_offered"
+        if device is not None and device.provisional:
+            # A phone that is paired but not confirmed reads only the steps, its own state and
+            # the robot's name.
+            return {
+                "schema": READY_SCHEMA,
+                "ts_ms": now_ms,
+                "robot": {"ruri": facts["ruri"], "cell_id": facts["cell_id"]},
+                "phone": phone,
+                "steps": steps,
+                "next": nxt,
+            }
         return {
             "schema": READY_SCHEMA,
             "ts_ms": now_ms,
@@ -3629,14 +3676,18 @@ class RobotGateRuntime:
     def promotion_request_refusal(self, *, arm: bool, to_level: int | None) -> tuple[str, str] | None:
         """What the approval step would refuse for this request, decided now, before a card is
         drawn: ``(code, reason)`` with code ``SOFTWARE_HOLD_LATCHED``, ``APPROVALS_UNAVAILABLE``,
-        ``WATCHDOG_BLOCKED`` (arming only), ``LIVE_CHECK_INVALID`` or ``EVIDENCE_INCOMPLETE``,
-        else None. Takes no runtime lock. The approval step keeps every one of its own checks;
-        this only spares a Face ID."""
+        ``CHECK_NOT_NOW`` or ``WATCHDOG_BLOCKED`` (arming only), ``LIVE_CHECK_INVALID`` or
+        ``EVIDENCE_INCOMPLETE``, else None. The reason is fixed words (no paths, no exception
+        text); the full detail is the result's ``detail``, for the audit row. Takes no runtime
+        lock and writes nothing. The approval step keeps every one of its own checks; this only
+        spares a Face ID."""
         if self.estop_latched:
-            return CODE_SOFTWARE_HOLD_LATCHED, (
-                f"release Software HOLD ({self.estop_reason or 'hold'}) before promoting or arming."
+            return _RequestRefusal(
+                CODE_SOFTWARE_HOLD_LATCHED,
+                "a software HOLD is latched. Release it at the robot before promoting or arming.",
+                detail=f"hold latched ({self.estop_reason or 'hold'})",
             )
-        rec = self.trust_ladder.get(self.hitl.cell_id())
+        rec = self.trust_ladder.peek(self.hitl.cell_id())
         cur = int(rec.level)
         target = cur + 1 if to_level is None else int(to_level)
         if target not in (cur, cur + 1) or (target == cur and not arm) or target >= int(TrustLevel.L3_AUTONOMOUS_FROZEN):
@@ -3661,11 +3712,16 @@ class RobotGateRuntime:
         # and otherwise the signed ROBOT.md and envelope.
         receipt_exists = (self.root / self.config.receipt_path).exists()
         if arm or receipt_exists or self.mode == "armed":
-            ok, msg, _word, _until = self.ready_latch()
+            ok, msg, word, _until = self.ready_latch()
+            sentence = LIVE_CHECK_WORD_SENTENCES.get(word, LIVE_CHECK_WORD_SENTENCES["failed"])
         else:
             ok, msg = self._ready_provenance()
+            sentence = (
+                "the signed ROBOT.md or its envelope does not verify. "
+                "At the robot, run robot-gate go-live."
+            )
         if not ok:
-            return CODE_LIVE_CHECK_INVALID, msg
+            return _RequestRefusal(CODE_LIVE_CHECK_INVALID, sentence, detail=msg)
         if target > cur:
             needed = int(TRUST_POLICIES[rec.level].runs_needed_to_graduate)
             if int(rec.clean_runs_at_level) < needed:
@@ -8715,6 +8771,21 @@ def create_app(
             return JSONResponse(status_code=status_code, content=body)
         return res
 
+    def _note_request_refusal(request: Request, event: str, refusal: Any, **extra: Any) -> None:
+        """One audit row per request-time refusal (coalesced per code and source per minute,
+        as the other refusals), with the full detail the reply leaves out."""
+        device = getattr(request.state, "device", None)
+        source = f"device:{device.device_id}" if device is not None else _stop_source(request)
+        try:
+            runtime.refusal_rows.note(
+                event,
+                str(refusal[0]),
+                source,
+                {"code": str(refusal[0]), "reason": str(getattr(refusal, "detail", refusal[1]))[:400], **extra},
+            )
+        except Exception:  # noqa: BLE001 - the refusal is answered either way
+            pass
+
     @app.post("/v1/trust/request-promotion")
     def post_trust_request_promotion(
         request: Request, payload: dict[str, Any] = Body(default_factory=dict)
@@ -8729,6 +8800,7 @@ def create_app(
         # Computed without the runtime lock; the approval step keeps every one of its checks.
         early = runtime.promotion_request_refusal(arm=bool(payload.get("arm", False)), to_level=to_level)
         if early is not None:
+            _note_request_refusal(request, "trust.request_promotion", early, arm=bool(payload.get("arm", False)))
             status = 409 if early[0] == CODE_CHECK_NOT_NOW else 412
             return JSONResponse(status_code=status, content=deny_body(early[0], early[1]))
         try:
@@ -8777,10 +8849,13 @@ def create_app(
             return JSONResponse(status_code=403, content=deny_body(exc.code, exc.reason))
 
     @app.post("/v1/hitl/estop-attest/request")
-    def post_estop_attest_request(payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
+    def post_estop_attest_request(
+        request: Request, payload: dict[str, Any] = Body(default_factory=dict)
+    ) -> JSONResponse:
         """Ask a person to press, watch and release the hardwired E-stop and sign the statement."""
         early = runtime.approvals_request_refusal()
         if early is not None:
+            _note_request_refusal(request, "hitl.estop_attest_request", early)
             return JSONResponse(status_code=412, content=deny_body(early[0], early[1]))
         try:
             item = runtime.hitl.request_estop_attestation(
@@ -9954,6 +10029,19 @@ def create_app(
         # never replaced (red-team M5, S19).
         expect_tier = payload.get("expect_tier")
         expect_no_card = payload.get("expect_no_card")
+        named = [k for k in ("draw_card", "expect_tier", "expect_no_card") if k in payload]
+        if named:
+            host = request.client.host if request.client else None
+            if getattr(request.state, "device", None) is not None or not _is_loopback_host(host):
+                return JSONResponse(
+                    status_code=422,
+                    content=deny_body(
+                        "BODY_INVALID",
+                        "draw_card, expect_tier and expect_no_card are taken only from the robot's own "
+                        "terminal (robot-gate go-live); leave them out",
+                        approved=False,
+                    ),
+                )
         if expect_tier is not None and (not isinstance(expect_tier, str) or expect_tier not in TrustLevel.__members__):
             return JSONResponse(
                 status_code=422, content=deny_body("BODY_INVALID", "expect_tier must name a tier, such as L0_OBSERVE", approved=False)

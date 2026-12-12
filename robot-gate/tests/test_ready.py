@@ -438,8 +438,8 @@ def test_request_time_refusals_and_no_card_is_drawn(cell: SimpleNamespace) -> No
     # No live check yet: arming is refused with the latch message.
     r = c.post("/v1/trust/request-promotion", json={"arm": True, "to_level": 0})
     assert r.status_code == 412 and r.json()["code"] == "LIVE_CHECK_INVALID"
-    # deny_body's shape: "CODE: <the latch message>".
-    assert r.json()["reason"] == "LIVE_CHECK_INVALID: " + cell.runtime.validate_latch()[1]
+    # deny_body's shape: "CODE: <one fixed sentence for the latch word>" (no paths, RS2-13).
+    assert r.json()["reason"] == "LIVE_CHECK_INVALID: there is no live check yet. Run the live check."
     r = c.post("/v1/trust/request-promotion", json={"arm": True})
     assert r.status_code == 412 and r.json()["code"] == "LIVE_CHECK_INVALID"
     assert c.get("/v1/pending").json()["pending"] is None

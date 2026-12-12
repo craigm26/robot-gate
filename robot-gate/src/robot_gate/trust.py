@@ -288,6 +288,53 @@ class TrustLadder:
         # first read; a raised tier is never taken from disk.
         self._disk_sig = None
 
+    def _disk_level_view(self, robot_id: str) -> int | None:
+        """The tier the trust file holds for ``robot_id`` when it changed since the last sync
+        (None when unchanged, missing or unreadable). Reads only."""
+        if self.state_path is None:
+            return None
+        sig = self._stat_sig()
+        if sig is None or sig == self._disk_sig:
+            return None
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        levels: list[int] = []
+        robots = raw.get("robots")
+        if isinstance(robots, dict) and isinstance(robots.get(robot_id), dict):
+            lvl = parse_level(robots[robot_id].get("level"))
+            if lvl is not None:
+                levels.append(lvl)
+        if "level" in raw and str(raw.get("robot_id") or robot_id) == robot_id:
+            mirror = parse_level(raw.get("level"))
+            if mirror is not None:
+                levels.append(mirror)
+        return min(levels) if levels else None
+
+    def peek(self, robot_id: str) -> RobotTrustRecord:
+        """The record as a status read sees it, writing nothing: a robot not known yet reads as
+        L0 with no runs, and a lower tier another process wrote to the trust file is shown
+        (``get`` applies it, with its disarm, on the next action)."""
+        rec = self.robots.get(robot_id)
+        if rec is None:
+            rec = RobotTrustRecord(robot_id=robot_id, level=TrustLevel.L0_OBSERVE, updated_at=0.0)
+        disk = self._disk_level_view(robot_id)
+        if disk is not None and disk < int(rec.level):
+            return RobotTrustRecord(
+                robot_id=rec.robot_id,
+                level=TrustLevel(disk),
+                clean_runs_at_level=0,
+                total_verified_runs=rec.total_verified_runs,
+                demotions=rec.demotions + 1,
+                unlocked_skills=list(rec.unlocked_skills),
+                last_event="external_demotion_on_disk",
+                updated_at=rec.updated_at,
+            )
+        return rec
+
     def get(self, robot_id: str) -> RobotTrustRecord:
         self.sync_from_disk()
         if robot_id not in self.robots:
