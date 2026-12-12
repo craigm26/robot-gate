@@ -435,7 +435,7 @@ nothing.
   one until its next restart; from then on every phone must pair again.
 - When a gate is too busy to answer for the whole 3 s, the agent's stop tool says there was no
   reply and that the gate may or may not have latched. A plain gate still takes that HOLD from
-  its queue when it is back. A gate served with `--tls` does not get it in that call: stop it
-  again.
+  its queue when it is back. A gate served with `--tls` does not get it in that call: send the
+  HOLD again, or press HOLD on a phone or at the console.
 - `phone off` reads the gate's port from the link's unit file. A unit file edited by hand (for
   example `--gate-port=N` in one word) can leave that gate out of what it asks.

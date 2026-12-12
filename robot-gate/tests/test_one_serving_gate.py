@@ -267,8 +267,9 @@ def test_a_serve_whose_port_is_taken_changes_nothing_and_lets_go_of_the_lock(
     assert server_mod.serving_gate_info(cell.root) is None
 
 
+@pytest.mark.parametrize("tls", [False, True])
 def test_serve_holds_the_lock_and_binds_its_port_before_it_builds_the_runtime(
-    cell: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    cell: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tls: bool
 ) -> None:
     fake = _NoUvicorn()
     fake.install(monkeypatch)
@@ -291,13 +292,15 @@ def test_serve_holds_the_lock_and_binds_its_port_before_it_builds_the_runtime(
         return real_create_app(*a, **k)
 
     monkeypatch.setattr(server_mod, "create_app", spy)
-    rc = cli._cmd_serve(_serve_args(cell.root, port))
+    serve_args = _serve_args(cell.root, port)
+    serve_args.tls = tls
+    rc = cli._cmd_serve(serve_args)
     assert rc == 0
     assert seen["port_bound"] is True
     assert seen["serving_kw"] is True
     info = seen["serving_info"]
     assert info is not None and info.get("port") == port and isinstance(info.get("pid"), int)
-    assert info.get("tls") is False  # serve records its scheme: this one runs plain http
+    assert info.get("tls") is tls  # serve records the scheme it serves: plain http, or TLS with --tls
     assert len(fake.calls) == 1 and fake.calls[0]["sockets"]
     # After serve returns, the lock is free again.
     assert server_mod.serving_gate_info(cell.root) is None

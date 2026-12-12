@@ -549,6 +549,16 @@ def test_the_serve_lock_says_which_scheme_goes_first(
     else:
         ensure_self_signed_cert(srv.root / TLS_DIR_REL)  # in the cell, but the gate runs plain
         gate = StandInGate(robot=_this_cell(srv))
+    from robot_gate import mcp_server
+
+    orders: list[list[str]] = []
+    real_hold_one_gate = mcp_server._hold_one_gate
+
+    def spy(target: dict[str, Any], *a: Any, **k: Any) -> None:
+        orders.append(list(target["schemes"]))
+        real_hold_one_gate(target, *a, **k)
+
+    monkeypatch.setattr(mcp_server, "_hold_one_gate", spy)
     lock = _serve_lock(srv.root, "127.0.0.1", gate.port, tls=tls)
     try:
         out = srv._call_tool("robot_estop", {"reason": "scheme_first"})
@@ -556,6 +566,8 @@ def test_the_serve_lock_says_which_scheme_goes_first(
         lock.release()
         gate.close()
     assert refused_ports == []
+    # The order itself: the recorded scheme first, whatever certificate the cell holds.
+    assert orders == [["https", "http"] if tls else ["http", "https"]], orders
     assert [r for r in gate.requests if r[:2] == ("POST", "/v1/hold")] == [("POST", "/v1/hold", {"reason": "scheme_first"})]
     sg = out["serving_gate"]
     assert sg["url"] == f"{'https' if tls else 'http'}://127.0.0.1:{gate.port}", sg
