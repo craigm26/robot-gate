@@ -80,6 +80,28 @@ L3_NEXT = ("lower the cell's level first: on the phone, Drop to L0 and disarm, o
 #: The ``next`` values for which lowering the level comes first: a statement signed at L3 is
 #: voided by the demotion, and the arm step cannot be done at L3.
 L3_FIRST = ("l3_not_offered", "estop_statement", "arm")
+#: The live check's status word (GET /v1/ready ``live_check.status``) in plain words.
+CHECK_STATUS_WORDS = {
+    "expired": "it ran out",
+    "workspace_changed": "something it checked changed after it ran",
+    "failed": "it did not pass",
+    "missing": "none was run",
+    "not_measured": "it did not read the servos",
+}
+#: The motors are on (armed, or full auto) and the live check or the rest pose no longer counts.
+#: The gate refuses every move then. go-live never tells a person to handle the arm in that state
+#: and never posts a demote or a HOLD itself: those stay the person's acts on the phone.
+MOTORS_ON_ROW = "The live check is no longer good ({why}) while the motors are on"
+MOTORS_ON_SENTENCE = MOTORS_ON_ROW + ". On the phone: Drop to L0 and disarm, or press HOLD. Then run robot-gate go-live."
+MOTORS_ON_NEXT = "on the phone, Drop to L0 and disarm, or press HOLD; then robot-gate go-live"
+#: Why the live check no longer counts when the gate says it is good but the rest pose is not.
+REST_POSE_GONE_WORDS = "the rest pose no longer counts"
+#: GET /v1/ready ``baseline: {recorded: false, source: "live"}``: a rest pose read from the servos
+#: while one of them did not answer (SPEC-PAIRING section 10).
+BASELINE_OFFLINE_ROW = ("The rest pose was recorded while a servo was offline. Record it again with every "
+                        "servo on")
+#: Before go-live's closing lines the phone link is checked once more (GET only).
+LINK_GONE_SENTENCE = "The phone link is off. Phones cannot reach this robot, including their HOLD button."
 VOIDS = "This voids the live check and the E-stop statement."
 #: After the gate's CHECK_NOT_NOW (armed, full auto, a move, or another check running).
 NOT_NOW_NEXT = "Next: robot-gate go-live, when the robot is disarmed and no other check is running"
@@ -436,6 +458,11 @@ def checklist(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
     ev = ready.get("evidence") if isinstance(ready.get("evidence"), dict) else {}
     tier = safe_text(ready.get("tier"), 32)
     ts = ready.get("ts_ms")
+    base = ready.get("baseline") if isinstance(ready.get("baseline"), dict) else {}
+    # The motors are on and the live check or the rest pose no longer counts: one row in place
+    # of both steps, and never the words that send a person to the arm (FIXLIST-gate-3 B1).
+    motors_on = motors_on_problem(ready)
+    motors_row = Row("motors_on", BAD, MOTORS_ON_ROW.format(why=motors_on)) if motors_on else None
     for st in _steps(ready):
         sid, done, where = st["id"], st["done"], st["where"]
         if sid == "pair":
@@ -462,10 +489,22 @@ def checklist(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
             rows.append(Row(sid, OK, f"E-stop declared: {', '.join(ids)}") if done
                         else Row(sid, TODO, STEP_TODO[sid], where))
         elif sid == "baseline":
-            rows.append(Row(sid, OK, "Rest pose recorded") if done else Row(sid, TODO, STEP_TODO[sid], where))
+            if done:
+                rows.append(Row(sid, OK, "Rest pose recorded"))
+            elif motors_row is not None:
+                rows.append(motors_row)
+                motors_row = None
+            elif base.get("recorded") is False and base.get("source") == "live":
+                rows.append(Row(sid, TODO, BASELINE_OFFLINE_ROW, where))
+            else:
+                rows.append(Row(sid, TODO, STEP_TODO[sid], where))
             rows.append(serial.row())
         elif sid == "live_check":
-            if done:
+            if motors_on:
+                if motors_row is not None:
+                    rows.append(motors_row)
+                    motors_row = None
+            elif done:
                 until = until_text(ts, lc.get("valid_until_ms"))
                 rows.append(Row(sid, OK, f"Live check good until {until}" if until else "Live check good"))
             elif lc.get("running") is True:
@@ -520,6 +559,8 @@ def next_line(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
         return APPROVALS_NEXT[approvals_problem(ready) or "not_installed"]
     if nxt == "hold_latched":
         return "clear the HOLD at the robot: on the gate's console page, with the clear token"
+    if motors_on_problem(ready):
+        return MOTORS_ON_NEXT
     if pc.manifest_invalid(ready):
         return pc.MANIFEST_INVALID_SENTENCE.format(dir=shlex.quote(str(cell)) if cell is not None else "<cell folder>")
     if nxt == "watchdog":
@@ -553,6 +594,22 @@ def approvals_problem(ready: dict[str, Any]) -> str | None:
         return "not_installed"
     problem = gate.get("approvals_problem")
     return problem if problem in ("missing", "failed") else None
+
+
+def motors_on_problem(ready: dict[str, Any]) -> str | None:
+    """Plain words for why the live check no longer counts while the motors are on (armed, or
+    full auto on), from GET /v1/ready; None when the motors are off or both still count. In that
+    state the gate refuses every move, and the way out is on the phone: Drop to L0 and disarm,
+    or HOLD. go-live never sends either itself."""
+    if ready.get("mode") != "armed" and ready.get("full_auto") is not True:
+        return None
+    lc = ready.get("live_check") if isinstance(ready.get("live_check"), dict) else {}
+    if lc.get("valid") is not True or step_done(ready, "live_check") is False:
+        status = safe_text(lc.get("status"), 24)
+        return CHECK_STATUS_WORDS.get(status) or (f"the gate says {status}" if status else "the gate did not say why")
+    if step_done(ready, "baseline") is False:
+        return REST_POSE_GONE_WORDS
+    return None
 
 
 def approvals_sentence(ready: dict[str, Any], cell: Path | None) -> str | None:
@@ -1282,22 +1339,25 @@ class _GoLive:
             raise self.fail("The gate's serial port must be set before the arm can be read. Nothing was sent.", 1,
                             serial_fix_lines(serial, self.cell, unit))
 
-        # The rest pose.
+        # The rest pose. Never asked for while the motors are on (FIXLIST-gate-3 B1).
         if step_done(ready, "baseline") is False:
+            self.stop_if_motors_on(ready)
             self.baseline()
             ready = self.ready()
 
         # The live check.
         if step_done(ready, "live_check") is False:
-            if ready.get("mode") == "armed":
-                raise self.fail("The live check is not valid and the motors are armed. On the phone: Drop to L0 and "
-                                "disarm. Then run robot-gate go-live again.", 1)
+            self.stop_if_motors_on(ready)
             self.live_check()
             ready = self.ready()
 
         # The one check run at L0.
         if step_done(ready, "evidence") is False:
             ready = self.check_run(ready)
+
+        # The phone link once more (GET only), before any line that sends the person to the
+        # phone. It is never turned on again here: a link that stopped during the run is said.
+        self.link_still_on()
 
         # At L3 with the motors off nothing turns them on: the level is lowered first.
         if l3_not_offered(ready) and ready.get("next") in L3_FIRST:
@@ -1311,6 +1371,23 @@ class _GoLive:
         if nxt not in ("ready", None) and nxt in ("estop_statement", "arm"):
             t.line("Next: on the phone (HearAura: Robot, Go live)")
         return 0
+
+    def stop_if_motors_on(self, ready: dict[str, Any]) -> None:
+        """Stop, sending nothing, when the motors are on and the live check or the rest pose no
+        longer counts: before a prompt that asks for hands on the arm."""
+        why = motors_on_problem(ready)
+        if why:
+            raise self.fail(MOTORS_ON_SENTENCE.format(why=why), 1)
+
+    def link_still_on(self) -> None:
+        """The phone link as it is now (GET only). Stop when phones cannot reach the robot."""
+        chk = pc.check_link(self.pdir)
+        if chk.on:
+            return
+        if chk.state == "off":
+            raise self.fail(LINK_GONE_SENTENCE, 1, ["Next: robot-gate phone on"])
+        raise self.fail(f"{pc.NOT_ITSELF_SENTENCE}: {safe_text(chk.problem, 240)}.", 1,
+                        ["   Check it with robot-gate phone status."])
 
     def turn_link_on(self) -> None:
         t = self.term
@@ -1338,7 +1415,8 @@ class _GoLive:
         """Ask, and go on only on a yes: an empty line (Enter), y or yes. n, no, q, quit or stop
         stop the run; anything else is asked again (RS4-03). Then read /v1/ready again and stop
         when what was true before the question is not true now (RS4-02): the robot armed, full
-        auto on, a HOLD latched or a card waiting on the phone. ``doing`` names what was not sent."""
+        auto on, a HOLD latched or a card waiting on the phone; and when ROBOT.md no longer verifies,
+        with the sentence go-live starts with. ``doing`` names what was not sent."""
         question = sentence + ": "
         while True:
             got = self.term.ask(question).strip().lower()
@@ -1351,6 +1429,9 @@ class _GoLive:
         why = None
         if now.get("hold_latched") is True:
             why = HOLD_LATCHED
+        elif pc.manifest_invalid(now):
+            raise self.fail(pc.MANIFEST_INVALID_SENTENCE.format(dir=shlex.quote(str(self.cell))), 1,
+                            [f"   {doing}"])
         elif now.get("mode") == "armed":
             why = ARMED_SENTENCE
         elif now.get("full_auto") is True:
