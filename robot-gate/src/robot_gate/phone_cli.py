@@ -65,6 +65,41 @@ HOLD_LINE = "Software HOLD (0 PL/SIL). Use the red E-stop for emergencies."
 ARMED_SENTENCE = "The robot is armed. Disarm it or press HOLD first."
 SEPARATE_USER_LINE = ("   A gate run as its own user (docs/GATE_HOST_HARDENING.md) cannot use phone pair, phone on, "
                       "go-live or estop add in this release.")
+#: GET /v1/ready's ``next: manifest_invalid`` (``blocked_by: "manifest_signature"``), in the
+#: words of FIXLIST-gate-2. ``{dir}`` is the cell folder.
+MANIFEST_INVALID_SENTENCE = ("ROBOT.md does not verify. Someone changed it after it was signed. Check it, then sign "
+                             "it yourself: robot-gate sign --dir {dir}")
+
+#: A plain sentence for each refusal code a 0.9.0 gate adds (FIXLIST-gate-2, shared names).
+#: ``{dir}`` is the cell folder.
+CODE_SENTENCES = {
+    "MANIFEST_SIGNATURE_INVALID": MANIFEST_INVALID_SENTENCE,
+    "SNAPSHOT_INCOMPLETE": ("Not every servo answered, or one reports a fault, so the gate did not record the rest "
+                            "pose. Check that the arm's power is on (the servo supply, not only USB) and that every "
+                            "servo is connected."),
+    "CHECK_LOCK_UNAVAILABLE": ("The gate could not use its check lock file ({dir}/.robot-gate/check.lock), so no "
+                               "live check was run. Check that this user owns that file and can write it."),
+    "APPROVALS_UNAVAILABLE": ("The gate cannot read the approvers in ROBOT.md now, so nothing that needs an "
+                              "approval can go on. Run robot-gate go-live to see why."),
+    "GATE_ALREADY_SERVING": ("Another gate already serves this cell. Only one gate may serve a cell: stop the "
+                             "second one."),
+}
+
+
+def code_sentence(code: Any, cell: Path | str | None) -> str | None:
+    """The plain sentence for a refusal code from the gate, or None when this command has none."""
+    text = CODE_SENTENCES.get(str(code or ""))
+    if text is None:
+        return None
+    return text.format(dir=shlex.quote(str(cell)) if cell is not None else "<cell folder>")
+
+
+def manifest_invalid(ready: dict[str, Any] | None) -> bool:
+    """True when GET /v1/ready says ROBOT.md does not verify."""
+    return isinstance(ready, dict) and (ready.get("next") == "manifest_invalid"
+                                        or ready.get("blocked_by") == "manifest_signature")
+
+
 OFF_UNKNOWN_SENTENCE = ("The gate did not say whether the robot is armed or in full auto, so the phone link stays on. "
                         "Phones keep their HOLD button.")
 
@@ -2281,6 +2316,13 @@ class _PairRun:
     def mark(self, sign: str, text: str) -> None:
         self.term.line(f"{sign} {text}")
 
+    def refuse(self, why: str, tail: str) -> PairFailed:
+        """A refusal with what was not done. A sentence that ends in a command (no full stop)
+        keeps its own line, so the command can be copied as it is."""
+        if why.endswith("."):
+            return self.fail(f"{why} {tail}", 1)
+        return self.fail(why, 1, extra=[f"   {tail}"])
+
     def fail(self, text: str, code: int = 1, *, sign: str = BAD, extra: list[str] | None = None) -> PairFailed:
         self.leave_screen()
         self.mark(sign, text)
@@ -2345,6 +2387,8 @@ class _PairRun:
         if ready is None or not isinstance(ready.get("mode"), str) or not isinstance(ready.get("full_auto"), bool):
             return MOTION_UNKNOWN_SENTENCE, None
         tier = ready.get("tier") if isinstance(ready.get("tier"), str) else None
+        if manifest_invalid(ready):
+            return MANIFEST_INVALID_SENTENCE.format(dir=shlex.quote(str(self.cell or "."))), tier
         if ready.get("mode") == "armed":
             return ARMED_SENTENCE, tier
         if ready.get("full_auto") is True:
@@ -2447,7 +2491,7 @@ class _PairRun:
         # Pairing never disarms a robot by surprise (RS3-02).
         why, tier = self.motion_state()
         if why:
-            raise self.fail(f"{why} Nothing was started.", 1)
+            raise self.refuse(why, "Nothing was started.")
         if _above_l0(tier):
             self.mark(NOTE, f"The cell is at {_clean(tier, 24)}. {DROPS_TO_L0_LINE}")
         if not close_loose_secrets(cell, PAIR_COMMAND, t, state_dir=self.pdir, stdin=t.inp, stdout=t.out,  # type: ignore[arg-type]
@@ -2650,6 +2694,9 @@ class _PairRun:
         if status == 401:
             raise self.fail("The gate did not accept the clear token any more. Nothing was started.", 2)
         if status != 200:
+            plain_words = code_sentence(doc.get("code"), self.cell)
+            if plain_words:
+                raise self.refuse(plain_words, "Nothing was started.")
             raise self.fail(f"The gate did not start a pairing (HTTP {status} {_clean(doc.get('code'), 40)}).")
         pid = doc.get("pairing_id")
         plink = doc.get("link")
@@ -2868,7 +2915,7 @@ class _PairRun:
         if not pinned:
             why, tier = self.motion_state()
             if why:
-                raise self.fail(f"{why} Nothing was enrolled.", 1)
+                raise self.refuse(why, "Nothing was enrolled.")
             if _above_l0(tier):
                 self.ask_drop(tier)
         while True:
@@ -2882,7 +2929,7 @@ class _PairRun:
                 why, tier = self.motion_state()
                 if why:
                     code = ""
-                    raise self.fail(f"{why} Nothing was enrolled.", 1)
+                    raise self.refuse(why, "Nothing was enrolled.")
                 if _above_l0(tier) and not self.asked_drop:
                     self.ask_drop(tier)
             try:
@@ -2920,6 +2967,9 @@ class _PairRun:
             if status == 401:
                 raise self.fail("The gate did not accept the clear token any more. Nothing was enrolled.", 1,
                                 extra=["   Run robot-gate phone pair again."])
+            plain_words = code_sentence(err, self.cell)
+            if plain_words:
+                raise self.refuse(plain_words, "Nothing was enrolled.")
             why = _clean(doc.get("reason") or doc.get("detail") or err or f"HTTP {status}", 200)
             raise self.fail(f"The robot did not enroll this phone: {why}. Nothing was enrolled.")
 

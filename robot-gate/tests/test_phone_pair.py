@@ -1587,3 +1587,23 @@ def test_rs4_09_a_gate_of_another_user_is_explained(rig: RealGateRig, monkeypatc
         phone_cli.SEPARATE_USER_LINE,
     ]
     assert rig.links == []
+
+
+def test_words_phone_pair_refuses_a_manifest_that_does_not_verify(rig: RealGateRig,
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    real = phone_cli._PairRun.get_json
+
+    def get_json(self: Any, path: str) -> Any:
+        doc = real(self, path)
+        if path == "/v1/ready" and isinstance(doc, dict):
+            doc = dict(doc, next="manifest_invalid", blocked_by="manifest_signature")
+        return doc
+
+    monkeypatch.setattr(phone_cli._PairRun, "get_json", get_json)
+    rc, term = run(rig, lambda t, ctx: pytest.fail("nothing may be asked"))
+    text = plain(term.text())
+    assert rc == 1
+    assert text.rstrip().splitlines()[-2:] == [
+        f"[!!] ROBOT.md does not verify. Someone changed it after it was signed. Check it, then sign it yourself: "
+        f"robot-gate sign --dir {rig.root}", "   Nothing was started."]
+    assert rig.links == []

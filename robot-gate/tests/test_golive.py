@@ -840,8 +840,10 @@ def fake_cell(tmp_path: Path) -> Path:
 
 @pytest.fixture()
 def link_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(pc, "check_link", lambda pdir, **kw: pc.LinkCheck("on", link={"address": "robot.local",
-                                                                                     "port": 8795}))
+    link = {"address": "robot.local", "port": 8795}
+    if hasattr(pc, "LinkCheck"):
+        monkeypatch.setattr(pc, "check_link", lambda pdir, **kw: pc.LinkCheck("on", link=dict(link)))
+    monkeypatch.setattr(pc, "running_link", lambda pdir, **kw: dict(link))  # the same, for a run against 0.8.0
 
 
 def test_gate_text_is_printed_harmlessly(fake_cell: Path, link_on: None, tmp_path: Path) -> None:
@@ -1310,3 +1312,91 @@ def test_rs4_09_a_gate_of_another_user_is_explained(rig, sent, monkeypatch: pyte
     assert pc.SEPARATE_USER_LINE in term.text().splitlines()
     assert pc.SEPARATE_USER_LINE == ("   A gate run as its own user (docs/GATE_HOST_HARDENING.md) cannot use phone pair, "
                                      "phone on, go-live or estop add in this release.")
+
+
+# --- The words (contract 3.4, 4.1, 4.2 and FIXLIST-gate-2's shared names) --------------------------
+
+
+def _fake_go(fake_cell: Path, doc: dict[str, Any], routes: dict | None = None, answers: list[str] | None = None,
+             **kw: Any) -> tuple[int, str, FakeGate]:
+    gate = FakeGate(fake_cell, {("GET", "/v1/ready"): lambda b, h: (200, doc), **(routes or {})})
+    try:
+        rc, term = go(gate, answers or [], **kw)
+    finally:
+        gate.close()
+    return rc, term.text(), gate
+
+
+def test_words_hold_is_latched_says_where_to_clear_it(fake_cell: Path, link_on: None, tmp_path: Path) -> None:
+    serial = tmp_path / "tty"
+    serial.write_text("")
+    doc = ready_doc(hold_latched=True, serial_port=str(serial))
+    doc["next"] = "hold_latched"
+    rc, out, _gate = _fake_go(fake_cell, doc, check=True)
+    assert rc == 1
+    assert "[!!] HOLD is latched. Clear it at the robot: on the gate's console page, with the clear token" in out
+    assert "Next: clear the HOLD at the robot: on the gate's console page, with the clear token" in out
+    assert "robot-gate console" not in out
+    rc, out, gate = _fake_go(fake_cell, doc)
+    assert rc == 1
+    assert "[!!] HOLD is latched. Clear it at the robot: on the gate's console page, with the clear token." in out
+    assert not [r for r in gate.requests if r[0] == "POST"]
+
+
+def test_words_manifest_invalid(fake_cell: Path, link_on: None, tmp_path: Path) -> None:
+    serial = tmp_path / "tty"
+    serial.write_text("")
+    doc = ready_doc(serial_port=str(serial), blocked_by="manifest_signature")
+    doc["next"] = "manifest_invalid"
+    want = (f"ROBOT.md does not verify. Someone changed it after it was signed. Check it, then sign it yourself: "
+            f"robot-gate sign --dir {fake_cell.resolve()}")
+    rc, out, _gate = _fake_go(fake_cell, doc, check=True)
+    assert rc == 1
+    assert "[!!] ROBOT.md does not verify. Someone changed it after it was signed.\n" in out
+    assert out.rstrip().splitlines()[-1] == f"Next: {want}"
+    rc, out, gate = _fake_go(fake_cell, doc)
+    assert rc == 1
+    assert f"[!!] {want}\n   Nothing was done." in out
+    assert not [r for r in gate.requests if r[0] == "POST"]
+
+
+@pytest.mark.parametrize("code,path,status", [("SNAPSHOT_INCOMPLETE", "/v1/snapshot", 409),
+                                              ("CHECK_LOCK_UNAVAILABLE", "/v1/check", 503)])
+def test_words_new_codes_get_a_plain_sentence(fake_cell: Path, link_on: None, tmp_path: Path, code: str, path: str,
+                                              status: int) -> None:
+    serial = tmp_path / "tty"
+    serial.write_text("")
+    done = {"pair", "enroll", "estop_declare"} | ({"baseline"} if path == "/v1/check" else set())
+    doc = ready_doc(done=done, serial_port=str(serial))
+    rc, out, _gate = _fake_go(fake_cell, doc, {("POST", path): lambda b, h: (status, {"code": code, "reason": "x"})},
+                              answers=[""])
+    assert rc == 1
+    assert f"[!!] {pc.code_sentence(code, fake_cell.resolve())}" in out
+
+
+def test_words_every_new_code_has_a_sentence() -> None:
+    for code in ("MANIFEST_SIGNATURE_INVALID", "SNAPSHOT_INCOMPLETE", "CHECK_LOCK_UNAVAILABLE",
+                 "APPROVALS_UNAVAILABLE", "GATE_ALREADY_SERVING"):
+        text = pc.code_sentence(code, Path("/c"))
+        assert text and text.endswith(".") is (code != "MANIFEST_SIGNATURE_INVALID") and "—" not in text
+        assert "!" not in text
+    assert pc.code_sentence("SOMETHING_ELSE", None) is None
+
+
+def test_words_serial_not_chosen_prints_the_gate_yaml_line(fake_cell: Path, link_on: None, tmp_path: Path) -> None:
+    """The gate fell back to its default and says why it did not choose the only device."""
+    serial = tmp_path / "ttyACM0"
+    serial.write_text("")
+    by_id = tmp_path / "by-id"
+    by_id.mkdir()
+    (by_id / "usb-Some_Board-if00").symlink_to(tmp_path / "nowhere")
+    doc = ready_doc(serial_port=str(serial))
+    reason = f"{by_id}/usb-Some_Board-if00 does not look like a servo adapter"
+    doc["live_check"].update(serial_port_source="fallback", serial_candidates=1, serial_not_chosen_reason=reason)
+    rc, out, gate = _fake_go(fake_cell, doc, by_id_dir=by_id)
+    assert rc == 1
+    assert (f"[!!] Serial port: {serial} (the default). The gate did not choose the serial device by itself: "
+            f"{reason}") in out
+    assert f"       serial_port: {by_id}/usb-Some_Board-if00" in out
+    assert "     Then restart the gate: it reads gate.yaml only when it starts. go-live never restarts it." in out
+    assert not [r for r in gate.requests if r[0] == "POST"]

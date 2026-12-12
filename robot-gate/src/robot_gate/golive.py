@@ -67,7 +67,7 @@ CHECK_PASSED = "Live check passed. Good until {until}."
 DRIFT_NEXT = "The arm is not in its rest pose."
 POWER_NEXT = "Check that the arm's power is on (the servo supply, not only USB)."
 CHECK_RUN_DONE = "Recorded a check run at the gate. Nothing moved."
-HOLD_LATCHED = "HOLD is latched. Clear it on the robot's own screen (robot-gate console, with the clear token)."
+HOLD_LATCHED = "HOLD is latched. Clear it at the robot: on the gate's console page, with the clear token."
 ALL_DONE = "Ready for a real move."
 VOIDS = "This voids the live check and the E-stop statement."
 
@@ -290,8 +290,9 @@ class SerialCheck:
     port: str
     source: str
     candidates: int
-    problem: str | None  # None, "unknown", "missing" or "ambiguous"
+    problem: str | None  # None, "unknown", "missing", "ambiguous" or "not_chosen"
     by_id: list[str] = field(default_factory=list)
+    not_chosen: str = ""  # the gate's serial_not_chosen_reason, when it fell back to its default
 
     def row(self) -> Row:
         words = SOURCE_WORDS.get(self.source, "the default")
@@ -302,6 +303,9 @@ class SerialCheck:
         if self.problem == "ambiguous":
             return Row("serial_port", BAD, f"Serial port: {self.port} ({words}), with {self.candidates} serial "
                                            "devices in /dev/serial/by-id. The gate cannot tell which one is the arm")
+        if self.problem == "not_chosen":
+            return Row("serial_port", BAD, f"Serial port: {self.port} ({words}). The gate did not choose the serial "
+                                           f"device by itself: {self.not_chosen}")
         return Row("serial_port", OK, f"Serial port: {self.port} ({words})")
 
 
@@ -317,15 +321,18 @@ def serial_check(ready: dict[str, Any], *, exists: Callable[[str], bool] | None 
     source = lc.get("serial_port_source") if lc.get("serial_port_source") in SOURCE_WORDS else "fallback"
     cands = _count(lc.get("serial_candidates"))
     links = [str(p) for p in by_id_links(by_id_dir or BY_ID_DIR)]
+    not_chosen = safe_text(lc.get("serial_not_chosen_reason"), 300) if source == "fallback" else ""
     if not port:
         problem: str | None = "unknown"
     elif not exists(port):
         problem = "missing"
     elif cands > 1 and source == "fallback":
         problem = "ambiguous"
+    elif not_chosen:
+        problem = "not_chosen"
     else:
         problem = None
-    return SerialCheck(port, source, cands, problem, links)
+    return SerialCheck(port, source, cands, problem, links, not_chosen)
 
 
 def serial_fix_lines(sc: SerialCheck, cell: Path, gate_unit: str | None) -> list[str]:
@@ -350,7 +357,7 @@ def serial_fix_lines(sc: SerialCheck, cell: Path, gate_unit: str | None) -> list
 
 
 def checklist(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list[Any],
-              serial: SerialCheck, link_problem: str | None = None) -> list[Row]:
+              serial: SerialCheck, link_problem: str | None = None, cell: Path | None = None) -> list[Row]:
     """The rows: a symbol and words each, the step words of 4.2 where they apply."""
     rows: list[Row] = []
     gate = ready.get("gate") if isinstance(ready.get("gate"), dict) else {}
@@ -372,6 +379,8 @@ def checklist(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
                                             "their HOLD button"))
     if ready.get("hold_latched") is True:
         rows.append(Row("hold_latched", BAD, HOLD_LATCHED.rstrip(".")))
+    if pc.manifest_invalid(ready):
+        rows.append(Row("manifest_invalid", BAD, "ROBOT.md does not verify. Someone changed it after it was signed"))
     if ready.get("blocked_by") == "watchdog":
         rows.append(Row("watchdog", BAD, "The watchdog the gate is set to use does not answer, so the motors "
                                          "cannot be turned on"))
@@ -455,7 +464,7 @@ def checklist(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
 
 
 def next_line(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list[Any],
-              serial: SerialCheck, link_problem: str | None = None) -> str | None:
+              serial: SerialCheck, link_problem: str | None = None, cell: Path | None = None) -> str | None:
     """The one "Next:" step for the read-only checklist, or None when ready."""
     nxt = ready.get("next")
     if loose:
@@ -463,7 +472,9 @@ def next_line(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
     if link_problem:
         return "robot-gate phone status (the phone link is not answering as itself)"
     if nxt == "hold_latched":
-        return "clear the HOLD on the robot's own screen (robot-gate console, with the clear token)"
+        return "clear the HOLD at the robot: on the gate's console page, with the clear token"
+    if pc.manifest_invalid(ready):
+        return pc.MANIFEST_INVALID_SENTENCE.format(dir=shlex.quote(str(cell)) if cell is not None else "<cell folder>")
     if nxt == "watchdog":
         return "start the watchdog the gate is set to use, then robot-gate go-live"
     if nxt in ("pair", "enroll"):
@@ -1092,7 +1103,7 @@ class _GoLive:
         return [f"{OK} The gate answers at {self.gate.url} (robot-gate {__version__}), cell {self.cell}."]
 
     def print_checklist(self, ready: dict[str, Any]) -> list[Row]:
-        rows = checklist(ready, link=self.link, loose=self.loose, serial=self.serial(ready),
+        rows = checklist(ready, link=self.link, loose=self.loose, serial=self.serial(ready), cell=self.cell,
                          link_problem=self.link_problem)
         for ln in self.header():
             self.term.line(ln)
@@ -1105,9 +1116,11 @@ class _GoLive:
     def read_only(self, ready: dict[str, Any], *, as_json: bool, why: str | None) -> int:
         serial = self.serial(ready)
         is_ready = ready.get("next") == "ready" and not self.loose
-        nxt = next_line(ready, link=self.link, loose=self.loose, serial=serial, link_problem=self.link_problem)
+        nxt = next_line(ready, link=self.link, loose=self.loose, serial=serial, link_problem=self.link_problem,
+                        cell=self.cell)
         if as_json:
-            rows = checklist(ready, link=self.link, loose=self.loose, serial=serial, link_problem=self.link_problem)
+            rows = checklist(ready, link=self.link, loose=self.loose, serial=serial, link_problem=self.link_problem,
+                             cell=self.cell)
             payload = {
                 "ok": is_ready, "ready": is_ready, "read_only": True,
                 "gate": self.gate.url if self.gate else None, "cell": str(self.cell),
@@ -1146,6 +1159,9 @@ class _GoLive:
                             'them: uv tool install --reinstall "robot-gate[robot]", then restart the gate.', 2)
         if ready.get("hold_latched") is True:
             raise self.fail(HOLD_LATCHED, 1, ["Next: robot-gate go-live, after the HOLD is cleared"])
+        if pc.manifest_invalid(ready):
+            raise self.fail(pc.MANIFEST_INVALID_SENTENCE.format(dir=shlex.quote(str(self.cell))), 1,
+                            ["   Nothing was done."])
         if ready.get("blocked_by") == "watchdog":
             raise self.fail("The watchdog the gate is set to use does not answer, so the motors cannot be turned on.",
                             1, ["Next: start that watchdog, then robot-gate go-live"])
@@ -1160,8 +1176,8 @@ class _GoLive:
         # A phone and an approver.
         approvers = ready.get("approvers") if isinstance(ready.get("approvers"), dict) else {}
         if step_done(ready, "enroll") is False and safe_text(approvers.get("problem"), 40) == "failed":
-            raise self.fail("ROBOT.md's signature does not verify, so its approvers do not count. If you changed it "
-                            f"on purpose: robot-gate sign --dir {shlex.quote(str(self.cell))}", 1)
+            raise self.fail(pc.MANIFEST_INVALID_SENTENCE.format(dir=shlex.quote(str(self.cell))), 1,
+                            ["   Its approvers do not count until then."])
         if step_done(ready, "pair") is False or step_done(ready, "enroll") is False:
             t.line(RUN_PAIR)
             raise Stop(1)
@@ -1281,6 +1297,9 @@ class _GoLive:
                 self.mark(OK, "Recorded the arm's rest pose. A live check from before no longer counts.")
                 return
             raise self.fail("The gate answered, but it does not count the rest pose as recorded.", 1)
+        plain_words = pc.code_sentence(r.code(), self.cell)
+        if plain_words:
+            raise self.fail(plain_words, 1)
         if r.status == 503:
             raise self.fail("The servos did not answer, so the rest pose was not recorded. " + POWER_NEXT, 1)
         if r.status == 409:
@@ -1301,6 +1320,9 @@ class _GoLive:
         tok = token_sentence(self.gate, r)
         if tok:
             raise self.fail(tok, 1)
+        plain_words = pc.code_sentence(r.code(), self.cell)
+        if plain_words:
+            raise self.fail(plain_words, 1)
         if r.status == 409:
             raise self.fail(f"The gate did not run the live check now: {r.reason()}", 1,
                             ["Next: robot-gate go-live, when the other check is done"])
@@ -1381,6 +1403,9 @@ class _GoLive:
         doc = r.doc or {}
         allowed = r.status == 200 and doc.get("approved") is True and doc.get("decision") == "ALLOW"
         if not allowed:
+            plain_words = pc.code_sentence(r.code(), self.cell)
+            if plain_words:
+                raise self.fail(plain_words, 1, ["   No check run was recorded."])
             raise self.fail(f"The gate did not record the check run: {r.reason()}", 1)
         after = self.ready()
         ev = after.get("evidence") if isinstance(after.get("evidence"), dict) else {}
