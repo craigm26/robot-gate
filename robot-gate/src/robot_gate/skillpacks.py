@@ -21,8 +21,9 @@ from typing import Any
 import yaml
 
 from .bounded_bridge import build_envelope_doc, sha256_canonical, validate_envelope_doc
-from .gate import GateConfig
+from .gate import GateConfig, refuse_if_served
 from .manifest import (
+    manifest_lock,
     generate_ed25519_keypair,
     load_manifest,
     render_preset_manifest,
@@ -256,21 +257,26 @@ def install_skill_pack(
         raise ValueError(f"Unknown skill pack '{pack_id}'. Available: {sorted(SKILL_PACK_CATALOG)}")
     sp = SKILL_PACK_CATALOG[pack_id]
     root = Path(target_dir).resolve()
+    # Never into a folder a gate serves now: nothing is written (CellFolderServed).
+    refuse_if_served(root)
     root.mkdir(parents=True, exist_ok=True)
 
-    # 1. Write ROBOT.md + GateConfig + optional signing (ML-DSA-65 + Ed25519)
+    # 1. Write ROBOT.md + GateConfig + optional signing (ML-DSA-65 + Ed25519), under the
+    # manifest lock every writer of ROBOT.md holds.
     manifest_path = root / "ROBOT.md"
-    manifest_path.write_text(render_preset_manifest(sp.manifest_preset, organization=organization), encoding="utf-8")
     cfg = GateConfig(
         embodiment=sp.manifest_preset.replace("-", "_"),
         require_signed_manifest=sign,
         signing_kid=f"{pack_id}-key-1",
     )
-    if sign:
-        priv = root / cfg.private_key_path  # type: ignore[operator]
-        pub = root / cfg.public_key_path  # type: ignore[operator]
-        generate_ed25519_keypair(priv, pub)
-        sign_manifest(manifest_path, priv, cfg.signing_kid)
+    with manifest_lock(root):
+        refuse_if_served(root)
+        manifest_path.write_text(render_preset_manifest(sp.manifest_preset, organization=organization), encoding="utf-8")
+        if sign:
+            priv = root / cfg.private_key_path  # type: ignore[operator]
+            pub = root / cfg.public_key_path  # type: ignore[operator]
+            generate_ed25519_keypair(priv, pub)
+            sign_manifest(manifest_path, priv, cfg.signing_kid)
     cfg.save(root / "gate.yaml")
 
     # 2. Capture initial baseline snapshot & validate Envelope 0.2 via public bounded-embodiment

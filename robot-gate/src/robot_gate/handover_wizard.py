@@ -67,6 +67,7 @@ from .manifest import (
     EmbodimentSpec,
     generate_signing_keypair,
     load_manifest,
+    manifest_lock,
     render_preset_manifest,
     sign_manifest,
 )
@@ -316,6 +317,17 @@ def _render_handover_manifest(preset: str, organization: str) -> str:
     )
 
 
+def _refuse_if_served(root: Path) -> None:
+    """A HandoverError (exit 2, ``GATE_ALREADY_SERVING``) when a gate serves ``root`` now: the
+    scaffold writes a new ROBOT.md and cell key, never under a serving gate."""
+    from .gate import CODE_GATE_ALREADY_SERVING, serving_gate_info, serving_refusal_sentence
+
+    if serving_gate_info(root) is not None:
+        raise HandoverError(
+            serving_refusal_sentence(root), exit_code=2, details={"code": CODE_GATE_ALREADY_SERVING}
+        )
+
+
 def _auto_initialize_workspace(
     root: Path,
     *,
@@ -328,14 +340,11 @@ def _auto_initialize_workspace(
             f"Unknown preset '{preset}'. Choose from: {', '.join(HANDOVER_PRESET_CHOICES)}",
             exit_code=2,
         )
+    _refuse_if_served(root)
     root.mkdir(parents=True, exist_ok=True)
     manifest_path = root / "ROBOT.md"
     gate_yaml = root / "gate.yaml"
 
-    manifest_path.write_text(
-        _render_handover_manifest(preset, organization=organization),
-        encoding="utf-8",
-    )
     emb_name = preset.replace("-", "_")
     cfg = GateConfig(
         embodiment=emb_name,
@@ -344,8 +353,15 @@ def _auto_initialize_workspace(
     )
     priv = root / str(cfg.private_key_path)
     pub = root / str(cfg.public_key_path)
-    generate_signing_keypair(priv, pub)
-    sign_manifest(manifest_path, priv, cfg.signing_kid)
+    # Under the manifest lock every writer of ROBOT.md holds.
+    with manifest_lock(root):
+        _refuse_if_served(root)
+        manifest_path.write_text(
+            _render_handover_manifest(preset, organization=organization),
+            encoding="utf-8",
+        )
+        generate_signing_keypair(priv, pub)
+        sign_manifest(manifest_path, priv, cfg.signing_kid)
 
     # Strictly L0_OBSERVE (motors locked, read-only default)
     trust_path = root / ".robot-gate" / "trust_ladder.json"

@@ -44,7 +44,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping
 
-from .audit import append_audit_record
+from .audit import append_audit_record, scan_audit_lines
 from .gate_decisions import (
     ALLOW as _GD_ALLOW,
     DEFAULT_LOG_REL as _GD_LOG_REL,
@@ -83,6 +83,8 @@ CODE_HOLD_DURING_DISPATCH = "SOFTWARE_HOLD_LATCHED"
 CODE_CELL_KEY = "HITL_CELL_KEY_UNAVAILABLE"
 CODE_L3_NOT_OFFERED = "HITL_L3_NOT_OFFERED"
 CODE_DECISION_LOG = "HITL_DECISION_LOG_FAILED"
+#: An evidence dry run asked for no card to be waiting, and one was (nothing was drawn).
+CODE_DRY_RUN_STATE_CHANGED = "DRY_RUN_STATE_CHANGED"
 
 # --- Plan kinds the gate can hold for approval --------------------------------
 PLAN_KIND_INTENT = "intent.plan"
@@ -374,7 +376,11 @@ class HitlGate:
         self._estop_request: dict[str, PendingItem] = {}
         self._attestation: dict[str, Attestation] = {}
         self._throttle: dict[str, dict[str, float]] = {}
+        #: Approved or lease moves being dispatched right now, on any thread (gate-wide).
+        self._dispatches_in_flight = 0
         self.spent_error: str | None = None
+        #: Torn audit lines skipped when the spent set was rebuilt (line numbers).
+        self.spent_torn_lines: list[int] = []
         self.spent: Any = None
         self.decisions = GateDecisionLog(runtime.root / _GD_LOG_REL)
         self._load_spent()
@@ -566,36 +572,58 @@ class HitlGate:
     def approvers(self) -> tuple[Any, ...]:
         """Approvers pinned in the signed ROBOT.md. Raises :class:`HitlDenied` unless the
         manifest is signed, its signature verifies, and the envelope has not drifted."""
+        approvers, _entries, problem, reason = self.approvers_detail()
+        if problem is not None:
+            raise HitlDenied(
+                CODE_UNAVAILABLE if problem == "not_installed" else CODE_APPROVERS_UNAVAILABLE, reason
+            )
+        if not approvers:
+            raise HitlDenied(CODE_APPROVERS_UNAVAILABLE, "the signed ROBOT.md declares no safety.hitl_approvers")
+        return approvers
+
+    def approvers_detail(self) -> tuple[tuple[Any, ...], list[dict[str, Any]], str | None, str]:
+        """``(approvers, raw entries, problem word, reason)`` from the signed ROBOT.md, never raising.
+
+        The problem word is None when the manifest verified (an empty list is then the normal
+        state before the first enrollment), else one of ``not_installed`` (rcan.hitl missing),
+        ``missing`` (no ROBOT.md or no public key to check it) or ``failed`` (the signature,
+        the envelope or the approver list did not verify). The reason is the full sentence for
+        logs and refusals; the word is what status screens show.
+        """
         if _rh is None:
-            raise HitlDenied(CODE_UNAVAILABLE, "rcan>=3.11 (rcan.hitl) is not installed; live actions stay refused")
+            return (), [], "not_installed", "rcan>=3.11 (rcan.hitl) is not installed; live actions stay refused"
         from .gate import resolve_key_file
         from .manifest import load_manifest, verify_manifest_signature
 
         cfg = self.runtime.config
         md_path = self._manifest_path()
         if not md_path.exists():
-            raise HitlDenied(CODE_APPROVERS_UNAVAILABLE, "ROBOT.md not found")
+            return (), [], "missing", "ROBOT.md not found"
         pub_path = resolve_key_file(self.runtime.root / cfg.public_key_path) if cfg.public_key_path else None
         if pub_path is None or not pub_path.exists():
-            raise HitlDenied(
-                CODE_APPROVERS_UNAVAILABLE,
-                "approvers are read only from a signed ROBOT.md, and no public key is configured to check it",
+            return (), [], "missing", (
+                "approvers are read only from a signed ROBOT.md, and no public key is configured to check it"
             )
-        sig = verify_manifest_signature(md_path, pub_path, expected_kid=cfg.signing_kid)
+        try:
+            sig = verify_manifest_signature(md_path, pub_path, expected_kid=cfg.signing_kid)
+        except Exception as exc:  # noqa: BLE001 - a broken key file is a failed check
+            return (), [], "failed", f"ROBOT.md signature could not be checked ({type(exc).__name__})"
         if not sig.valid:
-            raise HitlDenied(CODE_APPROVERS_UNAVAILABLE, f"ROBOT.md signature did not verify ({sig.reason})")
+            return (), [], "failed", f"ROBOT.md signature did not verify ({sig.reason})"
         prov_ok, prov_msg = self.runtime._verify_manifest_and_envelope_provenance()
         if not prov_ok:
-            raise HitlDenied(CODE_APPROVERS_UNAVAILABLE, prov_msg)
+            return (), [], "failed", prov_msg
         try:
-            approvers = _rh.approvers_from_manifest(load_manifest(md_path).data.get("safety"))
+            safety = load_manifest(md_path).data.get("safety")
+            approvers = _rh.approvers_from_manifest(safety)
         except ValueError as exc:
-            raise HitlDenied(CODE_APPROVERS_UNAVAILABLE, f"safety.hitl_approvers is malformed ({exc})") from exc
-        if not approvers:
-            raise HitlDenied(CODE_APPROVERS_UNAVAILABLE, "the signed ROBOT.md declares no safety.hitl_approvers")
-        return approvers
+            return (), [], "failed", f"safety.hitl_approvers is malformed ({exc})"
+        raw = safety.get("hitl_approvers") if isinstance(safety, dict) else None
+        entries = [dict(e) for e in raw if isinstance(e, dict)] if isinstance(raw, list) else []
+        return tuple(approvers), entries, None, "approvers_verified"
 
-    def estop_device_ids(self) -> list[str]:
+    def estop_devices(self) -> list[dict[str, str]]:
+        """``safety.estop.devices`` entries that carry an id: ``{"id", "label", "location"}``."""
         try:
             data = self._manifest_data()
         except Exception:
@@ -607,7 +635,32 @@ class HitlGate:
         raw = estop.get("devices") if isinstance(estop, dict) else None
         if not isinstance(raw, list):
             return []
-        return [str(e["id"]) for e in raw if isinstance(e, dict) and isinstance(e.get("id"), str) and e["id"]]
+        out: list[dict[str, str]] = []
+        for e in raw:
+            if isinstance(e, dict) and isinstance(e.get("id"), str) and e["id"]:
+                out.append(
+                    {
+                        "id": str(e["id"]),
+                        "label": str(e.get("label") or ""),
+                        "location": str(e.get("location") or ""),
+                    }
+                )
+        return out
+
+    @staticmethod
+    def estop_location_is_placeholder(location: str) -> bool:
+        """A location still starting with "TODO" (robot-md's scaffold writes one) is not a
+        declaration: nobody has said yet where the red button is."""
+        return str(location or "").lstrip().startswith("TODO")
+
+    def estop_device_ids(self) -> list[str]:
+        """Ids of the declared E-stop devices. A device whose location still starts with "TODO"
+        does not count (see :meth:`estop_placeholder_ids`)."""
+        return [d["id"] for d in self.estop_devices() if not self.estop_location_is_placeholder(d["location"])]
+
+    def estop_placeholder_ids(self) -> list[str]:
+        """Ids of E-stop devices whose location still starts with "TODO"."""
+        return [d["id"] for d in self.estop_devices() if self.estop_location_is_placeholder(d["location"])]
 
     def cell_key(self) -> Any:
         """The cell's signing key as an ``rcan.hitl.HybridKey``. Raises :class:`HitlDenied`."""
@@ -653,10 +706,15 @@ class HitlGate:
         records: list[dict[str, Any]] = []
         try:
             if self.audit_path.exists():
-                for line in self.audit_path.read_text(encoding="utf-8").splitlines():
-                    if not line.strip():
-                        continue
-                    rec = json.loads(line)
+                # A torn line (a write cut short by a power cut or a full disk) is skipped and
+                # reported: it cannot hold an approval that could be used again, because pending
+                # approvals live only in memory and are gone after a restart. Any other damage
+                # still fails closed.
+                scan = scan_audit_lines(self.audit_path.read_bytes())
+                if scan.problem is not None:
+                    raise ValueError(scan.problem)
+                self.spent_torn_lines = list(scan.torn_lines)
+                for _idx, rec in scan.records:
                     if rec.get("event") == SPENT_AUDIT_EVENT:
                         records.append(rec.get("details") or {})
             self.spent = _rh.SpentApprovals.rebuild(records, now_ms=self.now_ms(), journal=self._journal)
@@ -737,10 +795,24 @@ class HitlGate:
         if _rh is None:
             raise HitlDenied(CODE_UNAVAILABLE, "rcan>=3.11 (rcan.hitl) is not installed")
         ids = self.estop_device_ids()
-        if not ids:
+        placeholders = self.estop_placeholder_ids()
+        if stop_device_id and stop_device_id in placeholders:
             raise HitlDenied(
                 CODE_ESTOP_ATTESTATION_REQUIRED,
-                "ROBOT.md declares no safety.estop.devices; declare the hardwired E-stop and re-sign",
+                f"E-stop {stop_device_id!r} has no location yet (it still starts with TODO); "
+                "at the robot, run robot-gate go-live to declare where the red E-stop is",
+            )
+        if not ids:
+            if placeholders:
+                raise HitlDenied(
+                    CODE_ESTOP_ATTESTATION_REQUIRED,
+                    "the E-stop in ROBOT.md has no location yet (it still starts with TODO); "
+                    "at the robot, run robot-gate go-live to declare where the red E-stop is",
+                )
+            raise HitlDenied(
+                CODE_ESTOP_ATTESTATION_REQUIRED,
+                "ROBOT.md declares no safety.estop.devices; at the robot, run robot-gate go-live "
+                "to declare the hardwired E-stop",
             )
         device = stop_device_id or ids[0]
         if device not in ids:
@@ -833,6 +905,14 @@ class HitlGate:
         # Opaque, non-secret value required by the COMMAND schema (16-512 chars). Never a bearer.
         return "robot-gate-hitl-" + hashlib.sha256(self.ruri().encode("utf-8")).hexdigest()[:24]
 
+    def current_estop_request(self) -> PendingItem | None:
+        """The outstanding E-stop statement request, or None (also once it expired)."""
+        with self._lock:
+            est = self._estop_request.get(self.cell_id())
+        if est is not None and self.now_ms() > est.expires_at_ms:
+            return None
+        return est
+
     def current_pending(self) -> PendingItem | None:
         with self._lock:
             item = self._pending.get(self.cell_id())
@@ -856,6 +936,7 @@ class HitlGate:
         extras: dict[str, Any] | None = None,
         scope: str | None = None,
         ttl_s: float | None = None,
+        only_if_none_waiting: bool = False,
     ) -> PendingItem:
         key = self.cell_key()
         msg = _rh.build_pending_auth(
@@ -894,6 +975,15 @@ class HitlGate:
         )
         with self._lock:
             replaced = self._pending.get(self.cell_id())
+            if (
+                only_if_none_waiting
+                and replaced is not None
+                and self.now_ms() <= replaced.expires_at_ms
+            ):
+                raise HitlDenied(
+                    CODE_DRY_RUN_STATE_CHANGED,
+                    "a card is already waiting on the phone; this dry run drew none and recorded nothing",
+                )
             self._pending[self.cell_id()] = item  # one pending item per cell: newest wins
         self._audit(
             "hitl.pending",
@@ -934,8 +1024,12 @@ class HitlGate:
         confidence: float,
         display: dict[str, Any],
         extras: dict[str, Any] | None = None,
+        only_if_none_waiting: bool = False,
     ) -> PendingItem:
-        """Hold a dry-run-approved plan for a person's approval (``plan.execute``)."""
+        """Hold a dry-run-approved plan for a person's approval (``plan.execute``).
+
+        With ``only_if_none_waiting`` a card that is already waiting is never replaced:
+        :class:`HitlDenied` ``DRY_RUN_STATE_CHANGED`` instead (checked under the card lock)."""
         if _rh is None:
             raise HitlDenied(CODE_UNAVAILABLE, "rcan>=3.11 (rcan.hitl) is not installed")
         p_hash = plan_hash_of(plan_bytes)
@@ -951,6 +1045,7 @@ class HitlGate:
             plan=plan,
             plan_bytes=plan_bytes,
             extras=extras,
+            only_if_none_waiting=only_if_none_waiting,
         )
 
     def evidence_audit_hashes(self) -> list[str]:
@@ -1224,10 +1319,12 @@ class HitlGate:
         self.spend(approval)
         self._refuse_if_stopped("dispatch")
         self._tls.ticket = approval.thought_id
+        self._enter_dispatch()
         try:
             yield
         finally:
             self._tls.ticket = None
+            self._leave_dispatch()
 
     @contextlib.contextmanager
     def lease_dispatch(self, *, lease_id: str, principal: str, authority: str, cmd: dict[str, Any]) -> Iterator[None]:
@@ -1253,13 +1350,27 @@ class HitlGate:
         except Exception as exc:  # pragma: no cover - record_decision(strict) raises HitlDenied
             raise HitlDenied(CODE_DECISION_LOG, str(exc)) from exc
         self._tls.ticket = f"lease:{lease_id}"
+        self._enter_dispatch()
         try:
             yield
         finally:
             self._tls.ticket = None
+            self._leave_dispatch()
 
     def dispatch_active(self) -> bool:
         return bool(getattr(self._tls, "ticket", None))
+
+    def _enter_dispatch(self) -> None:
+        with self._lock:
+            self._dispatches_in_flight += 1
+
+    def _leave_dispatch(self) -> None:
+        with self._lock:
+            self._dispatches_in_flight = max(0, self._dispatches_in_flight - 1)
+
+    def moves_in_flight(self) -> int:
+        """How many approved or lease moves are being dispatched right now, on any thread."""
+        return int(self._dispatches_in_flight)
 
     def reject(self, authorization: Any) -> dict[str, Any]:
         """A person's REJECT of the pending item: verify the signature, then drop the item."""
@@ -1330,9 +1441,11 @@ class HitlGate:
 
     def _guarded(self, orig: Callable[..., Any], name: str) -> Callable[..., Any]:
         def guarded(*args: Any, **kwargs: Any) -> Any:
-            # The check and the write run under the runtime lock, which latch_estop/engage_hold
-            # also take: a HOLD either lands before the check (the write is refused) or waits
-            # for this one goal-position write to be sent. It never slips in between.
+            # The check and the write run under the runtime lock, which the rest of a HOLD
+            # (latch_estop, engage_hold) also takes. The HOLD's latch flag is set first, without
+            # that lock, so it can land between this check and this write: then this one
+            # goal-position write, already checked, is still sent, and every write after it
+            # sees the latch and is refused.
             lock = getattr(self.runtime, "_lock", None) or contextlib.nullcontext()
             with lock:
                 problem: str | None = None

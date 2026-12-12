@@ -20,11 +20,23 @@ no-downgrade and `require_pq` rules. robot-md-gateway refuses it; re-sign to v=3
 from __future__ import annotations
 
 import base64
+import contextlib
 import math
+import os
 import re
+import secrets
+import stat
+import threading
+import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+try:  # POSIX: one writer of ROBOT.md at a time across processes
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms fall back to a process-local lock
+    fcntl = None  # type: ignore[assignment]
 
 import yaml
 
@@ -437,16 +449,187 @@ def generate_signing_keypair(private_key_path: Path, public_key_path: Path) -> t
 generate_ed25519_keypair = generate_signing_keypair
 
 
-def sign_manifest(manifest_path: Path, private_key_path: Path, kid: str) -> str:
-    """Sign a ROBOT.md in place with a v=3 (pqc-hybrid-v1) footer, exactly as `robot-md
-    sign-manifest` does. Returns the signature value."""
-    raw = manifest_path.read_text(encoding="utf-8")
-    body, _, _ = _strip_sig_footer(raw)
+#: The manifest lock: an exclusive ``flock`` on this file (relative to the cell folder) is held
+#: around every read, change, sign and replace of ROBOT.md, by the gate and by the commands that
+#: change a cell's ROBOT.md (estop add, sign, init, connect, demo --ros2).
+MANIFEST_LOCK_REL = ".robot-gate/manifest.lock"
+#: How long a writer waits for the manifest lock before it gives up (seconds).
+MANIFEST_LOCK_WAIT_S = 10.0
+
+
+class ManifestLockBusy(TimeoutError):
+    """Another process (or thread) is changing ROBOT.md; nothing was changed."""
+
+
+class ManifestWriteError(OSError):
+    """ROBOT.md could not be signed or written; the file is as it was. No path in the text."""
+
+
+class ManifestChangedError(ManifestWriteError):
+    """ROBOT.md on disk is no longer the text that was read and signed; it was not replaced."""
+
+
+def _read_manifest_now(path: Path) -> str | None:
+    """ROBOT.md's text as ``Path.read_text`` reads it (UTF-8, universal newlines), or None when it
+    is missing or is not a regular file. Opened without blocking."""
+    import io
+
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    try:
+        return io.TextIOWrapper(io.BytesIO(b"".join(chunks)), encoding="utf-8").read()
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+class _ManifestLock:
+    """One per lock file in this process: a thread lock plus the ``flock``, re-entrant for the
+    thread that holds it (so a caller that holds the lock can call ``sign_manifest``)."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.rlock = threading.RLock()
+        self.depth = 0
+        self.fd: int | None = None
+
+
+_MANIFEST_LOCKS: dict[str, _ManifestLock] = {}
+_MANIFEST_LOCKS_GUARD = threading.Lock()
+
+
+def manifest_lock_path(cell_root: Path) -> Path:
+    return Path(cell_root) / MANIFEST_LOCK_REL
+
+
+@contextlib.contextmanager
+def manifest_lock(cell_root: Path, *, timeout_s: float | None = None) -> Iterator[None]:
+    """Hold the cell's manifest lock. Waits up to ``timeout_s`` (default
+    ``MANIFEST_LOCK_WAIT_S``), then raises :class:`ManifestLockBusy`. ``OSError`` when the
+    lock file cannot be opened."""
+    from .secret_modes import make_private_dir
+
+    path = manifest_lock_path(cell_root)
+    key = os.path.abspath(path)
+    with _MANIFEST_LOCKS_GUARD:
+        lock = _MANIFEST_LOCKS.setdefault(key, _ManifestLock(path))
+    wait = MANIFEST_LOCK_WAIT_S if timeout_s is None else max(0.0, float(timeout_s))
+    deadline = time.monotonic() + wait
+    if not lock.rlock.acquire(timeout=wait):
+        raise ManifestLockBusy("another command is changing ROBOT.md")
+    try:
+        if lock.depth == 0:
+            make_private_dir(path.parent)
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            fd = os.open(str(path), flags, 0o600)
+            if fcntl is not None:
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            os.close(fd)
+                            raise ManifestLockBusy("another command is changing ROBOT.md") from None
+                        time.sleep(0.05)
+            lock.fd = fd
+        lock.depth += 1
+    except BaseException:
+        lock.rlock.release()
+        raise
+    try:
+        yield
+    finally:
+        lock.depth -= 1
+        if lock.depth == 0 and lock.fd is not None:
+            fd, lock.fd = lock.fd, None
+            os.close(fd)  # closing the descriptor lets go of the flock
+        lock.rlock.release()
+
+
+def sign_manifest_text(text: str, private_key_path: Path, kid: str) -> tuple[str, str]:
+    """``(signed text, signature value)``: ``text`` with any old footer replaced by a v=3
+    (pqc-hybrid-v1) footer, exactly as `robot-md sign-manifest` writes it. Touches no file."""
+    body, _, _ = _strip_sig_footer(text)
     body = body.rstrip("\n")
     key = pqsig.load_signing_key(private_key_path)
     sig_value = key.sign(manifest_preimage(body))
     signed_text = f"{body}\n<!-- ROBOT-MD-SIG v=3 kid={kid} pq_kid={key.pq_kid} sig={sig_value} -->\n"
-    manifest_path.write_text(signed_text, encoding="utf-8")
+    return signed_text, sig_value
+
+
+def write_manifest_text(manifest_path: Path, text: str, *, expected_current: str | None = None) -> None:
+    """Put ``text`` in place of ROBOT.md in one step: a temporary file beside it, flushed to
+    disk, then renamed over it. A reader sees the whole old file or the whole new one; on any
+    failure the file is as it was and :class:`ManifestWriteError` says why in plain words.
+    The caller holds the manifest lock.
+
+    ``expected_current``: the text the caller read and signed from. Just before the rename
+    ROBOT.md is read again; when it is no longer that text (another writer that takes no lock
+    changed it meanwhile), nothing is replaced and :class:`ManifestChangedError` is raised."""
+    path = Path(manifest_path)
+    try:
+        mode: int | None = stat.S_IMODE(path.stat().st_mode)
+    except OSError:
+        mode = None
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(4)}")
+    try:
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0), 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
+        if expected_current is not None and _read_manifest_now(path) != expected_current:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise ManifestChangedError("ROBOT.md changed while it was being signed")
+        os.replace(tmp, path)
+    except ManifestChangedError:
+        raise
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise ManifestWriteError(f"ROBOT.md could not be written ({type(exc).__name__})") from None
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+    with contextlib.suppress(OSError):  # the rename itself to disk; best effort
+        dfd = os.open(str(path.parent), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+
+
+def sign_manifest(manifest_path: Path, private_key_path: Path, kid: str) -> str:
+    """Sign a ROBOT.md with a v=3 (pqc-hybrid-v1) footer, exactly as `robot-md sign-manifest`
+    does, and return the signature value. It signs what is in the file: read once, sign in
+    memory, then :func:`write_manifest_text`. On any failure ROBOT.md is as it was.
+
+    A caller that changes a cell's ROBOT.md holds the cell's manifest lock around the read, the
+    change and this call (:func:`manifest_lock`); this function does not take it, so a caller
+    that holds the lock its own way never waits on itself."""
+    raw = Path(manifest_path).read_text(encoding="utf-8")
+    signed_text, sig_value = sign_manifest_text(raw, private_key_path, kid)
+    write_manifest_text(Path(manifest_path), signed_text)
     return sig_value
 
 

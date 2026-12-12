@@ -57,6 +57,27 @@ UNAUTHENTICATED_PRINCIPAL = "unauthenticated"
 
 _THREAD_LOCK = threading.Lock()
 
+# The head each log had when this process last wrote it: (dev, ino, size, mtime_ns, ctime_ns) ->
+# (seq, hash) of the next record. Used only while all five still match after the file lock is
+# taken.
+_TAIL_CACHE: dict[str, tuple[tuple[int, int, int, int, int], tuple[int, str]]] = {}
+
+
+def _next_seq_and_prev(fd: int, size: int) -> tuple[int, str]:
+    """(seq, prev) for the next record, from the last line that parses, read backward from the
+    end. A torn or damaged line is skipped, never removed; verify_gate_decisions reports it."""
+    from .audit import _iter_lines_backward
+
+    for raw in _iter_lines_backward(fd, size, stat_field="append_bytes_read"):
+        if not raw.strip():
+            continue
+        try:
+            last = json.loads(raw.decode("utf-8"))
+            return int(last["seq"]) + 1, str(last["hash"])
+        except (ValueError, UnicodeDecodeError, KeyError, TypeError):
+            continue
+    return 0, GENESIS
+
 
 class GateDecisionError(ValueError):
     """A record that must not be written (for example ``allow`` with no authority)."""
@@ -67,14 +88,30 @@ def record_hash(record: Mapping[str, Any]) -> str:
     return sha256_jcs({k: v for k, v in record.items() if k != "hash"})
 
 
-def _read_rows(path: Path) -> list[dict[str, Any]]:
+def read_rows_with_errors(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    """Every record that parses, and one error per line that does not ("line N: ..."). A torn
+    or damaged line never hides the other records."""
     if not path.exists():
-        return []
+        return [], []
     rows: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            rows.append(json.loads(line))
-    return rows
+    errors: list[str] = []
+    for idx, raw in enumerate(path.read_bytes().split(b"\n"), start=1):
+        if not raw.strip():
+            continue
+        try:
+            rec = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            errors.append(f"line {idx}: not complete JSON ({exc})")
+            continue
+        if not isinstance(rec, dict):
+            errors.append(f"line {idx}: not a JSON object")
+            continue
+        rows.append(rec)
+    return rows, errors
+
+
+def _read_rows(path: Path) -> list[dict[str, Any]]:
+    return read_rows_with_errors(path)[0]
 
 
 class GateDecisionLog:
@@ -84,7 +121,11 @@ class GateDecisionLog:
         self.path = Path(path)
 
     def read(self) -> list[dict[str, Any]]:
+        """Every record that parses (a damaged line is skipped; see :meth:`read_with_errors`)."""
         return _read_rows(self.path)
+
+    def read_with_errors(self) -> tuple[list[dict[str, Any]], list[str]]:
+        return read_rows_with_errors(self.path)
 
     def append(
         self,
@@ -116,19 +157,29 @@ class GateDecisionLog:
         if decision in (CLAMP, REJECT, STOP) and not (isinstance(reason, str) and reason):
             raise GateDecisionError(f"a {decision!r} record needs a reason")
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        key = os.path.abspath(self.path)
         with _THREAD_LOCK:
+            # Same scheme as the audit log (robot_gate.audit.append_audit_record): the head is
+            # kept in memory with the file's identity and size, and on any mismatch only the end
+            # of the file is read. Cost does not grow with the log.
             fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
-            with os.fdopen(fd, "a+", encoding="utf-8") as f:
+            with os.fdopen(fd, "a+b", buffering=0) as f:
                 if fcntl is not None:
                     fcntl.flock(f.fileno(), fcntl.LOCK_EX)
                 try:
-                    f.seek(0)
-                    seq, prev = 0, GENESIS
-                    for line in f.read().splitlines():
-                        if not line.strip():
-                            continue
-                        last = json.loads(line)
-                        seq, prev = int(last["seq"]) + 1, str(last["hash"])
+                    st = os.fstat(f.fileno())
+                    ident = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                    cached = _TAIL_CACHE.get(key)
+                    needs_newline = False
+                    if st.st_size == 0:
+                        seq, prev = 0, GENESIS
+                    elif cached is not None and cached[0] == ident:
+                        seq, prev = cached[1]
+                    else:
+                        from .audit import _pread
+
+                        seq, prev = _next_seq_and_prev(f.fileno(), st.st_size)
+                        needs_newline = _pread(f.fileno(), 1, st.st_size - 1) != b"\n"
                     record: dict[str, Any] = {
                         "type": RECORD_TYPE,
                         "seq": seq,
@@ -145,9 +196,17 @@ class GateDecisionLog:
                     record["state_digest"] = state_digest
                     record["prev"] = prev
                     record["hash"] = record_hash(record)
-                    f.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
-                    f.flush()
+                    line = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
+                    view = memoryview((b"\n" if needs_newline else b"") + line.encode("utf-8"))
+                    while view:
+                        n = f.write(view)
+                        view = view[n or 0 :]
                     os.fsync(f.fileno())
+                    after = os.fstat(f.fileno())
+                    _TAIL_CACHE[key] = (
+                        (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns),
+                        (seq + 1, record["hash"]),
+                    )
                 finally:
                     if fcntl is not None:
                         fcntl.flock(f.fileno(), fcntl.LOCK_UN)
@@ -170,14 +229,23 @@ class GateDecisionVerifyResult:
         }
 
 
-def verify_gate_decisions(rows: Iterable[Mapping[str, Any]] | Path) -> GateDecisionVerifyResult:
+def verify_gate_decisions(
+    rows: Iterable[Mapping[str, Any]] | Path, *, line_errors: Iterable[str] = ()
+) -> GateDecisionVerifyResult:
     """Check every record against the ``bounded-embodiment`` ``gate-decision-0.1`` schema, the
-    ``seq``/``prev``/``hash`` chain, and the null-authority rule. Never raises."""
+    ``seq``/``prev``/``hash`` chain, and the null-authority rule. Never raises.
+
+    Given a path, a line that does not parse is reported ("line N: ...") and the records around
+    it are still checked; ``line_errors`` passes such errors along with rows read elsewhere."""
     from bounded_embodiment.schema import validate as be_validate
 
-    errors: list[str] = []
+    errors: list[str] = list(line_errors)
     try:
-        items = _read_rows(rows) if isinstance(rows, Path) else [dict(r) for r in rows]
+        if isinstance(rows, Path):
+            items, read_errors = read_rows_with_errors(rows)
+            errors.extend(read_errors)
+        else:
+            items = [dict(r) for r in rows]
     except (OSError, ValueError) as exc:
         return GateDecisionVerifyResult(False, 0, GENESIS, [f"unreadable: {exc}"])
     prev = GENESIS

@@ -67,6 +67,76 @@ Older Ed25519-only records still verify and are reported as "classical signature
 
 ---
 
+## Quick start: a robot and a phone
+
+```bash
+uv tool install "robot-gate[robot]"
+robot-gate init --dir ~/cell
+robot-gate install-systemd --user-unit --dir ~/cell --now     # starts the gate as a service
+robot-gate phone pair        # scan the QR, type the 6 digits the phone shows
+robot-gate go-live           # checklist; does what it can, says what is left
+```
+
+- `robot-gate init` makes a cell: `ROBOT.md` signed with a new key (ML-DSA-65 + Ed25519), `gate.yaml` and a placeholder baseline. The cell starts in L0 with motors locked. `--no-sign` makes an unsigned cell for trying things out; it cannot pair a phone.
+- `robot-gate install-systemd --user-unit --dir ~/cell --now` writes `~/.config/systemd/user/robot-gate.service` (the absolute path of the `robot-gate` you ran it with, no `User=`, no pre-start check), reloads your user manager, then enables and starts it. The gate listens on `127.0.0.1:8785` only: any other `--host` is refused, because go-live and the phone link reach the gate on 127.0.0.1. It does not start a second gate when a gate of 0.9.0 or later already serves the cell (it tries that gate's `serve.lock`) or when the port is taken. A gate older than 0.9.0 takes no serve lock: stop it first. When the new unit differs and the old one is not stopped (running, starting, restarting, stopping or failed), it asks before it replaces the file; without a terminal it refuses. It never restarts a running gate. If linger is off it says so: the gate then stops when you log out. Without `--now` it writes the unit and prints the line that starts it. `--user NAME` still prints a system unit for `/etc/systemd/system`. A cell path with a backslash or a control character is refused: a unit file cannot carry it safely.
+
+### Pairing a phone (`robot-gate phone pair`)
+
+A step for a person at the robot. It refuses without a terminal and when an AI agent session marker is set. Agents must not pair a phone, see the pairing QR or the match code, or handle the clear token. Where agents run as the gate's own user nothing enforces this: such a process can read the clear token and enroll a key of its own. The terminal check, the plugin hook and the match code stop mistakes, not a hostile agent. Only a separate gate user stops that ([docs/GATE_HOST_HARDENING.md](../docs/GATE_HOST_HARDENING.md)). It turns the phone link on if it is off and says so. It draws a pairing QR: it works once, for 2 minutes. Scan it with the iPhone Camera, tap "Open in HearAura", tap "Pair with this robot" and confirm with Face ID. The phone then shows a 6-digit match code. Type it at the robot. When it matches, the gate pins that phone's key in `ROBOT.md` as an approver and re-signs it, which drops the cell to L0 and disarms it: the live check and the E-stop statement must then be done again. So it refuses while the robot is armed or in full auto, and above L0 it says this first and asks before it enrolls. It reads the robot's state again right before the enroll call, after the last question, and sends nothing when the robot is armed, in full auto, or the gate does not say. A phone whose key is already pinned changes nothing and is not asked. It draws no QR when the phone link runs but a stop from a phone cannot reach the gate (the link forwards to another port, or no gate answers there). After a good enrollment it checks the link once and says so when phones cannot reach the robot. If it does not match three times, nothing is enrolled and the device is removed again. It finds the gate's clear token itself: it tries every token file the gate may have written, newest first, and keeps the one the gate accepts. When none works it says so and asks nothing: the gate writes its token only when it starts, so restarting the gate (`systemctl --user restart robot-gate`) fixes it. It asks you to type the token only with `--ask-token`. `phone remove` finds the token the same way. Pairing lets the device in and approves nothing: every real move still needs the signed card on the phone (hold, Face ID, one signed approval the gate checks).
+
+### Go live (`robot-gate go-live`)
+
+The checklist before a real move, the same one the phone shows (`GET /v1/ready`). With a terminal it does what a command can do, in order, then lists what is left on the phone:
+
+1. It turns the phone link on if it is off. With no phone paired or no approver pinned it says "Run: robot-gate phone pair".
+2. With no red E-stop declared in `ROBOT.md` it asks its name and where it is, as `robot-gate estop add` does.
+3. It prints the serial port the gate reads the arm on. If that path does not exist, or there are several serial devices and the gate fell back to its default, or the gate says why it did not choose the only one, it prints the exact `serial_port:` line for `gate.yaml` and stops: the gate must be restarted to read it. go-live never sends a port and never restarts the gate.
+4. It asks you to put the arm in its rest pose and records the baseline (`POST /v1/snapshot {"live": true}`), when none is recorded.
+5. It asks you to put the arm in its rest pose with servo power on and runs the live check (`POST /v1/check {"live": true}`): the gate reads its own hardware and signs a receipt, good for 60 minutes. It shows "Live check passed. Good until HH:MM." or the failure and the one most useful next step.
+6. At L0 only, with no card waiting and no HOLD latched, it records the one check run L0 needs: a dry run of one slow point well inside the envelope that moves nothing and draws no card on the phone.
+7. It checks the phone link again. When the link is off it says that phones cannot reach the robot, including their HOLD button, ends with `Next: robot-gate phone on` and exits 1. It never turns the link on again by itself in the middle of a run.
+8. It ends with what is left on the phone (the E-stop statement, turning on the motors) and the HOLD sentence.
+
+While the robot is armed or in full auto it never asks you to put the arm in its rest pose. When the live check or the rest pose no longer counts with the motors on, it says why and stops: "On the phone: Drop to L0 and disarm, or press HOLD. Then run robot-gate go-live." It never sends a demote or a HOLD itself.
+
+At L3 with the motors off the gate offers no way to turn them on, so go-live says to lower the level first: on the phone, Drop to L0 and disarm, or on the gate's console page, Demote -1 (to L2). When the gate cannot accept an approval (approvals not installed, the cell's signing key not usable, or its spent approvals not rebuilt from the audit log), go-live says which and what to do, and stops.
+
+It never arms, never promotes, never records the E-stop statement and never clears a HOLD: those are signed acts on the phone, or done at the robot on the gate's console page. When ROBOT.md does not verify, at the start or after any question, it stops with "ROBOT.md does not verify. Someone changed it after it was signed. Check it, then sign it yourself: robot-gate sign --dir <dir>". It never reads or sends the clear token. When the gate needs `GRAFT_API_TOKEN` it sends the one in its environment. Without a terminal, inside an AI agent session, or with `--check` or `--json`, it only reads (GET requests, no file written), so an agent can tell a person the next step. Exit 0 ready (or, when acting, nothing left at the robot), 1 not ready, 2 setup problem.
+
+### Declaring the red E-stop (`robot-gate estop add`)
+
+A step for a person at the robot. It asks the E-stop's name and where it is (or `--label` and `--location`), writes it to `safety.estop.devices` in `ROBOT.md` and re-signs it with the cell key. A device whose location still starts with "TODO" is filled in instead of adding a second one. It refuses while the robot is armed or in full auto, and when `ROBOT.md` is not signed or its signature does not verify before the change (re-signing would sign a change nobody checked; `robot-gate sign` is your own act for that). It reads `ROBOT.md` once and checks that same text. After your answers it reads the file again and refuses when anything changed meanwhile ("ROBOT.md changed while you were typing. Nothing was changed."), so a phone enrolled or an approver removed during the prompts is never lost or brought back. It signs the new text in memory, checks the new signature, and replaces the file in one step, holding the manifest lock (`.robot-gate/manifest.lock`) that the gate's enrollment, `robot-gate sign`, `init` and the commands that write a new cell (`packs install`, `onboard`, `handover`, the MCP scaffold) also take; a failure leaves the file as it was. A lock file that is a symbolic link is refused: ".robot-gate/manifest.lock is a symbolic link. Replace it with a plain file. Nothing was changed." A location starting with "TODO" is asked again: it would not count as declared. Declaring an E-stop voids the live check and the E-stop statement.
+
+### Phone link
+
+The phone link is robot-gate's own HTTPS listener for paired phones on this network. It runs as its own process and service (`robot-gate-phone.service`), separate from the gate.
+
+```bash
+robot-gate phone on        # Turn the phone link on: make its certificate, start its service, print the address phones use
+robot-gate phone off       # Turn the phone link off. Phones can no longer reach this robot, including their HOLD button
+robot-gate phone status    # Show whether the phone link is on, its address, the paired phones and the approvers (public facts only)
+robot-gate phone remove ID # Revoke a phone's access. It can still send HOLD. Its approver key stays in ROBOT.md (a person at the robot only)
+robot-gate phone serve     # Run the phone link in the foreground (what its service runs)
+```
+
+What it guarantees:
+
+- It talks only to the gate on `http://127.0.0.1:<port>` (`--gate-port`, default 8785). No option or environment variable points it anywhere else. It refuses a gate served with TLS. Before it sends a bearer or the clear token it checks that the process on that port belongs to the same user.
+- It listens on the LAN address of the default route, port 8795. It never listens on `0.0.0.0` or `::`. By default it does not use an address in the tailnet range (100.64.0.0/10) or on an interface whose name marks a VPN, tunnel or container (such as `wg`, `tun`, `tailscale` or `docker`). It cannot recognise every VPN by name, so check the address `phone on` prints. `--bind ADDRESS` listens where you say. The address phones are given must lead to the address it listens on; `phone serve` refuses one that does not, as `phone on` does.
+- It answers an exact list of routes and refuses everything else with 404, before the gate sees it. Bodies are checked against an allowlist per route.
+- A software HOLD (`POST /v1/hold`, `POST /v1/estop`) needs no bearer and is never rate limited. Software HOLD (0 PL/SIL). Use the red E-stop for emergencies.
+- Every other route needs a paired phone's bearer. The link checks it against the gate's bearer file on every request, so a removed phone is refused from its next request. Through the link, a phone whose pairing is not finished can only read `GET /v1/ready`.
+- Pairing goes through the link only while `robot-gate phone pair` has a window open. A wrong code is answered by the link itself and never reaches the gate; the right code is forwarded once and the window closes.
+- Its certificate is kept in `<cell>/.robot-gate/phone/` and reused. `phone on --new-certificate` replaces it, and then every phone must pair again.
+- `phone off` refuses while a gate the link can forward to says the robot is armed or in full auto: "The robot is armed. Disarm it or press HOLD first." It asks the gate the running link names (its `listen.json` and its unit), the one named in the folder you give, and a `--gate-port` you give other than the default (the default 8785 only when nothing else names a port). It also refuses when something listens on one of those ports and does not say. With nothing listening on any of them it turns the link off. When the gate that made it refuse is not the one you asked about, the refusal names it and says whether the running link or the folder you gave named it.
+- `phone status` says "on" only when a stop from a phone reaches the gate: the link must forward to the gate asked about, and a gate must answer there.
+- `phone status` and `phone list` show how the gate treats each device: `paired`, `waiting` (its match code was not typed yet), `removed`, or `0.8.0` (paired by a gate older than 0.9.0). A `0.8.0` phone keeps its reads and its HOLD button and is not counted as paired; `phone pair` goes on to the QR for it without asking. A `0.8.0` row that stays after the phone has paired again is a record no pairing can match: remove it with `robot-gate phone remove` and its id.
+- `phone on` refuses while a secret folder or file of the cell is open to group or others. At a terminal it offers to close it; otherwise it prints the exact `chmod` line.
+
+A gate run as its own user (the hardened setup in [docs/GATE_HOST_HARDENING.md](../docs/GATE_HOST_HARDENING.md)) cannot use `phone pair`, `phone on`, `go-live` or `estop add` in this release: they refuse a gate held by another user, and no phone pairs through the link in that setup. The separate user is what stops a hostile agent running as your own user; today you choose between that and the phone flow.
+
+`phone on`, `phone off` and `phone status` never start, stop or restart the gate. To run the link as a separate, walled-off user, see [docs/GATE_HOST_HARDENING.md](../docs/GATE_HOST_HARDENING.md#the-phone-link).
+
 ## Quickstart (`uv` / `uvx` First)
 
 ```bash
@@ -194,7 +264,10 @@ WORKSPACE_DIR=./my-cell bash robot-gate/ci/cloudflare-build.sh
 # Install local git pre-commit hook (runs `robot-gate check --sim-only`)
 robot-gate install-hook --dir ./my-cell
 
-# Generate a clean parameterized systemd unit file (zero hardcoded user paths)
+# Run the gate as your own systemd user unit and start it now
+robot-gate install-systemd --user-unit --dir ./my-cell --now
+
+# Or generate a system unit file for another service user (zero hardcoded user paths)
 robot-gate install-systemd --dir /opt/graft-cell --port 8785 --user robot --out /tmp/robot-gate.service
 
 # Start the offline on-robot Graft Cell Console UI (boots safely in L0_OBSERVE)

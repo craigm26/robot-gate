@@ -92,7 +92,7 @@ def test_server_hard_latch_auto_disarm_and_estop(tmp_path: Path, monkeypatch) ->
     cfg = _make_workspace(tmp_path)
     app = create_app(tmp_path, cfg)
     monkeypatch.setattr(app.state.runtime.servo_bus, "read_all_servos", _mock_healthy_servos)
-    client = TestClient(app)
+    client = TestClient(app, client=("127.0.0.1", 50000))  # release and clear answer only on loopback
     ck = Cockpit(client, TEST_PHONE)
 
     # 1. Cannot arm before running gate check (HTTP 412)
@@ -192,7 +192,7 @@ def test_p0_security_regressions_hard_latch_auth_tier_and_telemetry(tmp_path: Pa
     app = create_app(tmp_path, cfg)
     runtime = app.state.runtime
     monkeypatch.setattr(runtime.servo_bus, "read_all_servos", _mock_healthy_servos)
-    client = TestClient(app)
+    client = TestClient(app, client=("127.0.0.1", 50000))  # release and clear answer only on loopback
     ck = Cockpit(client, TEST_PHONE)
 
     # 1. Unauthenticated loopback AND empty/incomplete payloads on /v1/release & /v1/estop/clear MUST fail closed!
@@ -277,14 +277,20 @@ def test_p0_security_regressions_hard_latch_auth_tier_and_telemetry(tmp_path: Pa
     # 4. Bearer-token auth on mutating /v1/* routes (when GRAFT_API_TOKEN set OR non-loopback bind_host)
     lan_app_no_token = create_app(tmp_path, cfg, bind_host="0.0.0.0")
     lan_client_no_token = TestClient(lan_app_no_token)
-    assert lan_client_no_token.get("/v1/status").status_code == 200
+    # A caller from another machine needs a credential for reads too; health stays open.
+    assert lan_client_no_token.get("/v1/status").status_code == 401
+    assert lan_client_no_token.get("/v1/health").status_code == 200
     # Every other mutating route needs the bearer; a stop never does (RG-4: a stop is never refused).
     assert lan_client_no_token.post("/v1/plan/dry-run", json={}).status_code == 401
     assert lan_client_no_token.post("/v1/hold", json={"reason": "unauth"}).status_code == 200
 
     monkeypatch.setenv("GRAFT_API_TOKEN", "super-secret-bench-token")
     authed_client = TestClient(create_app(tmp_path, cfg, bind_host="0.0.0.0"))
-    assert authed_client.get("/v1/status").status_code == 200
+    assert authed_client.get("/v1/status").status_code == 401
+    assert (
+        authed_client.get("/v1/status", headers={"Authorization": "Bearer super-secret-bench-token"}).status_code
+        == 200
+    )
     assert authed_client.post("/v1/plan/dry-run", json={}).status_code == 401
     assert (
         authed_client.post(
@@ -433,7 +439,7 @@ def test_watchdog_tripped_blocks_arm_invoke_bob_gripper_and_release_clears(tmp_p
         monkeypatch.setenv("GRAFT_WATCHDOG_URL", f"http://127.0.0.1:{port}")
         app = create_app(tmp_path, cfg)
         monkeypatch.setattr(app.state.runtime.servo_bus, "read_all_servos", _mock_healthy_servos)
-        client = TestClient(app)
+        client = TestClient(app, client=("127.0.0.1", 50000))  # release and clear answer only on loopback
         ck = Cockpit(client, TEST_PHONE)
 
         chk = client.post("/v1/check", json={"live": True})
@@ -502,7 +508,7 @@ def test_p0_3_loopback_clear_token_audit_and_stage2_not_measured_arm_refusal(
     cfg = _make_workspace(tmp_path)
     app = create_app(tmp_path, cfg)
     runtime = app.state.runtime
-    client = TestClient(app)
+    client = TestClient(app, client=("127.0.0.1", 50000))  # release and clear answer only on loopback
     ck = Cockpit(client, TEST_PHONE)
 
     # 1. Always-on ephemeral clear token generated on loopback, NEVER inside .robot-gate/, NEVER in HTML or console_state!

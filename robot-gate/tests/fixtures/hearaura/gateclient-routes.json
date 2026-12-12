@@ -1,0 +1,72 @@
+{
+  "_source": "What the HearAura iPhone app sends to robot-gate, as read from its GateClient.swift, GateProposal.swift, GraftAssistHost.swift and CockpitController.swift in versions 1.7.1 and 1.8.0 (2026-12-11). The app's source is private, so this file is the public record of that contract. Keep it in step by hand: when the app adds, drops or changes a request, update this file in the same change as the phone link's allowlists in src/robot_gate/phone_link.py; tests/test_phone_link.py checks that the two are equal. Entries under link_routes are answered or added by the phone link itself in robot-gate 0.9.0; the app starts calling them in the next stage.",
+  "schema": "robot-gate.test-fixture.hearaura-gateclient/0.1",
+  "app_versions": ["1.7.1", "1.8.0"],
+  "app_routes": [
+    ["GET", "/v1/audit/verify"],
+    ["GET", "/v1/autonomy/full-auto"],
+    ["GET", "/v1/bob/status"],
+    ["GET", "/v1/health"],
+    ["GET", "/v1/pending"],
+    ["GET", "/v1/status"],
+    ["POST", "/v1/arm"],
+    ["POST", "/v1/autonomy/full-auto/activate"],
+    ["POST", "/v1/autonomy/full-auto/end"],
+    ["POST", "/v1/autonomy/full-auto/heartbeat"],
+    ["POST", "/v1/autonomy/full-auto/request"],
+    ["POST", "/v1/estop"],
+    ["POST", "/v1/hitl/estop-attest"],
+    ["POST", "/v1/hitl/estop-attest/request"],
+    ["POST", "/v1/hold"],
+    ["POST", "/v1/pair/complete"],
+    ["POST", "/v1/pending/reject"],
+    ["POST", "/v1/plan/dry-run"],
+    ["POST", "/v1/plan/execute"],
+    ["POST", "/v1/trust/demote"],
+    ["POST", "/v1/trust/promote"],
+    ["POST", "/v1/trust/request-promotion"]
+  ],
+  "link_routes": [
+    ["GET", "/v1/phone/hello"],
+    ["GET", "/v1/ready"],
+    ["POST", "/v1/check"]
+  ],
+  "stop_routes": [
+    ["POST", "/v1/estop"],
+    ["POST", "/v1/hold"]
+  ],
+  "no_bearer_routes": [
+    ["GET", "/v1/phone/hello"],
+    ["POST", "/v1/estop"],
+    ["POST", "/v1/hold"],
+    ["POST", "/v1/pair/complete"]
+  ],
+  "body_members": {
+    "/v1/arm": ["authorization"],
+    "/v1/autonomy/full-auto/activate": ["authorization"],
+    "/v1/autonomy/full-auto/end": ["reason"],
+    "/v1/autonomy/full-auto/heartbeat": ["heartbeat"],
+    "/v1/autonomy/full-auto/request": ["approver_principal_id", "device_id", "frozen_skill_hashes", "heartbeat_ed25519_pub", "lease_minutes", "proposer_id"],
+    "/v1/hitl/estop-attest": ["authorization"],
+    "/v1/hitl/estop-attest/request": ["auth_qr_session_id", "stop_device_id"],
+    "/v1/pair/complete": ["client", "device_label", "enrollment", "kind", "one_time_code"],
+    "/v1/pending/reject": ["authorization"],
+    "/v1/plan/execute": ["authorization", "plan_hash"],
+    "/v1/trust/demote": ["reason", "target_level"],
+    "/v1/trust/promote": ["authorization"],
+    "/v1/trust/request-promotion": ["arm", "auth_qr_session_id", "proposer_id", "to_level"]
+  },
+  "dry_run": {
+    "top_members": ["args", "confidence", "goal", "kind", "model_id", "proposer_id", "steps"],
+    "intent_step_members": ["force_n", "gripper_pct", "name", "target_xyz_m", "velocity_mps"],
+    "named_pose_move": {"kind": "bob.move", "args": ["gripper_pct", "pose", "speed_pct"], "poses": ["home", "inspect_mat", "ready", "retract"]},
+    "gripper": {"kind": "gripper.command", "args": ["action", "position_pct"], "actions": ["open", "close", "set"]},
+    "provider_id_pattern": "[A-Za-z0-9._-]{1,48}"
+  },
+  "surfaces": {
+    "_note": "The proposer names the app gives. The phone link accepts them by default, beside 'phone' and 'phone:<provider>'; --surface and --model-surface replace the app names.",
+    "person": ["hearaura-cockpit"],
+    "model": ["hearaura-bob"]
+  },
+  "direct_hold": {"connect_timeout_s": 2, "deadline_s": 4}
+}

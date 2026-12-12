@@ -608,8 +608,11 @@ def test_rest_api_and_python_mcp_memory_tools(tmp_path: Path, monkeypatch: pytes
     r_sw = client.post("/api/memory/swap", json={"pack_id": "pack_rest", "create_if_missing": True})
     assert r_sw.status_code == 200 and r_sw.json()["pack_id"] == "pack_rest"
 
-    r_ex = client.post("/api/memory/export", json={})
+    # The export is console only and is written under .robot-gate/memory/exports/.
+    console = TestClient(client.app, client=("127.0.0.1", 50001))
+    r_ex = console.post("/api/memory/export", json={})
     assert r_ex.status_code == 200 and Path(r_ex.json()["output_path"]).is_file()
+    assert Path(r_ex.json()["output_path"]).parent == tmp_path.resolve() / ".robot-gate" / "memory" / "exports"
 
     # Python MCP tools round-trip
     srv = RobotGateMCPServer(tmp_path, cfg)

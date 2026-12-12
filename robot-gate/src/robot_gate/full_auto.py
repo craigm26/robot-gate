@@ -105,6 +105,8 @@ HEARTBEAT_MEMBERS = frozenset(
 )
 
 CODE_NOT_EARNED = "FULL_AUTO_NOT_EARNED"
+#: The same code the runtime uses (server.CODE_SOFTWARE_HOLD_LATCHED).
+CODE_SOFTWARE_HOLD_LATCHED = "SOFTWARE_HOLD_LATCHED"
 CODE_NOT_ACTIVE = "FULL_AUTO_NOT_ACTIVE"
 CODE_OUTSIDE_LEASE = "FULL_AUTO_OUTSIDE_LEASE"
 CODE_HEARTBEAT_INVALID = "FULL_AUTO_HEARTBEAT_INVALID"
@@ -559,6 +561,16 @@ class FullAutoController:
             approval = Approval(result=res, pending=item)
             hitl.spend(approval)  # single use, gate-decision allow record first
             self._request = None
+            if rt.estop_latched:
+                # A HOLD latched during the checks above (its flag is set without this lock):
+                # the latch wins. Nothing is promoted and no lease is minted; the approval is
+                # used up, so it cannot turn full auto on after the HOLD is released.
+                held = HitlDenied(
+                    CODE_SOFTWARE_HOLD_LATCHED,
+                    f"a software HOLD latched while full auto was being turned on ({rt.estop_reason or 'hold'})",
+                )
+                hitl._audit_deny(TOOL_AUTONOMY_LEASE, held, authorization)
+                raise held
             rid = self._rid()
             ok, prom = rt.trust_ladder.promote(rid, operator=str(res.principal_id))
             if not ok:
@@ -745,9 +757,13 @@ class FullAutoController:
     def on_hold(self, reason: str) -> None:
         """Called by the runtime when any software HOLD latches."""
         with self._lock:
-            if self.session is not None:
-                self._end_after_hold(reason)
-            self._request = None
+            try:
+                if self.session is not None:
+                    self._end_after_hold(reason)
+            finally:
+                # The session is cleared before any record is written, so a failed audit write
+                # still leaves full auto ended; the request is dropped either way.
+                self._request = None
 
     def end(self, reason: str = "operator_ended") -> dict[str, Any]:
         """A person turns full auto off: lease revoked, back to L2 (not a fault)."""

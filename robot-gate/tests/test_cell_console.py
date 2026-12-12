@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from robot_gate.bounded_bridge import sha256_canonical
 from hitl_support import Cockpit, Phone, enroll, record_gate_run
+from test_hitl_authorize import _healthy_servos
 from robot_gate.gate import GateConfig
 from robot_gate.manifest import (
     generate_ed25519_keypair,
@@ -177,9 +178,12 @@ def test_trust_ladder_promote_and_demote_with_audit_chain(tmp_path: Path) -> Non
     assert r_no_estop.status_code == 412
     assert "HARDWARE_ESTOP_UNVERIFIED" in r_no_estop.json()["detail"]
 
-    # 0 clean runs -> refused (412) even with a signed AUTHORIZE
-    r_no_runs = ck.promote(**{"operator": "craig", "check_servo_health": False})
+    # 0 clean runs -> refused (412) when the card is asked for, so no Face ID is spent on it
+    # (0.9.0 request-time refusal; the approval step keeps its own check, see test_ready.py)
+    ck.ensure_attested(strict=False)
+    r_no_runs = client.post("/v1/trust/request-promotion", json={"arm": False, "auth_qr_session_id": "qr-test-1"})
     assert r_no_runs.status_code == 412
+    assert r_no_runs.json()["code"] == "EVIDENCE_INCOMPLETE"
     assert "EVIDENCE_INCOMPLETE" in r_no_runs.json()["detail"]
 
     # Record 1 verified clean run at L0
@@ -194,6 +198,8 @@ def test_trust_ladder_promote_and_demote_with_audit_chain(tmp_path: Path) -> Non
     assert r_bool.status_code == 403
     assert r_bool.json()["code"] == "HITL_AUTHORIZATION_REQUIRED"
 
+    # An approved promotion always reads servo health (the body flag cannot switch it off).
+    client.app.state.runtime.servo_bus.read_all_servos = _healthy_servos
     prom = ck.promote(**{"operator": "craig", "check_servo_health": False})
     assert prom.status_code == 200
     pdata = prom.json()
@@ -272,7 +278,7 @@ def test_software_hold_release_and_ev03_export(tmp_path: Path, monkeypatch) -> N
     cfg = _make_workspace(tmp_path)
     app = create_app(tmp_path, cfg)
     monkeypatch.setattr(app.state.runtime.servo_bus, "read_all_servos", _mock_healthy_servos)
-    client = TestClient(app)
+    client = TestClient(app, client=("127.0.0.1", 50000))  # release and clear answer only on loopback
     ck = Cockpit(client, TEST_PHONE)
     clear_hdrs = {"X-Graft-Clear-Token": app.state.clear_token}
 

@@ -1,0 +1,12 @@
+{
+  "_source": "SPEC-PAIRING v2 (2026-12-11) section 3.3 vectors, with the match key of section 3.1. HearAura's kit carries the same values.",
+  "match_key_hex": "a8aae3464abc1998e6f8af6b62040e69b46f2723975b5f1eef5a089d7a99e287",
+  "pairing_id": "pair-0123456789ab",
+  "cases": [
+    {"fingerprint": "4aa154dd6b311e32391b38f84017afd500507b8702853794171bf0edb5ac922f", "match_nonce": "ffeeddccbbaa99887766554433221100", "match_code": "263653"},
+    {"fingerprint": "4aa154dd6b311e32391b38f84017afd500507b8702853794171bf0edb5ac922f", "match_nonce": "0123456789abcdef0123456789abcdef", "match_code": "971794"},
+    {"fingerprint": "4aa154dd6b311e32391b38f84017afd500507b8702853794171bf0edb5ac922f", "match_nonce": "00112233445566778899aabbccddeeff", "match_code": "003468"},
+    {"fingerprint": "98c1a15d96c4226d233e013fcda5d75c892b1d99d2a39d8d8ac87f736dd3ac60", "match_nonce": "ffeeddccbbaa99887766554433221100", "match_code": "285191"}
+  ],
+  "display": {"263653": "263 653"}
+}

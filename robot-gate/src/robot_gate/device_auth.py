@@ -15,9 +15,14 @@ device may call at all.
 * **TLS.** ``robot-gate serve --tls`` makes a self-signed certificate on first
   run. Its SHA-256 fingerprint is printed on the gate console only; the phone
   pins it from the pairing QR shown on that console.
+* **Provisional bearers.** A phone that paired with a match-code client gets a
+  provisional bearer. The gate honours it for nothing that changes state until a
+  person at the robot types the phone's match code; then it becomes a full
+  bearer. The gate revokes it when its enrollment expires, locks, or a new
+  pairing starts.
 * **Key file modes.** ``robot-gate serve`` refuses to start when a secret file
-  (cell signing key, TLS key, bearer store, clear token file) is readable by its
-  group or by others.
+  (cell signing key, TLS key, phone link key, bearer store, clear token file) is
+  readable by its group or by others.
 
 All of this is software with no safety rating (0 PL/SIL). None of it replaces
 the hardwired ISO 13850 emergency stop.
@@ -25,6 +30,7 @@ the hardwired ISO 13850 emergency stop.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as _dt
 import hashlib
 import hmac
@@ -37,7 +43,12 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
+
+try:  # POSIX
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore[assignment]
 
 DEVICE_BEARERS_REL = ".robot-gate/device_bearers.json"
 DEVICE_BEARERS_SCHEMA = "robot-gate.device_bearers/1"
@@ -109,7 +120,19 @@ ROUTE_SCOPES: dict[str, str] = {
     "/v1/autonomy/full-auto/request": SCOPE_AUTHORIZE,
     "/v1/autonomy/full-auto/activate": SCOPE_AUTHORIZE,
     "/v1/autonomy/full-auto/heartbeat": SCOPE_HEARTBEAT,
+    # The live check is a request to read the gate's own hardware, never an approval.
+    "/v1/check": SCOPE_PROPOSE,
 }
+
+#: The one route a provisional bearer (paired, match code not yet typed at the robot) may
+#: call. Stops need no bearer at all. Every other route the gate checks a bearer on answers
+#: 403 ``DEVICE_PROVISIONAL`` for it.
+PROVISIONAL_ALLOWED: frozenset[tuple[str, str]] = frozenset({("GET", "/v1/ready")})
+
+
+def provisional_allows(method: str, path: str) -> bool:
+    """True when a provisional bearer may call ``method path`` (only ``GET /v1/ready``)."""
+    return (method.upper(), path) in PROVISIONAL_ALLOWED
 
 
 def required_scope(method: str, path: str) -> str | None:
@@ -153,6 +176,14 @@ class DeviceRecord:
     revoke_reason: str | None = None
     principal_id: str | None = None
     last_used_at_utc: str | None = None
+    #: The pairing session this device completed (public; ``phone pair`` waits for it).
+    pairing_id: str | None = None
+    #: True until a person at the robot confirmed the device's match code. A provisional
+    #: bearer changes nothing at the gate (see ``PROVISIONAL_ALLOWED``).
+    provisional: bool = False
+    #: The fingerprint of the approver key the gate pinned (or found pinned) for this device
+    #: when a person confirmed it at the robot. None until then, and for older records.
+    approver_fingerprint: str | None = None
 
     def public_view(self) -> dict[str, Any]:
         """Everything except the token hash."""
@@ -167,6 +198,9 @@ class DeviceRecord:
             "revoke_reason": self.revoke_reason,
             "principal_id": self.principal_id,
             "last_used_at_utc": self.last_used_at_utc,
+            "pairing_id": self.pairing_id,
+            "provisional": self.provisional,
+            "approver_fingerprint": self.approver_fingerprint,
         }
 
 
@@ -176,21 +210,83 @@ def _utc(epoch_s: float | None = None) -> str:
 
 
 class DeviceBearerStore:
-    """Per-device bearers. Tokens are shown once at issue and stored only as SHA-256."""
+    """Per-device bearers. Tokens are shown once at issue and stored only as SHA-256.
 
-    def __init__(self, path: Path) -> None:
+    The file is the record every process shares (the gate, the phone link, older commands).
+    Before every check and every change the store reads the file again when its (inode, size,
+    mtime_ns, ctime_ns) changed, and merges it with what it holds: a device revoked on either
+    side stays revoked, and a device provisional on either side stays provisional until the
+    gate itself confirms it. Changes are written under an exclusive ``flock`` on
+    ``device_bearers.lock`` beside the file, then replace the file in one step.
+
+    ``read_only=True`` (any runtime that is not the serving gate) never writes the file: a
+    change raises :class:`PermissionError`."""
+
+    def __init__(self, path: Path, *, read_only: bool = False) -> None:
         self.path = Path(path)
+        self.read_only = bool(read_only)
         self._lock = threading.RLock()
         self._devices: dict[str, DeviceRecord] = {}
+        self._file_key: tuple[int, int, int, int] | None = None
+        # A subclass that supplies its records through its own ``_load`` (the phone link parses
+        # text it has already read) is a snapshot: the store never opens the file itself.
+        self._snapshot_only = type(self)._load is not DeviceBearerStore._load
         self._load()
 
-    def _load(self) -> None:
-        if not self.path.exists():
-            return
+    # --- the file ----------------------------------------------------------------
+
+    def _stat_key(self) -> tuple[int, int, int, int] | None:
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            st = os.stat(self.path)
+        except OSError:
+            return None
+        return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+    #: A bearer file larger than this is not read (it is not one this gate wrote).
+    MAX_FILE_BYTES = 8 * 1024 * 1024
+
+    def _read_text(self) -> str | None:
+        """The file's text, or None when it is missing, not a regular file, too large or
+        unreadable. Never blocks on a FIFO or a device."""
+        if not isinstance(self.path, Path):  # a text-only source (see ``_snapshot_only``)
+            try:
+                return self.path.read_text(encoding="utf-8") if self.path.exists() else None
+            except (OSError, ValueError):
+                return None
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOCTTY", 0)
+        try:
+            fd = os.open(str(self.path), flags)
+        except OSError:
+            return None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > self.MAX_FILE_BYTES:
+                return None
+            chunks: list[bytes] = []
+            total = 0
+            while total <= self.MAX_FILE_BYTES:
+                chunk = os.read(fd, 1 << 20)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            if total > self.MAX_FILE_BYTES:
+                return None
+            return b"".join(chunks).decode("utf-8")
         except (OSError, ValueError):
-            return
+            return None
+        finally:
+            os.close(fd)
+
+    def _read_file(self) -> dict[str, DeviceRecord]:
+        text = self._read_text()
+        if text is None:
+            return {}
+        try:
+            data = json.loads(text)
+        except (ValueError, RecursionError):
+            return {}
+        out: dict[str, DeviceRecord] = {}
         for raw in (data.get("devices") or []) if isinstance(data, dict) else []:
             try:
                 rec = DeviceRecord(
@@ -205,10 +301,82 @@ class DeviceBearerStore:
                     revoke_reason=raw.get("revoke_reason"),
                     principal_id=raw.get("principal_id"),
                     last_used_at_utc=raw.get("last_used_at_utc"),
+                    pairing_id=raw.get("pairing_id") if isinstance(raw.get("pairing_id"), str) else None,
+                    # Files written before 0.9.0 have no member: those devices are full.
+                    provisional=raw.get("provisional") is True,
+                    approver_fingerprint=(
+                        raw.get("approver_fingerprint") if isinstance(raw.get("approver_fingerprint"), str) else None
+                    ),
                 )
-            except (KeyError, TypeError):
+            except (KeyError, TypeError, AttributeError, ValueError):
                 continue
-            self._devices[rec.device_id] = rec
+            out[rec.device_id] = rec
+        return out
+
+    def _sync(self) -> None:
+        """Read the file again when it changed, and merge (the caller holds ``_lock``)."""
+        if self._snapshot_only:
+            return
+        key = self._stat_key()
+        if key is None or key == self._file_key:
+            return
+        disk = self._read_file()
+        for dev_id, frec in disk.items():
+            mine = self._devices.get(dev_id)
+            if mine is None:
+                self._devices[dev_id] = frec
+                continue
+            if frec.revoked and not mine.revoked:
+                mine.revoked = True
+                mine.revoked_at_utc = frec.revoked_at_utc
+                mine.revoke_reason = frec.revoke_reason
+            # Provisional on either side stays provisional; only confirm() ends it.
+            mine.provisional = bool(mine.provisional or frec.provisional)
+            if mine.principal_id is None and frec.principal_id is not None:
+                mine.principal_id = frec.principal_id
+            if mine.approver_fingerprint is None and frec.approver_fingerprint is not None:
+                mine.approver_fingerprint = frec.approver_fingerprint
+            if mine.pairing_id is None and frec.pairing_id is not None:
+                mine.pairing_id = frec.pairing_id
+        self._file_key = key
+
+    @contextlib.contextmanager
+    def _changing(self) -> Iterator[None]:
+        """Hold the thread lock and the file lock, with the file read again, for one change."""
+        if self.read_only:
+            raise PermissionError(
+                "this device bearer store is read-only: only the gate that serves the cell changes it"
+            )
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            lock_path = self.path.with_name(self.path.name.rsplit(".", 1)[0] + ".lock")
+            fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                self._sync()
+                yield
+            finally:
+                os.close(fd)  # closing the descriptor lets go of the flock
+
+    def change_problem(self) -> str | None:
+        """None when this store can be changed now (its lock file opens and locks, and its file
+        is read); otherwise the error's type name. Changes no record."""
+        try:
+            with self._changing():
+                pass
+        except OSError as exc:  # PermissionError for a read-only store included
+            return type(exc).__name__
+        return None
+
+    def _load(self) -> None:
+        """Load the records. Subclasses may override it to supply their own source through
+        ``self.path`` (``exists()`` and ``read_text()``); the store is then a snapshot."""
+        with self._lock:
+            if self._snapshot_only or not isinstance(self.path, Path):
+                self._devices.update(self._read_file())
+            else:
+                self._sync()
 
     def _save(self) -> None:
         payload = {
@@ -219,6 +387,7 @@ class DeviceBearerStore:
             ],
         }
         _write_private_json(self.path, payload)
+        self._file_key = self._stat_key()
 
     def issue(
         self,
@@ -227,8 +396,13 @@ class DeviceBearerStore:
         kind: str = "phone",
         scopes: Iterable[str] | None = None,
         principal_id: str | None = None,
+        pairing_id: str | None = None,
+        provisional: bool = False,
     ) -> tuple[DeviceRecord, str]:
-        """Issue a new bearer. Returns (record, token); the token is not stored and not shown again."""
+        """Issue a new bearer. Returns (record, token); the token is not stored and not shown again.
+
+        ``provisional=True`` issues a bearer the gate honours for nothing that changes state
+        until :meth:`confirm` makes it full."""
         if kind not in DEVICE_KIND_SCOPES:
             raise ValueError(f"unknown device kind {kind!r} (expected one of {sorted(DEVICE_KIND_SCOPES)})")
         allowed = DEVICE_KIND_SCOPES[kind]
@@ -236,17 +410,22 @@ class DeviceBearerStore:
         bad = [s for s in chosen if s not in allowed]
         if bad:
             raise ValueError(f"scopes {bad} are not allowed for a {kind}")
+        clean_label = (label or kind).strip()[:64] or kind
+        if not clean_label.isprintable():
+            raise ValueError("device_label has a character that is not printable")
         token = TOKEN_PREFIX + secrets.token_urlsafe(32)
         rec = DeviceRecord(
             device_id="dev-" + secrets.token_hex(6),
-            label=(label or kind).strip()[:64] or kind,
+            label=clean_label,
             kind=kind,
             scopes=tuple(dict.fromkeys(chosen)),
             token_sha256=_token_hash(token),
             issued_at_utc=_utc(),
             principal_id=principal_id,
+            pairing_id=pairing_id,
+            provisional=bool(provisional),
         )
-        with self._lock:
+        with self._changing():
             self._devices[rec.device_id] = rec
             self._save()
         return rec, token
@@ -258,13 +437,14 @@ class DeviceBearerStore:
         want = _token_hash(token)
         found: DeviceRecord | None = None
         with self._lock:
+            self._sync()
             for rec in self._devices.values():
                 if hmac.compare_digest(rec.token_sha256, want) and not rec.revoked:
                     found = rec
         return found
 
     def revoke(self, device_id: str, *, reason: str = "revoked_at_console") -> DeviceRecord | None:
-        with self._lock:
+        with self._changing():
             rec = self._devices.get(device_id)
             if rec is None:
                 return None
@@ -275,15 +455,49 @@ class DeviceBearerStore:
                 self._save()
             return rec
 
-    def set_principal(self, device_id: str, principal_id: str) -> None:
-        with self._lock:
+    def set_principal(self, device_id: str, principal_id: str, *, approver_fingerprint: str | None = None) -> None:
+        with self._changing():
             rec = self._devices.get(device_id)
-            if rec is not None:
+            if rec is not None and not rec.revoked:
                 rec.principal_id = principal_id
+                if approver_fingerprint is not None:
+                    rec.approver_fingerprint = approver_fingerprint
                 self._save()
+
+    def confirm(
+        self, device_id: str, principal_id: str, *, approver_fingerprint: str | None = None
+    ) -> DeviceRecord | None:
+        """Make a device's bearer full and give it its principal (after the match code), and
+        record the fingerprint of the approver key the gate pinned for it.
+
+        Returns the record, or None when the device is unknown or revoked."""
+        with self._changing():
+            rec = self._devices.get(device_id)
+            if rec is None or rec.revoked:
+                return None
+            rec.principal_id = principal_id
+            if approver_fingerprint is not None:
+                rec.approver_fingerprint = approver_fingerprint
+            # Last: a reader that holds this record never sees a full bearer whose key is not
+            # recorded yet. Until this line it reads as provisional.
+            rec.provisional = False
+            self._save()
+            return rec
+
+    def get(self, device_id: str) -> DeviceRecord | None:
+        with self._lock:
+            self._sync()
+            return self._devices.get(device_id)
+
+    def provisional_device_ids(self) -> list[str]:
+        """Devices whose bearer is live and still provisional."""
+        with self._lock:
+            self._sync()
+            return [r.device_id for r in self._devices.values() if r.provisional and not r.revoked]
 
     def devices(self) -> list[dict[str, Any]]:
         with self._lock:
+            self._sync()
             return [rec.public_view() for rec in self._devices.values()]
 
 
@@ -366,7 +580,9 @@ def ensure_self_signed_cert(
     if cert_path.exists() and key_path.exists():
         return cert_path, key_path, cert_fingerprint_sha256(cert_path), False
 
-    tls_dir.mkdir(parents=True, exist_ok=True)
+    from .secret_modes import make_private_dir
+
+    make_private_dir(tls_dir)
     try:
         os.chmod(tls_dir, 0o700)
     except OSError:
@@ -434,8 +650,40 @@ def secret_file_problems(paths: Iterable[Path | None]) -> list[str]:
     return problems
 
 
+CLEAR_TOKEN_FILE_NAME = "graft-clear.token"
+
+
+def clear_token_paths(environ: Any = None) -> list[Path]:
+    """Where the gate writes its per-boot clear token, in the order it tries them.
+
+    The one list: the gate's writer (``server._write_ephemeral_clear_token``) writes the token
+    to the first of these it can create; ``gate_secret_paths`` lists them all for the mode
+    check; a console command that needs the token looks here. This function returns paths
+    only. It never reads, creates or lists a file.
+
+    1. ``$XDG_RUNTIME_DIR/graft-clear.token`` when ``XDG_RUNTIME_DIR`` is set;
+    2. ``/run/user/<uid>/graft-clear.token`` when it is not set (a systemd user service has it
+       set to that folder, so a shell without it still finds the service's file);
+    3. ``<temp dir>/graft-clear-<uid>.token``.
+    """
+    import tempfile
+
+    env = os.environ if environ is None else environ
+    out: list[Path] = []
+    xdg = (env.get("XDG_RUNTIME_DIR") or "").strip()
+    uid_part = str(os.getuid()) if hasattr(os, "getuid") else str(os.getpid())
+    if xdg:
+        out.append(Path(xdg) / CLEAR_TOKEN_FILE_NAME)
+    elif hasattr(os, "getuid"):
+        out.append(Path("/run/user") / uid_part / CLEAR_TOKEN_FILE_NAME)
+    out.append(Path(tempfile.gettempdir()) / f"graft-clear-{uid_part}.token")
+    return out
+
+
 def gate_secret_paths(root: Path, config: Any) -> list[Path]:
-    """The secret files robot-gate serve checks before it starts."""
+    """The secret files robot-gate serve checks before it starts (and ``secret_modes``
+    reports): cell keys, the TLS key, the phone link's key, the bearer store and the clear
+    token files."""
     from .gate import _resolve_signing_key_path
 
     root = Path(root)
@@ -451,19 +699,41 @@ def gate_secret_paths(root: Path, config: Any) -> list[Path]:
         out.append(keys_dir / name)
     out.append(root / ".robot-gate" / "autonomy_totp.key")
     out.append(root / TLS_DIR_REL / TLS_KEY_NAME)
+    out.extend(phone_link_secret_paths(root))
     out.append(root / DEVICE_BEARERS_REL)
-    xdg = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
-    if xdg:
-        out.append(Path(xdg) / "graft-clear.token")
-    if hasattr(os, "getuid"):
-        import tempfile
-
-        out.append(Path(tempfile.gettempdir()) / f"graft-clear-{os.getuid()}.token")
+    out.extend(clear_token_paths())
     return out
+
+
+# --- The phone link (robot_gate.phone_link) ------------------------------------
+
+#: The phone link's own state under the cell: its TLS certificate and key, listen.json and the
+#: pairing window. Mode 0700.
+PHONE_LINK_DIR_REL = ".robot-gate/phone"
+PHONE_LINK_CERT_NAME = "cert.pem"
+PHONE_LINK_KEY_NAME = "key.pem"
+
+
+def verify_device_bearer_file(path: Path, token: str) -> DeviceRecord | None:
+    """Check ``token`` against the gate's bearer store file as it is on disk now.
+
+    For a process other than the gate, such as the phone link. The gate writes this file on
+    every issue and every revoke before it answers, so reading it again on each request means
+    a device revoked at the gate is refused here on the next request. The file is parsed by
+    ``DeviceBearerStore`` itself and compared with its constant-time ``verify``, so the two can
+    never disagree about the format. A missing, unreadable or corrupt file accepts nothing.
+    """
+    return DeviceBearerStore(Path(path), read_only=True).verify(token)
+
+
+def phone_link_secret_paths(root: Path) -> list[Path]:
+    """The phone link's secret files under the cell ``root`` (its TLS private key)."""
+    return [Path(root) / PHONE_LINK_DIR_REL / PHONE_LINK_KEY_NAME]
 
 
 __all__ = [
     "ALL_DEVICE_SCOPES",
+    "CLEAR_TOKEN_FILE_NAME",
     "CONSOLE_ONLY_ROUTES",
     "DEVICE_BEARERS_REL",
     "DEVICE_KIND_SCOPES",
@@ -471,6 +741,10 @@ __all__ = [
     "DeviceRecord",
     "HoldRateLimiter",
     "PAIRING_COMPLETE_ROUTE",
+    "PHONE_LINK_CERT_NAME",
+    "PHONE_LINK_DIR_REL",
+    "PHONE_LINK_KEY_NAME",
+    "PROVISIONAL_ALLOWED",
     "ROUTE_SCOPES",
     "SCOPE_AUTHORIZE",
     "SCOPE_HEARTBEAT",
@@ -482,9 +756,13 @@ __all__ = [
     "TLS_DIR_REL",
     "TLS_KEY_NAME",
     "cert_fingerprint_sha256",
+    "clear_token_paths",
     "ensure_self_signed_cert",
     "format_fingerprint",
     "gate_secret_paths",
+    "phone_link_secret_paths",
+    "provisional_allows",
     "required_scope",
     "secret_file_problems",
+    "verify_device_bearer_file",
 ]

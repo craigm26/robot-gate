@@ -11,7 +11,10 @@ Key properties:
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import contextlib
+import functools
 from urllib.parse import urlparse
 import hmac
 import io
@@ -22,14 +25,21 @@ import re
 import secrets
 import select
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 import urllib.error
 import urllib.parse
 import urllib.request
 from contextlib import asynccontextmanager
+
+try:  # POSIX: the check lock taken while the motors are armed
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore[assignment]
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any
@@ -45,7 +55,15 @@ except ImportError:  # pragma: no cover - optional server extra
     Request = Any  # type: ignore[misc,assignment]
 
 from . import SAFETY_BOUNDARY_STATEMENT, __version__
-from .audit import append_audit_record, verify_audit_chain
+from .audit import (
+    AuditChainCheck,
+    RefusalRowLimiter,
+    check_audit_chain_cached,
+    read_audit_tail_records,
+    read_rows_skipping_damage,
+    verify_audit_chain,
+)
+from .audit import append_audit_record as _append_audit_record
 from .autonomy_runner import LocalAutonomyRunner
 from .device_auth import (
     DEVICE_BEARERS_REL,
@@ -54,16 +72,25 @@ from .device_auth import (
     STOP_ROUTES,
     DeviceBearerStore,
     HoldRateLimiter,
+    provisional_allows,
     required_scope,
 )
 from .device_auth import format_fingerprint as format_tls_fingerprint
 from .full_auto import FullAutoController
 from .pairing import (
+    MATCH_DIGITS,
+    EnrollmentLocked,
     PairingError,
     PairingManager,
     add_approver_to_manifest_text,
+    approver_fingerprint,
+    cell_pin_text,
     decode_enrollment,
     entry_from_enrollment,
+    format_fingerprint as format_approver_fingerprint,
+    link_host_port,
+    pairing_link,
+    secret_text,
 )
 from .bounded_bridge import (
     bounded_embodiment_version,
@@ -95,9 +122,25 @@ from .hitl import (
 )
 from .gate import resolve_key_file as _rkf
 from .gate import (
+    CHECK_LOCK_REL,
+    CODE_GATE_ALREADY_SERVING,
+    SERVE_LOCK_REL,
+    CODE_CHECK_LOCK_UNAVAILABLE,
+    CheckBusy,
+    CheckLockUnavailable,
+    CHECK_LOCK_BUSY,
+    CHECK_LOCK_UNUSABLE,
+    check_lock_state,
+    note_armed_check_lock,
+    GateAlreadyServing,
     GateConfig,
     GateReceipt,
+    ServeLock,
+    acquire_serve_lock,
+    atomic_write_text,
+    check_single_flight,
     run_gate_check,
+    serving_gate_info,
     verify_receipt_signature,
 )
 from .interop import (
@@ -121,13 +164,24 @@ from .interop import (
     parse_trusted_peer,
     upsert_trusted_peer_file,
 )
-from .manifest import EmbodimentSpec, load_manifest, sign_manifest, verify_manifest_signature
+from .manifest import (
+    EmbodimentSpec,
+    ManifestLockBusy,
+    ManifestWriteError,
+    load_manifest,
+    manifest_lock,
+    sign_manifest,
+    sign_manifest_text,
+    verify_manifest_signature,
+    write_manifest_text,
+)
 from .mechanics import EndEffectorConfig, GraspIntent, evaluate_grasp_intent
 from .semantic_guard import (
     RuleBasedVLMStubCritic,
     SemanticActionProposal,
     SemanticWorldRegistry,
 )
+from .serial_port import choose_servo_port
 from .sensor_fabric import (
     ISO_13850_SAFETY_BOUNDARY as SENSOR_FABRIC_ISO_13850_BOUNDARY,
     SensorFabric,
@@ -285,8 +339,274 @@ def _sts3215_checksum(payload: list[int]) -> int:
     return (~sum(payload)) & 0xFF
 
 
+PORT_NOT_CONFIGURED = "PORT_NOT_CONFIGURED"
+
+# Refusal codes for promotion and arming (SPEC-PAIRING v2 section 4). Request-promotion
+# answers them before any approval card is drawn; promote and arm carry them at approval.
+CODE_SOFTWARE_HOLD_LATCHED = "SOFTWARE_HOLD_LATCHED"
+#: A stop route latches at once, then waits at most this long for the caller's optional body
+#: before it runs the rest of the HOLD with the default reason.
+STOP_BODY_WAIT_S = 1.0
+CODE_LIVE_CHECK_INVALID = "LIVE_CHECK_INVALID"
+CODE_EVIDENCE_INCOMPLETE = "EVIDENCE_INCOMPLETE"
+CODE_WATCHDOG_BLOCKED = "WATCHDOG_BLOCKED"
+#: The live check (or the baseline capture) cannot run now: armed, full auto, the autonomy
+#: runner on, a move in flight, or another check running.
+CODE_CHECK_NOT_NOW = "CHECK_NOT_NOW"
+#: The state an evidence dry run named (``expect_tier``, ``expect_no_card``) changed before
+#: its card was drawn: nothing was recorded and no card was drawn.
+CODE_DRY_RUN_STATE_CHANGED = "DRY_RUN_STATE_CHANGED"
+#: ROBOT.md is not signed or its signature does not verify: the gate changes and signs nothing
+#: until a person checks the change and runs ``robot-gate sign``.
+CODE_MANIFEST_SIGNATURE_INVALID = "MANIFEST_SIGNATURE_INVALID"
+#: A live snapshot where a servo did not answer or reports a fault: no baseline is recorded.
+CODE_SNAPSHOT_INCOMPLETE = "SNAPSHOT_INCOMPLETE"
+CHECK_LOCK_UNAVAILABLE_REASON = (
+    "the robot cannot open the lock file that keeps live checks one at a time, so nothing was "
+    "checked or recorded. At the robot, make the cell folder's files belong to the user that "
+    "runs the gate."
+)
+#: Why the motors are not armed when the check lock file cannot be used (same words as above).
+CHECK_LOCK_UNUSABLE_ARM_REASON = (
+    "the robot cannot open the lock file that keeps live checks one at a time, so the motors stay "
+    "disarmed. At the robot, make the cell folder's files belong to the user that runs the gate"
+)
+#: The gate cannot read its approvers or its spent approvals: no approval could be accepted.
+CODE_APPROVALS_UNAVAILABLE = "APPROVALS_UNAVAILABLE"
+
+#: How long /v1/ready (and the request-time refusals) reuse a signature or receipt result
+#: whose files have not changed.
+READY_CACHE_MAX_AGE_S = 2.0
+READY_SCHEMA = "robot-gate.ready/0.1"
+
+#: The software HOLD as a file, so it survives a restart (see RobotGateRuntime.latch_hold_flags).
+HOLD_FILE_REL = ".robot-gate/hold.json"
+
+
+class _RequestRefusal(tuple):
+    """``(code, reason)`` of a request-time refusal, with the full ``detail`` for the audit row
+    (the reason is fixed words; the detail may name files)."""
+
+    detail: str
+
+    def __new__(cls, code: str, reason: str, *, detail: str | None = None) -> "_RequestRefusal":
+        obj = super().__new__(cls, (code, reason))
+        obj.detail = reason if detail is None else str(detail)
+        return obj
+
+
+#: One plain sentence per live check word, for replies that reach a phone.
+LIVE_CHECK_WORD_SENTENCES = {
+    "missing": "there is no live check yet. Run the live check.",
+    "expired": "the live check has expired. Run the live check again.",
+    "failed": "the last live check did not pass, or cannot be read. Put the arm at rest and run the live check again.",
+    "workspace_changed": "the cell's files changed after the live check. Run the live check again.",
+    "not_measured": "the last check did not read the servos. Run the live check.",
+}
+
+
+class ReadyBearerInvalid(Exception):
+    """GET /v1/ready was sent a device bearer the gate does not know, has revoked, or revoked
+    during this request (its enrollment ran out). Answered 401 ``DEVICE_BEARER_INVALID``."""
+
+
+def _device_is_pinned_approver(device: Any, approvers: dict[str, Any]) -> bool:
+    """True when the key the gate confirmed for ``device`` is pinned now under its principal.
+    A device with no confirmed key is never one: a record made by 0.8.0 (no pairing id, no
+    recorded key) included. Such a phone keeps its bearer for reads and for HOLD; it becomes an
+    approver's phone when it pairs again with its key."""
+    principal = getattr(device, "principal_id", None)
+    if principal is None:
+        return False
+    fp = getattr(device, "approver_fingerprint", None)
+    if fp:
+        return (str(principal), str(fp)) in approvers.get("keys", frozenset())
+    return False
+
+
+class HoldFileError(OSError):
+    """The HOLD file could not be written or removed. The message names no path."""
+
+
+#: The HOLD file the gate writes is a few hundred bytes; a larger one is not read.
+HOLD_FILE_MAX_BYTES = 64 * 1024
+
+
+def read_hold_file(root: Path) -> tuple[bool, str | None]:
+    """``(latched, reason)`` from ``<cell>/.robot-gate/hold.json``. No file: not latched (a cell
+    made before 0.9.0 has none). Anything else there that is not a readable regular file of at
+    most 64 KiB holding a HOLD record (a FIFO, a device, a link, a folder, a huge or torn file):
+    latched. Only reads, and never waits: the file is opened without blocking and without
+    following a link."""
+    from .state_files import read_state_file
+
+    path = Path(root) / HOLD_FILE_REL
+    try:
+        raw = read_state_file(path, HOLD_FILE_MAX_BYTES)
+    except FileNotFoundError:
+        return False, None
+    except OSError:
+        return True, "hold_file_unreadable"
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return True, "hold_file_unreadable"
+    if not isinstance(doc, dict):
+        return True, "hold_file_unreadable"
+    reason = doc.get("reason")
+    return True, clean_hold_reason(reason, "hold_restored") if isinstance(reason, str) else "hold_restored"
+
+
+def write_hold_file(root: Path, reason: str) -> None:
+    """Write the HOLD record atomically. Raises :class:`HoldFileError` (no path in it)."""
+    doc = {
+        "latched": True,
+        "reason": reason,
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "note": "Software HOLD (0 PL/SIL). Removed only by the console release.",
+    }
+    try:
+        atomic_write_text(Path(root) / HOLD_FILE_REL, json.dumps(doc, sort_keys=True) + "\n")
+    except OSError as exc:
+        raise HoldFileError(f"the HOLD record {HOLD_FILE_REL} could not be written ({type(exc).__name__})") from None
+
+
+def remove_hold_file(root: Path) -> None:
+    """Remove the HOLD record (no file is fine). Raises :class:`HoldFileError` (no path in it)."""
+    try:
+        os.unlink(Path(root) / HOLD_FILE_REL)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise HoldFileError(f"the HOLD record {HOLD_FILE_REL} could not be removed ({type(exc).__name__})") from None
+#: The checklist steps, in their fixed order, and where a person does each.
+READY_STEPS: tuple[tuple[str, str], ...] = (
+    ("pair", "robot"),
+    ("enroll", "robot"),
+    ("estop_declare", "robot"),
+    ("baseline", "robot"),
+    ("live_check", "either"),
+    ("estop_statement", "phone"),
+    ("evidence", "robot"),
+    ("arm", "phone"),
+)
+#: hardware_profile.json ``source`` written by ``robot-gate init`` (StaticBaselineProvider).
+SYNTHETIC_BASELINE_SOURCE = "offline_synthetic_baseline"
+
+
+def _servo_word(s: dict[str, Any]) -> str:
+    raw = str(s.get("name") or s.get("id") or "servo")
+    return "".join(ch for ch in raw if ch.isalnum() or ch == "_")[:32] or "servo"
+
+
+def snapshot_problem(read_res: dict[str, Any]) -> str | None:
+    """Why a live servo read cannot be a baseline (None when it can): a servo that did not
+    answer, or one that reports a fault (status, checksum or hardware error byte)."""
+    servos = [s for s in (read_res.get("servos") or []) if isinstance(s, dict)]
+    raw_expected = read_res.get("expected_servos")
+    expected = raw_expected if isinstance(raw_expected, int) and not isinstance(raw_expected, bool) else len(servos)
+    expected = max(expected, len(servos))
+    silent = [_servo_word(s) for s in servos if not s.get("online")]
+    answered = len(servos) - len(silent)
+    if answered < expected:
+        names = f" (no answer from: {', '.join(silent)})" if silent else ""
+        return (
+            f"the baseline was not recorded: {answered} of {expected} servos answered{names}. "
+            "Check the servo cables and power, then record it again."
+        )
+    faulted = [
+        _servo_word(s)
+        for s in servos
+        if str(s.get("status") or "OK").upper() in ("FAULT", "CHECKSUM_FAULT")
+        or s.get("checksum_valid") is False
+        or int(s.get("hardware_error") or 0) != 0
+    ]
+    if faulted:
+        return (
+            f"the baseline was not recorded: servo {', '.join(faulted)} reports a fault. "
+            "Clear the fault, then record it again."
+        )
+    return None
+
+
+def baseline_state(profile_path: Path) -> dict[str, Any]:
+    """Whether hardware_profile.json is a recorded baseline, from the file itself.
+
+    ``{"recorded": bool, "source": word}`` with word ``live`` (a baseline read from hardware),
+    ``synthetic`` (the all-zero placeholder ``robot-gate init`` writes, source
+    ``offline_synthetic_baseline``), ``missing`` or ``unreadable``. A live baseline with an
+    actuator that was offline is not recorded (``live``, recorded false): it must be redone."""
+    try:
+        doc = json.loads(Path(profile_path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"recorded": False, "source": "missing"}
+    except (OSError, ValueError):
+        return {"recorded": False, "source": "unreadable"}
+    if not isinstance(doc, dict) or not isinstance(doc.get("actuators"), list):
+        return {"recorded": False, "source": "unreadable"}
+    if str(doc.get("source") or "") == SYNTHETIC_BASELINE_SOURCE:
+        return {"recorded": False, "source": "synthetic"}
+    if any(isinstance(a, dict) and a.get("online") is False for a in doc["actuators"]):
+        return {"recorded": False, "source": "live"}
+    return {"recorded": True, "source": "live"}
+
+
+class _StatKeyedCache:
+    """Results reused for up to ``max_age_s`` while the files they depend on keep the same
+    (inode, size, mtime_ns). Thread-safe; never holds its lock while computing."""
+
+    def __init__(self, max_age_s: float = READY_CACHE_MAX_AGE_S) -> None:
+        self.max_age_s = float(max_age_s)
+        self._lock = threading.Lock()
+        self._entries: dict[str, tuple[Any, float, Any]] = {}
+        self.computed: dict[str, int] = {}
+
+    @staticmethod
+    def stat_key(paths: Any) -> tuple[Any, ...]:
+        out: list[Any] = []
+        for p in paths:
+            try:
+                st = os.stat(p)
+            except OSError:
+                out.append((str(p), None))
+                continue
+            out.append((str(p), st.st_ino, st.st_size, st.st_mtime_ns))
+        return tuple(out)
+
+    def get(self, name: str, key: Any, compute: Any) -> Any:
+        now = time.monotonic()
+        with self._lock:
+            hit = self._entries.get(name)
+        if hit is not None and hit[0] == key and now - hit[1] <= self.max_age_s:
+            return hit[2]
+        value = compute()
+        with self._lock:
+            self._entries[name] = (key, now, value)
+            self.computed[name] = self.computed.get(name, 0) + 1
+        return value
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def drop(self, name: str) -> None:
+        """Forget one result, so the next read computes it again."""
+        with self._lock:
+            self._entries.pop(name, None)
+
+
+class PortNotConfigured(ValueError):
+    """A caller named a serial port that is not the one this gate was started with."""
+
+    code = PORT_NOT_CONFIGURED
+
+
 class FeetechSTS3215Bus:
     """Thread-safe Feetech STS3215 serial manager for Bob (SO-ARM101).
+
+    - Drives one port, fixed when the gate starts (``default_port``). Every method that takes a
+      ``port`` goes through :meth:`resolve_port`, which accepts only that port or a name it had
+      at start (``port_aliases``) and refuses anything else before any file is looked at.
 
     - Serializes ALL `/dev/ttyACM0` operations behind a `threading.Lock` so concurrent
       console requests never collide on the half-duplex TTL bus.
@@ -303,12 +623,39 @@ class FeetechSTS3215Bus:
         baud: int = 1_000_000,
         close_steps: int = GRIPPER_CLOSE_STEPS,
         open_steps: int = GRIPPER_OPEN_STEPS,
+        port_aliases: tuple[str, ...] | list[str] = (),
+        port_source: str | None = None,
     ) -> None:
         self.default_port = default_port
+        self.port_source = port_source
+        # Names accepted for the configured port: computed once here, never from a caller.
+        self._port_names = frozenset({default_port, *(str(a) for a in port_aliases if a)})
         self.baud = baud
         self.close_steps = int(close_steps)
         self.open_steps = int(open_steps)
         self._bus_lock = threading.Lock()
+
+    def port_refusal_message(self) -> str:
+        return (
+            f"{PORT_NOT_CONFIGURED}: this gate drives only its configured servo port "
+            f"({self.default_port}). Set it with \"serial_port\" in gate.yaml (or BOB_SERIAL_PORT) "
+            "and restart the gate; a request cannot choose another port."
+        )
+
+    def resolve_port(self, port: Any = None) -> str:
+        """The port to open for a request that named ``port`` (or none).
+
+        Returns the configured port when ``port`` is empty or names it; raises
+        :class:`PortNotConfigured` for anything else. String compare only: the caller's text is
+        never looked up on disk.
+        """
+        if port is None:
+            return self.default_port
+        if isinstance(port, str):
+            text = port.strip()
+            if not text or text in self._port_names:
+                return self.default_port
+        raise PortNotConfigured(self.port_refusal_message())
 
     def _open_port(self, port: str) -> int:
         if termios is None:
@@ -420,8 +767,27 @@ class FeetechSTS3215Bus:
         max_temp_c: float = 65.0,
     ) -> dict[str, Any]:
         """Thread-safe, 100% read-only PING + READ telemetry sweep across Servo IDs 1..6."""
-        target_port = port or self.default_port
         now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        try:
+            target_port = self.resolve_port(port)
+        except PortNotConfigured as exc:
+            return {
+                "ok": False,
+                "connected": False,
+                "port": self.default_port,
+                "port_exists": None,
+                "source": f"bob_sts3215_readonly:{self.default_port}",
+                "captured_at": now_iso,
+                "online_servos": 0,
+                "expected_servos": len(BOB_STS3215_JOINTS),
+                "all_healthy": False,
+                "min_voltage_v": 0.0,
+                "max_temp_c": 0.0,
+                "gripper_position_pct": None,
+                "servos": [],
+                "error": str(exc),
+                "code": PORT_NOT_CONFIGURED,
+            }
         base: dict[str, Any] = {
             "ok": False,
             "connected": False,
@@ -527,7 +893,7 @@ class FeetechSTS3215Bus:
         clamped_steps = max(self.close_steps, min(self.open_steps, int(target_steps)))
         clamped_speed = max(50, min(GRIPPER_MAX_SPEED_STEPS_S, int(speed_steps_s)))
         clamped_torque = max(100, min(450, int(torque_limit)))
-        target_port = port or self.default_port
+        target_port = self.resolve_port(port)
 
         if not Path(target_port).exists():
             raise RuntimeError(f"serial port {target_port} not present")
@@ -617,7 +983,7 @@ class FeetechSTS3215Bus:
         port: str | None = None,
     ) -> dict[str, Any]:
         """Thread-safe, speed/torque-clamped STS3215 Goal Position write across Bob's arm joints."""
-        target_port = port or self.default_port
+        target_port = self.resolve_port(port)
         if not Path(target_port).exists():
             raise RuntimeError(f"serial port {target_port} not present")
 
@@ -1260,15 +1626,13 @@ def _authority_details(approval: Any, lease_ticket: Any, plan_hash: str) -> dict
 
 
 def _write_ephemeral_clear_token(token: str) -> Path | None:
-    """Persist ephemeral clear token with 0600 mode outside the workspace (NEVER inside .robot-gate/)."""
-    xdg_dir = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
-    candidates: list[Path] = []
-    if xdg_dir:
-        candidates.append(Path(xdg_dir) / "graft-clear.token")
-    uid_part = str(os.getuid()) if hasattr(os, "getuid") else str(os.getpid())
-    candidates.append(Path(tempfile.gettempdir()) / f"graft-clear-{uid_part}.token")
+    """Persist ephemeral clear token with 0600 mode outside the workspace (NEVER inside .robot-gate/).
 
-    for path in candidates:
+    Written to the first path of ``device_auth.clear_token_paths()`` that can be created: the
+    same list the secret-mode check and the console commands use."""
+    from .device_auth import clear_token_paths
+
+    for path in clear_token_paths():
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -1380,6 +1744,10 @@ class WatchdogHeartbeatPusher:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._stop_sent_for_hold: bool = False
+        # Held by whoever sends the stop for the current hold (this loop or notify_hold_engaged),
+        # so a caller that finds the stop already sent sees the finished result.
+        self._stop_send_lock = threading.Lock()
+        self.last_hold_stop_ok: bool = False
         self.heartbeats_sent: int = 0
         self.heartbeats_failed: int = 0
         self.stops_sent: int = 0
@@ -1421,18 +1789,23 @@ class WatchdogHeartbeatPusher:
             t.join(timeout=max(0.0, float(timeout_s)))
 
     def notify_hold_engaged(self, reason: str = "estop_latched") -> bool:
-        """Immediately halt heartbeating and dispatch fail-safe `POST /stop`."""
-        with self._lock:
-            already_sent = self._stop_sent_for_hold
-            self._stop_sent_for_hold = True
-        self._wake_event.set()
-        if already_sent or not self._runtime.watchdog_url:
-            return False
-        ok = self._runtime._notify_watchdog_stop(reason)
-        if ok:
+        """Immediately halt heartbeating and dispatch fail-safe `POST /stop`.
+
+        Returns False when a stop was already sent for this hold (``last_hold_stop_ok`` then says
+        whether that one reached the watchdog)."""
+        with self._stop_send_lock:
             with self._lock:
-                self.stops_sent += 1
-        return ok
+                already_sent = self._stop_sent_for_hold
+                self._stop_sent_for_hold = True
+            self._wake_event.set()
+            if already_sent or not self._runtime.watchdog_url:
+                return False
+            ok = self._runtime._notify_watchdog_stop(reason)
+            with self._lock:
+                self.last_hold_stop_ok = ok
+                if ok:
+                    self.stops_sent += 1
+            return ok
 
     def notify_stop(self, reason: str = "estop_latched") -> bool:
         """Alias for `notify_hold_engaged(reason)` halting heartbeats and posting `/stop`."""
@@ -1460,16 +1833,19 @@ class WatchdogHeartbeatPusher:
                 continue
 
             if self._is_hold_or_estop_active():
-                should_send_stop = False
-                with self._lock:
-                    if not self._stop_sent_for_hold:
-                        self._stop_sent_for_hold = True
-                        should_send_stop = True
-                if should_send_stop:
-                    reason = self._runtime.estop_reason or "software_hold_latched"
-                    if self._runtime._notify_watchdog_stop(reason):
+                with self._stop_send_lock:
+                    should_send_stop = False
+                    with self._lock:
+                        if not self._stop_sent_for_hold:
+                            self._stop_sent_for_hold = True
+                            should_send_stop = True
+                    if should_send_stop:
+                        reason = self._runtime.estop_reason or "software_hold_latched"
+                        ok = self._runtime._notify_watchdog_stop(reason)
                         with self._lock:
-                            self.stops_sent += 1
+                            self.last_hold_stop_ok = ok
+                            if ok:
+                                self.stops_sent += 1
                 next_tick = time.monotonic() + self.interval_s
                 continue
 
@@ -1508,13 +1884,37 @@ class RobotGateRuntime:
         watchdog_url: str | None = None,
         enable_watchdog_pusher: bool = False,
         watchdog_heartbeat_interval_s: float = 0.1,
+        serving: bool = False,
     ) -> None:
+        """``serving=True`` only for the gate that ``robot-gate serve`` runs (``create_app``).
+        Only that runtime does start-of-gate work: it writes the clear token file, revokes
+        provisional devices left from an earlier run, retires a full-auto lease and writes the
+        rows that say so. Any other runtime on the cell (the MCP server's, a command's) reads
+        the bearer file but never writes it, and changes none of those files."""
         self.root = workspace_root.resolve()
         self.config = config
+        self.serving: bool = bool(serving)
+        try:
+            # .robot-gate without group or other write, whatever the umask (an existing one is
+            # left as it is and reported).
+            from .secret_modes import make_state_dir
+
+            if self.root.is_dir():
+                make_state_dir(self.root)
+        except OSError:
+            pass
         self._lock = threading.RLock()
         self._mode: str = "sim"  # "sim" | "armed" (see the `mode` property)
+        # A HOLD survives a restart: hold.json latched means latched now (any runtime, read only).
         self.estop_latched: bool = False
         self.estop_reason: str | None = None
+        restored, restored_reason = read_hold_file(self.root)
+        if restored:
+            self.estop_latched = True
+            self.estop_reason = restored_reason
+        self._hold_file_error: str | None = None
+        # The reason this runtime last wrote to hold.json with success (None: not written by it).
+        self._hold_file_reason: str | None = None
         resolved_wd_url = (
             watchdog_url if watchdog_url is not None else (os.environ.get("GRAFT_WATCHDOG_URL") or "")
         ).strip()
@@ -1526,9 +1926,11 @@ class RobotGateRuntime:
         self._configured_api_token: str | None = None
         self._ephemeral_clear_token: str = secrets.token_urlsafe(32)
         self._clear_token_file: Path | None = None
-        if not (os.environ.get("GRAFT_CLEAR_TOKEN") or "").strip() and not (
+        if self.serving and not (os.environ.get("GRAFT_CLEAR_TOKEN") or "").strip() and not (
             os.environ.get("GRAFT_API_TOKEN") or ""
         ).strip():
+            # Only the serving gate writes the clear token file: the commands read it to prove
+            # a person at the robot, and it must hold the token that gate answers to.
             self._clear_token_file = _write_ephemeral_clear_token(self._ephemeral_clear_token)
 
         # Persistent Cell Console state kept under `.robot-gate/` (outside watched_paths)
@@ -1543,6 +1945,8 @@ class RobotGateRuntime:
         # The server ladder is the one authoritative trust store (RG-6); its record for this cell
         # is mirrored at the top of trust_ladder.json for the Workbench and hooks to read.
         self.trust_ladder.primary_robot_id = self._active_robot_id()
+        # Any demote disarms (the route, a HOLD, a fault, full auto ending, a lower tier on disk).
+        self.trust_ladder.on_demote = self._disarm_on_demote
         self.semantic_registry = SemanticWorldRegistry()
         self._inbox_path = state_dir / "ratchet_inbox.json"
         self.ratchet_inbox: list[dict[str, Any]] = self._load_or_init_inbox()
@@ -1593,8 +1997,13 @@ class RobotGateRuntime:
         # Human approvals (RCAN AUTHORIZE) checked at the bus choke point. The bus write
         # methods are wrapped so they refuse unless an accepted approval is being dispatched.
         self.hitl = HitlGate(self)
+        # One servo port, chosen here at start: gate.yaml serial_port, then BOB_SERIAL_PORT, then
+        # the only /dev/serial/by-id device, then /dev/ttyACM0 (by-id name preferred).
+        self.servo_port_choice = choose_servo_port(getattr(self.config, "serial_port", None))
         self.servo_bus = FeetechSTS3215Bus(
-            default_port=(os.environ.get("BOB_SERIAL_PORT") or "/dev/ttyACM0").strip() or "/dev/ttyACM0"
+            default_port=self.servo_port_choice.port,
+            port_aliases=self.servo_port_choice.aliases,
+            port_source=self.servo_port_choice.source,
         )
         self.camera = GripperCameraManager()
         self.ollama_url: str = (os.environ.get("GRAFT_OLLAMA_URL") or "http://127.0.0.1:11434").rstrip("/")
@@ -1618,11 +2027,43 @@ class RobotGateRuntime:
         # Full auto: the existing autonomy lease, issued only on a fresh signed AUTHORIZE and kept
         # alive only by the phone's signed heartbeat. A lease from an earlier run never resumes.
         self.full_auto = FullAutoController(self)
-        self.full_auto.retire_stale_lease()
+        if self.serving:
+            # A lease from an earlier run of this gate never resumes. Another runtime on the
+            # cell leaves the serving gate's lease alone.
+            self.full_auto.retire_stale_lease()
         # RG-4 / RG-5: per-device bearers (transport only, never authority), console pairing.
-        self.device_bearers = DeviceBearerStore(self.root / DEVICE_BEARERS_REL)
+        # Only the serving gate writes the bearer file; any other runtime only reads it.
+        self.device_bearers = DeviceBearerStore(self.root / DEVICE_BEARERS_REL, read_only=not self.serving)
         self.pairing = PairingManager()
         self.hold_limiter = HoldRateLimiter()
+        # Refusals that need no credentials (unknown device bearer, wrong pairing code, wrong
+        # clear token, console call from another host) write coalesced rows, never one each.
+        self.refusal_rows = RefusalRowLimiter(self.root / self.config.audit_path)
+        # Held-back refusal counts are also written on this timer (started with the app) and at
+        # shutdown, not only when the next refusal or status read comes.
+        self.refusal_flush_interval_s: float = 10.0
+        self._refusal_flusher: threading.Thread | None = None
+        self._refusal_flusher_stop = threading.Event()
+        # Outcome of the most recent HOLD (see _record_last_hold); None until the first one.
+        self.last_hold: dict[str, Any] | None = None
+        # One live check (or baseline capture) at a time in this gate. A HOLD never takes it.
+        self._check_lock = threading.Lock()
+        # While the motors are armed this gate holds the cell's check lock (an flock on its own
+        # open file), so no check in any process can replace the receipt mid-task.
+        self._armed_lock_fd: int | None = None
+        # pair/begin, pair/complete, pair/revoke and enrollment run one at a time, so a new
+        # begin can never revoke a device in the middle of its completion or its enrollment.
+        self._pairing_flow_lock = threading.RLock()
+        self._armed_lock_guard = threading.Lock()
+        self._armed_lock_unusable = False
+        self._last_commit_refusal: str | None = None
+        # Signature and receipt results for GET /v1/ready and the request-time refusals.
+        self._ready_cache = _StatKeyedCache()
+        # Enrollments live in memory: a provisional bearer left from an earlier run can never be
+        # confirmed, so the serving gate revokes it now. Another runtime never does: it would
+        # knock off a phone the serving gate is waiting for.
+        if self.serving:
+            self.revoke_provisional_devices("gate_restarted")
 
         # Optional background WatchdogHeartbeatPusher daemon (ONLY when configured + opted in)
         if self.enable_watchdog_pusher and self.watchdog_url:
@@ -1639,13 +2080,132 @@ class RobotGateRuntime:
     @mode.setter
     def mode(self, value: str) -> None:
         prev = getattr(self, "_mode", "sim")
+        # The HOLD latch wins: the mode never becomes "armed" while it is set.
+        if value == "armed" and getattr(self, "estop_latched", False):
+            value = "sim"
         self._mode = value
+        if value == "armed" and getattr(self, "estop_latched", False):
+            # latch_hold_flags takes no lock, so a HOLD can latch between the check above and
+            # the write. Reading the flag again after the write closes that gap: either the
+            # HOLD's own `_mode = "sim"` comes after ours, or we see its flag here.
+            self._mode = value = "sim"
+        if value != "armed":
+            self._drop_armed_check_lock()
         # Leaving armed mode for any reason (disarm, hold, fault, latch failure) voids the
         # E-stop attestation: the person must attest again before the next arm.
         if prev == "armed" and value != "armed":
             hitl = getattr(self, "hitl", None)
             if hitl is not None:
                 hitl.void_attestation(f"left_armed_mode:{value}")
+
+    def _disarm_on_demote(self, robot_id: str, reason: str) -> None:
+        """Called by the trust ladder after every demotion: the motors are disarmed. Leaving
+        armed voids the E-stop statement (the mode setter does it), so the next arm needs a new
+        statement and a new approval."""
+        try:
+            self.mode = "sim"
+        finally:
+            self._mode = "sim"
+
+    def _take_armed_check_lock(self) -> bool:
+        """Take the cell's check lock for as long as the motors are armed. False when a check
+        holds it now (in this gate or another process), and False when the lock file cannot be
+        used (not a regular file, a link, or not openable or lockable by this user):
+        ``_armed_lock_unusable`` then says so. Never waits."""
+        self._armed_lock_unusable = False
+        if fcntl is None:  # pragma: no cover - non-POSIX
+            return not self._check_lock.locked()
+        with self._armed_lock_guard:
+            if self._armed_lock_fd is not None:
+                return True
+            try:
+                from .secret_modes import make_private_dir
+                from .state_files import open_state_file
+
+                make_private_dir((self.root / CHECK_LOCK_REL).parent)
+                fd = open_state_file(self.root / CHECK_LOCK_REL, os.O_RDWR | os.O_CREAT, 0o600)
+            except OSError:
+                self._armed_lock_unusable = True
+                return False
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                return False
+            except OSError:
+                os.close(fd)
+                self._armed_lock_unusable = True
+                return False
+            self._armed_lock_fd = fd
+            note_armed_check_lock(self.root, True)
+            return True
+
+    def _drop_armed_check_lock(self) -> None:
+        """Let go of the check lock taken for arming. Never raises, never waits long."""
+        guard = getattr(self, "_armed_lock_guard", None)
+        if guard is None or not guard.acquire(timeout=1.0):
+            return
+        try:
+            fd, self._armed_lock_fd = self._armed_lock_fd, None
+        finally:
+            guard.release()
+        if fd is None:
+            return
+        note_armed_check_lock(self.root, False)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def check_running_reason(self) -> str | None:
+        """Why the motors cannot be armed now because of the check lock (None when nothing
+        stops it): a check or a baseline in this gate, a check of this cell in another process,
+        or a check lock file that cannot be used (it is never taken as free). Never waits."""
+        if self._check_lock.locked():
+            return "a live check is running; arm after it"
+        if self._armed_lock_fd is None:
+            state = check_lock_state(self.root)
+            if state == CHECK_LOCK_BUSY:
+                return "a check of this cell is running on this computer; arm after it"
+            if state == CHECK_LOCK_UNUSABLE:
+                return CHECK_LOCK_UNUSABLE_ARM_REASON
+        return None
+
+    def _commit_check_words(self) -> str:
+        """Why :meth:`_commit_armed` refused with ``CHECK_NOT_NOW``, in plain words."""
+        if self._armed_lock_unusable:
+            return CHECK_LOCK_UNUSABLE_ARM_REASON
+        return "a check started just before the motors were armed; the motors stay disarmed"
+
+    def _commit_armed(self) -> bool:
+        """Set the mode to armed unless a HOLD is latched or a check runs (the caller holds the
+        lock). Returns True only when the motors are armed, this gate holds the check lock, and
+        no HOLD is latched after the write. ``_last_commit_refusal`` says why it was not."""
+        self._last_commit_refusal = None
+        self._armed_lock_unusable = False
+        if self.estop_latched:
+            self._last_commit_refusal = CODE_SOFTWARE_HOLD_LATCHED
+            return False
+        if self._check_lock.locked() or not self._take_armed_check_lock():
+            self._last_commit_refusal = CODE_CHECK_NOT_NOW
+            return False
+        self.mode = "armed"
+        if self._mode == "armed" and fcntl is not None and self._armed_lock_fd is None:
+            # Armed without this gate holding the check lock: never left so.
+            self.mode = "sim"
+            self._last_commit_refusal = CODE_CHECK_NOT_NOW
+            return False
+        if self._mode == "armed" and not self.estop_latched:
+            return True
+        self.mode = "sim"  # a HOLD latched during the write: it wins (and the lock is let go)
+        self._last_commit_refusal = CODE_SOFTWARE_HOLD_LATCHED
+        return False
 
     @property
     def servo_bus(self) -> Any:
@@ -1658,10 +2218,38 @@ class RobotGateRuntime:
         self._servo_bus = bus
 
     def shutdown(self) -> None:
-        """Cleanly stop background daemon helpers (e.g., WatchdogHeartbeatPusher)."""
+        """Cleanly stop background daemon helpers (e.g., WatchdogHeartbeatPusher) and write the
+        held-back refusal counts."""
+        self._drop_armed_check_lock()
         pusher = self.watchdog_pusher
         if pusher is not None:
             pusher.stop()
+        self._refusal_flusher_stop.set()
+        t = self._refusal_flusher
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=2.0)
+        self._refusal_flusher = None
+        try:
+            self.refusal_rows.flush(force=True)
+        except Exception:  # noqa: BLE001 - shutdown goes on without the count
+            pass
+
+    def start_refusal_flusher(self) -> None:
+        """Write held-back refusal counts every ``refusal_flush_interval_s`` (until shutdown)."""
+        if self._refusal_flusher is not None and self._refusal_flusher.is_alive():
+            return
+        self._refusal_flusher_stop.clear()
+
+        def _loop() -> None:
+            while not self._refusal_flusher_stop.wait(max(0.01, float(self.refusal_flush_interval_s))):
+                try:
+                    self.refusal_rows.flush()
+                except Exception:  # noqa: BLE001 - try again on the next tick
+                    pass
+
+        t = threading.Thread(target=_loop, name="robot-gate-refusal-counts", daemon=True)
+        self._refusal_flusher = t
+        t.start()
 
     def close(self) -> None:
         """Alias for `shutdown()`."""
@@ -1704,7 +2292,9 @@ class RobotGateRuntime:
             load_errors.extend(file_errors)
 
         self._trusted_peer_load_errors = list(load_errors)
-        for err in load_errors:
+        # The rows are the serving gate's start-of-gate record; another runtime keeps the
+        # errors in memory only.
+        for err in load_errors if self.serving else []:
             append_audit_record(
                 audit_path,
                 event="interop.peer.load_denied",
@@ -2090,6 +2680,8 @@ class RobotGateRuntime:
             base["timeout_ms"] = data.get("timeout_ms", 3000)
             base["stop_count"] = data.get("stop_count", 0)
         except Exception as exc:
+            # The health call failed: say so, rather than guessing the watchdog's state.
+            base["state"] = "UNREACHABLE"
             base["error"] = str(exc)
         return base
 
@@ -2153,6 +2745,22 @@ class RobotGateRuntime:
                 return 200 <= getattr(resp, "status", 200) < 300
         except Exception:
             return False
+
+    def _restop_watchdog_after_clear(self) -> bool:
+        """Send the watchdog stop again for the latched HOLD (a release's /clear went out after
+        it). With the pusher on, the pusher records the send as this HOLD's stop."""
+        reason = self.estop_reason or "software_hold_latched"
+        pusher = self.watchdog_pusher
+        if pusher is None:
+            return self._notify_watchdog_stop(reason)
+        with pusher._stop_send_lock:
+            ok = self._notify_watchdog_stop(reason)
+            with pusher._lock:
+                pusher._stop_sent_for_hold = True
+                pusher.last_hold_stop_ok = ok
+                if ok:
+                    pusher.stops_sent += 1
+        return ok
 
     def _notify_watchdog_clear(self) -> bool:
         if not self.watchdog_url:
@@ -2290,20 +2898,32 @@ class RobotGateRuntime:
         Refuses live arming fail-closed when Stage 2 `hardware_drift` status is `NOT_MEASURED`
         unless `allow_sim_only=True` is explicitly requested for L0_OBSERVE / dry-run inspection.
         """
+        ok, msg, receipt, _word = self.latch_detail(now_epoch=now_epoch, allow_sim_only=allow_sim_only)
+        return ok, msg, receipt
+
+    def latch_detail(
+        self,
+        *,
+        now_epoch: float | None = None,
+        allow_sim_only: bool = False,
+    ) -> tuple[bool, str, GateReceipt | None, str]:
+        """:meth:`validate_latch` plus one fixed status word for screens (never exception text
+        or paths): ``ok``, ``missing``, ``expired``, ``failed``, ``workspace_changed`` or
+        ``not_measured``. Takes no lock."""
         receipt_path = self.root / self.config.receipt_path
         if not receipt_path.exists():
-            return False, "no gate_receipt.json found; run `robot-gate check` before arming", None
+            return False, "no gate_receipt.json found; run `robot-gate check` before arming", None, "missing"
         try:
             receipt = GateReceipt.load(receipt_path)
         except Exception as exc:
-            return False, f"gate_receipt.json unreadable: {exc}", None
+            return False, f"gate_receipt.json unreadable: {exc}", None, "failed"
 
         pub_path = _rkf(self.root / self.config.public_key_path) if self.config.public_key_path else None
         if pub_path is not None and not self.config.require_signed_manifest and not pub_path.exists():
             pub_path = None
         sig_ok, sig_msg = verify_receipt_signature(receipt, pub_path)
         if not sig_ok:
-            return False, f"receipt signature verification failed: {sig_msg}", receipt
+            return False, f"receipt signature verification failed: {sig_msg}", receipt, "failed"
 
         hw_status = _hardware_drift_status(receipt)
         if not allow_sim_only:
@@ -2312,15 +2932,16 @@ class RobotGateRuntime:
                     False,
                     "Stage 2 hardware_drift is NOT_MEASURED — run 'robot-gate check --live' before arming live motion",
                     receipt,
+                    "not_measured",
                 )
             if not receipt.passed:
                 failed = [s.name for s in receipt.stages if _stage_status(s) != "PASS"]
-                return False, f"latest gate receipt FAILED stages: {', '.join(failed)}", receipt
+                return False, f"latest gate receipt FAILED stages: {', '.join(failed)}", receipt, "failed"
         else:
             sim_ok = bool(getattr(receipt, "sim_only_passed", receipt.passed))
             if not sim_ok:
                 failed = [s.name for s in receipt.stages if _stage_status(s) == "FAIL"]
-                return False, f"latest gate receipt FAILED stages: {', '.join(failed)}", receipt
+                return False, f"latest gate receipt FAILED stages: {', '.join(failed)}", receipt, "failed"
 
         now = time.time() if now_epoch is None else now_epoch
         age_s = now - receipt.epoch_s
@@ -2329,6 +2950,7 @@ class RobotGateRuntime:
                 False,
                 f"gate receipt expired ({int(age_s)}s old > TTL {self.config.receipt_ttl_s}s); re-run `robot-gate check`",
                 receipt,
+                "expired",
             )
 
         live_fp = self._live_fingerprint()
@@ -2337,40 +2959,75 @@ class RobotGateRuntime:
                 False,
                 f"workspace changed since last check (live={live_fp[:12]} != receipt={receipt.fingerprint[:12]}); re-run `robot-gate check`",
                 receipt,
+                "workspace_changed",
             )
 
         prov_ok, prov_msg = self._verify_manifest_and_envelope_provenance()
         if not prov_ok:
-            return False, prov_msg, receipt
+            return False, prov_msg, receipt, "workspace_changed"
 
         if allow_sim_only and hw_status == "NOT_MEASURED":
-            return True, "latch_sim_only_verified", receipt
-        return True, "latch_verified", receipt
+            return True, "latch_sim_only_verified", receipt, "not_measured"
+        return True, "latch_verified", receipt, "ok"
+
+    def _hold_refusal_message(self, what: str) -> str:
+        return (
+            f"{CODE_SOFTWARE_HOLD_LATCHED}: a software HOLD latched while this {what} was being checked "
+            f"({self.estop_reason or 'hold'}); nothing was committed and the approval is used up."
+        )
 
     def _arm_preconditions(self) -> tuple[bool, str, GateReceipt | None]:
         """Hold, watchdog and Hard Receipt Latch checks shared by arming paths (caller holds the lock)."""
+        ok, msg, receipt, _code = self._arm_preconditions_coded()
+        return ok, msg, receipt
+
+    def _arm_preconditions_coded(self) -> tuple[bool, str, GateReceipt | None, str | None]:
+        """:meth:`_arm_preconditions` plus the refusal code: ``SOFTWARE_HOLD_LATCHED``,
+        ``WATCHDOG_BLOCKED`` or ``LIVE_CHECK_INVALID`` (None when it passed)."""
         if self.estop_latched:
-            return False, f"cannot arm while software gateway hold is latched ({self.estop_reason or 'estop'})", None
+            return (
+                False,
+                f"cannot arm while software gateway hold is latched ({self.estop_reason or 'estop'})",
+                None,
+                CODE_SOFTWARE_HOLD_LATCHED,
+            )
+        running = self.check_running_reason()
+        if running is not None:
+            return False, running, None, CODE_CHECK_NOT_NOW
         wd_blocked, wd_reason, _ = self._watchdog_blocks_motion()
         if wd_blocked:
             self.mode = "sim"
-            return False, f"cannot arm while graft-watchdog is tripped/unavailable ({wd_reason})", None
+            return False, f"cannot arm while graft-watchdog is tripped/unavailable ({wd_reason})", None, CODE_WATCHDOG_BLOCKED
         ok, msg, receipt = self.validate_latch()
         if not ok:
             self.mode = "sim"
-            return False, msg, receipt
-        return True, "ok", receipt
+            return False, msg, receipt, CODE_LIVE_CHECK_INVALID
+        if self.estop_latched:  # again, after the slow watchdog probe and live check
+            return (
+                False,
+                f"cannot arm while software gateway hold is latched ({self.estop_reason or 'estop'})",
+                None,
+                CODE_SOFTWARE_HOLD_LATCHED,
+            )
+        return True, "ok", receipt, None
 
     def arm(self, authorization: Any = None) -> tuple[bool, str]:
         """Arm the motors. Needs a signed RCAN AUTHORIZE for the pending arm request
         (`POST /v1/trust/request-promotion` with `arm: true` at the current tier). No boolean arms."""
+        ok, msg, _code = self.arm_with_code(authorization)
+        return ok, msg
+
+    def arm_with_code(self, authorization: Any = None) -> tuple[bool, str, str | None]:
+        """:meth:`arm` plus the refusal code (None when armed)."""
         with self._lock:
             audit_path = self.root / self.config.audit_path
-            ok, msg, receipt = self._arm_preconditions()
+            ok, msg, receipt, pre_code = self._arm_preconditions_coded()
             if not ok:
-                append_audit_record(audit_path, event="harness.arm", decision="DENY", details={"reason": msg})
+                append_audit_record(
+                    audit_path, event="harness.arm", decision="DENY", details={"reason": msg, "code": pre_code}
+                )
                 self.hitl.record_refusal("trust.promote", "ARM_PRECONDITIONS_FAILED", msg, authorization, extra={"arm": True})
-                return False, msg
+                return False, msg, pre_code
             try:
                 approval = self.hitl.check_promotion(authorization, arm_only=True)
                 self.hitl.spend(approval)
@@ -2382,8 +3039,24 @@ class RobotGateRuntime:
                     decision="DENY",
                     details={"reason": reason, "code": exc.code},
                 )
-                return False, reason
-            self.mode = "armed"
+                return False, reason, exc.code
+            # A HOLD may have latched during the slow steps above (the watchdog probe, the live
+            # check, the approval check): the latch wins. The approval stays spent, so it cannot
+            # arm the motors after the HOLD is released.
+            if not self._commit_armed():
+                if self._last_commit_refusal == CODE_CHECK_NOT_NOW:
+                    msg = self._commit_check_words()
+                    code = CODE_CHECK_NOT_NOW
+                else:
+                    msg = self._hold_refusal_message("arm")
+                    code = CODE_SOFTWARE_HOLD_LATCHED
+                append_audit_record(
+                    audit_path,
+                    event="harness.arm",
+                    decision="DENY",
+                    details={"reason": msg, "code": code, "approval_spent": True},
+                )
+                return False, msg, code
             append_audit_record(
                 audit_path,
                 event="harness.arm",
@@ -2397,60 +3070,953 @@ class RobotGateRuntime:
                     "estop_attest_id": approval.pending.tool_args.get("estop_attest_id"),
                 },
             )
-            return True, "armed"
+            return True, "armed", None
 
-    def enroll_approver(self, *, pairing_id: str, fingerprint: str, operator: str) -> tuple[bool, dict[str, Any]]:
-        """Pin a paired phone's approver key after the console fingerprint compare (RG-5).
+    def enroll_approver(
+        self,
+        *,
+        pairing_id: str,
+        operator: str,
+        fingerprint: str | None = None,
+        match_code: str | None = None,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Pin a paired phone's approver key after a person at the robot confirmed it (RG-5).
 
-        Writes ``safety.hitl_approvers``, re-signs ROBOT.md with the cell key and drops the cell
-        to L0 (disarmed, E-stop attestation void). Raises :class:`PairingError`."""
+        By match code (a phone that offered one) or by fingerprint (older phones, the console
+        page); both share 3 attempts, and the third wrong one revokes the device (audited
+        ``pair.revoke``, reason ``match_code_locked``) and raises ``ENROLLMENT_LOCKED``.
+
+        On a right code: a key that is already pinned only makes the device's bearer full
+        (ROBOT.md is not rewritten or re-signed, so the live check and the E-stop statement
+        stand). Otherwise, under the manifest lock: the current ROBOT.md must verify
+        (``MANIFEST_SIGNATURE_INVALID`` otherwise, checked before the code); the new text is
+        signed in memory and verified; the cell drops to L0 (disarmed, E-stop statement void);
+        then ROBOT.md is replaced in one step. Only then is the enrollment marked done and the
+        bearer made full. On any failure ROBOT.md is byte for byte as before and the refusal
+        says so. Raises :class:`PairingError`."""
+        # ROBOT.md changes only under the cell's manifest lock (shared with every command that
+        # writes it), taken before the runtime lock so a HOLD never waits for it.
+        with contextlib.ExitStack() as stack:
+            try:
+                stack.enter_context(manifest_lock(self.root))
+            except ManifestLockBusy:
+                raise PairingError(
+                    "ENROLLMENT_REFUSED",
+                    "another command is changing ROBOT.md. ROBOT.md was not changed; try again when it is done.",
+                    409,
+                ) from None
+            except OSError as exc:  # the lock file could not be opened
+                raise PairingError(
+                    "ENROLLMENT_REFUSED",
+                    f"the manifest lock could not be taken ({type(exc).__name__}). ROBOT.md was not changed.",
+                    409,
+                ) from None
+            with self._lock:
+                return self._enroll_approver_locked(
+                    pairing_id=pairing_id, operator=operator, fingerprint=fingerprint, match_code=match_code
+                )
+
+    def _manifest_text_verifies(self, text: str) -> bool:
+        """True when ``text`` carries a signature that verifies with the cell's public key."""
+        from .gate import _verify_manifest_text_at
+
+        pub = _rkf(self.root / self.config.public_key_path) if self.config.public_key_path else None
+        try:
+            return bool(_verify_manifest_text_at(text, pub, expected_kid=self.config.signing_kid).valid)
+        except Exception:  # noqa: BLE001 - a key that cannot be read does not verify
+            return False
+
+    def _enroll_approver_locked(
+        self,
+        *,
+        pairing_id: str,
+        operator: str,
+        fingerprint: str | None,
+        match_code: str | None,
+    ) -> tuple[bool, dict[str, Any]]:
+        """enroll_approver with the manifest lock and the runtime lock held. Runs under the
+        pairing lock too, so a new pair/begin waits for it instead of revoking its device."""
+        with self._pairing_flow_lock:
+            return self._enroll_approver_flow(
+                pairing_id=pairing_id, operator=operator, fingerprint=fingerprint, match_code=match_code
+            )
+
+    def _retire_older_devices(self, device_id: str, fingerprint: str, principal_id: str) -> list[str]:
+        """Revoke the other live devices of the key just confirmed for ``device_id``: those that
+        recorded the same key, and 0.8.0 phones (no recorded key) of the same principal."""
+        retired: list[str] = []
+        for d in self.device_bearers.devices():
+            other = str(d.get("device_id") or "")
+            if not other or other == device_id or d.get("revoked"):
+                continue
+            same_key = d.get("approver_fingerprint") == fingerprint
+            legacy_same = (
+                d.get("approver_fingerprint") is None
+                and d.get("pairing_id") is None
+                and d.get("kind") == "phone"
+                and d.get("principal_id") == principal_id
+            )
+            if (same_key or legacy_same) and self._revoke_device_for_pairing(other, "replaced_by_new_pairing"):
+                retired.append(other)
+        if retired:
+            self.pairing.drop_for_devices(set(retired))
+        return retired
+
+    def _enroll_approver_flow(
+        self,
+        *,
+        pairing_id: str,
+        operator: str,
+        fingerprint: str | None,
+        match_code: str | None,
+    ) -> tuple[bool, dict[str, Any]]:
         from .gate import _resolve_signing_key_path
 
-        with self._lock:
-            key_path, _src = _resolve_signing_key_path(self.root, self.config.private_key_path)
-            if key_path is None or not Path(key_path).exists():
-                raise PairingError("CELL_KEY_UNAVAILABLE", "no cell signing key to re-sign ROBOT.md", 409)
-            pe = self.pairing.confirm(pairing_id, fingerprint)
-            md_path = self.root / self.config.manifest_path
+        key_path, _src = _resolve_signing_key_path(self.root, self.config.private_key_path)
+        if key_path is None or not Path(key_path).exists():
+            raise PairingError("CELL_KEY_UNAVAILABLE", "no cell signing key to re-sign ROBOT.md", 409)
+        md_path = self.root / self.config.manifest_path
+        try:
+            text = md_path.read_text(encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            raise PairingError(
+                "ENROLLMENT_REFUSED", f"ROBOT.md could not be read ({type(exc).__name__}). ROBOT.md was not changed.", 409
+            ) from None
+        # The gate never signs a ROBOT.md that does not verify now: that would bless an edit no
+        # person signed. Checked before the code, so no attempt is used.
+        if not self._manifest_text_verifies(text):
+            raise PairingError(
+                CODE_MANIFEST_SIGNATURE_INVALID,
+                "ROBOT.md is not signed or its signature does not verify. Check what changed in it, then "
+                "run robot-gate sign. ROBOT.md was not changed.",
+                409,
+            )
+        # The phone's record is saved after ROBOT.md is replaced: a record store that cannot be
+        # opened and locked now is refused first, before anything changes or a try is used.
+        store_problem = self.device_bearers.change_problem()
+        if store_problem is not None:
+            raise PairingError(
+                "ENROLLMENT_REFUSED",
+                f"the phone's record could not be saved ({store_problem}). ROBOT.md was not changed.",
+                409,
+            )
+        try:
+            pe = self.pairing.confirm(pairing_id, fingerprint, match_code=match_code)
+        except EnrollmentLocked as exc:
+            self._revoke_device_for_pairing(exc.enrollment.device_id, "match_code_locked")
+            raise
+        device = self.device_bearers.get(pe.device_id)
+        if pe.match_code_supported and (device is None or device.revoked):
+            self.pairing.finish(pe)
+            raise PairingError("ENROLLMENT_NOT_FOUND", "the device of this enrollment was revoked; pair again", 404)
+        audit_path = self.root / self.config.audit_path
+        rid = self._active_robot_id()
+        pinned = self._pinned_approver_for(pe.entry) if pe.match_code_supported else None
+        if pinned is not None:
             try:
-                new_text = add_approver_to_manifest_text(md_path.read_text(encoding="utf-8"), pe.entry)
-            except ValueError as exc:
-                raise PairingError("ENROLLMENT_REFUSED", str(exc), 409) from exc
-            md_path.write_text(new_text, encoding="utf-8")
-            sign_manifest(md_path, Path(key_path), self.config.signing_kid)
-            rid = self._active_robot_id()
-            if self.mode == "armed":
-                self.disarm()
-            dem = None
-            if self.trust_ladder.get(rid).level > TrustLevel.L0_OBSERVE:
-                dem = self.trust_ladder.demote_on_fault(rid, reason="approvers_changed", target_level=TrustLevel.L0_OBSERVE)
-            self.hitl.void_attestation("approvers_changed")
-            self.device_bearers.set_principal(pe.device_id, pe.entry["principal_id"])
+                confirmed = self.device_bearers.confirm(
+                    pe.device_id, pinned.principal_id, approver_fingerprint=pe.fingerprint
+                )
+            except OSError as exc:
+                raise PairingError(
+                    "ENROLLMENT_REFUSED",
+                    f"the phone's record could not be saved ({type(exc).__name__}). ROBOT.md was not changed.",
+                    409,
+                ) from None
+            self.pairing.finish(pe)
+            if confirmed is None:
+                raise PairingError("ENROLLMENT_NOT_FOUND", "the device of this enrollment was revoked; pair again", 404)
+            self._retire_older_devices(pe.device_id, pe.fingerprint, str(pinned.principal_id))
             rec = append_audit_record(
-                self.root / self.config.audit_path,
+                audit_path,
                 event="approvers.enroll",
                 decision="ALLOW",
                 details={
                     "pairing_id": pe.pairing_id,
                     "device_id": pe.device_id,
-                    "principal_id": pe.entry["principal_id"],
+                    "principal_id": pinned.principal_id,
                     "fingerprint": pe.fingerprint,
                     "key_storage": pe.entry.get("key_storage"),
                     "operator": operator[:80],
-                    "manifest_resigned": True,
-                    "demoted_to": TrustLevel.L0_OBSERVE.name if dem else None,
+                    "confirmed_by": "match_code",
+                    "already_pinned": True,
+                    "manifest_resigned": False,
                 },
             )
             return True, {
                 "enrolled": True,
-                "principal_id": pe.entry["principal_id"],
+                "already_pinned": True,
+                "principal_id": pinned.principal_id,
                 "fingerprint": pe.fingerprint,
-                "manifest_resigned": True,
+                "device_id": pe.device_id,
+                "manifest_resigned": False,
                 "trust_level": self.trust_ladder.get(rid).level.name,
                 "mode": self.mode,
                 "audit_hash": rec["hash"],
-                "note": "ROBOT.md was re-signed; run POST /v1/check before arming again.",
+                "note": "This key was already pinned. ROBOT.md was not changed; the phone's access is now full.",
             }
+        try:
+            new_text = add_approver_to_manifest_text(text, pe.entry)
+        except ValueError as exc:
+            raise PairingError("ENROLLMENT_REFUSED", str(exc), 409) from exc
+        # Signed in memory and verified before anything is written.
+        try:
+            signed_text, _sig = sign_manifest_text(new_text, Path(key_path), self.config.signing_kid)
+        except Exception as exc:  # noqa: BLE001 - a broken key is a plain refusal
+            raise PairingError(
+                "ENROLLMENT_REFUSED",
+                f"the cell key could not sign ROBOT.md ({type(exc).__name__}). ROBOT.md was not changed.",
+                409,
+            ) from None
+        if not self._manifest_text_verifies(signed_text):
+            raise PairingError(
+                "ENROLLMENT_REFUSED",
+                "the re-signed ROBOT.md did not verify with the cell's public key. ROBOT.md was not changed.",
+                409,
+            )
+        # The cell is made safe before ROBOT.md changes: disarmed, at L0 (a demote disarms too)
+        # and without an E-stop statement. If the write then fails it stays that way.
+        if self.mode == "armed":
+            self.disarm()
+        dem = None
+        if self.trust_ladder.get(rid).level > TrustLevel.L0_OBSERVE:
+            dem = self.trust_ladder.demote_on_fault(rid, reason="approvers_changed", target_level=TrustLevel.L0_OBSERVE)
+        self.hitl.void_attestation("approvers_changed")
+        try:
+            # Compared with the text read and signed just before the replace: a change made
+            # meanwhile by a writer that takes no lock is never overwritten.
+            write_manifest_text(md_path, signed_text, expected_current=text)
+        except ManifestWriteError as exc:
+            raise PairingError(
+                "ENROLLMENT_REFUSED",
+                f"{exc}. ROBOT.md was not changed. The cell was already disarmed and set to L0.",
+                409,
+            ) from None
+        # The manifest write succeeded: only now is the enrollment done.
+        self.pairing.finish(pe)
+        # The device records the key the gate pinned for it: /v1/ready calls it an approver
+        # only while that key is pinned.
+        device_live = True
+        record_error: str | None = None
+        try:
+            if pe.match_code_supported:
+                device_live = (
+                    self.device_bearers.confirm(
+                        pe.device_id, pe.entry["principal_id"], approver_fingerprint=pe.fingerprint
+                    )
+                    is not None
+                )
+            else:
+                self.device_bearers.set_principal(
+                    pe.device_id, pe.entry["principal_id"], approver_fingerprint=pe.fingerprint
+                )
+        except OSError as exc:
+            # ROBOT.md already pins the key: said plainly below, never a 500.
+            record_error = type(exc).__name__
+            device_live = False
+        retire_error: str | None = None
+        if device_live:
+            try:
+                self._retire_older_devices(pe.device_id, pe.fingerprint, str(pe.entry["principal_id"]))
+            except OSError as exc:
+                retire_error = type(exc).__name__
+        details = {
+            "pairing_id": pe.pairing_id,
+            "device_id": pe.device_id,
+            "principal_id": pe.entry["principal_id"],
+            "fingerprint": pe.fingerprint,
+            "key_storage": pe.entry.get("key_storage"),
+            "operator": operator[:80],
+            "manifest_resigned": True,
+            "demoted_to": TrustLevel.L0_OBSERVE.name if dem else None,
+        }
+        if pe.match_code_supported:
+            details["confirmed_by"] = "match_code"
+            details["already_pinned"] = False
+        if record_error is not None:
+            details["device_record_saved"] = False
+            details["device_record_error"] = record_error
+        if retire_error is not None:
+            details["older_devices_error"] = retire_error
+        rec = append_audit_record(audit_path, event="approvers.enroll", decision="ALLOW", details=details)
+        body = {
+            "enrolled": True,
+            "principal_id": pe.entry["principal_id"],
+            "fingerprint": pe.fingerprint,
+            "manifest_resigned": True,
+            "trust_level": self.trust_ladder.get(rid).level.name,
+            "mode": self.mode,
+            "audit_hash": rec["hash"],
+            "note": "ROBOT.md was re-signed; run POST /v1/check before arming again.",
+        }
+        if record_error is not None:
+            body["note"] = (
+                "ROBOT.md was re-signed with this key, so the key is pinned, but this phone's record "
+                f"could not be saved ({record_error}), so the phone is not an approver's phone yet: "
+                "pair the phone again (robot-gate phone pair). Run POST /v1/check before arming again."
+            )
+        elif not device_live:
+            body["note"] = (
+                "ROBOT.md was re-signed with this key, but the phone's device was revoked meanwhile: "
+                "pair the phone again. Run POST /v1/check before arming again."
+            )
+        if pe.match_code_supported:
+            body["already_pinned"] = False
+            body["device_id"] = pe.device_id
+        return True, body
+
+    def _revoke_device_for_pairing(self, device_id: str, reason: str) -> bool:
+        """Revoke one device for a pairing reason and audit it as ``pair.revoke``. The revoke
+        happens even when the audit row cannot be written."""
+        rec = self.device_bearers.get(device_id)
+        if rec is None or rec.revoked:
+            return False
+        self.device_bearers.revoke(device_id, reason=reason)
+        try:
+            append_audit_record(
+                self.root / self.config.audit_path,
+                event="pair.revoke",
+                decision="ALLOW",
+                details={"device_id": device_id, "pairing_id": rec.pairing_id, "reason": reason},
+            )
+        except Exception:  # noqa: BLE001 - the revoke stands without its row
+            pass
+        return True
+
+    def revoke_provisional_devices(self, reason: str, *, device_ids: set[str] | None = None) -> list[str]:
+        """Revoke live provisional devices (all, or those in ``device_ids``) and drop the
+        enrollments held for them. Full devices are never touched here. Only the serving gate
+        revokes (any other runtime returns an empty list)."""
+        if self.device_bearers.read_only:
+            return []
+        ids = set(self.device_bearers.provisional_device_ids())
+        if device_ids is not None:
+            ids &= set(device_ids)
+        revoked = [d for d in sorted(ids) if self._revoke_device_for_pairing(d, reason)]
+        if revoked:
+            self.pairing.drop_for_devices(set(revoked))
+        return revoked
+
+    def expire_pairing_enrollments(self) -> list[str]:
+        """Drop enrollments whose 600 s ran out and revoke their provisional devices."""
+        gone = self.pairing.take_expired()
+        ids = {e.device_id for e in gone if e.match_code_supported}
+        return self.revoke_provisional_devices("enrollment_expired", device_ids=ids) if ids else []
+
+    def _pinned_approver_for(self, entry: dict[str, str]) -> Any:
+        """The pinned approver whose Ed25519 key and ML-DSA key hash equal ``entry``'s, or None
+        (also None when the signed approvers cannot be read)."""
+        try:
+            ed = base64.b64decode(str(entry.get("ed25519_pub") or ""), validate=True)
+        except (ValueError, TypeError):
+            return None
+        pq = str(entry.get("pq_pub_sha256") or "").lower()
+        try:
+            approvers = self.hitl.approvers()
+        except Exception:  # noqa: BLE001 - no readable approvers: not pinned
+            return None
+        for a in approvers:
+            if bytes(a.ed25519_pub) == ed and str(a.pq_pub_sha256).lower() == pq:
+                return a
+        return None
+
+    # --- GET /v1/ready: the go-live checklist (SPEC-PAIRING v2 section 4) -------------------
+    #
+    # Everything below takes no runtime lock, never verifies the audit chain, never reads the
+    # servo bus and never calls _arm_preconditions. Results that verify signatures or the
+    # receipt are reused for up to READY_CACHE_MAX_AGE_S while the files they depend on keep
+    # the same (inode, size, mtime_ns).
+
+    def _ready_paths(self) -> dict[str, Any]:
+        root = self.root
+        cfg = self.config
+        pub = _rkf(root / cfg.public_key_path) if cfg.public_key_path else None
+        return {
+            "manifest": root / cfg.manifest_path,
+            "public_key": pub,
+            "envelopes": [root / "envelope.json", root / ".robot-gate" / "envelope.json"],
+            "receipt": root / cfg.receipt_path,
+            "gate_yaml": root / "gate.yaml",
+            "profile": root / cfg.hardware_profile_path,
+        }
+
+    def _ready_watched_key(self) -> tuple[Any, ...]:
+        """The (inode, size, mtime) of every file under the watched paths. The walk is part of
+        the 2 s cache: a folder with thousands of skill files is walked at most once per 2 s
+        however often /v1/ready is read. The live check and the approval step walk it fresh."""
+
+        def compute() -> tuple[Any, ...]:
+            watched: list[Path] = []
+            for raw in self.config.watched_paths:
+                p = Path(raw)
+                p = p if p.is_absolute() else self.root / p
+                if p.is_dir():
+                    try:
+                        watched.extend(
+                            sorted(c for c in p.rglob("*") if c.is_file() and "__pycache__" not in c.parts)
+                        )
+                    except OSError:
+                        watched.append(p)
+                else:
+                    watched.append(p)
+            return _StatKeyedCache.stat_key(watched)
+
+        return self._ready_cache.get("watched_walk", ("walk",), compute)
+
+    @staticmethod
+    def _present(paths: Any) -> list[Path]:
+        return [p for p in paths if p is not None]
+
+    def ready_latch(self) -> tuple[bool, str, str, int | None]:
+        """``(valid, latch message, status word, valid_until_ms)`` for the live receipt, cached."""
+        paths = self._ready_paths()
+        key = (
+            _StatKeyedCache.stat_key(
+                self._present(
+                    [paths["receipt"], paths["public_key"], *paths["envelopes"], paths["manifest"],
+                     paths["gate_yaml"], paths["profile"]]
+                )
+            ),
+            self._ready_watched_key(),
+        )
+
+        def compute() -> tuple[bool, str, str, int | None]:
+            ok, msg, receipt, word = self.latch_detail()
+            until = None
+            if ok and receipt is not None:
+                until = int(round((float(receipt.epoch_s) + float(self.config.receipt_ttl_s)) * 1000))
+            return ok, msg, word, until
+
+        ok, msg, word, until = self._ready_cache.get("latch", key, compute)
+        if ok and until is not None and int(time.time() * 1000) > until:
+            # The cache never serves a receipt past its TTL.
+            return False, "gate receipt expired; re-run `robot-gate check`", "expired", None
+        return ok, msg, word, until
+
+    def _ready_provenance(self) -> tuple[bool, str]:
+        paths = self._ready_paths()
+        key = _StatKeyedCache.stat_key(self._present([paths["manifest"], paths["public_key"], *paths["envelopes"]]))
+        return self._ready_cache.get("provenance", key, self._verify_manifest_and_envelope_provenance)
+
+    def _ready_approvers(self) -> dict[str, Any]:
+        """Pinned approvers from the signed ROBOT.md (public facts only), cached."""
+        paths = self._ready_paths()
+        key = _StatKeyedCache.stat_key(self._present([paths["manifest"], paths["public_key"], *paths["envelopes"]]))
+
+        def compute() -> dict[str, Any]:
+            approvers, entries, problem, _reason = self.hitl.approvers_detail()
+            by_pid = {str(e.get("principal_id")): e for e in entries if isinstance(e.get("principal_id"), str)}
+            listed: list[dict[str, Any]] = []
+            for a in approvers:
+                entry = by_pid.get(str(a.principal_id)) or {}
+                raw_label = entry.get("device_label")
+                label = None
+                if isinstance(raw_label, str):
+                    label = "".join(ch for ch in raw_label if ch.isprintable()).strip()[:64] or None
+                try:
+                    fp = approver_fingerprint(bytes(a.ed25519_pub), str(a.pq_pub_sha256))
+                    short = f"{fp[0:4]} {fp[4:8]}"
+                except ValueError:
+                    short = None
+                listed.append({"principal_id": str(a.principal_id), "device_label": label, "fingerprint_short": short})
+            keys: set[tuple[str, str]] = set()
+            for a in approvers:
+                try:
+                    keys.add((str(a.principal_id), approver_fingerprint(bytes(a.ed25519_pub), str(a.pq_pub_sha256))))
+                except ValueError:
+                    continue
+            return {
+                "count": len(approvers),
+                "problem": problem,
+                "list": listed,
+                "principals": frozenset(str(a.principal_id) for a in approvers),
+                # (principal, full key fingerprint) of every pinned approver.
+                "keys": frozenset(keys),
+            }
+
+        return self._ready_cache.get("approvers", key, compute)
+
+    def _ready_manifest_invalid(self) -> bool:
+        """True when ROBOT.md and the cell's public key are there and the signature does not
+        verify (a cell without a public key has no signature to break). Cached on the files."""
+        paths = self._ready_paths()
+        md, pub = paths["manifest"], paths["public_key"]
+
+        def compute() -> bool:
+            if pub is None or not Path(pub).exists() or not Path(md).exists():
+                return False
+            try:
+                text = Path(md).read_text(encoding="utf-8")
+            except (OSError, ValueError):
+                return True
+            return not self._manifest_text_verifies(text)
+
+        return bool(self._ready_cache.get("manifest_sig", _StatKeyedCache.stat_key(self._present([md, pub])), compute))
+
+    def _ready_cell_facts(self) -> dict[str, Any]:
+        """RURI, cell id and E-stop devices from ROBOT.md (a YAML parse), cached on its stat."""
+        md = self.root / self.config.manifest_path
+
+        def compute() -> dict[str, Any]:
+            return {
+                "ruri": self.hitl.ruri(),
+                "cell_id": self.hitl.cell_id(),
+                "estop_ids": self.hitl.estop_device_ids(),
+            }
+
+        return self._ready_cache.get("cell", _StatKeyedCache.stat_key([md]), compute)
+
+    def _ready_approvals_problem(self) -> str | None:
+        """None, or one fixed word: ``missing`` (rcan.hitl or the cell key) or ``failed``
+        (the spent-approval set could not be rebuilt). Never exception text or paths."""
+        if not self.hitl.available:
+            return "missing"
+        if self.hitl.spent is None:
+            return "failed"
+        from .gate import _resolve_signing_key_path
+
+        key_path, _src = _resolve_signing_key_path(self.root, self.config.private_key_path)
+        key = _StatKeyedCache.stat_key([key_path] if key_path is not None else [])
+        has_key = self._ready_cache.get("cell_key", key, lambda: self.hitl.cell_public() is not None)
+        return None if has_key else "missing"
+
+    def _ready_baseline(self) -> dict[str, Any]:
+        """``recorded`` is false when hardware_profile.json is missing, unreadable, or the
+        synthetic one ``robot-gate init`` writes (its ``source`` says so)."""
+        prof = self.root / self.config.hardware_profile_path
+
+        def compute() -> dict[str, Any]:
+            return baseline_state(prof)
+
+        return self._ready_cache.get("baseline", _StatKeyedCache.stat_key([prof]), compute)
+
+    def _watchdog_blocks_now(self) -> bool:
+        """Ask the watchdog now (not the reused answer) and keep the answer for /v1/ready."""
+        self._ready_cache.drop("watchdog")
+        return self._ready_watchdog_blocks()
+
+    def _ready_watchdog_blocks(self) -> bool:
+        if not self.watchdog_url:
+            return False
+        return bool(
+            self._ready_cache.get("watchdog", (self.watchdog_url,), lambda: self._watchdog_blocks_motion()[0])
+        )
+
+    def busy_reason(self) -> str | None:
+        """Why the robot cannot take a live check or a new baseline now (None when it can).
+        Reads flags only; takes no lock."""
+        if self.mode == "armed":
+            return "the motors are armed"
+        if getattr(self.full_auto, "session", None) is not None:
+            return "full auto is on"
+        if bool(getattr(self.autonomy_runner, "running", False)):
+            return "the autonomy runner is on"
+        if self.hitl.moves_in_flight() > 0:
+            return "a move is in flight"
+        return None
+
+    def device_is_approver(self, device: Any) -> bool:
+        """``phone.approver`` as /v1/ready computes it: confirmed, no enrollment waiting, and
+        the key the gate confirmed for it is pinned in the signed ROBOT.md."""
+        if device is None or getattr(device, "provisional", False):
+            return False
+        if any(e.device_id == device.device_id for e in self.pairing.pending_enrollments()):
+            return False
+        return _device_is_pinned_approver(device, self._ready_approvers())
+
+    def check_running(self) -> bool:
+        return self._check_lock.locked()
+
+    def ready(self, bearer: str | None = None) -> dict[str, Any]:
+        """The go-live checklist: every fact, the steps in their fixed order, and the next one.
+
+        ``bearer`` is the Authorization bearer the caller sent (the phone link forwards it); a
+        device bearer the gate verifies here names ``phone``. A device bearer that is unknown,
+        revoked, or revoked by this read (its enrollment ran out) raises
+        :class:`ReadyBearerInvalid` (401). ``next`` is ``hold_latched``, ``manifest_invalid``,
+        ``watchdog``, the first step not done, or ``ready``; at L3 and disarmed the arm step is
+        ``l3_not_offered`` (``blocked_by`` says so). A provisional device reads only
+        ``schema``, ``ts_ms``, ``robot``, ``phone``, ``steps`` and ``next``. Holds no runtime
+        lock (see the section comment) and writes nothing; the one exception, in the contract,
+        is that an enrollment whose time ran out revokes its provisional device."""
+        # A device bearer is verified first: an unknown or revoked one is refused (401), never
+        # answered with the view for callers without a bearer.
+        token = (bearer or "").strip()
+        device = None
+        if token.startswith("rgd_"):
+            device = self.device_bearers.verify(token)
+            if device is None:
+                raise ReadyBearerInvalid("unknown or revoked device bearer")
+        # An enrollment that ran out revokes its provisional device before anything is read.
+        try:
+            expired = set(self.expire_pairing_enrollments())
+        except Exception:  # noqa: BLE001 - a read never fails on housekeeping
+            expired = set()
+        if device is not None and device.device_id in expired:
+            raise ReadyBearerInvalid(
+                "this phone's pairing ran out before its match code was typed at the robot. Pair again."
+            )
+        now_ms = int(time.time() * 1000)
+        facts = self._ready_cell_facts()
+        # The device's own state first, the approvers after it: an enrollment that lands between
+        # the two reads then gives "still waiting", never "confirmed, not an approver".
+        provisional = waiting = False
+        if device is not None:
+            provisional = bool(device.provisional)
+            waiting = any(
+                e.device_id == device.device_id for e in self.pairing.pending_enrollments()
+            )
+        approvers = self._ready_approvers()
+        phone: dict[str, Any] | None = None
+        if device is not None:
+            phone = {
+                "device_id": device.device_id,
+                "provisional": provisional,
+                "approver": bool(not provisional and not waiting and _device_is_pinned_approver(device, approvers)),
+            }
+        # For callers without a bearer, "paired" means a phone that is paired and whose key this
+        # gate confirmed (a record made by 0.8.0 carries none and does not count).
+        any_phone = any(
+            not d.get("revoked")
+            and not d.get("provisional")
+            and d.get("kind") == "phone"
+            and bool(d.get("approver_fingerprint"))
+            for d in self.device_bearers.devices()
+        )
+
+        latch_ok, _latch_msg, latch_word, valid_until = self.ready_latch()
+        att = self.hitl.current_attestation()
+        rid = self.hitl.cell_id()
+        rec = self.trust_ladder.peek(rid)  # reads only: /v1/ready writes nothing
+        pol = TRUST_POLICIES[rec.level]
+        have = int(rec.clean_runs_at_level)
+        needed = int(pol.runs_needed_to_graduate)
+        baseline = self._ready_baseline()
+        item = self.hitl.current_pending()
+        est = None if item is not None else self.hitl.current_estop_request()
+        if item is not None:
+            card = {"waiting": True, "kind": item.tool_name, "proposer_id": item.proposer_id}
+        elif est is not None:
+            card = {"waiting": True, "kind": est.tool_name, "proposer_id": est.proposer_id}
+        else:
+            card = {"waiting": False, "kind": None, "proposer_id": None}
+        choice = getattr(self, "servo_port_choice", None)
+        mode = self.mode
+        hold = bool(self.estop_latched)
+
+        done = {
+            "pair": (device.kind == "phone") if device is not None else any_phone,
+            "enroll": bool(phone and phone["approver"]) if device is not None else approvers["count"] > 0,
+            "estop_declare": bool(facts["estop_ids"]),
+            "baseline": bool(baseline["recorded"]),
+            "live_check": bool(latch_ok),
+            "estop_statement": att is not None,
+            "evidence": rec.level > TrustLevel.L0_OBSERVE or have >= needed,
+            # Armed counts only at L1 or higher: at L0 no live move is possible.
+            "arm": mode == "armed" and rec.level >= TrustLevel.L1_ATOMIC_ASSIST,
+        }
+        steps = [{"id": sid, "done": bool(done[sid]), "where": where} for sid, where in READY_STEPS]
+        blocked_by: str | None = None
+        if hold:
+            nxt, blocked_by = "hold_latched", "hold_latched"
+        elif self._ready_manifest_invalid():
+            # ROBOT.md was changed after it was signed: no step can be done until a person checks
+            # the change and runs robot-gate sign (enrolling would be refused).
+            nxt, blocked_by = "manifest_invalid", "manifest_signature"
+        elif self._ready_watchdog_blocks():
+            nxt, blocked_by = "watchdog", "watchdog"
+        else:
+            nxt = next((st["id"] for st in steps if not st["done"]), "ready")
+            if rec.level >= TrustLevel.L3_AUTONOMOUS_FROZEN and mode != "armed":
+                # Arming at L3 is not offered through approvals: the phone cannot do the arm
+                # step. Arm at the robot, or demote and arm from the phone.
+                blocked_by = "l3_not_offered"
+                if nxt == "arm":
+                    nxt = "l3_not_offered"
+        if device is not None and provisional:
+            # A phone that is paired but not confirmed reads only the steps, its own state and
+            # the robot's name (judged on the one read above, so the reply agrees with itself).
+            return {
+                "schema": READY_SCHEMA,
+                "ts_ms": now_ms,
+                "robot": {"ruri": facts["ruri"], "cell_id": facts["cell_id"]},
+                "phone": phone,
+                "steps": steps,
+                "next": nxt,
+            }
+        return {
+            "schema": READY_SCHEMA,
+            "ts_ms": now_ms,
+            "robot": {"ruri": facts["ruri"], "cell_id": facts["cell_id"]},
+            "gate": {
+                "version": __version__,
+                "approvals_available": bool(self.hitl.available),
+                "approvals_problem": self._ready_approvals_problem(),
+            },
+            "mode": mode,
+            "tier": rec.level.name,
+            "hold_latched": hold,
+            # The last HOLD's outcome: complete is True only when every step of it worked.
+            "hold": self._ready_hold(hold),
+            "full_auto": getattr(self.full_auto, "session", None) is not None,
+            "phone": phone,
+            "approvers": {
+                "count": approvers["count"],
+                "problem": approvers["problem"],
+                "list": [dict(a) for a in approvers["list"]],
+            },
+            "estop": {
+                "declared": bool(facts["estop_ids"]),
+                "device_ids": list(facts["estop_ids"]),
+                "statement": {
+                    "current": att is not None,
+                    "expires_at_ms": int(att.expires_at_ms) if att is not None else None,
+                },
+            },
+            "baseline": {"recorded": bool(baseline["recorded"]), "source": baseline["source"]},
+            "live_check": {
+                "valid": bool(latch_ok),
+                "status": latch_word,
+                "valid_until_ms": valid_until if latch_ok else None,
+                "serial_port": choice.port if choice is not None else self.servo_bus.default_port,
+                "serial_port_source": choice.source_word if choice is not None else "fallback",
+                "serial_candidates": int(choice.candidates) if choice is not None else 0,
+                # Every /dev/serial/by-id device seen at start (path, device, servo_adapter),
+                # and why the only one was not chosen by itself: go-live can print the
+                # gate.yaml line from these.
+                "serial_by_id": [dict(d) for d in choice.by_id] if choice is not None else [],
+                "serial_not_chosen_reason": choice.not_chosen_reason if choice is not None else None,
+                "running": self.check_running(),
+            },
+            "evidence": {"needed": needed, "have": have, "ok": have >= needed},
+            "card": card,
+            "steps": steps,
+            "blocked_by": blocked_by,
+            "next": nxt,
+        }
+
+    def _ready_hold(self, latched: bool) -> dict[str, Any]:
+        last = self.last_hold
+        return {
+            "latched": bool(latched),
+            "complete": None if last is None else bool(last.get("complete")),
+            "watchdog_notified": None if last is None else bool(last.get("watchdog_notified")),
+        }
+
+    def approvals_request_refusal(self) -> tuple[str, str] | None:
+        """``(APPROVALS_UNAVAILABLE, reason)`` when the gate cannot read its approvers (the
+        signed ROBOT.md list) or its spent approvals, so no approval could be accepted; else
+        None. The reason is fixed words. Cached like /v1/ready; takes no runtime lock."""
+        problem = self._ready_approvals_problem()
+        if problem is None:
+            problem = self._ready_approvers()["problem"]
+        if problem is None:
+            return None
+        return CODE_APPROVALS_UNAVAILABLE, (
+            f"the robot cannot read its approvers ({problem}), so no approval could be accepted. "
+            "At the robot, run robot-gate go-live."
+        )
+
+    def promotion_request_refusal(self, *, arm: bool, to_level: int | None) -> tuple[str, str] | None:
+        """What the approval step would refuse for this request, decided now, before a card is
+        drawn: ``(code, reason)`` with code ``SOFTWARE_HOLD_LATCHED``, ``APPROVALS_UNAVAILABLE``,
+        ``CHECK_NOT_NOW`` or ``WATCHDOG_BLOCKED`` (arming only), ``LIVE_CHECK_INVALID`` or
+        ``EVIDENCE_INCOMPLETE``, else None. The reason is fixed words (no paths, no exception
+        text); the full detail is the result's ``detail``, for the audit row. Takes no runtime
+        lock and writes nothing. The approval step keeps every one of its own checks; this only
+        spares a Face ID."""
+        if self.estop_latched:
+            return _RequestRefusal(
+                CODE_SOFTWARE_HOLD_LATCHED,
+                "a software HOLD is latched. Release it at the robot before promoting or arming.",
+                detail=f"hold latched ({self.estop_reason or 'hold'})",
+            )
+        rec = self.trust_ladder.peek(self.hitl.cell_id())
+        cur = int(rec.level)
+        target = cur + 1 if to_level is None else int(to_level)
+        if target not in (cur, cur + 1) or (target == cur and not arm) or target >= int(TrustLevel.L3_AUTONOMOUS_FROZEN):
+            return None  # a malformed request: request_promotion refuses it with its own code
+        approvals = self.approvals_request_refusal()
+        if approvals is not None:
+            return approvals
+        if arm:
+            running = self.check_running_reason()
+            if running is not None:
+                return CODE_CHECK_NOT_NOW, running
+        # The watchdog answer /v1/ready gives (reused for up to 2 s). A refusal is never made
+        # on a reused answer: a blocked one is asked again, so a watchdog that was just cleared
+        # is not refused.
+        if arm and self._ready_watchdog_blocks() and self._watchdog_blocks_now():
+            return CODE_WATCHDOG_BLOCKED, (
+                "the watchdog blocks arming: it is tripped or not answering. "
+                "At the robot, check graft-watchdog, then ask again."
+            )
+        # The live check, as the approval step reads it: arming always needs a valid live
+        # receipt; a promotion checks the receipt when there is one (or the motors are armed)
+        # and otherwise the signed ROBOT.md and envelope.
+        receipt_exists = (self.root / self.config.receipt_path).exists()
+        if arm or receipt_exists or self.mode == "armed":
+            ok, msg, word, _until = self.ready_latch()
+            sentence = LIVE_CHECK_WORD_SENTENCES.get(word, LIVE_CHECK_WORD_SENTENCES["failed"])
+        else:
+            ok, msg = self._ready_provenance()
+            sentence = (
+                "the signed ROBOT.md or its envelope does not verify. "
+                "At the robot, run robot-gate go-live."
+            )
+        if not ok:
+            return _RequestRefusal(CODE_LIVE_CHECK_INVALID, sentence, detail=msg)
+        if target > cur:
+            needed = int(TRUST_POLICIES[rec.level].runs_needed_to_graduate)
+            if int(rec.clean_runs_at_level) < needed:
+                return CODE_EVIDENCE_INCOMPLETE, (
+                    f"{rec.robot_id} has {rec.clean_runs_at_level}/{needed} "
+                    f"clean verified runs at {rec.level.name}."
+                )
+        return None
+
+    # --- the live check and the baseline ------------------------------------------------
+
+    def live_telemetry_provider(self) -> Any:
+        """What a live check reads: the gate's own bus, on its configured port only."""
+        return FeetechDirectTelemetryProvider(self.servo_bus, port=self.servo_bus.default_port)
+
+    def run_check(self, *, live: bool, device: Any = None) -> tuple[int, dict[str, Any]]:
+        """``POST /v1/check``: one check at a time in this gate (a second caller gets 409
+        ``CHECK_NOT_NOW`` at once, never a queue). A device may ask only while nothing moves:
+        not armed, no full auto, no autonomy runner, no move in flight. The receipt and the
+        envelope are written atomically; a failed receipt stands."""
+
+        def not_now(why: str) -> tuple[int, dict[str, Any]]:
+            if device is not None:
+                try:
+                    self.refusal_rows.note(
+                        "check.refused", CODE_CHECK_NOT_NOW, f"device:{device.device_id}", {"reason": why}
+                    )
+                except Exception:  # noqa: BLE001 - the refusal is answered either way
+                    pass
+            return 409, deny_body(CODE_CHECK_NOT_NOW, f"{why}; no check was run")
+
+        # One rule for every caller (console, phone, agent): no check while anything moves.
+        why = self.busy_reason()
+        if why is not None:
+            return not_now(f"the robot cannot run a check now: {why}")
+        if not self._check_lock.acquire(blocking=False):
+            return not_now("another live check is running")
+        try:
+            why = self.busy_reason()
+            if why is not None:
+                return not_now(f"the robot cannot run a check now: {why}")
+            # The check lock taken for arming is let go only by a disarm (every path that leaves
+            # armed drops it), never here: an arm that commits at this moment keeps its lock,
+            # and this check is then refused below (CheckBusy).
+            provider = self.live_telemetry_provider() if live else None
+            try:
+                receipt = run_gate_check(
+                    self.root,
+                    self.config,
+                    telemetry_provider=provider,
+                    sim_only=(not live),
+                    wait_for_other_check=False,
+                )
+            except CheckBusy:
+                return not_now("another check of this cell is running (robot-gate check on this computer)")
+            except CheckLockUnavailable:
+                return 503, deny_body(CODE_CHECK_LOCK_UNAVAILABLE, CHECK_LOCK_UNAVAILABLE_REASON)
+            return 200, receipt.to_dict()
+        finally:
+            self._check_lock.release()
+
+    def capture_baseline(self, *, live: bool) -> tuple[int, dict[str, Any]]:
+        """``POST /v1/snapshot``: record hardware_profile.json (the rest pose the live check
+        compares against). Live: read from the gate's own bus on its configured port. Refused
+        (409 ``CHECK_NOT_NOW``) while armed, in full auto, with the autonomy runner on, with a
+        move in flight, or while a check runs. Written atomically."""
+        why = self.busy_reason()
+        if why is not None:
+            return 409, deny_body(CODE_CHECK_NOT_NOW, f"the baseline cannot be recorded now: {why}")
+        if not self._check_lock.acquire(blocking=False):
+            return 409, deny_body(CODE_CHECK_NOT_NOW, "a live check is running; record the baseline after it")
+        try:
+            try:
+                with check_single_flight(self.root, wait=False):
+                    why = self.busy_reason()
+                    if why is not None:
+                        return 409, deny_body(
+                            CODE_CHECK_NOT_NOW, f"the baseline cannot be recorded now: {why}"
+                        )
+                    return self._capture_baseline_locked(live=live)
+            except CheckBusy:
+                return 409, deny_body(
+                    CODE_CHECK_NOT_NOW, "a check of this cell is running; record the baseline after it"
+                )
+            except CheckLockUnavailable:
+                return 503, deny_body(CODE_CHECK_LOCK_UNAVAILABLE, CHECK_LOCK_UNAVAILABLE_REASON)
+        finally:
+            self._check_lock.release()
+
+    def _capture_baseline_locked(self, *, live: bool) -> tuple[int, dict[str, Any]]:
+        manifest = load_manifest(self.root / self.config.manifest_path)
+        emb = manifest.get_embodiment(self.config.embodiment)
+        live_servos_list: list[dict[str, Any]] | None = None
+        try:
+            if live:
+                port = self.servo_bus.default_port
+                read_res = self.servo_bus.read_all_servos(
+                    port=port,
+                    min_voltage_v=emb.min_bus_voltage_v,
+                    max_temp_c=emb.max_temp_c,
+                )
+                if not read_res["connected"]:
+                    raise RuntimeError(read_res.get("error") or f"no servos responded on {port}")
+                # A baseline needs every servo: one recorded from a partial read would make
+                # every later live check fail on the joints that did not answer.
+                problem = snapshot_problem(read_res)
+                if problem is not None:
+                    append_audit_record(
+                        self.root / self.config.audit_path,
+                        event="harness.snapshot",
+                        decision="DENY",
+                        details={"code": CODE_SNAPSHOT_INCOMPLETE, "reason": problem, "live": True},
+                    )
+                    return 409, deny_body(CODE_SNAPSHOT_INCOMPLETE, problem)
+                snap = self.servo_bus.to_hardware_snapshot(emb.name, read_res)
+                with self._lock:
+                    self.latest_servo_telemetry = read_res
+                    if read_res.get("gripper_position_pct") is not None:
+                        self.simulated_gripper_pct = float(read_res["gripper_position_pct"])
+                live_servos_list = read_res["servos"]
+            else:
+                snap = StaticBaselineProvider().read_snapshot(emb)
+        except Exception as exc:  # noqa: BLE001 - same body FastAPI gave for the HTTPException before
+            return 503, {"detail": f"hardware snapshot failed: {exc}"}
+        out_path = self.root / self.config.hardware_profile_path
+        atomic_write_text(out_path, json.dumps(snap.to_dict(), indent=2) + "\n")
+        append_audit_record(
+            self.root / self.config.audit_path,
+            event="harness.snapshot",
+            decision="ALLOW",
+            details={"source": snap.source, "actuators": len(snap.actuators), "live": bool(live)},
+        )
+        out = snap.to_dict()
+        if live_servos_list is not None:
+            out["servos"] = live_servos_list
+        state = baseline_state(out_path)
+        out["baseline"] = {"recorded": bool(state["recorded"]), "source": state["source"]}
+        return 200, out
+
+    def dry_run_state_problem(self, *, expect_tier: str | None, expect_no_card: bool) -> str | None:
+        """For an evidence dry run that named the state it expects: what changed, or None.
+        The caller holds the runtime lock, so a promotion cannot land in between."""
+        if self.estop_latched:
+            return "a software HOLD is latched"
+        if expect_tier is not None:
+            tier = self.trust_ladder.get(self.hitl.cell_id()).level.name
+            if tier != expect_tier:
+                return f"the robot is at {tier}, not {expect_tier}"
+        if expect_no_card and (self.hitl.current_pending() is not None or self.hitl.current_estop_request() is not None):
+            return "a card is already waiting on the phone"
+        return None
 
     def disarm(self) -> None:
         with self._lock:
@@ -2462,39 +4028,190 @@ class RobotGateRuntime:
                 details={"mode": "sim"},
             )
 
-    def latch_estop(self, reason: str = "operator_estop") -> dict[str, Any]:
+    def latch_hold_flags(self, reason: str) -> bool:
+        """Latch the software HOLD now, before any lock or audit write.
+
+        The bus guard reads these flags without a lock (``HitlGate.stop_problem``), so from here
+        on no servo write is allowed. The rest of the HOLD (watchdog stop, full-auto end, runner
+        pause, records) is done by :meth:`latch_estop`. Returns True when the latch was clear.
+        """
+        was_clear = not self.estop_latched
+        self.estop_latched = True
+        self.estop_reason = clean_hold_reason(reason, "operator_estop")
+        # Disarm without the ``mode`` setter: its E-stop statement void writes an audit row,
+        # which latch_estop does later (best effort) for every HOLD. The setter refuses
+        # "armed" from here on, so an arm in flight cannot undo this.
+        self._mode = "sim"
+        if was_clear:
+            # Until the rest of this HOLD has run, the last HOLD is not complete.
+            self.last_hold = {
+                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "reason": self.estop_reason,
+                "complete": False,
+                "watchdog_notified": False,
+                "step_errors": [],
+                "audit_error": None,
+            }
+        pusher = self.watchdog_pusher
+        if pusher is not None:
+            pusher._wake_event.set()  # the pusher's loop sends the watchdog stop at once
+        if was_clear:
+            # The HOLD as a file, in this same step, after the flags: it survives a restart.
+            # A write that fails never undoes the latch; latch_estop reports it as a step.
+            self._persist_hold()
+        return was_clear
+
+    def _persist_hold(self) -> None:
+        """Write hold.json for the current HOLD; remember the error instead of raising."""
+        reason = self.estop_reason or "operator_software_hold"
+        try:
+            write_hold_file(self.root, reason)
+            self._hold_file_error = None
+            self._hold_file_reason = reason
+        except Exception as exc:  # noqa: BLE001 - the latch already holds in memory
+            self._hold_file_error = str(exc) if isinstance(exc, HoldFileError) else type(exc).__name__
+            self._hold_file_reason = None
+
+    def _hold_file_step(self) -> None:
+        """The HOLD step that keeps hold.json (with this HOLD's reason). Raises on failure.
+
+        Not written and fsynced again when this gate's earlier write worked, with this reason,
+        and the file is still there (a release may have removed it): a repeat HOLD writes
+        nothing. Only looks at the file (lstat), never opens it."""
+        reason = self.estop_reason or "operator_software_hold"
+        if self._hold_file_error is None and self._hold_file_reason == reason:
+            try:
+                present = stat.S_ISREG(os.lstat(self.root / HOLD_FILE_REL).st_mode)
+            except OSError:
+                present = False
+            if present:
+                return
+        self._persist_hold()
+        if self._hold_file_error is not None:
+            raise HoldFileError(self._hold_file_error)
+
+    def _pusher_stop_sent_for_current_hold(self) -> bool:
+        """True when a HOLD is latched and the pusher already sent the watchdog stop for it.
+        Read before a request latches, so a stop the pusher sends for this request's own latch
+        counts as this request's stop."""
+        pusher = self.watchdog_pusher
+        return bool(self.estop_latched and pusher is not None and pusher._stop_sent_for_hold)
+
+    def _record_last_hold(
+        self, reason: str, watchdog_notified: bool, step_errors: list[str], audit_error: str | None
+    ) -> bool:
+        """Keep the outcome of the HOLD that just ran (shown in /v1/status and /v1/ready).
+        Complete means every step worked, its audit row was written and, when a watchdog is
+        configured, the watchdog was told. Returns ``complete``."""
+        complete = bool(not step_errors and audit_error is None and (watchdog_notified or not self.watchdog_url))
+        self.last_hold = {
+            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "reason": reason,
+            "complete": complete,
+            "watchdog_notified": bool(watchdog_notified),
+            "step_errors": list(step_errors),
+            "audit_error": audit_error,
+        }
+        return complete
+
+    def latch_estop(
+        self,
+        reason: str = "operator_estop",
+        *,
+        _pusher_sent_before: bool | None = None,
+        _repeat_stop: bool = True,
+    ) -> dict[str, Any]:
+        """Software HOLD (0 PL/SIL; not an ISO 13850 E-stop).
+
+        Order: the latch flags first (no lock); then, under the runtime lock, the side effects
+        (watchdog stop, zone lease revoke, autonomy runner HOLD, full-auto end); then the records
+        (E-stop statement void, gate-decision STOP, ``harness.estop`` audit row). Every step is
+        best effort: a failing step, including any audit write, is reported in the reply
+        (``hold_step_errors``, ``audit_error``, ``hold_complete``) and in ``last_hold``, and
+        never skips a later step or turns the HOLD into an error.
+
+        Watchdog: one stop per HOLD request, and ``watchdog_notified`` is True only when that
+        stop reached the watchdog. ``_pusher_sent_before`` says whether the pusher had already
+        sent the stop for a HOLD that was latched before this request. When it had not, a stop
+        the pusher's loop sends for this request's latch is this request's stop, and
+        ``watchdog_notified`` is that send's result. When it had, the request sends the stop
+        again (``_repeat_stop``), as it does with the pusher off.
+        """
+        reason = clean_hold_reason(reason, "operator_estop")
+        pusher = self.watchdog_pusher
+        if _pusher_sent_before is None:
+            _pusher_sent_before = self._pusher_stop_sent_for_current_hold()
+        self.latch_hold_flags(reason)
+        # The motors are disarmed: let go of the check lock taken for arming.
+        self._drop_armed_check_lock()
+        step_errors: list[str] = []
+
+        def step(name: str, fn: Any, default: Any = None) -> Any:
+            try:
+                return fn()
+            except Exception as exc:  # noqa: BLE001 - a HOLD never fails on one of its steps
+                step_errors.append(f"{name}: {type(exc).__name__}: {exc}"[:240])
+                return default
+
         with self._lock:
-            self.estop_latched = True
-            self.estop_reason = reason
-            self.mode = "sim"
-            self.hitl.void_attestation(f"hold:{reason}")
-            self.hitl.record_stop(reason)
-            if self.watchdog_pusher is not None:
-                watchdog_notified = self.watchdog_pusher.notify_stop(reason=reason)
+            # Again under the lock, so an arm or clear that held the lock cannot undo the latch.
+            self.latch_hold_flags(reason)
+            step("hold_file", self._hold_file_step)
+            if pusher is not None:
+                if _pusher_sent_before and _repeat_stop:
+                    # Already latched and told: tell the watchdog again for this HOLD.
+                    watchdog_notified = bool(step("watchdog_stop", lambda: self._notify_watchdog_stop(reason), False))
+                else:
+                    sent_now = bool(step("watchdog_stop", lambda: pusher.notify_stop(reason=reason), False))
+                    # When the pusher's own loop saw this latch first, it sent this HOLD's stop
+                    # (notify_stop waited for that send to finish); its result counts.
+                    watchdog_notified = sent_now or (not _pusher_sent_before and bool(pusher.last_hold_stop_ok))
             elif self.watchdog_url:
-                watchdog_notified = self._notify_watchdog_stop(reason)
+                watchdog_notified = bool(step("watchdog_stop", lambda: self._notify_watchdog_stop(reason), False))
             else:
                 watchdog_notified = False
-            self.zone_lease_manager.revoke_holder(self._active_robot_id(), reason=f"estop:{reason}")
-            if getattr(self, "autonomy_runner", None) is not None:
-                self.autonomy_runner.on_software_hold(reason=reason)
-            if getattr(self, "full_auto", None) is not None:
-                self.full_auto.on_hold(reason)
-            rec = append_audit_record(
-                self.root / self.config.audit_path,
-                event="harness.estop",
-                decision="LATCHED",
-                details={
-                    "reason": reason,
-                    "watchdog_notified": watchdog_notified,
-                    "safety_note": SAFETY_BOUNDARY_STATEMENT,
-                },
+            step(
+                "zone_lease_revoke",
+                lambda: self.zone_lease_manager.revoke_holder(self._active_robot_id(), reason=f"estop:{reason}"),
             )
+            if getattr(self, "autonomy_runner", None) is not None:
+                step("autonomy_runner_hold", lambda: self.autonomy_runner.on_software_hold(reason=reason))
+            if getattr(self, "full_auto", None) is not None:
+                step("full_auto_end", lambda: self.full_auto.on_hold(reason))
+
+            # Records, after every side effect above.
+            step("estop_statement_void", lambda: self.hitl.void_attestation(f"hold:{reason}"))
+            stop_rec = step("gate_decision_stop", lambda: self.hitl.record_stop(reason))
+            if stop_rec is None and not any(e.startswith("gate_decision_stop") for e in step_errors):
+                step_errors.append("gate_decision_stop: the STOP record could not be written")
+            rec = step(
+                "audit_row",
+                lambda: append_audit_record(
+                    self.root / self.config.audit_path,
+                    event="harness.estop",
+                    decision="LATCHED",
+                    details={
+                        "reason": reason,
+                        "watchdog_notified": watchdog_notified,
+                        "hold_step_errors": list(step_errors),
+                        "safety_note": SAFETY_BOUNDARY_STATEMENT,
+                    },
+                ),
+            )
+            audit_error = None
+            if rec is None:
+                audit_error = "the HOLD is latched, but its audit row could not be written: " + next(
+                    (e for e in step_errors if e.startswith("audit_row")), "unknown error"
+                )
+            complete = self._record_last_hold(reason, watchdog_notified, step_errors, audit_error)
             return {
                 "estop_latched": True,
                 "mode": self.mode,
                 "watchdog_notified": watchdog_notified,
-                "audit_hash": rec["hash"],
+                "hold_complete": complete,
+                "audit_hash": rec["hash"] if rec else None,
+                "audit_error": audit_error,
+                "hold_step_errors": step_errors,
                 "safety_note": SAFETY_BOUNDARY_STATEMENT,
             }
 
@@ -2535,6 +4252,23 @@ class RobotGateRuntime:
                     details={"reason": msg, "tier": tier, "operator": op},
                 )
                 return False, msg
+            # The HOLD file goes first: when it cannot be removed the HOLD stays, here and at
+            # the next start.
+            try:
+                remove_hold_file(self.root)
+                self._hold_file_reason = None
+            except HoldFileError as exc:
+                msg = f"the HOLD stays latched: {exc}. Fix that and release again."
+                append_audit_record(
+                    audit_path,
+                    event="estop.clear.denied",
+                    decision="DENY",
+                    details={"reason": msg, "tier": tier, "operator": op},
+                )
+                return False, msg
+            # Sim first, then clear the latch: no moment where the latch is clear and the mode
+            # is still armed (the setter also voids the E-stop statement when leaving armed).
+            self.mode = "sim"
             self.estop_latched = False
             self.estop_reason = None
             if self.watchdog_pusher is not None:
@@ -2633,11 +4367,21 @@ class RobotGateRuntime:
                 "audit_hash": rec["hash"],
             }
 
-    def status(self) -> dict[str, Any]:
+    def audit_check(self) -> AuditChainCheck:
+        """The audit chain check for status screens (cached; see ``check_audit_chain_cached``).
+        Never call it while holding the runtime lock: a HOLD needs that lock."""
+        return check_audit_chain_cached(self.root / self.config.audit_path)
+
+    def status(self, *, audit_check: AuditChainCheck | None = None) -> dict[str, Any]:
+        chk = audit_check if audit_check is not None else self.audit_check()
+        audit_res = chk.result
+        try:
+            self.refusal_rows.flush()
+        except Exception:  # noqa: BLE001 - a status read never fails on a held-back count
+            pass
         with self._lock:
             latch_ok, latch_msg, receipt = self.validate_latch()
             sim_latch_ok, _, _ = self.validate_latch(allow_sim_only=True)
-            audit_res = verify_audit_chain(self.root / self.config.audit_path)
             return {
                 "version": __version__,
                 "mode": self.mode,
@@ -2650,9 +4394,43 @@ class RobotGateRuntime:
                 "receipt_fingerprint": receipt.fingerprint if receipt else None,
                 "audit_valid": audit_res.valid,
                 "audit_records": audit_res.record_count,
+                "audit_error": audit_res.error,
+                "audit_note": self._audit_note(audit_res),
+                "audit_checked_at": chk.checked_at_utc,
                 "watchdog": self._watchdog_status(),
+                "last_hold": dict(self.last_hold) if self.last_hold is not None else None,
                 "safety_boundary": SAFETY_BOUNDARY_STATEMENT,
             }
+
+    def _audit_note(self, audit_res: Any) -> str | None:
+        """Plain words for a person when the audit log has a damaged line (None when it has not)."""
+        hitl = getattr(self, "hitl", None)
+        torn = list(getattr(hitl, "spent_torn_lines", []) or [])
+        spent_error = getattr(hitl, "spent_error", None)
+        if audit_res.valid and not torn and not spent_error:
+            return None
+        parts: list[str] = []
+        err = str(audit_res.error or "")
+        if not audit_res.valid and "invalid JSON" in err:
+            parts.append(
+                f"The audit log has a line that is not complete ({err.split(':', 1)[0]}). This is what a "
+                "write cut short by a power cut or a full disk leaves. To move it aside, run "
+                f"`robot-gate audit repair --dir {self.root}`; it keeps the line in a .torn.jsonl file, "
+                "writes an audit.repair row, and refuses any other kind of damage."
+            )
+        elif not audit_res.valid:
+            parts.append(
+                f"The audit log does not verify ({err}). This is not a line cut short, so "
+                "`robot-gate audit repair` will not change it; a person needs to look at the log."
+            )
+        if torn and spent_error is None:
+            parts.append(
+                "Approvals still work: when the gate started it skipped the torn "
+                f"line{'s' if len(torn) != 1 else ''} {', '.join(str(n) for n in torn)}."
+            )
+        if spent_error:
+            parts.append(f"Approvals are refused until the log is fixed: {spent_error}.")
+        return " ".join(parts) or None
 
     # --- Graft Cell Console runtime operations ---
     def _autodemote_if_l3(self, robot_id: str | None, *, reason: str) -> dict[str, Any] | None:
@@ -2697,24 +4475,30 @@ class RobotGateRuntime:
                 continue
         return out
 
-    def engage_hold(self, reason: str = "operator_software_hold") -> dict[str, Any]:
-        """Engage deterministic software HOLD latch (paired with hardwired ISO 13850 shop E-stops)."""
+    def engage_hold(
+        self, reason: str = "operator_software_hold", *, _pusher_sent_before: bool | None = None
+    ) -> dict[str, Any]:
+        """Engage deterministic software HOLD latch (paired with hardwired ISO 13850 shop E-stops).
+
+        A HOLD pressed while one is already latched tells the watchdog again (as 0.8.0 did); a
+        new HOLD sends exactly one watchdog stop. ``hold_complete`` is True only when every step
+        worked (see :meth:`latch_estop`) and the L3 auto-demotion did not fail."""
+        reason = clean_hold_reason(reason, "operator_software_hold")
+        if _pusher_sent_before is None:
+            _pusher_sent_before = self._pusher_stop_sent_for_current_hold()
+        self.latch_hold_flags(reason)
         with self._lock:
-            pusher_already_stopped = bool(
-                self.watchdog_pusher is not None and self.watchdog_pusher._stop_sent_for_hold
-            )
-            res = self.latch_estop(reason=reason)
-            auto_dem = self._autodemote_if_l3(None, reason=f"software_hold:{reason}")
-            if self.watchdog_pusher is not None:
-                watchdog_notified = (
-                    bool(res.get("watchdog_notified"))
-                    if not pusher_already_stopped
-                    else self._notify_watchdog_stop(reason)
+            res = self.latch_estop(reason=reason, _pusher_sent_before=_pusher_sent_before, _repeat_stop=True)
+            try:
+                auto_dem = self._autodemote_if_l3(None, reason=f"software_hold:{reason}")
+            except Exception as exc:  # noqa: BLE001 - the trust demotion happens before its audit row
+                res["hold_step_errors"].append(f"auto_demote: {type(exc).__name__}: {exc}"[:240])
+                res["hold_complete"] = self._record_last_hold(
+                    reason, bool(res.get("watchdog_notified")), res["hold_step_errors"], res.get("audit_error")
                 )
-            else:
-                watchdog_notified = bool(res.get("watchdog_notified"))
+                auto_dem = None
             wd = self._watchdog_status()
-            wd["stop_dispatched"] = watchdog_notified
+            wd["stop_dispatched"] = bool(res.get("watchdog_notified"))
             return {
                 **res,
                 "hold_latched": True,
@@ -2742,6 +4526,10 @@ class RobotGateRuntime:
                 physical_estop_verified=physical_estop_verified,
             )
             watchdog_cleared = self._notify_watchdog_clear() if ok else False
+            if ok and self.estop_latched:
+                # A HOLD latched while the watchdog clear was in flight: that clear must not
+                # leave the watchdog running. Tell it to stop again.
+                self._restop_watchdog_after_clear()
             wd = self._watchdog_status()
             if ok:
                 wd["clear_dispatched"] = watchdog_cleared
@@ -2862,6 +4650,8 @@ class RobotGateRuntime:
             "hardware_estop_verified": bool(estop_ok),
             "hitl_authorized": False,
             "disarmed_unapproved_promotion": disarmed,
+            # A rehearsal reads no servo: it says nothing about servo health.
+            "servo_health": "not_read",
         }
         rec = append_audit_record(audit_path, event="trust.promote.rehearsal", decision="ALLOW", details=details)
         return True, 200, {
@@ -2875,7 +4665,9 @@ class RobotGateRuntime:
             "servo_preflight": servo_preflight,
             "message": (
                 f"Rehearsal only: {rid} stays at {cur_rec.level.name}. A real promotion to {would} "
-                "needs a signed RCAN AUTHORIZE (POST /v1/trust/request-promotion)."
+                "needs a signed RCAN AUTHORIZE (POST /v1/trust/request-promotion). "
+                "This rehearsal read no servo, so it says nothing about servo health: the real "
+                "promotion reads all six servos after the approval and refuses unhealthy ones."
             ),
             "audit_hash": rec["hash"],
             "trust": self.trust_ladder.snapshot(),
@@ -2957,6 +4749,7 @@ class RobotGateRuntime:
                     412,
                     f"SOFTWARE_HOLD_LATCHED: release Software HOLD ({self.estop_reason or 'hold'}) "
                     "before promoting Trust Ladder level.",
+                    code=CODE_SOFTWARE_HOLD_LATCHED,
                 )
 
             approval = None
@@ -2972,12 +4765,19 @@ class RobotGateRuntime:
                 operator_signoff = False
                 sim_only = False
                 op = approval.principal_id or op
-                if check_servo_health is None:
-                    check_servo_health = True
+                # The person's signature does not cover a body flag, so the body cannot switch
+                # the servo health read off: an approved live promotion always reads it.
+                check_servo_health = True
+                # A promotion with arm is refused while a check runs, before anything changes;
+                # the approval is not spent, so it can be used once the check is over.
+                if bool(approval.pending.tool_args.get("arm")):
+                    running = self.check_running_reason()
+                    if running is not None:
+                        return _deny(409, f"{CODE_CHECK_NOT_NOW}: {running}", code=CODE_CHECK_NOT_NOW)
 
             # Without an AUTHORIZE the booleans only gate a sim_only rehearsal; a live promotion is
-            # refused with HITL_AUTHORIZATION_REQUIRED below, after the structural checks, so the
-            # caller sees a hold, a broken latch or hot servos first.
+            # refused with HITL_AUTHORIZATION_REQUIRED below, after the structural checks (so the
+            # caller sees a hold or a broken latch first) and before any servo is read.
             if sim_only and not estop_ok:
                 return _deny(
                     412,
@@ -3000,41 +4800,7 @@ class RobotGateRuntime:
                     audit_extra={"requested_target": int(target_level)},
                 )
 
-            # Live 6/6 STS3215 servo health pre-flight (>= 10.5 V, < 60.0 C) when requested or when bench/confirm flow is used
-            should_check_servos = (
-                bool(check_servo_health)
-                if check_servo_health is not None
-                else bool(
-                    operator_override_for_bench_test
-                    or confirm_hardware_estop is not None
-                    or (self.latest_servo_telemetry is not None)
-                )
-            )
             servo_preflight: dict[str, Any] | None = None
-            if should_check_servos:
-                servo_preflight = self.servo_bus.read_all_servos(
-                    port=port,
-                    min_voltage_v=BOB_LIVE_PREFLIGHT_MIN_V,
-                    max_temp_c=BOB_LIVE_PREFLIGHT_MAX_TEMP_C,
-                )
-                self.latest_servo_telemetry = servo_preflight
-                if self._servos_unhealthy(servo_preflight):
-                    return _deny(
-                        412,
-                        f"SERVO_HEALTH_PREFLIGHT_FAILED: live 6/6 STS3215 health check failed for L{cur_lvl}->L{next_lvl} "
-                        f"(online={servo_preflight.get('online_servos', 0)}/6, "
-                        f"min_V={servo_preflight.get('min_voltage_v', 0.0)}V [req>={BOB_LIVE_PREFLIGHT_MIN_V}V], "
-                        f"max_T={servo_preflight.get('max_temp_c', 0.0)}C [req<{BOB_LIVE_PREFLIGHT_MAX_TEMP_C}C], "
-                        f"error={servo_preflight.get('error')}).",
-                        audit_extra={
-                            "from": cur_rec.level.name,
-                            "attempted_to": TrustLevel(next_lvl).name,
-                            "online_servos": servo_preflight.get("online_servos", 0),
-                            "min_voltage_v": servo_preflight.get("min_voltage_v", 0.0),
-                            "max_temp_c": servo_preflight.get("max_temp_c", 0.0),
-                        },
-                        resp_extra={"servo_preflight": servo_preflight},
-                    )
 
             # Rung-specific evidence & sign-off rules:
             # L0 -> L1: clean run OR operator_override_for_bench_test (cleanly audited)
@@ -3124,6 +4890,7 @@ class RobotGateRuntime:
                             "latch_status": latch_msg,
                         },
                         resp_extra={"latch_status": latch_msg},
+                        code=CODE_LIVE_CHECK_INVALID,
                     )
                 latch_status = (
                     latch_msg
@@ -3156,10 +4923,43 @@ class RobotGateRuntime:
                     ignored_overrides=bool(operator_override_for_bench_test or operator_signoff),
                     audit_path=audit_path,
                 )
+            # Live 6/6 STS3215 servo health pre-flight (>= 10.5 V, < 60.0 C). Only here, after the
+            # AUTHORIZE was accepted and every structural check passed, and only on the configured
+            # port: a promotion without an accepted approval never reads a servo or opens a device.
+            if approval is not None:
+                servo_preflight = self.servo_bus.read_all_servos(
+                    port=port,
+                    min_voltage_v=BOB_LIVE_PREFLIGHT_MIN_V,
+                    max_temp_c=BOB_LIVE_PREFLIGHT_MAX_TEMP_C,
+                )
+                self.latest_servo_telemetry = servo_preflight
+                if self._servos_unhealthy(servo_preflight):
+                    return _deny(
+                        412,
+                        f"SERVO_HEALTH_PREFLIGHT_FAILED: live 6/6 STS3215 health check failed for L{cur_lvl}->L{next_lvl} "
+                        f"(online={servo_preflight.get('online_servos', 0)}/6, "
+                        f"min_V={servo_preflight.get('min_voltage_v', 0.0)}V [req>={BOB_LIVE_PREFLIGHT_MIN_V}V], "
+                        f"max_T={servo_preflight.get('max_temp_c', 0.0)}C [req<{BOB_LIVE_PREFLIGHT_MAX_TEMP_C}C], "
+                        f"error={servo_preflight.get('error')}).",
+                        audit_extra={
+                            "from": cur_rec.level.name,
+                            "attempted_to": TrustLevel(next_lvl).name,
+                            "online_servos": servo_preflight.get("online_servos", 0),
+                            "min_voltage_v": servo_preflight.get("min_voltage_v", 0.0),
+                            "max_temp_c": servo_preflight.get("max_temp_c", 0.0),
+                        },
+                        resp_extra={"servo_preflight": servo_preflight},
+                    )
+
             try:
                 self.hitl.spend(approval)
             except HitlDenied as exc:
                 return _deny(403, f"{exc.code}: {exc.reason}", code=exc.code, recorded=True)
+            # A HOLD may have latched during the approval check or the servo read: the latch wins
+            # and nothing is promoted. The approval stays spent (as dispatch() does), so it cannot
+            # promote after the HOLD is released.
+            if self.estop_latched:
+                return _deny(412, self._hold_refusal_message("promotion"), code=CODE_SOFTWARE_HOLD_LATCHED)
 
             ok, res = self.trust_ladder.promote(rid, operator=op, force_demo=allow_override)
             if not ok:
@@ -3176,20 +4976,30 @@ class RobotGateRuntime:
                     },
                 )
                 status_code = 409 if "already at max" in str(res.get("error", "")).lower() else 412
+                if str(res.get("error", "")).startswith(CODE_EVIDENCE_INCOMPLETE):
+                    res = {**res, "code": CODE_EVIDENCE_INCOMPLETE}
                 return False, status_code, {**res, "audit_hash": rec["hash"]}
 
             if next_lvl == int(TrustLevel.L3_AUTONOMOUS_FROZEN) and resolved_skill_hash:
                 self.active_frozen_skill_hash = resolved_skill_hash
                 self.active_frozen_skill_name = resolved_skill_name
 
-            disarmed_unapproved = False  # only a sim_only rehearsal disarms, and it returned above
+            disarmed_unapproved = False  # the sim_only rehearsal path returned above
 
             armed_now = False
             arm_error: str | None = None
             if approval is not None and bool(approval.pending.tool_args.get("arm")):
                 arm_ok, arm_msg, arm_receipt = self._arm_preconditions()
+                if arm_ok and not self._commit_armed():
+                    if self._last_commit_refusal == CODE_CHECK_NOT_NOW:
+                        arm_ok, arm_msg = False, f"{CODE_CHECK_NOT_NOW}: {self._commit_check_words()}."
+                    else:
+                        # A HOLD latched after the checks: the latch wins.
+                        arm_ok, arm_msg = False, (
+                            f"{CODE_SOFTWARE_HOLD_LATCHED}: a software HOLD latched before the motors were armed "
+                            f"({self.estop_reason or 'hold'}); the motors stay disarmed."
+                        )
                 if arm_ok:
-                    self.mode = "armed"
                     armed_now = True
                     append_audit_record(
                         audit_path,
@@ -3211,6 +5021,13 @@ class RobotGateRuntime:
                         decision="DENY",
                         details={"reason": arm_msg, "with_promotion": True},
                     )
+            # A promotion arms only through its own approved arm above: without one it never
+            # leaves the cell armed at the new tier.
+            disarmed_without_arm = False
+            if not armed_now and self._mode == "armed":
+                self.mode = "sim"
+                self._mode = "sim"
+                disarmed_without_arm = True
             # What stood in for the hardwired E-stop check. Live: the signed E-stop attestation bound
             # into the approval (a person's statement, not machine verification). Sim rehearsal:
             # the operator booleans, which grant nothing live.
@@ -3256,6 +5073,7 @@ class RobotGateRuntime:
                     "servo_max_t": servo_preflight.get("max_temp_c") if servo_preflight else None,
                     "trust_sha256": res["sha256"],
                     **hitl_fields,
+                    "disarmed_promotion_without_arm": disarmed_without_arm,
                 },
             )
             return True, 200, {
@@ -3520,41 +5338,42 @@ class RobotGateRuntime:
         limit: int = 50,
         decision: str | None = None,
         event_prefix: str | None = None,
+        audit_check: AuditChainCheck | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
-            audit_path = self.root / self.config.audit_path
-            ver = verify_audit_chain(audit_path)
-            records: list[dict[str, Any]] = []
-            if audit_path.exists():
-                for ln in audit_path.read_text(encoding="utf-8").splitlines():
-                    if not ln.strip():
-                        continue
-                    rec = json.loads(ln)
-                    if decision and str(rec.get("decision", "")).upper() != decision.upper():
-                        continue
-                    if event_prefix and not str(rec.get("event", "")).startswith(event_prefix):
-                        continue
-                    records.append(rec)
-            rec_path = self.root / self.config.receipt_path
-            latest_gate = GateReceipt.load(rec_path).to_dict() if rec_path.exists() else None
-            return {
-                "schema": "graft-audit-receipts/0.1",
-                "canonicalization": "RFC-8785-JCS",
-                "hash_algorithm": "SHA-256",
-                "chain_valid": ver.valid,
-                "record_count": ver.record_count,
-                "head_hash": ver.head_hash,
-                "error": ver.error,
-                "latest_gate_receipt": latest_gate,
-                "receipts": records[-max(1, int(limit)):],
-            }
+        """The newest audit rows and the chain check. File work only: no runtime lock."""
+        audit_path = self.root / self.config.audit_path
+        chk = audit_check if audit_check is not None else self.audit_check()
+        ver = chk.result
+
+        def _match(rec: dict[str, Any]) -> bool:
+            if decision and str(rec.get("decision", "")).upper() != decision.upper():
+                return False
+            if event_prefix and not str(rec.get("event", "")).startswith(event_prefix):
+                return False
+            return True
+
+        records = read_audit_tail_records(audit_path, limit=max(1, int(limit)), predicate=_match)
+        rec_path = self.root / self.config.receipt_path
+        latest_gate = GateReceipt.load(rec_path).to_dict() if rec_path.exists() else None
+        return {
+            "schema": "graft-audit-receipts/0.1",
+            "canonicalization": "RFC-8785-JCS",
+            "hash_algorithm": "SHA-256",
+            "chain_valid": ver.valid,
+            "record_count": ver.record_count,
+            "head_hash": ver.head_hash,
+            "error": ver.error,
+            "checked_at": chk.checked_at_utc,
+            "latest_gate_receipt": latest_gate,
+            "receipts": records,
+        }
 
     def _gate_decisions_export(self) -> dict[str, Any]:
         """The Bounded Embodiment ``gate-decision-0.1`` chain, as exported in EV-03 bundles."""
         from .gate_decisions import SCHEMA_ID, SCHEMA_NAME, verify_gate_decisions
 
         try:
-            rows = self.hitl.decisions.read()
+            rows, line_errors = self.hitl.decisions.read_with_errors()
         except (OSError, ValueError) as exc:
             return {
                 "schema": SCHEMA_NAME,
@@ -3566,22 +5385,25 @@ class RobotGateRuntime:
             "schema": SCHEMA_NAME,
             "schema_id": SCHEMA_ID,
             "verifier": f"bounded-embodiment {bounded_embodiment_version()} schema + robot-gate chain check",
-            "chain": verify_gate_decisions(rows).as_dict(),
+            "chain": verify_gate_decisions(rows, line_errors=line_errors).as_dict(),
             "records": rows,
         }
 
     def export_ev03_bundle(self) -> dict[str, Any]:
         """Build an offline-verifiable RFC 8785 JSON receipt summary bundle (EV-03)."""
+        # The full chain check and the read of every row are file work: done before the runtime
+        # lock, so a HOLD never waits for an export.
+        audit_path = self.root / self.config.audit_path
+        ver = verify_audit_chain(audit_path)
+        all_records: list[dict[str, Any]] = []
+        if audit_path.exists():
+            # A torn or damaged line is left out here and never hides the other rows; the chain
+            # check above reports it.
+            for _idx, rec in read_rows_skipping_damage(audit_path):
+                all_records.append(rec)
         with self._lock:
             manifest = load_manifest(self.root / self.config.manifest_path)
             emb = manifest.get_embodiment(self.config.embodiment)
-            audit_path = self.root / self.config.audit_path
-            ver = verify_audit_chain(audit_path)
-            all_records: list[dict[str, Any]] = []
-            if audit_path.exists():
-                for ln in audit_path.read_text(encoding="utf-8").splitlines():
-                    if ln.strip():
-                        all_records.append(json.loads(ln))
 
             rec_path = self.root / self.config.receipt_path
             latest_gate = GateReceipt.load(rec_path).to_dict() if rec_path.exists() else None
@@ -3643,19 +5465,25 @@ class RobotGateRuntime:
         """Unified Graft Cell Console snapshot for the local shop-floor UI and MCP Workbench."""
         from .telemetry import HardwareSnapshot
 
+        # One chain check per poll, before the runtime lock (a HOLD needs that lock).
+        chk = self.audit_check()
+        receipts_bundle = self.get_audit_receipts(limit=25, audit_check=chk)
+        try:
+            self.refusal_rows.flush()
+        except Exception:  # noqa: BLE001
+            pass
         with self._lock:
             manifest = load_manifest(self.root / self.config.manifest_path)
             emb = manifest.get_embodiment(self.config.embodiment)
             rid = emb.name
             self.trust_ladder.get(rid)
 
-            st = self.status()
+            st = self.status(audit_check=chk)
             prof_path = self.root / self.config.hardware_profile_path
             prof = HardwareSnapshot.load(prof_path).to_dict() if prof_path.exists() else None
             rec_path = self.root / self.config.receipt_path
             latest_gate = GateReceipt.load(rec_path).to_dict() if rec_path.exists() else None
             sensors_list, stale_sensors = self._sensor_snapshot()
-            receipts_bundle = self.get_audit_receipts(limit=25)
             trust_snap = self.trust_ladder.snapshot()
             active_trust = trust_snap["robots"].get(rid, {})
 
@@ -3769,6 +5597,14 @@ class RobotGateRuntime:
             stroke_mm=(0.0, 62.0),
             force_range_n=(1.5, 18.0),
         )
+
+    def port_problem(self, port: Any) -> str | None:
+        """None when ``port`` is empty or names the configured servo port; else the refusal text."""
+        try:
+            self.servo_bus.resolve_port(port)
+        except PortNotConfigured as exc:
+            return str(exc)
+        return None
 
     @staticmethod
     def _servos_unhealthy(
@@ -3934,7 +5770,23 @@ class RobotGateRuntime:
         port: str | None = None,
         save_baseline: bool = False,
     ) -> dict[str, Any]:
-        """Thread-safe, strictly read-only STS3215 servo read across IDs 1..6."""
+        """Thread-safe, strictly read-only STS3215 servo read across IDs 1..6.
+
+        A ``port`` other than the configured one is refused before anything is read or recorded
+        (``code: PORT_NOT_CONFIGURED``). ``save_baseline`` is for in-process callers only; the
+        HTTP baseline is ``POST /v1/snapshot``.
+        """
+        port_problem = self.port_problem(port)
+        if port_problem is not None:
+            return {
+                "ok": False,
+                "connected": False,
+                "port": self.servo_bus.default_port,
+                "error": port_problem,
+                "code": PORT_NOT_CONFIGURED,
+                "servos": [],
+                "snapshot_updated": False,
+            }
         manifest = load_manifest(self.root / self.config.manifest_path)
         emb = manifest.get_embodiment(self.config.embodiment)
 
@@ -4291,6 +6143,10 @@ class RobotGateRuntime:
         active_rid = self._active_robot_id()
         if preview_only:
             live_hardware = False
+        # A request may name only the configured servo port (dry run, preview and live alike).
+        port_problem = self.port_problem(port)
+        if port_problem is not None:
+            return 400, deny_body(PORT_NOT_CONFIGURED, port_problem.split(": ", 1)[-1])
 
         # Pre-parse Hard Receipt Latch verification when armed + live_hardware=True so even
         # YAML-corrupting ROBOT.md tampering cleanly auto-disarms and fails closed!
@@ -5046,6 +6902,10 @@ class RobotGateRuntime:
         active_rid = self._active_robot_id()
         if preview_only:
             live_hardware = False
+        # A request may name only the configured servo port (dry run, preview and live alike).
+        port_problem = self.port_problem(port)
+        if port_problem is not None:
+            return 400, deny_body(PORT_NOT_CONFIGURED, port_problem.split(": ", 1)[-1])
 
         def _grip_resp(
             http_code: int,
@@ -5959,7 +7819,11 @@ class RobotGateRuntime:
             }
             servos_data = self.read_live_servos(port=port, save_baseline=False)
             gate_verdict = "ALLOW"
-            if servos_data["connected"]:
+            if servos_data.get("code") == PORT_NOT_CONFIGURED:
+                gate_verdict = "DENY"
+                reason = str(servos_data.get("error"))
+                assistant_reply = reason
+            elif servos_data["connected"]:
                 reason = (
                     f"Read {servos_data['online_servos']}/{servos_data['expected_servos']} STS3215 servos "
                     f"(min {servos_data['min_voltage_v']}V, max {servos_data['max_temp_c']}C, healthy={servos_data['all_healthy']})."
@@ -6267,9 +8131,147 @@ def _confidence(raw: Any) -> float:
     return max(0.0, min(1.0, float(raw)))
 
 
+HOLD_REASON_MAX_CHARS = 160
+
+
+_LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
+
+def replace_lone_surrogates(text: str) -> str:
+    """``text`` with every lone surrogate replaced by U+FFFD, so it can always be encoded as
+    UTF-8 (JSON accepts ``"\\ud800"``; UTF-8 cannot carry it)."""
+    return _LONE_SURROGATE_RE.sub("�", text) if _LONE_SURROGATE_RE.search(text) else text
+
+
+def scrub_lone_surrogates(value: Any) -> Any:
+    """``value`` (any JSON-like data) with lone surrogates replaced in every string and key.
+    Returns the same object when nothing needed to change."""
+    if isinstance(value, str):
+        return replace_lone_surrogates(value)
+    if isinstance(value, dict):
+        changed = False
+        out: dict[Any, Any] = {}
+        for k, v in value.items():
+            nk = scrub_lone_surrogates(k)
+            nv = scrub_lone_surrogates(v)
+            changed = changed or nk is not k or nv is not v
+            out[nk] = nv
+        return out if changed else value
+    if isinstance(value, (list, tuple)):
+        items = [scrub_lone_surrogates(v) for v in value]
+        if any(a is not b for a, b in zip(items, value)):
+            return type(value)(items) if isinstance(value, tuple) else items
+        return value
+    return value
+
+
+def append_audit_record(audit_path: Path, *, event: str, decision: str, details: dict[str, Any]) -> dict[str, Any]:
+    """The audit writer for everything in this module: text that reaches the audit log can
+    always be encoded, because lone surrogates are replaced first (see audit.append_audit_record)."""
+    return _append_audit_record(
+        audit_path,
+        event=scrub_lone_surrogates(event),
+        decision=scrub_lone_surrogates(decision),
+        details=scrub_lone_surrogates(details),
+    )
+
+
+def clean_hold_reason(raw: Any, default: str = "operator_software_hold") -> str:
+    """A HOLD reason as stored and shown: lone surrogates are replaced (so the reason can always
+    be written to the audit log and shown), control and format characters (newlines, escapes,
+    direction overrides) become spaces, runs of spaces collapse, and the text is cut to
+    ``HOLD_REASON_MAX_CHARS``. An empty result is ``default``."""
+    import unicodedata
+
+    text = raw if isinstance(raw, str) else ("" if raw is None else str(raw))
+    text = replace_lone_surrogates(text[: HOLD_REASON_MAX_CHARS * 4])
+    cleaned = "".join(" " if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") else ch for ch in text)
+    cleaned = " ".join(cleaned.split())[:HOLD_REASON_MAX_CHARS].strip()
+    return cleaned or default
+
+
+class _BodyRefused(Exception):
+    """A request body value the gate refuses (answered with 4xx and a plain reason, never a 500)."""
+
+    def __init__(self, code: str, reason: str, status: int = 422) -> None:
+        super().__init__(f"{code}: {reason}")
+        self.code = code
+        self.reason = reason
+        self.status = status
+
+
+def _parse_trust_level(raw: Any, field: str, *, code: str = "BODY_INVALID") -> int | None:
+    """A trust level from a request body: 0-3, ``"L0"``-``"L3"`` or a level name like
+    ``"L1_ATOMIC_ASSIST"``; None when absent. Anything else, including infinity and NaN, is
+    refused with 422."""
+    if raw is None:
+        return None
+    bad = _BodyRefused(code, f"{field} must be 0-3 or L0-L3")
+    if isinstance(raw, bool):
+        raise bad
+    value: int
+    if isinstance(raw, str):
+        # ASCII digits only: other digit characters ("²", "١") and very long numbers are refused.
+        s = raw.strip().upper()
+        named = re.fullmatch(r"L([0-9])(?:_[A-Z0-9_]*)?", s)
+        if named is not None:
+            value = int(named.group(1))
+        elif re.fullmatch(r"[0-9]{1,3}", s):
+            value = int(s)
+        else:
+            raise bad
+    elif isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            raise bad
+        value = int(raw)
+    elif isinstance(raw, int):
+        value = raw
+    else:
+        raise bad
+    if not 0 <= value <= 3:
+        raise bad
+    return value
+
+
 def _is_loopback_host(host: str | None) -> bool:
-    h = (host or "127.0.0.1").strip().lower()
-    return h in _ALLOWED_LOOPBACK_HOSTS
+    """True only for a bind host that names loopback (127.0.0.1, localhost, ::1). An empty or
+    missing host is never loopback: an empty bind host listens on every interface."""
+    h = (host or "").strip().lower()
+    return bool(h) and h in _ALLOWED_LOOPBACK_HOSTS
+
+
+def _peer_is_loopback(host: str | None) -> bool:
+    """True only when a request's socket peer address is a loopback address (127.0.0.0/8, ::1,
+    or an IPv4-mapped loopback). A missing or non-address peer is not loopback.
+
+    This reads the socket peer, never a forwarded header: ``serve`` runs uvicorn with
+    ``proxy_headers=False``."""
+    import ipaddress
+
+    text = (host or "").strip()
+    if not text:
+        return False
+    try:
+        addr = ipaddress.ip_address(text.split("%", 1)[0])
+    except ValueError:
+        return False
+    mapped = getattr(addr, "ipv4_mapped", None)
+    return bool(addr.is_loopback or (mapped is not None and mapped.is_loopback))
+
+
+def _routed_path(request: Any) -> str:
+    """The path the router matches (``scope["path"]``). Every allow and deny decision uses it.
+    ``request.url`` is rebuilt from the Host header, so it is never used for a decision."""
+    return str(request.scope.get("path") or "")
+
+
+def _request_is_loopback(request: Any) -> bool:
+    client = getattr(request, "client", None)
+    return _peer_is_loopback(client.host if client is not None else None)
+
+
+#: Paths a caller off the robot may reach without a credential on a network bind.
+REMOTE_OPEN_PATHS = frozenset({*STOP_ROUTES, PAIRING_COMPLETE_ROUTE, "/v1/health"})
 
 
 def _is_allowed_loopback_origin(origin: str) -> bool:
@@ -6289,6 +8291,106 @@ def _is_allowed_loopback_origin(origin: str) -> bool:
     if parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment:
         return False
     return (parsed.hostname or "").lower() in _ALLOWED_LOOPBACK_HOSTS
+
+
+#: Methods whose body the shared body walker checks.
+_BODY_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+def body_problem(body: bytes) -> tuple[str, str] | None:
+    """Why a request body is refused before any handler runs, or None.
+
+    Anywhere in a JSON body, a number that is not finite (``NaN``, ``Infinity``, ``1e999``) or
+    a string or key with a lone surrogate is refused. A body that is not JSON is left to the
+    route, as before."""
+    if not body:
+        return None
+    try:
+        data = json.loads(body)
+    except Exception:  # noqa: BLE001 - not JSON (or too deep): the route decides, as before
+        return None
+    stack: list[Any] = [data]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, float):
+            if not math.isfinite(item):
+                return "NON_FINITE_NUMBER", "a number in the request body is not finite (NaN or infinity)"
+        elif isinstance(item, str):
+            if _LONE_SURROGATE_RE.search(item):
+                return "LONE_SURROGATE", "text in the request body has a lone surrogate (it is not valid Unicode)"
+        elif isinstance(item, dict):
+            for k, v in item.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(item, list):
+            stack.extend(item)
+    return None
+
+
+class BodyWalkerMiddleware:
+    """One body check in front of every route: non-finite numbers and lone surrogates are
+    answered 422 before a handler sees them.
+
+    The stop routes are the one exception. A stop is never refused and never waits for its
+    body before it latches; its reason is cleaned instead (``clean_hold_reason``)."""
+
+    def __init__(self, app: Any, *, on_refusal: Any = None) -> None:
+        self.app = app
+        self.on_refusal = on_refusal
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if (
+            scope.get("type") != "http"
+            or str(scope.get("method") or "").upper() not in _BODY_METHODS
+            or scope.get("path") in STOP_ROUTES
+        ):
+            await self.app(scope, receive, send)
+            return
+        chunks: list[bytes] = []
+        pending: list[dict[str, Any]] = []
+        while True:
+            message = await receive()
+            if message.get("type") != "http.request":
+                pending.append(message)  # a disconnect: hand it on after the body
+                break
+            chunks.append(message.get("body", b"") or b"")
+            if not message.get("more_body", False):
+                break
+        body = b"".join(chunks)
+        problem = body_problem(body) if not pending else None
+        if problem is not None:
+            code, reason = problem
+            if self.on_refusal is not None:
+                try:
+                    client = scope.get("client")
+                    self.on_refusal(code, str(client[0]) if client else "unknown", str(scope.get("path") or ""))
+                except Exception:  # noqa: BLE001 - the refusal stands even if its row fails
+                    pass
+            payload = json.dumps(deny_body(code, reason)).encode("utf-8")
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 422,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(payload)).encode("ascii")),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": payload})
+            return
+        replayed = False
+
+        async def replay() -> dict[str, Any]:
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            if pending:
+                return pending.pop(0)
+            return await receive()
+
+        await self.app(scope, replay, send)
 
 
 def _validate_loopback_csrf(
@@ -6353,8 +8455,13 @@ def create_app(
     watchdog_heartbeat_interval_s: float = 0.1,
     tls_sha256: str | None = None,
     full_auto_watchdog_interval_s: float | None = None,
+    serving: bool = True,
 ):
     """Build the FastAPI app for `robot-gate serve` (API + Offline Graft Cell Console UI).
+
+    ``serving`` (default True): this app is the cell's serving gate and its runtime does the
+    start-of-gate work (see :class:`RobotGateRuntime`). ``serve`` builds it only while it holds
+    the cell's serve lock and after it bound its port.
 
     ``tls_sha256``: fingerprint of the serving certificate (``serve --tls``), shown on the console
     and put in the pairing QR. ``full_auto_watchdog_interval_s``: run the full-auto dead-man check
@@ -6364,7 +8471,6 @@ def create_app(
     from fastapi import Body, FastAPI, HTTPException, Request
     from fastapi.middleware.cors import CORSMiddleware
     from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
-    from starlette.concurrency import run_in_threadpool
 
     from .compliance_pack import generate_compliance_pack, verify_compliance_pack
     from .telemetry import ActuatorReading, HardwareSnapshot, evaluate_hardware_drift
@@ -6377,6 +8483,7 @@ def create_app(
         watchdog_url=watchdog_url,
         enable_watchdog_pusher=enable_watchdog_pusher,
         watchdog_heartbeat_interval_s=watchdog_heartbeat_interval_s,
+        serving=serving,
     )
     if api_token is not None and api_token.strip():
         runtime._configured_api_token = api_token.strip()
@@ -6386,6 +8493,7 @@ def create_app(
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
+        runtime.start_refusal_flusher()
         try:
             yield
         finally:
@@ -6404,7 +8512,16 @@ def create_app(
         "https://graftrobotics.ai",
     ]
     allowed_cors_origin_set = frozenset(allowed_cors_origins)
-    app = FastAPI(title="Graft Robotics robot-gate Cell Console", version=__version__, lifespan=_lifespan)
+    # No /docs, /redoc or /openapi.json: the docs pages load scripts from a CDN into the gate's
+    # own origin, and the gate's routes are documented in docs/, not served.
+    app = FastAPI(
+        title="Graft Robotics robot-gate Cell Console",
+        version=__version__,
+        lifespan=_lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
     cors_kwargs: dict[str, Any] = {
         "allow_origins": allowed_cors_origins,
         "allow_credentials": False,
@@ -6415,6 +8532,14 @@ def create_app(
     if starlette_handles_pna:
         cors_kwargs["allow_private_network"] = True
     app.add_middleware(CORSMiddleware, **cors_kwargs)
+    # Added before the credential middleware, so it runs after it: a caller without a
+    # credential is answered 401, never told about its body.
+    app.add_middleware(
+        BodyWalkerMiddleware,
+        on_refusal=lambda code, source, path: runtime.refusal_rows.note(
+            "request.body.refused", code, source, {"endpoint": path, "code": code}
+        ),
+    )
 
     @app.middleware("http")
     async def _private_network_access_middleware(request: Request, call_next):
@@ -6431,7 +8556,9 @@ def create_app(
     app.state.clear_token = _resolve_clear_token(runtime)
     app.state.tls_sha256 = tls_sha256
 
-    def _audit_clear_denial(path: str, reason: str, details: dict[str, Any] | None = None) -> None:
+    def _audit_clear_denial(
+        path: str, reason: str, details: dict[str, Any] | None = None, *, source: str | None = None
+    ) -> None:
         if path == "/v1/release":
             event_name = "hold.release.denied"
         elif path == "/v1/interop/peers":
@@ -6441,6 +8568,10 @@ def create_app(
         rec_details = {"endpoint": path, "reason": reason}
         if details:
             rec_details.update(details)
+        if source is not None:
+            # A refusal without credentials: coalesced per source (see RefusalRowLimiter).
+            runtime.refusal_rows.note(event_name, reason, source, rec_details)
+            return
         append_audit_record(
             workspace_root / config.audit_path,
             event=event_name,
@@ -6450,7 +8581,7 @@ def create_app(
 
     def _verify_admin_clear_token(request: Request, *, action_label: str) -> None:
         """Enforce always-on constant-time clear/admin token (`X-Graft-Clear-Token` or Bearer)."""
-        path = str(request.url.path)
+        path = _routed_path(request)
         expected = _resolve_clear_token(app.state)
         provided = _extract_clear_token(request.headers)
         if not provided or not hmac.compare_digest(provided, expected):
@@ -6458,19 +8589,37 @@ def create_app(
                 "UNAUTHORIZED: valid `X-Graft-Clear-Token` or `Authorization: Bearer <token>` "
                 f"header is required to {action_label}."
             )
-            _audit_clear_denial(path, "UNAUTHORIZED_CLEAR_TOKEN", {"token_present": bool(provided)})
+            _audit_clear_denial(
+                path, "UNAUTHORIZED_CLEAR_TOKEN", {"token_present": bool(provided)}, source=_stop_source(request)
+            )
             raise HTTPException(
                 status_code=401,
                 detail=msg,
                 headers={"WWW-Authenticate": "Bearer"},
             )
 
+    def _require_loopback_caller(request: Request, *, action_label: str) -> None:
+        """Console-only routes answer only a caller on this machine, decided from the socket
+        peer of this request (never the bind address, never a forwarded header)."""
+        if _request_is_loopback(request):
+            return
+        host = (request.client.host if request.client else "") or "unknown"
+        runtime.refusal_rows.note(
+            "console.denied",
+            "CONSOLE_LOOPBACK_ONLY",
+            host,
+            {"endpoint": _routed_path(request), "reason": "CONSOLE_LOOPBACK_ONLY"},
+        )
+        raise HTTPException(status_code=403, detail=f"CONSOLE_LOOPBACK_ONLY: {action_label} only at the cell console")
+
     def _verify_clear_auth_and_attestation(
         request: Request,
         payload: dict[str, Any],
     ) -> tuple[str, str, bool]:
-        """Enforce always-on clear token (constant-time) + commissioning attestation on clear/release."""
-        path = str(request.url.path)
+        """Enforce loopback caller + always-on clear token (constant-time) + commissioning
+        attestation on clear/release."""
+        path = _routed_path(request)
+        _require_loopback_caller(request, action_label="clear software E-stop/hold latch")
         _verify_admin_clear_token(request, action_label="clear software E-stop/hold latch")
 
         raw_tier = payload.get("tier")
@@ -6497,94 +8646,190 @@ def create_app(
 
         return tier, operator, True
 
+    def _remote_caller_has_credential(request: Request) -> bool:
+        """True when a caller from another machine presents GRAFT_API_TOKEN or a device bearer
+        that may read. Only decides how much /v1/health says; it writes nothing."""
+        configured = (
+            api_token if api_token is not None else (os.environ.get("GRAFT_API_TOKEN") or "")
+        ).strip()
+        auth_header = (request.headers.get("authorization") or "").strip()
+        scheme, _, presented = auth_header.partition(" ")
+        presented = presented.strip() if scheme.lower() == "bearer" else ""
+        if not presented:
+            return False
+        if configured and hmac.compare_digest(presented, configured):
+            return True
+        if presented.startswith("rgd_"):
+            device = runtime.device_bearers.verify(presented)
+            need = required_scope("GET", "/v1/health")
+            return bool(
+                device is not None
+                and not getattr(device, "provisional", False)
+                and need is not None
+                and need in device.scopes
+            )
+        return False
+
     @app.middleware("http")
     async def _bearer_auth_for_mutations(request: Request, call_next):
-        method = request.method.upper()
-        if method in {"POST", "PUT", "PATCH", "DELETE"}:
-            configured = (
-                api_token if api_token is not None else (os.environ.get("GRAFT_API_TOKEN") or "")
-            ).strip()
-            non_loopback = not _is_loopback_host(bind_host)
-            path = request.url.path
-            auth_header = (request.headers.get("authorization") or "").strip()
-            _scheme, _, presented = auth_header.partition(" ")
-            presented = presented.strip() if _scheme.lower() == "bearer" else ""
-            device = runtime.device_bearers.verify(presented) if presented.startswith("rgd_") else None
-            request.state.device = None
-            bearer_checked = False
+        """Who may call what, decided per request from the caller's own address.
 
-            if path in STOP_ROUTES or path == PAIRING_COMPLETE_ROUTE:
-                # A stop never needs a bearer (rate-limited and audited in the route). Pairing
-                # completion is gated by the one-time code from the console QR.
-                bearer_checked = True
-            elif path.startswith("/v1/") and presented.startswith("rgd_"):
-                # A per-device bearer: transport only, limited to its scopes, never authority.
-                need = required_scope(method, path)
-                if device is None or need is None or need not in device.scopes:
-                    code = "DEVICE_BEARER_INVALID" if device is None else "DEVICE_SCOPE_DENIED"
+        * A caller on this machine (loopback peer) is treated as before: GETs are open, and
+          mutating /v1/ and /api/ routes need GRAFT_API_TOKEN only when one is configured.
+        * On a network bind, a caller from another machine needs a credential for every
+          request, GETs included: the configured GRAFT_API_TOKEN, or a device bearer whose
+          scope covers the route. Only the stop routes, pairing completion and /v1/health
+          are open to it.
+        * A gate bound to loopback only ever sees loopback callers, so nothing changes there.
+        """
+        method = request.method.upper()
+        # The path the router matches, never one rebuilt from the Host header.
+        path = _routed_path(request)
+        mutating = method in {"POST", "PUT", "PATCH", "DELETE"}
+        non_loopback_bind = not _is_loopback_host(bind_host)
+        remote = non_loopback_bind and not _request_is_loopback(request)
+        request.state.caller_loopback = _request_is_loopback(request)
+        request.state.device = None
+        guarded_prefix = path.startswith(("/v1/", "/api/"))
+        if not mutating and not remote:
+            return await call_next(request)
+        if not mutating and path == "/v1/health":
+            # Open to anyone. A caller from another machine without a valid credential gets only
+            # ok, version and the latch (see get_health).
+            request.state.health_full = _remote_caller_has_credential(request)
+            return await call_next(request)
+        if not mutating and (
+            path in REMOTE_OPEN_PATHS
+            or (
+                method == "OPTIONS"
+                and request.headers.get("access-control-request-method")
+                and request.headers.get("origin")
+            )
+        ):
+            # A CORS preflight carries no credential and runs no route. Without an Origin it is
+            # not a preflight (CORSMiddleware would pass it to the router), so it needs one.
+            return await call_next(request)
+        configured = (
+            api_token if api_token is not None else (os.environ.get("GRAFT_API_TOKEN") or "")
+        ).strip()
+        auth_header = (request.headers.get("authorization") or "").strip()
+        _scheme, _, presented = auth_header.partition(" ")
+        presented = presented.strip() if _scheme.lower() == "bearer" else ""
+        if presented.startswith("rgd_"):
+            # An enrollment that ran out revokes its provisional device before any check.
+            runtime.expire_pairing_enrollments()
+        device = runtime.device_bearers.verify(presented) if presented.startswith("rgd_") else None
+        bearer_checked = False
+
+        if mutating and (path in STOP_ROUTES or path == PAIRING_COMPLETE_ROUTE):
+            # A stop never needs a bearer (rate-limited and audited in the route). Pairing
+            # completion is gated by the one-time code from the console QR.
+            bearer_checked = True
+        elif (guarded_prefix or remote) and presented.startswith("rgd_"):
+            # A per-device bearer: transport only, limited to its scopes, never authority.
+            need = required_scope(method, path)
+            if device is None or need is None or need not in device.scopes:
+                code = "DEVICE_BEARER_INVALID" if device is None else "DEVICE_SCOPE_DENIED"
+                bearer_details = {
+                    "endpoint": path,
+                    "code": code,
+                    "device_id": device.device_id if device else None,
+                    "scope_needed": need,
+                }
+                if device is None or not mutating:
+                    # No valid credential, or a read: coalesced per source.
+                    runtime.refusal_rows.note("device.bearer", code, _stop_source(request), bearer_details)
+                else:
                     append_audit_record(
                         workspace_root / config.audit_path,
                         event="device.bearer",
                         decision="DENY",
-                        details={
-                            "endpoint": path,
-                            "code": code,
-                            "device_id": device.device_id if device else None,
-                            "scope_needed": need,
-                        },
+                        details=bearer_details,
                     )
-                    return JSONResponse(
-                        status_code=401 if device is None else 403,
-                        content=deny_body(
-                            code,
-                            "unknown or revoked device bearer"
-                            if device is None
-                            else f"this device bearer has no '{need or 'console'}' scope for {path}",
-                        ),
-                        headers={"WWW-Authenticate": "Bearer"} if device is None else None,
-                    )
-                request.state.device = device
-                bearer_checked = True
+                return JSONResponse(
+                    status_code=401 if device is None else 403,
+                    content=deny_body(
+                        code,
+                        "unknown or revoked device bearer"
+                        if device is None
+                        else f"this device bearer has no '{need or 'console'}' scope for {path}",
+                    ),
+                    headers={"WWW-Authenticate": "Bearer"} if device is None else None,
+                )
+            if device.provisional and not provisional_allows(method, path):
+                # Paired, but nobody has typed its match code at the robot yet: the bearer is
+                # honoured for nothing that changes state (stops need no bearer at all).
+                runtime.refusal_rows.note(
+                    "device.bearer",
+                    "DEVICE_PROVISIONAL",
+                    _stop_source(request),
+                    {"endpoint": path, "code": "DEVICE_PROVISIONAL", "device_id": device.device_id},
+                )
+                return JSONResponse(
+                    status_code=403,
+                    content=deny_body(
+                        "DEVICE_PROVISIONAL",
+                        "this phone is paired but not confirmed yet: type its match code at the robot first",
+                    ),
+                )
+            request.state.device = device
+            bearer_checked = True
 
-            if not bearer_checked and path.startswith("/v1/") and (configured or non_loopback):
-                if not configured:
-                    if request.url.path in ("/v1/estop/clear", "/v1/release", "/v1/interop/peers"):
-                        _audit_clear_denial(request.url.path, "GRAFT_API_TOKEN_REQUIRED")
-                    return JSONResponse(
-                        status_code=401,
-                        content={
-                            "detail": (
-                                "GRAFT_API_TOKEN_REQUIRED: non-loopback server binding requires "
-                                "GRAFT_API_TOKEN to be configured for mutating /v1/* routes."
-                            )
-                        },
+        needs_token = remote or (mutating and guarded_prefix and bool(configured))
+        if not bearer_checked and needs_token:
+            what = "every request from another machine" if remote else "mutating /v1/* and /api/* routes"
+            if not configured:
+                if path in ("/v1/estop/clear", "/v1/release", "/v1/interop/peers"):
+                    _audit_clear_denial(path, "GRAFT_API_TOKEN_REQUIRED", source=_stop_source(request))
+                elif remote:
+                    runtime.refusal_rows.note(
+                        "remote.denied",
+                        "GRAFT_API_TOKEN_REQUIRED",
+                        _stop_source(request),
+                        {"endpoint": path, "method": method},
                     )
-                auth_header = (request.headers.get("authorization") or "").strip()
-                scheme, _, provided = auth_header.partition(" ")
-                if scheme.lower() != "bearer" or not provided or not hmac.compare_digest(provided.strip(), configured):
-                    if request.url.path in ("/v1/estop/clear", "/v1/release", "/v1/interop/peers"):
-                        _audit_clear_denial(
-                            request.url.path,
-                            "UNAUTHORIZED_API_TOKEN",
-                            {"token_present": bool(provided.strip())},
+                return JSONResponse(
+                    status_code=401,
+                    content={
+                        "detail": (
+                            "GRAFT_API_TOKEN_REQUIRED: a gate on a network address needs "
+                            f"GRAFT_API_TOKEN configured for {what}."
                         )
-                    return JSONResponse(
-                        status_code=401,
-                        content={
-                            "detail": (
-                                "UNAUTHORIZED: valid `Authorization: Bearer <GRAFT_API_TOKEN>` header "
-                                "is required for mutating /v1/* routes."
-                            )
-                        },
-                        headers={"WWW-Authenticate": "Bearer"},
+                    },
+                )
+            if not presented or not hmac.compare_digest(presented, configured):
+                if path in ("/v1/estop/clear", "/v1/release", "/v1/interop/peers"):
+                    _audit_clear_denial(
+                        path,
+                        "UNAUTHORIZED_API_TOKEN",
+                        {"token_present": bool(presented)},
+                        source=_stop_source(request),
                     )
+                elif remote:
+                    runtime.refusal_rows.note(
+                        "remote.denied",
+                        "UNAUTHORIZED_API_TOKEN",
+                        _stop_source(request),
+                        {"endpoint": path, "method": method, "token_present": bool(presented)},
+                    )
+                return JSONResponse(
+                    status_code=401,
+                    content={
+                        "detail": (
+                            "UNAUTHORIZED: valid `Authorization: Bearer <GRAFT_API_TOKEN>` header "
+                            f"is required for {what}."
+                        )
+                    },
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
 
+        if mutating:
             # Stops skip the CSRF guard too: the worst a forged stop can do is stop the robot,
             # so a cross-origin, sendBeacon or text/plain HOLD is honoured, never refused.
             csrf_err = None if path in STOP_ROUTES else _validate_loopback_csrf(
                 method=method,
                 headers=request.headers,
-                require_loopback_origin=(not non_loopback) or (not configured),
+                require_loopback_origin=(not non_loopback_bind) or (not configured),
             )
             if csrf_err is not None:
                 code, msg = csrf_err
@@ -6624,6 +8869,23 @@ def create_app(
             },
         )
 
+    def _body_robot_id(payload: dict[str, Any]) -> str | None:
+        """A ``robot_id`` from a request body names a robot the ladder already knows (or this
+        cell's own), or the request is refused: a body never creates a trust record."""
+        raw = payload.get("robot_id")
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            return None
+        if not isinstance(raw, str) or len(raw.strip()) > 128:
+            raise _BodyRefused("UNKNOWN_ROBOT_ID", "robot_id must name a robot this gate already tracks")
+        rid = raw.strip()
+        if rid == runtime._active_robot_id() or rid in runtime.trust_ladder.robots:
+            return rid
+        raise _BodyRefused(
+            "UNKNOWN_ROBOT_ID",
+            "robot_id must name a robot this gate already tracks (leave it out for this cell)",
+            status=404,
+        )
+
     @app.post("/v1/trust/promote")
     def post_trust_promote(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
         if payload.get("force_demo"):
@@ -6635,19 +8897,20 @@ def create_app(
                 details={"operator": str(payload.get("operator") or "shop_operator"), "reason": msg},
             )
             raise HTTPException(status_code=403, detail=msg)
-        raw_target = payload.get("target_level")
-        parsed_target: int | None = None
-        if raw_target is not None:
-            if isinstance(raw_target, str) and raw_target.strip().upper().startswith("L"):
-                parsed_target = int(raw_target.strip()[1])
-            else:
-                parsed_target = int(raw_target)
+        port_problem = runtime.port_problem(payload.get("port"))
+        if port_problem is not None:
+            return JSONResponse(status_code=400, content=deny_body(PORT_NOT_CONFIGURED, port_problem.split(": ", 1)[-1]))
+        try:
+            parsed_target = _parse_trust_level(payload.get("target_level"), "target_level")
+            body_rid = _body_robot_id(payload)
+        except _BodyRefused as exc:
+            return JSONResponse(status_code=exc.status, content=deny_body(exc.code, exc.reason))
         raw_confirm = payload.get("confirm_hardware_estop")
         confirm_estop: bool | None = bool(raw_confirm) if raw_confirm is not None else None
         raw_check_servos = payload.get("check_servo_health")
         check_servos: bool | None = bool(raw_check_servos) if raw_check_servos is not None else None
         ok, status_code, res = runtime.trust_promote(
-            robot_id=payload.get("robot_id"),
+            robot_id=body_rid,
             operator=str(payload.get("operator") or "shop_operator"),
             hardware_estop_verified=bool(payload.get("hardware_estop_verified", False)),
             confirm_hardware_estop=confirm_estop,
@@ -6666,23 +8929,38 @@ def create_app(
             return JSONResponse(status_code=status_code, content=body)
         return res
 
+    def _note_request_refusal(request: Request, event: str, refusal: Any, **extra: Any) -> None:
+        """One audit row per request-time refusal (coalesced per code and source per minute,
+        as the other refusals), with the full detail the reply leaves out."""
+        device = getattr(request.state, "device", None)
+        source = f"device:{device.device_id}" if device is not None else _stop_source(request)
+        try:
+            runtime.refusal_rows.note(
+                event,
+                str(refusal[0]),
+                source,
+                {"code": str(refusal[0]), "reason": str(getattr(refusal, "detail", refusal[1]))[:400], **extra},
+            )
+        except Exception:  # noqa: BLE001 - the refusal is answered either way
+            pass
+
     @app.post("/v1/trust/request-promotion")
     def post_trust_request_promotion(
         request: Request, payload: dict[str, Any] = Body(default_factory=dict)
     ) -> JSONResponse:
         """Hold a promotion (or, with `to_level` equal to the current tier and `arm: true`, an arm)
         as the cell's one pending item. A person approves it with a signed AUTHORIZE."""
-        raw_to = payload.get("to_level")
-        to_level: int | None = None
-        if raw_to is not None:
-            try:
-                to_level = (
-                    int(str(raw_to).strip().upper().lstrip("L")[0])
-                    if isinstance(raw_to, str)
-                    else int(raw_to)
-                )
-            except (ValueError, IndexError):
-                return JSONResponse(status_code=422, content=deny_body("HITL_BAD_REQUEST", "to_level must be 0-3 or L0-L3"))
+        try:
+            to_level = _parse_trust_level(payload.get("to_level"), "to_level", code="HITL_BAD_REQUEST")
+        except _BodyRefused as exc:
+            return JSONResponse(status_code=exc.status, content=deny_body(exc.code, exc.reason))
+        # What the approval step would refuse anyway, said now, so no Face ID is spent on it.
+        # Computed without the runtime lock; the approval step keeps every one of its checks.
+        early = runtime.promotion_request_refusal(arm=bool(payload.get("arm", False)), to_level=to_level)
+        if early is not None:
+            _note_request_refusal(request, "trust.request_promotion", early, arm=bool(payload.get("arm", False)))
+            status = 409 if early[0] == CODE_CHECK_NOT_NOW else 412
+            return JSONResponse(status_code=status, content=deny_body(early[0], early[1]))
         try:
             item = runtime.hitl.request_promotion(
                 arm=bool(payload.get("arm", False)),
@@ -6693,6 +8971,26 @@ def create_app(
         except HitlDenied as exc:
             return JSONResponse(status_code=412, content=deny_body(exc.code, exc.reason))
         return JSONResponse(status_code=200, content={"decision": "PENDING", **item.public_view()})
+
+    @app.get("/v1/ready")
+    def get_ready(request: Request) -> JSONResponse:
+        """The go-live checklist (schema ``robot-gate.ready/0.1``): every fact the next step
+        depends on, the steps in their fixed order, and ``next``. Cheap: no runtime lock, no
+        audit chain work, no servo read; signature and receipt results are reused for up to
+        2 s while their files are unchanged. ``phone`` names the device whose bearer the
+        gate verifies here (the phone link forwards the Authorization header)."""
+        auth = (request.headers.get("authorization") or "").strip()
+        scheme, _, presented = auth.partition(" ")
+        bearer = presented.strip() if scheme.lower() == "bearer" else ""
+        try:
+            doc = runtime.ready(bearer or None)
+        except ReadyBearerInvalid as exc:
+            return JSONResponse(
+                status_code=401,
+                content=deny_body("DEVICE_BEARER_INVALID", str(exc)),
+                headers={"WWW-Authenticate": "Bearer", "Cache-Control": "no-store"},
+            )
+        return JSONResponse(status_code=200, content=doc, headers={"Cache-Control": "no-store"})
 
     @app.get("/v1/pending")
     def get_pending() -> dict[str, Any]:
@@ -6709,8 +9007,14 @@ def create_app(
             return JSONResponse(status_code=403, content=deny_body(exc.code, exc.reason))
 
     @app.post("/v1/hitl/estop-attest/request")
-    def post_estop_attest_request(payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
+    def post_estop_attest_request(
+        request: Request, payload: dict[str, Any] = Body(default_factory=dict)
+    ) -> JSONResponse:
         """Ask a person to press, watch and release the hardwired E-stop and sign the statement."""
+        early = runtime.approvals_request_refusal()
+        if early is not None:
+            _note_request_refusal(request, "hitl.estop_attest_request", early)
+            return JSONResponse(status_code=412, content=deny_body(early[0], early[1]))
         try:
             item = runtime.hitl.request_estop_attestation(
                 stop_device_id=payload.get("stop_device_id"),
@@ -6733,20 +9037,14 @@ def create_app(
         )
 
     @app.post("/v1/trust/demote")
-    def post_trust_demote(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-        raw_target = payload.get("target_level")
-        target: int | None = None
-        if raw_target is not None:
-            if isinstance(raw_target, str):
-                s = raw_target.strip().upper()
-                if s.startswith("L") and len(s) >= 2 and s[1].isdigit():
-                    target = int(s[1])
-                else:
-                    target = int(s)
-            else:
-                target = int(raw_target)
+    def post_trust_demote(payload: dict[str, Any] = Body(default_factory=dict)) -> Any:
+        try:
+            target = _parse_trust_level(payload.get("target_level"), "target_level")
+            body_rid = _body_robot_id(payload)
+        except _BodyRefused as exc:
+            return JSONResponse(status_code=exc.status, content=deny_body(exc.code, exc.reason))
         return runtime.trust_demote(
-            robot_id=payload.get("robot_id"),
+            robot_id=body_rid,
             operator=str(payload.get("operator") or "shop_operator"),
             reason=str(payload.get("reason") or "operator_demote"),
             target_level=target,
@@ -6793,46 +9091,96 @@ def create_app(
         host = (request.client.host if request.client else "") or "unknown"
         return host
 
-    def _rate_limited_stop(request: Request, kind: str, reason: str, run: Any) -> dict[str, Any]:
+    def _rate_limited_stop(
+        request: Request,
+        kind: str,
+        reason: str,
+        run: Any,
+        *,
+        latch_was_clear: bool | None = None,
+        pusher_sent_before: bool | None = None,
+    ) -> dict[str, Any]:
         """Stops need no bearer and are never refused. Over the per-source limit, a stop that
         would not change the latch (it is already latched) skips its repeat work and audit row."""
         source = _stop_source(request)
-        process, suppressed = runtime.hold_limiter.admit(source, latch_clear=not runtime.estop_latched)
+        # A release may have landed since this request's headers arrived: a stop that finds the
+        # latch clear now is a stop that changes the latch, and is never cut short.
+        latch_clear = bool(latch_was_clear) or not runtime.estop_latched
+        process, suppressed = runtime.hold_limiter.admit(source, latch_clear=latch_clear)
+        if not process and not runtime.estop_latched:
+            process = True  # never answer "latched" unless the gate is latched at this moment
         if not process:
+            last = runtime.last_hold or {}
             return {
                 "hold_latched": True,
                 "estop_latched": True,
                 "rate_limited": True,
                 "already_latched": True,
                 "reason": runtime.estop_reason,
+                "hold_complete": last.get("complete"),
+                "watchdog_notified": last.get("watchdog_notified"),
                 "is_hardware_estop": False,
                 "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
             }
+        out = run(reason, _pusher_sent_before=pusher_sent_before)
         if suppressed:
-            append_audit_record(
-                workspace_root / config.audit_path,
-                event=f"{kind}.rate_limited",
-                decision="LATCHED",
-                details={"source": source, "suppressed": suppressed},
-            )
-        out = run(reason)
+            try:
+                append_audit_record(
+                    workspace_root / config.audit_path,
+                    event=f"{kind}.rate_limited",
+                    decision="LATCHED",
+                    details={"source": source, "suppressed": suppressed},
+                )
+            except Exception:  # noqa: BLE001 - the stop is done; the count is best effort
+                pass
         return {**out, "rate_limited": False}
+
+    # Stops run on their own small thread pool, never queued behind the shared worker threads
+    # that every sync route uses. The latch itself is set in the async handler, before any
+    # thread is needed.
+    stop_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="robot-gate-stop")
+    app.state.stop_executor = stop_executor
+
+    async def _run_stop(request: Request, kind: str, default_reason: str, run: Any) -> dict[str, Any]:
+        # Latch before reading the body or waiting for a thread. An already-latched HOLD keeps
+        # its reason; the full HOLD below records this request's reason.
+        # Whether the watchdog pusher had already sent the stop for an earlier HOLD, read
+        # before this request latches: a stop the pusher sends for this latch is this HOLD's one
+        # stop, never a reason to send a second.
+        pusher_sent_before = runtime._pusher_stop_sent_for_current_hold()
+        latch_was_clear = not runtime.estop_latched
+        if latch_was_clear:
+            runtime.latch_hold_flags(default_reason)
+        reason = await _lenient_stop_reason(request, default_reason)
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            stop_executor,
+            functools.partial(
+                _rate_limited_stop,
+                request,
+                kind,
+                reason,
+                run,
+                latch_was_clear=latch_was_clear,
+                pusher_sent_before=pusher_sent_before,
+            ),
+        )
 
     async def _lenient_stop_reason(request: Request, default: str) -> str:
         """Read a stop's optional reason without ever failing: any body (none, not JSON, not an
-        object, any Content-Type) still stops the robot, with the default reason."""
+        object, any Content-Type) still stops the robot, with the default reason. The rest of
+        the HOLD waits at most STOP_BODY_WAIT_S for the body, then runs with the default."""
         try:
-            raw = await request.body()
+            raw = await asyncio.wait_for(request.body(), timeout=STOP_BODY_WAIT_S)
             data = json.loads(raw) if raw else None
         except Exception:
             data = None
         reason = data.get("reason") if isinstance(data, dict) else None
-        return str(reason)[:500] if reason else default
+        return clean_hold_reason(reason, default) if reason else default
 
     @app.post("/v1/hold")
     async def post_hold(request: Request) -> dict[str, Any]:
-        reason = await _lenient_stop_reason(request, "operator_software_hold")
-        return await run_in_threadpool(_rate_limited_stop, request, "hold", reason, runtime.engage_hold)
+        return await _run_stop(request, "hold", "operator_software_hold", runtime.engage_hold)
 
     @app.post("/v1/release")
     def post_release(
@@ -6965,7 +9313,13 @@ def create_app(
         return res.to_dict()
 
     @app.get("/v1/health")
-    def get_health() -> dict[str, Any]:
+    def get_health(request: Request) -> dict[str, Any]:
+        remote = not _is_loopback_host(bind_host) and not _request_is_loopback(request)
+        if remote and not getattr(request.state, "health_full", False):
+            # A caller from another machine with no credential: only what it needs to know that
+            # the gate answers and whether it is held. No cell path, mode or watchdog address,
+            # and no watchdog request is made for it.
+            return {"ok": True, "version": __version__, "estop_latched": runtime.estop_latched}
         return {
             "ok": True,
             "version": __version__,
@@ -6990,6 +9344,7 @@ def create_app(
         request: Request,
         payload: dict[str, Any] = Body(...),
     ) -> JSONResponse:
+        _require_loopback_caller(request, action_label="register trusted interop peers")
         _verify_admin_clear_token(request, action_label="register trusted interop peers")
         persist = bool(payload.get("persist", False)) if isinstance(payload, dict) else False
         status_code, body = runtime.register_interop_peer(payload, persist=persist)
@@ -7059,9 +9414,25 @@ def create_app(
         }
 
     @app.get("/v1/servos/read")
-    def get_servos_read(port: str | None = None, save_baseline: bool = False) -> dict[str, Any]:
-        """Thread-safe, strictly read-only Feetech STS3215 telemetry read across IDs 1..6."""
-        return runtime.read_live_servos(port=port, save_baseline=save_baseline)
+    def get_servos_read(port: str | None = None, save_baseline: bool = False) -> Any:
+        """Thread-safe, strictly read-only Feetech STS3215 telemetry read across IDs 1..6.
+
+        A read never changes the hardware baseline: that is ``POST /v1/snapshot`` with
+        ``{"live": true}``. A ``port`` other than the configured one is refused.
+        """
+        if save_baseline:
+            return JSONResponse(
+                status_code=400,
+                content=deny_body(
+                    "BASELINE_NEEDS_POST",
+                    "a GET never writes the hardware baseline; send POST /v1/snapshot with "
+                    '{"live": true} to save one.',
+                ),
+            )
+        res = runtime.read_live_servos(port=port)
+        if res.get("code") == PORT_NOT_CONFIGURED:
+            return JSONResponse(status_code=400, content=res)
+        return res
 
     @app.get("/v1/camera/status")
     def get_camera_status() -> dict[str, Any]:
@@ -7199,15 +9570,7 @@ def create_app(
     # answer only on loopback and only with the clear token a person types at the console.
     # ------------------------------------------------------------------
     def _require_console(request: Request, *, action_label: str) -> None:
-        host = (request.client.host if request.client else "") or ""
-        if not _is_loopback_host(host):
-            append_audit_record(
-                workspace_root / config.audit_path,
-                event="console.denied",
-                decision="DENY",
-                details={"endpoint": str(request.url.path), "reason": "CONSOLE_LOOPBACK_ONLY"},
-            )
-            raise HTTPException(status_code=403, detail=f"CONSOLE_LOOPBACK_ONLY: {action_label} only at the cell console")
+        _require_loopback_caller(request, action_label=action_label)
         _verify_admin_clear_token(request, action_label=action_label)
 
     @app.get("/v1/console/tls")
@@ -7217,17 +9580,49 @@ def create_app(
         fp = getattr(app.state, "tls_sha256", None)
         return {"tls": bool(fp), "sha256": fp, "display": format_tls_fingerprint(fp) if fp else None}
 
+    _HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
+
     @app.post("/v1/pair/begin")
-    def post_pair_begin(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+    def post_pair_begin(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
         """Start a pairing session and return its QR (gate URL, TLS pin, RURI, cell key, one-time
-        code, Auth QR session). Console only."""
+        code, Auth QR session). Console only.
+
+        Pairing 0.2: every session makes a 16-byte secret; the reply carries it (``secret``) and
+        the pairing link (``link``, when ``gate_url`` is https) once. Neither is logged or
+        audited. ``tls_sha256`` (64 hex, the phone link's certificate) fills the QR's pin;
+        ``require_match_code: true`` lets only a match-code client complete. A new session
+        revokes every provisional device (paired, match code not typed yet)."""
         _require_console(request, action_label="start pairing")
         gate_url = str(payload.get("gate_url") or "").strip() or str(request.base_url).rstrip("/")
-        tls_sha = getattr(app.state, "tls_sha256", None)
-        sess, _code = runtime.pairing.begin(
-            gate_url=gate_url, tls_sha256=tls_sha, ruri=runtime.hitl.ruri(), cell_key=runtime.hitl.cell_public()
-        )
-        qr_text = base64.urlsafe_b64encode(json.dumps(sess.qr, separators=(",", ":")).encode()).decode().rstrip("=")
+        req_tls = payload.get("tls_sha256")
+        if req_tls is not None and not (isinstance(req_tls, str) and _HEX64.match(req_tls)):
+            return JSONResponse(
+                status_code=422, content=deny_body("PAIRING_BAD_REQUEST", "tls_sha256 must be 64 hex characters")
+            )
+        require_match = payload.get("require_match_code", False)
+        if not isinstance(require_match, bool):
+            return JSONResponse(
+                status_code=422, content=deny_body("PAIRING_BAD_REQUEST", "require_match_code must be true or false")
+            )
+        tls_sha = req_tls.lower() if isinstance(req_tls, str) else getattr(app.state, "tls_sha256", None)
+        ruri = runtime.hitl.ruri()
+        cell_key = runtime.hitl.cell_public()
+        with runtime._pairing_flow_lock:
+            runtime.expire_pairing_enrollments()
+            revoked = runtime.revoke_provisional_devices("new_pairing_begun")
+            sess, code, secret = runtime.pairing.begin(
+                gate_url=gate_url, tls_sha256=tls_sha, ruri=ruri, cell_key=cell_key, require_match_code=require_match
+            )
+        qr = sess.qr_with_code(code)
+        link = None
+        host_port = link_host_port(gate_url)
+        cell = cell_pin_text(cell_key, ruri)
+        if host_port and tls_sha and cell:
+            try:
+                link = pairing_link(host_port=host_port, secret=secret, tls_sha256_hex=tls_sha, cell=cell)
+            except ValueError:
+                link = None
+        qr_text = base64.urlsafe_b64encode(json.dumps(qr, separators=(",", ":")).encode()).decode().rstrip("=")
         qr_svg = None
         try:
             import segno
@@ -7239,59 +9634,135 @@ def create_app(
             workspace_root / config.audit_path,
             event="pair.begin",
             decision="ALLOW",
-            details={"pairing_id": sess.pairing_id, "tls": bool(tls_sha), "gate_url": gate_url},
+            details={
+                "pairing_id": sess.pairing_id,
+                "tls": bool(tls_sha),
+                "gate_url": gate_url,
+                "require_match_code": require_match,
+                "link": link is not None,
+                "revoked_provisional": revoked,
+            },
         )
         warn = None
         if not tls_sha and not _is_loopback_host(urlparse(gate_url).hostname or ""):
             warn = "This gate has no TLS. The phone refuses to pair with a non-loopback gate without TLS (serve --tls)."
-        return {
-            "pairing_id": sess.pairing_id,
-            "qr": sess.qr,
-            "qr_text": qr_text,
-            "qr_svg_data_uri": qr_svg,
-            "expires_at_ms": sess.qr["expires_at_ms"],
-            "warning": warn,
-        }
+        return JSONResponse(
+            status_code=200,
+            content={
+                "pairing_id": sess.pairing_id,
+                "qr": qr,
+                "qr_text": qr_text,
+                "qr_svg_data_uri": qr_svg,
+                "expires_at_ms": qr["expires_at_ms"],
+                "warning": warn,
+                "secret": secret_text(secret),
+                "link": link,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    def _pair_complete_refusal(sess: Any, status: int, code: str, reason: str) -> JSONResponse:
+        append_audit_record(
+            workspace_root / config.audit_path,
+            event="pair.complete",
+            decision="DENY",
+            details={"pairing_id": sess.pairing_id, "code": code},
+        )
+        return JSONResponse(status_code=status, content=deny_body(code, reason))
 
     @app.post("/v1/pair/complete")
-    def post_pair_complete(payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
+    def post_pair_complete(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
         """The phone finishes pairing with the one-time code. Returns its device bearer once and
-        holds its approver enrollment until a person confirms the fingerprint at the console."""
+        holds its approver enrollment until a person confirms it at the robot.
+
+        With ``client.match_code: 1`` (required for a session begun with ``require_match_code``)
+        an enrollment is required, the bearer is provisional (honoured only for ``GET
+        /v1/ready`` until the match code is typed at the robot), and the reply carries the
+        pairing id, the pin, the cell key and the enrollment's nonce. Without ``client``: the
+        0.8.0 behaviour."""
+        # The code is taken, the device issued and its enrollment held under the pairing lock:
+        # a new pair/begin runs before or after all of it, never in between.
+        with runtime._pairing_flow_lock:
+            return _pair_complete_flow(request, payload)
+
+    def _pair_complete_flow(request: Request, payload: dict[str, Any]) -> JSONResponse:
         try:
             sess = runtime.pairing.take(str(payload.get("one_time_code") or ""))
         except PairingError as exc:
-            append_audit_record(
-                workspace_root / config.audit_path, event="pair.complete", decision="DENY", details={"code": exc.code}
-            )
+            # No valid code means no credential: coalesced per source.
+            runtime.refusal_rows.note("pair.complete", exc.code, _stop_source(request), {"code": exc.code})
             return JSONResponse(status_code=exc.status, content=deny_body(exc.code, exc.reason))
         kind = str(payload.get("kind") or "phone")
-        enrollment_view = None
+        client = payload.get("client")
+        client_mc = client.get("match_code") if isinstance(client, dict) else None
+        match_mode = isinstance(client_mc, int) and not isinstance(client_mc, bool) and client_mc == 1
+        if sess.require_match_code and not match_mode:
+            return _pair_complete_refusal(
+                sess,
+                422,
+                "MATCH_CODE_CLIENT_REQUIRED",
+                "this robot pairs only with an app that shows a match code. Update HearAura.",
+            )
+        if match_mode and payload.get("enrollment") is None:
+            return _pair_complete_refusal(
+                sess, 422, "ENROLLMENT_REQUIRED", "pairing with a match code needs the phone's approver enrollment"
+            )
         entry = fp = None
         if payload.get("enrollment") is not None:
             try:
                 entry, fp = entry_from_enrollment(decode_enrollment(payload["enrollment"]))
             except Exception as exc:  # noqa: BLE001 - any malformed payload is a refusal
-                return JSONResponse(status_code=422, content=deny_body("ENROLLMENT_INVALID", str(exc)[:240]))
+                return _pair_complete_refusal(sess, 422, "ENROLLMENT_INVALID", str(exc)[:240])
         try:
             rec, token = runtime.device_bearers.issue(
-                label=str(payload.get("device_label") or kind), kind=kind, principal_id=entry["principal_id"] if entry else None
+                label=str(payload.get("device_label") or kind),
+                kind=kind,
+                # A device gets its principal only when its enrollment is confirmed at the robot
+                # (the match code, or the fingerprint for a phone without match codes): never
+                # from its own claim.
+                principal_id=None,
+                pairing_id=sess.pairing_id,
+                provisional=match_mode,
             )
         except ValueError as exc:
-            return JSONResponse(status_code=422, content=deny_body("PAIRING_BAD_REQUEST", str(exc)))
+            return _pair_complete_refusal(sess, 422, "PAIRING_BAD_REQUEST", str(exc)[:240])
+        pe = None
+        already_pinned = False
         if entry is not None and fp is not None:
-            enrollment_view = runtime.pairing.hold_enrollment(sess, rec.device_id, entry, fp).public_view()
-        append_audit_record(
-            workspace_root / config.audit_path,
-            event="pair.complete",
-            decision="ALLOW",
-            details={
-                "pairing_id": sess.pairing_id,
-                "device_id": rec.device_id,
-                "kind": kind,
-                "scopes": list(rec.scopes),
-                "enrollment_fingerprint": fp,
-            },
-        )
+            already_pinned = match_mode and runtime._pinned_approver_for(entry) is not None
+            pe = runtime.pairing.hold_enrollment(
+                sess, rec.device_id, entry, fp, match_code_supported=match_mode, already_pinned=already_pinned
+            )
+        details: dict[str, Any] = {
+            "pairing_id": sess.pairing_id,
+            "device_id": rec.device_id,
+            "kind": kind,
+            "scopes": list(rec.scopes),
+            "enrollment_fingerprint": fp,
+        }
+        if match_mode:
+            details.update({"provisional": True, "match_code": True, "already_pinned": already_pinned})
+        append_audit_record(workspace_root / config.audit_path, event="pair.complete", decision="ALLOW", details=details)
+        legacy_view = None
+        if pe is not None:
+            legacy_view = {
+                k: v
+                for k, v in pe.public_view().items()
+                if k not in ("match_code_supported", "attempts_left", "already_pinned")
+            }
+        if not match_mode:
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "device_id": rec.device_id,
+                    "bearer": token,
+                    "scopes": list(rec.scopes),
+                    "auth_qr_session_id": sess.auth_qr_session_id,
+                    "enrollment": legacy_view,
+                    "note": "The bearer is shown once. It lets the device in; it never approves anything.",
+                },
+            )
+        assert pe is not None and legacy_view is not None  # match mode always holds an enrollment
         return JSONResponse(
             status_code=200,
             content={
@@ -7299,27 +9770,90 @@ def create_app(
                 "bearer": token,
                 "scopes": list(rec.scopes),
                 "auth_qr_session_id": sess.auth_qr_session_id,
-                "enrollment": enrollment_view,
-                "note": "The bearer is shown once. It lets the device in; it never approves anything.",
+                "pairing_id": sess.pairing_id,
+                "provisional": True,
+                "tls_sha256": sess.tls_sha256,
+                "cell": {
+                    "ruri": sess.qr.get("ruri"),
+                    "cell_id": runtime.hitl.cell_id(),
+                    "cell_pq_kid": sess.qr.get("cell_pq_kid"),
+                    "cell_ed25519_pub": sess.qr.get("cell_ed25519_pub"),
+                    "cell_ml_dsa_pub_sha256": sess.qr.get("cell_ml_dsa_pub_sha256"),
+                },
+                "enrollment": {
+                    **legacy_view,
+                    "status": "waiting",
+                    "already_pinned": already_pinned,
+                    "match_nonce": pe.match_nonce,
+                    "match_digits": MATCH_DIGITS,
+                },
+                "note": (
+                    "The bearer is shown once. It is provisional: until the match code is typed at "
+                    "the robot it reads only GET /v1/ready. It never approves anything."
+                ),
             },
+            headers={"Cache-Control": "no-store"},
         )
 
     @app.get("/v1/pair/enrollments")
     def get_pair_enrollments() -> dict[str, Any]:
-        """Enrollments waiting for a person to compare fingerprints at the console (public keys only)."""
+        """Enrollments waiting for a person to confirm them at the robot (public keys and counters
+        only; never the nonce, the match key or the match code)."""
+        runtime.expire_pairing_enrollments()
         return {"enrollments": [e.public_view() for e in runtime.pairing.pending_enrollments()]}
 
     @app.get("/v1/pair/devices")
     def get_pair_devices() -> dict[str, Any]:
+        runtime.expire_pairing_enrollments()
         return {"devices": runtime.device_bearers.devices()}
+
+    @app.post("/v1/pair/cancel")
+    def post_pair_cancel(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
+        """End the open pairing session and revoke its provisional device. Console only
+        (loopback and the clear token). ``pairing_id`` (optional) names the session: another
+        open session is left alone, and a provisional device of the named session is revoked
+        even when its session already ended. Full devices are never touched. Replies
+        ``{"cancelled": bool, "pairing_id": str | null, "revoked": [device ids]}``."""
+        _require_console(request, action_label="cancel pairing")
+        raw_id = payload.get("pairing_id")
+        if raw_id is not None and not (isinstance(raw_id, str) and 0 < len(raw_id) <= 64):
+            return JSONResponse(
+                status_code=422, content=deny_body("PAIRING_BAD_REQUEST", "pairing_id must be a pairing id")
+            )
+        with runtime._pairing_flow_lock:
+            ended = runtime.pairing.cancel(raw_id)
+            pid = ended.pairing_id if ended is not None else raw_id
+            revoked: list[str] = []
+            if pid is not None:
+                ids = {
+                    str(d["device_id"])
+                    for d in runtime.device_bearers.devices()
+                    if d.get("pairing_id") == pid and d.get("provisional") and not d.get("revoked")
+                }
+                revoked = runtime.revoke_provisional_devices("pairing_cancelled", device_ids=ids) if ids else []
+        append_audit_record(
+            workspace_root / config.audit_path,
+            event="pair.cancel",
+            decision="ALLOW",
+            details={"pairing_id": pid, "session_ended": ended is not None, "revoked": revoked},
+        )
+        return JSONResponse(
+            status_code=200,
+            content={"cancelled": ended is not None, "pairing_id": ended.pairing_id if ended else None, "revoked": revoked},
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.post("/v1/pair/revoke")
     def post_pair_revoke(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
-        """Revoke a device bearer. Console only."""
+        """Revoke a device bearer. Console only. An enrollment still waiting for it is dropped."""
         _require_console(request, action_label="revoke a device")
-        rec = runtime.device_bearers.revoke(str(payload.get("device_id") or ""), reason=str(payload.get("reason") or "revoked_at_console"))
-        if rec is None:
-            return JSONResponse(status_code=404, content=deny_body("DEVICE_NOT_FOUND", "no such device"))
+        with runtime._pairing_flow_lock:
+            rec = runtime.device_bearers.revoke(
+                str(payload.get("device_id") or ""), reason=str(payload.get("reason") or "revoked_at_console")
+            )
+            if rec is None:
+                return JSONResponse(status_code=404, content=deny_body("DEVICE_NOT_FOUND", "no such device"))
+            runtime.pairing.drop_for_devices({rec.device_id})
         append_audit_record(
             workspace_root / config.audit_path, event="pair.revoke", decision="ALLOW", details={"device_id": rec.device_id}
         )
@@ -7327,15 +9861,20 @@ def create_app(
 
     @app.post("/v1/approvers/enroll")
     def post_approvers_enroll(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
-        """A person at the console confirms the fingerprint (clear token, tier=commission). The gate
-        pins the key in ROBOT.md safety.hitl_approvers, re-signs ROBOT.md, and drops the cell to L0."""
+        """A person at the robot confirms a held enrollment (clear token, tier=commission): by
+        ``match_code`` (the 6 digits the phone shows; spaces ignored) or, for phones without
+        match codes, by ``fingerprint``. The gate pins the key in ROBOT.md
+        safety.hitl_approvers, re-signs ROBOT.md, and drops the cell to L0; a key that is
+        already pinned only makes the device's bearer full."""
         _require_console(request, action_label="enroll an approver")
         if str(payload.get("tier") or "") != "commission":
             return JSONResponse(status_code=403, content=deny_body("COMMISSION_TIER_REQUIRED", "enrollment requires tier='commission'"))
+        raw_mc = payload.get("match_code")
         try:
             ok, body = runtime.enroll_approver(
                 pairing_id=str(payload.get("pairing_id") or ""),
-                fingerprint=str(payload.get("fingerprint") or ""),
+                fingerprint=None if raw_mc is not None else str(payload.get("fingerprint") or ""),
+                match_code=None if raw_mc is None else str(raw_mc),
                 operator=str(payload.get("operator") or "console"),
             )
         except PairingError as exc:
@@ -7345,7 +9884,11 @@ def create_app(
                 decision="DENY",
                 details={"code": exc.code, "pairing_id": str(payload.get("pairing_id") or "")[:40]},
             )
-            return JSONResponse(status_code=exc.status, content=deny_body(exc.code, exc.reason))
+            content = deny_body(exc.code, exc.reason)
+            left = getattr(exc, "attempts_left", None)
+            if isinstance(left, int):
+                content["attempts_left"] = left
+            return JSONResponse(status_code=exc.status, content=content)
         return JSONResponse(status_code=200 if ok else 409, content=body)
 
     @app.get("/v1/autonomy/runner")
@@ -7396,59 +9939,63 @@ def create_app(
         )
 
     @app.post("/v1/check")
-    def post_check(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+    def post_check(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> Any:
+        """Run the gate check and write a signed receipt (``{"live": true}``: read the gate's
+        own servo bus on its configured port). One check at a time (409 ``CHECK_NOT_NOW``).
+
+        From a device bearer (a paired phone, through the phone link) only ``live`` is read,
+        it must be true, and the check is refused with 409 ``CHECK_NOT_NOW`` while the motors
+        are armed, full auto or the autonomy runner is on, or a move is in flight."""
+        device = getattr(request.state, "device", None)
+        if device is not None:
+            if payload.get("live") is not True:
+                return JSONResponse(
+                    status_code=422,
+                    content=deny_body("BODY_INVALID", "a paired phone asks only for the live check: {\"live\": true}"),
+                )
+            # Only a device whose confirmed key is pinned as an approver may ask: a check can
+            # replace the cell's receipt, and other devices cannot approve what follows.
+            if not runtime.device_is_approver(device):
+                try:
+                    runtime.refusal_rows.note(
+                        "check.refused", "DEVICE_SCOPE_DENIED", f"device:{device.device_id}", {"reason": "not_an_approver"}
+                    )
+                except Exception:  # noqa: BLE001 - the refusal is answered either way
+                    pass
+                return JSONResponse(
+                    status_code=403,
+                    content=deny_body(
+                        "DEVICE_SCOPE_DENIED",
+                        "only a phone whose key is pinned as an approver may ask for a live check; "
+                        "no check was run",
+                    ),
+                )
+            status, body = runtime.run_check(live=True, device=device)
+            return JSONResponse(status_code=status, content=body)
         live = bool(payload.get("live", False))
-        provider = None
-        if live:
-            port = str(payload.get("port") or runtime.servo_bus.default_port)
-            provider = FeetechDirectTelemetryProvider(runtime.servo_bus, port=port)
-        receipt = run_gate_check(
-            workspace_root,
-            config,
-            telemetry_provider=provider,
-            sim_only=(not live),
-        )
-        return receipt.to_dict()
+        port_problem = runtime.port_problem(payload.get("port"))
+        if port_problem is not None:
+            return JSONResponse(status_code=400, content=deny_body(PORT_NOT_CONFIGURED, port_problem.split(": ", 1)[-1]))
+        status, body = runtime.run_check(live=live)
+        if status == 200:
+            return body
+        return JSONResponse(status_code=status, content=body)
 
     @app.post("/v1/snapshot")
-    def post_snapshot(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-        """Capture baseline hardware_profile.json (thread-safe read-only live STS3215 or offline baseline)."""
+    def post_snapshot(payload: dict[str, Any] = Body(default_factory=dict)) -> Any:
+        """Record the baseline hardware_profile.json: ``{"live": true}`` reads the rest pose from
+        the gate's own bus on its configured port (read only, nothing moves). Refused with 409
+        ``CHECK_NOT_NOW`` while armed, in full auto, with the autonomy runner on, with a move in
+        flight, or while a check runs. The new baseline voids the live check (it is a watched
+        file), so the live check comes after it."""
         live = bool(payload.get("live", False))
-        manifest = load_manifest(workspace_root / config.manifest_path)
-        emb = manifest.get_embodiment(config.embodiment)
-        live_servos_list: list[dict[str, Any]] | None = None
-        try:
-            if live:
-                port = str(payload.get("port") or runtime.servo_bus.default_port)
-                read_res = runtime.servo_bus.read_all_servos(
-                    port=port,
-                    min_voltage_v=emb.min_bus_voltage_v,
-                    max_temp_c=emb.max_temp_c,
-                )
-                if not read_res["connected"]:
-                    raise RuntimeError(read_res.get("error") or f"no servos responded on {port}")
-                snap = runtime.servo_bus.to_hardware_snapshot(emb.name, read_res)
-                with runtime._lock:
-                    runtime.latest_servo_telemetry = read_res
-                    if read_res.get("gripper_position_pct") is not None:
-                        runtime.simulated_gripper_pct = float(read_res["gripper_position_pct"])
-                live_servos_list = read_res["servos"]
-            else:
-                snap = StaticBaselineProvider().read_snapshot(emb)
-        except Exception as exc:
-            raise HTTPException(status_code=503, detail=f"hardware snapshot failed: {exc}") from exc
-        out_path = workspace_root / config.hardware_profile_path
-        snap.save(out_path)
-        append_audit_record(
-            workspace_root / config.audit_path,
-            event="harness.snapshot",
-            decision="ALLOW",
-            details={"source": snap.source, "actuators": len(snap.actuators)},
-        )
-        out = snap.to_dict()
-        if live_servos_list is not None:
-            out["servos"] = live_servos_list
-        return out
+        port_problem = runtime.port_problem(payload.get("port"))
+        if port_problem is not None:
+            return JSONResponse(status_code=400, content=deny_body(PORT_NOT_CONFIGURED, port_problem.split(": ", 1)[-1]))
+        status, body = runtime.capture_baseline(live=live)
+        if status == 200:
+            return body
+        return JSONResponse(status_code=status, content=body)
 
     @app.post("/v1/drift-dry-run")
     def post_drift_dry_run() -> dict[str, Any]:
@@ -7496,11 +10043,13 @@ def create_app(
     @app.post("/v1/arm")
     def post_arm(payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
         """Arm the motors. Needs `authorization`: a signed AUTHORIZE for the pending arm request."""
-        ok, msg = runtime.arm(authorization=(payload or {}).get("authorization"))
+        ok, msg, code = runtime.arm_with_code(authorization=(payload or {}).get("authorization"))
         if not ok:
-            code = msg.split(":", 1)[0] if msg.startswith("HITL_") else None
+            # Preconditions (HOLD, watchdog, live check) answer 412 with their code; a refused
+            # approval answers 403 with its HITL_ code, as before.
+            status = 403 if (code or "").startswith("HITL_") else (409 if code == CODE_CHECK_NOT_NOW else 412)
             return JSONResponse(
-                status_code=403 if code else 412,
+                status_code=status,
                 content={"detail": msg, "decision": "DENY", "allowed": False, "code": code, "armed": False},
             )
         return JSONResponse(
@@ -7515,8 +10064,7 @@ def create_app(
 
     @app.post("/v1/estop")
     async def post_estop(request: Request) -> dict[str, Any]:
-        reason = await _lenient_stop_reason(request, "operator_estop")
-        return await run_in_threadpool(_rate_limited_stop, request, "estop", reason, runtime.latch_estop)
+        return await _run_stop(request, "estop", "operator_estop", runtime.latch_estop)
 
     @app.post("/v1/estop/clear")
     def post_clear_estop(
@@ -7538,20 +10086,24 @@ def create_app(
         raw_xyz = payload.get("target_xyz_m")
         if not isinstance(raw_xyz, (list, tuple)) or len(raw_xyz) != 3:
             raise HTTPException(status_code=422, detail="target_xyz_m must be a 3-element [x, y, z] list")
+        try:
+            nums = [float(v) for v in (*raw_xyz, payload.get("force_n", 0.0), payload.get("velocity_mps", 0.0))]
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="target_xyz_m, force_n and velocity_mps must be numbers") from None
+        if not all(math.isfinite(v) for v in nums):
+            raise HTTPException(status_code=422, detail="target_xyz_m, force_n and velocity_mps must be finite numbers")
         return runtime.invoke(
             tool=str(payload.get("tool", "arm.move_bounded")),
-            target_xyz_m=(float(raw_xyz[0]), float(raw_xyz[1]), float(raw_xyz[2])),
-            force_n=float(payload.get("force_n", 0.0)),
-            velocity_mps=float(payload.get("velocity_mps", 0.0)),
+            target_xyz_m=(nums[0], nums[1], nums[2]),
+            force_n=nums[3],
+            velocity_mps=nums[4],
         )
 
     @app.get("/v1/audit/tail")
     def get_audit_tail(limit: int = 30) -> dict[str, Any]:
+        # Read backward from the end: the cost follows ``limit``, not the size of the log.
         audit_path = workspace_root / config.audit_path
-        if not audit_path.exists():
-            return {"records": []}
-        lines = [ln for ln in audit_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        return {"records": [json.loads(ln) for ln in lines[-limit:]]}
+        return {"records": read_audit_tail_records(audit_path, limit=max(0, int(limit)))}
 
     @app.get("/v1/audit/gate-decisions")
     def get_gate_decisions() -> dict[str, Any]:
@@ -7676,6 +10228,43 @@ def create_app(
                     )
                 )
             return JSONResponse(status_code=code if code >= 400 else 200, content=body)
+        # An evidence dry run (robot-gate go-live) names the state it expects: the tier, and
+        # that no card is waiting. Both are checked again under the runtime lock right before
+        # anything is recorded, so a promotion cannot land in between, and a waiting card is
+        # never replaced (red-team M5, S19).
+        expect_tier = payload.get("expect_tier")
+        expect_no_card = payload.get("expect_no_card")
+        named = [k for k in ("draw_card", "expect_tier", "expect_no_card") if k in payload]
+        if named:
+            host = request.client.host if request.client else None
+            if getattr(request.state, "device", None) is not None or not _is_loopback_host(host):
+                return JSONResponse(
+                    status_code=422,
+                    content=deny_body(
+                        "BODY_INVALID",
+                        "draw_card, expect_tier and expect_no_card are taken only from the robot's own "
+                        "terminal (robot-gate go-live); leave them out",
+                        approved=False,
+                    ),
+                )
+        if expect_tier is not None and (not isinstance(expect_tier, str) or expect_tier not in TrustLevel.__members__):
+            return JSONResponse(
+                status_code=422, content=deny_body("BODY_INVALID", "expect_tier must name a tier, such as L0_OBSERVE", approved=False)
+            )
+        if expect_no_card is not None and not isinstance(expect_no_card, bool):
+            return JSONResponse(status_code=422, content=deny_body("BODY_INVALID", "expect_no_card must be true or false", approved=False))
+        # draw_card false: record the evidence run and draw no card at all, so nothing waits
+        # on the phone afterwards (an L0 card can never move the arm; a REJECT needs an
+        # approver's signature, which the robot's terminal does not have). Only at L0.
+        draw_card = payload.get("draw_card", True)
+        if not isinstance(draw_card, bool) or (draw_card is False and expect_tier != TrustLevel.L0_OBSERVE.name):
+            return JSONResponse(
+                status_code=422,
+                content=deny_body(
+                    "BODY_INVALID", "draw_card must be true or false, and false needs expect_tier L0_OBSERVE", approved=False
+                ),
+            )
+        guarded = expect_tier is not None or bool(expect_no_card)
         try:
             plan = IntentPlan.from_dict(payload)
         except Exception as exc:
@@ -7683,6 +10272,49 @@ def create_app(
         res = dry_run_plan(workspace_root, config, plan)
         runtime.hitl.record_outcome(proposer, denied=not res.approved)
         out: dict[str, Any] = {**res.to_dict(), "decision": "ALLOW" if res.approved else "DENY", "plan_kind": PLAN_KIND_INTENT}
+        if res.approved and guarded:
+            with runtime._lock:
+                problem = runtime.dry_run_state_problem(expect_tier=expect_tier, expect_no_card=bool(expect_no_card))
+                if problem is not None:
+                    return JSONResponse(
+                        status_code=409,
+                        content=deny_body(
+                            CODE_DRY_RUN_STATE_CHANGED,
+                            f"{problem}; nothing was recorded and no card was drawn",
+                            approved=False,
+                        ),
+                    )
+                if not draw_card:
+                    approved_dry_runs[res.plan_hash] = res
+                    runtime.record_gate_run("dry_run", {"plan_kind": PLAN_KIND_INTENT, "plan_hash": res.plan_hash})
+                    out.update({"pending_auth": None, "card_drawn": False})
+                    return JSONResponse(status_code=200, content=out)
+                try:
+                    item = runtime.hitl.propose_plan(
+                        plan_kind=PLAN_KIND_INTENT,
+                        plan=plan.canonical_payload(),
+                        plan_bytes=plan.canonical_bytes(),
+                        proposer_id=proposer,
+                        model_id=str(payload.get("model_id") or "unknown"),
+                        confidence=_confidence(payload.get("confidence")),
+                        display={
+                            "verdict": "ALLOW",
+                            "min_cbf_margin_m": res.min_cbf_margin_m,
+                            "trust_tier": runtime.hitl.trust_tier_name(),
+                        },
+                        only_if_none_waiting=bool(expect_no_card),
+                    )
+                except HitlDenied as exc:
+                    status = 409 if exc.code == CODE_DRY_RUN_STATE_CHANGED else 412
+                    return JSONResponse(
+                        status_code=status,
+                        content=deny_body(exc.code, exc.reason, approved=False),
+                    )
+                approved_dry_runs[res.plan_hash] = res
+                runtime.record_gate_run("dry_run", {"plan_kind": PLAN_KIND_INTENT, "plan_hash": res.plan_hash})
+            out.update(item.public_view())
+            out["card_drawn"] = True
+            return JSONResponse(status_code=200, content=out)
         if res.approved:
             approved_dry_runs[res.plan_hash] = res
             runtime.record_gate_run("dry_run", {"plan_kind": PLAN_KIND_INTENT, "plan_hash": res.plan_hash})
@@ -7787,7 +10419,7 @@ def create_app(
         CELL_MEMORY_SAFETY_NOTICE,
         activate_adapter as _cm_activate_adapter,
         evaluate_micro_head as _cm_evaluate_micro_head,
-        export_training_jsonl as _cm_export_training_jsonl,
+        export_training_jsonl_in_cell as _cm_export_training_jsonl_in_cell,
         get_active_memory_summary as _cm_summary,
         init_cell_memory as _cm_init,
         list_memory_packs as _cm_list_packs,
@@ -7992,11 +10624,24 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.post("/api/memory/export")
-    def post_api_memory_export(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+    def post_api_memory_export(
+        request: Request, payload: dict[str, Any] = Body(default_factory=dict)
+    ) -> dict[str, Any]:
+        """Console only. The export is written under .robot-gate/memory/exports/ with a
+        generated name; a caller never chooses where (the CLI's --out is for the person)."""
+        _require_loopback_caller(request, action_label="export cell memory")
+        if payload.get("out_path") is not None:
+            return JSONResponse(
+                status_code=422,
+                content=deny_body(
+                    "EXPORT_PATH_NOT_ACCEPTED",
+                    "the gate writes the export under .robot-gate/memory/exports/ with its own "
+                    "name; leave out out_path (robot-gate memory export-dataset --out writes elsewhere)",
+                ),
+            )
         try:
-            return _cm_export_training_jsonl(
+            return _cm_export_training_jsonl_in_cell(
                 workspace_root,
-                out_path=payload.get("out_path"),
                 include_audit_log=bool(payload.get("include_audit_log", True)),
                 include_bench_record=bool(payload.get("include_bench_record", True)),
             )

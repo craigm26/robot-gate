@@ -38,6 +38,17 @@ class Phone:
             purpose="hitl_approver",
         )
 
+    def enrollment(self, label: str = "HearAura iPhone") -> dict[str, Any]:
+        """This key's ``rcan-hitl-approver-enrollment/0.1`` payload."""
+        return _phone_enrollment(self, label)
+
+    def fingerprint(self) -> str:
+        return _phone_fingerprint(self)
+
+    def pair_with_link(self, client: Any, link: str, **kw: Any) -> dict[str, Any]:
+        """Pair through a 0.2 pairing link as HearAura 1.8.1 does (see :func:`_phone_pair_with_link`)."""
+        return _phone_pair_with_link(self, client, link, **kw)
+
     def pin_cell(self, cell_key: dict[str, Any]) -> None:
         self.cell_ml_dsa_public = base64.b64decode(cell_key["ml_dsa_pub"])
         self.cell_ed25519_public = base64.b64decode(cell_key["ed25519_pub"])
@@ -197,3 +208,134 @@ def record_gate_run(client: Any, kind: str = "dry_run") -> dict[str, Any]:
         return snap
     assert res is not None, f"a {kind} receipt does not count at this tier"
     return res
+
+
+# --- Pairing 0.2: a phone that pairs through a pairing link (HearAura 1.8.1) ------------------
+#
+# Written from SPEC-PAIRING 3.1 to 3.3 with hashlib and hmac only, not from robot_gate.pairing,
+# so a test that pairs this phone with the gate checks the gate against an independent reading
+# of the contract.
+
+PAIR_LINK_PREFIX = "hearaura://robot/pair/"
+
+
+def _b32(raw: bytes) -> str:
+    return base64.b32encode(raw).decode("ascii").rstrip("=")
+
+
+def _b32_16(text: str) -> bytes:
+    """26 characters of base32 that decode to 16 bytes with zero pad bits."""
+    assert len(text) == 26 and re.fullmatch(r"[A-Z2-7]{26}", text), text
+    raw = base64.b32decode(text + "======")
+    assert len(raw) == 16 and _b32(raw) == text, "pad bits must be zero"
+    return raw
+
+
+def parse_pairing_link(link: str) -> dict[str, Any]:
+    """Parse a 0.2 pairing link as the kit does (3.1 parsing steps 1 to 6)."""
+    import hashlib
+    import hmac
+
+    text = link.strip()
+    assert len(text) <= 160 and re.fullmatch(r"[A-Za-z0-9.:/-]+", text), text
+    assert text[:22].lower() == PAIR_LINK_PREFIX, text
+    parts = text[22:].upper().split("/")
+    assert len(parts) == 5 and all(parts), parts
+    assert parts[0] == "2", "This code needs a newer HearAura."
+    host, _, port = parts[1].rpartition(":")
+    assert host and port.isdigit() and not port.startswith("0") and 1 <= int(port) <= 65535
+    secret = _b32_16(parts[2])
+    code = _b32(hmac.new(secret, b"robot-gate.pair-code/1", hashlib.sha256).digest())[:16]
+    return {
+        "host": host.lower(),
+        "port": int(port),
+        "secret": secret,
+        "one_time_code": code,
+        "match_key": hmac.new(secret, b"robot-gate.match-key/1", hashlib.sha256).digest(),
+        "tls_prefix": _b32_16(parts[3]),
+        "cell_pin": _b32_16(parts[4]),
+    }
+
+
+def phone_match_code(match_key: bytes, pairing_id: str, match_nonce: str, fingerprint: str) -> str:
+    import hashlib
+    import hmac
+
+    msg = f"robot-gate.match/1\n{pairing_id}\n{match_nonce}\n{fingerprint}".encode("utf-8")
+    d = hmac.new(match_key, msg, hashlib.sha256).digest()
+    return "%06d" % (int.from_bytes(d[:8], "big") % 1_000_000)
+
+
+def phone_cell_pin(cell: dict[str, Any]) -> bytes:
+    import hashlib
+
+    ed = base64.b64decode(cell["cell_ed25519_pub"])
+    ml = bytes.fromhex(cell["cell_ml_dsa_pub_sha256"])
+    return hashlib.sha256(b"robot-gate.cell-pin/1\n" + cell["ruri"].encode("utf-8") + b"\n" + ed + ml).digest()[:16]
+
+
+def _phone_enrollment(phone: "Phone", label: str) -> dict[str, Any]:
+    import hashlib
+
+    entry = phone.entry()
+    ed = base64.b64decode(entry["ed25519_pub"])
+    return {
+        "schema": "rcan-hitl-approver-enrollment/0.1",
+        "principal_id": phone.principal_id,
+        "ed25519_pub": entry["ed25519_pub"],
+        "pq_pub_sha256": entry["pq_pub_sha256"],
+        "fingerprint": hashlib.sha256(ed + bytes.fromhex(entry["pq_pub_sha256"])).hexdigest(),
+        "purpose": "hitl_approver",
+        "key_storage": "keychain-biometric-current-set",
+        "device_label": label,
+    }
+
+
+def _phone_fingerprint(phone: "Phone") -> str:
+    return _phone_enrollment(phone, "x")["fingerprint"]
+
+
+def _phone_pair_with_link(
+    phone: "Phone",
+    client: Any,
+    link: str,
+    *,
+    device_label: str = "HearAura iPhone",
+    send_client: bool = True,
+    tls_seen_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Pair ``phone`` through ``link`` the way HearAura 1.8.1 does: derive the one-time code and
+    the match key from the link's secret, send pair/complete once, check the reply (cell pin,
+    certificate when given, own fingerprint), and compute the match code from its own key.
+
+    Returns ``{"status", "reply", "bearer", "device_id", "pairing_id", "match_code"}``; on a
+    refusal only ``status`` and ``reply``. The match code is never sent to the gate."""
+    parsed = parse_pairing_link(link)
+    body: dict[str, Any] = {
+        "one_time_code": parsed["one_time_code"],
+        "kind": "phone",
+        "device_label": device_label,
+        "enrollment": _phone_enrollment(phone, device_label),
+    }
+    if send_client:
+        body["client"] = {"app": "hearaura", "match_code": 1}
+    r = client.post("/v1/pair/complete", json=body)
+    out: dict[str, Any] = {"status": r.status_code, "reply": r.json()}
+    if r.status_code != 200:
+        return out
+    reply = r.json()
+    own_fp = _phone_fingerprint(phone)
+    out.update(bearer=reply["bearer"], device_id=reply["device_id"])
+    if not send_client:
+        return out
+    assert phone_cell_pin(reply["cell"]) == parsed["cell_pin"], "cell pin mismatch: save nothing"
+    if tls_seen_sha256 is not None:
+        assert bytes.fromhex(tls_seen_sha256)[:16] == parsed["tls_prefix"]
+        if reply.get("tls_sha256") is not None:
+            assert reply["tls_sha256"] == tls_seen_sha256
+    enr = reply["enrollment"]
+    assert enr["fingerprint"] == own_fp, "the robot holds another key: show no code"
+    out["pairing_id"] = reply["pairing_id"]
+    out["match_code"] = phone_match_code(parsed["match_key"], reply["pairing_id"], enr["match_nonce"], own_fp)
+    return out
+

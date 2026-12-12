@@ -4527,7 +4527,9 @@ async function refreshEnrollments() {
   list.innerHTML = rows.map(e =>
     '<div style="margin-bottom:8px"><b>' + escapeText(e.device_label || e.principal_id) + '</b> (' + escapeText(e.key_storage) + ')' +
     '<div style="font-family:monospace;font-size:14px;letter-spacing:1px">' + escapeText(e.fingerprint_display) + '</div>' +
-    '<button type="button" class="primary" data-pid="' + escapeText(e.pairing_id) + '" data-fp="' + escapeText(e.fingerprint) + '" onclick="enrollConfirm(this)">Fingerprints match: enroll</button></div>'
+    (e.match_code_supported
+      ? '<div class="muted" style="font-size:12px">Type the match code in the terminal: robot-gate phone pair</div></div>'
+      : '<button type="button" class="primary" data-pid="' + escapeText(e.pairing_id) + '" data-fp="' + escapeText(e.fingerprint) + '" onclick="enrollConfirm(this)">Fingerprints match: enroll</button></div>')
   ).join('');
 }
 

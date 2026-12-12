@@ -481,7 +481,8 @@ def test_cli_install_systemd_parameterized_no_hardcoded_user_paths(
     assert f"WorkingDirectory={ws.resolve()}" in unit_text
     assert "User=shopbot" in unit_text
     assert "--port 8799" in unit_text
-    assert "ExecStartPre=/usr/bin/env robot-gate check" in unit_text
+    # No pre-start check: it replaced a live receipt with a simulated one at every start.
+    assert "ExecStartPre" not in unit_text
     assert "ExecStart=/usr/bin/env robot-gate serve" in unit_text
     assert "Environment=GRAFT_SIGNING_KEY_PATH=/etc/robot-gate/keys/robot_gate.key.pem" in unit_text
     assert "/home/craigm26" not in unit_text

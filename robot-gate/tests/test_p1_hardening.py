@@ -122,7 +122,7 @@ def test_server_drops_null_cors_and_enforces_loopback_csrf_guard(
     monkeypatch.delenv("GRAFT_CLEAR_TOKEN", raising=False)
     cfg = _bootstrap_workspace(tmp_path, preset="so-arm101")
     app = create_app(tmp_path, cfg)
-    client = TestClient(app)
+    client = TestClient(app, client=("127.0.0.1", 50000))  # release and clear answer only on loopback
     ck = Cockpit(client, TEST_PHONE)
 
     # 1a. CORSMiddleware allows explicit loopback :8785 and :8788, rejects "null" & external origins
