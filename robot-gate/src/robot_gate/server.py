@@ -337,6 +337,58 @@ CODE_DRY_RUN_STATE_CHANGED = "DRY_RUN_STATE_CHANGED"
 #: whose files have not changed.
 READY_CACHE_MAX_AGE_S = 2.0
 READY_SCHEMA = "robot-gate.ready/0.1"
+
+#: The software HOLD as a file, so it survives a restart (see RobotGateRuntime.latch_hold_flags).
+HOLD_FILE_REL = ".robot-gate/hold.json"
+
+
+class HoldFileError(OSError):
+    """The HOLD file could not be written or removed. The message names no path."""
+
+
+def read_hold_file(root: Path) -> tuple[bool, str | None]:
+    """``(latched, reason)`` from ``<cell>/.robot-gate/hold.json``. No file: not latched (a cell
+    made before 0.9.0 has none). A file, link or folder there that cannot be read as a HOLD
+    record: latched. Only reads."""
+    path = Path(root) / HOLD_FILE_REL
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False, None
+    except OSError:
+        return True, "hold_file_unreadable"
+    try:
+        doc = json.loads(path.read_bytes().decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return True, "hold_file_unreadable"
+    if not isinstance(doc, dict):
+        return True, "hold_file_unreadable"
+    reason = doc.get("reason")
+    return True, clean_hold_reason(reason, "hold_restored") if isinstance(reason, str) else "hold_restored"
+
+
+def write_hold_file(root: Path, reason: str) -> None:
+    """Write the HOLD record atomically. Raises :class:`HoldFileError` (no path in it)."""
+    doc = {
+        "latched": True,
+        "reason": reason,
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "note": "Software HOLD (0 PL/SIL). Removed only by the console release.",
+    }
+    try:
+        atomic_write_text(Path(root) / HOLD_FILE_REL, json.dumps(doc, sort_keys=True) + "\n")
+    except OSError as exc:
+        raise HoldFileError(f"the HOLD record {HOLD_FILE_REL} could not be written ({type(exc).__name__})") from None
+
+
+def remove_hold_file(root: Path) -> None:
+    """Remove the HOLD record (no file is fine). Raises :class:`HoldFileError` (no path in it)."""
+    try:
+        os.unlink(Path(root) / HOLD_FILE_REL)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise HoldFileError(f"the HOLD record {HOLD_FILE_REL} could not be removed ({type(exc).__name__})") from None
 #: The checklist steps, in their fixed order, and where a person does each.
 READY_STEPS: tuple[tuple[str, str], ...] = (
     ("pair", "robot"),
@@ -1720,8 +1772,14 @@ class RobotGateRuntime:
             pass
         self._lock = threading.RLock()
         self._mode: str = "sim"  # "sim" | "armed" (see the `mode` property)
+        # A HOLD survives a restart: hold.json latched means latched now (any runtime, read only).
         self.estop_latched: bool = False
         self.estop_reason: str | None = None
+        restored, restored_reason = read_hold_file(self.root)
+        if restored:
+            self.estop_latched = True
+            self.estop_reason = restored_reason
+        self._hold_file_error: str | None = None
         resolved_wd_url = (
             watchdog_url if watchdog_url is not None else (os.environ.get("GRAFT_WATCHDOG_URL") or "")
         ).strip()
@@ -3415,7 +3473,25 @@ class RobotGateRuntime:
         pusher = self.watchdog_pusher
         if pusher is not None:
             pusher._wake_event.set()  # the pusher's loop sends the watchdog stop at once
+        if was_clear:
+            # The HOLD as a file, in this same step, after the flags: it survives a restart.
+            # A write that fails never undoes the latch; latch_estop reports it as a step.
+            self._persist_hold()
         return was_clear
+
+    def _persist_hold(self) -> None:
+        """Write hold.json for the current HOLD; remember the error instead of raising."""
+        try:
+            write_hold_file(self.root, self.estop_reason or "operator_software_hold")
+            self._hold_file_error = None
+        except Exception as exc:  # noqa: BLE001 - the latch already holds in memory
+            self._hold_file_error = str(exc) if isinstance(exc, HoldFileError) else type(exc).__name__
+
+    def _hold_file_step(self) -> None:
+        """The HOLD step that keeps hold.json (with this HOLD's reason). Raises on failure."""
+        self._persist_hold()
+        if self._hold_file_error is not None:
+            raise HoldFileError(self._hold_file_error)
 
     def _pusher_stop_sent_for_current_hold(self) -> bool:
         """True when a HOLD is latched and the pusher already sent the watchdog stop for it.
@@ -3481,6 +3557,7 @@ class RobotGateRuntime:
         with self._lock:
             # Again under the lock, so an arm or clear that held the lock cannot undo the latch.
             self.latch_hold_flags(reason)
+            step("hold_file", self._hold_file_step)
             if pusher is not None:
                 if _pusher_sent_before and _repeat_stop:
                     # Already latched and told: tell the watchdog again for this HOLD.
@@ -3569,6 +3646,19 @@ class RobotGateRuntime:
                 return False, msg
             if physical_estop_verified is not True:
                 msg = "PHYSICAL_ESTOP_UNVERIFIED: estop clear requires physical_estop_verified=true commissioning attestation"
+                append_audit_record(
+                    audit_path,
+                    event="estop.clear.denied",
+                    decision="DENY",
+                    details={"reason": msg, "tier": tier, "operator": op},
+                )
+                return False, msg
+            # The HOLD file goes first: when it cannot be removed the HOLD stays, here and at
+            # the next start.
+            try:
+                remove_hold_file(self.root)
+            except HoldFileError as exc:
+                msg = f"the HOLD stays latched: {exc}. Fix that and release again."
                 append_audit_record(
                     audit_path,
                     event="estop.clear.denied",
