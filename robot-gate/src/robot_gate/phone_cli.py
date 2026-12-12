@@ -1443,7 +1443,8 @@ def _clean(text: Any, n: int = 64) -> str:
 #: A device record made by a gate older than 0.9.0: no key was confirmed for it at the robot.
 OLD_RECORD = "0.8.0"
 OLD_PHONE_LINE = ("A phone marked 0.8.0 was paired by an older gate. It keeps its reads and its HOLD button. To "
-                  "approve from it, pair it again: robot-gate phone pair")
+                  "approve from it, pair it again: robot-gate phone pair. If it is not a phone in use, remove it: "
+                  "robot-gate phone remove and the id in its row above.")
 OLD_PHONE_NOTE = ("A phone here was paired by a gate older than 0.9.0. It keeps its reads and its HOLD button. To "
                   "approve from it, pair it again now.")
 
