@@ -5253,7 +5253,8 @@ class RobotGateRuntime:
         Only while a ``bob.sequence`` runs and its current or last executed step holds a piece
         (or did at this HOLD's latch): ONE bounded gripper-open write (``open_gripper_bounded``).
         Returns True or False for that write, or ``"not_needed"``, about this HOLD only: a later
-        HOLD with no sequence running reads ``"not_needed"``. Never raises."""
+        HOLD with no sequence running reads ``"not_needed"``. A second request for the same HOLD
+        while that write is in flight reads ``"in_progress"``. Never raises."""
         try:
             run = getattr(self, "_sequence_run", None)
             epoch = getattr(self, "_hold_epoch", 0)
@@ -5263,8 +5264,10 @@ class RobotGateRuntime:
             if not (run.running or this_hold):
                 return "not_needed"
             if run.release_tried:
-                if run.release_epoch == epoch and run.release_result is not None:
-                    return run.release_result
+                if run.release_epoch == epoch:
+                    # This HOLD's open was already tried, by another request: its result, or
+                    # "in_progress" while that one write is still in flight (never a second write).
+                    return run.release_result if run.release_result is not None else "in_progress"
                 return "not_needed"
             if not (this_hold or run.holds_piece()) or not run.claim_release():
                 return "not_needed"
