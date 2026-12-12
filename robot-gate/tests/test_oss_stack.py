@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 import yaml
+from packaging.requirements import Requirement
+from packaging.version import Version
 
 from robot_gate import cli
 from robot_gate.gate import GateConfig, run_gate_check, verify_cell_workspace
@@ -46,11 +48,24 @@ def test_pyproject_core_deps_and_opt_in_extras() -> None:
     for extra_name in ("server", "gateway", "robot-md", "rcan", "hal", "so-arm101", "sim", "stack"):
         assert extra_name in extras, f"Missing optional extra: {extra_name}"
 
-    assert any("robot-md-gateway>=0.5.0a11" in x for x in extras["gateway"])
-    assert any("robot-md>=2.2.0" in x for x in extras["robot-md"])
-    assert any("robot-md-gateway>=0.5.0a11" in x for x in extras["robot-md"])
-    assert any("rcan[pq]>=3.11.0" in x for x in extras["rcan"])
-    assert any("castor-hal>=0.1.0" in x for x in extras["hal"])
+    # Floors are read from pyproject.toml itself, so raising a floor there never breaks this test.
+    # The test only checks that each extra names its package with a floor at or above the oldest
+    # release robot-gate supports, and that both extras agree on the gateway floor.
+    def floor(extra: str, name: str) -> Version:
+        for spec in extras[extra]:
+            req = Requirement(spec)
+            if req.name.lower() == name:
+                lows = [Version(s.version) for s in req.specifier if s.operator == ">="]
+                assert lows, f"{name} in [{extra}] has no >= floor: {spec}"
+                return max(lows)
+        raise AssertionError(f"{name} missing from [{extra}]")
+
+    assert floor("gateway", "robot-md-gateway") >= Version("0.5.0a11")
+    assert floor("robot-md", "robot-md-gateway") == floor("gateway", "robot-md-gateway")
+    assert floor("robot-md", "robot-md") >= Version("2.2.0")
+    assert floor("rcan", "rcan") >= Version("3.11.0")
+    assert any(Requirement(x).name == "rcan" and "pq" in Requirement(x).extras for x in extras["rcan"])
+    assert floor("hal", "castor-hal") >= Version("0.1.0")
     assert "robot-gate[server,robot-md,rcan]" in extras["stack"]
 
 

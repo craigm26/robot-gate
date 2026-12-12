@@ -174,7 +174,10 @@ def add_approver_to_manifest_text(text: str, entry: dict[str, str]) -> str:
         from robot_md.approval import add_approver_to_manifest_text as _rm_add  # type: ignore[import-not-found]
     except Exception:
         _rm_add = None
-    if _rm_add is not None:
+    # robot-md's helper edits only frontmatter manifests ("---" first). robot-gate's own `init`
+    # writes a plain YAML manifest, which the local path below handles, so use robot-md's helper
+    # only for the form it accepts.
+    if _rm_add is not None and text.startswith("---"):
         return _rm_add(text, entry)
 
     import yaml
