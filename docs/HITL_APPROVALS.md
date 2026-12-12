@@ -340,7 +340,8 @@ the old ROBOT.md. It refuses while the robot is armed or in full auto, and when 
 is not signed or does not verify (signing an unchecked file is the person's own act:
 `robot-gate sign`). It signs only the text it verified, refuses when ROBOT.md changed while
 the person was typing, and replaces the file in one step under the manifest lock
-(`.robot-gate/manifest.lock`) that every writer of ROBOT.md holds.
+(`.robot-gate/manifest.lock`) that the gate's enrollment, `robot-gate sign` and `init` also
+hold.
 
 `robot-gate go-live` approves nothing and signs nothing on an approver's behalf. At L0
 only, with evidence missing, no card waiting and no HOLD latched, it sends one dry run of

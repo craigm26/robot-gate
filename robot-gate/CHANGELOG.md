@@ -73,9 +73,9 @@
 
 - **Requests are refused before a signature is spent on them.** `POST /v1/trust/request-promotion`
   answers 412 with `SOFTWARE_HOLD_LATCHED`, `LIVE_CHECK_INVALID`, `EVIDENCE_INCOMPLETE`,
-  `WATCHDOG_BLOCKED` or `APPROVALS_UNAVAILABLE` when the gate can already see the approval would
-  be refused; the approve-time checks are all still there, and their refusals now carry the same
-  codes.
+  `WATCHDOG_BLOCKED` or `APPROVALS_UNAVAILABLE`, or 409 with `CHECK_NOT_NOW` (arming while a check
+  runs), when the gate can already see the approval would be refused; the approve-time checks are
+  all still there, and their refusals now carry the same codes.
 
 - **One servo port, chosen by the gate.** In order: `serial_port` in gate.yaml, the environment
   variable, the single servo adapter under `/dev/serial/by-id`, the old fallback. No route opens a

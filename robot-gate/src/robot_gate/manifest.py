@@ -450,7 +450,8 @@ generate_ed25519_keypair = generate_signing_keypair
 
 
 #: The manifest lock: an exclusive ``flock`` on this file (relative to the cell folder) is held
-#: around every read, change, sign and replace of ROBOT.md, by the gate and by every command.
+#: around every read, change, sign and replace of ROBOT.md, by the gate and by the commands that
+#: change a cell's ROBOT.md (estop add, sign, init, connect, demo --ros2).
 MANIFEST_LOCK_REL = ".robot-gate/manifest.lock"
 #: How long a writer waits for the manifest lock before it gives up (seconds).
 MANIFEST_LOCK_WAIT_S = 10.0
