@@ -1902,6 +1902,7 @@ class TestDeployment(unittest.TestCase):
                 if m:
                     pin = m.group(1)
             self.assertIsNotNone(port, "".join(lines))
+            self.assertNotIn(port, (8785, 8795), "--port 0 must be a free port, never the real link's")
             raw = socket.create_connection(("127.0.0.1", port), timeout=5)
             with client_ctx().wrap_socket(raw) as s:
                 self.assertEqual(hashlib.sha256(s.getpeercert(binary_form=True)).hexdigest(), pin)
@@ -2410,3 +2411,42 @@ class TestDirectHoldDeadline(LinkCase):
                          f"answered max {worst_all:.3f} s, all {[round(t, 3) for _, t in self.timings]}, "
                          f"(free shared slots, free costly slot) before each: {busy_at} "
                          f"(phone: 2 s connect, 4 s in all; the mock gate's runtime lock is held 0.4 s per status)\n")
+
+
+class TestNoRealPorts(unittest.TestCase):
+    """RT3-20: no test can reach the real gate (8785) or phone link (8795). The real socket calls
+    are replaced by a recorder here, so even a broken guard sends nothing."""
+
+    def test_connect_and_bind_refused_before_any_packet(self):
+        import http.client
+
+        import port_guard
+
+        calls: list = []
+        with mock.patch.object(port_guard, "_real_connect", lambda _s, a: calls.append(a)), \
+                mock.patch.object(port_guard, "_real_connect_ex", lambda _s, a: calls.append(a) or 0), \
+                mock.patch.object(port_guard, "_real_bind", lambda _s, a: calls.append(a)):
+            for port in sorted(port_guard.REAL_PORTS):
+                for host in ("127.0.0.1", "localhost", "192.168.1.20"):
+                    with self.subTest(host=host, port=port), socket.socket() as s:
+                        with self.assertRaises(PermissionError):
+                            s.connect((host, port))
+                        with self.assertRaises(PermissionError):
+                            s.connect_ex((host, port))
+                        with self.assertRaises(PermissionError):
+                            s.bind((host, port))
+                with self.assertRaises(PermissionError):
+                    socket.create_connection(("127.0.0.1", port), timeout=1)
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+                with self.assertRaises(PermissionError):
+                    c.request("GET", "/v1/health")
+                c.close()
+            with socket.socket() as s:
+                s.connect(("127.0.0.1", 9))  # any other port reaches the (recorded) real call
+        self.assertEqual(calls, [("127.0.0.1", 9)])
+        self.assertEqual(port_guard.REAL_PORTS, {8785, 8795})
+
+
+def test_graft_cell_url_is_not_in_a_tests_environment():
+    """RT3-20: conftest removes it from every test, so nothing a test runs finds the real gate."""
+    assert "GRAFT_CELL_URL" not in os.environ

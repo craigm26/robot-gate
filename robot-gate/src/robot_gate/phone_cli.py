@@ -1057,6 +1057,11 @@ def cmd_serve(args: Any, out: TextIO | None = None) -> int:
         _url, port = resolve_gate_port(getattr(args, "gate_port", None))
         gate = probe_gate(port, uid=gate_uid)
         person, model = _surfaces(args)
+        # --port 0 means any free port (tests); it is never read as the default 8795.
+        listen_port = getattr(args, "port", None)
+        listen_port = pl.DEFAULT_PORT if listen_port is None else listen_port
+        if listen_port != 0:
+            pl.check_port(listen_port, what="--port")
     except pl.LinkSetupError as exc:
         out.write(f"robot-gate phone serve: {exc}\n")
         return 2
@@ -1090,7 +1095,7 @@ def cmd_serve(args: Any, out: TextIO | None = None) -> int:
     cfg = pl.Config(
         cell_dir=cell, state_dir=Path(sdir).expanduser().resolve() if sdir else None,
         bearers_file=Path(bfile).expanduser().resolve() if bfile else None,
-        bind=getattr(args, "bind", None) or pl.DEFAULT_BIND, port=int(getattr(args, "port", None) or pl.DEFAULT_PORT),
+        bind=getattr(args, "bind", None) or pl.DEFAULT_BIND, port=listen_port,
         upstream_port=gate.port, gate_uid=gate_uid, host_name=getattr(args, "host", None), ip=getattr(args, "ip", None),
         pose_names=tuple(getattr(args, "pose", None) or ()) or None, **kw,
     )

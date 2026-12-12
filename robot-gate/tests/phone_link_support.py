@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import port_guard  # noqa: F401 - refuses ports 8785 and 8795, also under plain unittest
 from robot_gate.device_auth import DEVICE_BEARERS_REL, DeviceBearerStore
 
 CLEAR = "test-clear-token-" + secrets.token_hex(8)
