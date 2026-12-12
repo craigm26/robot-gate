@@ -178,6 +178,15 @@ class GateConfig:
         normalized_raw["integrations"] = normalize_integrations(normalized_raw.get("integrations"))
         allowed = {f.name for f in cls.__dataclass_fields__.values()}
         filtered = {k: v for k, v in normalized_raw.items() if k in allowed}
+        if "serial_port" in filtered:
+            # A number, true, a list or a relative path is refused, never opened relative to
+            # the gate's working folder.
+            from .serial_port import check_config_port
+
+            try:
+                filtered["serial_port"] = check_config_port(filtered["serial_port"])
+            except ValueError as exc:
+                raise ValueError(f"{path}: {exc}") from None
         return cls(**filtered)
 
     def save(self, path: Path) -> None:

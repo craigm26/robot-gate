@@ -323,15 +323,15 @@ def test_serial_port_members_report_the_start_time_choice(tmp_path: Path) -> Non
 
     by_id = tmp_path / "by-id"
     by_id.mkdir()
-    for name in ("usb-a", "usb-b"):
-        (by_id / name).symlink_to(tmp_path / f"tty-{name}")
+    for i, name in enumerate(("usb-1a86_a-if00", "usb-1a86_b-if00")):
+        (by_id / name).symlink_to(tmp_path / f"ttyACM{i}")
     two = choose_servo_port(None, environ={}, by_id_dir=by_id)
     assert two.source_word == "fallback" and two.candidates == 2
     one = choose_servo_port("/dev/ttyACM0", environ={}, by_id_dir=by_id)
     assert one.source_word == "gate.yaml" and one.candidates == 2
-    (by_id / "usb-b").unlink()
+    (by_id / "usb-1a86_b-if00").unlink()
     only = choose_servo_port(None, environ={}, by_id_dir=by_id)
-    assert only.source_word == "by-id" and only.candidates == 1 and only.port == str(by_id / "usb-a")
+    assert only.source_word == "by-id" and only.candidates == 1 and only.port == str(by_id / "usb-1a86_a-if00")
     assert choose_servo_port(None, environ={"BOB_SERIAL_PORT": "/dev/x"}, by_id_dir=by_id).source_word == "env"
 
 
