@@ -417,8 +417,11 @@ def test_a_080_cell_works_with_every_command_and_makes_files_only_when_needed(
     out = io.StringIO()
     rc = pc.cmd_status(status_args, out=out)
     text = out.getvalue()
-    assert "Traceback" not in text and "Phones paired: 1" in text, text
+    # The 0.8.0 phone record is shown as such and not counted, as in go-live below.
+    assert "Traceback" not in text and "Phones paired: 0" in text, text
+    assert pc.OLD_PHONE_LINE in text and "  phone   0.8.0  " in text, text
     assert "Approvers pinned in ROBOT.md: 2" in text, text
+    assert text.rstrip().splitlines()[-1] == "Next: robot-gate phone pair", text
     assert _present(rig.root) == set()
 
     # go-live: the 0.8.0 phone record is not an approver's phone (its key was never confirmed
@@ -434,6 +437,7 @@ def test_a_080_cell_works_with_every_command_and_makes_files_only_when_needed(
     rc, term = run(rig, person)
     text = plain(term.text())
     assert rc == 0, text
+    assert pc.OLD_PHONE_NOTE in text and pc.ALREADY_PAIRED_QUESTION.strip() not in text, text
     assert "Enrolled. This phone can approve on" in text
     assert _present(rig.root) == {".robot-gate/manifest.lock"}
     assert "approver-after-upgrade" in _md(rig).read_text(encoding="utf-8") and _sig_ok(rig)

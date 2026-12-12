@@ -476,9 +476,11 @@ class DeviceBearerStore:
             if rec is None or rec.revoked:
                 return None
             rec.principal_id = principal_id
-            rec.provisional = False
             if approver_fingerprint is not None:
                 rec.approver_fingerprint = approver_fingerprint
+            # Last: a reader that holds this record never sees a full bearer whose key is not
+            # recorded yet. Until this line it reads as provisional.
+            rec.provisional = False
             self._save()
             return rec
 

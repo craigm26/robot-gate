@@ -22,6 +22,9 @@ from phone_link_support import CLEAR, MockGate
 from robot_gate import phone_cli
 from robot_gate import phone_link as pl
 
+#: A made-up fingerprint of a confirmed approver key (what a record made by 0.9.0 carries).
+KEY_FP = "ab12" * 16
+
 UNIT = phone_cli.UNIT_NAME
 
 
@@ -520,7 +523,7 @@ def _running_link(env):
 def test_status_when_on(env) -> None:
     rec, _tok = env.gate.store.issue(label="Test iPhone", kind="phone")
     env.gate.devices[rec.device_id] = {"revoked": False, "kind": "phone", "label": "Test iPhone",
-                                       "issued_at_utc": "2026-12-11T00:00:00Z"}
+                                       "issued_at_utc": "2026-12-11T00:00:00Z", "approver_fingerprint": KEY_FP}
     env.gate.approvers = 1
     env.fake.active = "active"
     link = _running_link(env)
@@ -569,10 +572,71 @@ def test_status_with_a_stale_listen_file_is_off(env) -> None:
     assert rc == 1 and out.startswith("Phone link: off")
 
 
+def test_a_phone_paired_by_an_older_gate_is_not_counted_as_paired(env) -> None:
+    """A record made by 0.8.0 carries no confirmed key, and the gate's checklist does not count it
+    as paired. status and list say the same thing as go-live: pair it again."""
+    old, _tok = env.gate.store.issue(label="Old iPhone", kind="phone")
+    env.gate.devices[old.device_id] = {"revoked": False, "kind": "phone", "label": "Old iPhone",
+                                       "issued_at_utc": "2026-12-01T00:00:00Z", "principal_id": "approver-1"}
+    env.gate.approvers = 1
+    env.fake.active = "active"
+    link = _running_link(env)
+    try:
+        rc, out = run(phone_cli.cmd_status, args(env))
+        rc_json, out_json = run(phone_cli.cmd_status, args(env, json=True))
+        rc_list, out_list = run(phone_cli.cmd_list, args(env))
+    finally:
+        link.stop()
+    assert rc == 0, out
+    assert out.splitlines()[-5:] == [
+        "Phones paired: 0",
+        f'  {old.device_id}  phone   0.8.0    2026-12-01T00:00:00Z  "Old iPhone"',
+        f"  {phone_cli.OLD_PHONE_LINE}",
+        "Approvers pinned in ROBOT.md: 1",
+        "Next: robot-gate phone pair",
+    ]
+    doc = json.loads(out_json)
+    assert rc_json == 0 and doc["phones_paired"] == 0 and doc["next"] == "robot-gate phone pair"
+    assert set(doc["devices"][0]) == {"device_id", "label", "kind", "issued_at_utc", "revoked"}
+    assert rc_list == 0 and out_list.splitlines()[-3:] == [
+        f"  {phone_cli.OLD_PHONE_LINE}", "Approvers pinned in ROBOT.md: 1", "Next: robot-gate phone pair"]
+
+
+def test_a_phone_whose_code_was_not_typed_yet_is_shown_as_waiting(env) -> None:
+    new, _tok = env.gate.store.issue(label="New iPhone", kind="phone", provisional=True)
+    env.gate.devices[new.device_id] = {"revoked": False, "kind": "phone", "label": "New iPhone", "provisional": True,
+                                       "issued_at_utc": "2026-12-12T00:00:00Z", "pairing_id": "pair-1"}
+    rc, out = run(phone_cli.cmd_list, args(env))
+    assert rc == 0
+    assert out.splitlines() == [
+        "Paired devices (1):",
+        f'  {new.device_id}  phone   waiting  2026-12-12T00:00:00Z  "New iPhone"',
+        "Approvers pinned in ROBOT.md: 0",
+        "Next: robot-gate phone pair",
+    ]
+
+
+@pytest.mark.parametrize("doc,state", [
+    ({"revoked": True, "approver_fingerprint": "ab" * 32}, "removed"),
+    ({"revoked": True, "provisional": True}, "removed"),
+    ({"provisional": True}, "waiting"),
+    ({"provisional": True, "approver_fingerprint": "ab" * 32}, "waiting"),
+    ({"approver_fingerprint": "ab" * 32}, "paired"),
+    ({"approver_fingerprint": "ab" * 32, "provisional": "yes"}, "paired"),
+    ({}, "0.8.0"),
+    ({"principal_id": "approver-1"}, "0.8.0"),
+    ({"approver_fingerprint": ""}, "0.8.0"),
+    ({"approver_fingerprint": 7}, "0.8.0"),
+])
+def test_device_state_follows_the_gates_rule(doc, state) -> None:
+    assert phone_cli.device_state(doc) == state
+
+
 def test_list_public_facts_only(env) -> None:
     rec, tok = env.gate.store.issue(label="Test iPhone", kind="phone")
     env.gate.devices[rec.device_id] = {"revoked": False, "kind": "phone", "label": "Test iPhone",
-                                       "issued_at_utc": "2026-12-11T00:00:00Z", "token_sha256": "f" * 64}
+                                       "issued_at_utc": "2026-12-11T00:00:00Z", "token_sha256": "f" * 64,
+                                       "approver_fingerprint": KEY_FP}
     env.gate.devices["dev-old"] = {"revoked": True, "kind": "phone", "label": "Old\u202ephone\n",
                                    "issued_at_utc": "2026-11-01T00:00:00Z"}
     rc, out = run(phone_cli.cmd_list, args(env))
@@ -588,6 +652,7 @@ def test_list_public_facts_only(env) -> None:
     rc, out = run(phone_cli.cmd_list, args(env, json=True))
     doc = json.loads(out)
     assert set(doc["devices"][0]) == {"device_id", "label", "kind", "issued_at_utc", "revoked"}
+    assert KEY_FP not in out
 
 
 def test_list_without_a_gate(env) -> None:

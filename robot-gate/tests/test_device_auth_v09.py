@@ -161,3 +161,22 @@ def test_loose_phone_link_key_and_folder_are_reported(tmp_path: Path) -> None:
     os.chmod(pdir, 0o700)
     os.chmod(key, 0o600)
     assert not [lp for lp in loose_secret_paths(tmp_path, None) if "phone" in str(lp.path)]
+
+
+def test_confirm_records_the_key_before_the_bearer_is_full(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A reader that holds the record while confirm() runs never sees a full bearer with no recorded
+    key: the provisional flag is the last thing to change."""
+    store = DeviceBearerStore(tmp_path / "device_bearers.json")
+    rec, _tok = store.issue(label="Test iPhone", kind="phone", pairing_id="pair-1", provisional=True)
+    seen: list[tuple[str | None, str | None]] = []
+    real = device_auth.DeviceRecord.__setattr__
+
+    def spy(self: device_auth.DeviceRecord, name: str, value: object) -> None:
+        if name == "provisional" and value is False:
+            seen.append((self.principal_id, self.approver_fingerprint))
+        real(self, name, value)
+
+    monkeypatch.setattr(device_auth.DeviceRecord, "__setattr__", spy)
+    out = store.confirm(rec.device_id, "approver-1", approver_fingerprint="ab12" * 16)
+    assert seen == [("approver-1", "ab12" * 16)]
+    assert out is not None and out.provisional is False and out.approver_fingerprint == "ab12" * 16

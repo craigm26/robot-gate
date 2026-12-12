@@ -1440,12 +1440,34 @@ def _clean(text: Any, n: int = 64) -> str:
     return re.sub(r"[^\x20-\x7e]", "", str(text or ""))[:n]
 
 
+#: A device record made by a gate older than 0.9.0: no key was confirmed for it at the robot.
+OLD_RECORD = "0.8.0"
+OLD_PHONE_LINE = ("A phone marked 0.8.0 was paired by an older gate. It keeps its reads and its HOLD button. To "
+                  "approve from it, pair it again: robot-gate phone pair")
+OLD_PHONE_NOTE = ("A phone here was paired by a gate older than 0.9.0. It keeps its reads and its HOLD button. To "
+                  "approve from it, pair it again now.")
+
+
+def device_state(d: dict[str, Any]) -> str:
+    """How the gate treats one device record of ``GET /v1/pair/devices``: ``removed``, ``waiting``
+    (its match code was not typed yet), ``paired`` (a person confirmed its key at the robot), or
+    ``0.8.0`` (made by an older gate, which recorded no key: the gate's checklist does not count
+    it as paired). The same rule as step ``pair`` of ``GET /v1/ready`` for a caller with no bearer."""
+    if d.get("revoked"):
+        return "removed"
+    if d.get("provisional") is True:
+        return "waiting"
+    fp = d.get("approver_fingerprint")
+    return "paired" if isinstance(fp, str) and fp else OLD_RECORD
+
+
 def gate_facts(gate_url: str) -> dict[str, Any]:
     """Public facts from the running gate: health, paired devices, approver count (GET only)."""
     health, herr = fetch_json(f"{gate_url}/v1/health")
     devices_doc, derr = fetch_json(f"{gate_url}/v1/pair/devices") if health else (None, herr)
     pending, perr = fetch_json(f"{gate_url}/v1/pending") if health else (None, herr)
     devices = []
+    states: list[str] = []  # one per device, in the same order
     for d in (devices_doc or {}).get("devices") or []:
         if isinstance(d, dict):
             devices.append({
@@ -1455,6 +1477,8 @@ def gate_facts(gate_url: str) -> dict[str, Any]:
                 "issued_at_utc": _clean(d.get("issued_at_utc"), 32),
                 "revoked": bool(d.get("revoked")),
             })
+            states.append(device_state(d))
+    phones = [s for d, s in zip(devices, states) if d["kind"] == "phone"]
     approvers = (pending or {}).get("approvers")
     return {
         "gate_url": gate_url,
@@ -1464,7 +1488,9 @@ def gate_facts(gate_url: str) -> dict[str, Any]:
         "workspace": (health or {}).get("workspace"),
         "devices": devices,
         "devices_error": derr if health else None,
-        "phones_paired": sum(1 for d in devices if d["kind"] == "phone" and not d["revoked"]),
+        "device_states": states,
+        "phones_paired": phones.count("paired"),
+        "phones_old": phones.count(OLD_RECORD),
         "approvers": approvers if isinstance(approvers, int) else None,
         "approvers_problem": _clean((pending or {}).get("approvers_problem"), 200) or None,
         "pending_error": perr if health else None,
@@ -1939,11 +1965,13 @@ def link_state(cell: Path, state_dir: Path | None = None, *, gate_port: int | No
     }
 
 
-def _device_lines(devices: list[dict[str, Any]]) -> list[str]:
+def _device_lines(facts: dict[str, Any]) -> list[str]:
+    """One row per device with how the gate treats it, then one line when a phone must pair again."""
     lines = []
-    for d in devices:
-        state = "removed" if d["revoked"] else "paired"
+    for d, state in zip(facts["devices"], facts["device_states"]):
         lines.append(f"  {d['device_id']}  {d['kind'] or '?':<7} {state:<8} {d['issued_at_utc'] or '-'}  \"{d['label']}\"")
+    if facts["phones_old"]:
+        lines.append(f"  {OLD_PHONE_LINE}")
     return lines
 
 
@@ -2005,7 +2033,7 @@ def cmd_status(args: Any, out: TextIO | None = None) -> int:
     else:
         lines.append(f"Gate: no answer at {gate.url} ({facts['gate_error']})")
     lines.append(f"Phones paired: {facts['phones_paired']}")
-    lines += _device_lines(facts["devices"])
+    lines += _device_lines(facts)
     lines.append(_approver_line(facts))
     lines.append(f"Next: {nxt}")
     _emit(payload, lines, as_json, out)
@@ -2016,8 +2044,8 @@ def _untrusted_facts(gate: GateProbe) -> dict[str, Any]:
     """No facts: what answers on the gate port is not known to be this user's gate."""
     why = listener_problem(gate.listener, gate.port) if gate.health is not None else gate.error
     return {"gate_url": gate.url, "gate_ok": False, "gate_error": why, "gate_version": None, "workspace": None,
-            "devices": [], "devices_error": None, "phones_paired": 0, "approvers": None,
-            "approvers_problem": None, "pending_error": None}
+            "devices": [], "device_states": [], "devices_error": None, "phones_paired": 0, "phones_old": 0,
+            "approvers": None, "approvers_problem": None, "pending_error": None}
 
 
 def cmd_list(args: Any, out: TextIO | None = None) -> int:
@@ -2038,7 +2066,7 @@ def cmd_list(args: Any, out: TextIO | None = None) -> int:
                "next": "robot-gate phone pair" if need_pair else None}
     devices = facts["devices"]
     lines = [f"Paired devices ({len(devices)}):" if devices else "Paired devices: none"]
-    lines += _device_lines(devices)
+    lines += _device_lines(facts)
     lines.append(_approver_line(facts))
     if need_pair:
         lines.append("Next: robot-gate phone pair")
@@ -2614,16 +2642,19 @@ class _PairRun:
         if getattr(args, "text", False):
             self.mark(NOTE, TEXT_SCROLLBACK_LINE)
 
-        # A phone already paired: ask before anything changes.
+        # A phone already paired: ask before anything changes. A record made by an older gate is
+        # not one (go-live asks for a pairing then), so it gets a note and no question.
         devices = (self.get_json("/v1/pair/devices") or {}).get("devices") or []
-        if any(_device_doc(d) and d.get("kind") == "phone" and not d.get("revoked") and not d.get("provisional")
-               for d in devices):
+        phones = [device_state(d) for d in devices if _device_doc(d) and d.get("kind") == "phone"]
+        if "paired" in phones:
             answer = t.ask(ALREADY_PAIRED_QUESTION).strip().lower()
             if answer not in ("y", "yes"):
                 t.line("Nothing was changed.")
                 t.line("Next: robot-gate go-live")
                 self.said_end = True
                 return 0
+        elif OLD_RECORD in phones:
+            self.mark(NOTE, OLD_PHONE_NOTE)
 
         # Step 3: the clear token.
         self.get_token()

@@ -455,8 +455,24 @@ def test_an_already_pinned_key_still_types_the_code(rig: RealGateRig, monkeypatc
     assert dev["provisional"] is False
 
 
-def test_a_phone_already_paired_is_asked_about(rig: RealGateRig) -> None:
+def test_a_phone_paired_by_an_older_gate_is_not_asked_about(rig: RealGateRig) -> None:
+    """A record made by 0.8.0 (no pairing id, no confirmed key) is not a paired phone for the gate's
+    checklist, so go-live sends the person here. The command must not send them back with its
+    default answer: it says what the record is and goes on to the QR."""
     rig.runtime.device_bearers.issue(label="Old iPhone", kind="phone", principal_id="approver-phone-1")
+    person = Person(rig, Phone("approver-after-upgrade"))
+    rc, term = run(rig, person)
+    text = plain(term.text())
+    assert rc == 0, text
+    assert phone_cli.ALREADY_PAIRED_QUESTION.strip() not in text
+    assert f"[--] {phone_cli.OLD_PHONE_NOTE}" in text
+    assert "Enrolled. This phone can approve on" in text
+    assert "Next: robot-gate go-live" not in text.split("Enrolled.")[0]
+
+
+def test_a_phone_already_paired_is_asked_about(rig: RealGateRig) -> None:
+    old, _tok = rig.runtime.device_bearers.issue(label="Old iPhone", kind="phone", pairing_id="pair-earlier")
+    rig.runtime.device_bearers.confirm(old.device_id, "approver-phone-1", approver_fingerprint="ab12" * 16)
     rc, term = run(rig, lambda t, ctx: "n" if ctx == "question" else None)
     text = plain(term.text())
     assert rc == 0

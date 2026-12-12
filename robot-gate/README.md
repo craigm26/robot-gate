@@ -130,6 +130,7 @@ What it guarantees:
 - Its certificate is kept in `<cell>/.robot-gate/phone/` and reused. `phone on --new-certificate` replaces it, and then every phone must pair again.
 - `phone off` refuses while the gate the link forwards to (its `listen.json`) says the robot is armed or in full auto: "The robot is armed. Disarm it or press HOLD first." It also refuses when that gate does not say. With no gate answering there it turns the link off.
 - `phone status` says "on" only when a stop from a phone reaches the gate: the link must forward to the gate asked about, and a gate must answer there.
+- `phone status` and `phone list` show how the gate treats each device: `paired`, `waiting` (its match code was not typed yet), `removed`, or `0.8.0` (paired by a gate older than 0.9.0). A `0.8.0` phone keeps its reads and its HOLD button and is not counted as paired; `phone pair` goes on to the QR for it without asking.
 - `phone on` refuses while a secret folder or file of the cell is open to group or others. At a terminal it offers to close it; otherwise it prints the exact `chmod` line.
 
 A gate run as its own user (the hardened setup in [docs/GATE_HOST_HARDENING.md](../docs/GATE_HOST_HARDENING.md)) cannot use `phone pair`, `phone on`, `go-live` or `estop add` in this release: they refuse a gate held by another user, and no phone pairs through the link in that setup. The separate user is what stops a hostile agent running as your own user; today you choose between that and the phone flow.

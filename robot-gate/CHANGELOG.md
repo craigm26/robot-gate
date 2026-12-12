@@ -138,7 +138,9 @@
 
 - The phone side of this release is HearAura 1.8.1. A phone paired with 0.8.0 keeps its bearer
   for reads and for HOLD. The gate treats it as an approver's phone again once it pairs with
-  `robot-gate phone pair` (same key: six digits, ROBOT.md is not changed).
+  `robot-gate phone pair` (same key: six digits, ROBOT.md is not changed). `phone status` and
+  `phone list` show such a phone as `0.8.0` and do not count it as paired, and `phone pair`
+  goes on to the QR for it without asking.
 - A cell made by 0.8.0 needs no change by hand. A cell left in full auto by 0.8.0 has its
   lease ended and its tier set to L0 at the first start, as 0.8.0 did. Otherwise nothing is
   revoked or rewritten: it starts unlatched, and ROBOT.md and the trust file are left as they
