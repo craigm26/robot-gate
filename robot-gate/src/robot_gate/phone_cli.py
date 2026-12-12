@@ -189,7 +189,13 @@ def user_manager_running() -> bool:
 
 
 def unit_active(unit: str = UNIT_NAME) -> bool:
-    return _svc("systemctl", "--user", "is-active", unit).stdout.strip() == "active"
+    return unit_state(unit) == "active"
+
+
+def unit_state(unit: str = UNIT_NAME) -> str:
+    """What ``systemctl --user is-active`` says about ``unit`` ("active", "inactive",
+    "activating", "failed" and so on), or "" when it says nothing."""
+    return (_svc("systemctl", "--user", "is-active", unit).stdout or "").strip()
 
 
 def linger_enabled(user: str) -> bool | None:

@@ -456,12 +456,16 @@ def _close_state_dir(root: Path) -> None:
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
-    from .golive import ManifestBusy
+    from .golive import ManifestBusy, ManifestLockLink
 
     try:
         return _cmd_init_locked(args)
     except ManifestBusy:
         print("error: another program is changing ROBOT.md now (it holds the manifest lock). Run init again.",
+              file=sys.stderr)
+        return 2
+    except ManifestLockLink:
+        print("error: .robot-gate/manifest.lock is a symbolic link. Replace it with a plain file, then run init again.",
               file=sys.stderr)
         return 2
 
@@ -1461,6 +1465,13 @@ def _install_user_unit(args: argparse.Namespace, root: Path, *, wait_s: float = 
                     f"{pc.user_unit_dir() / pc.GATE_UNIT_NAME}. Leave out one of them.", 2)
     if not (root / "gate.yaml").is_file():
         return fail(f"{root} is not a robot-gate cell (no gate.yaml)", 2, f"robot-gate init --dir {root}")
+    if str(args.host).strip() != "127.0.0.1" and _is_loopback_host(str(args.host)):
+        # localhost can listen on ::1 only, and go-live and the phone link reach the gate on
+        # 127.0.0.1 (FIXLIST-gate-3 B3).
+        return fail(f"--host {args.host}: the user unit listens on 127.0.0.1 only, the address go-live and the phone "
+                    "link use to reach the gate. Leave out --host.", 2,
+                    f"robot-gate install-systemd --user-unit --dir {shlex.quote(str(root))}"
+                    + (" --now" if args.now else ""))
     if not _is_loopback_host(str(args.host)):
         return fail(f"--host {args.host} would let other computers reach the gate. The user unit listens on this "
                     "computer only (127.0.0.1), and phones reach it through the phone link. A gate other computers "
@@ -1483,13 +1494,18 @@ def _install_user_unit(args: argparse.Namespace, root: Path, *, wait_s: float = 
         old_text = unit_path.read_text(encoding="utf-8") if unit_path.is_file() else None
     except OSError:
         old_text = None
-    if old_text is not None and old_text != text and pc.unit_active(pc.GATE_UNIT_NAME):
-        old_argv = pc.unit_exec_argv(old_text) or []
+    # Asked for every state but inactive (FIXLIST-gate-3 B3): a unit that is starting, restarting,
+    # reloading, stopping or failed would also run the new unit at its next start.
+    state = pc.unit_state(pc.GATE_UNIT_NAME) if old_text is not None and old_text != text else "inactive"
+    if state != "inactive":
+        old_argv = pc.unit_exec_argv(old_text or "") or []
 
         def opt(name: str) -> str | None:
             return old_argv[old_argv.index(name) + 1] if name in old_argv[:-1] else None
 
-        what = (f"{pc.GATE_UNIT_NAME} is running and serves {opt('--dir') or 'a cell'} on "
+        how = ("is running" if state == "active" else
+               f"is not stopped (systemctl says {pc._clean(state, 40) or 'nothing'})")
+        what = (f"{pc.GATE_UNIT_NAME} {how} and serves {opt('--dir') or 'a cell'} on "
                 f"{opt('--host') or '127.0.0.1'}:{opt('--port') or '?'}")
         answer = None if as_json else globals()["_install_ask"](
             f"{what}. Replace its unit with this one? It takes effect when the gate next starts. [y/N] ")
@@ -1522,6 +1538,15 @@ def _install_user_unit(args: argparse.Namespace, root: Path, *, wait_s: float = 
                 health, _err = pc.fetch_json(f"http://127.0.0.1:{int(args.port)}/v1/health")
                 ws = (health or {}).get("workspace")
                 same = isinstance(ws, str) and pc._same_dir(ws, root) and pc.gate_listener_state_ok(int(args.port))
+                if not same and isinstance(health, dict) and ("workspace" in health or "version" in health):
+                    # A gate (of another cell, of another user, or older than 0.9.0 with no serve
+                    # lock): never a second gate beside it on another port.
+                    return fail(
+                        f"port {int(args.port)} is taken by {pc.describe_holder(holders[0])}, which answers as a "
+                        "robot-gate gate, so the gate's unit was written but not started. A second gate is not "
+                        "started beside it. Stop that gate first.",
+                        1,
+                    )
                 if not same:
                     return fail(
                         f"port {int(args.port)} is taken by {pc.describe_holder(holders[0])}, so the gate's unit was "

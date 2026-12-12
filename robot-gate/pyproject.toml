@@ -104,9 +104,11 @@ stack = [
     "robot-gate[server,robot-md,rcan]",
 ]
 # What a real cell needs in one name: the server, approvals (rcan) and the SO-ARM101 arm driver.
-# `uv tool install "robot-gate[robot]"` is the README's install line.
+# `uv tool install "robot-gate[robot]"` is the README's install line. ruamel.yaml lets enrollment
+# and `estop add` keep the comments and layout of ROBOT.md.
 robot = [
     "robot-gate[server,rcan,so-arm101]",
+    "ruamel.yaml>=0.18",
 ]
 dev = [
     "pytest>=8.0",
@@ -136,6 +138,7 @@ include = [
     "/scripts",
     "/systemd",
     "/README.md",
+    "/CHANGELOG.md",
     "/pyproject.toml",
 ]
 exclude = [

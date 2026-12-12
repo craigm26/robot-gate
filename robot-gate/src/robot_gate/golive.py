@@ -857,17 +857,32 @@ class ManifestBusy(Exception):
     """Another writer held the manifest lock for longer than the wait."""
 
 
+#: What estop add says when the lock file is a symbolic link (it is never followed).
+LOCK_LINK_SENTENCE = ".robot-gate/manifest.lock is a symbolic link. Replace it with a plain file."
+
+
+class ManifestLockLink(OSError):
+    """``.robot-gate/manifest.lock`` is a symbolic link. It is never followed or replaced."""
+
+
 @contextlib.contextmanager
 def manifest_lock(cell: Path, *, wait_s: float | None = None):
     """Hold the exclusive manifest lock (``<cell>/.robot-gate/manifest.lock``) inside. The file
-    is made when missing (a cell made by 0.8.0 has none). Raises ManifestBusy after ``wait_s``
-    and OSError when the file cannot be opened."""
+    is made when missing (a cell made by 0.8.0 has none). Raises ManifestBusy after ``wait_s``,
+    ManifestLockLink when the file is a symbolic link (never followed), and OSError when the file
+    cannot be opened."""
+    import errno
     import fcntl
 
     path = Path(cell) / MANIFEST_LOCK_REL
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(str(path), flags, 0o600)
+    try:
+        fd = os.open(str(path), flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP or path.is_symlink():
+            raise ManifestLockLink(errno.ELOOP, LOCK_LINK_SENTENCE, str(path)) from None
+        raise
     try:
         deadline = time.monotonic() + max(0.0, MANIFEST_LOCK_WAIT_S if wait_s is None else wait_s)
         while True:
@@ -965,6 +980,8 @@ def add_estop(cell: Path, term: Any, *, gate: Gate | None, label: str | None = N
         except ManifestBusy:
             raise EstopRefused("Another program is changing ROBOT.md now (it holds the manifest lock). Nothing was "
                                "changed. Run robot-gate estop add again.", 1) from None
+        except ManifestLockLink:
+            raise EstopRefused(f"{LOCK_LINK_SENTENCE} Nothing was changed.", 2) from None
         except OSError as exc:
             raise EstopRefused(f"Could not read {md} ({type(exc).__name__}). Nothing was changed.", 2) from None
 
@@ -1028,6 +1045,8 @@ def add_estop(cell: Path, term: Any, *, gate: Gate | None, label: str | None = N
         except ManifestBusy:
             raise EstopRefused("Another program is changing ROBOT.md now (it holds the manifest lock). Nothing was "
                                "changed. Run robot-gate estop add again.", 1) from None
+        except ManifestLockLink:
+            raise EstopRefused(f"{LOCK_LINK_SENTENCE} Nothing was changed.", 2) from None
         except Exception as exc:  # noqa: BLE001 - the replace is the last step: before it nothing changed
             raise EstopRefused(f"ROBOT.md was not changed: signing or writing it failed ({type(exc).__name__}).",
                                1) from None

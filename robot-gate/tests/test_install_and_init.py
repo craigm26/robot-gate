@@ -269,7 +269,9 @@ def test_rs4_12_a_user_unit_listens_on_this_computer_only(cell: Path, home: Path
             "computers reach needs its own user, a token and TLS: see docs/GATE_HOST_HARDENING.md.")
     assert fake.calls == []
     assert not (home / ".config" / "systemd").exists()
-    assert cli.main(["install-systemd", "--user-unit", "--dir", str(cell), "--host", "localhost"]) == 0
+    # Only 127.0.0.1, the address go-live and the phone link use (FIXLIST-gate-3 B3; localhost was
+    # taken here before and can listen on ::1 only).
+    assert cli.main(["install-systemd", "--user-unit", "--dir", str(cell), "--host", "127.0.0.1"]) == 0
 
 
 def test_rs4_13_a_running_gate_unit_is_replaced_only_after_a_yes(cell: Path, home: Path, fake: FakeSystemd,
