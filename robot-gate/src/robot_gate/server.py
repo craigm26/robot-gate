@@ -9705,6 +9705,42 @@ def create_app(
         runtime.expire_pairing_enrollments()
         return {"devices": runtime.device_bearers.devices()}
 
+    @app.post("/v1/pair/cancel")
+    def post_pair_cancel(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
+        """End the open pairing session and revoke its provisional device. Console only
+        (loopback and the clear token). ``pairing_id`` (optional) names the session: another
+        open session is left alone, and a provisional device of the named session is revoked
+        even when its session already ended. Full devices are never touched. Replies
+        ``{"cancelled": bool, "pairing_id": str | null, "revoked": [device ids]}``."""
+        _require_console(request, action_label="cancel pairing")
+        raw_id = payload.get("pairing_id")
+        if raw_id is not None and not (isinstance(raw_id, str) and 0 < len(raw_id) <= 64):
+            return JSONResponse(
+                status_code=422, content=deny_body("PAIRING_BAD_REQUEST", "pairing_id must be a pairing id")
+            )
+        with runtime._pairing_flow_lock:
+            ended = runtime.pairing.cancel(raw_id)
+            pid = ended.pairing_id if ended is not None else raw_id
+            revoked: list[str] = []
+            if pid is not None:
+                ids = {
+                    str(d["device_id"])
+                    for d in runtime.device_bearers.devices()
+                    if d.get("pairing_id") == pid and d.get("provisional") and not d.get("revoked")
+                }
+                revoked = runtime.revoke_provisional_devices("pairing_cancelled", device_ids=ids) if ids else []
+        append_audit_record(
+            workspace_root / config.audit_path,
+            event="pair.cancel",
+            decision="ALLOW",
+            details={"pairing_id": pid, "session_ended": ended is not None, "revoked": revoked},
+        )
+        return JSONResponse(
+            status_code=200,
+            content={"cancelled": ended is not None, "pairing_id": ended.pairing_id if ended else None, "revoked": revoked},
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.post("/v1/pair/revoke")
     def post_pair_revoke(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
         """Revoke a device bearer. Console only. An enrollment still waiting for it is dropped."""

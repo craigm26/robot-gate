@@ -781,6 +781,16 @@ class PairingManager:
                     return sess
         raise PairingError("PAIRING_CODE_INVALID", "unknown pairing code", 401)
 
+    def cancel(self, pairing_id: str | None = None) -> PairingSession | None:
+        """End the open session (``pairing_id`` None) or the open session with that id: its
+        one-time code no longer completes. Returns the session ended, or None."""
+        with self._lock:
+            for sid, sess in list(self._sessions.items()):
+                if pairing_id is None or sid == pairing_id:
+                    self._sessions.pop(sid, None)
+                    return sess
+        return None
+
     def hold_enrollment(
         self,
         sess: PairingSession,
