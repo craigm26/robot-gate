@@ -182,12 +182,13 @@ def test_phone_member_from_a_verified_bearer_only(cell: SimpleNamespace) -> None
     doc = ready(cell, got["bearer"])
     assert doc["phone"] == {"device_id": got["device_id"], "provisional": True, "approver": False}
     assert doc["next"] == "enroll" and steps_done(doc)["pair"] is True and steps_done(doc)["enroll"] is False
-    # Unknown bearer: null, and the reply is the no-bearer one.
-    unknown = ready(cell, "rgd_" + "x" * 43)
-    assert unknown["phone"] is None
-    # Revoked: null.
+    # Unknown bearer: 401, never the no-bearer reply (RS1-06).
+    unknown = cell.client.get("/v1/ready", headers=bearer("rgd_" + "x" * 43))
+    assert unknown.status_code == 401 and unknown.json()["code"] == "DEVICE_BEARER_INVALID"
+    # Revoked: 401.
     console(cell).post("/v1/pair/revoke", json={"device_id": got["device_id"]}, headers=_clear(cell.app))
-    assert ready(cell, got["bearer"])["phone"] is None
+    revoked = cell.client.get("/v1/ready", headers=bearer(got["bearer"]))
+    assert revoked.status_code == 401 and revoked.json()["code"] == "DEVICE_BEARER_INVALID"
 
 
 def test_phone_approver_comes_from_the_confirmed_principal(cell: SimpleNamespace) -> None:
@@ -206,7 +207,9 @@ def test_an_expired_enrollment_is_revoked_before_ready_answers(cell: SimpleNames
     got = pair_phone(cell, Phone("approver-new-2"), confirm=False)
     clock = cell.runtime.pairing.clock
     cell.runtime.pairing.clock = lambda: clock() + 601
-    assert ready(cell, got["bearer"])["phone"] is None
+    # The poll that expires its own enrollment is refused (RS2-12).
+    r = cell.client.get("/v1/ready", headers=bearer(got["bearer"]))
+    assert r.status_code == 401 and r.json()["code"] == "DEVICE_BEARER_INVALID"
     dev = next(d for d in cell.runtime.device_bearers.devices() if d["device_id"] == got["device_id"])
     assert dev["revoked"] is True and dev["revoke_reason"] == "enrollment_expired"
 

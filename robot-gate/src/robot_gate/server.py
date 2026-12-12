@@ -356,6 +356,26 @@ READY_SCHEMA = "robot-gate.ready/0.1"
 HOLD_FILE_REL = ".robot-gate/hold.json"
 
 
+class ReadyBearerInvalid(Exception):
+    """GET /v1/ready was sent a device bearer the gate does not know, has revoked, or revoked
+    during this request (its enrollment ran out). Answered 401 ``DEVICE_BEARER_INVALID``."""
+
+
+def _device_is_pinned_approver(device: Any, approvers: dict[str, Any]) -> bool:
+    """True when the key the gate confirmed for ``device`` is pinned now under its principal.
+    A device record from 0.8.0 (no pairing id, no recorded key) is read as 0.8.0 read it: its
+    principal is pinned. A device this gate paired without a confirmed key is never one."""
+    principal = getattr(device, "principal_id", None)
+    if principal is None:
+        return False
+    fp = getattr(device, "approver_fingerprint", None)
+    if fp:
+        return (str(principal), str(fp)) in approvers.get("keys", frozenset())
+    if getattr(device, "pairing_id", None) is None:
+        return str(principal) in approvers.get("principals", frozenset())
+    return False
+
+
 class HoldFileError(OSError):
     """The HOLD file could not be written or removed. The message names no path."""
 
@@ -2939,7 +2959,7 @@ class RobotGateRuntime:
         rid = self._active_robot_id()
         pinned = self._pinned_approver_for(pe.entry) if pe.match_code_supported else None
         if pinned is not None:
-            self.device_bearers.confirm(pe.device_id, pinned.principal_id)
+            self.device_bearers.confirm(pe.device_id, pinned.principal_id, approver_fingerprint=pe.fingerprint)
             self.pairing.finish(pe)
             rec = append_audit_record(
                 audit_path,
@@ -3006,10 +3026,14 @@ class RobotGateRuntime:
             ) from None
         # The manifest write succeeded: only now is the enrollment done.
         self.pairing.finish(pe)
+        # The device records the key the gate pinned for it: /v1/ready calls it an approver
+        # only while that key is pinned.
         if pe.match_code_supported:
-            self.device_bearers.confirm(pe.device_id, pe.entry["principal_id"])
+            self.device_bearers.confirm(pe.device_id, pe.entry["principal_id"], approver_fingerprint=pe.fingerprint)
         else:
-            self.device_bearers.set_principal(pe.device_id, pe.entry["principal_id"])
+            self.device_bearers.set_principal(
+                pe.device_id, pe.entry["principal_id"], approver_fingerprint=pe.fingerprint
+            )
         details = {
             "pairing_id": pe.pairing_id,
             "device_id": pe.device_id,
@@ -3181,11 +3205,19 @@ class RobotGateRuntime:
                 except ValueError:
                     short = None
                 listed.append({"principal_id": str(a.principal_id), "device_label": label, "fingerprint_short": short})
+            keys: set[tuple[str, str]] = set()
+            for a in approvers:
+                try:
+                    keys.add((str(a.principal_id), approver_fingerprint(bytes(a.ed25519_pub), str(a.pq_pub_sha256))))
+                except ValueError:
+                    continue
             return {
                 "count": len(approvers),
                 "problem": problem,
                 "list": listed,
                 "principals": frozenset(str(a.principal_id) for a in approvers),
+                # (principal, full key fingerprint) of every pinned approver.
+                "keys": frozenset(keys),
             }
 
         return self._ready_cache.get("approvers", key, compute)
@@ -3273,17 +3305,26 @@ class RobotGateRuntime:
         ``bearer`` is the Authorization bearer the caller sent (the phone link forwards it); a
         device bearer the gate verifies here names ``phone``. Unknown or revoked: ``phone`` is
         null. Holds no runtime lock (see the section comment)."""
+        # A device bearer is verified first: an unknown or revoked one is refused (401), never
+        # answered with the view for callers without a bearer.
+        token = (bearer or "").strip()
+        device = None
+        if token.startswith("rgd_"):
+            device = self.device_bearers.verify(token)
+            if device is None:
+                raise ReadyBearerInvalid("unknown or revoked device bearer")
         # An enrollment that ran out revokes its provisional device before anything is read.
         try:
-            self.expire_pairing_enrollments()
+            expired = set(self.expire_pairing_enrollments())
         except Exception:  # noqa: BLE001 - a read never fails on housekeeping
-            pass
+            expired = set()
+        if device is not None and device.device_id in expired:
+            raise ReadyBearerInvalid(
+                "this phone's pairing ran out before its match code was typed at the robot. Pair again."
+            )
         now_ms = int(time.time() * 1000)
         facts = self._ready_cell_facts()
         approvers = self._ready_approvers()
-        principals = approvers["principals"]
-        token = (bearer or "").strip()
-        device = self.device_bearers.verify(token) if token.startswith("rgd_") else None
         phone: dict[str, Any] | None = None
         if device is not None:
             waiting = any(
@@ -3292,15 +3333,13 @@ class RobotGateRuntime:
             phone = {
                 "device_id": device.device_id,
                 "provisional": bool(device.provisional),
-                # The principal a device gets at confirm (match code), and pinned in ROBOT.md.
-                "approver": bool(
-                    not device.provisional
-                    and not waiting
-                    and device.principal_id is not None
-                    and str(device.principal_id) in principals
-                ),
+                "approver": bool(not device.provisional and not waiting and _device_is_pinned_approver(device, approvers)),
             }
-        any_device = any(not d.get("revoked") for d in self.device_bearers.devices())
+        # For callers without a bearer, "paired" means a phone that is paired and confirmed.
+        any_phone = any(
+            not d.get("revoked") and not d.get("provisional") and d.get("kind") == "phone"
+            for d in self.device_bearers.devices()
+        )
 
         latch_ok, _latch_msg, latch_word, valid_until = self.ready_latch()
         att = self.hitl.current_attestation()
@@ -3323,7 +3362,7 @@ class RobotGateRuntime:
         hold = bool(self.estop_latched)
 
         done = {
-            "pair": phone is not None if device is not None else any_device,
+            "pair": (device.kind == "phone") if device is not None else any_phone,
             "enroll": bool(phone and phone["approver"]) if device is not None else approvers["count"] > 0,
             "estop_declare": bool(facts["estop_ids"]),
             "baseline": bool(baseline["recorded"]),
@@ -8483,9 +8522,15 @@ def create_app(
         auth = (request.headers.get("authorization") or "").strip()
         scheme, _, presented = auth.partition(" ")
         bearer = presented.strip() if scheme.lower() == "bearer" else ""
-        return JSONResponse(
-            status_code=200, content=runtime.ready(bearer or None), headers={"Cache-Control": "no-store"}
-        )
+        try:
+            doc = runtime.ready(bearer or None)
+        except ReadyBearerInvalid as exc:
+            return JSONResponse(
+                status_code=401,
+                content=deny_body("DEVICE_BEARER_INVALID", str(exc)),
+                headers={"WWW-Authenticate": "Bearer", "Cache-Control": "no-store"},
+            )
+        return JSONResponse(status_code=200, content=doc, headers={"Cache-Control": "no-store"})
 
     @app.get("/v1/pending")
     def get_pending() -> dict[str, Any]:
@@ -9198,8 +9243,10 @@ def create_app(
             rec, token = runtime.device_bearers.issue(
                 label=str(payload.get("device_label") or kind),
                 kind=kind,
-                # A match-code device gets its principal only when its code is typed at the robot.
-                principal_id=None if match_mode else (entry["principal_id"] if entry else None),
+                # A device gets its principal only when its enrollment is confirmed at the robot
+                # (the match code, or the fingerprint for a phone without match codes): never
+                # from its own claim.
+                principal_id=None,
                 pairing_id=sess.pairing_id,
                 provisional=match_mode,
             )

@@ -367,7 +367,8 @@ def test_without_client_it_is_the_080_reply(cell: SimpleNamespace) -> None:
         "fingerprint", "fingerprint_display", "expires_in_s",
     }
     dev = _device(cell, body["device_id"])
-    assert dev["provisional"] is False and dev["principal_id"] == "approver-legacy"
+    # Full at once, as in 0.8.0, but with no principal until its enrollment is confirmed (RS1-04).
+    assert dev["provisional"] is False and dev["principal_id"] is None
     # Its bearer is full at once (0.8.0): a dry run with it is let in.
     r = cell.client.post(
         "/v1/plan/dry-run",
@@ -382,6 +383,8 @@ def test_without_client_it_is_the_080_reply(cell: SimpleNamespace) -> None:
     assert r.status_code == 409 and r.json()["code"] == "MATCH_CODE_NOT_SUPPORTED"
     ok = _enroll(cell.app, VEC_PAIRING_ID, fingerprint=phone.fingerprint())
     assert ok.status_code == 200 and "already_pinned" not in ok.json()
+    dev = _device(cell, body["device_id"])
+    assert dev["principal_id"] == "approver-legacy" and dev["approver_fingerprint"] == phone.fingerprint()
 
 
 # --- approvers/enroll ---------------------------------------------------------------------------
