@@ -303,6 +303,9 @@ BOB_TRUST_CAPS: dict[int, dict[str, int]] = {
     3: {"speed_cap_pct": 100, "max_speed_steps_s": 1000, "torque_cap_pct": 80, "torque_limit_raw": 800},
 }
 
+#: A point the IK's joints miss (by their forward kinematics) by more than this is refused.
+BOB_IK_REACH_TOLERANCE_M = 0.005
+
 BOB_LIVE_PREFLIGHT_MIN_V = 10.5
 BOB_LIVE_PREFLIGHT_MAX_TEMP_C = 60.0
 
@@ -6751,6 +6754,8 @@ class RobotGateRuntime:
             resolved_gripper_pct = round(float(gripper_pct), 1)
 
         # 2) Resolve target pose / joints_deg / xyz_m
+        ik_fk_xyz: tuple[float, float, float] | None = None
+        ik_miss_m = 0.0
         resolved_pose: str | None = None
         resolved_joints: dict[str, float] = dict(self.simulated_arm_joints_deg)
         resolved_xyz_tuple: tuple[float, float, float] | None = None
@@ -6836,6 +6841,12 @@ class RobotGateRuntime:
             resolved_xyz_tuple = (float(xyz_m[0]), float(xyz_m[1]), float(xyz_m[2]))
             if joints_deg is None and resolved_pose is None:
                 resolved_joints = self._bob_ik_joints_deg(resolved_xyz_tuple)
+                # The IK returns its closest joints even for a point Bob cannot reach. Where those
+                # joints actually put the gripper (their FK) is what moves, so that is what the
+                # checks below and the card describe; a miss over 5 mm is refused.
+                ik_requested_xyz = resolved_xyz_tuple
+                ik_fk_xyz = self._bob_fk_xyz_m(resolved_joints)
+                ik_miss_m = math.dist(ik_fk_xyz, ik_requested_xyz)
 
         if resolved_xyz_tuple is None:
             # Default to home if nothing was specified
@@ -6904,6 +6915,33 @@ class RobotGateRuntime:
             tool_name=bob_tool_name,
         )
         margin_m = round(float(h_margin), 4) if math.isfinite(float(h_margin)) else -999.0
+        if allowed and ik_fk_xyz is not None:
+            requested_list = resolved_xyz_list
+            if ik_miss_m > BOB_IK_REACH_TOLERANCE_M:
+                return _err_resp(
+                    200,
+                    reason=(
+                        f"IK_UNREACHABLE: Bob cannot reach {requested_list}; the closest his joints get is "
+                        f"{[round(v, 4) for v in ik_fk_xyz]}, {ik_miss_m * 1000:.1f} mm away "
+                        f"(at most {BOB_IK_REACH_TOLERANCE_M * 1000:.0f} mm)."
+                    ),
+                    hint="Choose a point Bob can reach (closer to or farther from his base, higher or lower), or a named pose.",
+                    resolved_pose=resolved_pose,
+                    resolved_joints=resolved_joints,
+                    resolved_xyz=requested_list,
+                    margin_m=margin_m,
+                    code="IK_UNREACHABLE",
+                )
+            # The envelope again, at the point the commanded joints reach.
+            resolved_xyz_tuple = ik_fk_xyz
+            resolved_xyz_list = [round(v, 4) for v in resolved_xyz_tuple]
+            allowed, h_margin, eval_reason = emb.evaluate_point(
+                resolved_xyz_tuple,
+                force_n=req_force_n,
+                velocity_mps=eff_vel_mps,
+                tool_name=bob_tool_name,
+            )
+            margin_m = round(float(h_margin), 4) if math.isfinite(float(h_margin)) else -999.0
         if not allowed:
             auto_dem = self._autodemote_if_l3(
                 emb.name,
