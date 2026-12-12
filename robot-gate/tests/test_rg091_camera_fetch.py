@@ -285,3 +285,37 @@ def test_a_cached_request_never_waits_past_its_bound(tmp_path: Path, monkeypatch
         assert r.headers["x-camera-connected"] == "false"
     finally:
         side.close()
+
+
+def test_an_oakd_frame_through_the_link_is_live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Q2 L1 end to end: a real gate behind a real phone link, the camera offered, a fresh fake
+    OAK-D. Each oakd frame a phone gets, the first included, is connected and under 1 s old."""
+    from phone_link_support import LinkClient, RealGateRig
+
+    from robot_gate import phone_link as pl
+
+    jpeg = _jpeg()
+    side = Sidecar(lambda h: send_jpeg(h, jpeg, captured_ago_s=0.05))
+    rig = RealGateRig(tmp_path / "cell", monkeypatch)
+    link = None
+    try:
+        rt = rig.runtime
+        rt.config = dataclasses.replace(rt.config, phone_link={"camera": True}, cameras={"oakd": {"url": side.url}})
+        rt.cameras = cameras.CameraSources(rt.config, rt.camera)
+        rig.link.stop()
+        link = pl.PhoneLink(pl.Config(cell_dir=rig.root, bind="127.0.0.1", port=0, upstream_port=rig.gate_port,
+                                      detect_lan=False, detect_mdns=False, advertise="robot.local",
+                                      log_stream=io.StringIO(), camera=True))
+        c = LinkClient(link.start())
+        _rec, phone = rt.device_bearers.issue(label="p", kind="phone")
+        for _ in range(4):
+            r = c.request("GET", "/v1/camera/frame.jpg?source=oakd", bearer=phone)
+            assert r.status == 200, r.body[:200]
+            assert r.headers.get("x-camera-connected") == "true" and r.body == jpeg
+            assert int(r.headers["x-camera-frame-age-ms"]) < 1000, r.headers
+            time.sleep(0.55)
+    finally:
+        if link is not None:
+            link.stop()
+        rig.close()
+        side.close()

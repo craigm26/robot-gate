@@ -88,8 +88,8 @@ class HttpFrameSource:
     """One loopback HTTP camera (the OAK-D sidecar, or a further one named in gate.yaml).
 
     Keeps the newest good frame in memory. :meth:`frame` fetches one now (within
-    ``timeout_s``); :meth:`frame` with ``cached_only`` answers from memory and starts at most
-    one background fetch, so it never waits."""
+    ``timeout_s``); :meth:`frame` with ``cached_only`` starts at most one background fetch and
+    waits for it at most ``CACHED_WAIT_S`` before it answers from memory."""
 
     def __init__(self, name: str, url: str | None, *, path: str = OAKD_FRAME_PATH, timeout_s: float = FETCH_TIMEOUT_S,
                  default_device: str = "camera") -> None:
@@ -105,6 +105,8 @@ class HttpFrameSource:
         self._age_at_fetch_s: float = 0.0
         self._error: str | None = None if self.url else "no loopback URL is configured for this camera"
         self._fetching = False
+        self._fetched = threading.Event()  # set when the fetch in flight ends
+        self._fetched.set()
 
     def _get(self) -> tuple[int, http.client.HTTPMessage, bytes]:
         """One GET of the frame, straight to the loopback host in the URL (no proxy, no redirect),
@@ -177,24 +179,35 @@ class HttpFrameSource:
             with self._lock:
                 self._error = f"{type(exc).__name__}: {str(exc)[:120]}"
 
-    def _background(self) -> None:
+    def _background(self, done: threading.Event) -> None:
         try:
             self._fetch()
         finally:
             with self._lock:
                 self._fetching = False
+            done.set()
 
-    def _start_background(self) -> None:
+    def _start_background(self) -> threading.Event | None:
+        """Start one fetch in the background unless one is in flight; the event of the fetch in
+        flight (set when it ends), or None when there is no URL."""
         with self._lock:
-            if self._fetching or self.url is None:
-                return
+            if self.url is None:
+                return None
+            if self._fetching:
+                return self._fetched
             self._fetching = True
-        threading.Thread(target=self._background, name=f"camera-{self.name}", daemon=True).start()
+            done = self._fetched = threading.Event()
+        threading.Thread(target=self._background, args=(done,), name=f"camera-{self.name}", daemon=True).start()
+        return done
 
-    def frame(self, *, cached_only: bool) -> tuple[bytes | None, bool, str, int | None, str | None]:
-        """``(jpeg or None, connected, device, age_ms or None, error)``."""
+    def frame(self, *, cached_only: bool, wait_s: float = CACHED_WAIT_S) -> tuple[bytes | None, bool, str, int | None, str | None]:
+        """``(jpeg or None, connected, device, age_ms or None, error)``. With ``cached_only`` it
+        starts (or joins) one background fetch and waits for it at most ``wait_s``, so the frame
+        is fresh when the camera answers in time and the request is never held past the bound."""
         if cached_only:
-            self._start_background()
+            done = self._start_background()
+            if done is not None and wait_s > 0:
+                done.wait(wait_s)
         else:
             self._fetch()
         with self._lock:

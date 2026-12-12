@@ -9986,8 +9986,8 @@ def create_app(
 
         ``source``: ``wrist`` (the default, the gripper camera) or ``oakd`` (one frame from the
         OAK-D sidecar on loopback), or another name from gate.yaml ``cameras``. ``cached=1``
-        answers from the frame the gate already holds and never waits for a first one (the
-        phone link always asks this way). A camera fault is never an error: the placeholder
+        answers from the frame the gate holds, after waiting at most cameras.CACHED_WAIT_S for a
+        fetch from an HTTP camera (the phone link always asks this way). A camera fault is never an error: the placeholder
         JPEG with ``X-Camera-Connected: false``. ``X-Camera-Frame-Age-Ms`` is the newest frame's
         age, when there has been one. A device bearer needs the camera scope and the camera
         offered in gate.yaml, on every bind (cameras.device_camera_refusal)."""
