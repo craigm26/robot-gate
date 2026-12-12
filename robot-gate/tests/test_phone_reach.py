@@ -393,6 +393,74 @@ def test_p1_candidates_are_listed_once_in_order(env, tmp_path: Path, default_por
     assert phone_cli.link_gate_ports_for_off(pl.phone_dir(env.cell), g) == [g]
 
 
+# --- P2: a special file at listen.json never makes a command wait (FIXLIST-gate-4 P2, LV3-2) --------
+
+
+def _release_fifo(path: Path, times: int = 6) -> None:
+    """Let a reader that did block on the FIFO at ``path`` go: open it for writing a few times."""
+    for _ in range(times):
+        try:
+            os.close(os.open(str(path), os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            break
+        time.sleep(0.05)
+
+
+def _make_special(path: Path, kind: str, good: str, tmp: Path) -> None:
+    path.unlink(missing_ok=True)
+    if kind == "fifo":
+        os.mkfifo(path, 0o600)
+    elif kind == "link":
+        target = tmp / f"elsewhere-{time.monotonic_ns()}.json"
+        target.write_text(good)
+        path.symlink_to(target)
+    else:  # a 1 MiB listen.json that would parse
+        doc = json.loads(good)
+        doc["pad"] = ""
+        pad = 1024 * 1024 - len(json.dumps(doc))
+        doc["pad"] = "x" * max(pad, 0)
+        path.write_text(json.dumps(doc))
+        assert path.stat().st_size >= 1024 * 1024
+
+
+@pytest.mark.parametrize("kind", ["fifo", "link", "huge"])
+def test_p2_a_special_listen_json_reads_as_missing_and_never_waits(env, tmp_path: Path, kind: str) -> None:
+    """phone status and phone off end within 3 s and say what they say when listen.json is missing."""
+    assert cli_run(phone_cli.cmd_on, cli_args(env), wait_s=2.0)[0] == 0
+    env.gate.mode = "sim"
+    lj = pl.phone_dir(env.cell) / pl.LISTEN_NAME
+    good = lj.read_text()
+    lj.unlink()
+    want_status = cli_run(phone_cli.cmd_status, cli_args(env))
+    _make_special(lj, kind, good, tmp_path)
+    try:
+        done, got = _in_thread(cli_run, phone_cli.cmd_status, cli_args(env))
+        assert done, f"phone status waited on a {kind} listen.json"
+        assert got == want_status
+        assert pl.read_listen_info(lj.parent) is None
+        env.fake.calls.clear()
+        done, got = _in_thread(cli_run, phone_cli.cmd_off, cli_args(env, dir=str(env.cell)))
+        assert done, f"phone off waited on a {kind} listen.json"
+        assert got[0] == 0 and got[1].startswith("Phone link off."), got
+        assert _DISABLE in env.fake.calls
+    finally:
+        if kind == "fifo" and os.path.lexists(lj) and stat.S_ISFIFO(os.lstat(lj).st_mode):
+            _release_fifo(lj)
+            lj.unlink()  # the link's own stop at teardown must not find it either
+
+
+def test_p2_a_good_listen_json_still_reads(env) -> None:
+    assert cli_run(phone_cli.cmd_on, cli_args(env), wait_s=2.0)[0] == 0
+    pdir = pl.phone_dir(env.cell)
+    doc = json.loads((pdir / pl.LISTEN_NAME).read_text())
+    assert doc["schema"] == pl.LISTEN_SCHEMA
+    assert pl.read_listen_info(pdir) == doc
+    (pdir / pl.LISTEN_NAME).write_text(json.dumps({"schema": "other"}))
+    assert pl.read_listen_info(pdir) is None
+    (pdir / pl.LISTEN_NAME).write_text("not json")
+    assert pl.read_listen_info(pdir) is None
+
+
 # --- N3: a link that forwards elsewhere is its own state ------------------------------------------
 
 
