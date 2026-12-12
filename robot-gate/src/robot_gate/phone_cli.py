@@ -1509,17 +1509,6 @@ def cmd_serve(args: Any, out: TextIO | None = None) -> int:
         listen_port = pl.DEFAULT_PORT if listen_port is None else listen_port
         if listen_port != 0:
             pl.check_port(listen_port, what="--port")
-        # The same address rule as phone on (FIXLIST-gate-3 N3): phones are never given an
-        # address that does not lead to the address the link listens on.
-        host = pl.check_host_arg(getattr(args, "host", None))
-        ip = pl.check_ip_arg(getattr(args, "ip", None))
-        bind = getattr(args, "bind", None) or pl.DEFAULT_BIND
-        lan_ip = pl.detect_lan_address() if bind == "lan" else None
-        lan_problem = pl.find_lan_address()[1] if bind == "lan" and lan_ip is None else None
-        advertised_problem = advertised_bind_problem(pl.resolve_bind_address(bind, lan_ip, lan_problem),
-                                                     host=host, ip=ip)
-        if advertised_problem:
-            raise pl.LinkSetupError(advertised_problem)
     except pl.LinkSetupError as exc:
         out.write(f"robot-gate phone serve: {exc}\n")
         return 2
@@ -1535,6 +1524,21 @@ def cmd_serve(args: Any, out: TextIO | None = None) -> int:
     if isinstance(ws, str) and ws and not _same_dir(ws, cell):
         out.write(f"robot-gate phone serve: the gate on {gate.url} serves {ws}, not {cell}. "
                   "The link must use the running gate's cell.\n")
+        return 2
+    try:
+        # The same address rule as phone on, in the same place (FIXLIST-gate-3 N3): phones are
+        # never given an address that does not lead to the address the link listens on.
+        host = pl.check_host_arg(getattr(args, "host", None))
+        ip = pl.check_ip_arg(getattr(args, "ip", None))
+        bind = getattr(args, "bind", None) or pl.DEFAULT_BIND
+        lan_ip = pl.detect_lan_address() if bind == "lan" else None
+        lan_problem = pl.find_lan_address()[1] if bind == "lan" and lan_ip is None else None
+        advertised_problem = advertised_bind_problem(pl.resolve_bind_address(bind, lan_ip, lan_problem),
+                                                     host=host, ip=ip)
+        if advertised_problem:
+            raise pl.LinkSetupError(advertised_problem)
+    except pl.LinkSetupError as exc:
+        out.write(f"robot-gate phone serve: {exc}\n")
         return 2
     if gate.health is None:
         out.write(f"robot-gate phone serve: no gate answers at {gate.url} yet; phones get 502 until it does.\n")
