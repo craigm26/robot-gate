@@ -70,7 +70,14 @@ from .eu_compliance import (
     validate_hardware_safety_boundary,
 )
 from .fingerprint import sha256_file
-from .gate import CheckBusy, CheckLockUnavailable, GateConfig, run_gate_check
+from .gate import (
+    CheckBusy,
+    CheckLockUnavailable,
+    GateConfig,
+    run_gate_check,
+    serving_gate_info,
+    serving_refusal_sentence,
+)
 from .intent import (
     DryRunResult,
     IntentPlan,
@@ -84,6 +91,7 @@ from .manifest import (
     EmbodimentSpec,
     generate_ed25519_keypair,
     load_manifest,
+    manifest_lock,
     sign_manifest,
     verify_manifest_signature,
 )
@@ -676,6 +684,22 @@ def _scaffold_robot_cell(
     if include_gateway:
         target_paths.extend([bearers_path, start_gateway_path])
 
+    def served_refusal() -> dict[str, Any] | None:
+        # Never into a folder a gate serves now, whatever ``overwrite`` says: nothing is written.
+        if serving_gate_info(root) is None:
+            return None
+        return {
+            "ok": False,
+            "initialized": False,
+            "error": serving_refusal_sentence(root),
+            "existing_files": [p.relative_to(root).as_posix() for p in target_paths if p.exists()],
+            "hint": "Use another folder, or stop the gate that serves this one first.",
+        }
+
+    refused = served_refusal()
+    if refused is not None:
+        return refused
+
     if not overwrite:
         existing = [p.relative_to(root).as_posix() for p in target_paths if p.exists()]
         if existing:
@@ -691,13 +715,10 @@ def _scaffold_robot_cell(
             }
 
     root.mkdir(parents=True, exist_ok=True)
-
-    # 1. Generate the cell's pqc-hybrid-v1 key (Ed25519 + ML-DSA-65; cell.key mode 0600, never returned)
-    generate_ed25519_keypair(priv_path, pub_path)
-    priv_path.chmod(0o600)
     signing_kid = f"cell-{safe_robot_id}-1"
 
-    # 2. Write and sign ROBOT.md v1.1 (pqc-hybrid-v1)
+    # 2. Write and sign ROBOT.md v1.1 (pqc-hybrid-v1); the text first, then step 1 and the write
+    # under the manifest lock every writer of ROBOT.md holds.
     ee_persona = "benchtop" if preset_key == "so-arm101" else "ros2"
     ee_dict = build_end_effector_dict("parallel_2f", persona=ee_persona)
     ee_dict["max_payload_kg"] = round(payload_kg, 4)
@@ -746,9 +767,16 @@ def _scaffold_robot_cell(
         "- **Hardware boundary (0 PL/SIL credit):** Graft Robotics software is not an ISO 13850 hardware emergency stop. "
         "Keep hardwired emergency stops, ISO 13849-1 safety relays or a safety PLC, physical guarding, and a formal risk assessment in place.\n"
     )
-    manifest_path.write_text(md_body, encoding="utf-8")
-    sign_manifest(manifest_path, priv_path, signing_kid)
-    md_sig = verify_manifest_signature(manifest_path, pub_path, expected_kid=signing_kid)
+    with manifest_lock(root):
+        refused = served_refusal()
+        if refused is not None:
+            return refused
+        # 1. Generate the cell's pqc-hybrid-v1 key (Ed25519 + ML-DSA-65; cell.key mode 0600, never returned)
+        generate_ed25519_keypair(priv_path, pub_path)
+        priv_path.chmod(0o600)
+        manifest_path.write_text(md_body, encoding="utf-8")
+        sign_manifest(manifest_path, priv_path, signing_kid)
+        md_sig = verify_manifest_signature(manifest_path, pub_path, expected_kid=signing_kid)
     if not md_sig.valid:
         raise RuntimeError(f"Scaffolded ROBOT.md signature check failed: {md_sig.reason}")
 

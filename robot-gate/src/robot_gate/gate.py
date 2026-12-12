@@ -242,6 +242,36 @@ class GateAlreadyServing(RuntimeError):
         )
 
 
+def serving_refusal_sentence(root: Path) -> str:
+    """The one sentence a command that writes a new cell says when a gate serves ``root``."""
+    root = Path(root)
+    return (
+        f"No files were written, because a gate serves {root} now (it holds {root / SERVE_LOCK_REL}). "
+        "Use another folder, or stop that gate first."
+    )
+
+
+class CellFolderServed(GateAlreadyServing):
+    """A command that writes a new ROBOT.md and cell key found a gate serving that folder, and
+    wrote nothing. ``str()`` is :func:`serving_refusal_sentence`."""
+
+    def __init__(self, root: Path, info: dict[str, Any]) -> None:
+        super().__init__(info)
+        self.root = Path(root)
+        self.args = (serving_refusal_sentence(self.root),)
+
+    def __str__(self) -> str:
+        return serving_refusal_sentence(self.root)
+
+
+def refuse_if_served(root: Path) -> None:
+    """Raise :class:`CellFolderServed` when a gate holds ``root``'s serve lock now (or what is
+    there cannot be read). Only looks, never waits."""
+    info = serving_gate_info(Path(root))
+    if info is not None:
+        raise CellFolderServed(Path(root), info)
+
+
 def _read_serve_info(fd: int) -> dict[str, Any]:
     try:
         os.lseek(fd, 0, os.SEEK_SET)

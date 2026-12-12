@@ -42,10 +42,11 @@ from .bounded_bridge import (
     validate_envelope_doc,
 )
 from .device_discovery import discover_environment_devices
-from .gate import GateConfig
+from .gate import CODE_GATE_ALREADY_SERVING, CellFolderServed, GateConfig, refuse_if_served
 from .manifest import (
     EmbodimentSpec,
     generate_ed25519_keypair,
+    manifest_lock,
     load_manifest,
     sign_manifest,
     verify_manifest_signature,
@@ -1613,6 +1614,8 @@ def execute_onboard(
 ) -> dict[str, Any]:
     """Generate the signed cell folder, optional read-only hardware probe, and L0 self-test."""
     root = cfg.out_dir.resolve()
+    # Never into a folder a gate serves now: nothing is written (CellFolderServed).
+    refuse_if_served(root)
     root.mkdir(parents=True, exist_ok=True)
 
     # 1. Optional read-only hardware discovery (NEVER commands motion!)
@@ -1623,10 +1626,9 @@ def execute_onboard(
         probe_path.parent.mkdir(parents=True, exist_ok=True)
         probe_path.write_text(json.dumps(probe_result, indent=2) + "\n", encoding="utf-8")
 
-    # 2. Write ROBOT.md v1.1 + signing key + signature + gate.yaml
+    # 2. Write ROBOT.md v1.1 + signing key + signature (under the manifest lock every writer of
+    # ROBOT.md holds) + gate.yaml
     manifest_path = root / "ROBOT.md"
-    manifest_path.write_text(render_robot_md_v1_1(cfg), encoding="utf-8")
-
     gate_cfg = GateConfig(
         embodiment=cfg.robot_name,
         require_signed_manifest=True,
@@ -1634,8 +1636,11 @@ def execute_onboard(
     )
     priv_path = root / str(gate_cfg.private_key_path)
     pub_path = root / str(gate_cfg.public_key_path)
-    generate_ed25519_keypair(priv_path, pub_path)
-    sign_manifest(manifest_path, priv_path, gate_cfg.signing_kid)
+    with manifest_lock(root):
+        refuse_if_served(root)
+        manifest_path.write_text(render_robot_md_v1_1(cfg), encoding="utf-8")
+        generate_ed25519_keypair(priv_path, pub_path)
+        sign_manifest(manifest_path, priv_path, gate_cfg.signing_kid)
     gate_cfg.save(root / "gate.yaml")
 
     # 3. Load manifest, generate baseline hardware profile & signed Envelope 0.2
@@ -1852,7 +1857,15 @@ def run_onboard_cli(
         input_fn=input_fn,
         output_fn=output_fn,
     )
-    result = execute_onboard(cfg, probe_fn=probe_fn)
+    try:
+        result = execute_onboard(cfg, probe_fn=probe_fn)
+    except CellFolderServed as exc:
+        # The same words and exit code as every command that writes a new cell.
+        if as_json:
+            output_fn(json.dumps({"ok": False, "code": CODE_GATE_ALREADY_SERVING, "error": str(exc)}, indent=2))
+        else:
+            print(str(exc), file=sys.stderr)
+        return 2
     if as_json:
         output_fn(json.dumps(result, indent=2))
     else:

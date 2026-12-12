@@ -2309,7 +2309,16 @@ def _cmd_packs_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_packs_install(args: argparse.Namespace) -> int:
-    res = install_skill_pack(args.pack_id, Path(args.dir), organization=args.org, sign=bool(args.sign))
+    from .gate import CODE_GATE_ALREADY_SERVING, CellFolderServed
+
+    root = Path(args.dir).resolve()
+    refusal = _serving_refusal(root)
+    if refusal is not None:
+        return _say_check_refused(refusal, as_json=bool(args.json))
+    try:
+        res = install_skill_pack(args.pack_id, Path(args.dir), organization=args.org, sign=bool(args.sign))
+    except CellFolderServed as exc:
+        return _say_check_refused((CODE_GATE_ALREADY_SERVING, str(exc)), as_json=bool(args.json))
     if args.json:
         print(json.dumps(res, indent=2))
     else:
@@ -2321,6 +2330,9 @@ def _cmd_packs_install(args: argparse.Namespace) -> int:
 
 
 def _cmd_onboard(args: argparse.Namespace) -> int:
+    refusal = _serving_refusal(Path(args.out).resolve())
+    if refusal is not None:
+        return _say_check_refused(refusal, as_json=bool(args.json))
     return run_onboard_cli(
         persona=args.persona,
         mode=args.mode,
@@ -7495,7 +7507,8 @@ def _cmd_handover(args: argparse.Namespace) -> int:
         return 0 if res.valid else 1
 
     handover_root = Path(args.dir).expanduser().resolve()
-    refusal = _check_refusal_now(handover_root)
+    scaffolds = not (handover_root / "ROBOT.md").exists() and not (handover_root / "gate.yaml").exists()
+    refusal = _check_refusal_now(handover_root) or (_serving_refusal(handover_root) if scaffolds else None)
     if refusal is not None:
         return _say_check_refused(refusal, as_json=bool(args.json))
     try:
@@ -7517,6 +7530,10 @@ def _cmd_handover(args: argparse.Namespace) -> int:
             force=bool(getattr(args, "force", False)),
         )
     except HandoverError as exc:
+        from .gate import CODE_GATE_ALREADY_SERVING
+
+        if exc.details.get("code") == CODE_GATE_ALREADY_SERVING:
+            return _say_check_refused((CODE_GATE_ALREADY_SERVING, str(exc)), as_json=bool(args.json))
         if args.json:
             print(json.dumps({"ok": False, "error": str(exc), "details": exc.details}, indent=2))
         else:
