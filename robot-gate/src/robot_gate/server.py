@@ -104,6 +104,7 @@ from .bounded_bridge import (
 )
 from .fingerprint import compute_fingerprint
 from . import sequence as bob_sequence
+from .cameras import phone_camera_offered
 from .gate_decisions import ALLOW as _GD_ALLOW
 from .hitl import (
     CODE_PLAN_MISMATCH,
@@ -1508,6 +1509,18 @@ class GripperCameraManager:
                 "error": None if connected else (self._error or "camera offline"),
             }
 
+    def get_frame_with_age(self, *, wait_s: float = 1.8) -> tuple[bytes, bool, str | None, int | None]:
+        """Like :meth:`get_frame_jpeg`, plus the age of the newest frame in ms (None when there
+        has been none). ``wait_s`` 0 answers from the cache at once (and starts the camera)."""
+        self.ensure_started(wait_s=wait_s)
+        with self._lock:
+            now = time.monotonic()
+            age_ms = int((now - self._latest_monotonic) * 1000) if self._latest_jpeg is not None else None
+            if self._latest_jpeg is not None and (now - self._latest_monotonic) < 5.0:
+                return self._latest_jpeg, True, self._device, age_ms
+            err = self._error or "Gripper camera not detected on /dev/video*"
+        return self.render_placeholder_jpeg(err), False, None, age_ms
+
     def get_frame_jpeg(self, *, wait_s: float = 1.8) -> tuple[bytes, bool, str | None]:
         self.ensure_started(wait_s=wait_s)
         with self._lock:
@@ -2058,6 +2071,10 @@ class RobotGateRuntime:
             port_source=self.servo_port_choice.source,
         )
         self.camera = GripperCameraManager()
+        # Named camera sources (wrist, oakd, and any gate.yaml ``cameras`` entry), 0.9.1.
+        from .cameras import CameraSources
+
+        self.cameras = CameraSources(self.config, self.camera)
         self.ollama_url: str = (os.environ.get("GRAFT_OLLAMA_URL") or "http://127.0.0.1:11434").rstrip("/")
         self.latest_servo_telemetry: dict[str, Any] | None = None
         self.simulated_gripper_pct: float = 50.0
@@ -3853,6 +3870,12 @@ class RobotGateRuntime:
             "steps": steps,
             "blocked_by": blocked_by,
             "next": nxt,
+            # 0.9.1, added: whether the phone may view the robot's camera (gate.yaml
+            # phone_link.camera, default off) and the named sources the gate serves.
+            "camera": {
+                "offered": phone_camera_offered(self.config),
+                "sources": self.cameras.names(),
+            },
         }
 
     def _ready_hold(self, latched: bool) -> dict[str, Any]:
@@ -9952,18 +9975,30 @@ def create_app(
         return runtime.camera.status_snapshot(trigger_start=True, wait_s=1.8)
 
     @app.get("/v1/camera/frame.jpg")
-    def get_camera_frame() -> Response:
-        """Serve latest live gripper camera JPEG (or crisp Warm Workshop offline status JPEG)."""
-        jpeg_bytes, connected, device = runtime.camera.get_frame_jpeg(wait_s=1.8)
-        return Response(
-            content=jpeg_bytes,
-            media_type="image/jpeg",
-            headers={
-                "Cache-Control": "no-store, no-cache, must-revalidate",
-                "X-Camera-Connected": "true" if connected else "false",
-                "X-Camera-Device": device or "none",
-            },
-        )
+    def get_camera_frame(source: str | None = None, cached: str | None = None) -> Response:
+        """Serve the latest JPEG of a named camera (or the Warm Workshop offline status JPEG).
+
+        ``source``: ``wrist`` (the default, the gripper camera) or ``oakd`` (one frame from the
+        OAK-D sidecar on loopback), or another name from gate.yaml ``cameras``. ``cached=1``
+        answers from the frame the gate already holds and never waits for a first one (the
+        phone link always asks this way). A camera fault is never an error: the placeholder
+        JPEG with ``X-Camera-Connected: false``. ``X-Camera-Frame-Age-Ms`` is the newest frame's
+        age, when there has been one."""
+        cached_only = str(cached or "").strip().lower() in ("1", "true", "yes")
+        got = runtime.cameras.frame(source, cached_only=cached_only, wait_s=1.8)
+        if got is None:
+            return JSONResponse(
+                status_code=404,
+                content={"detail": "unknown camera source", "sources": runtime.cameras.names()},
+            )
+        headers = {
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "X-Camera-Connected": "true" if got["connected"] else "false",
+            "X-Camera-Device": got["device"],
+        }
+        if got["age_ms"] is not None:
+            headers["X-Camera-Frame-Age-Ms"] = str(max(0, int(got["age_ms"])))
+        return Response(content=got["jpeg"], media_type="image/jpeg", headers=headers)
 
     @app.get("/v1/camera/stream.mjpg")
     def get_camera_stream(max_frames: int = 0) -> StreamingResponse:

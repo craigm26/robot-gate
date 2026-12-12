@@ -1,0 +1,211 @@
+"""Named camera sources for ``GET /v1/camera/frame.jpg?source=<name>`` (robot-gate 0.9.1).
+
+Decision 1 of 2026-12-12: the gate serves frames from named sources, so the phone (through the
+phone link) and the chess bridge talk only to the gate, never to a sidecar port.
+
+* ``wrist``: the gripper camera the gate already owns (``GripperCameraManager``). The default.
+* ``oakd``: one frame from the OAK-D sidecar (``sidecars/oakd-depth/oakd_depth.py``,
+  ``GET /frame.jpg``) on loopback, at the URL in gate.yaml (``cameras: {oakd: {url: ...}}``,
+  default ``http://127.0.0.1:8787``), with a short timeout.
+* Any further camera is one gate.yaml line (``cameras: {board: {url: http://127.0.0.1:8790}}``),
+  served by the same code. Only loopback URLs are ever fetched.
+
+Any failure gives the gate's placeholder JPEG with ``X-Camera-Connected: false``; a frame is
+never an error. ``cached=1`` answers from what the gate already holds and never waits: the first
+such request starts a fetch in the background and answers with the placeholder.
+
+Frames of a home: the gate keeps only the newest frame of each source in memory, never on
+disk, and logs no frame. Information only (0 PL/SIL); a frame is never a gate bound.
+"""
+
+from __future__ import annotations
+
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from typing import Any
+
+DEFAULT_SOURCE = "wrist"
+OAKD_SOURCE = "oakd"
+DEFAULT_OAKD_URL = "http://127.0.0.1:8787"
+#: The sidecar's colour frame route (oakd_depth.py: ``GET /frame.jpg``).
+OAKD_FRAME_PATH = "/frame.jpg"
+#: The whole fetch, from connect to the last byte.
+FETCH_TIMEOUT_S = 0.6
+#: A frame older than this is not shown as connected (the wrist camera uses the same 5 s).
+CONNECTED_MAX_AGE_S = 5.0
+MAX_FRAME_BYTES = 4 * 1024 * 1024
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+_DEVICE_SAFE = re.compile(r"[^A-Za-z0-9_./:@-]+")
+
+
+def device_header(text: Any) -> str:
+    """A camera name fit for the ``X-Camera-Device`` header: letters, digits and ``_./:@-``
+    only (spaces become ``-``), at most 128 characters, ``none`` when empty."""
+    out = _DEVICE_SAFE.sub("-", str(text or "")).strip("-")[:128]
+    return out or "none"
+
+
+def loopback_url(url: Any) -> str | None:
+    """``url`` without a trailing slash when it is ``http://`` on a loopback host, else None."""
+    if not isinstance(url, str):
+        return None
+    try:
+        parts = urllib.parse.urlsplit(url.strip())
+    except ValueError:
+        return None
+    if parts.scheme != "http" or (parts.hostname or "").lower() not in _LOOPBACK_HOSTS:
+        return None
+    if parts.username or parts.password or parts.query or parts.fragment:
+        return None
+    return url.strip().rstrip("/")
+
+
+def _captured_age_s(value: str | None, now_wall: float) -> float | None:
+    """Seconds since an ISO 8601 ``X-Captured-At`` time, or None when absent or unreadable."""
+    if not value:
+        return None
+    try:
+        ts = datetime.fromisoformat(value.strip().replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+    return max(0.0, now_wall - ts)
+
+
+class HttpFrameSource:
+    """One loopback HTTP camera (the OAK-D sidecar, or a further one named in gate.yaml).
+
+    Keeps the newest good frame in memory. :meth:`frame` fetches one now (within
+    ``timeout_s``); :meth:`frame` with ``cached_only`` answers from memory and starts at most
+    one background fetch, so it never waits."""
+
+    def __init__(self, name: str, url: str | None, *, path: str = OAKD_FRAME_PATH, timeout_s: float = FETCH_TIMEOUT_S,
+                 default_device: str = "camera") -> None:
+        self.name = name
+        self.url = loopback_url(url)
+        self.path = path if path.startswith("/") else "/" + path
+        self.timeout_s = float(timeout_s)
+        self.default_device = default_device
+        self._lock = threading.Lock()
+        self._jpeg: bytes | None = None
+        self._device: str = default_device
+        self._fetched_mono: float = 0.0
+        self._age_at_fetch_s: float = 0.0
+        self._error: str | None = None if self.url else "no loopback URL is configured for this camera"
+        self._fetching = False
+
+    def _fetch(self) -> None:
+        if self.url is None:
+            return
+        started = time.monotonic()
+        try:
+            req = urllib.request.Request(self.url + self.path, headers={"Accept": "image/jpeg"})
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:  # noqa: S310 - loopback only
+                body = resp.read(MAX_FRAME_BYTES + 1)
+                if resp.status != 200 or len(body) > MAX_FRAME_BYTES or not body.startswith(b"\xff\xd8"):
+                    raise ValueError(f"not a JPEG frame (HTTP {resp.status}, {len(body)} bytes)")
+                if time.monotonic() - started > self.timeout_s * 2:
+                    raise TimeoutError("the frame came too late")
+                device = resp.headers.get("X-Camera-Device") or self.default_device
+                age = _captured_age_s(resp.headers.get("X-Captured-At"), time.time())
+                connected = (resp.headers.get("X-Camera-Connected") or "true").strip().lower() != "false"
+            if not connected:
+                raise ValueError("the camera says it is not connected")
+            with self._lock:
+                self._jpeg = body
+                self._device = device_header(device)
+                self._fetched_mono = time.monotonic()
+                self._age_at_fetch_s = 0.0 if age is None else min(age, 3600.0)
+                self._error = None
+        except Exception as exc:  # noqa: BLE001 - a frame is never an error
+            with self._lock:
+                self._error = f"{type(exc).__name__}: {str(exc)[:120]}"
+
+    def _background(self) -> None:
+        try:
+            self._fetch()
+        finally:
+            with self._lock:
+                self._fetching = False
+
+    def _start_background(self) -> None:
+        with self._lock:
+            if self._fetching or self.url is None:
+                return
+            self._fetching = True
+        threading.Thread(target=self._background, name=f"camera-{self.name}", daemon=True).start()
+
+    def frame(self, *, cached_only: bool) -> tuple[bytes | None, bool, str, int | None, str | None]:
+        """``(jpeg or None, connected, device, age_ms or None, error)``."""
+        if cached_only:
+            self._start_background()
+        else:
+            self._fetch()
+        with self._lock:
+            if self._jpeg is None:
+                return None, False, "none", None, self._error or "no frame yet"
+            age_s = self._age_at_fetch_s + (time.monotonic() - self._fetched_mono)
+            connected = age_s < CONNECTED_MAX_AGE_S
+            return (self._jpeg if connected else None), connected, self._device, int(age_s * 1000), self._error
+
+
+def camera_config(config: Any) -> dict[str, dict[str, Any]]:
+    """Named HTTP camera sources from gate.yaml ``cameras``, with ``oakd`` always present (its
+    URL defaults to the sidecar's ``http://127.0.0.1:8787``). ``wrist`` is never here."""
+    raw = getattr(config, "cameras", None)
+    raw = raw if isinstance(raw, dict) else {}
+    out: dict[str, dict[str, Any]] = {OAKD_SOURCE: {"url": DEFAULT_OAKD_URL, "path": OAKD_FRAME_PATH}}
+    for name, entry in raw.items():
+        key = str(name).strip().lower()
+        if key == DEFAULT_SOURCE or not _NAME.fullmatch(key) or not isinstance(entry, dict):
+            continue
+        base = dict(out.get(key) or {"path": "/frame.jpg"})
+        if entry.get("url") is not None:
+            base["url"] = entry.get("url")
+        if isinstance(entry.get("path"), str) and entry["path"].strip():
+            base["path"] = entry["path"].strip()
+        out[key] = base
+    return out
+
+
+def phone_camera_offered(config: Any) -> bool:
+    """gate.yaml ``phone_link: {camera: true}`` (a YAML true, nothing else). Default off."""
+    section = getattr(config, "phone_link", None)
+    return isinstance(section, dict) and section.get("camera") is True
+
+
+class CameraSources:
+    """The gate's named camera sources: ``wrist`` (the gripper camera manager) plus HTTP ones."""
+
+    def __init__(self, config: Any, wrist: Any) -> None:
+        self.wrist = wrist
+        self.http: dict[str, HttpFrameSource] = {
+            name: HttpFrameSource(name, entry.get("url"), path=str(entry.get("path") or "/frame.jpg"),
+                                  default_device="OAK-D-Lite" if name == OAKD_SOURCE else name)
+            for name, entry in camera_config(config).items()
+        }
+
+    def names(self) -> list[str]:
+        return [DEFAULT_SOURCE, *self.http.keys()]
+
+    def frame(self, source: str | None, *, cached_only: bool, wait_s: float = 1.8) -> dict[str, Any] | None:
+        """``{"jpeg", "connected", "device", "age_ms"}`` for ``source`` (None: the wrist camera),
+        or None for a source the gate does not have. Never raises for a camera fault."""
+        name = (source or DEFAULT_SOURCE).strip().lower()
+        if name == DEFAULT_SOURCE:
+            jpeg, connected, device, age_ms = self.wrist.get_frame_with_age(wait_s=0.0 if cached_only else wait_s)
+            return {"jpeg": jpeg, "connected": connected, "device": device_header(device), "age_ms": age_ms}
+        src = self.http.get(name)
+        if src is None:
+            return None
+        jpeg, connected, device, age_ms, err = src.frame(cached_only=cached_only)
+        if jpeg is None or not connected:
+            label = "Overhead camera (OAK-D)" if name == OAKD_SOURCE else f"Camera {name}"
+            jpeg = self.wrist.render_placeholder_jpeg(f"{label} offline - {err or 'no frame'}")
+            return {"jpeg": jpeg, "connected": False, "device": device_header(device), "age_ms": age_ms}
+        return {"jpeg": jpeg, "connected": True, "device": device_header(device), "age_ms": age_ms}

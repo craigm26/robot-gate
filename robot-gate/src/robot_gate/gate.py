@@ -416,6 +416,11 @@ class GateConfig:
     # BOB_SERIAL_PORT environment variable, then the only /dev/serial/by-id device, then
     # /dev/ttyACM0 (see serial_port.choose_servo_port). Older gates ignore this key.
     serial_port: str | None = None
+    # 0.9.1: ``phone_link: {camera: true}`` offers the robot's camera to paired phones (default
+    # off); ``cameras: {oakd: {url: http://127.0.0.1:8787}}`` names loopback camera sources.
+    # Unset: left out of a saved gate.yaml. Older gates ignore both keys.
+    phone_link: dict[str, Any] | None = None
+    cameras: dict[str, Any] | None = None
 
     @classmethod
     def load(cls, path: Path) -> GateConfig:
@@ -432,6 +437,9 @@ class GateConfig:
         normalized_raw["integrations"] = normalize_integrations(normalized_raw.get("integrations"))
         allowed = {f.name for f in cls.__dataclass_fields__.values()}
         filtered = {k: v for k, v in normalized_raw.items() if k in allowed}
+        for key in ("phone_link", "cameras"):
+            if key in filtered and not isinstance(filtered[key], dict):
+                filtered[key] = None  # anything but a mapping leaves the feature off
         if "serial_port" in filtered:
             # A number, true, a list or a relative path is refused, never opened relative to
             # the gate's working folder.
@@ -446,9 +454,10 @@ class GateConfig:
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         data = asdict(self)
-        if data.get("serial_port") is None:
-            # Unset keys stay out of gate.yaml, so a saved file is the same as before the key existed.
-            data.pop("serial_port", None)
+        for key in ("serial_port", "phone_link", "cameras"):
+            if data.get(key) is None:
+                # Unset keys stay out of gate.yaml, so a saved file is the same as before the key existed.
+                data.pop(key, None)
         path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
 
 
