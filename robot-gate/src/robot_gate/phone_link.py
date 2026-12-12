@@ -1233,14 +1233,58 @@ def write_pairing_window(pdir: Path, *, pairing_id: str, expires_at_ms: int, cod
     return d / PAIR_WINDOW_NAME
 
 
+#: The most a pairing window or forward record may hold.
+SMALL_STATE_FILE_MAX = 64 * 1024
+
+
+def read_small_state_file(path: Path) -> str | None:
+    """The text of a small state file of the link (the pairing window, the forward record), read
+    the way :class:`BearerFile` reads the bearer file: opened without following a link and without
+    blocking, so a FIFO or a device in its place is never waited on, and kept only when it is a
+    regular file of at most 64 KiB in UTF-8. None otherwise."""
+    flags = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOCTTY", 0))
+    try:
+        fd = os.open(str(path), flags)
+    except (OSError, ValueError):
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > SMALL_STATE_FILE_MAX:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while total <= SMALL_STATE_FILE_MAX:
+            chunk = os.read(fd, SMALL_STATE_FILE_MAX + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > SMALL_STATE_FILE_MAX:
+            return None
+        return b"".join(chunks).decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    finally:
+        os.close(fd)
+
+
+def _small_json(path: Path) -> Any:
+    text = read_small_state_file(path)
+    if text is None:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
 def close_pairing_window(pdir: Path, *, pairing_id: str | None = None) -> None:
-    """Close the pairing window (only the one for ``pairing_id`` when it is given)."""
+    """Close the pairing window (only the one for ``pairing_id`` when it is given). The file is
+    read as :func:`read_small_state_file` reads it, so this never waits on it."""
     path = Path(pdir) / PAIR_WINDOW_NAME
     if pairing_id is not None:
-        try:
-            doc = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return
+        doc = _small_json(path)
         if not isinstance(doc, dict) or doc.get("pairing_id") != pairing_id:
             return
     with contextlib.suppress(FileNotFoundError):
@@ -1249,11 +1293,9 @@ def close_pairing_window(pdir: Path, *, pairing_id: str | None = None) -> None:
 
 def read_pairing_window(pdir: Path) -> dict[str, Any] | None:
     """The open pairing window (pairing_id, expires_at_ms, code_sha256), or None when there is
-    none, it has expired, or the file is not one the pairing command writes."""
-    try:
-        doc = json.loads((Path(pdir) / PAIR_WINDOW_NAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+    none, it has expired, or the file is not one the pairing command writes (a regular file of
+    at most 64 KiB, read without following a link and without blocking)."""
+    doc = _small_json(Path(pdir) / PAIR_WINDOW_NAME)
     if not isinstance(doc, dict) or doc.get("schema") != PAIR_WINDOW_SCHEMA:
         return None
     wid, exp, code = doc.get("pairing_id"), doc.get("expires_at_ms"), doc.get("code_sha256")
@@ -1291,11 +1333,8 @@ def write_pair_forwarded(pdir: Path, *, pairing_id: str, status: int | None, cod
 
 def read_pair_forwarded(pdir: Path, pairing_id: str) -> dict[str, Any] | None:
     """What the link recorded for ``pairing_id`` (``{"status": int or None, "code": str or None}``),
-    or None when it forwarded nothing for that window."""
-    try:
-        doc = json.loads((Path(pdir) / PAIR_FORWARDED_NAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+    or None when it forwarded nothing for that window (read as :func:`read_small_state_file` reads)."""
+    doc = _small_json(Path(pdir) / PAIR_FORWARDED_NAME)
     if not isinstance(doc, dict) or doc.get("schema") != PAIR_FORWARDED_SCHEMA or doc.get("pairing_id") != pairing_id:
         return None
     status = doc.get("status")
