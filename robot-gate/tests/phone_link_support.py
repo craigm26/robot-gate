@@ -55,6 +55,15 @@ class MockGate:
         # A model of robot-gate's runtime lock: routes in lock_s hold it that long; the stops take it too.
         self.lock_s: dict[str, float] = {}
         self.runtime_lock = threading.Lock()
+        #: GET /v1/camera/frame.jpg (any query): these bytes as image/jpeg, with these headers
+        #: (the gate's own camera headers and some it must never pass on), after camera_delay_s.
+        self.camera_jpeg = b"\xff\xd8\xff\xe0FAKEJPEG-" + secrets.token_hex(8).encode() + b"\xff\xd9"
+        self.camera_headers: list[tuple[str, str]] = [
+            ("X-Camera-Connected", "true"), ("X-Camera-Device", "/dev/video-test"),
+            ("X-Camera-Frame-Age-Ms", "120"), ("Set-Cookie", "session=leak"), ("X-Upstream-Secret", "leak"),
+            ("Server", "mock-gate"),
+        ]
+        self.camera_delay_s = 0.0
         self.active: dict[str, int] = {}
         self.max_active: dict[str, int] = {}
         gate = self
@@ -100,9 +109,27 @@ class MockGate:
                     gate.requests.append(rec)
                 return rec
 
+            def _frame(self):
+                if gate.camera_delay_s:
+                    time.sleep(gate.camera_delay_s)
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    for k, v in gate.camera_headers:
+                        self.send_header(k, v)
+                    self.send_header("Content-Length", str(len(gate.camera_jpeg)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(gate.camera_jpeg)
+                except OSError:
+                    pass  # the link gave up waiting (its camera timeout)
+                self.close_connection = True
+
             def do_GET(self):
                 self._record(b"")
                 work(self.path)
+                if self.path.split("?", 1)[0] == "/v1/camera/frame.jpg":
+                    return self._frame()
                 if self.path in gate.answers:
                     return self._reply(*gate.answers[self.path])
                 if self.path == "/v1/pair/devices":

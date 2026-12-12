@@ -231,7 +231,6 @@ HOSTILE = [
     ("GET", "v1/status"),
     ("GET", "/v1/servos/read?port=/dev/ttyACM0"),
     ("GET", "/v1/servos/read"),
-    ("GET", "/v1/camera/frame.jpg"),
     ("GET", "/v1/camera/stream.mjpg?max_frames=1"),
     ("GET", "/v1/camera/status"),
     ("GET", "/v1/console/state"),
@@ -344,6 +343,11 @@ class TestAllowlist(LinkCase):
         self.assertEqual({p for m, p in pl.BEARER_ROUTES if m == "POST"}, set(SAMPLE_BODIES))
         for method, path in sorted(pl.BEARER_ROUTES):
             with self.subTest(route=(method, path)):
+                if (method, path) == pl.CAMERA:
+                    # Off unless turned on at the robot (tests/test_phone_link_camera.py covers it on).
+                    r = self.req(method, path, bearer=bearer)
+                    self.assertEqual((r.status, r.json()["code"]), (404, "LINK_CAMERA_OFF"))
+                    continue
                 body = sample(path) if method == "POST" else None
                 r = self.req(method, path, body=body, bearer=bearer)
                 self.assertEqual(r.status, 200, r.body)
