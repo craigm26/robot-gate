@@ -30,7 +30,12 @@ GET at all. So the link is the check:
   writes, and are exempt from every request limit. A connection that has sent a stop's request
   line is never closed to make room;
 * ``POST /v1/check`` sends the gate exactly ``{"live": true}``, one at a time, at most once per
-  20 s per device.
+  20 s per device;
+* ``GET /v1/camera/frame.jpg`` (0.9.1) is served only when the camera is turned on at the robot
+  and only to a bearer with the camera scope (a paired phone), at most 2 frames per second per
+  device, on its own limiter and in-flight slots, within 0.6 s, from the gate's cached frame. The
+  frame is passed on and kept nowhere; the log gets one line when a device starts viewing and one
+  when it stops.
 
 This is software with no safety rating (0 PL/SIL). A software HOLD is not an emergency stop:
 the hardwired ISO 13850 E-stop stays within reach.
@@ -75,6 +80,7 @@ from .device_auth import (
     TLS_KEY_NAME,
     DeviceBearerStore,
     ensure_self_signed_cert,
+    required_scope,
     verify_device_bearer_file,
 )
 
@@ -130,7 +136,8 @@ def phone_dir(cell_dir: Path) -> Path:
 
 # --- The allowlist --------------------------------------------------------------
 # Exact byte-for-byte (method, request-target) pairs. No route here takes a query
-# string, so no query string is ever accepted. tests/fixtures/hearaura/gateclient-routes.json
+# string except CAMERA, which takes one of the exact strings in CAMERA_QUERIES; any other
+# query string is never accepted. tests/fixtures/hearaura/gateclient-routes.json
 # holds the same lists as the phone app's side of the contract; a test keeps them equal.
 
 #: Stops. No bearer, never refused by a limit (robot_gate/device_auth.py STOP_ROUTES).
@@ -149,6 +156,24 @@ READY = ("GET", "/v1/ready")
 
 #: The live check: the link writes the body.
 CHECK = ("POST", "/v1/check")
+
+#: One camera frame (robot-gate 0.9.1). The only route that takes a query, and only one of the
+#: exact queries in CAMERA_QUERIES. Off unless turned on at the robot (gate.yaml
+#: ``phone_link.camera: true`` or ``phone serve --camera``); needs the bearer's camera scope.
+#: The link always asks the gate for its cached frame (``cached=1``), so the gate never waits for
+#: a first frame on the link's behalf.
+CAMERA_PATH = "/v1/camera/frame.jpg"
+CAMERA = ("GET", CAMERA_PATH)
+#: Named camera sources a phone may ask for. Without a source the gate picks its default.
+CAMERA_SOURCES: tuple[str, ...] = ("wrist", "oakd")
+#: The exact query strings accepted after "?" on CAMERA_PATH, and the source each names.
+CAMERA_QUERIES: dict[str, str] = {f"source={name}": name for name in CAMERA_SOURCES}
+#: Upstream response headers passed on, on the camera route only, and the values allowed.
+CAMERA_HEADERS: dict[str, re.Pattern[str]] = {
+    "X-Camera-Connected": re.compile(r"true|false"),
+    "X-Camera-Device": re.compile(r"[A-Za-z0-9_./:@-]{1,128}"),
+    "X-Camera-Frame-Age-Ms": re.compile(r"[0-9]{1,10}"),
+}
 
 #: Routes that need a device bearer the gate honours.
 BEARER_ROUTES = frozenset(
@@ -177,6 +202,7 @@ BEARER_ROUTES = frozenset(
         ("POST", "/v1/autonomy/full-auto/heartbeat"),
         ("POST", "/v1/autonomy/full-auto/end"),
         CHECK,
+        CAMERA,
     }
 )
 
@@ -811,6 +837,8 @@ class BearerDevice:
 
     device_id: str
     provisional: bool
+    #: The scopes the gate's bearer file gives the device (robot_gate.device_auth).
+    scopes: tuple[str, ...] = ()
 
 
 class _ParsedBearerStore(DeviceBearerStore):
@@ -972,7 +1000,7 @@ class BearerFile:
                 return None
             flag = getattr(rec, "provisional", None)
             provisional = bool(flag) if isinstance(flag, bool) else snap.provisional.get(rec.device_id, False)
-            return BearerDevice(rec.device_id, provisional)
+            return BearerDevice(rec.device_id, provisional, tuple(getattr(rec, "scopes", ()) or ()))
         except Exception:  # noqa: BLE001
             return None
 
@@ -1135,6 +1163,17 @@ class Config:
     route_rate_burst: int = 2
     ready_rate_per_s: float = 2.0  # GET /v1/ready: at most 2 per second per device
     ready_rate_burst: int = 2
+    #: The camera frame route (CAMERA). Off unless turned on at the robot.
+    camera: bool = False
+    camera_timeout: float = 0.6  # the whole upstream answer, from connect to the last byte
+    camera_rate_per_s: float = 2.0  # per device, its own limiter
+    camera_rate_burst: int = 2
+    #: Per address, in place of the shared per-address limit, so frames (refused or not) never
+    #: spend the requests a card or a /v1/ready read needs.
+    camera_ip_rate_per_s: float = 5.0
+    camera_ip_rate_burst: int = 5
+    camera_slots: int = 2  # its own in-flight slots: a frame never takes a shared one
+    camera_view_idle_s: float = 60.0  # a device stops viewing after this long with no frame
     pair_wrong_per_window: int = PAIR_WRONG_PER_WINDOW
     pair_wrong_per_address_per_s: float = PAIR_WRONG_PER_ADDRESS_PER_S
     device_cache_s: float = 1.0  # the gate's device list (GET /v1/pair/devices); never more than 1 s
@@ -1158,6 +1197,18 @@ class _Reply(Exception):
         self.note = note
 
 
+class _BytesSocket:
+    """A whole upstream answer already read, for http.client.HTTPResponse to parse."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    def makefile(self, *_a: Any, **_k: Any) -> Any:
+        import io
+
+        return io.BytesIO(self._data)
+
+
 class _Evicted(Exception):
     """The connection was closed by the link (ceiling or lifetime); nothing more to do."""
 
@@ -1174,6 +1225,8 @@ class _Request:
     headers: list[tuple[str, str]] | None  # None: the header block did not parse
     header_error: str | None
     leftover: bytes
+    #: CAMERA only: the source the phone named in the query, or None for the gate's default.
+    camera_source: str | None = None
 
 
 @dataclass
@@ -1391,6 +1444,13 @@ class PhoneLink:
         self.rate = RateLimiter(cfg.rate_per_s, cfg.rate_burst)
         self.route_rate = RateLimiter(cfg.route_rate_per_s, cfg.route_rate_burst)
         self.ready_rate = RateLimiter(cfg.ready_rate_per_s, cfg.ready_rate_burst)
+        self.camera_rate = RateLimiter(cfg.camera_rate_per_s, cfg.camera_rate_burst)
+        self.camera_ip_rate = RateLimiter(cfg.camera_ip_rate_per_s, cfg.camera_ip_rate_burst)
+        self._camera_slot = threading.BoundedSemaphore(max(1, int(cfg.camera_slots)))
+        # device id -> [started (monotonic), last frame (monotonic), frames, sources]: who is
+        # viewing now. Memory only; no frame is kept anywhere.
+        self._camera_views: dict[str, list[Any]] = {}
+        self._camera_views_lock = threading.Lock()
         self.pair_wrong_rate = RateLimiter(cfg.pair_wrong_per_address_per_s, 1)
         self._inflight = threading.BoundedSemaphore(cfg.max_inflight)
         self._safety = threading.BoundedSemaphore(cfg.safety_slots)
@@ -1476,6 +1536,7 @@ class PhoneLink:
             "gate_url": f"http://{UPSTREAM_HOST}:{self.cfg.upstream_port}",
             "pid": os.getpid(),
             "version": __version__,
+            "camera": bool(self.cfg.camera),
             "started_at_utc": _utc_now(),
         }
         tmp = d / f".{LISTEN_NAME}.tmp-{os.getpid()}"
@@ -1538,6 +1599,7 @@ class PhoneLink:
 
     def stop(self) -> None:
         self._stopping.set()
+        self._end_camera_views(idle_s=None)
         self._unpublish()
         if self._sock is not None:
             with contextlib.suppress(OSError):
@@ -1651,6 +1713,7 @@ class PhoneLink:
                         reaped.append(c)
             for c in reaped:
                 self._log(c.ip, c.port, "-", "-", "lifetime", c.t0, f"phase={c.phase}")
+            self._end_camera_views(idle_s=self.cfg.camera_view_idle_s)
             if now - last_summary >= self.cfg.log_summary_s:
                 last_summary = now
                 self._flush_log_summary()
@@ -1660,6 +1723,8 @@ class PhoneLink:
     @staticmethod
     def _log_path(target: str) -> str:
         if (("GET", target) in ALLOWED_ROUTES) or (("POST", target) in ALLOWED_ROUTES):
+            return target
+        if target.startswith(CAMERA_PATH + "?") and target[len(CAMERA_PATH) + 1:] in CAMERA_QUERIES:
             return target
         path, sep, _query = target.partition("?")
         shown = path[:96] + ("..." if len(path) > 96 else "") + ("?<query>" if sep else "")
@@ -1833,12 +1898,22 @@ class PhoneLink:
             self._log(ip, port, "-", "-", 400, t0, "bad request line")
             return
         method, target = parsed
-        if parsed not in ALLOWED_ROUTES:
+        route_target, camera_source = target, None
+        if method == "GET" and target.startswith(CAMERA_PATH + "?"):
+            # The one route with a query: exactly one of CAMERA_QUERIES, nothing normalised.
+            camera_source = CAMERA_QUERIES.get(target[len(CAMERA_PATH) + 1:])
+            if camera_source is None:
+                self._send(conn, 400, deny("LINK_CAMERA_SOURCE_UNKNOWN", "ask for source=wrist or source=oakd, "
+                                           "or no source for the robot's default camera"))
+                self._log(ip, port, method, target, 400, t0, "camera-source")
+                return
+            route_target = CAMERA_PATH
+        if (method, route_target) not in ALLOWED_ROUTES:
             self._send(conn, 404, None)  # no detail
             self._log(ip, port, method, target, 404, t0)
             return
         headers, herr = self._parse_headers(rest.split(b"\r\n") if rest else [])
-        req = _Request(method, target, headers, herr, leftover)
+        req = _Request(method, route_target, headers, herr, leftover, camera_source)
         note = ""
         try:
             status, note = self._route(conn, ip, req)
@@ -1903,7 +1978,8 @@ class PhoneLink:
         conn.settimeout(self.cfg.write_timeout)
         conn.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
 
-    def _send(self, conn: ssl.SSLSocket, status: int, body: dict[str, Any] | bytes | None, ctype: str = "application/json") -> None:
+    def _send(self, conn: ssl.SSLSocket, status: int, body: dict[str, Any] | bytes | None, ctype: str = "application/json",
+              extra_headers: list[tuple[str, str]] | None = None) -> None:
         if body is None:
             data = b""
         elif isinstance(body, bytes):
@@ -1918,6 +1994,7 @@ class PhoneLink:
                 "X-Content-Type-Options: nosniff", "Connection: close"]
         if data:
             head.insert(1, f"Content-Type: {ctype}")
+        head[1:1] = [f"{k}: {v}" for k, v in extra_headers or ()]
         try:
             conn.settimeout(self.cfg.write_timeout)
             conn.sendall(("\r\n".join(head) + "\r\n\r\n").encode("ascii") + data)
@@ -1963,6 +2040,79 @@ class PhoneLink:
             return r.status, ctype, data
         finally:
             c.close()
+
+    def _upstream_camera(self, path: str, headers: list[tuple[str, str]]) -> tuple[int, str, bytes, list[tuple[str, str]]]:
+        """GET a camera frame from the gate within camera_timeout in all (connect, headers and every
+        byte of the body); raises TimeoutError past it. Returns the CAMERA_HEADERS whose values
+        are in their allowed form; every other upstream header is dropped."""
+        deadline = time.monotonic() + self.cfg.camera_timeout
+
+        def left() -> float:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("camera frame took too long")
+            return remaining
+
+        lines = [f"GET {path} HTTP/1.1", f"Host: {UPSTREAM_HOST}:{self.cfg.upstream_port}",
+                 *(f"{k}: {v}" for k, v in headers), "Connection: close"]
+        raw = bytearray()
+        sock = socket.create_connection((UPSTREAM_HOST, self.cfg.upstream_port), timeout=left())
+        try:
+            sock.settimeout(left())
+            sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
+            while True:
+                sock.settimeout(left())
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                raw += chunk
+                if len(raw) > MAX_RESPONSE + MAX_HEAD:
+                    raise OSError("upstream answer too large")
+        finally:
+            sock.close()
+        r = http.client.HTTPResponse(_BytesSocket(bytes(raw)))  # type: ignore[arg-type]
+        r.begin()
+        data = r.read(MAX_RESPONSE + 1)
+        if len(data) > MAX_RESPONSE:
+            raise OSError("upstream answer too large")
+        ctype = r.getheader("Content-Type") or "application/json"
+        if len(ctype) > 128 or not re.fullmatch(r"[\x20-\x7e]+", ctype):
+            ctype = "application/json"
+        passed = []
+        for name, form in CAMERA_HEADERS.items():
+            v = r.getheader(name)
+            if v is not None and form.fullmatch(v.strip()):
+                passed.append((name, v.strip()))
+        return r.status, ctype, data, passed
+
+    def _camera_seen(self, device_id: str, source: str | None) -> None:
+        """A frame went to ``device_id``: one line when it starts viewing, none per frame."""
+        now = time.monotonic()
+        with self._camera_views_lock:
+            view = self._camera_views.get(device_id)
+            started = view is None
+            if started:
+                view = self._camera_views[device_id] = [now, now, 0, []]
+            view[1] = now
+            view[2] += 1
+            name = source or "default"
+            if name not in view[3]:
+                view[3].append(name)
+        if started:
+            self._write_line(f"{_utc_now()} camera-view start device={device_id} source={source or 'default'}")
+
+    def _end_camera_views(self, *, idle_s: float | None) -> None:
+        """One line per device that stopped viewing: idle for ``idle_s``, or all (``None``, the link stops)."""
+        now = time.monotonic()
+        ended: list[tuple[str, list[Any]]] = []
+        with self._camera_views_lock:
+            for dev, view in list(self._camera_views.items()):
+                if idle_s is None or now - view[1] >= idle_s:
+                    ended.append((dev, self._camera_views.pop(dev)))
+        for dev, view in ended:
+            why = "link-stopped" if idle_s is None else "idle"
+            self._write_line(f"{_utc_now()} camera-view stop device={dev} frames={view[2]} "
+                             f"seconds={int(round(view[1] - view[0]))} sources={','.join(view[3])} reason={why}")
 
     def _passthrough_headers(self, headers: list[tuple[str, str]]) -> list[tuple[str, str]]:
         out = []
@@ -2153,6 +2303,10 @@ class PhoneLink:
             return listed.get(device_id, False)
 
     def _check_bearer(self, headers: list[tuple[str, str]], route: tuple[str, str]) -> tuple[str, str]:
+        bearer, dev = self._check_bearer_device(headers, route)
+        return bearer, dev.device_id
+
+    def _check_bearer_device(self, headers: list[tuple[str, str]], route: tuple[str, str]) -> tuple[str, BearerDevice]:
         raw = self._header(headers, "authorization")
         m = _DEVICE_BEARER.fullmatch(raw) if raw is not None else None
         if m is None:
@@ -2176,7 +2330,7 @@ class PhoneLink:
         if not live:
             raise _Reply(401, deny("LINK_DEVICE_REVOKED", "the gate no longer lists this device"),
                          f"device={device_id} revoked")
-        return bearer, device_id
+        return bearer, dev
 
     @staticmethod
     def _parse_json_object(body: bytes) -> dict[str, Any]:
@@ -2429,6 +2583,11 @@ class PhoneLink:
         try:
             if route == PAIR_COMPLETE:
                 sem = self._pair_slot
+            elif route == CAMERA:
+                # Its own slots: a frame never holds one a card, a /v1/ready read or a stop needs.
+                sem = self._camera_slot
+                busy = _Reply(429, deny("LINK_CAMERA_BUSY", "frames are already being fetched; try the next "
+                                        "frame; stops are never limited"), "camera-busy")
             elif route == CHECK:
                 sem = self._check_slot
                 busy = _Reply(429, deny("LINK_CHECK_BUSY", "a live check is already running; wait for its result"),
@@ -2440,7 +2599,7 @@ class PhoneLink:
             if not sem.acquire(blocking=False):
                 raise busy
             undo.append(sem.release)
-            if route not in (PAIR_COMPLETE, CHECK) and route not in SAFETY_ROUTES:
+            if route not in (PAIR_COMPLETE, CHECK, CAMERA) and route not in SAFETY_ROUTES:
                 with self._inflight_ip_lock:
                     if self._inflight_by_ip.get(ip, 0) >= self.cfg.max_inflight_per_ip:
                         raise busy
@@ -2474,7 +2633,8 @@ class PhoneLink:
             ct = (self._header(h, "content-type") or "").split(";", 1)[0].strip().lower()
             if ct != "application/json":
                 raise _Reply(415, deny("LINK_UNSUPPORTED_MEDIA_TYPE", "send Content-Type: application/json"), "content-type")
-        if not self.rate.allow(ip):
+        # Frames have their own per-address budget, so they never spend the shared one.
+        if not (self.camera_ip_rate if route == CAMERA else self.rate).allow(ip):
             raise _Reply(429, deny("LINK_RATE_LIMITED", "too many requests; stops are never limited"), "rate")
         if route == HELLO:
             if req.leftover:
@@ -2486,7 +2646,10 @@ class PhoneLink:
         device_id = None
         window = None
         if route in BEARER_ROUTES:
-            bearer, device_id = self._check_bearer(h, route)
+            bearer, dev = self._check_bearer_device(h, route)
+            device_id = dev.device_id
+            if route == CAMERA:
+                self._check_camera(dev)
             fwd.append(("Authorization", f"Bearer {bearer}"))
             if route in COSTLY_ROUTES and not self.route_rate.allow(f"{device_id} {req.target}"):
                 raise _Reply(429, deny("LINK_ROUTE_RATE_LIMITED", "this route is limited per device; "
@@ -2531,6 +2694,8 @@ class PhoneLink:
         elif req.leftover:
             raise _Reply(400, deny("LINK_BAD_REQUEST", "a GET carries no body"), "get-body")
         fwd.extend(self._passthrough_headers(h))
+        if route == CAMERA:
+            return self._camera_frame(conn, ip, req, fwd, device_id)
         with self._slots(route, ip):
             if window is not None and not self._take_window(window):
                 raise _Reply(401, deny("PAIRING_CODE_USED", "this pairing code was already used; run robot-gate "
@@ -2584,6 +2749,42 @@ class PhoneLink:
             self.bearers.refresh()  # so the new phone's first HOLD already names it
             note = "paired" if status == 200 else "pair-forwarded"
         self._send(conn, status, data, ctype)
+        return status, note
+
+    # -- the camera frame --
+
+    def _check_camera(self, dev: BearerDevice) -> None:
+        """The camera route for a device the gate honours (not provisional): the camera scope, the
+        camera turned on at the robot, then the device's own frame limit. Raises _Reply."""
+        if required_scope(*CAMERA) not in dev.scopes:
+            raise _Reply(403, deny("LINK_SCOPE_DENIED", "this device may not view the robot's camera; only a "
+                                   "paired phone may"), f"device={dev.device_id} camera-scope")
+        if not self.cfg.camera:
+            raise _Reply(404, deny("LINK_CAMERA_OFF", "Camera is off at the robot. A person at the robot turns it "
+                                   "on with robot-gate phone on --camera"), f"device={dev.device_id} camera-off")
+        if not self.camera_rate.allow(dev.device_id):
+            raise _Reply(429, deny("LINK_CAMERA_RATE_LIMITED", "at most 2 frames per second from each phone; "
+                                   "stops are never limited"), f"device={dev.device_id} camera-rate")
+
+    def _camera_frame(self, conn: ssl.SSLSocket, ip: str, req: _Request, fwd: list[tuple[str, str]],
+                      device_id: str | None) -> tuple[int, str]:
+        """Forward one frame request: the cached frame (``cached=1``), within camera_timeout, on the
+        camera's own slots. Only CAMERA_HEADERS come back. The frame is sent on and kept nowhere."""
+        query = (f"source={req.camera_source}&" if req.camera_source else "") + "cached=1"
+        with self._slots(CAMERA, ip):
+            if not self._set_phase("busy", self.cfg.camera_timeout + self.cfg.write_timeout + 5.0):
+                raise _Evicted()
+            try:
+                status, ctype, data, passed = self._upstream_camera(f"{CAMERA_PATH}?{query}", fwd)
+            except (socket.timeout, TimeoutError):
+                raise _Reply(504, deny("LINK_CAMERA_TIMEOUT", f"the robot did not send a frame within "
+                                       f"{self.cfg.camera_timeout:g} s"), f"device={device_id} camera-timeout") from None
+            except (OSError, http.client.HTTPException):
+                raise _Reply(502, deny("LINK_GATE_UNREACHABLE", "the gate did not answer"), "upstream") from None
+        if 200 <= status < 300 and device_id:
+            self._camera_seen(device_id, req.camera_source)  # before the answer: its close may linger
+        self._send(conn, status, data, ctype, extra_headers=passed)
+        note = f"device={device_id}" if device_id else ""
         return status, note
 
     # -- the link's own answers --

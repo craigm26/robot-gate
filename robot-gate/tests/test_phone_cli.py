@@ -539,6 +539,7 @@ def test_status_when_on(env) -> None:
         f"  Certificate: {pl.grouped(link.pin)}",
         f"  Service:     {UNIT} active",
         "  Pairing:     closed",
+        "  Camera:      off",
         f"Gate: {env.gate.url} (robot-gate 0.0.0-test), cell {env.cell}",
         "Phones paired: 1",
         f'  {rec.device_id}  phone   paired   2026-12-11T00:00:00Z  "Test iPhone"',

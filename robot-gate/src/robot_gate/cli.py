@@ -6100,6 +6100,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Replace the phone link's certificate. Every phone must pair again",
     )
+    p_pon.add_argument(
+        "--camera",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Let paired phones view the robot's camera (one frame at a time, never stored); --no-camera "
+        "turns it off (default: keep what the link's service says; off on a new one)",
+    )
     p_pon.set_defaults(func=_cmd_phone_on)
 
     p_poff = phone_sub.add_parser(
@@ -6171,6 +6178,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="NAME",
         help="Accept only these named poses in a move (repeatable; default: the gate decides)",
+    )
+    p_psv.add_argument(
+        "--camera",
+        action="store_true",
+        help="Let paired phones view the robot's camera (also on when gate.yaml says phone_link: camera: true)",
     )
     p_psv.set_defaults(func=_cmd_phone_serve)
 
