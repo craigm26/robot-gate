@@ -464,6 +464,32 @@ def gate_secret_paths(root: Path, config: Any) -> list[Path]:
     return out
 
 
+# --- The phone link (robot_gate.phone_link) ------------------------------------
+
+#: The phone link's own state under the cell: its TLS certificate and key, listen.json and the
+#: pairing window. Mode 0700.
+PHONE_LINK_DIR_REL = ".robot-gate/phone"
+PHONE_LINK_CERT_NAME = "cert.pem"
+PHONE_LINK_KEY_NAME = "key.pem"
+
+
+def verify_device_bearer_file(path: Path, token: str) -> DeviceRecord | None:
+    """Check ``token`` against the gate's bearer store file as it is on disk now.
+
+    For a process other than the gate, such as the phone link. The gate writes this file on
+    every issue and every revoke before it answers, so reading it again on each request means
+    a device revoked at the gate is refused here on the next request. The file is parsed by
+    ``DeviceBearerStore`` itself and compared with its constant-time ``verify``, so the two can
+    never disagree about the format. A missing, unreadable or corrupt file accepts nothing.
+    """
+    return DeviceBearerStore(Path(path)).verify(token)
+
+
+def phone_link_secret_paths(root: Path) -> list[Path]:
+    """The phone link's secret files under the cell ``root`` (its TLS private key)."""
+    return [Path(root) / PHONE_LINK_DIR_REL / PHONE_LINK_KEY_NAME]
+
+
 __all__ = [
     "ALL_DEVICE_SCOPES",
     "CONSOLE_ONLY_ROUTES",
@@ -473,6 +499,9 @@ __all__ = [
     "DeviceRecord",
     "HoldRateLimiter",
     "PAIRING_COMPLETE_ROUTE",
+    "PHONE_LINK_CERT_NAME",
+    "PHONE_LINK_DIR_REL",
+    "PHONE_LINK_KEY_NAME",
     "ROUTE_SCOPES",
     "SCOPE_AUTHORIZE",
     "SCOPE_HEARTBEAT",
@@ -487,6 +516,8 @@ __all__ = [
     "ensure_self_signed_cert",
     "format_fingerprint",
     "gate_secret_paths",
+    "phone_link_secret_paths",
     "required_scope",
     "secret_file_problems",
+    "verify_device_bearer_file",
 ]

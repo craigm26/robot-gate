@@ -22,6 +22,7 @@ Commands:
   robot-gate compliance-pack Generate or offline-verify ISO 10218:2025 & EU 2023/1230 compliance dossiers
   robot-gate handover        1-command offline handover wizard (init, foreseen, change check, EU 2023/1230 pack, passport, buyer guide)
   robot-gate vault           Opt-in Hosted Fleet Receipt Vault sync (`push` / `status`; zero phone-home without key)
+  robot-gate phone           The phone link: HTTPS for paired phones (`on`, `off`, `status`, `list`, `remove`, `serve`)
 """
 
 from __future__ import annotations
@@ -2254,6 +2255,42 @@ def _cmd_compliance_pack(args: argparse.Namespace) -> int:
         print(f"  Verify      : robot-gate compliance-pack --verify {pack.zip_path}")
         _print_next_actions_footer(root)
     return 0
+
+
+def _cmd_phone_serve(args: argparse.Namespace) -> int:
+    from .phone_cli import cmd_serve
+
+    return cmd_serve(args)
+
+
+def _cmd_phone_on(args: argparse.Namespace) -> int:
+    from .phone_cli import cmd_on
+
+    return cmd_on(args)
+
+
+def _cmd_phone_off(args: argparse.Namespace) -> int:
+    from .phone_cli import cmd_off
+
+    return cmd_off(args)
+
+
+def _cmd_phone_status(args: argparse.Namespace) -> int:
+    from .phone_cli import cmd_status
+
+    return cmd_status(args)
+
+
+def _cmd_phone_list(args: argparse.Namespace) -> int:
+    from .phone_cli import cmd_list
+
+    return cmd_list(args)
+
+
+def _cmd_phone_remove(args: argparse.Namespace) -> int:
+    from .phone_cli import cmd_remove
+
+    return cmd_remove(args)
 
 
 def _cmd_vault_push(args: argparse.Namespace) -> int:
@@ -5335,6 +5372,88 @@ def build_parser() -> argparse.ArgumentParser:
     p_vc.add_argument("--vault-url", default=None, help="Override Vault changes API URL")
     p_vc.add_argument("--json", action="store_true", help="Output structured JSON")
     p_vc.set_defaults(func=_cmd_vault_push_changes)
+
+    p_phone = sub.add_parser(
+        "phone",
+        help="The phone link: robot-gate's own HTTPS listener for paired phones on this network",
+    )
+    phone_sub = p_phone.add_subparsers(dest="phone_cmd", required=True)
+
+    def _phone_common(p: argparse.ArgumentParser, *, json_flag: bool = True) -> None:
+        p.add_argument("--dir", default=None, help="Cell folder (default: the running gate's, else .)")
+        p.add_argument(
+            "--gate",
+            default=None,
+            help="The gate on this machine (default: GRAFT_CELL_URL or http://127.0.0.1:8785)",
+        )
+        if json_flag:
+            p.add_argument("--json", action="store_true", help="Output structured JSON")
+
+    def _phone_listen(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--port", type=int, default=8795, help="Port phones connect to (default: 8795)")
+        p.add_argument(
+            "--bind",
+            default="lan",
+            help="Address to listen on; 'lan' (default) is the LAN address of the default route",
+        )
+        p.add_argument("--host", default=None, metavar="NAME", help="Name phones are given (default: <hostname>.local when it answers by mDNS)")
+        p.add_argument("--ip", default=None, metavar="ADDRESS", help="Give phones this IP address instead of a name")
+        p.add_argument(
+            "--surface",
+            action="append",
+            default=None,
+            metavar="NAME",
+            help="An app's own name for a person on the phone (repeatable; default: only 'phone')",
+        )
+        p.add_argument(
+            "--model-surface",
+            action="append",
+            default=None,
+            metavar="NAME",
+            help="An app's prefix for a model proposing a dry run through the phone (repeatable)",
+        )
+
+    p_pon = phone_sub.add_parser(
+        "on", help="Turn the phone link on: make its certificate, start its service, print the address phones use"
+    )
+    _phone_common(p_pon)
+    _phone_listen(p_pon)
+    p_pon.set_defaults(func=_cmd_phone_on)
+
+    p_poff = phone_sub.add_parser(
+        "off",
+        help="Turn the phone link off. Phones can no longer reach this robot, including their HOLD button",
+    )
+    _phone_common(p_poff)
+    p_poff.set_defaults(func=_cmd_phone_off)
+
+    p_pst = phone_sub.add_parser(
+        "status",
+        help="Show whether the phone link is on, its address, and which phones are paired (public facts only)",
+    )
+    _phone_common(p_pst)
+    p_pst.set_defaults(func=_cmd_phone_status)
+
+    p_pls = phone_sub.add_parser("list", help="List paired phones and pinned approvers (public facts only)")
+    _phone_common(p_pls)
+    p_pls.set_defaults(func=_cmd_phone_list)
+
+    p_prm = phone_sub.add_parser("remove", help="Stop a phone reaching the gate (a person at the robot only)")
+    p_prm.add_argument("device_id", metavar="ID", help="Device id from robot-gate phone list")
+    _phone_common(p_prm, json_flag=False)
+    p_prm.set_defaults(func=_cmd_phone_remove)
+
+    p_psv = phone_sub.add_parser("serve", help="Run the phone link in the foreground (what its service runs)")
+    _phone_common(p_psv, json_flag=False)
+    _phone_listen(p_psv)
+    p_psv.add_argument(
+        "--pose",
+        action="append",
+        default=None,
+        metavar="NAME",
+        help="Accept only these named poses in a move (repeatable; default: the gate decides)",
+    )
+    p_psv.set_defaults(func=_cmd_phone_serve)
 
     p_bnd = sub.add_parser(
         "boundary",

@@ -55,3 +55,21 @@ io.open = _guarded_builtin_open
 @pytest.fixture(autouse=True)
 def _no_real_serial(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BOB_SERIAL_PORT", "/nonexistent/robot-gate-test-serial")
+
+
+@pytest.fixture(autouse=True)
+def _no_real_service_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test may run the real systemctl or loginctl. Tests that need them install a fake."""
+    from robot_gate import phone_cli
+
+    def _refuse(argv, **_kw):  # type: ignore[no-untyped-def]
+        raise AssertionError(f"tests must not run {list(argv)[:3]}; replace phone_cli.run_service_tool")
+
+    monkeypatch.setattr(phone_cli, "run_service_tool", _refuse)
+
+
+@pytest.fixture(autouse=True)
+def _private_runtime_dir(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """A gate made in a test writes its clear token file to a temporary folder, never to this
+    user's real runtime folder (where a real gate on the same machine keeps its own)."""
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path_factory.mktemp("xdg-runtime")))
