@@ -693,11 +693,17 @@ def check_point_tool(envelope: dict[str, Any]) -> str | None:
 _NOT_MOTION = ("state", "status", "estop", "estop.clear", "stop", "hold", "report")
 
 
+#: The check point stays at or above this height when the workspace has room there (Bob's
+#: workspace reaches 0.3 m below the table plane, z = 0; a check point under it reads wrong).
+CHECK_POINT_MIN_Z_M = 0.05
+
+
 def pick_check_point(envelope: dict[str, Any]) -> tuple[list[float], float] | None:
     """The point inside the workspace box farthest from its walls and from every exclusion zone,
-    and a slow speed under the cell's limit (at most 0.05 m/s, half the limit). None when the
-    envelope allows no motion tool the gate would use (``check_point_tool``) or no point keeps
-    1 cm from every wall."""
+    and a slow speed under the cell's limit (at most 0.05 m/s, half the limit). Points at or above
+    ``CHECK_POINT_MIN_Z_M`` come first; a lower point only when none of those keeps 1 cm from every
+    wall. None when the envelope allows no motion tool the gate would use (``check_point_tool``)
+    or no point keeps 1 cm from every wall."""
     try:
         ws = envelope["workspace"]
         lo = [float(x) for x in ws["min"]]
@@ -713,6 +719,8 @@ def pick_check_point(envelope: dict[str, Any]) -> tuple[list[float], float] | No
     if not math.isfinite(vmax):
         return None
     best, best_m = None, 0.01
+    high, high_key = None, (0.01, -math.inf)
+    mid = [(lo[a] + hi[a]) / 2 for a in range(3)]
     steps = 8
     for i in range(1, steps):
         for j in range(1, steps):
@@ -723,6 +731,12 @@ def pick_check_point(envelope: dict[str, Any]) -> tuple[list[float], float] | No
                     m = min(m, _outside_margin(p, elo, ehi))
                 if m > best_m:
                     best, best_m = p, m
+                # Among equal margins, the point nearest the workspace's middle (not the first found).
+                key = (round(m, 9), -round(math.dist(p, mid), 9))
+                if p[2] >= CHECK_POINT_MIN_Z_M and m > 0.01 and key > high_key:
+                    high, high_key = p, key
+    if high is not None:
+        best = high
     if best is None:
         return None
     speed = min(0.05, vmax / 2) if vmax > 0 else 0.0
