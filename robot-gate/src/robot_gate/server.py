@@ -25,6 +25,7 @@ import re
 import secrets
 import select
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -1912,6 +1913,8 @@ class RobotGateRuntime:
             self.estop_latched = True
             self.estop_reason = restored_reason
         self._hold_file_error: str | None = None
+        # The reason this runtime last wrote to hold.json with success (None: not written by it).
+        self._hold_file_reason: str | None = None
         resolved_wd_url = (
             watchdog_url if watchdog_url is not None else (os.environ.get("GRAFT_WATCHDOG_URL") or "")
         ).strip()
@@ -4060,14 +4063,29 @@ class RobotGateRuntime:
 
     def _persist_hold(self) -> None:
         """Write hold.json for the current HOLD; remember the error instead of raising."""
+        reason = self.estop_reason or "operator_software_hold"
         try:
-            write_hold_file(self.root, self.estop_reason or "operator_software_hold")
+            write_hold_file(self.root, reason)
             self._hold_file_error = None
+            self._hold_file_reason = reason
         except Exception as exc:  # noqa: BLE001 - the latch already holds in memory
             self._hold_file_error = str(exc) if isinstance(exc, HoldFileError) else type(exc).__name__
+            self._hold_file_reason = None
 
     def _hold_file_step(self) -> None:
-        """The HOLD step that keeps hold.json (with this HOLD's reason). Raises on failure."""
+        """The HOLD step that keeps hold.json (with this HOLD's reason). Raises on failure.
+
+        Not written and fsynced again when this gate's earlier write worked, with this reason,
+        and the file is still there (a release may have removed it): a repeat HOLD writes
+        nothing. Only looks at the file (lstat), never opens it."""
+        reason = self.estop_reason or "operator_software_hold"
+        if self._hold_file_error is None and self._hold_file_reason == reason:
+            try:
+                present = stat.S_ISREG(os.lstat(self.root / HOLD_FILE_REL).st_mode)
+            except OSError:
+                present = False
+            if present:
+                return
         self._persist_hold()
         if self._hold_file_error is not None:
             raise HoldFileError(self._hold_file_error)
@@ -4238,6 +4256,7 @@ class RobotGateRuntime:
             # the next start.
             try:
                 remove_hold_file(self.root)
+                self._hold_file_reason = None
             except HoldFileError as exc:
                 msg = f"the HOLD stays latched: {exc}. Fix that and release again."
                 append_audit_record(
