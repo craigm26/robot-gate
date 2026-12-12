@@ -125,11 +125,14 @@ def check_single_flight(root: Path, *, wait: bool = True) -> Iterator[None]:
         finally:
             _CHECK_THREAD_LOCK.release()
         return
+    from .state_files import open_state_file
+
     lock_path = Path(root) / CHECK_LOCK_REL
     unavailable = "the check lock file cannot be opened by this user"
     try:
         make_private_dir(lock_path.parent)
-        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+        # A regular file only, opened without blocking and without following a link.
+        fd = open_state_file(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     except OSError as exc:
         raise CheckLockUnavailable(unavailable) from exc
     try:
@@ -147,27 +150,47 @@ def check_single_flight(root: Path, *, wait: bool = True) -> Iterator[None]:
         os.close(fd)
 
 
-def check_lock_busy(root: Path) -> bool:
-    """True when something holds this cell's check lock now (a check in any process, or a
-    serving gate whose motors are armed). Only looks: a lock for a moment, nothing created. A
-    lock file that is missing or cannot be opened counts as free (no check can hold it)."""
+#: What :func:`check_lock_state` says.
+CHECK_LOCK_FREE = "free"
+CHECK_LOCK_BUSY = "busy"
+CHECK_LOCK_UNUSABLE = "unavailable"
+
+
+def check_lock_state(root: Path) -> str:
+    """``"busy"`` when something holds this cell's check lock now (a check in any process, or a
+    serving gate whose motors are armed); ``"free"`` when nothing does or the file is missing;
+    ``"unavailable"`` when what is there cannot be used as the lock (not a regular file, a link,
+    or a file this user cannot open or lock). Only looks: a lock for a moment, nothing created,
+    and never waits (a FIFO or a device in its place is refused at once)."""
+    from .state_files import open_state_file
+
     if fcntl is None:  # pragma: no cover - non-POSIX
-        return _CHECK_THREAD_LOCK.locked()
+        return CHECK_LOCK_BUSY if _CHECK_THREAD_LOCK.locked() else CHECK_LOCK_FREE
     try:
-        fd = os.open(str(Path(root) / CHECK_LOCK_REL), os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+        fd = open_state_file(Path(root) / CHECK_LOCK_REL, os.O_RDONLY)
+    except FileNotFoundError:
+        return CHECK_LOCK_FREE
     except OSError:
-        return False
+        return CHECK_LOCK_UNUSABLE
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return True
+            return CHECK_LOCK_BUSY
         except OSError:
-            return False
+            return CHECK_LOCK_UNUSABLE
         fcntl.flock(fd, fcntl.LOCK_UN)
-        return False
+        return CHECK_LOCK_FREE
     finally:
         os.close(fd)
+
+
+def check_lock_busy(root: Path) -> bool:
+    """True when something holds this cell's check lock now (a check in any process, or a
+    serving gate whose motors are armed). Only looks, and never waits. A lock file that cannot
+    be used is not "busy" here, and it is never free either: :func:`check_lock_state` says
+    ``"unavailable"`` for it, and no check can run while it is so."""
+    return check_lock_state(root) == CHECK_LOCK_BUSY
 
 
 #: Cells whose check lock a gate in this process holds because its motors are armed.
@@ -301,10 +324,14 @@ def acquire_serve_lock(root: Path, *, wait_s: float = 1.0) -> ServeLock:
 def serving_gate_info(root: Path) -> dict[str, Any] | None:
     """None when no gate serves this cell (its serve lock is free or has never existed), else
     what the serving gate wrote (pid, host, port; empty when unreadable). Only looks: a shared
-    lock for a moment, nothing written. A lock file this user cannot open counts as serving."""
+    lock for a moment, nothing written, never waits. A lock file this user cannot open, or one
+    that is not a regular file, counts as serving."""
+    from .state_files import open_state_file
+
     lock_path = Path(root) / SERVE_LOCK_REL
     try:
-        fd = os.open(str(lock_path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+        # A regular file only, opened without blocking: a FIFO or a link there never waits.
+        fd = open_state_file(lock_path, os.O_RDONLY)
     except FileNotFoundError:
         return None
     except OSError:

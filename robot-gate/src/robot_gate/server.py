@@ -127,7 +127,9 @@ from .gate import (
     CODE_CHECK_LOCK_UNAVAILABLE,
     CheckBusy,
     CheckLockUnavailable,
-    check_lock_busy,
+    CHECK_LOCK_BUSY,
+    CHECK_LOCK_UNUSABLE,
+    check_lock_state,
     note_armed_check_lock,
     GateAlreadyServing,
     GateConfig,
@@ -363,6 +365,11 @@ CHECK_LOCK_UNAVAILABLE_REASON = (
     "checked or recorded. At the robot, make the cell folder's files belong to the user that "
     "runs the gate."
 )
+#: Why the motors are not armed when the check lock file cannot be used (same words as above).
+CHECK_LOCK_UNUSABLE_ARM_REASON = (
+    "the robot cannot open the lock file that keeps live checks one at a time, so the motors stay "
+    "disarmed. At the robot, make the cell folder's files belong to the user that runs the gate"
+)
 #: The gate cannot read its approvers or its spent approvals: no approval could be accepted.
 CODE_APPROVALS_UNAVAILABLE = "APPROVALS_UNAVAILABLE"
 
@@ -421,20 +428,28 @@ class HoldFileError(OSError):
     """The HOLD file could not be written or removed. The message names no path."""
 
 
+#: The HOLD file the gate writes is a few hundred bytes; a larger one is not read.
+HOLD_FILE_MAX_BYTES = 64 * 1024
+
+
 def read_hold_file(root: Path) -> tuple[bool, str | None]:
     """``(latched, reason)`` from ``<cell>/.robot-gate/hold.json``. No file: not latched (a cell
-    made before 0.9.0 has none). A file, link or folder there that cannot be read as a HOLD
-    record: latched. Only reads."""
+    made before 0.9.0 has none). Anything else there that is not a readable regular file of at
+    most 64 KiB holding a HOLD record (a FIFO, a device, a link, a folder, a huge or torn file):
+    latched. Only reads, and never waits: the file is opened without blocking and without
+    following a link."""
+    from .state_files import read_state_file
+
     path = Path(root) / HOLD_FILE_REL
     try:
-        os.lstat(path)
+        raw = read_state_file(path, HOLD_FILE_MAX_BYTES)
     except FileNotFoundError:
         return False, None
     except OSError:
         return True, "hold_file_unreadable"
     try:
-        doc = json.loads(path.read_bytes().decode("utf-8"))
-    except (OSError, ValueError, UnicodeDecodeError):
+        doc = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return True, "hold_file_unreadable"
     if not isinstance(doc, dict):
         return True, "hold_file_unreadable"
@@ -2038,6 +2053,7 @@ class RobotGateRuntime:
         # begin can never revoke a device in the middle of its completion or its enrollment.
         self._pairing_flow_lock = threading.RLock()
         self._armed_lock_guard = threading.Lock()
+        self._armed_lock_unusable = False
         self._last_commit_refusal: str | None = None
         # Signature and receipt results for GET /v1/ready and the request-time refusals.
         self._ready_cache = _StatKeyedCache()
@@ -2091,8 +2107,10 @@ class RobotGateRuntime:
 
     def _take_armed_check_lock(self) -> bool:
         """Take the cell's check lock for as long as the motors are armed. False when a check
-        holds it now (in this gate or another process). A lock file that cannot be opened
-        counts as taken: no check can run then either."""
+        holds it now (in this gate or another process), and False when the lock file cannot be
+        used (not a regular file, a link, or not openable or lockable by this user):
+        ``_armed_lock_unusable`` then says so. Never waits."""
+        self._armed_lock_unusable = False
         if fcntl is None:  # pragma: no cover - non-POSIX
             return not self._check_lock.locked()
         with self._armed_lock_guard:
@@ -2100,11 +2118,13 @@ class RobotGateRuntime:
                 return True
             try:
                 from .secret_modes import make_private_dir
+                from .state_files import open_state_file
 
                 make_private_dir((self.root / CHECK_LOCK_REL).parent)
-                fd = os.open(str(self.root / CHECK_LOCK_REL), os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
+                fd = open_state_file(self.root / CHECK_LOCK_REL, os.O_RDWR | os.O_CREAT, 0o600)
             except OSError:
-                return True
+                self._armed_lock_unusable = True
+                return False
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -2112,7 +2132,8 @@ class RobotGateRuntime:
                 return False
             except OSError:
                 os.close(fd)
-                return True
+                self._armed_lock_unusable = True
+                return False
             self._armed_lock_fd = fd
             note_armed_check_lock(self.root, True)
             return True
@@ -2141,19 +2162,31 @@ class RobotGateRuntime:
                 pass
 
     def check_running_reason(self) -> str | None:
-        """Why the motors cannot be armed now because a check runs (None when none does): a
-        check or a baseline in this gate, or a check of this cell in another process."""
+        """Why the motors cannot be armed now because of the check lock (None when nothing
+        stops it): a check or a baseline in this gate, a check of this cell in another process,
+        or a check lock file that cannot be used (it is never taken as free). Never waits."""
         if self._check_lock.locked():
             return "a live check is running; arm after it"
-        if self._armed_lock_fd is None and check_lock_busy(self.root):
-            return "a check of this cell is running on this computer; arm after it"
+        if self._armed_lock_fd is None:
+            state = check_lock_state(self.root)
+            if state == CHECK_LOCK_BUSY:
+                return "a check of this cell is running on this computer; arm after it"
+            if state == CHECK_LOCK_UNUSABLE:
+                return CHECK_LOCK_UNUSABLE_ARM_REASON
         return None
+
+    def _commit_check_words(self) -> str:
+        """Why :meth:`_commit_armed` refused with ``CHECK_NOT_NOW``, in plain words."""
+        if self._armed_lock_unusable:
+            return CHECK_LOCK_UNUSABLE_ARM_REASON
+        return "a check started just before the motors were armed; the motors stay disarmed"
 
     def _commit_armed(self) -> bool:
         """Set the mode to armed unless a HOLD is latched or a check runs (the caller holds the
         lock). Returns True only when the motors are armed, this gate holds the check lock, and
         no HOLD is latched after the write. ``_last_commit_refusal`` says why it was not."""
         self._last_commit_refusal = None
+        self._armed_lock_unusable = False
         if self.estop_latched:
             self._last_commit_refusal = CODE_SOFTWARE_HOLD_LATCHED
             return False
@@ -3005,7 +3038,7 @@ class RobotGateRuntime:
             # arm the motors after the HOLD is released.
             if not self._commit_armed():
                 if self._last_commit_refusal == CODE_CHECK_NOT_NOW:
-                    msg = "a check started just before the motors were armed; the motors stay disarmed"
+                    msg = self._commit_check_words()
                     code = CODE_CHECK_NOT_NOW
                 else:
                     msg = self._hold_refusal_message("arm")
@@ -4887,10 +4920,7 @@ class RobotGateRuntime:
                 arm_ok, arm_msg, arm_receipt = self._arm_preconditions()
                 if arm_ok and not self._commit_armed():
                     if self._last_commit_refusal == CODE_CHECK_NOT_NOW:
-                        arm_ok, arm_msg = False, (
-                            f"{CODE_CHECK_NOT_NOW}: a check started just before the motors were armed; "
-                            "the motors stay disarmed."
-                        )
+                        arm_ok, arm_msg = False, f"{CODE_CHECK_NOT_NOW}: {self._commit_check_words()}."
                     else:
                         # A HOLD latched after the checks: the latch wins.
                         arm_ok, arm_msg = False, (
