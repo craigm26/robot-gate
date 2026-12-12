@@ -8,11 +8,12 @@ phone link) and the chess bridge talk only to the gate, never to a sidecar port.
   ``GET /frame.jpg``) on loopback, at the URL in gate.yaml (``cameras: {oakd: {url: ...}}``,
   default ``http://127.0.0.1:8787``), with a short timeout.
 * Any further camera is one gate.yaml line (``cameras: {board: {url: http://127.0.0.1:8790}}``),
-  served by the same code. Only loopback URLs are ever fetched.
+  served by the same code. Only loopback URLs are ever fetched, straight to the host in the URL:
+  no proxy, and a redirect is a failure, never followed.
 
 Any failure gives the gate's placeholder JPEG with ``X-Camera-Connected: false``; a frame is
-never an error. ``cached=1`` answers from what the gate already holds and never waits: the first
-such request starts a fetch in the background and answers with the placeholder.
+never an error. ``cached=1`` starts at most one fetch in the background and waits for it at most
+``CACHED_WAIT_S``, then answers from what the gate holds (the placeholder when it holds nothing).
 
 Frames of a home: the gate keeps only the newest frame of each source in memory, never on
 disk, and logs no frame. Information only (0 PL/SIL); a frame is never a gate bound.
@@ -20,12 +21,13 @@ disk, and logs no frame. Information only (0 PL/SIL); a frame is never a gate bo
 
 from __future__ import annotations
 
+import http.client
+import io
 import re
+import socket
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from datetime import datetime
 from typing import Any
 
@@ -34,8 +36,13 @@ OAKD_SOURCE = "oakd"
 DEFAULT_OAKD_URL = "http://127.0.0.1:8787"
 #: The sidecar's colour frame route (oakd_depth.py: ``GET /frame.jpg``).
 OAKD_FRAME_PATH = "/frame.jpg"
-#: The whole fetch, from connect to the last byte.
+#: The whole fetch, from connect to the last byte (one deadline for every step).
 FETCH_TIMEOUT_S = 0.6
+#: The most a ``cached=1`` request waits for the fetch it starts, so a frame through the phone
+#: link is fresh (under the app's 1 s LIVE age) and the link's 0.6 s bound still holds.
+CACHED_WAIT_S = 0.3
+#: The most header bytes taken from a camera's answer.
+MAX_HEAD_BYTES = 64 * 1024
 #: A frame older than this is not shown as connected (the wrist camera uses the same 5 s).
 CONNECTED_MAX_AGE_S = 5.0
 MAX_FRAME_BYTES = 4 * 1024 * 1024
@@ -99,21 +106,65 @@ class HttpFrameSource:
         self._error: str | None = None if self.url else "no loopback URL is configured for this camera"
         self._fetching = False
 
+    def _get(self) -> tuple[int, http.client.HTTPMessage, bytes]:
+        """One GET of the frame, straight to the loopback host in the URL (no proxy, no redirect),
+        within ``timeout_s`` in all: connect, the request, the headers and every byte of the body.
+        Raises TimeoutError past it."""
+        assert self.url is not None
+        parts = urllib.parse.urlsplit(self.url + self.path)
+        host, port = parts.hostname or "127.0.0.1", parts.port or 80
+        deadline = time.monotonic() + self.timeout_s
+
+        def left() -> float:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("the frame came too late")
+            return remaining
+
+        request = (f"GET {parts.path or '/'} HTTP/1.1\r\nHost: {parts.netloc}\r\nAccept: image/jpeg\r\n"
+                   "Connection: close\r\n\r\n").encode("latin-1")
+        raw = bytearray()
+        want: int | None = None
+        sock = socket.create_connection((host, port), timeout=left())
+        try:
+            sock.settimeout(left())
+            sock.sendall(request)
+            while True:
+                sock.settimeout(left())
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                raw += chunk
+                if len(raw) > MAX_FRAME_BYTES + MAX_HEAD_BYTES:
+                    raise ValueError("the answer is too large for a frame")
+                if want is None:
+                    end = raw.find(b"\r\n\r\n")
+                    if end < 0:
+                        if len(raw) > MAX_HEAD_BYTES:
+                            raise ValueError("the answer's headers are too large")
+                        continue
+                    found = re.search(rb"(?im)^content-length:[ \t]*(\d{1,12})[ \t]*$", bytes(raw[:end]))
+                    want = end + 4 + int(found.group(1)) if found else -1
+                if want >= 0 and len(raw) >= want:
+                    break  # a keep-alive camera need not close the connection
+        finally:
+            sock.close()
+        resp = http.client.HTTPResponse(_BytesSocket(bytes(raw)))  # type: ignore[arg-type]
+        resp.begin()
+        body = resp.read(MAX_FRAME_BYTES + 1)
+        return resp.status, resp.msg, body
+
     def _fetch(self) -> None:
         if self.url is None:
             return
-        started = time.monotonic()
         try:
-            req = urllib.request.Request(self.url + self.path, headers={"Accept": "image/jpeg"})
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:  # noqa: S310 - loopback only
-                body = resp.read(MAX_FRAME_BYTES + 1)
-                if resp.status != 200 or len(body) > MAX_FRAME_BYTES or not body.startswith(b"\xff\xd8"):
-                    raise ValueError(f"not a JPEG frame (HTTP {resp.status}, {len(body)} bytes)")
-                if time.monotonic() - started > self.timeout_s * 2:
-                    raise TimeoutError("the frame came too late")
-                device = resp.headers.get("X-Camera-Device") or self.default_device
-                age = _captured_age_s(resp.headers.get("X-Captured-At"), time.time())
-                connected = (resp.headers.get("X-Camera-Connected") or "true").strip().lower() != "false"
+            status, headers, body = self._get()
+            # Any other answer, a redirect included, is a failure: it is never followed.
+            if status != 200 or len(body) > MAX_FRAME_BYTES or not body.startswith(b"\xff\xd8"):
+                raise ValueError(f"not a JPEG frame (HTTP {status}, {len(body)} bytes)")
+            device = headers.get("X-Camera-Device") or self.default_device
+            age = _captured_age_s(headers.get("X-Captured-At"), time.time())
+            connected = (headers.get("X-Camera-Connected") or "true").strip().lower() != "false"
             if not connected:
                 raise ValueError("the camera says it is not connected")
             with self._lock:
@@ -152,6 +203,16 @@ class HttpFrameSource:
             age_s = self._age_at_fetch_s + (time.monotonic() - self._fetched_mono)
             connected = age_s < CONNECTED_MAX_AGE_S
             return (self._jpeg if connected else None), connected, self._device, int(age_s * 1000), self._error
+
+
+class _BytesSocket:
+    """A whole HTTP answer already read, for ``http.client.HTTPResponse`` to parse."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    def makefile(self, *_a: Any, **_k: Any) -> io.BytesIO:
+        return io.BytesIO(self._data)
 
 
 def camera_config(config: Any) -> dict[str, dict[str, Any]]:
