@@ -4,8 +4,9 @@ The gate keeps its signing key, TLS key and cell memory under ``.robot-gate/``.
 A secret file's own mode (0600) protects nothing when its folder lets another
 user replace the file, so the folders matter as much as the files:
 
-* ``.robot-gate/keys``, ``.robot-gate/tls``, ``.robot-gate/memory`` and the
-  folder of a configured private key outside the cell: owner only (0700).
+* ``.robot-gate/keys``, ``.robot-gate/tls``, ``.robot-gate/memory``,
+  ``.robot-gate/phone`` (the phone link's key) and the folder of a configured
+  private key outside the cell: owner only (0700).
 * ``.robot-gate`` itself: no write for group or others.
 * Secret files: owner only (0600); see ``device_auth.gate_secret_paths``.
 
@@ -26,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 #: Folders that hold secrets: no group or other bit at all.
-PRIVATE_DIRS_REL = (".robot-gate/keys", ".robot-gate/tls", ".robot-gate/memory")
+PRIVATE_DIRS_REL = (".robot-gate/keys", ".robot-gate/tls", ".robot-gate/memory", ".robot-gate/phone")
 #: The state folder: group and others must not be able to write (add, remove or rename) in it.
 STATE_DIR_REL = ".robot-gate"
 

@@ -15,9 +15,14 @@ device may call at all.
 * **TLS.** ``robot-gate serve --tls`` makes a self-signed certificate on first
   run. Its SHA-256 fingerprint is printed on the gate console only; the phone
   pins it from the pairing QR shown on that console.
+* **Provisional bearers.** A phone that paired with a match-code client gets a
+  provisional bearer. The gate honours it for nothing that changes state until a
+  person at the robot types the phone's match code; then it becomes a full
+  bearer. The gate revokes it when its enrollment expires, locks, or a new
+  pairing starts.
 * **Key file modes.** ``robot-gate serve`` refuses to start when a secret file
-  (cell signing key, TLS key, bearer store, clear token file) is readable by its
-  group or by others.
+  (cell signing key, TLS key, phone link key, bearer store, clear token file) is
+  readable by its group or by others.
 
 All of this is software with no safety rating (0 PL/SIL). None of it replaces
 the hardwired ISO 13850 emergency stop.
@@ -109,7 +114,19 @@ ROUTE_SCOPES: dict[str, str] = {
     "/v1/autonomy/full-auto/request": SCOPE_AUTHORIZE,
     "/v1/autonomy/full-auto/activate": SCOPE_AUTHORIZE,
     "/v1/autonomy/full-auto/heartbeat": SCOPE_HEARTBEAT,
+    # The live check is a request to read the gate's own hardware, never an approval.
+    "/v1/check": SCOPE_PROPOSE,
 }
+
+#: The one route a provisional bearer (paired, match code not yet typed at the robot) may
+#: call. Stops need no bearer at all. Every other route the gate checks a bearer on answers
+#: 403 ``DEVICE_PROVISIONAL`` for it.
+PROVISIONAL_ALLOWED: frozenset[tuple[str, str]] = frozenset({("GET", "/v1/ready")})
+
+
+def provisional_allows(method: str, path: str) -> bool:
+    """True when a provisional bearer may call ``method path`` (only ``GET /v1/ready``)."""
+    return (method.upper(), path) in PROVISIONAL_ALLOWED
 
 
 def required_scope(method: str, path: str) -> str | None:
@@ -153,6 +170,11 @@ class DeviceRecord:
     revoke_reason: str | None = None
     principal_id: str | None = None
     last_used_at_utc: str | None = None
+    #: The pairing session this device completed (public; ``phone pair`` waits for it).
+    pairing_id: str | None = None
+    #: True until a person at the robot confirmed the device's match code. A provisional
+    #: bearer changes nothing at the gate (see ``PROVISIONAL_ALLOWED``).
+    provisional: bool = False
 
     def public_view(self) -> dict[str, Any]:
         """Everything except the token hash."""
@@ -167,6 +189,8 @@ class DeviceRecord:
             "revoke_reason": self.revoke_reason,
             "principal_id": self.principal_id,
             "last_used_at_utc": self.last_used_at_utc,
+            "pairing_id": self.pairing_id,
+            "provisional": self.provisional,
         }
 
 
@@ -205,6 +229,9 @@ class DeviceBearerStore:
                     revoke_reason=raw.get("revoke_reason"),
                     principal_id=raw.get("principal_id"),
                     last_used_at_utc=raw.get("last_used_at_utc"),
+                    pairing_id=raw.get("pairing_id") if isinstance(raw.get("pairing_id"), str) else None,
+                    # Files written before 0.9.0 have no member: those devices are full.
+                    provisional=raw.get("provisional") is True,
                 )
             except (KeyError, TypeError):
                 continue
@@ -227,8 +254,13 @@ class DeviceBearerStore:
         kind: str = "phone",
         scopes: Iterable[str] | None = None,
         principal_id: str | None = None,
+        pairing_id: str | None = None,
+        provisional: bool = False,
     ) -> tuple[DeviceRecord, str]:
-        """Issue a new bearer. Returns (record, token); the token is not stored and not shown again."""
+        """Issue a new bearer. Returns (record, token); the token is not stored and not shown again.
+
+        ``provisional=True`` issues a bearer the gate honours for nothing that changes state
+        until :meth:`confirm` makes it full."""
         if kind not in DEVICE_KIND_SCOPES:
             raise ValueError(f"unknown device kind {kind!r} (expected one of {sorted(DEVICE_KIND_SCOPES)})")
         allowed = DEVICE_KIND_SCOPES[kind]
@@ -245,6 +277,8 @@ class DeviceBearerStore:
             token_sha256=_token_hash(token),
             issued_at_utc=_utc(),
             principal_id=principal_id,
+            pairing_id=pairing_id,
+            provisional=bool(provisional),
         )
         with self._lock:
             self._devices[rec.device_id] = rec
@@ -281,6 +315,28 @@ class DeviceBearerStore:
             if rec is not None:
                 rec.principal_id = principal_id
                 self._save()
+
+    def confirm(self, device_id: str, principal_id: str) -> DeviceRecord | None:
+        """Make a device's bearer full and give it its principal (after the match code).
+
+        Returns the record, or None when the device is unknown or revoked."""
+        with self._lock:
+            rec = self._devices.get(device_id)
+            if rec is None or rec.revoked:
+                return None
+            rec.principal_id = principal_id
+            rec.provisional = False
+            self._save()
+            return rec
+
+    def get(self, device_id: str) -> DeviceRecord | None:
+        with self._lock:
+            return self._devices.get(device_id)
+
+    def provisional_device_ids(self) -> list[str]:
+        """Devices whose bearer is live and still provisional."""
+        with self._lock:
+            return [r.device_id for r in self._devices.values() if r.provisional and not r.revoked]
 
     def devices(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -436,8 +492,40 @@ def secret_file_problems(paths: Iterable[Path | None]) -> list[str]:
     return problems
 
 
+CLEAR_TOKEN_FILE_NAME = "graft-clear.token"
+
+
+def clear_token_paths(environ: Any = None) -> list[Path]:
+    """Where the gate writes its per-boot clear token, in the order it tries them.
+
+    The one list: the gate's writer (``server._write_ephemeral_clear_token``) writes the token
+    to the first of these it can create; ``gate_secret_paths`` lists them all for the mode
+    check; a console command that needs the token looks here. This function returns paths
+    only. It never reads, creates or lists a file.
+
+    1. ``$XDG_RUNTIME_DIR/graft-clear.token`` when ``XDG_RUNTIME_DIR`` is set;
+    2. ``/run/user/<uid>/graft-clear.token`` when it is not set (a systemd user service has it
+       set to that folder, so a shell without it still finds the service's file);
+    3. ``<temp dir>/graft-clear-<uid>.token``.
+    """
+    import tempfile
+
+    env = os.environ if environ is None else environ
+    out: list[Path] = []
+    xdg = (env.get("XDG_RUNTIME_DIR") or "").strip()
+    uid_part = str(os.getuid()) if hasattr(os, "getuid") else str(os.getpid())
+    if xdg:
+        out.append(Path(xdg) / CLEAR_TOKEN_FILE_NAME)
+    elif hasattr(os, "getuid"):
+        out.append(Path("/run/user") / uid_part / CLEAR_TOKEN_FILE_NAME)
+    out.append(Path(tempfile.gettempdir()) / f"graft-clear-{uid_part}.token")
+    return out
+
+
 def gate_secret_paths(root: Path, config: Any) -> list[Path]:
-    """The secret files robot-gate serve checks before it starts."""
+    """The secret files robot-gate serve checks before it starts (and ``secret_modes``
+    reports): cell keys, the TLS key, the phone link's key, the bearer store and the clear
+    token files."""
     from .gate import _resolve_signing_key_path
 
     root = Path(root)
@@ -453,14 +541,9 @@ def gate_secret_paths(root: Path, config: Any) -> list[Path]:
         out.append(keys_dir / name)
     out.append(root / ".robot-gate" / "autonomy_totp.key")
     out.append(root / TLS_DIR_REL / TLS_KEY_NAME)
+    out.extend(phone_link_secret_paths(root))
     out.append(root / DEVICE_BEARERS_REL)
-    xdg = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
-    if xdg:
-        out.append(Path(xdg) / "graft-clear.token")
-    if hasattr(os, "getuid"):
-        import tempfile
-
-        out.append(Path(tempfile.gettempdir()) / f"graft-clear-{os.getuid()}.token")
+    out.extend(clear_token_paths())
     return out
 
 
@@ -492,6 +575,7 @@ def phone_link_secret_paths(root: Path) -> list[Path]:
 
 __all__ = [
     "ALL_DEVICE_SCOPES",
+    "CLEAR_TOKEN_FILE_NAME",
     "CONSOLE_ONLY_ROUTES",
     "DEVICE_BEARERS_REL",
     "DEVICE_KIND_SCOPES",
@@ -502,6 +586,7 @@ __all__ = [
     "PHONE_LINK_CERT_NAME",
     "PHONE_LINK_DIR_REL",
     "PHONE_LINK_KEY_NAME",
+    "PROVISIONAL_ALLOWED",
     "ROUTE_SCOPES",
     "SCOPE_AUTHORIZE",
     "SCOPE_HEARTBEAT",
@@ -513,10 +598,12 @@ __all__ = [
     "TLS_DIR_REL",
     "TLS_KEY_NAME",
     "cert_fingerprint_sha256",
+    "clear_token_paths",
     "ensure_self_signed_cert",
     "format_fingerprint",
     "gate_secret_paths",
     "phone_link_secret_paths",
+    "provisional_allows",
     "required_scope",
     "secret_file_problems",
     "verify_device_bearer_file",

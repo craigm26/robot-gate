@@ -1330,15 +1330,13 @@ def _authority_details(approval: Any, lease_ticket: Any, plan_hash: str) -> dict
 
 
 def _write_ephemeral_clear_token(token: str) -> Path | None:
-    """Persist ephemeral clear token with 0600 mode outside the workspace (NEVER inside .robot-gate/)."""
-    xdg_dir = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
-    candidates: list[Path] = []
-    if xdg_dir:
-        candidates.append(Path(xdg_dir) / "graft-clear.token")
-    uid_part = str(os.getuid()) if hasattr(os, "getuid") else str(os.getpid())
-    candidates.append(Path(tempfile.gettempdir()) / f"graft-clear-{uid_part}.token")
+    """Persist ephemeral clear token with 0600 mode outside the workspace (NEVER inside .robot-gate/).
 
-    for path in candidates:
+    Written to the first path of ``device_auth.clear_token_paths()`` that can be created: the
+    same list the secret-mode check and the console commands use."""
+    from .device_auth import clear_token_paths
+
+    for path in clear_token_paths():
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
