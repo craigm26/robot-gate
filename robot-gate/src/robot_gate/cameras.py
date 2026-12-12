@@ -179,6 +179,54 @@ def phone_camera_offered(config: Any) -> bool:
     return isinstance(section, dict) and section.get("camera") is True
 
 
+#: The words a device bearer gets when gate.yaml does not offer the camera (the link uses them too).
+CAMERA_OFF_WORDS = ("Camera is off at the robot. A person at the robot turns it on with phone_link: camera: true "
+                    "in the cell's gate.yaml")
+
+
+def device_camera_refusal(request: Any, runtime: Any, path: str) -> tuple[int, dict[str, Any], dict[str, str] | None] | None:
+    """Who may use a camera route, decided for a device bearer on every bind (FIXLIST-091 C1, C2).
+
+    ``(status, body, headers)`` to refuse, or None to serve. A caller with no device bearer (the
+    workbench and the chess bridge on this machine, or the GRAFT_API_TOKEN holder) is not decided
+    here: the gate's middleware already did. A device bearer needs the camera scope (the
+    middleware checks it only for callers from another machine, so it is checked again here for
+    one on this machine, such as the phone link forwarding a phone's bearer), and then the
+    camera must be offered in gate.yaml (``phone_link: {camera: true}``), the same value
+    ``/v1/ready`` reports as ``camera.offered``."""
+    from .device_auth import TOKEN_PREFIX, provisional_allows, required_scope
+    from .hitl import deny_body
+
+    device = getattr(request.state, "device", None)
+    if device is None:
+        scheme, _, presented = (request.headers.get("authorization") or "").strip().partition(" ")
+        presented = presented.strip() if scheme.lower() == "bearer" else ""
+        if not presented.startswith(TOKEN_PREFIX):
+            return None
+        runtime.expire_pairing_enrollments()
+        device = runtime.device_bearers.verify(presented)
+    need = required_scope("GET", path)
+    refusal: tuple[int, str, str] | None = None
+    if device is None:
+        refusal = (401, "DEVICE_BEARER_INVALID", "unknown or revoked device bearer")
+    elif device.provisional and not provisional_allows("GET", path):
+        refusal = (403, "DEVICE_PROVISIONAL",
+                   "this phone is paired but not confirmed yet: type its match code at the robot first")
+    elif need is None or need not in device.scopes:
+        refusal = (403, "DEVICE_SCOPE_DENIED", f"this device bearer has no '{need or 'console'}' scope for {path}")
+    if refusal is not None:
+        status, code, words = refusal
+        client = getattr(request, "client", None)
+        runtime.refusal_rows.note("device.bearer", code, (client.host if client else "") or "unknown",
+                                  {"endpoint": path, "code": code,
+                                   "device_id": device.device_id if device is not None else None,
+                                   "scope_needed": need})
+        return status, deny_body(code, words), ({"WWW-Authenticate": "Bearer"} if status == 401 else None)
+    if not phone_camera_offered(runtime.config):
+        return 404, deny_body("CAMERA_OFF", CAMERA_OFF_WORDS), None
+    return None
+
+
 class CameraSources:
     """The gate's named camera sources: ``wrist`` (the gripper camera manager) plus HTTP ones."""
 

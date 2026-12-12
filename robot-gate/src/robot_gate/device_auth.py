@@ -68,14 +68,16 @@ SCOPE_AUTHORIZE = "authorize"
 SCOPE_HEARTBEAT = "heartbeat"
 #: Software hold. Listed for completeness: stop routes need no bearer at all.
 SCOPE_HOLD = "hold"
-#: Read a camera frame (GET /v1/camera/frame.jpg). A frame of a home is more than a status
+#: Any camera route (GET /v1/camera/frame.jpg, stream.mjpg, status). A frame of a home is more than a status
 #: read, so it has its own scope, given by default only to the phone kind (0.9.1).
 SCOPE_CAMERA = "camera"
 
 ALL_DEVICE_SCOPES = (SCOPE_READ, SCOPE_PROPOSE, SCOPE_AUTHORIZE, SCOPE_HEARTBEAT, SCOPE_HOLD, SCOPE_CAMERA)
 
-#: GET routes that need the camera scope instead of read.
-CAMERA_ROUTES = frozenset({"/v1/camera/frame.jpg"})
+#: GET routes that need the camera scope instead of read: every route under /v1/camera/ (the
+#: frame, the MJPEG stream and the camera's status), on every bind.
+CAMERA_ROUTES = frozenset({"/v1/camera/frame.jpg", "/v1/camera/stream.mjpg", "/v1/camera/status"})
+CAMERA_ROUTE_PREFIX = "/v1/camera/"
 
 #: The phone's scopes as robot-gate 0.9.0 wrote them, before the camera scope existed. A phone
 #: record holding exactly these is given the camera scope when the file is read
@@ -150,7 +152,7 @@ def provisional_allows(method: str, path: str) -> bool:
 def required_scope(method: str, path: str) -> str | None:
     """The scope a device bearer needs for ``method path``, or None if no device bearer may call it."""
     if method.upper() == "GET":
-        return SCOPE_CAMERA if path in CAMERA_ROUTES else SCOPE_READ
+        return SCOPE_CAMERA if path in CAMERA_ROUTES or path.startswith(CAMERA_ROUTE_PREFIX) else SCOPE_READ
     if path in CONSOLE_ONLY_ROUTES:
         return None
     if path in STOP_ROUTES:
