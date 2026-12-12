@@ -4847,7 +4847,11 @@ class RobotGateRuntime:
         def refuse(code: str, reason: str, *, touch_activity: bool = True) -> tuple[int, dict[str, Any]]:
             words = bob_sequence.words_for(code)
             if touch_activity:
-                self.activity.refused(plan, plan_hash, proposer, code=code, words=words)
+                # "Refused" only when the card is gone or spent; a card still waiting stays
+                # waiting_approval (the person may still approve it).
+                cur = self.hitl.current_pending()
+                if cur is None or cur.plan_hash != plan_hash:
+                    self.activity.refused(plan, plan_hash, proposer, code=code, words=words)
             try:
                 append_audit_record(
                     audit_path,
@@ -10947,6 +10951,19 @@ def create_app(
             plan_doc = bob_sequence.canonical_sequence(payload)
         except bob_sequence.SequenceInvalid as exc:
             return JSONResponse(status_code=422, content=deny_body(bob_sequence.CODE_INVALID, str(exc), approved=False))
+        running = runtime._sequence_run
+        if running is not None and running.running:
+            # One sequence at a time: no second card (and no /v1/activity change) while one runs.
+            return JSONResponse(
+                status_code=200,
+                content=deny_body(
+                    bob_sequence.CODE_RUNNING,
+                    "a bob.sequence is running; propose the next one when GET /v1/activity says it is done",
+                    approved=False,
+                    plan_kind=kind,
+                    words=bob_sequence.words_for(bob_sequence.CODE_RUNNING),
+                ),
+            )
         prov_ok, prov_msg = runtime._verify_manifest_and_envelope_provenance()
         if not prov_ok:
             runtime.hitl.record_outcome(proposer, denied=True)

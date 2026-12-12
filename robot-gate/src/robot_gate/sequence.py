@@ -345,8 +345,15 @@ class Activity:
             out.append({"name": str(s.get("name") or ""), "status": status})
         return out
 
+    def _other_run(self, plan_hash: str | None) -> bool:
+        """True while a sequence runs that is not ``plan_hash``: its record is not overwritten."""
+        snap = self._snap
+        return snap["state"] == "running" and snap["plan_hash"] != plan_hash
+
     def waiting(self, plan: Mapping[str, Any], plan_hash: str, proposer_id: str, expires_ms: int) -> None:
         with self._write:
+            if self._snap["state"] == "running":
+                return  # a sequence runs: its record stays (the gate refuses a second dry run)
             self._expires_ms = int(expires_ms)
             self._set(
                 state="waiting_approval",
@@ -384,11 +391,15 @@ class Activity:
 
     def at_step(self, run: SequenceRun, index: int) -> None:
         with self._write:
+            if self._snap["plan_hash"] != run.plan_hash:
+                return
             self._set(steps=self._steps(run.plan, index - 1, index), current=index)
 
     def done(self, run: SequenceRun) -> None:
         n = len(run.plan.get("steps") or [])
         with self._write:
+            if self._snap["plan_hash"] != run.plan_hash:
+                return
             self._set(
                 state="done",
                 steps=self._steps(run.plan, n - 1, None),
@@ -399,6 +410,8 @@ class Activity:
     def refused(self, plan: Mapping[str, Any] | None, plan_hash: str | None, proposer_id: str | None, *,
                 code: str, words: str) -> None:
         with self._write:
+            if self._other_run(plan_hash):
+                return
             self._expires_ms = None
             changes: dict[str, Any] = {
                 "state": "refused",
@@ -413,6 +426,8 @@ class Activity:
     def stopped(self, run: SequenceRun, index: int, *, code: str, words: str) -> None:
         name = str((run.plan.get("steps") or [{}])[index].get("name") or "") if index >= 0 else ""
         with self._write:
+            if self._snap["plan_hash"] != run.plan_hash:
+                return
             self._set(
                 state="stopped",
                 steps=self._steps(run.plan, run.last_executed, index),
