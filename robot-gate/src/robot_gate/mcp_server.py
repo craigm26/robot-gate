@@ -1928,6 +1928,7 @@ def _hold_one_gate(
     reason: str,
     deadline: float,
     out: dict[str, Any],
+    wire: dict[str, Any] | None = None,
 ) -> None:
     """POST /v1/hold to one gate, then read which cell it serves (GET /v1/ready). Fills ``out``.
     Never raises. ``target``: host, port, schemes (tried in order), pin (SHA-256 of the cell's
@@ -1937,13 +1938,20 @@ def _hold_one_gate(
     Every https exchange takes whatever certificate the peer presents and hashes it. A gate whose
     certificate is not the pin, or any TLS gate when there is no pin, still gets the HOLD: a HOLD
     carries no secret, and a stop is never withheld. Such a gate is sent nothing else and is
-    never counted as this cell's (``out["error"]`` is then ``_CERT_NOT_THIS_CELLS``)."""
+    never counted as this cell's (``out["error"]`` is then ``_CERT_NOT_THIS_CELLS``).
+
+    ``wire`` (from ``_hold_serving_gate``) lists each open socket with the time its attempt
+    ends, so the caller can shut it down to wake a read that is still waiting. Once the caller
+    has set ``wire["stopped"]`` no new connection is made."""
     import hashlib
     import http.client
     import socket
     import ssl
+    import threading
     import time
 
+    if wire is None:
+        wire = {"lock": threading.Lock(), "stopped": False, "socks": []}
     host, port, pin = str(target["host"]), int(target["port"]), target.get("pin")
     unverified = False  # an https peer whose certificate is not known to be this cell's
 
@@ -1955,14 +1963,22 @@ def _hold_one_gate(
 
         conns: list[Any] = []
         raw_sock = socket.create_connection((host, port), timeout=remaining())
-        entry = {"sock": raw_sock}
+        entry = {"sock": raw_sock, "until": until, "cut": False}
+        with wire["lock"]:
+            if wire["stopped"]:
+                raw_sock.close()
+                raise TimeoutError("the time for the HOLD is up")
+            wire["socks"].append(entry)
         try:
             if scheme == "https":
                 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
                 ctx.check_hostname = False
                 ctx.verify_mode = ssl.CERT_NONE  # the certificate is compared with the pin below
                 sock: Any = ctx.wrap_socket(raw_sock, server_hostname=host, do_handshake_on_connect=False)
-                entry["sock"] = sock  # the descriptor moved to the TLS socket
+                with wire["lock"]:
+                    entry["sock"] = sock  # the descriptor moved to the TLS socket
+                    if entry["cut"] or wire["stopped"]:
+                        raise TimeoutError("no reply in time")
                 sock.do_handshake()
                 der = sock.getpeercert(binary_form=True) or b""
                 if not pin or hashlib.sha256(der).hexdigest() != pin:
@@ -1978,12 +1994,21 @@ def _hold_one_gate(
             sock.settimeout(remaining())
             resp = conn.getresponse()
             raw = resp.read(65536)
+            if entry["cut"]:
+                raise TimeoutError("no reply in time")
             try:
                 doc = json.loads(raw or b"{}")
             except ValueError:
                 doc = None
             return int(resp.status), doc
+        except Exception:
+            if entry["cut"]:
+                raise TimeoutError("no reply in time") from None
+            raise
         finally:
+            with wire["lock"]:
+                if entry in wire["socks"]:
+                    wire["socks"].remove(entry)
             for c in conns:
                 c.close()
             entry["sock"].close()
@@ -2011,7 +2036,7 @@ def _hold_one_gate(
         try:
             status, doc = exchange(scheme, "POST", "/v1/hold", body, until)
         except Exception as exc:  # noqa: BLE001 - nothing answered; said so
-            if i + 1 < len(schemes) and isinstance(exc, next_scheme_cures):
+            if i + 1 < len(schemes) and isinstance(exc, next_scheme_cures) and not wire["stopped"]:
                 continue
             out["error"] = f"{type(exc).__name__}: {exc}"[:240]
             out["say"] = f"no gate answered at {out['url']} ({out['error']})"
@@ -2066,8 +2091,11 @@ def _hold_serving_gate(
     latched and its ``/v1/ready`` names this cell (``cell``: a dict, or a callable returning
     one, with ``ruri`` and ``cell_id``). A TLS gate is counted only when the cell has a pin and
     the gate presents that certificate; any other TLS gate gets the HOLD and nothing else. Waits
-    at most ``timeout_s`` in all. Never raises."""
+    at most ``timeout_s`` in all; a worker still busy then has its socket shut down and is
+    reported as no reply. Never raises."""
+    import copy
     import os
+    import socket
     import threading
     import time
     import urllib.parse
@@ -2107,8 +2135,10 @@ def _hold_serving_gate(
         elif not any(same(t["host"]) == same(e_host) and t["port"] == e_port for t in targets):
             targets.append({"host": e_host, "port": e_port, "schemes": [scheme], "pin": pin if scheme == "https" else None})
 
+    # Each worker fills its own dict. The reply holds copies taken when the wait ends, so
+    # nothing a late worker writes reaches it.
     results: list[dict[str, Any]] = []
-    threads: list[threading.Thread] = []
+    workers: list[tuple[threading.Thread, dict[str, Any], dict[str, Any]]] = []
     for t in targets:
         res: dict[str, Any] = {
             "url": _gate_url(t["schemes"][0], t["host"], t["port"]),
@@ -2120,21 +2150,54 @@ def _hold_serving_gate(
             "error": None,
         }
         results.append(res)
+        own = dict(res)
+        wire: dict[str, Any] = {"lock": threading.Lock(), "stopped": False, "socks": []}
         th = threading.Thread(
-            target=_hold_one_gate, args=(t, reason, deadline, res), name="robot-gate-mcp-hold", daemon=True
+            target=_hold_one_gate, args=(t, reason, deadline, own, wire), name="robot-gate-mcp-hold", daemon=True
         )
         th.start()
-        threads.append(th)
+        workers.append((th, own, wire))
     # This cell's own name, read while the HOLD is on its way.
     try:
         mine = cell() if callable(cell) else cell
     except Exception:  # noqa: BLE001 - nothing to compare with
         mine = None
-    for th in threads:
-        th.join(max(0.0, deadline - time.monotonic()))
+
+    def shut(entry: dict[str, Any]) -> None:
+        # A close from another thread does not wake a blocked read on Linux; a shutdown does.
+        entry["cut"] = True
+        try:
+            entry["sock"].shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # already closed or never connected
+
+    # Wait for the workers; shut a socket whose attempt has used up its share of the time.
+    while True:
+        alive = [w for w in workers if w[0].is_alive()]
+        now = time.monotonic()
+        if not alive or now >= deadline:
+            break
+        for _th, _own, wire in alive:
+            with wire["lock"]:
+                for entry in wire["socks"]:
+                    if not entry["cut"] and entry["until"] <= now:
+                        shut(entry)
+        alive[0][0].join(min(0.02, max(0.0, deadline - now)))
+    finished: list[bool] = []
+    for (th, own, wire), res in zip(workers, results):
+        done = not th.is_alive()
+        if not done:
+            with wire["lock"]:
+                wire["stopped"] = True
+                for entry in wire["socks"]:
+                    shut(entry)
+            res["url"] = str(own.get("url") or res["url"])  # the address it was trying
+        else:
+            res.update(copy.deepcopy(own))
+        finished.append(done)
     says: list[str] = []
-    for t, th, res in zip(targets, threads, results):
-        if th.is_alive():
+    for t, done, res in zip(targets, finished, results):
+        if not done:
             res["error"] = res["error"] or f"no reply within {timeout_s:g} s"
             res["answered"] = False
             res["say"] = f"no reply from {res['url']} within {timeout_s:g} s; it may or may not have latched"

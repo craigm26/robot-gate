@@ -354,6 +354,141 @@ def test_a_plain_gate_is_latched_for_this_cell_when_the_cell_keeps_an_old_certif
     assert sg["url"] == gate.url and sg["hold_latched"] is True and sg["error"] is None
 
 
+class DripGate:
+    """Accepts, starts a reply and then sends one byte every 0.3 s. ``finish()`` sends the rest of
+    a latched HOLD reply at once and closes. Connections after that are closed at once."""
+
+    def __init__(self) -> None:
+        import socket
+
+        self.s = socket.socket()
+        self.s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.s.bind(("127.0.0.1", 0))
+        self.s.listen(16)
+        self.port = int(self.s.getsockname()[1])
+        self.finished = threading.Event()
+        self.closed = threading.Event()
+        self.threads: list[threading.Thread] = []
+        th = threading.Thread(target=self._accept, daemon=True)
+        th.start()
+        self.threads.append(th)
+
+    def _accept(self) -> None:
+        self.s.settimeout(0.1)
+        while not self.closed.is_set():
+            try:
+                c, _ = self.s.accept()
+            except OSError:
+                continue
+            if self.finished.is_set():
+                c.close()
+                continue
+            th = threading.Thread(target=self._drip, args=(c,), daemon=True)
+            th.start()
+            self.threads.append(th)
+
+    def _drip(self, c: Any) -> None:
+        import time
+
+        try:
+            c.sendall(b"HTTP/1.1 200 OK\r\nX-Slow: ")
+            while not self.finished.wait(0.3):
+                if self.closed.is_set():
+                    return
+                c.sendall(b"a")
+            body = json.dumps({"hold_latched": True, "estop_latched": True, "hold_complete": True}).encode()
+            c.sendall(
+                b"\r\nContent-Type: application/json\r\nContent-Length: "
+                + str(len(body)).encode()
+                + b"\r\nConnection: close\r\n\r\n"
+                + body
+            )
+            time.sleep(0.1)
+        except OSError:
+            pass
+        finally:
+            c.close()
+
+    def finish(self) -> None:
+        self.finished.set()
+
+    def close(self) -> None:
+        self.finished.set()
+        self.closed.set()
+        for th in self.threads:
+            th.join(2.0)
+        self.s.close()
+
+
+def _hold_threads() -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t.name == "robot-gate-mcp-hold" and t.is_alive()]
+
+
+@pytest.mark.parametrize("cell_cert", [True, False])
+def test_the_reply_does_not_change_after_it_is_returned(tmp_path: Path, monkeypatch: Any, cell_cert: bool) -> None:
+    """A gate that drips its reply past the time cap: the tool returns within the cap, says no
+    reply came in time, and what it returned stays as it was when the gate answers later."""
+    import copy
+    import time
+
+    from robot_gate.device_auth import TLS_DIR_REL, ensure_self_signed_cert
+
+    srv = _server(tmp_path, monkeypatch)
+    if cell_cert:  # https first (refused at once by the plain peer), then http drips past the cap
+        ensure_self_signed_cert(srv.root / TLS_DIR_REL)
+    gate = DripGate()
+    lock = _serve_lock(srv.root, "127.0.0.1", gate.port)
+    monkeypatch.delenv("GRAFT_CELL_URL", raising=False)
+    try:
+        t0 = time.monotonic()
+        out = srv._call_tool("robot_estop", {"reason": "drip"})
+        took = time.monotonic() - t0
+        before = copy.deepcopy(out)
+        gate.finish()
+        time.sleep(1.0)
+    finally:
+        lock.release()
+        gate.close()
+    time.sleep(1.0)
+    assert took < 3.5
+    assert out == before
+    g = out["serving_gate"]["gates"][0]
+    assert g["answered"] is False and g["hold_latched"] is False and g["gate_reports_latched"] is False
+    assert "hold_complete" not in g and "robot" not in g
+    if cell_cert:
+        assert g["say"] == f"no reply from http://127.0.0.1:{gate.port} within 3 s; it may or may not have latched"
+    assert _hold_threads() == []
+
+
+@pytest.mark.parametrize("cell_cert", [True, False])
+def test_no_worker_thread_outlives_the_call(tmp_path: Path, monkeypatch: Any, cell_cert: bool) -> None:
+    """The gate keeps dripping after the tool returned: its socket is shut at the deadline, so
+    no worker thread is left a second later."""
+    import time
+
+    from robot_gate.device_auth import TLS_DIR_REL, ensure_self_signed_cert
+
+    srv = _server(tmp_path, monkeypatch)
+    if cell_cert:  # https first (refused at once by the plain peer), then http drips past the cap
+        ensure_self_signed_cert(srv.root / TLS_DIR_REL)
+    gate = DripGate()
+    lock = _serve_lock(srv.root, "127.0.0.1", gate.port)
+    monkeypatch.delenv("GRAFT_CELL_URL", raising=False)
+    try:
+        t0 = time.monotonic()
+        srv._call_tool("robot_estop", {"reason": "drip"})
+        took = time.monotonic() - t0
+        time.sleep(1.0)
+        left_while_dripping = _hold_threads()
+    finally:
+        lock.release()
+        gate.close()
+    time.sleep(1.0)
+    assert took < 3.5
+    assert left_while_dripping == []
+    assert _hold_threads() == []
+
+
 def test_a_gate_that_never_answers_costs_at_most_the_time_cap(tmp_path: Path, monkeypatch: Any) -> None:
     import socket
     import time
