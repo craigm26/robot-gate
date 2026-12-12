@@ -6,8 +6,9 @@ commands (no fake gate), in temporary cells on loopback.
 - One serve lock: while a real `serve` holds ``.robot-gate/serve.lock``, `install-systemd
   --user-unit --now` starts nothing and a second `serve` exits 2 with GATE_ALREADY_SERVING.
 - Upgrade: a cell as 0.8.0 left it, served by this code, works with `go-live --check`, `phone
-  status`, `go-live` and `phone pair` with no manual step. Lock files and the HOLD file appear
-  only when first needed.
+  status`, `go-live` and `phone pair` with no manual step. Its 0.8.0 phone record is not an
+  approver's phone, so `go-live` names `robot-gate phone pair` first; after a pairing, `go-live`
+  goes on. Lock files and the HOLD file appear only when first needed.
 
 Made-up keys and tokens only. The servo reads are the mock bus of ``test_hitl_authorize.make_cell``;
 systemctl and loginctl are always faked (tests/conftest.py refuses the real ones).
@@ -420,12 +421,13 @@ def test_a_080_cell_works_with_every_command_and_makes_files_only_when_needed(
     assert "Approvers pinned in ROBOT.md: 2" in text, text
     assert _present(rig.root) == set()
 
-    # go-live: the rest pose, the live check and a check run, with no manual step.
+    # go-live: the 0.8.0 phone record is not an approver's phone (its key was never confirmed
+    # by this gate), so the first step is a pairing. Nothing is written.
     rc, term = go(rig, ["", ""])
     out_text = term.text()
-    assert rc == 0, out_text
-    assert "[ok] Recorded the arm's rest pose." in out_text and f"[ok] {golive.CHECK_RUN_DONE}" in out_text
-    assert _present(rig.root) == {".robot-gate/check.lock"}
+    assert rc != 0 and "Traceback" not in out_text, out_text
+    assert out_text.rstrip().splitlines()[-1] == "Run: robot-gate phone pair", out_text
+    assert _present(rig.root) == set()
 
     # phone pair with a simulated phone: enrolled, ROBOT.md re-signed under the new manifest lock.
     person = Person(rig, Phone("approver-after-upgrade"))
@@ -433,8 +435,15 @@ def test_a_080_cell_works_with_every_command_and_makes_files_only_when_needed(
     text = plain(term.text())
     assert rc == 0, text
     assert "Enrolled. This phone can approve on" in text
-    assert _present(rig.root) == {".robot-gate/check.lock", ".robot-gate/manifest.lock"}
+    assert _present(rig.root) == {".robot-gate/manifest.lock"}
     assert "approver-after-upgrade" in _md(rig).read_text(encoding="utf-8") and _sig_ok(rig)
+
+    # go-live: the rest pose, the live check and a check run, with no manual step.
+    rc, term = go(rig, ["", ""])
+    out_text = term.text()
+    assert rc == 0, out_text
+    assert "[ok] Recorded the arm's rest pose." in out_text and f"[ok] {golive.CHECK_RUN_DONE}" in out_text
+    assert _present(rig.root) == {".robot-gate/check.lock", ".robot-gate/manifest.lock"}
 
     # The HOLD file appears with the first HOLD.
     assert _console(rig).post("/v1/hold", json={}).status_code == 200

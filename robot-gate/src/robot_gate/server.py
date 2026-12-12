@@ -411,16 +411,15 @@ class ReadyBearerInvalid(Exception):
 
 def _device_is_pinned_approver(device: Any, approvers: dict[str, Any]) -> bool:
     """True when the key the gate confirmed for ``device`` is pinned now under its principal.
-    A device record from 0.8.0 (no pairing id, no recorded key) is read as 0.8.0 read it: its
-    principal is pinned. A device this gate paired without a confirmed key is never one."""
+    A device with no confirmed key is never one: a record made by 0.8.0 (no pairing id, no
+    recorded key) included. Such a phone keeps its bearer for reads and for HOLD; it becomes an
+    approver's phone when it pairs again with its key."""
     principal = getattr(device, "principal_id", None)
     if principal is None:
         return False
     fp = getattr(device, "approver_fingerprint", None)
     if fp:
         return (str(principal), str(fp)) in approvers.get("keys", frozenset())
-    if getattr(device, "pairing_id", None) is None:
-        return str(principal) in approvers.get("principals", frozenset())
     return False
 
 
@@ -3667,9 +3666,13 @@ class RobotGateRuntime:
                 "provisional": bool(device.provisional),
                 "approver": bool(not device.provisional and not waiting and _device_is_pinned_approver(device, approvers)),
             }
-        # For callers without a bearer, "paired" means a phone that is paired and confirmed.
+        # For callers without a bearer, "paired" means a phone that is paired and whose key this
+        # gate confirmed (a record made by 0.8.0 carries none and does not count).
         any_phone = any(
-            not d.get("revoked") and not d.get("provisional") and d.get("kind") == "phone"
+            not d.get("revoked")
+            and not d.get("provisional")
+            and d.get("kind") == "phone"
+            and bool(d.get("approver_fingerprint"))
             for d in self.device_bearers.devices()
         )
 

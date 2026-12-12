@@ -151,9 +151,11 @@ def test_pair_counts_only_phones_for_callers_without_a_bearer(cell: SimpleNamesp
     assert steps_done(ready(cell))["pair"] is True
 
 
-def test_a_device_paired_under_080_keeps_its_approver_reading(cell: SimpleNamespace) -> None:
-    """Upgrade: a 0.8.0 record (no pairing id, no recorded key) whose principal is pinned reads
-    as before; the new rule applies to devices this gate pairs."""
+def test_a_device_paired_under_080_is_not_an_approvers_phone(cell: SimpleNamespace) -> None:
+    """Upgrade (FV2-01): a 0.8.0 record (no pairing id, no recorded key) is never read as an
+    approver's phone, even when its principal is pinned: this gate never saw its key confirmed.
+    It keeps its bearer for reads, it does not count as paired for callers without a bearer, and
+    nothing about it is revoked or rewritten at the start."""
     store = cell.runtime.device_bearers
     rec, token = store.issue(label="iPhone", kind="phone", principal_id=cell.phone.principal_id)
     path = cell.root / DEVICE_BEARERS_REL
@@ -163,4 +165,8 @@ def test_a_device_paired_under_080_keeps_its_approver_reading(cell: SimpleNamesp
             d.pop(k, None)
     path.write_text(json.dumps(doc), encoding="utf-8")
     _restart(cell)
-    assert ready(cell, token)["phone"]["approver"] is True
+    assert json.loads(path.read_text(encoding="utf-8")) == doc
+    got = ready(cell, token)
+    assert got["phone"]["approver"] is False and steps_done(got)["enroll"] is False
+    assert steps_done(ready(cell))["pair"] is False
+    assert cell.runtime.device_is_approver(cell.runtime.device_bearers.verify(token)) is False
