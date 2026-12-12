@@ -292,7 +292,10 @@ def add_approver_to_manifest_text(text: str, entry: dict[str, str]) -> str:
         _rm_add = None
     # robot-md's helper edits only frontmatter manifests ("---" first).
     if _rm_add is not None and text.startswith("---"):
-        new_text = _rm_add(text, quoted)
+        try:
+            new_text = _rm_add(text, quoted)
+        except _yaml_errors():
+            raise ValueError(MANIFEST_NOT_YAML) from None
     else:
         new_text = edit_manifest_safety_text(text, _approver_edit(quoted))
     _readback_check(text, new_text, lambda d: _expect_appended(d, ("safety", "hitl_approvers"), plain))
@@ -460,6 +463,24 @@ def _round_trip_yaml() -> Any:
     return y
 
 
+#: The refusal when ROBOT.md cannot be parsed for an edit.
+MANIFEST_NOT_YAML = "ROBOT.md could not be read as YAML. ROBOT.md was not changed."
+
+
+def _yaml_errors() -> tuple[type[BaseException], ...]:
+    """The YAML parse errors of PyYAML and, when installed, ruamel.yaml."""
+    import yaml
+
+    errors: list[type[BaseException]] = [yaml.YAMLError]
+    try:
+        from ruamel.yaml.error import YAMLError as RuamelYAMLError  # type: ignore[import-not-found]
+
+        errors.append(RuamelYAMLError)
+    except Exception:  # noqa: BLE001 - ruamel is optional
+        pass
+    return tuple(errors)
+
+
 def edit_manifest_safety_text(text: str, edit: Callable[[Any], None]) -> str:
     """``text`` with ``edit(safety)`` applied to its ``safety`` mapping and the signature footer
     dropped (the caller re-signs). The one manifest writer for enrollment and ``estop add``.
@@ -481,10 +502,14 @@ def edit_manifest_safety_text(text: str, edit: Callable[[Any], None]) -> str:
     split = _split_frontmatter(body)
     yaml_src, rest = split if split is not None else (body, None)
     rt = _round_trip_yaml()
-    if rt is not None:
-        data = rt.load(yaml_src)
-    else:
-        data = yaml.safe_load(yaml_src)
+    try:
+        if rt is not None:
+            data = rt.load(yaml_src)
+        else:
+            data = yaml.safe_load(yaml_src)
+    except _yaml_errors():
+        # For example a duplicate key, which ruamel refuses: a plain refusal, nothing written.
+        raise ValueError(MANIFEST_NOT_YAML) from None
     if data is None:
         data = {}
     if not isinstance(data, dict):

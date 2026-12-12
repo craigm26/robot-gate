@@ -465,6 +465,39 @@ class ManifestWriteError(OSError):
     """ROBOT.md could not be signed or written; the file is as it was. No path in the text."""
 
 
+class ManifestChangedError(ManifestWriteError):
+    """ROBOT.md on disk is no longer the text that was read and signed; it was not replaced."""
+
+
+def _read_manifest_now(path: Path) -> str | None:
+    """ROBOT.md's text as ``Path.read_text`` reads it (UTF-8, universal newlines), or None when it
+    is missing or is not a regular file. Opened without blocking."""
+    import io
+
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    try:
+        return io.TextIOWrapper(io.BytesIO(b"".join(chunks)), encoding="utf-8").read()
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
 class _ManifestLock:
     """One per lock file in this process: a thread lock plus the ``flock``, re-entrant for the
     thread that holds it (so a caller that holds the lock can call ``sign_manifest``)."""
@@ -540,11 +573,15 @@ def sign_manifest_text(text: str, private_key_path: Path, kid: str) -> tuple[str
     return signed_text, sig_value
 
 
-def write_manifest_text(manifest_path: Path, text: str) -> None:
+def write_manifest_text(manifest_path: Path, text: str, *, expected_current: str | None = None) -> None:
     """Put ``text`` in place of ROBOT.md in one step: a temporary file beside it, flushed to
     disk, then renamed over it. A reader sees the whole old file or the whole new one; on any
     failure the file is as it was and :class:`ManifestWriteError` says why in plain words.
-    The caller holds the manifest lock."""
+    The caller holds the manifest lock.
+
+    ``expected_current``: the text the caller read and signed from. Just before the rename
+    ROBOT.md is read again; when it is no longer that text (another writer that takes no lock
+    changed it meanwhile), nothing is replaced and :class:`ManifestChangedError` is raised."""
     path = Path(manifest_path)
     try:
         mode: int | None = stat.S_IMODE(path.stat().st_mode)
@@ -559,7 +596,13 @@ def write_manifest_text(manifest_path: Path, text: str) -> None:
             os.fsync(fh.fileno())
         if mode is not None:
             os.chmod(tmp, mode)
+        if expected_current is not None and _read_manifest_now(path) != expected_current:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise ManifestChangedError("ROBOT.md changed while it was being signed")
         os.replace(tmp, path)
+    except ManifestChangedError:
+        raise
     except OSError as exc:
         with contextlib.suppress(OSError):
             tmp.unlink()

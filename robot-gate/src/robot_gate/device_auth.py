@@ -359,6 +359,16 @@ class DeviceBearerStore:
             finally:
                 os.close(fd)  # closing the descriptor lets go of the flock
 
+    def change_problem(self) -> str | None:
+        """None when this store can be changed now (its lock file opens and locks, and its file
+        is read); otherwise the error's type name. Changes no record."""
+        try:
+            with self._changing():
+                pass
+        except OSError as exc:  # PermissionError for a read-only store included
+            return type(exc).__name__
+        return None
+
     def _load(self) -> None:
         """Load the records. Subclasses may override it to supply their own source through
         ``self.path`` (``exists()`` and ``read_text()``); the store is then a snapshot."""

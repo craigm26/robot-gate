@@ -3189,6 +3189,15 @@ class RobotGateRuntime:
                 "run robot-gate sign. ROBOT.md was not changed.",
                 409,
             )
+        # The phone's record is saved after ROBOT.md is replaced: a record store that cannot be
+        # opened and locked now is refused first, before anything changes or a try is used.
+        store_problem = self.device_bearers.change_problem()
+        if store_problem is not None:
+            raise PairingError(
+                "ENROLLMENT_REFUSED",
+                f"the phone's record could not be saved ({store_problem}). ROBOT.md was not changed.",
+                409,
+            )
         try:
             pe = self.pairing.confirm(pairing_id, fingerprint, match_code=match_code)
         except EnrollmentLocked as exc:
@@ -3202,9 +3211,16 @@ class RobotGateRuntime:
         rid = self._active_robot_id()
         pinned = self._pinned_approver_for(pe.entry) if pe.match_code_supported else None
         if pinned is not None:
-            confirmed = self.device_bearers.confirm(
-                pe.device_id, pinned.principal_id, approver_fingerprint=pe.fingerprint
-            )
+            try:
+                confirmed = self.device_bearers.confirm(
+                    pe.device_id, pinned.principal_id, approver_fingerprint=pe.fingerprint
+                )
+            except OSError as exc:
+                raise PairingError(
+                    "ENROLLMENT_REFUSED",
+                    f"the phone's record could not be saved ({type(exc).__name__}). ROBOT.md was not changed.",
+                    409,
+                ) from None
             self.pairing.finish(pe)
             if confirmed is None:
                 raise PairingError("ENROLLMENT_NOT_FOUND", "the device of this enrollment was revoked; pair again", 404)
@@ -3265,7 +3281,9 @@ class RobotGateRuntime:
             dem = self.trust_ladder.demote_on_fault(rid, reason="approvers_changed", target_level=TrustLevel.L0_OBSERVE)
         self.hitl.void_attestation("approvers_changed")
         try:
-            write_manifest_text(md_path, signed_text)
+            # Compared with the text read and signed just before the replace: a change made
+            # meanwhile by a writer that takes no lock is never overwritten.
+            write_manifest_text(md_path, signed_text, expected_current=text)
         except ManifestWriteError as exc:
             raise PairingError(
                 "ENROLLMENT_REFUSED",
@@ -3277,19 +3295,29 @@ class RobotGateRuntime:
         # The device records the key the gate pinned for it: /v1/ready calls it an approver
         # only while that key is pinned.
         device_live = True
-        if pe.match_code_supported:
-            device_live = (
-                self.device_bearers.confirm(
+        record_error: str | None = None
+        try:
+            if pe.match_code_supported:
+                device_live = (
+                    self.device_bearers.confirm(
+                        pe.device_id, pe.entry["principal_id"], approver_fingerprint=pe.fingerprint
+                    )
+                    is not None
+                )
+            else:
+                self.device_bearers.set_principal(
                     pe.device_id, pe.entry["principal_id"], approver_fingerprint=pe.fingerprint
                 )
-                is not None
-            )
-        else:
-            self.device_bearers.set_principal(
-                pe.device_id, pe.entry["principal_id"], approver_fingerprint=pe.fingerprint
-            )
+        except OSError as exc:
+            # ROBOT.md already pins the key: said plainly below, never a 500.
+            record_error = type(exc).__name__
+            device_live = False
+        retire_error: str | None = None
         if device_live:
-            self._retire_older_devices(pe.device_id, pe.fingerprint, str(pe.entry["principal_id"]))
+            try:
+                self._retire_older_devices(pe.device_id, pe.fingerprint, str(pe.entry["principal_id"]))
+            except OSError as exc:
+                retire_error = type(exc).__name__
         details = {
             "pairing_id": pe.pairing_id,
             "device_id": pe.device_id,
@@ -3303,6 +3331,11 @@ class RobotGateRuntime:
         if pe.match_code_supported:
             details["confirmed_by"] = "match_code"
             details["already_pinned"] = False
+        if record_error is not None:
+            details["device_record_saved"] = False
+            details["device_record_error"] = record_error
+        if retire_error is not None:
+            details["older_devices_error"] = retire_error
         rec = append_audit_record(audit_path, event="approvers.enroll", decision="ALLOW", details=details)
         body = {
             "enrolled": True,
@@ -3314,7 +3347,13 @@ class RobotGateRuntime:
             "audit_hash": rec["hash"],
             "note": "ROBOT.md was re-signed; run POST /v1/check before arming again.",
         }
-        if not device_live:
+        if record_error is not None:
+            body["note"] = (
+                "ROBOT.md was re-signed with this key, so the key is pinned, but this phone's record "
+                f"could not be saved ({record_error}), so the phone is not an approver's phone yet: "
+                "pair the phone again (robot-gate phone pair). Run POST /v1/check before arming again."
+            )
+        elif not device_live:
             body["note"] = (
                 "ROBOT.md was re-signed with this key, but the phone's device was revoked meanwhile: "
                 "pair the phone again. Run POST /v1/check before arming again."
