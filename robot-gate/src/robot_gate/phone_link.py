@@ -188,6 +188,8 @@ BEARER_ROUTES = frozenset(
         ("GET", "/v1/audit/verify"),
         # runtime.bob_arm_status(): cached telemetry, no bus I/O, no parameters
         ("GET", "/v1/bob/status"),
+        # robot-gate 0.9.1: what a running sequence is doing (goal, steps, current step), read only
+        ("GET", "/v1/activity"),
         ("POST", "/v1/plan/dry-run"),
         ("POST", "/v1/plan/execute"),
         ("POST", "/v1/pending/reject"),
