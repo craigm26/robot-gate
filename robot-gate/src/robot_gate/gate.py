@@ -287,6 +287,8 @@ def _read_serve_info(fd: int) -> dict[str, Any]:
             out[key] = doc[key]
     if isinstance(doc.get("host"), str):
         out["host"] = doc["host"][:255]
+    if isinstance(doc.get("tls"), bool):
+        out["tls"] = doc["tls"]
     return out
 
 
@@ -297,11 +299,15 @@ class ServeLock:
         self.path = path
         self._fd: int | None = fd
 
-    def write_info(self, *, host: str, port: int) -> None:
-        """Record who serves (pid, host, port) for the commands that ask."""
+    def write_info(self, *, host: str, port: int, tls: bool | None = None) -> None:
+        """Record who serves (pid, host, port) for the commands that ask, and whether the gate
+        serves TLS (``tls``), so a caller that sends it a HOLD knows which scheme to try first."""
         if self._fd is None:
             return
-        doc = json.dumps({"pid": os.getpid(), "host": str(host), "port": int(port)}).encode("utf-8")
+        info: dict[str, Any] = {"pid": os.getpid(), "host": str(host), "port": int(port)}
+        if tls is not None:
+            info["tls"] = bool(tls)
+        doc = json.dumps(info).encode("utf-8")
         try:
             os.ftruncate(self._fd, 0)
             os.lseek(self._fd, 0, os.SEEK_SET)

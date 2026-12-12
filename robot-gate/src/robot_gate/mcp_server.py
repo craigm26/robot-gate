@@ -2120,7 +2120,12 @@ def _hold_serving_gate(
     if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535:
         raw_host = str(info.get("host") or "").strip() if info else ""
         host = _WILDCARD_HOSTS.get(raw_host, raw_host or "127.0.0.1")
-        targets.append({"host": host, "port": port, "schemes": ["https", "http"] if pin else ["http", "https"], "pin": pin})
+        # The gate recorded which scheme it serves (0.9.0): that one goes first, so its POST is
+        # in the gate's queue at once even when the gate is too busy to answer. Only a lock
+        # without that record falls back to a guess from the cell's certificate.
+        serves_tls = info.get("tls") if info else None
+        https_first = serves_tls if isinstance(serves_tls, bool) else bool(pin)
+        targets.append({"host": host, "port": port, "schemes": ["https", "http"] if https_first else ["http", "https"], "pin": pin})
     elif info is not None:
         notes.append("a gate holds this cell's serve lock, but where it listens could not be read")
     env_url = (os.environ.get("GRAFT_CELL_URL") or "").strip().rstrip("/")

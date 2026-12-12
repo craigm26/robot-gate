@@ -13,6 +13,7 @@ Temp cells, throwaway keys, mock servos and a temporary runtime folder only. No 
 from __future__ import annotations
 
 import json
+import os
 import socket
 from pathlib import Path
 from types import SimpleNamespace
@@ -296,6 +297,24 @@ def test_serve_holds_the_lock_and_binds_its_port_before_it_builds_the_runtime(
     assert seen["serving_kw"] is True
     info = seen["serving_info"]
     assert info is not None and info.get("port") == port and isinstance(info.get("pid"), int)
+    assert info.get("tls") is False  # serve records its scheme: this one runs plain http
     assert len(fake.calls) == 1 and fake.calls[0]["sockets"]
     # After serve returns, the lock is free again.
     assert server_mod.serving_gate_info(cell.root) is None
+
+
+def test_the_serve_lock_records_whether_the_gate_serves_tls(cell: SimpleNamespace) -> None:
+    """serve records its scheme, so the agent's stop knows which one to try first. A lock written
+    without it (the field is new) reads as before."""
+    from robot_gate.gate import serving_gate_info
+
+    held = server_mod.acquire_serve_lock(cell.root)
+    try:
+        held.write_info(host="127.0.0.1", port=43123)
+        assert serving_gate_info(cell.root) == {"pid": os.getpid(), "host": "127.0.0.1", "port": 43123}
+        for tls in (True, False):
+            held.write_info(host="127.0.0.1", port=43123, tls=tls)
+            assert serving_gate_info(cell.root) == {"pid": os.getpid(), "host": "127.0.0.1", "port": 43123, "tls": tls}
+    finally:
+        held.release()
+    assert serving_gate_info(cell.root) is None

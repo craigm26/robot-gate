@@ -1804,7 +1804,7 @@ def _serve_locked(args: argparse.Namespace, root: Path, cfg: GateConfig, serve_l
         )
         return 3
     bound_port = int(sock.getsockname()[1])
-    serve_lock.write_info(host=str(args.host), port=bound_port)
+    serve_lock.write_info(host=str(args.host), port=bound_port, tls=tls_files is not None)
     try:
         app = create_app(
             root,

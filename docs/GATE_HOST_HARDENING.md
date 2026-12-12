@@ -430,5 +430,11 @@ nothing.
   back, and after a new certificate until they pair again. Disarm first.
 - One user has one phone link (`robot-gate-phone.service`). `phone on` for a second cell moves
   the link to that cell.
+- A `phone on --new-certificate` that is refused afterwards (for example because the port is
+  taken) has already replaced the certificate on disk. The running link keeps presenting the old
+  one until its next restart; from then on every phone must pair again.
+- When a gate is too busy to answer for the whole 3 s, the agent's stop tool says "no reply; it
+  may or may not have latched". A plain gate still takes that HOLD from its queue when it is
+  back. A gate served with `--tls` does not get it in that call: stop it again.
 - `phone off` reads the gate's port from the link's unit file. A unit file edited by hand (for
   example `--gate-port=N` in one word) can leave that gate out of what it asks.

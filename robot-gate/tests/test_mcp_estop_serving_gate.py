@@ -132,10 +132,14 @@ def refused_ports(monkeypatch: Any) -> list[int]:
     return seen
 
 
-def _serve_lock(root: Path, host: str, port: int) -> Any:
-    """Hold the cell's serve lock as `robot-gate serve` does, recording ``host`` and ``port``."""
+def _serve_lock(root: Path, host: str, port: int, tls: bool | None = None) -> Any:
+    """Hold the cell's serve lock as `robot-gate serve` does, recording ``host`` and ``port``
+    (and, when given, whether the gate serves TLS, as serve records it)."""
     lock = acquire_serve_lock(root)
-    lock.write_info(host=host, port=port)
+    if tls is None:
+        lock.write_info(host=host, port=port)
+    else:
+        lock.write_info(host=host, port=port, tls=tls)
     return lock
 
 
@@ -499,6 +503,65 @@ def test_a_reply_that_names_the_cell_over_another_certificate_is_not_trusted(
     sg = out["serving_gate"]
     assert sg["hold_latched"] is False, sg
     assert "could not be matched to this cell" in sg["say"], sg
+
+
+def test_a_plain_gate_with_a_leftover_certificate_is_sent_plain_http_first(
+    tmp_path: Path, monkeypatch: Any, refused_ports: list[int]
+) -> None:
+    """The upgrade state: the cell holds a certificate from an earlier serve --tls, and the gate
+    now runs plain behind the phone link. The serve lock says which scheme the gate speaks, so the
+    plain POST goes out first and waits in the gate's queue. A gate busy past the tool's 3 s still
+    latches when its loop comes back, after the tool has given up (YM-1)."""
+    from robot_gate.device_auth import TLS_DIR_REL, ensure_self_signed_cert
+
+    srv = _server(tmp_path, monkeypatch)
+    ensure_self_signed_cert(srv.root / TLS_DIR_REL)  # left over: the gate below does not use it
+    gate = StandInGate(robot=_this_cell(srv), busy_s=3.6)
+    lock = _serve_lock(srv.root, "127.0.0.1", gate.port, tls=False)
+    try:
+        out = srv._call_tool("robot_estop", {"reason": "busy_past_cap"})
+        sg = out["serving_gate"]
+        assert sg["hold_latched"] is False and "may or may not have latched" in sg["say"], sg
+        assert sg["url"] == f"http://127.0.0.1:{gate.port}", sg
+        end = time.monotonic() + 3.0
+        while time.monotonic() < end and not gate.requests:
+            time.sleep(0.05)
+    finally:
+        lock.release()
+        gate.close()
+    assert refused_ports == []
+    assert ("POST", "/v1/hold", {"reason": "busy_past_cap"}) in gate.requests
+
+
+@pytest.mark.parametrize("tls", [True, False])
+def test_the_serve_lock_says_which_scheme_goes_first(
+    tmp_path: Path, monkeypatch: Any, refused_ports: list[int], tls: bool
+) -> None:
+    """What serve recorded wins over the guess from the cell's certificate: a TLS gate is reached
+    over https first even when the cell has no readable certificate, and a plain gate over http
+    first even when the cell has one."""
+    from robot_gate.device_auth import TLS_DIR_REL, ensure_self_signed_cert
+
+    srv = _server(tmp_path, monkeypatch)
+    if tls:
+        cert, key, _sha, _created = ensure_self_signed_cert(tmp_path / "gate-tls")  # not in the cell
+        gate = StandInGate(robot=_this_cell(srv), tls=(cert, key))
+    else:
+        ensure_self_signed_cert(srv.root / TLS_DIR_REL)  # in the cell, but the gate runs plain
+        gate = StandInGate(robot=_this_cell(srv))
+    lock = _serve_lock(srv.root, "127.0.0.1", gate.port, tls=tls)
+    try:
+        out = srv._call_tool("robot_estop", {"reason": "scheme_first"})
+    finally:
+        lock.release()
+        gate.close()
+    assert refused_ports == []
+    assert [r for r in gate.requests if r[:2] == ("POST", "/v1/hold")] == [("POST", "/v1/hold", {"reason": "scheme_first"})]
+    sg = out["serving_gate"]
+    assert sg["url"] == f"{'https' if tls else 'http'}://127.0.0.1:{gate.port}", sg
+    # The TLS gate's certificate is not the cell's: it got the HOLD and is not counted. The plain
+    # gate names this cell: counted.
+    assert sg["hold_latched"] is (not tls), sg
 
 
 class DripGate:
