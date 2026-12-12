@@ -1766,6 +1766,12 @@ RESTARTED_LINE = "The robot restarted during pairing. Nothing was enrolled. Run 
 ANOTHER_OPEN_LINE = "Another pairing is open at this robot."
 ALREADY_PAIRED_QUESTION = "A phone is already paired. Pair this phone again, or another phone? [y/N] "
 LINK_STOPPED_LINE = "The phone link stopped. Phones cannot reach this robot, including their HOLD button."
+FULL_AUTO_SENTENCE = "Full auto is on. End it on the phone or press HOLD first."
+MOTION_UNKNOWN_SENTENCE = "The gate did not say whether the robot is armed or in full auto, so this command does not pair now."
+#: Said before the QR when the cell is above L0, and asked before a new key is enrolled (RS3-02).
+DROPS_TO_L0_LINE = ("Enrolling a new phone re-signs ROBOT.md, which drops the cell to L0 and disarms it. The live "
+                    "check and the E-stop statement must then be done again (robot-gate go-live).")
+ENROLL_QUESTION = "Enroll this phone and drop the cell to L0? [y/N] "
 #: Fresh codes offered after the first one runs out ("a few times").
 FRESH_CODES = 3
 #: How often the gate's device and enrollment lists are read while the QR is up.
@@ -1915,6 +1921,11 @@ class PairTerminal:
                 termios.tcsetattr(fd, termios.TCSANOW, old)
 
 
+def _above_l0(tier: Any) -> bool:
+    """True for a trust tier above L0 (L1_..., L2_...); an unknown tier counts as above."""
+    return not (isinstance(tier, str) and tier.startswith("L0"))
+
+
 def _main_thread() -> bool:
     return threading.current_thread() is threading.main_thread()
 
@@ -1989,6 +2000,7 @@ class _PairRun:
         self.resized = False
         self.said_end = False
         self.link: dict[str, Any] | None = None
+        self.asked_drop = False
 
     # -- output --
 
@@ -2050,6 +2062,27 @@ class _PairRun:
     def get_json(self, path: str) -> dict[str, Any] | None:
         doc, _err = fetch_json(f"{pl.gate_url(self.port)}{path}")
         return doc
+
+    def motion_state(self) -> tuple[str | None, str | None]:
+        """(why pairing must not go on now, the cell's tier), from GET /v1/ready. Unknown counts
+        as a reason: this command never guesses that the robot is still."""
+        ready = self.get_json("/v1/ready")
+        if ready is None or not isinstance(ready.get("mode"), str) or not isinstance(ready.get("full_auto"), bool):
+            return MOTION_UNKNOWN_SENTENCE, None
+        tier = ready.get("tier") if isinstance(ready.get("tier"), str) else None
+        if ready.get("mode") == "armed":
+            return ARMED_SENTENCE, tier
+        if ready.get("full_auto") is True:
+            return FULL_AUTO_SENTENCE, tier
+        return None, tier
+
+    def ask_drop(self, tier: str | None) -> None:
+        """Above L0, enrolling a new key drops the cell to L0: ask first."""
+        self.asked_drop = True
+        self.term.line(f"The cell is at {_clean(tier, 24)}. {DROPS_TO_L0_LINE}")
+        answer = self.term.ask(ENROLL_QUESTION).strip().lower()
+        if answer not in ("y", "yes"):
+            raise self.fail(f"Nothing was enrolled. The cell stays at {_clean(tier, 24)}.", 1)
 
     # -- the token (step 3) --
 
@@ -2136,6 +2169,12 @@ class _PairRun:
         name = _clean(pending.get("cell_id"), 64)
         if name:
             self.robot = name
+        # Pairing never disarms a robot by surprise (RS3-02).
+        why, tier = self.motion_state()
+        if why:
+            raise self.fail(f"{why} Nothing was started.", 1)
+        if _above_l0(tier):
+            self.mark(NOTE, f"The cell is at {_clean(tier, 24)}. {DROPS_TO_L0_LINE}")
         if not close_loose_secrets(cell, PAIR_COMMAND, t, state_dir=self.pdir, stdin=t.inp, stdout=t.out,  # type: ignore[arg-type]
                                    ask=t.ask):
             self.said_end = True
@@ -2491,11 +2530,27 @@ class _PairRun:
             ttl = 600.0
         deadline = time.monotonic() + max(5.0, min(ttl, 600.0) - 2.0)
         before = (self.get_json("/v1/pending") or {}).get("approvers")
+        pinned = enrollment.get("already_pinned") is True
+        if not pinned:
+            why, tier = self.motion_state()
+            if why:
+                raise self.fail(f"{why} Nothing was enrolled.", 1)
+            if _above_l0(tier):
+                self.ask_drop(tier)
         while True:
             try:
                 code = self.ask_code(deadline)
             except _CodeTimeout:
                 raise self.fail("No code was typed in time. Nothing was enrolled.") from None
+            if not pinned:
+                # Once more, right before the enroll call: the robot may have been armed meanwhile.
+                # A key already pinned changes nothing at the gate, so it needs neither check.
+                why, tier = self.motion_state()
+                if why:
+                    code = ""
+                    raise self.fail(f"{why} Nothing was enrolled.", 1)
+                if _above_l0(tier) and not self.asked_drop:
+                    self.ask_drop(tier)
             try:
                 with _signals_ignored():
                     status, doc = self.console("POST", "/v1/approvers/enroll", {

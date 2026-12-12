@@ -148,8 +148,8 @@ becomes an approver when the person types the match code the phone shows (see
 3. The console shows the enrollment fingerprint. Compare every group with the phone.
    If they match, press **Fingerprints match: enroll** (`POST /v1/approvers/enroll`,
    clear token, `tier: commission`). The gate pins the key in
-   `safety.hitl_approvers`, re-signs ROBOT.md with the cell key and drops the cell to
-   L0, disarmed.
+   `safety.hitl_approvers`, re-signs ROBOT.md with the cell key, and drops the cell to
+   L0 and disarms it.
 
 Bearer scopes by device kind:
 

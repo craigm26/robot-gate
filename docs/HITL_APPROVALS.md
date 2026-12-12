@@ -300,9 +300,12 @@ inside an AI agent session, and it turns the phone link on if it is off.
    a number the gate sent, and it never sends the code.
 4. The person types those 6 digits at the robot. The gate computes the code from the
    enrollment it holds. When they match, the gate pins the key in
-   `safety.hitl_approvers`, re-signs ROBOT.md with the cell key and leaves the cell at
-   L0, disarmed. Three wrong tries, Ctrl-C or the timeout close the window, revoke
-   exactly that device, and enroll nothing.
+   `safety.hitl_approvers` and re-signs ROBOT.md with the cell key, which drops the cell
+   to L0 and disarms it: the live check and the E-stop statement must be done again.
+   `robot-gate phone pair` therefore refuses while the robot is armed or in full auto,
+   and above L0 it says this and asks before the enroll call. A key that is already
+   pinned changes nothing. Three wrong tries, Ctrl-C or the timeout close the window,
+   revoke exactly that device, and enroll nothing.
 
 The match code is what ties the key to the person's phone. The phone link sees every
 byte between the phone and the gate but never sees the match key, so it cannot make the

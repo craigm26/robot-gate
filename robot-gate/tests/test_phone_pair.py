@@ -1020,3 +1020,125 @@ def test_rs3_01_no_qr_until_the_link_says_pairing_is_open(rig: RealGateRig, monk
     assert ("[!!] The phone link did not open the pairing window, so a phone could not pair through it. No pairing "
             "QR was shown. Nothing was enrolled.") in text
     assert rig.approver_count() == before and rig.devices() == []
+
+
+# --- RS3-02: pairing never disarms a robot by surprise -------------------------------------------------
+
+
+def _promote_to_l1(rig: RealGateRig) -> None:
+    rid = rig.runtime._active_robot_id()
+    ok, _ = rig.runtime.trust_ladder.promote(rid, operator="test", force_demo=True)
+    assert ok and rig.runtime.trust_ladder.get(rid).level.name.startswith("L1")
+
+
+def _tier(rig: RealGateRig) -> str:
+    return rig.runtime.trust_ladder.get(rig.runtime._active_robot_id()).level.name
+
+
+def test_rs3_02_refuses_while_armed_before_anything(rig: RealGateRig) -> None:
+    rig.runtime.mode = "armed"
+    before = rig.approver_count()
+    rc, term = run(rig, Person(rig, Phone("approver-new-phone")))
+    text = _no_qr(rig, term, before)
+    assert rc == 1, text
+    assert "[!!] The robot is armed. Disarm it or press HOLD first. Nothing was started." in text
+    assert rig.runtime.mode == "armed"
+    assert "Type the gate's clear token" not in text
+
+
+def test_rs3_02_refuses_in_full_auto(rig: RealGateRig, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(rig.runtime.full_auto, "session", object())
+    before = rig.approver_count()
+    rc, term = run(rig, Person(rig, Phone("approver-new-phone")))
+    text = _no_qr(rig, term, before)
+    assert rc == 1 and f"[!!] {phone_cli.FULL_AUTO_SENTENCE} Nothing was started." in text
+
+
+def test_rs3_02_refuses_when_the_gate_does_not_say(rig: RealGateRig, monkeypatch: pytest.MonkeyPatch) -> None:
+    real = phone_cli._PairRun.get_json
+    monkeypatch.setattr(phone_cli._PairRun, "get_json",
+                        lambda self, path: None if path == "/v1/ready" else real(self, path))
+    before = rig.approver_count()
+    rc, term = run(rig, Person(rig, Phone("approver-new-phone")))
+    text = _no_qr(rig, term, before)
+    assert rc == 1 and f"[!!] {phone_cli.MOTION_UNKNOWN_SENTENCE} Nothing was started." in text
+
+
+def test_rs3_02_armed_while_the_code_is_typed_enrolls_nothing(rig: RealGateRig) -> None:
+    """The verifier's case: the robot is armed after the phone connected; the check right before
+    the enroll call stops it, and the robot stays armed."""
+    phone = Phone("approver-new-phone")
+    person = Person(rig, phone)
+
+    def handler(term: FakeTerm, ctx: str) -> str | None:
+        if ctx == "code":
+            rig.runtime.mode = "armed"
+        return person(term, ctx)
+
+    before = rig.approver_count()
+    md_before = (rig.root / "ROBOT.md").read_bytes()
+    rc, term = run(rig, handler)
+    text = plain(term.text())
+    assert rc == 1, text
+    assert "[!!] The robot is armed. Disarm it or press HOLD first. Nothing was enrolled." in text
+    assert rig.runtime.mode == "armed"
+    assert rig.approver_count() == before and (rig.root / "ROBOT.md").read_bytes() == md_before
+    (dev,) = device_for(rig, person.result["pairing_id"])
+    assert dev["revoked"] is True
+
+
+def test_rs3_02_above_l0_says_what_enrolling_does_and_no_keeps_the_tier(rig: RealGateRig) -> None:
+    _promote_to_l1(rig)
+    tier = _tier(rig)
+    person = Person(rig, Phone("approver-new-phone"))
+    asked = []
+
+    def handler(term: FakeTerm, ctx: str) -> str | None:
+        if ctx == "question":
+            asked.append(term.text().rsplit("\n", 1)[-1])
+            return "n"
+        return person(term, ctx)
+
+    before = rig.approver_count()
+    md_before = (rig.root / "ROBOT.md").read_bytes()
+    rc, term = run(rig, handler)
+    text = plain(term.text())
+    assert rc == 1, text
+    said = f"The cell is at {tier}. {phone_cli.DROPS_TO_L0_LINE}"
+    assert f"[--] {said}" in text  # before the QR
+    assert text.index(f"[--] {said}") < text.index("A phone connected")
+    assert asked == [phone_cli.ENROLL_QUESTION]
+    assert f"[!!] Nothing was enrolled. The cell stays at {tier}." in text
+    assert phone_cli.CODE_PROMPT not in term.text()  # asked before any code is typed
+    assert _tier(rig) == tier and rig.approver_count() == before
+    assert (rig.root / "ROBOT.md").read_bytes() == md_before
+    (dev,) = device_for(rig, person.result["pairing_id"])
+    assert dev["revoked"] is True
+
+
+def test_rs3_02_above_l0_yes_enrolls_and_drops_to_l0(rig: RealGateRig) -> None:
+    _promote_to_l1(rig)
+    person = Person(rig, Phone("approver-new-phone"))
+    rc, term = run(rig, person)
+    text = plain(term.text())
+    assert rc == 0, text
+    assert phone_cli.ENROLL_QUESTION.strip() in text
+    assert "Enrolled. This phone can approve on" in text and "The cell is at L0, disarmed." in text
+    assert _tier(rig).startswith("L0") and rig.runtime.mode != "armed"
+
+
+def test_rs3_02_an_already_pinned_key_needs_no_question(rig: RealGateRig) -> None:
+    _promote_to_l1(rig)
+    tier = _tier(rig)
+    md_before = (rig.root / "ROBOT.md").read_bytes()
+    person = Person(rig, rig.cell.phone)
+
+    def handler(term: FakeTerm, ctx: str) -> str | None:
+        assert ctx != "question", term.text()
+        return person(term, ctx)
+
+    rc, term = run(rig, handler)
+    text = plain(term.text())
+    assert rc == 0, text
+    assert "[ok] Enrolled. This phone can approve again." in text
+    assert _tier(rig) == tier and (rig.root / "ROBOT.md").read_bytes() == md_before
