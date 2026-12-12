@@ -835,29 +835,50 @@ class ClearToken:
         self._value = ""
 
 
-def read_clear_token_file(paths: list[Path] | None = None) -> tuple[str | None, str]:
-    """The gate's clear token from the file it writes, or (None, why not).
+TOKEN_RESTART_LINES = [
+    "   The gate writes its clear token file only when it starts, so a file from an earlier run does not work.",
+    "   Restarting the gate fixes it: systemctl --user restart robot-gate (then run this again).",
+    "   If you have the token another way, run this again with --ask-token to type it.",
+]
 
-    The places come from ``device_auth.clear_token_paths()``, the one list the gate writes to
-    and ``gate_secret_paths`` checks. A file counts only when it is a regular file (no link
-    followed), owned by this user, closed to group and others, at most 1024 bytes, and holds one
-    token. When several do, the newest wins (an older one is from an earlier run)."""
+
+def _token_paths() -> list[Path]:
+    """The places the gate writes its clear token (``device_auth.clear_token_paths()``). Tests
+    replace this function."""
     from .device_auth import clear_token_paths
 
-    candidates = list(paths) if paths is not None else clear_token_paths()
-    best: tuple[int, str] | None = None
-    unsafe: list[str] = []
+    return clear_token_paths()
+
+
+def clear_token_candidates(paths: list[Path] | None = None) -> tuple[list[tuple[str, str]], list[str]]:
+    """Every usable clear token file, newest first, as (token, path), and one plain sentence for
+    each file that was there but not used.
+
+    A file counts only when it is a regular file (a link is never followed), owned by this user,
+    closed to group and others, at most 1024 bytes, and holds one token."""
+    candidates = list(paths) if paths is not None else globals()["_token_paths"]()
+    found: list[tuple[int, str, str]] = []
+    skipped: list[str] = []
     uid = os.getuid()
     for path in candidates:
+        where = _clean(str(path), 200)
+        try:
+            if stat.S_ISLNK(os.lstat(str(path)).st_mode):
+                skipped.append(f"the clear token file {where} is a link, so it was not used")
+                continue
+        except OSError:
+            continue
         try:
             fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
         except OSError:
+            skipped.append(f"the clear token file {where} could not be opened, so it was not used")
             continue
         try:
             st = os.fstat(fd)
             if (not stat.S_ISREG(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o077)
                     or st.st_size > _TOKEN_FILE_MAX):
-                unsafe.append(str(path))
+                skipped.append(f"the clear token file {where} is not a private file of this user holding one "
+                               "token, so it was not used")
                 continue
             raw = os.read(fd, _TOKEN_FILE_MAX + 1)
         except OSError:
@@ -867,20 +888,61 @@ def read_clear_token_file(paths: list[Path] | None = None) -> tuple[str | None, 
         try:
             text = raw.decode("ascii").strip()
         except UnicodeDecodeError:
-            unsafe.append(str(path))
-            continue
+            text = ""
         if not _TOKEN_TEXT.fullmatch(text):
-            unsafe.append(str(path))
+            skipped.append(f"the clear token file {where} is not a private file of this user holding one token, "
+                           "so it was not used")
             continue
-        if best is None or st.st_mtime_ns > best[0]:
-            best = (st.st_mtime_ns, text)
-    if best is not None:
-        return best[1], ""
-    if unsafe:
-        return None, (f"the clear token file {_clean(unsafe[0], 200)} is not a private file of this user "
-                      "holding one token, so it was not used")
+        found.append((st.st_mtime_ns, text, str(path)))
+    found.sort(key=lambda item: item[0], reverse=True)
+    return [(tok, path) for _m, tok, path in found], skipped
+
+
+def read_clear_token_file(paths: list[Path] | None = None) -> tuple[str | None, str]:
+    """The newest usable clear token file's token, or (None, why not). A command that can ask
+    the gate uses :func:`find_clear_token`, which tries every file."""
+    found, skipped = clear_token_candidates(paths)
+    if found:
+        return found[0][0], ""
+    if skipped:
+        return None, skipped[0]
     return None, ("the gate wrote no clear token file where robot-gate looks for one (a gate given "
                   "GRAFT_CLEAR_TOKEN or GRAFT_API_TOKEN by its service writes none)")
+
+
+def find_clear_token(prove: Callable[[str], int], paths: list[Path] | None = None) -> tuple[str | None, int | None, str]:
+    """Try every usable clear token file, newest first, with ``prove`` (GET /v1/console/tls with
+    that token: a console route with no side effect). Returns (token, 200, "") for the first the
+    gate accepts. Otherwise (None, status, why): status is the gate's answer when it was neither
+    200 nor 401 (the search stops there), else None."""
+    found, skipped = clear_token_candidates(paths)
+    tried: list[str] = []
+    for token, path in found:
+        status = prove(token)
+        if status == 200:
+            return token, 200, ""
+        if status != 401:
+            return None, status, ""
+        tried.append(_clean(path, 200))
+    if tried:
+        files = ", ".join(tried)
+        why = (f"the gate did not accept the clear token in {'its file' if len(tried) == 1 else 'any of its files'} "
+               f"({files})")
+        if skipped:
+            why += "; " + "; ".join(skipped)
+        return None, None, why
+    if skipped:
+        return None, None, "; ".join(skipped)
+    return None, None, ("the gate wrote no clear token file where robot-gate looks for one (a gate given "
+                        "GRAFT_CLEAR_TOKEN or GRAFT_API_TOKEN by its service writes none)")
+
+
+def prove_clear_token(port: int, token: str) -> int:
+    """The gate's answer to GET /v1/console/tls with ``token``, after the check that this user
+    holds the port. Raises ``ConsoleRequestFailed`` when the gate cannot be reached."""
+    pl.check_gate_listener(port, None)
+    status, _doc = pl.console_call("GET", "/v1/console/tls", None, token, port)
+    return status
 
 
 def limit_core_dumps() -> None:
@@ -1705,22 +1767,19 @@ def cmd_remove(args: Any, out: TextIO | None = None, *, stdin: TextIO | None = N
         _url, port = resolve_gate_port(getattr(args, "gate_port", None))
         if not pl._DEVICE_ID.fullmatch(str(args.device_id or "")):
             raise pl.ConsoleRequestFailed("that is not a device id (see robot-gate phone status)")
-        why = "--ask-token was given"
         if not getattr(args, "ask_token", False):
-            value, why = read_clear_token_file()
-            if value:
-                token.replace(value, "file")
-                value = ""
-                try:
-                    doc = revoke_device(port, str(args.device_id), clear_token=token.get())
-                except pl.ConsoleRequestFailed as exc:
-                    if "did not accept the clear token" not in str(exc):
-                        raise
-                    why = "the gate did not accept the clear token in its file (it may be from an earlier run)"
-                    token.clear()
-                else:
-                    return _removed(out, doc, str(args.device_id))
-        out.write(f"robot-gate phone remove: could not use the gate's clear token file: {why}.\n")
+            value, status, why = find_clear_token(lambda tok: prove_clear_token(port, tok))
+            if not value:
+                if status is not None:
+                    raise pl.ConsoleRequestFailed(f"the gate did not answer the token check (HTTP {status})")
+                out.write(f"robot-gate phone remove: could not use the gate's clear token file: {why}.\n")
+                out.write("\n".join(ln.strip() for ln in TOKEN_RESTART_LINES) + "\nNothing was removed.\n")
+                return 2
+            token.replace(value, "file")
+            value = ""
+            doc = revoke_device(port, str(args.device_id), clear_token=token.get())
+            return _removed(out, doc, str(args.device_id))
+        out.write("robot-gate phone remove: asking for the clear token, because --ask-token was given.\n")
         out.flush()
         try:
             typed = ask()
@@ -2049,7 +2108,7 @@ class _PairRun:
         if status != 401:
             return status, doc
         if self.token.source == "file" and not getattr(self.args, "ask_token", False):
-            value, _why = read_clear_token_file()
+            value, _status, _why = find_clear_token(lambda tok: prove_clear_token(self.port, tok))
             if not value or value == self.token.get():
                 return status, doc
             self.token.replace(value, "file")
@@ -2096,42 +2155,37 @@ class _PairRun:
     # -- the token (step 3) --
 
     def get_token(self) -> None:
-        why = "--ask-token was given"
+        """Every clear token file is tried, newest first, against the gate (RS3-05). A token is
+        asked for only with --ask-token: nobody has another copy of the gate's token, so asking
+        without it would only invite a guess."""
         if not getattr(self.args, "ask_token", False):
-            value, why = read_clear_token_file()
+            value, status, why = find_clear_token(self.prove_token)
             if value:
                 self.token = ClearToken(value, "file")
                 value = ""
-                status = self.prove_token()
-                if status == 200:
-                    self.mark(OK, "Read the gate's clear token from its file (not shown, not saved).")
-                    return
-                if status != 401:
-                    raise self.fail(f"The gate did not answer the token check (HTTP {status}). Nothing was started.", 1)
-                why = "the gate did not accept the clear token in its file (it may be from an earlier run of the gate)"
-                self.token.clear()
-            self.mark(NOTE, f"Could not use the gate's clear token file: {why}.")
-        else:
-            self.mark(NOTE, "Asking for the clear token, because --ask-token was given.")
+                self.mark(OK, "Read the gate's clear token from its file (not shown, not saved).")
+                return
+            if status is not None:
+                raise self.fail(f"The gate did not answer the token check (HTTP {status}). Nothing was started.", 1)
+            raise self.fail(f"Could not use the gate's clear token file: {why}. Nothing was started.", 2,
+                            extra=TOKEN_RESTART_LINES)
+        self.mark(NOTE, "Asking for the clear token, because --ask-token was given.")
         typed = self.term.read_secret("Type the gate's clear token once (not shown): ").strip()
         if not _TOKEN_TEXT.fullmatch(typed or ""):
             raise self.fail("No usable clear token was typed. Nothing was started.", 2)
         self.token = ClearToken(typed, "typed")
         typed = ""
-        status = self.prove_token()
+        status = self.prove_token(self.token.get())
         if status != 200:
             raise self.fail("The gate did not accept that clear token. Nothing was started.", 2)
         self.mark(OK, "The gate accepted the clear token (not shown, not saved).")
 
-    def prove_token(self) -> int:
-        """GET /v1/console/tls with the token: a console route with no side effect."""
-        assert self.token is not None
+    def prove_token(self, token: str) -> int:
+        """GET /v1/console/tls with ``token``: a console route with no side effect."""
         try:
-            pl.check_gate_listener(self.port, None)
-            status, _doc = pl.console_call("GET", "/v1/console/tls", None, self.token.get(), self.port)
+            return prove_clear_token(self.port, token)
         except pl.ConsoleRequestFailed as exc:
             raise self.fail(f"The token check did not reach the gate: {_clean(exc, 200)}. Nothing was started.", 1) from None
-        return status
 
     # -- the steps --
 

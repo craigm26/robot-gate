@@ -619,14 +619,14 @@ def test_remove_at_a_terminal_revokes_at_the_gate(env) -> None:
     rec, _tok = env.gate.store.issue(label="Test iPhone", kind="phone")
     env.gate.devices[rec.device_id] = {"revoked": False, "kind": "phone", "label": "Test iPhone"}
     out = io.StringIO()
-    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=env.gate.port, device_id=rec.device_id), out,
+    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=env.gate.port, device_id=rec.device_id, ask_token=True), out,
                               stdin=_Tty(), stdout=_Tty(), env={}, read_token=lambda: CLEAR)
     assert rc == 0, out.getvalue()
     assert CLEAR not in out.getvalue()
     assert env.gate.devices[rec.device_id]["revoked"] is True
     assert out.getvalue().rstrip().splitlines()[-1] == "Next: robot-gate phone status"
     bad = io.StringIO()
-    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=env.gate.port, device_id=rec.device_id), bad,
+    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=env.gate.port, device_id=rec.device_id, ask_token=True), bad,
                               stdin=_Tty(), stdout=_Tty(), env={}, read_token=lambda: "wrong-token")
     assert rc == 1 and "did not accept the clear token" in bad.getvalue() and "wrong-token" not in bad.getvalue()
 
@@ -1061,7 +1061,7 @@ def test_remove_eof_or_ctrl_c_at_the_prompt(env, exc) -> None:
         raise exc()
 
     out = io.StringIO()
-    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=env.gate.port, device_id=rec.device_id), out,
+    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=env.gate.port, device_id=rec.device_id, ask_token=True), out,
                               stdin=_Tty(), stdout=_Tty(), env={}, read_token=ask)
     assert rc == 1
     assert out.getvalue().rstrip().splitlines()[-1] == "Nothing was removed."

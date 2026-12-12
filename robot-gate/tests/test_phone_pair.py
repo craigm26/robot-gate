@@ -29,6 +29,7 @@ import pytest
 from hitl_support import Phone
 from phone_link_support import LinkClient, RealGateRig
 
+from robot_gate import device_auth
 from robot_gate import pair_qr
 from robot_gate import pairing as pg
 from robot_gate import phone_cli
@@ -702,29 +703,92 @@ def test_refused_when_no_gate_runs(tmp_path: Path) -> None:
                                           f"--user-unit --dir {tmp_path.resolve()} --now")
 
 
-def test_a_token_file_the_gate_does_not_accept_asks_once(rig: RealGateRig) -> None:
+def test_rs3_05_a_token_file_the_gate_does_not_accept_says_restart_and_asks_nothing(rig: RealGateRig) -> None:
+    """Nobody has another copy of the gate's token, so the run does not ask for one: it says
+    the gate writes its token only when it starts, and that restarting it fixes this."""
     from robot_gate.device_auth import clear_token_paths
 
     path = clear_token_paths()[0]
-    real = rig.token()
     path.write_text("made-up-stale-token\n")
+    rc, term = run(rig, lambda t, ctx: pytest.fail("asked for a token") if ctx == "secret" else None)
+    text = plain(term.text())
+    assert rc == 2, text
+    assert text.splitlines()[-4:] == [
+        f"[!!] Could not use the gate's clear token file: the gate did not accept the clear token in its file "
+        f"({path}). Nothing was started.",
+        "   The gate writes its clear token file only when it starts, so a file from an earlier run does not work.",
+        "   Restarting the gate fixes it: systemctl --user restart robot-gate (then run this again).",
+        "   If you have the token another way, run this again with --ask-token to type it.",
+    ]
+    assert rig.links == [] and "made-up-stale-token" not in term.text()
+
+
+def test_rs3_05_every_token_file_is_tried_newest_first(rig: RealGateRig, tmp_path: Path,
+                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reviewer's case: the gate's token is in the first place; a newer file from another
+    gate run sits in the second. The newer one is tried, refused, and the older one works."""
+    from robot_gate.device_auth import clear_token_paths
+
+    first = clear_token_paths()[0]
+    newer = tmp_path / "newer.token"
+    newer.write_text("made-up-newer-stale-token\n")
+    newer.chmod(0o600)
+    os.utime(newer, ns=(first.stat().st_mtime_ns + 10**9,) * 2)
+    monkeypatch.setattr(device_auth, "clear_token_paths", lambda *a, **k: [first, newer])
+    assert phone_cli.read_clear_token_file([first, newer])[0] == "made-up-newer-stale-token"
     person = Person(rig, Phone("approver-new-phone"))
-    asked: list[int] = []
-
-    def handler(term: FakeTerm, ctx: str) -> str | None:
-        if ctx == "secret":
-            asked.append(1)
-            return real
-        return person(term, ctx)
-
-    rc, term = run(rig, handler)
+    rc, term = run(rig, lambda t, ctx: pytest.fail("asked for a token") if ctx == "secret" else person(t, ctx))
     text = plain(term.text())
     assert rc == 0, text
-    assert asked == [1]
-    assert ("[--] Could not use the gate's clear token file: the gate did not accept the clear token in its file "
-            "(it may be from an earlier run of the gate).") in text
-    assert "[ok] The gate accepted the clear token (not shown, not saved)." in text
-    assert real not in term.text() and "made-up-stale-token" not in term.text()
+    assert "[ok] Read the gate's clear token from its file (not shown, not saved)." in text
+    assert "Enrolled. This phone can approve on" in text
+
+
+def test_rs3_05_a_linked_token_file_is_named(rig: RealGateRig, tmp_path: Path) -> None:
+    from robot_gate.device_auth import clear_token_paths
+
+    path = clear_token_paths()[0]
+    real = tmp_path / "real.token"
+    real.write_text(path.read_text())
+    real.chmod(0o600)
+    path.unlink()
+    path.symlink_to(real)
+    rc, term = run(rig, lambda t, ctx: pytest.fail("asked for a token") if ctx == "secret" else None)
+    text = plain(term.text())
+    assert rc == 2, text
+    assert f"the clear token file {path} is a link, so it was not used" in text
+
+
+def test_rs3_05_remove_tries_every_file_and_asks_only_with_ask_token(rig: RealGateRig, tmp_path: Path,
+                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    from robot_gate.device_auth import clear_token_paths
+
+    rec, _bearer = rig.runtime.device_bearers.issue(label="Old iPhone", kind="phone")
+    first = clear_token_paths()[0]
+    newer = tmp_path / "newer.token"
+    newer.write_text("made-up-newer-stale-token\n")
+    newer.chmod(0o600)
+    os.utime(newer, ns=(first.stat().st_mtime_ns + 10**9,) * 2)
+    monkeypatch.setattr(device_auth, "clear_token_paths", lambda *a, **k: [first, newer])
+    out = _TtyIO()
+    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=rig.gate_port, device_id=rec.device_id), out,
+                              stdin=_TtyIO(), stdout=out, env={}, read_token=lambda: pytest.fail("token asked"))
+    assert rc == 0, out.getvalue()
+    assert rig.runtime.device_bearers.get(rec.device_id).revoked is True
+    # No file the gate accepts: it says how to fix it, and asks nothing.
+    rec2, _bearer = rig.runtime.device_bearers.issue(label="Other iPhone", kind="phone")
+    monkeypatch.setattr(device_auth, "clear_token_paths", lambda *a, **k: [newer])
+    out = _TtyIO()
+    rc = phone_cli.cmd_remove(SimpleNamespace(gate_port=rig.gate_port, device_id=rec2.device_id), out,
+                              stdin=_TtyIO(), stdout=out, env={}, read_token=lambda: pytest.fail("token asked"))
+    assert rc == 2, out.getvalue()
+    assert out.getvalue().splitlines()[-4:] == [
+        "The gate writes its clear token file only when it starts, so a file from an earlier run does not work.",
+        "Restarting the gate fixes it: systemctl --user restart robot-gate (then run this again).",
+        "If you have the token another way, run this again with --ask-token to type it.",
+        "Nothing was removed.",
+    ]
+    assert rig.runtime.device_bearers.get(rec2.device_id).revoked is False
 
 
 def test_ask_token_always_asks_and_a_wrong_one_starts_nothing(rig: RealGateRig) -> None:
