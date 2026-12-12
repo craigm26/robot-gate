@@ -18,10 +18,12 @@
   bearer and never waits: it takes no lock that a gate call can hold, and at the connection ceiling
   the oldest idle connection is evicted so a stop always gets in. A stop is reported as latched
   only when the gate said so. `robot-gate phone off | status | remove ID | serve` complete the
-  group. `phone off` refuses while the gate the link forwards to says the robot is armed or in
-  full auto, or does not say; with no gate answering there it turns the link off. `phone status`,
-  `phone pair` and `go-live` say when the link runs but a stop from a phone cannot reach the gate
-  (it forwards to another port, or no gate answers there), and never call that "on".
+  group. `phone off` refuses while a gate the link can forward to says the robot is armed or in
+  full auto, or does not say. It asks the gate the running link names (its `listen.json` and its
+  unit) and the one named by the folder or `--gate-port` you give; with no gate answering it
+  turns the link off. `phone status`, `phone pair` and `go-live` say when the link runs but a
+  stop from a phone cannot reach the gate (it forwards to another port, or no gate answers
+  there), and never call that "on".
 
 - **Pairing a phone is one command and six digits.** `robot-gate phone pair` (a person at the
   robot only) draws a short pairing QR in the terminal (41 columns by 21 rows), which the iPhone
@@ -69,8 +71,8 @@
 ### Changed
 
 - **A HOLD is stronger.** The latch is set before any lock or worker thread, and the rest of a
-  HOLD no longer waits for the caller's body. Nothing can arm, promote or start full auto while the
-  latch is set, also when the HOLD lands in the middle of one; a release puts the mode to sim
+  HOLD waits at most 1 s for the caller's body. Nothing can arm, promote or start full auto while
+  the latch is set, also when the HOLD lands in the middle of one; a release puts the mode to sim
   before it clears the latch. Every demote disarms, and a promotion without `arm` never leaves
   the cell armed. A HOLD that could not write its audit row or reach
   the watchdog still latches and says which step failed (`hold_complete`, `watchdog_notified`,

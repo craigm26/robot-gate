@@ -222,7 +222,8 @@ a bearer to that port it checks in `/proc/net/tcp` that the process listening th
 belongs to the gate's user. Its `listen.json` names that port (`gate_url`). `phone status`,
 `phone pair` and `go-live` say when it is not the gate they were asked about or no gate
 answers there: a stop from a phone would not reach the gate. `phone off` checks the motion
-of the gate the link forwards to.
+of every gate the link can forward to: the one the running link names (its `listen.json` and
+its unit), and the one named by the folder or the `--gate-port` it was given.
 
 The bearer file it reads: the gate's own `<cell>/.robot-gate/device_bearers.json`
 (token hashes only), or the path given with `--bearers-file`. It keeps no store of its
@@ -379,9 +380,15 @@ nothing.
 - A local caller can choose the proposer name a card shows.
 - The first HOLD writes its file on the gate's event loop, so on slow storage its reply and
   other requests wait for that write. The latch never waits.
-- While an enrollment is being written, the rest of a HOLD and its reply wait for it: about
-  40 ms, longer on slow storage, and without limit if another process of the same user holds
-  the device file's lock. The latch never waits, and servo writes are refused at once.
+- While the gate writes its device file (a pairing, an enrollment, a removal: about 40 ms,
+  longer on slow storage), the rest of a HOLD and its reply wait for the write. The latch does
+  not, unless a request that carries a phone's bearer arrives during the write: that request
+  waits on the gate's event loop, and every other request waits behind it, HOLDs included.
+- If another process of the gate's user holds the device file's lock
+  (`.robot-gate/device_bearers.lock`), that wait has no limit: after a request that carries a
+  phone's bearer, the gate answers nothing, HOLDs included, until the process lets go. Only the
+  serving gate takes that lock, for the moment of a write. A process that can hold it can also
+  stop the gate outright. Use the red E-stop.
 - A lower trust tier written to the trust file on disk takes effect at the gate's next action.
   Until then `/v1/ready` can show L0 and armed together. No move runs at the old tier.
 - An arm-only card approved at L0 arms the cell at L0. Moves stay simulated, and a live check
@@ -401,3 +408,17 @@ nothing.
   holds the token of the gate that started last, and the other gate's token is then in no file.
   Run one gate per user, or give each gate its own `GRAFT_CLEAR_TOKEN` and type it with
   `--ask-token`.
+- After a good re-pair of a key that is already pinned, one `/v1/ready` reply can say
+  `provisional: false` and `approver: false` before the next one says `approver: true`. A client
+  reads twice before it tells a person the phone is not an approver.
+- When the device file cannot be saved during an enrollment (a full disk), the reply says the
+  phone is not an approver's phone yet, while the running gate treats it as one until its next
+  restart.
+- `packs install`, `onboard` and `handover` end with a Python traceback when another command
+  holds the manifest lock for more than 10 s. Nothing is written.
+- In a cell that has a signing key, an unsigned ROBOT.md whose text quotes a signature footer
+  fails the live check.
+- `serve` accepts a FIFO in place of its serve lock file. A HOLD file that someone else changed
+  between a HOLD's two writes is reported complete: the latch still survives a restart, but the
+  reason shown can be wrong.
+- The agent's stop tool reads `GRAFT_CELL_URL` as host and port only. A path in it is not used.
