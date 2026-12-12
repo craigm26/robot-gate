@@ -127,8 +127,9 @@ def args(**kw: Any) -> SimpleNamespace:
 
 
 def go(rig: Any, answers: list[str] | None = None, *, env: dict[str, str] | None = None, tty: bool = True,
-       by_id_dir: Path | None = None, **kw: Any) -> tuple[int, ScriptTerm]:
-    term = ScriptTerm(answers, tty=tty)
+       by_id_dir: Path | None = None, on_prompt: Callable[[str], None] | None = None,
+       **kw: Any) -> tuple[int, ScriptTerm]:
+    term = ScriptTerm(answers, tty=tty, on_prompt=on_prompt)
     port = rig.gate_port if hasattr(rig, "gate_port") else rig.port
     rc = golive.cmd_go_live(args(gate_port=port, **kw), term=term, env=env or {},
                             by_id_dir=by_id_dir or Path(tempfile.gettempdir()) / "no-by-id")
@@ -1167,3 +1168,119 @@ def test_rs4_10_says_declared_only_for_an_entry_the_gate_counts(rig, sent) -> No
     assert ready(rig)["estop"]["declared"] is True and rig.runtime.hitl.estop_device_ids() == ["estop-1"]
     rc, term = estop_add(rig, label="Another", location="TODO later")
     assert rc == 2 and "starting with TODO does not count as declared" in term.text()
+
+
+# --- RS4-02, RS4-03, RS4-14: go-live acts only on what is true now, and only on a yes --------------
+
+
+@pytest.mark.parametrize("answer", ["n", "no", "q", "N"])
+def test_rs4_03_no_stops(rig, sent, answer: str) -> None:
+    """The verifier's case: "n" and "no" recorded the rest pose."""
+    paired(rig)
+    rc, term = go(rig, [answer])
+    assert rc == 1, term.text()
+    assert posts(sent) == []
+    assert "Stopped. Nothing more was changed." in term.text()
+    assert ready(rig)["baseline"]["recorded"] is False
+
+
+def test_rs4_03_anything_else_is_asked_again(rig, sent) -> None:
+    paired(rig)
+    rc, term = go(rig, ["nope", "wait", "n"])
+    assert rc == 1 and posts(sent) == []
+    assert term.prompts == [golive.BASELINE_PROMPT + ": "] * 3
+    assert term.text().count("[--] Press Enter (or type y) to go on, or type n to stop.") == 2
+    sent.clear()
+    rc, term = go(rig, ["maybe", "y", "yes"])
+    assert [x[0] for x in posts(sent)][:2] == ["/v1/snapshot", "/v1/check"]
+
+
+@pytest.mark.parametrize("what", ["armed", "hold", "full_auto", "card"])
+def test_rs4_02_the_state_is_read_again_after_the_check_prompt(rig, sent, monkeypatch: pytest.MonkeyPatch,
+                                                               what: str) -> None:
+    """The verifier's case: while the check prompt waits, the phone runs its own live check (it
+    passes) and the cell is armed. go-live must not send a check that throws that away."""
+    paired(rig)
+    baseline_recorded(rig)
+    seen: dict[str, Any] = {}
+
+    def on_prompt(p: str) -> None:
+        if p.startswith(golive.CHECK_PROMPT) and not seen:
+            live_check_valid(rig)
+            seen["valid"] = ready(rig)["live_check"]["valid"]
+            if what == "armed":
+                rig.runtime.mode = "armed"
+            elif what == "hold":
+                assert rig.cell.client.post("/v1/hold", json={"reason": "operator_hold"}).status_code == 200
+            elif what == "full_auto":
+                monkeypatch.setattr(rig.runtime.full_auto, "session", object())
+            else:
+                seen["card"] = True  # the next /v1/ready go-live reads shows a waiting card
+
+    if what == "card":
+        real_ready = golive._GoLive.ready
+
+        def ready_with_card(self: Any) -> dict[str, Any]:
+            doc = real_ready(self)
+            if seen.get("card"):
+                doc = dict(doc, card={"waiting": True, "kind": "promote", "proposer_id": "agent"})
+            return doc
+
+        monkeypatch.setattr(golive._GoLive, "ready", ready_with_card)
+    rc, term = go(rig, [""], on_prompt=on_prompt)
+    out = term.text()
+    try:
+        assert rc == 1, out
+        assert seen["valid"] is True
+        assert "/v1/check" not in [x[0] for x in posts(sent)]
+        expect = {"armed": golive.ARMED_SENTENCE, "hold": golive.HOLD_LATCHED, "full_auto": pc.FULL_AUTO_SENTENCE,
+                  "card": "A card is waiting on the phone. Approve or reject it there first."}[what]
+        assert f"[!!] {expect} No live check was run." in out
+        if what != "hold":
+            assert ready(rig)["live_check"]["valid"] is True  # what the phone did is kept
+    finally:
+        rig.runtime.mode = "sim"
+
+
+def test_rs4_02_the_state_is_read_again_after_the_baseline_prompt(rig, sent) -> None:
+    paired(rig)
+
+    def on_prompt(p: str) -> None:
+        if p.startswith(golive.BASELINE_PROMPT):
+            rig.runtime.mode = "armed"
+
+    try:
+        rc, term = go(rig, [""], on_prompt=on_prompt)
+    finally:
+        rig.runtime.mode = "sim"
+    assert rc == 1 and posts(sent) == []
+    assert f"[!!] {golive.ARMED_SENTENCE} The rest pose was not recorded." in term.text()
+
+
+def test_rs4_02_a_drift_while_armed_never_says_move_the_arm(rig, sent, monkeypatch: pytest.MonkeyPatch) -> None:
+    paired(rig)
+    baseline_recorded(rig)
+    monkeypatch.setattr(FeetechSTS3215Bus, "read_all_servos", lambda self, **kw: drifted_servos())
+    real_post = golive.Gate.post
+
+    def post_then_arm(self: Any, path: str, body: Any, **kw: Any) -> Any:
+        r = real_post(self, path, body, **kw)
+        if path == "/v1/check":
+            rig.runtime.mode = "armed"  # armed from the phone while the check ran
+        return r
+
+    monkeypatch.setattr(golive.Gate, "post", post_then_arm)
+    try:
+        rc, term = go(rig, [""])
+    finally:
+        rig.runtime.mode = "sim"
+    out = term.text()
+    assert rc == 1 and "Live check failed at hardware_drift" in out
+    assert "Put it there" not in out
+    assert "The motors are on now. On the phone: Drop to L0 and disarm." in out
+
+
+def test_rs4_14_an_out_of_range_time_never_crashes() -> None:
+    for until in (1e300, 2.0 ** 70, 9.2e18, -9.2e18, float("inf"), float("nan")):
+        assert golive.until_text(1000, until) is None
+    assert golive.until_text(0, 60_000) is not None

@@ -141,9 +141,12 @@ def until_text(ts_ms: Any, until_ms: Any) -> str | None:
     if not isinstance(ts_ms, (int, float)) or not isinstance(until_ms, (int, float)):
         return None
     left_s = (float(until_ms) - float(ts_ms)) / 1000.0
-    if not math.isfinite(left_s):
+    if not math.isfinite(left_s) or abs(left_s) > 400 * 24 * 3600:
+        return None  # no gate deadline is more than a year away
+    try:
+        return time.strftime("%H:%M", time.localtime(globals()["now"]() + left_s))
+    except (OverflowError, OSError, ValueError):
         return None
-    return time.strftime("%H:%M", time.localtime(globals()["now"]() + left_s))
 
 
 # --- Talking to the gate --------------------------------------------------------------------
@@ -1232,14 +1235,35 @@ class _GoLive:
         self.mark(OK, f"The phone link is on: https://{safe_text(self.link.get('address'), 120)}:"
                       f"{safe_text(self.link.get('port'), 8)}.")
 
-    def _prompt(self, sentence: str) -> None:
-        got = self.term.ask(sentence + ": ").strip().lower()
-        if got in ("q", "quit", "stop"):
-            raise KeyboardInterrupt
+    def _prompt(self, sentence: str, doing: str) -> None:
+        """Ask, and go on only on a yes: an empty line (Enter), y or yes. n, no, q, quit or stop
+        stop the run; anything else is asked again (RS4-03). Then read /v1/ready again and stop
+        when what was true before the question is not true now (RS4-02): the robot armed, full
+        auto on, a HOLD latched or a card waiting on the phone. ``doing`` names what was not sent."""
+        question = sentence + ": "
+        while True:
+            got = self.term.ask(question).strip().lower()
+            if got in ("", "y", "yes"):
+                break
+            if got in ("n", "no", "q", "quit", "stop"):
+                raise KeyboardInterrupt
+            self.mark(NOTE, "Press Enter (or type y) to go on, or type n to stop.")
+        now = self.ready()
+        why = None
+        if now.get("hold_latched") is True:
+            why = HOLD_LATCHED
+        elif now.get("mode") == "armed":
+            why = ARMED_SENTENCE
+        elif now.get("full_auto") is True:
+            why = pc.FULL_AUTO_SENTENCE
+        elif isinstance(now.get("card"), dict) and now["card"].get("waiting") is True:
+            why = "A card is waiting on the phone. Approve or reject it there first."
+        if why:
+            raise self.fail(f"{why} {doing}", 1, ["Next: robot-gate go-live, when that is done"])
 
     def baseline(self) -> None:
         assert self.gate is not None
-        self._prompt(BASELINE_PROMPT)
+        self._prompt(BASELINE_PROMPT, "The rest pose was not recorded.")
         self.mark(NOTE, "Recording the rest pose (the gate reads its own servo bus; nothing moves).")
         try:
             r = self.gate.post("/v1/snapshot", {"live": True}, timeout=SNAPSHOT_TIMEOUT_S)
@@ -1264,7 +1288,7 @@ class _GoLive:
 
     def live_check(self) -> None:
         assert self.gate is not None
-        self._prompt(CHECK_PROMPT)
+        self._prompt(CHECK_PROMPT, "No live check was run.")
         self.mark(NOTE, "Running the live check (the gate reads its own hardware and signs a receipt).")
         try:
             r = self.gate.post("/v1/check", {"live": True}, timeout=CHECK_TIMEOUT_S)
@@ -1292,6 +1316,9 @@ class _GoLive:
             raise self.fail("The live check passed, but the gate does not count it "
                             f"({safe_text(lc.get('status'), 24) or 'unknown'}). Run robot-gate go-live again.", 1)
         name, detail, nxt = self.failure(receipt)
+        if after.get("mode") == "armed" or after.get("full_auto") is True:
+            # Never tell a person to move an arm by hand while its motors are on.
+            nxt = "The motors are on now. On the phone: Drop to L0 and disarm. Then run robot-gate go-live again."
         raise self.fail(f"Live check failed at {name}: {detail}", 1, [f"     {nxt}"])
 
     def failure(self, receipt: dict[str, Any]) -> tuple[str, str, str]:
