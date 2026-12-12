@@ -68,13 +68,25 @@ SCOPE_AUTHORIZE = "authorize"
 SCOPE_HEARTBEAT = "heartbeat"
 #: Software hold. Listed for completeness: stop routes need no bearer at all.
 SCOPE_HOLD = "hold"
+#: Read a camera frame (GET /v1/camera/frame.jpg). A frame of a home is more than a status
+#: read, so it has its own scope, given by default only to the phone kind (0.9.1).
+SCOPE_CAMERA = "camera"
 
-ALL_DEVICE_SCOPES = (SCOPE_READ, SCOPE_PROPOSE, SCOPE_AUTHORIZE, SCOPE_HEARTBEAT, SCOPE_HOLD)
+ALL_DEVICE_SCOPES = (SCOPE_READ, SCOPE_PROPOSE, SCOPE_AUTHORIZE, SCOPE_HEARTBEAT, SCOPE_HOLD, SCOPE_CAMERA)
+
+#: GET routes that need the camera scope instead of read.
+CAMERA_ROUTES = frozenset({"/v1/camera/frame.jpg"})
+
+#: The phone's scopes as robot-gate 0.9.0 wrote them, before the camera scope existed. A phone
+#: record holding exactly these is given the camera scope when the file is read
+#: (``DeviceBearerStore._read_file``), so a phone paired under 0.9.0 needs no new pairing. A phone
+#: record with fewer scopes (narrowed on purpose) is left as it is.
+PHONE_SCOPES_090 = frozenset({SCOPE_READ, SCOPE_PROPOSE, SCOPE_AUTHORIZE, SCOPE_HEARTBEAT, SCOPE_HOLD})
 
 #: Scope sets handed out at pairing, by device kind. Glasses and the Watch are
-#: screens and stop buttons: they never submit an approval.
+#: screens and stop buttons: they never submit an approval, and get no camera frame.
 DEVICE_KIND_SCOPES: dict[str, tuple[str, ...]] = {
-    "phone": (SCOPE_READ, SCOPE_PROPOSE, SCOPE_AUTHORIZE, SCOPE_HEARTBEAT, SCOPE_HOLD),
+    "phone": (SCOPE_READ, SCOPE_PROPOSE, SCOPE_AUTHORIZE, SCOPE_HEARTBEAT, SCOPE_HOLD, SCOPE_CAMERA),
     "glasses": (SCOPE_READ, SCOPE_HOLD),
     "watch": (SCOPE_READ, SCOPE_HOLD),
     "agent": (SCOPE_READ, SCOPE_PROPOSE, SCOPE_HOLD),
@@ -138,7 +150,7 @@ def provisional_allows(method: str, path: str) -> bool:
 def required_scope(method: str, path: str) -> str | None:
     """The scope a device bearer needs for ``method path``, or None if no device bearer may call it."""
     if method.upper() == "GET":
-        return SCOPE_READ
+        return SCOPE_CAMERA if path in CAMERA_ROUTES else SCOPE_READ
     if path in CONSOLE_ONLY_ROUTES:
         return None
     if path in STOP_ROUTES:
@@ -289,11 +301,16 @@ class DeviceBearerStore:
         out: dict[str, DeviceRecord] = {}
         for raw in (data.get("devices") or []) if isinstance(data, dict) else []:
             try:
+                scopes = tuple(s for s in raw.get("scopes") or () if s in ALL_DEVICE_SCOPES)
+                kind = str(raw.get("kind") or "phone")
+                if kind == "phone" and set(scopes) == PHONE_SCOPES_090:
+                    # Written by 0.9.0, before the camera scope: the phone kind's default now has it.
+                    scopes = scopes + (SCOPE_CAMERA,)
                 rec = DeviceRecord(
                     device_id=str(raw["device_id"]),
                     label=str(raw.get("label") or ""),
-                    kind=str(raw.get("kind") or "phone"),
-                    scopes=tuple(s for s in raw.get("scopes") or () if s in ALL_DEVICE_SCOPES),
+                    kind=kind,
+                    scopes=scopes,
                     token_sha256=str(raw["token_sha256"]),
                     issued_at_utc=str(raw.get("issued_at_utc") or ""),
                     revoked=bool(raw.get("revoked")),
