@@ -32,6 +32,7 @@ from test_rg091_bob_sequence import (  # noqa: E402
     chess_plan,
     dry,
     to_l2_armed,
+    track_readback,
     wait_state,
 )
 from test_hitl_authorize import make_cell  # noqa: E402
@@ -44,6 +45,7 @@ from robot_gate.server import FeetechSTS3215Bus  # noqa: E402
 def l2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     c = make_cell(tmp_path, monkeypatch)
     c.runtime.sequence_settle_max_s = 0.0
+    track_readback(c, monkeypatch)
     c.releases = []
     c.release_ok = True
     c.release_gate = None  # an Event the fake open waits on, when set

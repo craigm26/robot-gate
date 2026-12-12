@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import threading
 import time
 from pathlib import Path
@@ -20,20 +21,21 @@ import pytest
 pytest.importorskip("rcan.hitl")
 
 from hitl_support import record_gate_run  # noqa: E402
-from test_hitl_authorize import _go_live, make_cell  # noqa: E402
+from test_hitl_authorize import _go_live, _healthy_servos, make_cell  # noqa: E402
 
 from robot_gate import sequence as seqmod  # noqa: E402
-from robot_gate.server import FeetechSTS3215Bus  # noqa: E402
+from robot_gate.server import BOB_STS3215_JOINTS, FeetechSTS3215Bus  # noqa: E402
 from robot_gate.trust import TrustLevel  # noqa: E402
 
 WAIT_S = 20.0
 
 # Points inside the so-arm101 preset box (x -0.2..0.34, y -0.34..0.34, z 0..0.25), clear of the
-# table keep-out (z <= 0).
-ABOVE = [0.20, 0.02, 0.09]
-DOWN = [0.20, 0.02, 0.03]
-OVER = [0.22, -0.03, 0.09]
-LOWER = [0.22, -0.03, 0.035]
+# table keep-out (z <= 0), and ones the gate's IK reaches exactly (its forward kinematics lands on
+# the point). The gate refuses a point the IK misses by more than 5 mm (IK_UNREACHABLE).
+ABOVE = [0.33, 0.02, 0.09]
+DOWN = [0.33, 0.02, 0.03]
+OVER = [0.32, -0.05, 0.09]
+LOWER = [0.32, -0.05, 0.035]
 
 
 def chess_plan(n_extra_pairs: int = 0) -> dict[str, Any]:
@@ -79,10 +81,40 @@ def to_l2_armed(cell: SimpleNamespace) -> None:
     assert rt.mode == "armed"
 
 
+def track_readback(c: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The mock servos read back the arm joints they were last told to go to, as real servos do
+    once they get there. ``c.arrive_after_s``: how long after a new arm write they get there;
+    ``c.never_arrive``: they never do (a blocked arm). Until then they read their zero position."""
+    rt = c.runtime
+    c.arrive_after_s = 0.0
+    c.never_arrive = False
+    seen = {"n": -1, "t": 0.0}
+
+    def read(self: Any, **_kw: Any) -> dict[str, Any]:
+        out = _healthy_servos()
+        n = len([w for w in c.writes if w["kind"] == "arm"])
+        now = time.monotonic()
+        if n != seen["n"]:
+            seen["n"], seen["t"] = n, now
+        if n == 0 or c.never_arrive or now - seen["t"] < float(c.arrive_after_s):
+            return out
+        cmd = dict(rt._last_commanded_joints_deg)
+        for row in out["servos"]:
+            if row["name"] in cmd and row["name"] != "gripper":
+                steps, _deg = self.joint_deg_to_steps(row["name"], cmd[row["name"]])
+                zero = next(z for _i, jn, z in BOB_STS3215_JOINTS if jn == row["name"])
+                row["position_steps"] = steps
+                row["position_rad"] = round((steps - zero) / 4096.0 * 2.0 * math.pi, 4)
+        return out
+
+    monkeypatch.setattr(FeetechSTS3215Bus, "read_all_servos", read)
+
+
 @pytest.fixture()
 def cell(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     c = make_cell(tmp_path, monkeypatch)
     c.runtime.sequence_settle_max_s = 0.0  # mock servos arrive at once
+    track_readback(c, monkeypatch)
     c.releases = []
 
     def fake_open(self: Any, **kw: Any) -> bool:
