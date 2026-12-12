@@ -1782,6 +1782,10 @@ NO_ENROLLMENT_GRACE_S = 2.0
 USED_GRACE_S = 3.0
 #: The gate not answering for this long while the QR is up ends the run.
 GATE_DOWN_S = 10.0
+#: How often the link is checked again while the QR is up (RS3-06).
+LINK_CHECK_S = 1.0
+UPDATE_HEARAURA_LINE = ("A device used the pairing QR, but the robot did not let it in. Pairing needs HearAura 1.8.1 "
+                        "or later, which shows a match code. Update HearAura on the phone.")
 ERASE_PREVIOUS_LINE = "\x1b[1A\x1b[2K\r"
 
 
@@ -2206,6 +2210,12 @@ class _PairRun:
         n = pair_qr.modules(pair_qr.make_qr(_sample_link(host, port)))
         for round_no in range(FRESH_CODES + 1):
             self.wait_for_room(n)
+            if round_no:
+                # Before each fresh code: the same link, still answering as itself.
+                chk = check_link(self.pdir, expect=self.link, resolve=False)
+                if not chk.on:
+                    raise self.not_itself(chk.problem, during=True) if chk.state == "not_itself" \
+                        else self.link_stopped(chk.problem)
             pid, plink, expires_at_ms = self.begin(host, port, link["tls_sha256"])
             outcome = self.show_and_wait(pid, plink, expires_at_ms)
             plink = ""
@@ -2222,12 +2232,31 @@ class _PairRun:
             if kind == "gate_down":
                 raise self.fail("The gate stopped answering during pairing. Nothing was enrolled.", 1,
                                 extra=["   Check the gate (robot-gate phone status), then run robot-gate phone pair again."])
+            if kind == "link_stopped":
+                raise self.link_stopped(outcome[1])
+            if kind == "not_itself":
+                raise self.not_itself(outcome[1], during=True)
             if kind == "no_enrollment":
                 raise self.fail("A device used the pairing QR without an approver key. HearAura always sends one, so "
                                 "it was not your phone. Nothing was enrolled.")
-            if kind == "used":
-                self.mark(BAD, "A device used the pairing QR, but the robot did not let it in. Pairing needs "
-                               "HearAura 1.8.1 or later, which shows a match code. Update HearAura on the phone.")
+            if kind == "unknown_device":
+                raise self.fail("A device used the pairing QR, but the gate did not answer clearly in time, so this "
+                                "command cannot tell whether it was your phone. Nothing was enrolled.", 1,
+                                extra=["   Check the gate (robot-gate phone status), then run robot-gate phone pair "
+                                       "again."])
+            if kind == "window_gone":
+                self.mark(BAD, "The phone link was turned off or restarted during pairing, so this pairing QR no "
+                               "longer works. Nothing was enrolled.")
+            elif kind == "used":
+                status, code = outcome[1], outcome[2]
+                if code == "MATCH_CODE_CLIENT_REQUIRED":
+                    self.mark(BAD, UPDATE_HEARAURA_LINE)
+                elif status is None or status == 200:
+                    self.mark(BAD, "A device used the pairing QR, but the gate does not list it. Nothing was enrolled.")
+                else:
+                    why = _clean(code, 40) or f"HTTP {status}"
+                    self.mark(BAD, f"A device used the pairing QR, but the robot refused its request ({why}). "
+                                   "Nothing was enrolled.")
                 self.mark(NOTE, "If your phone did not scan this code, another device used it.")
             else:
                 self.mark(NOTE, "The pairing QR ran out and no phone paired with it. It no longer works.")
@@ -2256,7 +2285,8 @@ class _PairRun:
     def link_stopped(self, problem: str | None) -> PairFailed:
         """The phone link stopped while this run used it (RS3-06): say so, and what it means for HOLD."""
         why = f" ({_clean(problem, 200)})" if problem else ""
-        return self.fail(f"{LINK_STOPPED_LINE[:-1]}{why}. Nothing was enrolled.", 1,
+        first, rest = LINK_STOPPED_LINE.split(". ", 1)
+        return self.fail(f"{first}{why}. {rest} Nothing was enrolled.", 1,
                          extra=["   Run robot-gate phone status, then robot-gate phone pair again."])
 
     def ensure_link(self) -> dict[str, Any]:
@@ -2453,9 +2483,22 @@ class _PairRun:
         t.write(self._countdown(left, cols))
 
     def poll(self, pid: str, expires_at_ms: int, state: dict[str, Any], *, final: bool = False) -> tuple[Any, ...] | None:
-        """One look at the gate's device and enrollment lists and at the link's window."""
+        """One look at the gate's device and enrollment lists, at the link, and at the link's
+        window. A read that fails is "unknown" and never counts as evidence (RS3-03)."""
         assert self.pdir is not None
         now = time.monotonic()
+        # The link, once a second: is it still this cell's own link, the same one as at the start?
+        if now >= state.get("link_next", 0.0) or final:
+            state["link_next"] = now + LINK_CHECK_S
+            chk = check_link(self.pdir, expect=self.link, resolve=False)
+            if chk.on:
+                state["link_bad"] = 0
+            else:
+                state["link_bad"] = state.get("link_bad", 0) + 1
+                if chk.state == "not_itself" and chk.problem and "another address or certificate" in chk.problem:
+                    return ("not_itself", chk.problem)
+                if state["link_bad"] >= 2 or final:
+                    return ("link_stopped", chk.problem) if chk.state == "off" else ("not_itself", chk.problem)
         devs = self.get_json("/v1/pair/devices")
         if devs is None:
             if state["down_since"] is None:
@@ -2470,28 +2513,47 @@ class _PairRun:
         live = [d for d in mine if not d.get("revoked")]
         if live:
             dev = live[0]
-            enrs = (self.get_json("/v1/pair/enrollments") or {}).get("enrollments") or []
+            enr_doc = self.get_json("/v1/pair/enrollments")
+            if enr_doc is None:
+                return ("unknown_device",) if final and state.get("no_enr_reads", 0) < 2 else None
+            enrs = enr_doc.get("enrollments") or []
             entry = next((e for e in enrs if isinstance(e, dict) and e.get("pairing_id") == pid
                           and e.get("device_id") == dev["device_id"]), None)
             if entry is not None and entry.get("match_code_supported") is not False:
                 return ("phone", dev, entry)
+            # A good read that lists the device without its enrollment.
+            state["no_enr_reads"] = state.get("no_enr_reads", 0) + 1
             if state["no_enr_since"] is None:
                 state["no_enr_since"] = now
-            if now - state["no_enr_since"] >= NO_ENROLLMENT_GRACE_S or final:
+            if state["no_enr_reads"] >= 2 and (now - state["no_enr_since"] >= NO_ENROLLMENT_GRACE_S or final):
                 return ("no_enrollment",)
+            if final:
+                return ("unknown_device",)
             return None
         if mine:
             return ("restarted",) if self.gate_restarted() else ("replaced",)
         window = pl.read_pairing_window(self.pdir)
         if window is not None and window.get("pairing_id") != pid:
             return ("replaced",)
-        if window is None and time.time() * 1000 < expires_at_ms - 1000:
-            # The link closed the window: the right code was forwarded once (or the link was
-            # turned off). Give the gate a moment to list the device.
+        if window is None and (time.time() * 1000 < expires_at_ms - 1000 or final):
+            # The window is gone before its time. Only the link's own record says a code went
+            # to the gate; without it the link was turned off or restarted (RS3-06, V-01).
+            fwd = pl.read_pair_forwarded(self.pdir, pid)
+            if fwd is None:
+                if time.time() * 1000 >= expires_at_ms - 1000:
+                    return None  # it ran out by itself
+                chk = check_link(self.pdir, expect=self.link, resolve=False)
+                if chk.on:
+                    return ("window_gone",)
+                return ("not_itself", chk.problem) if chk.state == "not_itself" else ("link_stopped", chk.problem)
             if state["closed_at"] is None:
                 state["closed_at"] = now
-            if now - state["closed_at"] >= USED_GRACE_S or final:
-                return ("restarted",) if self.gate_restarted() else ("used",)
+            if fwd["status"] is not None and fwd["status"] != 200:
+                return ("restarted",) if self.gate_restarted() else ("used", fwd["status"], fwd["code"])
+            # Forwarded, and the gate let it in (or has not answered yet): wait for the device.
+            if now - state["closed_at"] >= USED_GRACE_S + (pl.Config.upstream_timeout if fwd["status"] is None else 0) \
+                    or final:
+                return ("restarted",) if self.gate_restarted() else ("used", fwd["status"], fwd["code"])
         return None
 
     def ask_code(self, deadline: float) -> str:

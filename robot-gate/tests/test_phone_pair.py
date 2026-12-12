@@ -1142,3 +1142,183 @@ def test_rs3_02_an_already_pinned_key_needs_no_question(rig: RealGateRig) -> Non
     assert rc == 0, text
     assert "[ok] Enrolled. This phone can approve again." in text
     assert _tier(rig) == tier and (rig.root / "ROBOT.md").read_bytes() == md_before
+
+
+# --- RS3-03: a slow gate is never read as a wrong phone ------------------------------------------------
+
+
+def test_rs3_03_failed_enrollment_reads_are_unknown_not_evidence(rig: RealGateRig,
+                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reviewer's case: GET /v1/pair/enrollments times out twice right after the phone
+    completed. That was read as "no approver key" and the owner's phone was revoked."""
+    real = phone_cli._PairRun.get_json
+    fails = {"n": 0}
+
+    def slow(self: Any, path: str) -> Any:
+        if path == "/v1/pair/enrollments" and fails["n"] < 4:
+            fails["n"] += 1
+            return None
+        return real(self, path)
+
+    monkeypatch.setattr(phone_cli._PairRun, "get_json", slow)
+    monkeypatch.setattr(phone_cli, "NO_ENROLLMENT_GRACE_S", 0.0)
+    person = Person(rig, Phone("approver-new-phone"))
+    rc, term = run(rig, person)
+    text = plain(term.text())
+    assert rc == 0, text
+    assert fails["n"] == 4
+    assert "without an approver key" not in text and "Enrolled. This phone can approve on" in text
+
+
+def test_rs3_03_a_slow_pair_complete_is_not_called_used(rig: RealGateRig, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reviewer's case: the gate takes longer than the grace to answer pair/complete. The
+    link records that it forwarded the code; the command waits for the gate's answer."""
+    monkeypatch.setattr(phone_cli, "USED_GRACE_S", 0.3)
+    pm = rig.runtime.pairing
+    real_take = pm.take
+
+    def slow_take(*a: Any, **kw: Any) -> Any:
+        time.sleep(3.0)  # a busy gate: nothing is held while it waits, every read still answers
+        return real_take(*a, **kw)
+
+    monkeypatch.setattr(pm, "take", slow_take)
+    person = Person(rig, Phone("approver-new-phone"))
+    threads: list[threading.Thread] = []
+
+    def handler(term: FakeTerm, ctx: str) -> str | None:
+        if ctx == "wait":
+            if not threads:  # the phone pairs on its own, while the command keeps polling
+                threads.append(threading.Thread(target=person.pair, daemon=True))
+                threads[0].start()
+            return None
+        if ctx == "code":
+            threads[0].join(timeout=30)
+        if ctx == "fresh":
+            return "q"  # a code called "used" would end here
+        return person(term, ctx)
+
+    rc, term = run(rig, handler)
+    text = plain(term.text())
+    assert rc == 0, text
+    assert "Update HearAura" not in text and "another device used it" not in text
+    assert "Enrolled. This phone can approve on" in text
+
+
+def test_rs3_03_only_match_code_client_required_says_update_hearaura(rig: RealGateRig) -> None:
+    """The reviewer's case: a 422 for another reason (here ENROLLMENT_REQUIRED) gave the
+    "Update HearAura" sentence."""
+    replies: list[Any] = []
+
+    def handler(term: FakeTerm, ctx: str) -> str | None:
+        if ctx == "wait" and not replies:
+            secret = rig.links[-1].split("/")[-3]
+            code = pg.derive_one_time_code(phone_cli.base64_b32(secret))
+            body = json.dumps({"one_time_code": code, "kind": "phone", "device_label": "Some device",
+                               "client": {"app": "hearaura", "match_code": 1}}).encode()
+            replies.append(LinkClient(rig.link_port).request("POST", "/v1/pair/complete", body))
+            return None
+        if ctx == "fresh":
+            return "q"
+        return None
+
+    rc, term = run(rig, handler)
+    text = plain(term.text())
+    assert rc == 1
+    assert replies[0].status == 422 and replies[0].json()["code"] == "ENROLLMENT_REQUIRED"
+    assert ("[!!] A device used the pairing QR, but the robot refused its request (ENROLLMENT_REQUIRED). "
+            "Nothing was enrolled.") in text
+    assert "Update HearAura" not in text
+    assert "[--] If your phone did not scan this code, another device used it." in text
+
+
+# --- RS3-06 and V-01: a link that stops is called a link that stopped -----------------------------------
+
+
+def _stops_the_link(rig: RealGateRig, how: str) -> Callable[[FakeTerm, str], str | None]:
+    done: list[bool] = []
+
+    def handler(term: FakeTerm, ctx: str) -> str | None:
+        if ctx == "wait" and not done:
+            done.append(True)
+            if how == "phone_off":  # what phone off does: close the window, then stop the unit
+                pl.close_pairing_window(rig.phone_dir)
+                rig.link.stop()
+            else:  # a crash: the process is gone, listen.json stays
+                info = (rig.phone_dir / pl.LISTEN_NAME).read_text()
+                rig.link.stop()
+                (rig.phone_dir / pl.LISTEN_NAME).write_text(info)
+            return None
+        if ctx == "fresh":
+            return ""
+        return None
+
+    return handler
+
+
+@pytest.mark.parametrize("how", ["phone_off", "crash"])
+def test_rs3_06_a_link_that_stops_during_the_qr_is_called_stopped(rig: RealGateRig, how: str) -> None:
+    """The verifier's V-01 (phone off while the QR is up said "another device used it") and the
+    reviewer's I7 (a link that stopped was reported as a code that ran out, and a second QR was
+    drawn for it)."""
+    rc, term = run(rig, _stops_the_link(rig, how))
+    text = plain(term.text())
+    assert rc == 1, text
+    lines = [ln for ln in text.splitlines() if ln.startswith("[!!]")]
+    assert len(lines) == 1, text
+    assert lines[0].startswith("[!!] The phone link stopped (")
+    assert lines[0].endswith("). Phones cannot reach this robot, including their HOLD button. Nothing was enrolled.")
+    assert "another device used it" not in text and "ran out" not in text and "fresh code" not in text
+    assert len(rig.links) == 1
+    assert screen_left(term.text())
+
+
+def test_rs3_06_a_window_closed_by_a_restart_is_not_called_used(rig: RealGateRig) -> None:
+    """The window file vanished while the link kept running and forwarded no code: the link was
+    restarted. It is said so, and a fresh code is offered for the same link."""
+    done: list[bool] = []
+    person = Person(rig, Phone("approver-new-phone"))
+
+    def handler(term: FakeTerm, ctx: str) -> str | None:
+        if ctx == "wait" and not done:
+            done.append(True)
+            (rig.phone_dir / pl.PAIR_WINDOW_NAME).unlink()
+            return None
+        if ctx == "wait" and len(rig.links) == 2:
+            return person(term, ctx)
+        if ctx in ("fresh", "code"):
+            return person(term, ctx) if ctx == "code" else ""
+        return None
+
+    rc, term = run(rig, handler)
+    text = plain(term.text())
+    assert rc == 0, text
+    assert ("[!!] The phone link was turned off or restarted during pairing, so this pairing QR no longer works. "
+            "Nothing was enrolled.") in text
+    assert "another device used it" not in text
+    assert len(rig.links) == 2 and "Enrolled. This phone can approve on" in text
+
+
+def test_rs3_06_another_listener_during_the_qr_ends_the_run(rig: RealGateRig, tmp_path: Path) -> None:
+    from phone_link_support import TlsImpostor
+
+    imps: list[Any] = []
+
+    def handler(term: FakeTerm, ctx: str) -> str | None:
+        if ctx == "wait" and not imps:
+            info_text = (rig.phone_dir / pl.LISTEN_NAME).read_text()
+            info = json.loads(info_text)
+            rig.link.stop()
+            (rig.phone_dir / pl.LISTEN_NAME).write_text(info_text)  # a crash, then another listener
+            imps.append(TlsImpostor(tmp_path, info["bind"], int(info["port"]), rig.gate_port))
+            return None
+        return None
+
+    try:
+        rc, term = run(rig, handler)
+    finally:
+        for imp in imps:
+            imp.close()
+    text = plain(term.text())
+    assert rc == 1, text
+    assert f"[!!] {phone_cli.NOT_ITSELF_SENTENCE}: " in text and text.rstrip().count("[!!]") == 1
+    assert "Nothing was enrolled." in text and len(rig.links) == 1
