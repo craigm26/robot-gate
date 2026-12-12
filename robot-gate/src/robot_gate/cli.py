@@ -116,7 +116,7 @@ def _schedule_browser_open(host: str, port: int, delay_s: float = 0.6) -> thread
     return timer
 
 from . import SAFETY_BOUNDARY_STATEMENT, __version__, microduck_facts
-from .audit import verify_audit_chain
+from .audit import repair_torn_audit_lines, verify_audit_chain
 from .bounded_bridge import (
     build_envelope_doc,
     rust_kernel_active,
@@ -1072,6 +1072,33 @@ def _cmd_verify_audit(args: argparse.Namespace) -> int:
         return 0
     print(f"TAMPERED/INVALID: {res.error}", file=sys.stderr)
     return 1
+
+
+def _cmd_audit_repair(args: argparse.Namespace) -> int:
+    """Move torn audit lines (writes cut short) aside and record the repair; refuse any other
+    damage without changing anything."""
+    root = Path(args.dir).resolve()
+    cfg_path = root / "gate.yaml"
+    cfg = GateConfig.load(cfg_path) if cfg_path.exists() else GateConfig()
+    res = repair_torn_audit_lines(root / cfg.audit_path)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": res.ok,
+                    "message": res.message,
+                    "moved_lines": list(res.moved_lines),
+                    "moved_to": res.moved_to,
+                    "repair_row_hash": res.repair_row_hash,
+                },
+                indent=2,
+            )
+        )
+    elif res.ok:
+        print(res.message)
+    else:
+        print(res.message, file=sys.stderr)
+    return 0 if res.ok else 1
 
 
 def _cmd_verify_report(args: argparse.Namespace) -> int:
@@ -5175,6 +5202,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud = sub.add_parser("verify-audit", help="Verify offline SHA-256 hash-chained audit ledger")
     p_aud.add_argument("--dir", default=".")
     p_aud.set_defaults(func=_cmd_verify_audit)
+
+    p_audit = sub.add_parser("audit", help="Audit log upkeep")
+    audit_sub = p_audit.add_subparsers(dest="audit_cmd", required=True)
+    p_audit_rep = audit_sub.add_parser(
+        "repair",
+        help=(
+            "Move torn audit lines (a write cut short by a power cut or a full disk) to a "
+            ".torn.jsonl file and write an audit.repair row. Any other damage is refused and "
+            "nothing is changed."
+        ),
+    )
+    p_audit_rep.add_argument("--dir", default=".")
+    p_audit_rep.add_argument("--json", action="store_true", help="Print the result as JSON")
+    p_audit_rep.set_defaults(func=_cmd_audit_repair)
 
     p_rep = sub.add_parser(
         "verify-report",

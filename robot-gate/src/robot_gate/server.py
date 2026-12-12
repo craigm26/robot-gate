@@ -54,6 +54,7 @@ from .audit import (
     append_audit_record,
     check_audit_chain_cached,
     read_audit_tail_records,
+    read_rows_skipping_damage,
     verify_audit_chain,
 )
 from .autonomy_runner import LocalAutonomyRunner
@@ -1815,6 +1816,11 @@ class RobotGateRuntime:
         # Refusals that need no credentials (unknown device bearer, wrong pairing code, wrong
         # clear token, console call from another host) write coalesced rows, never one each.
         self.refusal_rows = RefusalRowLimiter(self.root / self.config.audit_path)
+        # Held-back refusal counts are also written on this timer (started with the app) and at
+        # shutdown, not only when the next refusal or status read comes.
+        self.refusal_flush_interval_s: float = 10.0
+        self._refusal_flusher: threading.Thread | None = None
+        self._refusal_flusher_stop = threading.Event()
         # Outcome of the most recent HOLD (see _record_last_hold); None until the first one.
         self.last_hold: dict[str, Any] | None = None
         # One live check (or baseline capture) at a time in this gate. A HOLD never takes it.
@@ -1878,10 +1884,37 @@ class RobotGateRuntime:
         self._servo_bus = bus
 
     def shutdown(self) -> None:
-        """Cleanly stop background daemon helpers (e.g., WatchdogHeartbeatPusher)."""
+        """Cleanly stop background daemon helpers (e.g., WatchdogHeartbeatPusher) and write the
+        held-back refusal counts."""
         pusher = self.watchdog_pusher
         if pusher is not None:
             pusher.stop()
+        self._refusal_flusher_stop.set()
+        t = self._refusal_flusher
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=2.0)
+        self._refusal_flusher = None
+        try:
+            self.refusal_rows.flush(force=True)
+        except Exception:  # noqa: BLE001 - shutdown goes on without the count
+            pass
+
+    def start_refusal_flusher(self) -> None:
+        """Write held-back refusal counts every ``refusal_flush_interval_s`` (until shutdown)."""
+        if self._refusal_flusher is not None and self._refusal_flusher.is_alive():
+            return
+        self._refusal_flusher_stop.clear()
+
+        def _loop() -> None:
+            while not self._refusal_flusher_stop.wait(max(0.01, float(self.refusal_flush_interval_s))):
+                try:
+                    self.refusal_rows.flush()
+                except Exception:  # noqa: BLE001 - try again on the next tick
+                    pass
+
+        t = threading.Thread(target=_loop, name="robot-gate-refusal-counts", daemon=True)
+        self._refusal_flusher = t
+        t.start()
 
     def close(self) -> None:
         """Alias for `shutdown()`."""
@@ -3632,11 +3665,42 @@ class RobotGateRuntime:
                 "audit_valid": audit_res.valid,
                 "audit_records": audit_res.record_count,
                 "audit_error": audit_res.error,
+                "audit_note": self._audit_note(audit_res),
                 "audit_checked_at": chk.checked_at_utc,
                 "watchdog": self._watchdog_status(),
                 "last_hold": dict(self.last_hold) if self.last_hold is not None else None,
                 "safety_boundary": SAFETY_BOUNDARY_STATEMENT,
             }
+
+    def _audit_note(self, audit_res: Any) -> str | None:
+        """Plain words for a person when the audit log has a damaged line (None when it has not)."""
+        hitl = getattr(self, "hitl", None)
+        torn = list(getattr(hitl, "spent_torn_lines", []) or [])
+        spent_error = getattr(hitl, "spent_error", None)
+        if audit_res.valid and not torn and not spent_error:
+            return None
+        parts: list[str] = []
+        err = str(audit_res.error or "")
+        if not audit_res.valid and "invalid JSON" in err:
+            parts.append(
+                f"The audit log has a line that is not complete ({err.split(':', 1)[0]}). This is what a "
+                "write cut short by a power cut or a full disk leaves. To move it aside, run "
+                f"`robot-gate audit repair --dir {self.root}`; it keeps the line in a .torn.jsonl file, "
+                "writes an audit.repair row, and refuses any other kind of damage."
+            )
+        elif not audit_res.valid:
+            parts.append(
+                f"The audit log does not verify ({err}). This is not a line cut short, so "
+                "`robot-gate audit repair` will not change it; a person needs to look at the log."
+            )
+        if torn and spent_error is None:
+            parts.append(
+                "Approvals still work: when the gate started it skipped the torn "
+                f"line{'s' if len(torn) != 1 else ''} {', '.join(str(n) for n in torn)}."
+            )
+        if spent_error:
+            parts.append(f"Approvals are refused until the log is fixed: {spent_error}.")
+        return " ".join(parts) or None
 
     # --- Graft Cell Console runtime operations ---
     def _autodemote_if_l3(self, robot_id: str | None, *, reason: str) -> dict[str, Any] | None:
@@ -4557,7 +4621,7 @@ class RobotGateRuntime:
         from .gate_decisions import SCHEMA_ID, SCHEMA_NAME, verify_gate_decisions
 
         try:
-            rows = self.hitl.decisions.read()
+            rows, line_errors = self.hitl.decisions.read_with_errors()
         except (OSError, ValueError) as exc:
             return {
                 "schema": SCHEMA_NAME,
@@ -4569,7 +4633,7 @@ class RobotGateRuntime:
             "schema": SCHEMA_NAME,
             "schema_id": SCHEMA_ID,
             "verifier": f"bounded-embodiment {bounded_embodiment_version()} schema + robot-gate chain check",
-            "chain": verify_gate_decisions(rows).as_dict(),
+            "chain": verify_gate_decisions(rows, line_errors=line_errors).as_dict(),
             "records": rows,
         }
 
@@ -4581,9 +4645,10 @@ class RobotGateRuntime:
         ver = verify_audit_chain(audit_path)
         all_records: list[dict[str, Any]] = []
         if audit_path.exists():
-            for ln in audit_path.read_text(encoding="utf-8").splitlines():
-                if ln.strip():
-                    all_records.append(json.loads(ln))
+            # A torn or damaged line is left out here and never hides the other rows; the chain
+            # check above reports it.
+            for _idx, rec in read_rows_skipping_damage(audit_path):
+                all_records.append(rec)
         with self._lock:
             manifest = load_manifest(self.root / self.config.manifest_path)
             emb = manifest.get_embodiment(self.config.embodiment)
@@ -7517,6 +7582,7 @@ def create_app(
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
+        runtime.start_refusal_flusher()
         try:
             yield
         finally:

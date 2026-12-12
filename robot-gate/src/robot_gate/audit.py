@@ -25,9 +25,13 @@ _AUDIT_THREAD_LOCK = threading.Lock()
 #: holds the last complete row; a longer damaged stretch makes the scan read further back.
 _TAIL_CHUNK = 64 * 1024
 
-#: A cached chain check is reused for at most this many seconds while the file's identity, size
-#: and modification time are unchanged. Any other change is checked at the next request.
+#: A cached chain check is reused for at most this many seconds while the file's identity, size,
+#: modification time and change time are unchanged. Any other change is checked at the next
+#: request.
 AUDIT_VERIFY_MAX_AGE_S = 5.0
+
+#: The cached chain check waits at most this long for a writer to finish the row it is writing.
+_VERIFY_LOCK_WAIT_S = 2.0
 
 
 class AuditIOStats:
@@ -68,12 +72,15 @@ audit_io_stats = AuditIOStats()
 
 @dataclass(frozen=True)
 class _TailState:
-    """The head of a log as this process last wrote it: file identity, size, mtime and hash."""
+    """The head of a log as this process last wrote it: file identity, size, modification and
+    change times, and hash. The change time also moves when someone edits the file and puts the
+    modification time back."""
 
     dev: int
     ino: int
     size: int
     mtime_ns: int
+    ctime_ns: int
     head_hash: str
 
 
@@ -214,14 +221,25 @@ def append_audit_record(
     log file for the whole read-tail-and-write step, as every robot-gate writer takes).
 
     Cost does not grow with the log: the head hash this process last wrote is kept in memory
-    with the file's device, inode, size and modification time, and is used only when all four
-    still match after the lock is taken. Otherwise (another process appended, or the file was
-    replaced or truncated) only the end of the file is read, back to the last line that parses.
+    with the file's device, inode, size, modification time and change time, and is used only
+    when all of them still match after the lock is taken. Otherwise (another process appended,
+    or the file was edited, replaced or truncated) only the end of the file is read, back to the
+    last line that parses.
 
     A torn last line (a write cut short by a power cut or a full disk) does not stop later
     appends: the new row starts on a fresh line and chains from the last complete row, and the
     torn line stays in the file, where ``verify_audit_chain`` reports it.
     """
+    return append_audit_records(audit_path, [(event, decision, details)])[0]
+
+
+def append_audit_records(
+    audit_path: Path, items: list[tuple[str, str, dict[str, Any]]]
+) -> list[dict[str, Any]]:
+    """Append several hash-chained records with one lock and one write (the rules of
+    :func:`append_audit_record`, including the torn-tail rule). Returns the records written."""
+    if not items:
+        return []
     audit_path.parent.mkdir(parents=True, exist_ok=True)
     key = _cache_key(audit_path)
     with _AUDIT_THREAD_LOCK:
@@ -245,36 +263,39 @@ def append_audit_record(
                 needs_newline = False
                 if st.st_size == 0:
                     prev_hash = GENESIS_HASH
-                elif cached is not None and (cached.dev, cached.ino, cached.size, cached.mtime_ns) == (
-                    st.st_dev,
-                    st.st_ino,
-                    st.st_size,
-                    st.st_mtime_ns,
-                ):
+                elif cached is not None and (
+                    cached.dev, cached.ino, cached.size, cached.mtime_ns, cached.ctime_ns
+                ) == (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns):
                     prev_hash = cached.head_hash
                 else:
                     audit_io_stats.add("append_tail_scans")
                     prev_hash = _scan_tail_hash(fd, st.st_size)
                     needs_newline = _pread(fd, 1, st.st_size - 1) != b"\n"
-                payload = {
-                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "event": event,
-                    "decision": decision,
-                    "prev_hash": prev_hash,
-                    "details": details,
-                }
-                rec_hash = _compute_record_hash(payload)
-                record = {**payload, "hash": rec_hash}
-                line = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
-                data = (b"\n" if needs_newline else b"") + line.encode("utf-8")
-                view = memoryview(data)
+                records: list[dict[str, Any]] = []
+                chunks: list[bytes] = [b"\n"] if needs_newline else []
+                for event, decision, details in items:
+                    payload = {
+                        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "event": event,
+                        "decision": decision,
+                        "prev_hash": prev_hash,
+                        "details": details,
+                    }
+                    rec_hash = _compute_record_hash(payload)
+                    record = {**payload, "hash": rec_hash}
+                    records.append(record)
+                    chunks.append((json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8"))
+                    prev_hash = rec_hash
+                view = memoryview(b"".join(chunks))
                 while view:
                     n = f.write(view)
                     view = view[n or 0 :]
                 after = os.fstat(fd)
-                _TAIL_CACHE[key] = _TailState(after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, rec_hash)
-                audit_io_stats.add("appends")
-                return record
+                _TAIL_CACHE[key] = _TailState(
+                    after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns, prev_hash
+                )
+                audit_io_stats.add("appends", len(records))
+                return records
             finally:
                 if fcntl is not None:
                     try:
@@ -399,6 +420,7 @@ class _VerifyState:
     ino: int
     size: int
     mtime_ns: int
+    ctime_ns: int
     consumed: int  # bytes of complete lines (ending in a newline) already checked
     prefix_sha256: bytes  # SHA-256 of those bytes
     prev: str
@@ -457,6 +479,32 @@ def _prefix_unchanged(fd: int, st: _VerifyState) -> tuple[bool, Any]:
     return h.digest() == st.prefix_sha256, h
 
 
+def _fstat_between_writes(fd: int) -> os.stat_result:
+    """The file's stat taken while no writer holds the exclusive lock, so its size ends on a
+    complete row (writers write a whole row while they hold it). Waits at most
+    ``_VERIFY_LOCK_WAIT_S``; after that the stat is taken without the lock."""
+    if fcntl is None:
+        return os.fstat(fd)
+    deadline = time.monotonic() + _VERIFY_LOCK_WAIT_S
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return os.fstat(fd)
+            time.sleep(0.005)
+            continue
+        except OSError:
+            return os.fstat(fd)
+        try:
+            return os.fstat(fd)
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+
+
 def check_audit_chain_cached(
     audit_path: Path,
     *,
@@ -465,15 +513,19 @@ def check_audit_chain_cached(
 ) -> AuditChainCheck:
     """The chain check for status screens and polls; never needs the runtime lock.
 
-    Bound on staleness: a change to the file's identity, size or modification time is checked at
-    the next call. A cached answer for an unchanged file is reused for at most ``max_age_s``
-    seconds; after that the next call re-hashes every byte checked so far, so an edit that keeps
-    the size and modification time is noticed within ``max_age_s`` seconds. When the bytes
+    Bound on staleness: a change to the file's identity, size, modification time or change time
+    is checked at the next call (an edit that puts the modification time back still moves the
+    change time). A cached answer for an unchanged file is reused for at most ``max_age_s``
+    seconds; after that the next call re-hashes every byte checked so far. When the bytes
     already checked are unchanged, only the rows after them are parsed and hashed; otherwise the
     whole chain is checked again. Concurrent callers for the same file share one computation.
 
     :func:`verify_audit_chain` stays the full offline check (``robot-gate verify-audit``,
     ``/v1/audit/verify``, Stage 4 of the gate check).
+
+    A row being written is never reported as damage: the file's size is read under a shared
+    ``flock`` (writers hold the exclusive one while they write a row), waiting at most
+    ``_VERIFY_LOCK_WAIT_S``, and only bytes up to that size are checked.
     """
     slot = _slot(audit_path, public_key_path)
     with slot.lock:
@@ -487,12 +539,13 @@ def check_audit_chain_cached(
                 "full",
             )
         try:
-            fst = os.fstat(fd)
+            fst = _fstat_between_writes(fd)
             st = slot.state
             mono = time.monotonic()
             if (
                 st is not None
-                and (st.dev, st.ino, st.size, st.mtime_ns) == (fst.st_dev, fst.st_ino, fst.st_size, fst.st_mtime_ns)
+                and (st.dev, st.ino, st.size, st.mtime_ns, st.ctime_ns)
+                == (fst.st_dev, fst.st_ino, fst.st_size, fst.st_mtime_ns, fst.st_ctime_ns)
                 and mono - st.checked_mono <= max_age_s
             ):
                 audit_io_stats.add("verify_cache_hits")
@@ -507,7 +560,7 @@ def check_audit_chain_cached(
             if how == "full":
                 hasher = hashlib.sha256()
                 st = _VerifyState(
-                    dev=fst.st_dev, ino=fst.st_ino, size=0, mtime_ns=0, consumed=0, prefix_sha256=b"",
+                    dev=fst.st_dev, ino=fst.st_ino, size=0, mtime_ns=0, ctime_ns=0, consumed=0, prefix_sha256=b"",
                     prev=GENESIS_HASH, count=0, line_idx=0, error=None,
                     result=AuditVerifyResult(valid=True, record_count=0, head_hash=GENESIS_HASH),
                     checked_mono=mono, checked_at_utc="",
@@ -570,6 +623,7 @@ def check_audit_chain_cached(
                 ino=fst.st_ino,
                 size=fst.st_size,
                 mtime_ns=fst.st_mtime_ns,
+                ctime_ns=fst.st_ctime_ns,
                 consumed=consumed,
                 prefix_sha256=hasher.digest(),
                 prev=prev,
@@ -585,6 +639,203 @@ def check_audit_chain_cached(
             os.close(fd)
 
 
+# --- Torn lines (a write cut short) ---------------------------------------------------------
+
+
+@dataclass
+class AuditLineScan:
+    """A line-by-line read of an audit log that tells a torn line from any other damage.
+
+    A line is *torn* when it does not parse as JSON and either nothing that parses follows it,
+    or the next row that parses chains from the last complete row before it (``prev_hash`` or
+    ``prevHash``). That is what a write cut short by a power cut or a full disk leaves, since
+    the next append starts on a fresh line and chains past the torn line. Any other damage (a
+    line that is JSON but not an object, or a damaged line the next row chains from) is a
+    ``problem``, and callers fail closed on it.
+    """
+
+    records: list[tuple[int, dict[str, Any]]]  # (line number, row) for every row that parses
+    torn_lines: list[int]
+    problem: str | None
+
+
+def _row_hash(rec: dict[str, Any]) -> str:
+    if "entryHash" in rec or "prevHash" in rec:
+        return str(rec.get("entryHash", GENESIS_HASH))
+    return str(rec.get("hash", GENESIS_HASH))
+
+
+def _row_prev(rec: dict[str, Any]) -> Any:
+    if "entryHash" in rec or "prevHash" in rec:
+        return rec.get("prevHash")
+    return rec.get("prev_hash")
+
+
+def scan_audit_lines(data: bytes) -> AuditLineScan:
+    """Classify every line of an audit log's bytes (see :class:`AuditLineScan`)."""
+    lines = data.split(b"\n")
+    records: list[tuple[int, dict[str, Any]]] = []
+    torn: list[int] = []
+    pending: list[tuple[int, str]] = []  # unparseable lines since the last row that parsed
+    last_hash = GENESIS_HASH
+    for idx, raw in enumerate(lines, start=1):
+        if not raw.strip():
+            continue
+        try:
+            rec = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            pending.append((idx, f"line {idx}: not complete JSON ({exc})"))
+            continue
+        if not isinstance(rec, dict):
+            return AuditLineScan(records, torn, f"line {idx}: a JSON value that is not an object")
+        if pending:
+            if _row_prev(rec) != last_hash:
+                first_idx, first_err = pending[0]
+                return AuditLineScan(
+                    records,
+                    torn,
+                    f"{first_err}; line {idx} does not chain past it, so it is not a write cut short",
+                )
+            torn.extend(i for i, _ in pending)
+            pending = []
+        records.append((idx, rec))
+        last_hash = _row_hash(rec)
+    torn.extend(i for i, _ in pending)
+    return AuditLineScan(records, torn, None)
+
+
+def read_rows_skipping_damage(audit_path: Path) -> list[tuple[int, dict[str, Any]]]:
+    """(line number, row) for every line that parses as a JSON object. A torn or damaged line is
+    left out and never hides the other rows; the chain check reports it."""
+    if not audit_path.exists():
+        return []
+    out: list[tuple[int, dict[str, Any]]] = []
+    for idx, raw in enumerate(audit_path.read_bytes().split(b"\n"), start=1):
+        if not raw.strip():
+            continue
+        try:
+            rec = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if isinstance(rec, dict):
+            out.append((idx, rec))
+    return out
+
+
+@dataclass(frozen=True)
+class AuditRepairResult:
+    ok: bool
+    message: str
+    moved_lines: tuple[int, ...] = ()
+    moved_to: str | None = None
+    repair_row_hash: str | None = None
+
+
+def repair_torn_audit_lines(audit_path: Path) -> AuditRepairResult:
+    """Move torn lines (see :class:`AuditLineScan`) out of the log, then append an
+    ``audit.repair`` row that names them.
+
+    The torn lines are kept, byte for byte (base64), in ``<log name>.torn.jsonl`` next to the
+    log. The log is rewritten only when the result verifies as a complete chain; any other
+    damage is refused and nothing is changed. The rewrite holds the writers' exclusive lock and
+    replaces the file in one step, so a crash leaves either the old log or the repaired one.
+    """
+    import base64
+
+    if not audit_path.exists():
+        return AuditRepairResult(True, "Nothing to repair: there is no audit log yet.")
+    torn_path = audit_path.with_name(audit_path.name.removesuffix(".jsonl") + ".torn.jsonl")
+    tmp_path = audit_path.with_name(audit_path.name + ".repair-tmp")
+    with _AUDIT_THREAD_LOCK:
+        f = open(audit_path, "rb")  # noqa: SIM115 - closed in finally
+        try:
+            if fcntl is not None:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            fst = os.fstat(f.fileno())
+            now = os.stat(audit_path)
+            if (now.st_dev, now.st_ino) != (fst.st_dev, fst.st_ino):
+                return AuditRepairResult(False, "The audit log was replaced during the repair. Nothing was changed. Run it again.")
+            data = _read_all(f.fileno(), 0, fst.st_size, None)
+            scan = scan_audit_lines(data)
+            if scan.problem is not None:
+                return AuditRepairResult(
+                    False,
+                    f"The audit log has damage that is not a write cut short ({scan.problem}). "
+                    "Nothing was changed. A person needs to look at this log.",
+                )
+            if not scan.torn_lines:
+                return AuditRepairResult(True, "Nothing to repair: the audit log has no torn line.")
+            drop = set(scan.torn_lines)
+            lines = data.split(b"\n")
+            kept = [raw for i, raw in enumerate(lines, start=1) if i not in drop and raw.strip()]
+            new_data = b"".join(raw + b"\n" for raw in kept)
+            tmp_path.write_bytes(new_data)
+            ver = verify_audit_chain(tmp_path)
+            if not ver.valid:
+                tmp_path.unlink(missing_ok=True)
+                return AuditRepairResult(
+                    False,
+                    f"Without its torn lines the audit log still does not verify ({ver.error}). "
+                    "Nothing was changed. A person needs to look at this log.",
+                )
+            removed_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            with open(torn_path, "ab") as tf:
+                for i in scan.torn_lines:
+                    raw = lines[i - 1]
+                    tf.write(
+                        (
+                            json.dumps(
+                                {
+                                    "line": i,
+                                    "removed_at": removed_at,
+                                    "sha256": hashlib.sha256(raw).hexdigest(),
+                                    "bytes_b64": base64.b64encode(raw).decode("ascii"),
+                                },
+                                sort_keys=True,
+                                separators=(",", ":"),
+                            )
+                            + "\n"
+                        ).encode("utf-8")
+                    )
+                tf.flush()
+                os.fsync(tf.fileno())
+            try:
+                os.chmod(tmp_path, os.stat(audit_path).st_mode & 0o7777)
+            except OSError:
+                pass
+            with open(tmp_path, "rb") as tmp_f:
+                os.fsync(tmp_f.fileno())
+            os.replace(tmp_path, audit_path)
+            _TAIL_CACHE.pop(_cache_key(audit_path), None)
+        finally:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            f.close()
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+    rec = append_audit_record(
+        audit_path,
+        event="audit.repair",
+        decision="ALLOW",
+        details={
+            "moved_lines": list(scan.torn_lines),
+            "moved_to": torn_path.name,
+            "reason": "torn lines (writes cut short) moved aside; every other row kept unchanged",
+        },
+    )
+    n = len(scan.torn_lines)
+    return AuditRepairResult(
+        True,
+        f"Repaired: moved {n} torn line{'s' if n != 1 else ''} to {torn_path.name} and wrote an audit.repair row.",
+        moved_lines=tuple(scan.torn_lines),
+        moved_to=torn_path.name,
+        repair_row_hash=rec["hash"],
+    )
+
+
 # --- Refusals from callers without credentials -----------------------------------------------
 
 
@@ -595,8 +846,10 @@ class RefusalRowLimiter:
     Per (event, code, source) the first refusal in a window writes its row at once, with
     ``"count": 1``. Further refusals in the same window write nothing; when the window has
     passed, the next refusal of any kind (or :meth:`flush`) writes one row with ``"count"`` set to
-    how many were held back. So one source can add at most two rows per key per window, and
-    every refusal is still counted in the log. Accepted events never pass through here.
+    how many were held back. So one source can add at most two rows per key per window. The
+    gate also calls :meth:`flush` on a timer and at shutdown, so a held-back count is lost only
+    when the process ends without its shutdown (a crash or a power cut). Accepted events never
+    pass through here.
 
     Writes are best effort: a refusal is answered as a refusal even when its row cannot be
     written.

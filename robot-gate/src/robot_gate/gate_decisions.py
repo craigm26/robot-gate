@@ -57,9 +57,10 @@ UNAUTHENTICATED_PRINCIPAL = "unauthenticated"
 
 _THREAD_LOCK = threading.Lock()
 
-# The head each log had when this process last wrote it: (dev, ino, size, mtime_ns) -> (seq, hash)
-# of the next record. Used only while all four still match after the file lock is taken.
-_TAIL_CACHE: dict[str, tuple[tuple[int, int, int, int], tuple[int, str]]] = {}
+# The head each log had when this process last wrote it: (dev, ino, size, mtime_ns, ctime_ns) ->
+# (seq, hash) of the next record. Used only while all five still match after the file lock is
+# taken.
+_TAIL_CACHE: dict[str, tuple[tuple[int, int, int, int, int], tuple[int, str]]] = {}
 
 
 def _next_seq_and_prev(fd: int, size: int) -> tuple[int, str]:
@@ -87,14 +88,30 @@ def record_hash(record: Mapping[str, Any]) -> str:
     return sha256_jcs({k: v for k, v in record.items() if k != "hash"})
 
 
-def _read_rows(path: Path) -> list[dict[str, Any]]:
+def read_rows_with_errors(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    """Every record that parses, and one error per line that does not ("line N: ..."). A torn
+    or damaged line never hides the other records."""
     if not path.exists():
-        return []
+        return [], []
     rows: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            rows.append(json.loads(line))
-    return rows
+    errors: list[str] = []
+    for idx, raw in enumerate(path.read_bytes().split(b"\n"), start=1):
+        if not raw.strip():
+            continue
+        try:
+            rec = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            errors.append(f"line {idx}: not complete JSON ({exc})")
+            continue
+        if not isinstance(rec, dict):
+            errors.append(f"line {idx}: not a JSON object")
+            continue
+        rows.append(rec)
+    return rows, errors
+
+
+def _read_rows(path: Path) -> list[dict[str, Any]]:
+    return read_rows_with_errors(path)[0]
 
 
 class GateDecisionLog:
@@ -104,7 +121,11 @@ class GateDecisionLog:
         self.path = Path(path)
 
     def read(self) -> list[dict[str, Any]]:
+        """Every record that parses (a damaged line is skipped; see :meth:`read_with_errors`)."""
         return _read_rows(self.path)
+
+    def read_with_errors(self) -> tuple[list[dict[str, Any]], list[str]]:
+        return read_rows_with_errors(self.path)
 
     def append(
         self,
@@ -147,7 +168,7 @@ class GateDecisionLog:
                     fcntl.flock(f.fileno(), fcntl.LOCK_EX)
                 try:
                     st = os.fstat(f.fileno())
-                    ident = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+                    ident = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
                     cached = _TAIL_CACHE.get(key)
                     needs_newline = False
                     if st.st_size == 0:
@@ -183,7 +204,7 @@ class GateDecisionLog:
                     os.fsync(f.fileno())
                     after = os.fstat(f.fileno())
                     _TAIL_CACHE[key] = (
-                        (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns),
+                        (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns),
                         (seq + 1, record["hash"]),
                     )
                 finally:
@@ -208,14 +229,23 @@ class GateDecisionVerifyResult:
         }
 
 
-def verify_gate_decisions(rows: Iterable[Mapping[str, Any]] | Path) -> GateDecisionVerifyResult:
+def verify_gate_decisions(
+    rows: Iterable[Mapping[str, Any]] | Path, *, line_errors: Iterable[str] = ()
+) -> GateDecisionVerifyResult:
     """Check every record against the ``bounded-embodiment`` ``gate-decision-0.1`` schema, the
-    ``seq``/``prev``/``hash`` chain, and the null-authority rule. Never raises."""
+    ``seq``/``prev``/``hash`` chain, and the null-authority rule. Never raises.
+
+    Given a path, a line that does not parse is reported ("line N: ...") and the records around
+    it are still checked; ``line_errors`` passes such errors along with rows read elsewhere."""
     from bounded_embodiment.schema import validate as be_validate
 
-    errors: list[str] = []
+    errors: list[str] = list(line_errors)
     try:
-        items = _read_rows(rows) if isinstance(rows, Path) else [dict(r) for r in rows]
+        if isinstance(rows, Path):
+            items, read_errors = read_rows_with_errors(rows)
+            errors.extend(read_errors)
+        else:
+            items = [dict(r) for r in rows]
     except (OSError, ValueError) as exc:
         return GateDecisionVerifyResult(False, 0, GENESIS, [f"unreadable: {exc}"])
     prev = GENESIS

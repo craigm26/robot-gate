@@ -47,12 +47,11 @@ from typing import Any
 import yaml
 
 from . import SAFETY_BOUNDARY_STATEMENT, __version__
-from .audit import _AUDIT_THREAD_LOCK, GENESIS_HASH, append_audit_record, verify_audit_chain
+from .audit import append_audit_record, append_audit_records, verify_audit_chain
 from .bounded_bridge import (
     build_envelope_doc,
     check_swept_path_fast,
     rust_kernel_active,
-    sha256_canonical,
     validate_envelope_doc,
 )
 from .fingerprint import compute_fingerprint
@@ -591,12 +590,9 @@ class ROS2BoundaryGate:
         self._audit_worker_error = None
 
         def _worker() -> None:
-            try:
-                import fcntl as _fcntl
-            except ImportError:
-                _fcntl = None  # type: ignore[assignment]
-            tail_cache: dict[Path, tuple[int, int, int, str]] = {}
-
+            # Each batch goes through append_audit_records: one lock and one write per log, and
+            # the same rules as every other robot-gate writer (a torn last line is skipped and
+            # left in place, the new rows start on a fresh line, a replaced file is followed).
             while True:
                 first = q.get()
                 if first is None:
@@ -618,63 +614,9 @@ class ROS2BoundaryGate:
                     for a_path, ev, dec, det in batch:
                         by_path.setdefault(a_path.resolve(), []).append((ev, dec, det))
                     for a_path, items in by_path.items():
-                        a_path.parent.mkdir(parents=True, exist_ok=True)
-                        with _AUDIT_THREAD_LOCK:
-                            with a_path.open("a+", encoding="utf-8") as f:
-                                if _fcntl is not None:
-                                    _fcntl.flock(f.fileno(), _fcntl.LOCK_EX)
-                                try:
-                                    st_before = os.fstat(f.fileno())
-                                    cached_tail = tail_cache.get(a_path)
-                                    if st_before.st_size == 0:
-                                        prev_hash = GENESIS_HASH
-                                    elif (
-                                        cached_tail is not None
-                                        and cached_tail[0] == st_before.st_ino
-                                        and cached_tail[1] == st_before.st_size
-                                        and cached_tail[2] == st_before.st_mtime_ns
-                                    ):
-                                        prev_hash = cached_tail[3]
-                                    else:
-                                        f.seek(0)
-                                        prev_hash = GENESIS_HASH
-                                        for line in f.read().splitlines():
-                                            if not line.strip():
-                                                continue
-                                            rec = json.loads(line)
-                                            prev_hash = str(rec.get("hash", GENESIS_HASH))
-                                    f.seek(0, os.SEEK_END)
-                                    lines_out: list[str] = []
-                                    ts_now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                                    for ev, dec, det in items:
-                                        payload = {
-                                            "ts": ts_now,
-                                            "event": ev,
-                                            "decision": dec,
-                                            "prev_hash": prev_hash,
-                                            "details": det,
-                                        }
-                                        rec_hash = sha256_canonical(payload)
-                                        record = {**payload, "hash": rec_hash}
-                                        lines_out.append(
-                                            json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
-                                        )
-                                        prev_hash = rec_hash
-                                    f.writelines(lines_out)
-                                    f.flush()
-                                    st_after = os.fstat(f.fileno())
-                                    tail_cache[a_path] = (
-                                        st_after.st_ino,
-                                        st_after.st_size,
-                                        st_after.st_mtime_ns,
-                                        prev_hash,
-                                    )
-                                finally:
-                                    if _fcntl is not None:
-                                        _fcntl.flock(f.fileno(), _fcntl.LOCK_UN)
+                        append_audit_records(a_path, items)
                 except Exception as exc:  # pragma: no cover - defensive worker guard
                     self._audit_worker_error = exc
-                    tail_cache.clear()
                 finally:
                     for _ in batch:
                         q.task_done()

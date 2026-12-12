@@ -44,7 +44,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping
 
-from .audit import append_audit_record
+from .audit import append_audit_record, scan_audit_lines
 from .gate_decisions import (
     ALLOW as _GD_ALLOW,
     DEFAULT_LOG_REL as _GD_LOG_REL,
@@ -379,6 +379,8 @@ class HitlGate:
         #: Approved or lease moves being dispatched right now, on any thread (gate-wide).
         self._dispatches_in_flight = 0
         self.spent_error: str | None = None
+        #: Torn audit lines skipped when the spent set was rebuilt (line numbers).
+        self.spent_torn_lines: list[int] = []
         self.spent: Any = None
         self.decisions = GateDecisionLog(runtime.root / _GD_LOG_REL)
         self._load_spent()
@@ -704,10 +706,15 @@ class HitlGate:
         records: list[dict[str, Any]] = []
         try:
             if self.audit_path.exists():
-                for line in self.audit_path.read_text(encoding="utf-8").splitlines():
-                    if not line.strip():
-                        continue
-                    rec = json.loads(line)
+                # A torn line (a write cut short by a power cut or a full disk) is skipped and
+                # reported: it cannot hold an approval that could be used again, because pending
+                # approvals live only in memory and are gone after a restart. Any other damage
+                # still fails closed.
+                scan = scan_audit_lines(self.audit_path.read_bytes())
+                if scan.problem is not None:
+                    raise ValueError(scan.problem)
+                self.spent_torn_lines = list(scan.torn_lines)
+                for _idx, rec in scan.records:
                     if rec.get("event") == SPENT_AUDIT_EVENT:
                         records.append(rec.get("details") or {})
             self.spent = _rh.SpentApprovals.rebuild(records, now_ms=self.now_ms(), journal=self._journal)

@@ -294,6 +294,17 @@ refused. The browser CSRF check does not apply to them, and the body is read len
 cross-origin, `sendBeacon`, `text/plain`, empty or malformed stop still latches, with a default
 reason. The worst a forged stop can do is stop the robot.
 
+The latch is set before the body is read. The rest of the HOLD (watchdog stop, lease revoke,
+records) waits at most 1 s for the body, then runs with the default reason. The stop reply,
+`/v1/status` (`last_hold`) and `/v1/ready` (`hold`) say whether every step of the last HOLD
+worked (`hold_complete`) and whether the watchdog was told (`watchdog_notified`).
+
+If the gate stops in the middle of an audit write (a power cut or a full disk), the log keeps a
+line that is not complete. Approvals still work after a restart, and `/v1/status` says so in
+`audit_note`. `robot-gate audit repair --dir <cell>` moves such lines to a `.torn.jsonl` file
+next to the log and writes an `audit.repair` row; it refuses any other damage and then changes
+nothing.
+
 ## Remaining holes
 
 - An agent with root or passwordless sudo on the gate host defeats all of this. Do
@@ -302,3 +313,8 @@ reason. The worst a forged stop can do is stop the robot.
   token. An `approvers.set` AUTHORIZE from an existing approver is planned.
 - The Auth QR session id is issued by pairing but not yet checked when an E-stop
   attestation or a promotion names one.
+- On a large audit log, the EV-03 evidence export and the evidence hash read can still hold the
+  gate's runtime lock for seconds, and the rest of a HOLD waits for them (the latch itself does
+  not).
+- A very large response, such as an export of a large log, can stall the gate's event loop for
+  about 0.4 s, and other requests wait that long.
