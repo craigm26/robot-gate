@@ -328,9 +328,13 @@ def derive_match_key(secret: bytes) -> bytes:
     return _hmac(secret, MATCH_KEY_LABEL)
 
 
+_ASCII_UPPER = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+
 def normalize_one_time_code(code: str) -> str:
-    """The gate uppercases a one-time code before hashing it (3.1)."""
-    return code.upper()
+    """The gate uppercases a one-time code before hashing it (3.1). ASCII letters only: no
+    other character is folded onto a code letter."""
+    return code.translate(_ASCII_UPPER)
 
 
 def one_time_code_sha256(code: str) -> str:
@@ -611,7 +615,8 @@ class PairingSession:
     auth_qr_session_id: str
     created_s: float
     expires_s: float
-    qr: dict[str, Any]
+    #: The QR's members without the one-time code (the session keeps only its SHA-256).
+    qr: dict[str, Any] = field(repr=False)
     used: bool = False
     #: Derived from the session's secret; in memory only, never sent, logged or audited.
     match_key: bytes = field(default=b"", repr=False)
@@ -619,6 +624,16 @@ class PairingSession:
     require_match_code: bool = False
     #: The pin the session was begun with (the phone link's certificate), or None.
     tls_sha256: str | None = None
+
+    def qr_with_code(self, one_time_code: str) -> dict[str, Any]:
+        """The QR for the begin reply: the stored members with the one-time code in its place."""
+        out: dict[str, Any] = {}
+        for k, v in self.qr.items():
+            out[k] = v
+            if k == "pairing_id":
+                out["one_time_code"] = one_time_code
+        out.setdefault("one_time_code", one_time_code)
+        return out
 
 
 @dataclass
@@ -740,7 +755,6 @@ class PairingManager:
             "cell_ed25519_pub": (cell_key or {}).get("ed25519_pub"),
             "cell_ml_dsa_pub_sha256": (cell_key or {}).get("ml_dsa_pub_sha256"),
             "pairing_id": sess.pairing_id,
-            "one_time_code": code,
             "auth_qr_session_id": sess.auth_qr_session_id,
             "expires_at_ms": int(sess.expires_s * 1000),
         }

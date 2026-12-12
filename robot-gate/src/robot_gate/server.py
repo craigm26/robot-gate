@@ -2034,6 +2034,9 @@ class RobotGateRuntime:
         # While the motors are armed this gate holds the cell's check lock (an flock on its own
         # open file), so no check in any process can replace the receipt mid-task.
         self._armed_lock_fd: int | None = None
+        # pair/begin, pair/complete, pair/revoke and enrollment run one at a time, so a new
+        # begin can never revoke a device in the middle of its completion or its enrollment.
+        self._pairing_flow_lock = threading.RLock()
         self._armed_lock_guard = threading.Lock()
         self._last_commit_refusal: str | None = None
         # Signature and receipt results for GET /v1/ready and the request-time refusals.
@@ -3091,7 +3094,42 @@ class RobotGateRuntime:
         fingerprint: str | None,
         match_code: str | None,
     ) -> tuple[bool, dict[str, Any]]:
-        """enroll_approver with the manifest lock and the runtime lock held."""
+        """enroll_approver with the manifest lock and the runtime lock held. Runs under the
+        pairing lock too, so a new pair/begin waits for it instead of revoking its device."""
+        with self._pairing_flow_lock:
+            return self._enroll_approver_flow(
+                pairing_id=pairing_id, operator=operator, fingerprint=fingerprint, match_code=match_code
+            )
+
+    def _retire_older_devices(self, device_id: str, fingerprint: str, principal_id: str) -> list[str]:
+        """Revoke the other live devices of the key just confirmed for ``device_id``: those that
+        recorded the same key, and 0.8.0 phones (no recorded key) of the same principal."""
+        retired: list[str] = []
+        for d in self.device_bearers.devices():
+            other = str(d.get("device_id") or "")
+            if not other or other == device_id or d.get("revoked"):
+                continue
+            same_key = d.get("approver_fingerprint") == fingerprint
+            legacy_same = (
+                d.get("approver_fingerprint") is None
+                and d.get("pairing_id") is None
+                and d.get("kind") == "phone"
+                and d.get("principal_id") == principal_id
+            )
+            if (same_key or legacy_same) and self._revoke_device_for_pairing(other, "replaced_by_new_pairing"):
+                retired.append(other)
+        if retired:
+            self.pairing.drop_for_devices(set(retired))
+        return retired
+
+    def _enroll_approver_flow(
+        self,
+        *,
+        pairing_id: str,
+        operator: str,
+        fingerprint: str | None,
+        match_code: str | None,
+    ) -> tuple[bool, dict[str, Any]]:
         from .gate import _resolve_signing_key_path
 
         key_path, _src = _resolve_signing_key_path(self.root, self.config.private_key_path)
@@ -3126,8 +3164,13 @@ class RobotGateRuntime:
         rid = self._active_robot_id()
         pinned = self._pinned_approver_for(pe.entry) if pe.match_code_supported else None
         if pinned is not None:
-            self.device_bearers.confirm(pe.device_id, pinned.principal_id, approver_fingerprint=pe.fingerprint)
+            confirmed = self.device_bearers.confirm(
+                pe.device_id, pinned.principal_id, approver_fingerprint=pe.fingerprint
+            )
             self.pairing.finish(pe)
+            if confirmed is None:
+                raise PairingError("ENROLLMENT_NOT_FOUND", "the device of this enrollment was revoked; pair again", 404)
+            self._retire_older_devices(pe.device_id, pe.fingerprint, str(pinned.principal_id))
             rec = append_audit_record(
                 audit_path,
                 event="approvers.enroll",
@@ -3195,12 +3238,20 @@ class RobotGateRuntime:
         self.pairing.finish(pe)
         # The device records the key the gate pinned for it: /v1/ready calls it an approver
         # only while that key is pinned.
+        device_live = True
         if pe.match_code_supported:
-            self.device_bearers.confirm(pe.device_id, pe.entry["principal_id"], approver_fingerprint=pe.fingerprint)
+            device_live = (
+                self.device_bearers.confirm(
+                    pe.device_id, pe.entry["principal_id"], approver_fingerprint=pe.fingerprint
+                )
+                is not None
+            )
         else:
             self.device_bearers.set_principal(
                 pe.device_id, pe.entry["principal_id"], approver_fingerprint=pe.fingerprint
             )
+        if device_live:
+            self._retire_older_devices(pe.device_id, pe.fingerprint, str(pe.entry["principal_id"]))
         details = {
             "pairing_id": pe.pairing_id,
             "device_id": pe.device_id,
@@ -3225,6 +3276,11 @@ class RobotGateRuntime:
             "audit_hash": rec["hash"],
             "note": "ROBOT.md was re-signed; run POST /v1/check before arming again.",
         }
+        if not device_live:
+            body["note"] = (
+                "ROBOT.md was re-signed with this key, but the phone's device was revoked meanwhile: "
+                "pair the phone again. Run POST /v1/check before arming again."
+            )
         if pe.match_code_supported:
             body["already_pinned"] = False
             body["device_id"] = pe.device_id
@@ -9447,13 +9503,15 @@ def create_app(
                 status_code=422, content=deny_body("PAIRING_BAD_REQUEST", "require_match_code must be true or false")
             )
         tls_sha = req_tls.lower() if isinstance(req_tls, str) else getattr(app.state, "tls_sha256", None)
-        runtime.expire_pairing_enrollments()
-        revoked = runtime.revoke_provisional_devices("new_pairing_begun")
         ruri = runtime.hitl.ruri()
         cell_key = runtime.hitl.cell_public()
-        sess, _code, secret = runtime.pairing.begin(
-            gate_url=gate_url, tls_sha256=tls_sha, ruri=ruri, cell_key=cell_key, require_match_code=require_match
-        )
+        with runtime._pairing_flow_lock:
+            runtime.expire_pairing_enrollments()
+            revoked = runtime.revoke_provisional_devices("new_pairing_begun")
+            sess, code, secret = runtime.pairing.begin(
+                gate_url=gate_url, tls_sha256=tls_sha, ruri=ruri, cell_key=cell_key, require_match_code=require_match
+            )
+        qr = sess.qr_with_code(code)
         link = None
         host_port = link_host_port(gate_url)
         cell = cell_pin_text(cell_key, ruri)
@@ -9462,7 +9520,7 @@ def create_app(
                 link = pairing_link(host_port=host_port, secret=secret, tls_sha256_hex=tls_sha, cell=cell)
             except ValueError:
                 link = None
-        qr_text = base64.urlsafe_b64encode(json.dumps(sess.qr, separators=(",", ":")).encode()).decode().rstrip("=")
+        qr_text = base64.urlsafe_b64encode(json.dumps(qr, separators=(",", ":")).encode()).decode().rstrip("=")
         qr_svg = None
         try:
             import segno
@@ -9490,10 +9548,10 @@ def create_app(
             status_code=200,
             content={
                 "pairing_id": sess.pairing_id,
-                "qr": sess.qr,
+                "qr": qr,
                 "qr_text": qr_text,
                 "qr_svg_data_uri": qr_svg,
-                "expires_at_ms": sess.qr["expires_at_ms"],
+                "expires_at_ms": qr["expires_at_ms"],
                 "warning": warn,
                 "secret": secret_text(secret),
                 "link": link,
@@ -9520,6 +9578,12 @@ def create_app(
         /v1/ready`` until the match code is typed at the robot), and the reply carries the
         pairing id, the pin, the cell key and the enrollment's nonce. Without ``client``: the
         0.8.0 behaviour."""
+        # The code is taken, the device issued and its enrollment held under the pairing lock:
+        # a new pair/begin runs before or after all of it, never in between.
+        with runtime._pairing_flow_lock:
+            return _pair_complete_flow(request, payload)
+
+    def _pair_complete_flow(request: Request, payload: dict[str, Any]) -> JSONResponse:
         try:
             sess = runtime.pairing.take(str(payload.get("one_time_code") or ""))
         except PairingError as exc:
@@ -9546,7 +9610,7 @@ def create_app(
             try:
                 entry, fp = entry_from_enrollment(decode_enrollment(payload["enrollment"]))
             except Exception as exc:  # noqa: BLE001 - any malformed payload is a refusal
-                return JSONResponse(status_code=422, content=deny_body("ENROLLMENT_INVALID", str(exc)[:240]))
+                return _pair_complete_refusal(sess, 422, "ENROLLMENT_INVALID", str(exc)[:240])
         try:
             rec, token = runtime.device_bearers.issue(
                 label=str(payload.get("device_label") or kind),
@@ -9559,7 +9623,7 @@ def create_app(
                 provisional=match_mode,
             )
         except ValueError as exc:
-            return JSONResponse(status_code=422, content=deny_body("PAIRING_BAD_REQUEST", str(exc)))
+            return _pair_complete_refusal(sess, 422, "PAIRING_BAD_REQUEST", str(exc)[:240])
         pe = None
         already_pinned = False
         if entry is not None and fp is not None:
@@ -9645,10 +9709,13 @@ def create_app(
     def post_pair_revoke(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
         """Revoke a device bearer. Console only. An enrollment still waiting for it is dropped."""
         _require_console(request, action_label="revoke a device")
-        rec = runtime.device_bearers.revoke(str(payload.get("device_id") or ""), reason=str(payload.get("reason") or "revoked_at_console"))
-        if rec is None:
-            return JSONResponse(status_code=404, content=deny_body("DEVICE_NOT_FOUND", "no such device"))
-        runtime.pairing.drop_for_devices({rec.device_id})
+        with runtime._pairing_flow_lock:
+            rec = runtime.device_bearers.revoke(
+                str(payload.get("device_id") or ""), reason=str(payload.get("reason") or "revoked_at_console")
+            )
+            if rec is None:
+                return JSONResponse(status_code=404, content=deny_body("DEVICE_NOT_FOUND", "no such device"))
+            runtime.pairing.drop_for_devices({rec.device_id})
         append_audit_record(
             workspace_root / config.audit_path, event="pair.revoke", decision="ALLOW", details={"device_id": rec.device_id}
         )

@@ -113,10 +113,12 @@ def test_enrollment_refuses_a_manifest_that_does_not_verify(cell: SimpleNamespac
 def test_ready_says_manifest_invalid(cell: SimpleNamespace) -> None:
     got = _waiting_phone(cell)
     _tamper(cell)
-    for doc in (ready(cell), ready(cell, got["bearer"])):
-        assert doc["next"] == "manifest_invalid", doc["next"]
-        assert doc["blocked_by"] == "manifest_signature"
-        assert doc["approvers"]["problem"] == "failed"
+    doc = ready(cell)
+    assert doc["next"] == "manifest_invalid", doc["next"]
+    assert doc["blocked_by"] == "manifest_signature"
+    assert doc["approvers"]["problem"] == "failed"
+    # A provisional phone reads only the steps, itself and the robot's name (RS2-17): next.
+    assert ready(cell, got["bearer"])["next"] == "manifest_invalid"
 
 
 def test_a_hold_still_comes_first_in_ready(cell: SimpleNamespace) -> None:
