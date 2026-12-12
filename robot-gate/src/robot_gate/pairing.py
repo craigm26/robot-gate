@@ -39,6 +39,7 @@ ISO 13850 emergency stop.
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import hmac
 import json
@@ -129,12 +130,54 @@ def decode_enrollment(raw: Any) -> dict[str, Any]:
     return data
 
 
+#: A principal id the gate writes into ROBOT.md: 1 to 128 letters, digits and ``. _ : @ + -``
+#: (a JWK thumbprint, the default, fits). Checked at the door, with or without robot-md.
+PRINCIPAL_ID_RE = re.compile(r"^[A-Za-z0-9._:@+-]{1,128}$")
+#: The longest device label the gate keeps (enrollment and device record).
+LABEL_MAX_CHARS = 64
+
+
+def check_principal_id(value: Any) -> str:
+    """``value`` when it is an acceptable principal id, else ``ValueError`` (fixed words)."""
+    if not isinstance(value, str) or PRINCIPAL_ID_RE.fullmatch(value) is None:
+        raise ValueError(
+            "enrollment payload: principal_id must be 1 to 128 of the characters A-Z a-z 0-9 . _ : @ + -"
+        )
+    return value
+
+
+def check_label_text(value: Any, what: str, *, max_chars: int = LABEL_MAX_CHARS) -> str:
+    """A label or location: a non-empty string of printable characters, at most ``max_chars``
+    (no control, format or line-break characters). Raises ``ValueError`` (fixed words)."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{what} is required")
+    if len(value) > max_chars:
+        raise ValueError(f"{what} is longer than {max_chars} characters")
+    if not value.isprintable():
+        raise ValueError(f"{what} has a character that is not printable")
+    return value
+
+
 def entry_from_enrollment(payload: dict[str, Any]) -> tuple[dict[str, str], str]:
     """Check a payload; return (the ``safety.hitl_approvers`` entry, the fingerprint).
 
     Uses ``robot_md.approval.entry_from_enrollment`` when robot-md is installed, so
-    the two tools cannot disagree. Raises ``ValueError``.
+    the two tools cannot disagree; either way the gate's own checks follow: the principal id
+    (:data:`PRINCIPAL_ID_RE`) and a printable device label of at most 64 characters. Every value
+    of the entry is a plain string. Raises ``ValueError``.
     """
+    entry, fingerprint = _entry_from_enrollment_payload(payload)
+    out = {k: v for k, v in entry.items()}
+    out["principal_id"] = check_principal_id(out.get("principal_id"))
+    out["device_label"] = check_label_text(out.get("device_label"), "enrollment payload: device_label")
+    for key in ("ed25519_pub", "pq_pub_sha256", "purpose", "key_storage"):
+        if not isinstance(out.get(key), str) or not out[key].isprintable():
+            raise ValueError(f"enrollment payload: {key} is not a plain string")
+    return {k: str(v) for k, v in out.items()}, fingerprint
+
+
+def _entry_from_enrollment_payload(payload: dict[str, Any]) -> tuple[dict[str, str], str]:
+    """The payload checks themselves (robot-md's when installed, else the same rules here)."""
     try:
         from robot_md.approval import entry_from_enrollment as _rm_entry  # type: ignore[import-not-found]
     except Exception:
@@ -192,21 +235,68 @@ def entry_from_enrollment(payload: dict[str, Any]) -> tuple[dict[str, str], str]
     return entry, fingerprint
 
 
+def _quoted(value: str) -> Any:
+    """``value`` as a double-quoted YAML string when ruamel.yaml writes the file, so YAML 1.1 (the
+    gate's reader) and YAML 1.2 read the same string (``no``, ``on``, ``12:30`` stay text).
+    PyYAML alone quotes such strings itself."""
+    try:
+        # Only when ruamel.yaml itself loads: then it, not PyYAML, writes the file.
+        from ruamel.yaml import YAML  # type: ignore[import-not-found]  # noqa: F401
+        from ruamel.yaml.scalarstring import DoubleQuotedScalarString  # type: ignore[import-not-found]
+    except Exception:  # noqa: BLE001 - optional: PyYAML is the fallback writer
+        return value
+    return DoubleQuotedScalarString(value)
+
+
+def _readback_check(old_text: str, new_text: str, expect: Callable[[dict[str, Any]], None]) -> None:
+    """Refuse (``ValueError``) unless ``new_text``, read with the gate's own reader, equals
+    ``old_text`` read the same way with exactly ``expect`` applied. What the writer wrote is
+    what the gate will read."""
+    from .manifest import _parse_yaml_body, _strip_sig_footer
+
+    try:
+        old = _parse_yaml_body(_strip_sig_footer(old_text)[0])
+        new = _parse_yaml_body(_strip_sig_footer(new_text)[0])
+    except Exception as exc:  # noqa: BLE001 - a text the gate cannot read is refused
+        raise ValueError(f"the new ROBOT.md would not read back ({type(exc).__name__}); nothing written") from None
+    expected = copy.deepcopy(old)
+    expect(expected)
+    if new != expected:
+        raise ValueError("the new ROBOT.md would read back differently from what was written; nothing written")
+
+
+def _expect_appended(data: dict[str, Any], path: tuple[str, ...], item: dict[str, str]) -> None:
+    node: Any = data
+    for i, key in enumerate(path):
+        last = i == len(path) - 1
+        if node.get(key) is None:
+            node[key] = [] if last else {}
+        node = node[key]
+    node.append(dict(item))
+
+
 def add_approver_to_manifest_text(text: str, entry: dict[str, str]) -> str:
     """``text`` with ``entry`` appended to ``safety.hitl_approvers`` and the signature footer
     dropped (the caller re-signs). Refuses a key or principal that is already listed.
 
     A ``---`` manifest goes through robot-md's own writer when robot-md is installed, so the two
     tools cannot disagree; everything else (a plain YAML manifest from ``robot-gate init``, or
-    no robot-md) goes through :func:`edit_manifest_safety_text`."""
+    no robot-md) goes through :func:`edit_manifest_safety_text`. Every value is written as a
+    quoted string, and the result is refused unless it reads back, with the gate's reader, as
+    the old file plus exactly this entry."""
+    plain = {k: str(v) for k, v in entry.items()}
+    quoted = {k: _quoted(v) for k, v in plain.items()}
     try:
         from robot_md.approval import add_approver_to_manifest_text as _rm_add  # type: ignore[import-not-found]
     except Exception:
         _rm_add = None
     # robot-md's helper edits only frontmatter manifests ("---" first).
     if _rm_add is not None and text.startswith("---"):
-        return _rm_add(text, entry)
-    return edit_manifest_safety_text(text, _approver_edit(entry))
+        new_text = _rm_add(text, quoted)
+    else:
+        new_text = edit_manifest_safety_text(text, _approver_edit(quoted))
+    _readback_check(text, new_text, lambda d: _expect_appended(d, ("safety", "hitl_approvers"), plain))
+    return new_text
 
 
 # --- Pairing 0.2: secret, one-time code, match key, match code, link -------------
@@ -475,6 +565,8 @@ def add_estop_device_to_manifest_text(
     """
     label = _clean_estop_text(label, "label")
     location = _clean_estop_text(location, "location")
+    check_label_text(label, "the E-stop label", max_chars=_ESTOP_TEXT_MAX)
+    check_label_text(location, "the E-stop location", max_chars=_ESTOP_TEXT_MAX)
     if device_id is not None and (not isinstance(device_id, str) or not ESTOP_ID_RE.match(device_id)):
         raise ValueError("an E-stop id looks like estop-1")
     chosen: dict[str, str] = {}
@@ -500,10 +592,13 @@ def add_estop_device_to_manifest_text(
         new_id = device_id or next_estop_id(ids)
         if new_id in ids:
             raise ValueError(f"an E-stop with id {new_id!r} is already declared")
-        devices.append({"id": new_id, "label": label, "location": location})
+        devices.append({"id": _quoted(new_id), "label": _quoted(label), "location": _quoted(location)})
         chosen["id"] = new_id
 
-    return edit_manifest_safety_text(text, edit), chosen["id"]
+    new_text = edit_manifest_safety_text(text, edit)
+    item = {"id": chosen["id"], "label": label, "location": location}
+    _readback_check(text, new_text, lambda d: _expect_appended(d, ("safety", "estop", "devices"), item))
+    return new_text, chosen["id"]
 
 
 # --- Sessions -------------------------------------------------------------------

@@ -352,10 +352,13 @@ class DeviceBearerStore:
         bad = [s for s in chosen if s not in allowed]
         if bad:
             raise ValueError(f"scopes {bad} are not allowed for a {kind}")
+        clean_label = (label or kind).strip()[:64] or kind
+        if not clean_label.isprintable():
+            raise ValueError("device_label has a character that is not printable")
         token = TOKEN_PREFIX + secrets.token_urlsafe(32)
         rec = DeviceRecord(
             device_id="dev-" + secrets.token_hex(6),
-            label=(label or kind).strip()[:64] or kind,
+            label=clean_label,
             kind=kind,
             scopes=tuple(dict.fromkeys(chosen)),
             token_sha256=_token_hash(token),
