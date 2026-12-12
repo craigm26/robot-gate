@@ -1488,3 +1488,167 @@ def test_the_l3_advice_works(rig, sent, how: str) -> None:
     assert doc["next"] == "estop_statement"
     assert last == "Next: on the phone, test the red E-stop, then sign the statement"
     assert {s["id"]: s["done"] for s in doc["steps"]}["evidence"] is (how == "console")
+
+
+# --- Each new name from a REAL gate reaches the person as its plain sentence -------------------
+
+
+def _tamper_real(rig: Any) -> None:
+    """Edit a bound after signing, as someone with write access to the folder could."""
+    md = _md(rig)
+    text = md.read_text(encoding="utf-8")
+    assert "max_contact_force_n: 25.0" in text
+    md.write_text(text.replace("max_contact_force_n: 25.0", "max_contact_force_n: 999.0", 1), encoding="utf-8")
+    rig.runtime._ready_cache.clear()
+
+
+def test_real_gate_manifest_invalid_in_check_json_and_go_live(rig, sent) -> None:
+    paired(rig)
+    _tamper_real(rig)
+    doc = ready(rig)
+    assert doc["next"] == "manifest_invalid" and doc["blocked_by"] == "manifest_signature"
+    want = pc.MANIFEST_INVALID_SENTENCE.format(dir=rig.root.resolve())
+    rc, term = go(rig, check=True)
+    out = term.text()
+    assert rc == 1 and "[!!] ROBOT.md does not verify. Someone changed it after it was signed.\n" in out
+    assert out.rstrip().splitlines()[-1] == f"Next: {want}"
+    rc, term = go(rig, json=True)
+    j = json.loads(term.text())
+    assert rc == 1 and j["next"] == "manifest_invalid" and j["next_step"] == want
+    rc, term = go(rig)
+    assert rc == 1 and f"[!!] {want}\n   Nothing was done." in term.text()
+    assert posts(sent) == []
+
+
+def test_real_gate_snapshot_incomplete(rig, sent, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tests' mock servo bus with the last servo not answering: the gate refuses the rest
+    pose with SNAPSHOT_INCOMPLETE."""
+    paired(rig)
+
+    def one_missing(self: Any, **_kw: Any) -> dict[str, Any]:
+        res = _healthy_servos()
+        servos = [dict(s) for s in res["servos"]]
+        servos[-1].update(online=False, status="OFFLINE", voltage_v=0.0, temp_c=0.0, load_ratio=0.0)
+        res.update(servos=servos, online_servos=len(servos) - 1, all_healthy=False)
+        return res
+
+    monkeypatch.setattr(FeetechSTS3215Bus, "read_all_servos", one_missing)
+    rc, term = go(rig, [""])
+    assert rc == 1
+    assert f"[!!] {pc.code_sentence('SNAPSHOT_INCOMPLETE', rig.root.resolve())}" in term.text()
+    assert [x[0] for x in posts(sent)] == ["/v1/snapshot"] and ready(rig)["baseline"]["recorded"] is False
+
+
+def test_real_gate_check_lock_unavailable(rig, sent) -> None:
+    paired(rig)
+    baseline_recorded(rig)
+    lock = rig.root / ".robot-gate" / "check.lock"
+    lock.unlink(missing_ok=True)
+    lock.mkdir()
+    rc, term = go(rig, [""])
+    assert rc == 1
+    assert f"[!!] {pc.code_sentence('CHECK_LOCK_UNAVAILABLE', rig.root.resolve())}" in term.text()
+    assert [x[0] for x in posts(sent)] == ["/v1/check"]
+
+
+def test_real_gate_check_not_now_while_another_check_runs(rig, sent) -> None:
+    """A robot-gate check of this cell holds the check lock while go-live asks for the live
+    check: the gate answers CHECK_NOT_NOW at once and go-live says to come back."""
+    from robot_gate.gate import check_single_flight
+
+    paired(rig)
+    baseline_recorded(rig)
+    with check_single_flight(rig.root, wait=False):
+        rc, term = go(rig, [""])
+    out = term.text()
+    assert rc == 1
+    assert ("[!!] No live check was run, because another check of this cell is running (robot-gate check on this "
+            "computer).") in out
+    assert "CHECK_NOT_NOW" not in out
+    assert out.rstrip().splitlines()[-1] == golive.NOT_NOW_NEXT
+
+
+def test_real_gate_check_not_now_at_the_rest_pose(rig, sent) -> None:
+    from robot_gate.gate import check_single_flight
+
+    paired(rig)
+    with check_single_flight(rig.root, wait=False):
+        rc, term = go(rig, [""])
+    out = term.text()
+    assert rc == 1
+    assert ("[!!] The rest pose was not recorded, because a check of this cell is running; record the baseline "
+            "after it.") in out
+    assert "CHECK_NOT_NOW" not in out and out.rstrip().splitlines()[-1] == golive.NOT_NOW_NEXT
+    assert ready(rig)["baseline"]["recorded"] is False
+    assert ready(rig)["live_check"]["valid"] is False
+
+
+def test_real_gate_approvals_key_missing(rig, sent) -> None:
+    """The cell's signing key cannot be used: the phone would be refused APPROVALS_UNAVAILABLE
+    ("At the robot, run robot-gate go-live"), so go-live says why."""
+    from robot_gate import gate as gate_mod
+
+    paired(rig)
+    key, _src = gate_mod._resolve_signing_key_path(rig.root, rig.cell.cfg.private_key_path)
+    Path(key).write_text("{ not a key", encoding="utf-8")
+    rig.runtime._ready_cache.clear()
+    doc = ready(rig)
+    assert doc["gate"]["approvals_available"] is True and doc["gate"]["approvals_problem"] == "missing"
+    rc, term = go(rig, check=True)
+    out = term.text()
+    assert rc == 1 and "[!!] Approvals are not available at this gate (missing)." in out
+    assert out.rstrip().splitlines()[-1] == f"Next: {golive.APPROVALS_NEXT['missing']}"
+    rc, term = go(rig)
+    assert rc == 2 and f"[!!] {golive.APPROVALS_KEY_MISSING}" in term.text()
+    assert posts(sent) == []
+
+
+def test_real_gate_approvals_spent_set_failed(rig, sent) -> None:
+    """A damaged audit log at start: the gate cannot rebuild its spent approvals and accepts
+    none. go-live says to check the log and restart the gate."""
+    paired(rig)
+    audit = rig.root / ".robot-gate" / "audit_log.jsonl"
+    lines = audit.read_text(encoding="utf-8").splitlines()
+    assert len(lines) >= 2
+    lines[0] = lines[0][: len(lines[0]) // 2] + "#"
+    audit.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    rig.restart_gate()
+    rig.cell.app, rig.cell.runtime = rig.app, rig.runtime
+    from fastapi.testclient import TestClient
+
+    rig.cell.client = TestClient(rig.app)
+    doc = ready(rig)
+    assert doc["gate"]["approvals_problem"] == "failed", doc["gate"]
+    rc, term = go(rig, check=True)
+    assert rc == 1 and "[!!] Approvals are not available at this gate (failed)." in term.text()
+    assert term.text().rstrip().splitlines()[-1] == f"Next: {golive.APPROVALS_NEXT['failed']}"
+    rc, term = go(rig)
+    assert rc == 2 and f"[!!] {golive.APPROVALS_SPENT_FAILED.format(dir=rig.root.resolve())}" in term.text()
+    assert posts(sent) == []
+
+
+def test_real_gate_serial_not_chosen_reason(rig, sent, tmp_path: Path) -> None:
+    """The gate's own choice (choose_servo_port) over a test by-id folder whose only device
+    does not look like a servo adapter. The chosen path is a test file, never this computer's."""
+    import dataclasses
+
+    from robot_gate.serial_port import choose_servo_port
+
+    by_id = tmp_path / "by-id"
+    by_id.mkdir()
+    (by_id / "usb-Some_Board-if00").symlink_to(tmp_path / "nowhere")
+    choice = choose_servo_port(None, environ={}, by_id_dir=by_id, dev_dir=tmp_path / "no-dev")
+    assert choice.not_chosen_reason and choice.source == SOURCE_DEFAULT
+    serial = tmp_path / "ttyACM0"
+    serial.write_text("")
+    rig.runtime.servo_port_choice = dataclasses.replace(choice, port=str(serial), aliases=())
+    rig.runtime._ready_cache.clear()
+    paired(rig)
+    assert ready(rig)["live_check"]["serial_not_chosen_reason"] == choice.not_chosen_reason
+    rc, term = go(rig, by_id_dir=by_id)
+    out = term.text()
+    assert rc == 1
+    assert (f"[!!] Serial port: {serial} (the default). The gate did not choose the serial device by itself: "
+            f"{choice.not_chosen_reason}") in out
+    assert f"       serial_port: {by_id}/usb-Some_Board-if00" in out
+    assert posts(sent) == []

@@ -81,6 +81,25 @@ L3_NEXT = ("lower the cell's level first: on the phone, Drop to L0 and disarm, o
 #: voided by the demotion, and the arm step cannot be done at L3.
 L3_FIRST = ("l3_not_offered", "estop_statement", "arm")
 VOIDS = "This voids the live check and the E-stop statement."
+#: After the gate's CHECK_NOT_NOW (armed, full auto, a move, or another check running).
+NOT_NOW_NEXT = "Next: robot-gate go-live, when the robot is disarmed and no other check is running"
+#: Why a phone can approve nothing at this gate, from GET /v1/ready ``gate``. A phone that is
+#: refused with APPROVALS_UNAVAILABLE is told to run go-live, so go-live says why. ``{dir}`` is
+#: the cell folder.
+APPROVALS_NOT_INSTALLED = ("Approvals are not available at this gate, so a phone cannot approve anything. Install "
+                           'them: uv tool install --reinstall "robot-gate[robot]", then restart the gate.')
+APPROVALS_KEY_MISSING = ("The gate cannot use the cell's signing key, so a phone cannot approve anything. The key "
+                         "file is the one gate.yaml names in private_key_path (or GRAFT_SIGNING_KEY_PATH): it must "
+                         "be there, readable by the gate, and hold an ML-DSA-65 part (robot-gate keys upgrade adds "
+                         "one).")
+APPROVALS_SPENT_FAILED = ("The gate could not rebuild its list of spent approvals from its audit log, so a phone "
+                          "cannot approve anything. Check the log: robot-gate verify-audit --dir {dir}. Then restart "
+                          "the gate: it rebuilds the list only when it starts.")
+APPROVALS_NEXT = {
+    "not_installed": 'install the approvals (uv tool install --reinstall "robot-gate[robot]"), then restart the gate',
+    "missing": "make the cell's signing key usable by the gate (robot-gate go-live says how)",
+    "failed": "check the audit log (robot-gate verify-audit), then restart the gate",
+}
 
 #: How long go-live waits for the gate's answer to each call, in seconds.
 GET_TIMEOUT_S = 10.0
@@ -185,6 +204,16 @@ class Reply:
         if isinstance(fails, list) and fails:
             return safe_text(fails[0], 240)
         return f"HTTP {self.status}"
+
+    def not_now_why(self) -> str:
+        """A CHECK_NOT_NOW reason in plain words: without the code and the gate's own tail."""
+        why = self.reason()
+        for prefix in ("CHECK_NOT_NOW: ", "the robot cannot run a check now: ", "the baseline cannot be recorded now: "):
+            if why.startswith(prefix):
+                why = why[len(prefix):]
+        if why.endswith("; no check was run"):
+            why = why[: -len("; no check was run")]
+        return why.rstrip(". ")
 
 
 class Gate:
@@ -372,7 +401,7 @@ def checklist(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
     """The rows: a symbol and words each, the step words of 4.2 where they apply."""
     rows: list[Row] = []
     gate = ready.get("gate") if isinstance(ready.get("gate"), dict) else {}
-    if gate.get("approvals_available") is not True:
+    if approvals_problem(ready) is not None:
         problem = safe_text(gate.get("approvals_problem"), 40) or "unknown"
         rows.append(Row("approvals", BAD, f"Approvals are not available at this gate ({problem})"))
     if loose:
@@ -487,6 +516,8 @@ def next_line(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
         return f"close the folders above ({loose[0].chmod_line()}), then robot-gate go-live"
     if link_problem:
         return "robot-gate phone status (the phone link is not answering as itself)"
+    if approvals_problem(ready) is not None:
+        return APPROVALS_NEXT[approvals_problem(ready) or "not_installed"]
     if nxt == "hold_latched":
         return "clear the HOLD at the robot: on the gate's console page, with the clear token"
     if pc.manifest_invalid(ready):
@@ -511,6 +542,29 @@ def next_line(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
         return None if link else "robot-gate phone on, so the phone can reach this robot"
     where = next((s["where"] for s in _steps(ready) if s["id"] == nxt), "robot")
     return "robot-gate go-live (a person at the robot)" if where == "robot" else "on the phone (HearAura: Robot, Go live)"
+
+
+def approvals_problem(ready: dict[str, Any]) -> str | None:
+    """Why the gate can accept no approval, from GET /v1/ready ``gate``: ``not_installed``
+    (no approvals at this gate), ``missing`` (the cell's signing key cannot be used) or
+    ``failed`` (the spent approvals could not be rebuilt). None when approvals work."""
+    gate = ready.get("gate") if isinstance(ready.get("gate"), dict) else {}
+    if gate.get("approvals_available") is not True:
+        return "not_installed"
+    problem = gate.get("approvals_problem")
+    return problem if problem in ("missing", "failed") else None
+
+
+def approvals_sentence(ready: dict[str, Any], cell: Path | None) -> str | None:
+    """The sentence go-live stops with when a phone can approve nothing here, else None."""
+    problem = approvals_problem(ready)
+    if problem is None:
+        return None
+    if problem == "missing":
+        return APPROVALS_KEY_MISSING
+    if problem == "failed":
+        return APPROVALS_SPENT_FAILED.format(dir=shlex.quote(str(cell)) if cell is not None else "<cell folder>")
+    return APPROVALS_NOT_INSTALLED
 
 
 def l3_not_offered(ready: dict[str, Any]) -> bool:
@@ -1178,10 +1232,9 @@ class _GoLive:
                                           ask=t.ask):
                 raise Stop(2)
             self.mark(OK, "The cell's secret folders and files are closed to other users now.")
-        gate_info = ready.get("gate") if isinstance(ready.get("gate"), dict) else {}
-        if gate_info.get("approvals_available") is not True:
-            raise self.fail("Approvals are not available at this gate, so a phone cannot approve anything. Install "
-                            'them: uv tool install --reinstall "robot-gate[robot]", then restart the gate.', 2)
+        no_approvals = approvals_sentence(ready, self.cell)
+        if no_approvals is not None:
+            raise self.fail(no_approvals, 2)
         if ready.get("hold_latched") is True:
             raise self.fail(HOLD_LATCHED, 1, ["Next: robot-gate go-live, after the HOLD is cleared"])
         if pc.manifest_invalid(ready):
@@ -1329,6 +1382,8 @@ class _GoLive:
         plain_words = pc.code_sentence(r.code(), self.cell)
         if plain_words:
             raise self.fail(plain_words, 1)
+        if r.code() == "CHECK_NOT_NOW":
+            raise self.fail(f"The rest pose was not recorded, because {r.not_now_why()}.", 1, [NOT_NOW_NEXT])
         if r.status == 503:
             raise self.fail("The servos did not answer, so the rest pose was not recorded. " + POWER_NEXT, 1)
         if r.status == 409:
@@ -1352,6 +1407,8 @@ class _GoLive:
         plain_words = pc.code_sentence(r.code(), self.cell)
         if plain_words:
             raise self.fail(plain_words, 1)
+        if r.code() == "CHECK_NOT_NOW":
+            raise self.fail(f"No live check was run, because {r.not_now_why()}.", 1, [NOT_NOW_NEXT])
         if r.status == 409:
             raise self.fail(f"The gate did not run the live check now: {r.reason()}", 1,
                             ["Next: robot-gate go-live, when the other check is done"])
