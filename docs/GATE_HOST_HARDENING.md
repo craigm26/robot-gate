@@ -80,6 +80,15 @@ in `/dev/serial/by-id` when there is exactly one, then `/dev/ttyACM0`. When a
 refused with `PORT_NOT_CONFIGURED`. Reading the servos (`GET /v1/servos/read`) never
 changes the hardware baseline; saving one is `POST /v1/snapshot` with `{"live": true}`.
 
+The only `/dev/serial/by-id` device is chosen by itself only when it looks like a servo
+adapter: its device is a `ttyACM` or `ttyUSB`, its name carries a known USB serial chip
+(CH340 or CH343, FTDI, CP210x, PL2303), and no other USB serial device is present without a
+by-id name of its own. Two links to one device count as one. Otherwise the gate keeps
+`/dev/ttyACM0`, says so when it starts, and lists every by-id device in `GET /v1/ready`
+(`live_check.serial_by_id`, `live_check.serial_not_chosen_reason`). Setting `serial_port`
+in `gate.yaml` is the sure way: it must be an absolute device path, and anything else (a
+number, `true`, a list, a relative path) stops the gate from starting with a plain error.
+
 ## Network bind
 
 The gate decides who is calling from the address of each connection, never from a
@@ -93,6 +102,19 @@ forwarded header (`serve` runs uvicorn with proxy headers off).
   `POST /v1/pair/complete` and `GET /v1/health` are open. The `/api/` routes follow
   the same rule as `/v1/`. A browser on another machine can therefore not load the
   console page without a token.
+- To a caller from another machine without a credential, `GET /v1/health` says only
+  `ok`, `version` and `estop_latched`. A CORS preflight passes without a credential only
+  when it carries an `Origin`.
+- Every allow and deny is decided on the path the router matches, never on a path rebuilt
+  from the `Host` header. The server extra needs Starlette 1.1 or later.
+- An empty `--host` is refused: it would listen on every interface.
+- A JSON body with a number that is not finite (`NaN`, `Infinity`, `1e999`) or text with a
+  lone surrogate is answered 422 before any route runs. The stop routes are the exception:
+  a stop is never refused, and its reason is cleaned instead.
+- `/docs`, `/redoc` and `/openapi.json` are not served.
+- `POST /api/memory/export` answers only a caller on the gate host. It writes under
+  `.robot-gate/memory/exports/` with a name the gate chooses and refuses `out_path`; the
+  `robot-gate memory export-dataset --out` command is the way to write elsewhere.
 - `/v1/release`, `/v1/estop/clear`, `/v1/interop/peers`, `/v1/pair/begin`,
   `/v1/pair/revoke`, `/v1/approvers/enroll` and `/v1/console/tls` answer only a
   caller on the gate host, with the clear token. Clearing a HOLD is done at the cell.
@@ -318,3 +340,13 @@ nothing.
   not).
 - A very large response, such as an export of a large log, can stall the gate's event loop for
   about 0.4 s, and other requests wait that long.
+- Refused requests from other machines and stops from new addresses each write an audit
+  row; rows are combined per address for a minute, but a caller that uses many addresses
+  can still add rows quickly.
+- On a network bind, a device bearer with the read scope can call every `GET` route, not
+  only the ones the phone needs.
+- Every process on the gate host counts as a local caller, so a local program that forwards
+  network requests (such as the phone link) makes those requests look local to the gate;
+  the console routes still need the clear token, which the phone link never forwards.
+- A secret folder that is a symbolic link is reported when the gate starts, but `phone on`,
+  `phone pair` and `go-live` do not refuse it yet.
