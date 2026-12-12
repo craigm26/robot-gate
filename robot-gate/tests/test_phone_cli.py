@@ -602,6 +602,24 @@ def test_a_phone_paired_by_an_older_gate_is_not_counted_as_paired(env) -> None:
         f"  {phone_cli.OLD_PHONE_LINE}", "Approvers pinned in ROBOT.md: 1", "Next: robot-gate phone pair"]
 
 
+def test_a_phone_record_made_by_0_8_0_has_a_way_out(env) -> None:
+    """FIXLIST-gate-4 P3 (LV3-3): a 0.8.0 record with no principal is never retired by a new
+    pairing, so the line under its row also says how to remove it, by the id in that row."""
+    old, _tok = env.gate.store.issue(label="Old iPhone", kind="phone")
+    env.gate.devices[old.device_id] = {"revoked": False, "kind": "phone", "label": "Old iPhone",
+                                       "issued_at_utc": "2026-12-01T00:00:00Z", "principal_id": None}
+    rc, out = run(phone_cli.cmd_list, args(env))
+    assert rc == 0, out
+    lines = out.splitlines()
+    row = lines.index(f'  {old.device_id}  phone   0.8.0    2026-12-01T00:00:00Z  "Old iPhone"')
+    line = lines[row + 1]
+    assert line == f"  {phone_cli.OLD_PHONE_LINE}"
+    assert "pair it again: robot-gate phone pair" in line
+    assert "robot-gate phone remove" in line and "id" in line
+    for text in (phone_cli.OLD_PHONE_LINE, phone_cli.OLD_PHONE_NOTE):
+        assert "\n" not in text and "\u2014" not in text and "!" not in text
+
+
 def test_a_phone_whose_code_was_not_typed_yet_is_shown_as_waiting(env) -> None:
     new, _tok = env.gate.store.issue(label="New iPhone", kind="phone", provisional=True)
     env.gate.devices[new.device_id] = {"revoked": False, "kind": "phone", "label": "New iPhone", "provisional": True,

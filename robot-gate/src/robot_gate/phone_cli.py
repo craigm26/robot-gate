@@ -1443,7 +1443,8 @@ def _clean(text: Any, n: int = 64) -> str:
 #: A device record made by a gate older than 0.9.0: no key was confirmed for it at the robot.
 OLD_RECORD = "0.8.0"
 OLD_PHONE_LINE = ("A phone marked 0.8.0 was paired by an older gate. It keeps its reads and its HOLD button. To "
-                  "approve from it, pair it again: robot-gate phone pair")
+                  "approve from it, pair it again: robot-gate phone pair. If it is not a phone in use, remove it: "
+                  "robot-gate phone remove and the id in its row above.")
 OLD_PHONE_NOTE = ("A phone here was paired by a gate older than 0.9.0. It keeps its reads and its HOLD button. To "
                   "approve from it, pair it again now.")
 
@@ -1810,57 +1811,93 @@ def cmd_on(args: Any, out: TextIO | None = None, *, wait_s: float = 10.0, stdin:
     return 0
 
 
-def link_gate_port_for_off(pdir: Path | None, arg_port: Any) -> int:
-    """The port of the gate the phone link forwards to, which ``phone off`` checks before it
-    turns the phones' HOLD path off: listen.json's ``gate_url`` (a 127.0.0.1 port only), else
-    the link unit's ``--gate-port``, else the command's ``--gate-port`` (default 8785). Raises
-    pl.LinkSetupError for a bad ``--gate-port``."""
-    _url, asked = resolve_gate_port(arg_port)
-    if pdir is not None:
-        port = loopback_gate_port((pl.read_listen_info(pdir) or {}).get("gate_url"))
-        if port is not None:
-            return port
+def _unit_gate_port() -> int | None:
+    """The ``--gate-port`` in the link unit's ExecStart, or None."""
     try:
         argv = unit_exec_argv((user_unit_dir() / UNIT_NAME).read_text(encoding="utf-8")) or []
     except (OSError, UnicodeDecodeError):
-        argv = []
+        return None
     if "--gate-port" in argv[:-1]:
         try:
             return pl.check_port(int(argv[argv.index("--gate-port") + 1]), what="--gate-port")
         except (ValueError, pl.LinkSetupError):
-            pass
-    return asked
+            return None
+    return None
+
+
+def _listen_gate_port(pdir: Path | None) -> int | None:
+    """listen.json's ``gate_url`` port in ``pdir`` (a 127.0.0.1 port only), or None."""
+    if pdir is None:
+        return None
+    return loopback_gate_port((pl.read_listen_info(pdir) or {}).get("gate_url"))
+
+
+def link_gate_ports_for_off(pdir: Path | None, arg_port: Any) -> list[int]:
+    """Every port of a gate the phone link may forward to, which ``phone off`` judges before it
+    turns the phones' HOLD path off (FIXLIST-gate-4 P1), each once, in this order:
+
+    1. listen.json's ``gate_url`` in the link unit's own state folder;
+    2. the link unit's ``--gate-port``;
+    3. listen.json's ``gate_url`` in ``pdir`` (the folder named by --dir or --state-dir);
+    4. the command's ``--gate-port`` when the person gave one.
+
+    The default port is a candidate only when 1 to 3 gave no port. The parser fills in the default
+    when --gate-port is not typed, so the default value counts as not given. Raises
+    pl.LinkSetupError for a bad ``--gate-port``."""
+    _url, asked = resolve_gate_port(arg_port)
+    given = arg_port is not None and asked != DEFAULT_GATE_PORT
+    ports: list[int] = []
+    for port in (_listen_gate_port(link_dir_for_off(None, None)), _unit_gate_port(), _listen_gate_port(pdir)):
+        if port is not None and port not in ports:
+            ports.append(port)
+    if (given or not ports) and asked not in ports:
+        ports.append(asked)
+    return ports
+
+
+def link_gate_port_for_off(pdir: Path | None, arg_port: Any) -> int:
+    """The first of :func:`link_gate_ports_for_off`: the gate the link most likely forwards to."""
+    return link_gate_ports_for_off(pdir, arg_port)[0]
 
 
 def cmd_off(args: Any, out: TextIO | None = None) -> int:
     out = out or sys.stdout
     as_json = bool(getattr(args, "json", False))
     pdir = link_dir_for_off(getattr(args, "dir", None), getattr(args, "state_dir", None))
+    # Every gate the running link may forward to is judged (FIXLIST-gate-4 P1), not only the one
+    # asked about and not only the folder being cleared. Go ahead only when every gate that listens
+    # says it is disarmed and not in full auto, or when nothing listens on any of those ports. A
+    # gate that does not say keeps the link on: phones keep their HOLD (RS4-04). With no gate
+    # listening anywhere, a stop from a phone already reaches no gate, so turning the link off takes
+    # nothing away (and phone off works on a dead cell). GET only.
+    unknown: GateProbe | None = None
+    unknown_motion: tuple[bool | None, bool | None] = (None, None)
     try:
-        # The gate the running link forwards to (FIXLIST-gate-3 N2), not only the one asked about.
         _url, asked = resolve_gate_port(getattr(args, "gate_port", None))
-        gate = probe_gate(link_gate_port_for_off(pdir, getattr(args, "gate_port", None)))
+        for port in link_gate_ports_for_off(pdir, getattr(args, "gate_port", None)):
+            gate = probe_gate(port)
+            if gate.listener == "none":
+                continue
+            armed, full_auto = gate_motion(gate.url) if gate.health is not None else (None, None)
+            where = [] if gate.port == asked else [f"  The phone link forwards to the gate on {gate.url}."]
+            if armed or full_auto:
+                payload = {"ok": False, "error": ARMED_SENTENCE, "armed": armed, "full_auto": full_auto,
+                           "next": "robot-gate phone off (once the robot is disarmed)"}
+                _emit(payload, [ARMED_SENTENCE, *where, "Next: robot-gate phone off (once the robot is disarmed)"],
+                      as_json, out)
+                return 1
+            if (armed is None or full_auto is None) and unknown is None:
+                unknown, unknown_motion = gate, (armed, full_auto)
     except pl.LinkSetupError as exc:
         return _setup_fail(str(exc), as_json, out)
-    # Go ahead only when no gate listens on that port, or when the gate says it is disarmed and
-    # not in full auto. A gate that does not say keeps the link on: phones keep their HOLD (RS4-04).
-    # With no gate listening there, a stop from a phone already reaches no gate, so turning the
-    # link off takes nothing away (and phone off works on a dead cell).
-    where = [] if gate.port == asked else [f"  The phone link forwards to the gate on {gate.url}."]
-    if gate.listener != "none":
-        armed, full_auto = gate_motion(gate.url) if gate.health is not None else (None, None)
-        if armed or full_auto:
-            payload = {"ok": False, "error": ARMED_SENTENCE, "armed": armed, "full_auto": full_auto,
-                       "next": "robot-gate phone off (once the robot is disarmed)"}
-            _emit(payload, [ARMED_SENTENCE, *where, "Next: robot-gate phone off (once the robot is disarmed)"],
-                  as_json, out)
-            return 1
-        if armed is None or full_auto is None:
-            payload = {"ok": False, "error": OFF_UNKNOWN_SENTENCE, "armed": armed, "full_auto": full_auto,
-                       "next": "robot-gate phone status, then robot-gate phone off again"}
-            _emit(payload, [OFF_UNKNOWN_SENTENCE, *where,
-                            "Next: robot-gate phone status, then robot-gate phone off again"], as_json, out)
-            return 1
+    if unknown is not None:
+        armed, full_auto = unknown_motion
+        where = [] if unknown.port == asked else [f"  The phone link forwards to the gate on {unknown.url}."]
+        payload = {"ok": False, "error": OFF_UNKNOWN_SENTENCE, "armed": armed, "full_auto": full_auto,
+                   "next": "robot-gate phone status, then robot-gate phone off again"}
+        _emit(payload, [OFF_UNKNOWN_SENTENCE, *where,
+                        "Next: robot-gate phone status, then robot-gate phone off again"], as_json, out)
+        return 1
     if not user_manager_running():
         return _setup_fail("this computer has no systemd user manager. If you started the link with "
                            "robot-gate phone serve, press Ctrl-C in that terminal.", as_json, out)

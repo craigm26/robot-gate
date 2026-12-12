@@ -1344,10 +1344,17 @@ def read_pair_forwarded(pdir: Path, pairing_id: str) -> dict[str, Any] | None:
 
 
 def read_listen_info(pdir: Path) -> dict[str, Any] | None:
-    """listen.json as the running link wrote it, or None."""
+    """listen.json as the running link wrote it, or None.
+
+    Read with :func:`read_small_state_file` (FIXLIST-gate-4 P2): no link is followed and nothing
+    is waited on, so a FIFO, a device, a link or a file over 64 KiB in its place counts as no
+    listen.json."""
+    text = read_small_state_file(Path(pdir) / LISTEN_NAME)
+    if text is None:
+        return None
     try:
-        doc = json.loads((Path(pdir) / LISTEN_NAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        doc = json.loads(text)
+    except ValueError:
         return None
     if not isinstance(doc, dict) or doc.get("schema") != LISTEN_SCHEMA:
         return None
