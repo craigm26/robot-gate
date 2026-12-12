@@ -1923,50 +1923,59 @@ def _gate_url(scheme: str, host: str, port: int) -> str:
     return f"{scheme}://{shown}:{port}"
 
 
-def _hold_one_gate(target: dict[str, Any], reason: str, deadline: float, out: dict[str, Any]) -> None:
+def _hold_one_gate(
+    target: dict[str, Any],
+    reason: str,
+    deadline: float,
+    out: dict[str, Any],
+) -> None:
     """POST /v1/hold to one gate, then read which cell it serves (GET /v1/ready). Fills ``out``.
-    Never raises. ``target``: host, port, schemes (tried in order: https only when pinned or
-    named), pin (SHA-256 of the cell's own certificate, or None).
+    Never raises. ``target``: host, port, schemes (tried in order), pin (SHA-256 of the cell's
+    own certificate, or None). With two schemes the first attempt gets at most half of the time
+    left, so the second always gets its turn before ``deadline``.
 
-    A gate that presents another certificate than the pin still gets the HOLD: a HOLD carries
-    no secret, and a stop is never withheld. Such a gate is never counted as this cell's
-    (``out["error"]`` is then ``_CERT_NOT_THIS_CELLS``)."""
+    Every https exchange takes whatever certificate the peer presents and hashes it. A gate whose
+    certificate is not the pin, or any TLS gate when there is no pin, still gets the HOLD: a HOLD
+    carries no secret, and a stop is never withheld. Such a gate is sent nothing else and is
+    never counted as this cell's (``out["error"]`` is then ``_CERT_NOT_THIS_CELLS``)."""
     import hashlib
     import http.client
+    import socket
     import ssl
     import time
 
-    def remaining() -> float:
-        return max(0.05, deadline - time.monotonic())
-
     host, port, pin = str(target["host"]), int(target["port"]), target.get("pin")
-    other_certificate = False
+    unverified = False  # an https peer whose certificate is not known to be this cell's
 
-    def connect(scheme: str) -> Any:
-        nonlocal other_certificate
-        if scheme == "https":
-            if pin:
+    def exchange(scheme: str, method: str, path: str, body: bytes | None, until: float) -> tuple[int, Any]:
+        nonlocal unverified
+
+        def remaining() -> float:
+            return max(0.05, until - time.monotonic())
+
+        conns: list[Any] = []
+        raw_sock = socket.create_connection((host, port), timeout=remaining())
+        entry = {"sock": raw_sock}
+        try:
+            if scheme == "https":
                 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
                 ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE  # the pin is compared below instead
+                ctx.verify_mode = ssl.CERT_NONE  # the certificate is compared with the pin below
+                sock: Any = ctx.wrap_socket(raw_sock, server_hostname=host, do_handshake_on_connect=False)
+                entry["sock"] = sock  # the descriptor moved to the TLS socket
+                sock.do_handshake()
+                der = sock.getpeercert(binary_form=True) or b""
+                if not pin or hashlib.sha256(der).hexdigest() != pin:
+                    unverified = True  # the HOLD is sent all the same; see the docstring
+                conn: Any = http.client.HTTPSConnection(host, port, timeout=remaining(), context=ctx)
             else:
-                ctx = ssl.create_default_context()
-            conn: Any = http.client.HTTPSConnection(host, port, timeout=remaining(), context=ctx)
-        else:
-            conn = http.client.HTTPConnection(host, port, timeout=remaining())
-        conn.connect()
-        if scheme == "https" and pin:
-            der = conn.sock.getpeercert(binary_form=True) or b""
-            if hashlib.sha256(der).hexdigest() != pin:
-                other_certificate = True  # the HOLD is sent all the same; see the docstring
-        return conn
-
-    def exchange(scheme: str, method: str, path: str, body: bytes | None) -> tuple[int, Any]:
-        conn = connect(scheme)
-        try:
+                sock = raw_sock
+                conn = http.client.HTTPConnection(host, port, timeout=remaining())
+            conn.sock = sock
+            conns.append(conn)
             headers = {"Content-Type": "application/json"} if body is not None else {}
             conn.request(method, path, body=body, headers=headers)
-            conn.sock.settimeout(remaining())
+            sock.settimeout(remaining())
             resp = conn.getresponse()
             raw = resp.read(65536)
             try:
@@ -1975,23 +1984,34 @@ def _hold_one_gate(target: dict[str, Any], reason: str, deadline: float, out: di
                 doc = None
             return int(resp.status), doc
         finally:
-            conn.close()
+            for c in conns:
+                c.close()
+            entry["sock"].close()
 
+    # A reply that went wrong in a way the next scheme can cure: a TLS peer spoken to in plain
+    # text (a reset, a disconnect, an alert record where a status line belongs) or the reverse,
+    # or no reply within this attempt's share of the time.
+    next_scheme_cures = (
+        ssl.SSLError,
+        http.client.HTTPException,
+        ConnectionResetError,
+        ConnectionAbortedError,
+        BrokenPipeError,
+        TimeoutError,
+    )
     schemes = list(target["schemes"])
     out["url"] = _gate_url(schemes[0], host, port)
     body = json.dumps({"reason": reason}).encode("utf-8")
     for i, scheme in enumerate(schemes):
         out["url"] = _gate_url(scheme, host, port)
+        until = deadline
+        if i + 1 < len(schemes):
+            until = time.monotonic() + max(0.0, deadline - time.monotonic()) / 2
+        unverified = False
         try:
-            status, doc = exchange(scheme, "POST", "/v1/hold", body)
-        except ssl.SSLError as exc:
-            if i + 1 < len(schemes):
-                continue  # it does not speak TLS: the next scheme
-            out["error"] = f"{type(exc).__name__}: {exc}"[:240]
-            out["say"] = f"no gate answered at {out['url']} ({out['error']})"
-            return
+            status, doc = exchange(scheme, "POST", "/v1/hold", body, until)
         except Exception as exc:  # noqa: BLE001 - nothing answered; said so
-            if i + 1 < len(schemes) and isinstance(exc, (http.client.RemoteDisconnected, ConnectionResetError)):
+            if i + 1 < len(schemes) and isinstance(exc, next_scheme_cures):
                 continue
             out["error"] = f"{type(exc).__name__}: {exc}"[:240]
             out["say"] = f"no gate answered at {out['url']} ({out['error']})"
@@ -2003,16 +2023,16 @@ def _hold_one_gate(target: dict[str, Any], reason: str, deadline: float, out: di
     out["gate_reports_latched"] = reports
     if isinstance(doc, dict):
         out["hold_complete"] = doc.get("hold_complete")
-    if other_certificate:
+    if unverified:
         out["error"] = _CERT_NOT_THIS_CELLS
     if not reports:
         out["say"] = f"something answered at {out['url']} (HTTP {status}) but did not report a latched HOLD"
         return
-    if other_certificate:
-        return  # never matched to this cell: no need to ask which cell it serves
+    if unverified:
+        return  # never matched to this cell: it is asked nothing else
     # Which cell does this gate serve? Its /v1/ready names it (read only).
     try:
-        r_status, r_doc = exchange(scheme, "GET", "/v1/ready", None)
+        r_status, r_doc = exchange(scheme, "GET", "/v1/ready", None, deadline)
     except Exception:  # noqa: BLE001 - the cell could not be read
         r_status, r_doc = 0, None
     robot = r_doc.get("robot") if r_status == 200 and isinstance(r_doc, dict) else None
@@ -2024,7 +2044,7 @@ def _hold_one_gate(target: dict[str, Any], reason: str, deadline: float, out: di
 
 
 #: Why a TLS gate that took the HOLD is not counted as this cell's gate.
-_CERT_NOT_THIS_CELLS = "the certificate the gate presented is not this cell's"
+_CERT_NOT_THIS_CELLS = "the gate's certificate could not be matched to this cell's"
 
 
 def _hold_serving_gate(
@@ -2044,7 +2064,9 @@ def _hold_serving_gate(
 
     A gate counts as latched for this cell (``hold_latched``) only when it reports the HOLD
     latched and its ``/v1/ready`` names this cell (``cell``: a dict, or a callable returning
-    one, with ``ruri`` and ``cell_id``). Waits at most ``timeout_s`` in all. Never raises."""
+    one, with ``ruri`` and ``cell_id``). A TLS gate is counted only when the cell has a pin and
+    the gate presents that certificate; any other TLS gate gets the HOLD and nothing else. Waits
+    at most ``timeout_s`` in all. Never raises."""
     import os
     import threading
     import time
@@ -2066,7 +2088,7 @@ def _hold_serving_gate(
     if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535:
         raw_host = str(info.get("host") or "").strip() if info else ""
         host = _WILDCARD_HOSTS.get(raw_host, raw_host or "127.0.0.1")
-        targets.append({"host": host, "port": port, "schemes": ["https", "http"] if pin else ["http"], "pin": pin})
+        targets.append({"host": host, "port": port, "schemes": ["https", "http"] if pin else ["http", "https"], "pin": pin})
     elif info is not None:
         notes.append("a gate holds this cell's serve lock, but where it listens could not be read")
     env_url = (os.environ.get("GRAFT_CELL_URL") or "").strip().rstrip("/")
@@ -2111,11 +2133,17 @@ def _hold_serving_gate(
     for th in threads:
         th.join(max(0.0, deadline - time.monotonic()))
     says: list[str] = []
-    for th, res in zip(threads, results):
+    for t, th, res in zip(targets, threads, results):
         if th.is_alive():
             res["error"] = res["error"] or f"no reply within {timeout_s:g} s"
             res["answered"] = False
             res["say"] = f"no reply from {res['url']} within {timeout_s:g} s; it may or may not have latched"
+        elif res.get("gate_reports_latched") and res.get("error") == _CERT_NOT_THIS_CELLS and not t.get("pin"):
+            res["say"] = (
+                f"a gate at {res['url']} reports the HOLD latched, but its certificate could not be checked "
+                "against this cell's (the cell has no readable certificate), so it is not counted as this "
+                "cell's gate"
+            )
         elif res.get("gate_reports_latched") and res.get("error") == _CERT_NOT_THIS_CELLS:
             res["say"] = (
                 f"a gate at {res['url']} reports the HOLD latched, but it presented a certificate that is "

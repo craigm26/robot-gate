@@ -280,6 +280,80 @@ def test_a_tls_gate_with_another_certificate_that_does_not_latch_says_so(
     assert srv.runtime.estop_latched is True
 
 
+@pytest.mark.parametrize("how", ["serve_lock", "cell_url_https"])
+def test_a_tls_gate_still_gets_the_hold_when_the_cell_has_no_readable_certificate(
+    tmp_path: Path, monkeypatch: Any, refused_ports: list[int], how: str
+) -> None:
+    """The cell's certificate file cannot be read (here it is a link, which the cell's files never
+    follow), so there is no pin. A TLS gate at the serve lock's port, or at an https
+    ``GRAFT_CELL_URL``, still gets the HOLD (a stop is never withheld), gets nothing else, and is
+    not counted as this cell's gate. The reply says its certificate could not be checked."""
+    import os
+    import time
+
+    from robot_gate.device_auth import TLS_CERT_NAME, TLS_DIR_REL, ensure_self_signed_cert
+    from robot_gate.mcp_server import _CERT_NOT_THIS_CELLS
+
+    srv = _server(tmp_path, monkeypatch)
+    cert, key, _sha, _created = ensure_self_signed_cert(srv.root / TLS_DIR_REL)
+    elsewhere = tmp_path / "cert-elsewhere.crt"
+    elsewhere.write_bytes(cert.read_bytes())
+    os.unlink(srv.root / TLS_DIR_REL / TLS_CERT_NAME)
+    os.symlink(elsewhere, srv.root / TLS_DIR_REL / TLS_CERT_NAME)
+    gate = StandInGate(robot=_this_cell(srv), tls=(elsewhere, key))
+    lock = None
+    if how == "serve_lock":
+        lock = _serve_lock(srv.root, "127.0.0.1", gate.port)
+        monkeypatch.delenv("GRAFT_CELL_URL", raising=False)
+    else:
+        monkeypatch.setenv("GRAFT_CELL_URL", f"https://127.0.0.1:{gate.port}")
+    try:
+        t0 = time.monotonic()
+        out = srv._call_tool("robot_estop", {"reason": "tls_nopin"})
+        took = time.monotonic() - t0
+    finally:
+        if lock is not None:
+            lock.release()
+        gate.close()
+    assert refused_ports == []
+    assert gate.requests == [("POST", "/v1/hold", {"reason": "tls_nopin"})]  # the HOLD, and no question after it
+    assert took < 3.5
+    sg = out["serving_gate"]
+    assert len(sg["gates"]) == 1
+    g = sg["gates"][0]
+    assert g["url"] == f"https://127.0.0.1:{gate.port}"
+    assert g["answered"] is True and g["gate_reports_latched"] is True
+    assert g["hold_latched"] is False and g["error"] == _CERT_NOT_THIS_CELLS
+    assert sg["hold_latched"] is False
+    assert "could not be checked against this cell's" in sg["say"]
+    assert "presented a certificate that is not this cell's" not in sg["say"]
+    assert "Only this MCP server's own runtime is held for certain" in sg["say"]
+    assert srv.runtime.estop_latched is True
+
+
+def test_a_plain_gate_is_latched_for_this_cell_when_the_cell_keeps_an_old_certificate(
+    tmp_path: Path, monkeypatch: Any, refused_ports: list[int]
+) -> None:
+    """The cell holds a certificate from an earlier ``serve --tls`` but the gate now serves plain
+    http: https is tried first and fails at once, then http latches this cell's gate."""
+    from robot_gate.device_auth import TLS_DIR_REL, ensure_self_signed_cert
+
+    srv = _server(tmp_path, monkeypatch)
+    ensure_self_signed_cert(srv.root / TLS_DIR_REL)
+    gate = StandInGate(robot=_this_cell(srv))
+    lock = _serve_lock(srv.root, "127.0.0.1", gate.port)
+    monkeypatch.delenv("GRAFT_CELL_URL", raising=False)
+    try:
+        out = srv._call_tool("robot_estop", {"reason": "plain"})
+    finally:
+        lock.release()
+        gate.close()
+    assert refused_ports == []
+    assert [r[:2] for r in gate.requests] == [("POST", "/v1/hold"), ("GET", "/v1/ready")]
+    sg = out["serving_gate"]
+    assert sg["url"] == gate.url and sg["hold_latched"] is True and sg["error"] is None
+
+
 def test_a_gate_that_never_answers_costs_at_most_the_time_cap(tmp_path: Path, monkeypatch: Any) -> None:
     import socket
     import time
