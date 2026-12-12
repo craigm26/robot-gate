@@ -234,10 +234,11 @@ def test_move_bob_swept_path_blocks_2mm_thin_wall_tunneling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("BOB_CAMERA_DISABLED", "1")
+    # Points Bob's IK reaches exactly (the gate refuses a point it misses by over 5 mm).
     thin_wall = {
         "name": "thin_2mm_acrylic_divider",
-        "min": [0.119, -0.20, 0.02],
-        "max": [0.121, 0.20, 0.25],
+        "min": [0.327, -0.20, 0.02],
+        "max": [0.329, 0.20, 0.25],
     }
     cfg = _bootstrap_workspace(
         tmp_path,
@@ -253,15 +254,15 @@ def test_move_bob_swept_path_blocks_2mm_thin_wall_tunneling(
     assert runtime._last_bob_pose is None
 
     # 1. First move to left of the 2 mm wall (no previous pose -> endpoint check ALLOWs & records pose)
-    r1 = client.post("/v1/bob/move", json={"xyz_m": [0.08, 0.0, 0.15], "live_hardware": False})
+    r1 = client.post("/v1/bob/move", json={"xyz_m": [0.318, 0.0, 0.12], "live_hardware": False})
     assert r1.status_code == 200
     d1 = r1.json()
     assert d1["decision"] == "ALLOW"
     assert d1["swept_path_checked"] is False
-    assert runtime._last_bob_pose == pytest.approx((0.08, 0.0, 0.15))
+    assert runtime._last_bob_pose == pytest.approx((0.318, 0.0, 0.12))
 
-    # 2. Second move directly across the 2 mm wall to safe right endpoint [0.16, 0.0, 0.15] -> MUST DENY!
-    r2 = client.post("/v1/bob/move", json={"xyz_m": [0.16, 0.0, 0.15], "live_hardware": False})
+    # 2. Second move directly across the 2 mm wall to safe right endpoint [0.338, 0.0, 0.12] -> MUST DENY!
+    r2 = client.post("/v1/bob/move", json={"xyz_m": [0.338, 0.0, 0.12], "live_hardware": False})
     assert r2.status_code == 200
     d2 = r2.json()
     assert d2["decision"] == "DENY"
@@ -271,15 +272,15 @@ def test_move_bob_swept_path_blocks_2mm_thin_wall_tunneling(
     assert "thin_2mm_acrylic_divider" in d2["reason"]
     assert d2["margin_m"] < 0.0
     # Denied move MUST NOT overwrite _last_bob_pose
-    assert runtime._last_bob_pose == pytest.approx((0.08, 0.0, 0.15))
+    assert runtime._last_bob_pose == pytest.approx((0.318, 0.0, 0.12))
 
     # 3. Safe move staying on the left side -> ALLOWs with swept_path_checked=True and updates pose
-    r3 = client.post("/v1/bob/move", json={"xyz_m": [0.09, 0.04, 0.15], "live_hardware": False})
+    r3 = client.post("/v1/bob/move", json={"xyz_m": [0.318, 0.04, 0.12], "live_hardware": False})
     assert r3.status_code == 200
     d3 = r3.json()
     assert d3["decision"] == "ALLOW"
     assert d3["swept_path_checked"] is True
-    assert runtime._last_bob_pose == pytest.approx((0.09, 0.04, 0.15))
+    assert runtime._last_bob_pose == pytest.approx((0.318, 0.04, 0.12))
 
     # 4. Armed live_hardware=True move tunneling through the 2 mm wall -> DENY with ZERO serial writes!
     write_calls = 0
@@ -291,7 +292,7 @@ def test_move_bob_swept_path_blocks_2mm_thin_wall_tunneling(
 
     monkeypatch.setattr(runtime.servo_bus, "write_arm_goal_positions", _forbid_serial_write)
     assert ck.arm().status_code == 200
-    r_live_tunnel = ck.live_move({"xyz_m": [0.17, 0.04, 0.15], "live_hardware": True, "confirm_hardware_estop": True})
+    r_live_tunnel = ck.live_move({"xyz_m": [0.338, 0.04, 0.12], "live_hardware": True, "confirm_hardware_estop": True})
     assert r_live_tunnel.status_code == 200
     assert r_live_tunnel.json()["decision"] == "DENY"
     assert "ENVELOPE_0_2_SWEPT_PATH_DENY" in r_live_tunnel.json()["reason"]

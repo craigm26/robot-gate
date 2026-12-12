@@ -353,6 +353,15 @@ nothing.
 
 ## Remaining holes
 
+- The Host check that blocks DNS rebinding covers the camera routes only. Other read routes
+  still answer a page that reaches the gate under another name.
+- A client that reaches the camera by a name other than loopback, the bind address or this
+  machine's host name (for example a host alias) now gets 421.
+- The jaw wait after a gripper step is a time estimate from the commanded speed, not a reading
+  that the jaw stopped moving.
+- A phone record narrowed by hand can get the `camera` scope back at its next re-pair.
+- A HOLD that lands while a step asks the watchdog can show the watchdog's words in
+  `/v1/activity` instead of "HOLD latched". The HOLD itself and the gripper open are unchanged.
 - An agent with root or passwordless sudo on the gate host defeats all of this. Do
   not give agent sessions passwordless sudo on the gate host.
 - Approver changes after the first enrollment still need only the console clear

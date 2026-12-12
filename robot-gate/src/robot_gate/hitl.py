@@ -781,6 +781,21 @@ class HitlGate:
         att = self.current_attestation()
         return att.attest_id if att else None
 
+    def attestation_is_current(self, attest_id: str | None, robot_md_sha256: str) -> bool:
+        """True when ``attest_id`` names the E-stop statement that is current now (not voided, not
+        expired, for this ROBOT.md). Takes no lock: plain reads only, so a running sequence can ask
+        before every step without waiting on (or holding up) anything a HOLD takes."""
+        if not attest_id:
+            return False
+        att = self._attestation.get(self.cell_id())
+        return bool(
+            att is not None
+            and att.attest_id == attest_id
+            and att.voided_reason is None
+            and self.now_ms() <= att.expires_at_ms
+            and att.robot_md_sha256 == robot_md_sha256
+        )
+
     def void_attestation(self, reason: str) -> None:
         with self._lock:
             att = self._attestation.get(self.cell_id())
@@ -1295,6 +1310,35 @@ class HitlGate:
             },
         )
 
+    def void_approval(self, approval: Approval, reason: str) -> None:
+        """Use up an accepted approval that will not run (a ``bob.sequence`` refused before its
+        first step moved): it is journaled as spent, so it can never be sent again, and its card
+        is taken down. No ALLOW gate decision is written: nothing was allowed. Never raises."""
+        try:
+            self._consume(approval.result)
+            consumed = True
+        except Exception:  # noqa: BLE001 - already spent, or the journal failed: the card still goes
+            consumed = False
+        with self._lock:
+            if self._pending.get(self.cell_id()) is approval.pending:
+                self._pending.pop(self.cell_id(), None)
+        try:
+            self._audit(
+                "hitl.approval_void",
+                "VOID",
+                {
+                    "tool_name": approval.pending.tool_name,
+                    "principal": approval.principal_id,
+                    "authority": approval.message_id,
+                    "pending_message_id": approval.pending.message_id,
+                    "plan_hash": approval.pending.plan_hash,
+                    "journaled_spent": consumed,
+                    "reason": str(reason)[:240],
+                },
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
     def stop_problem(self) -> str | None:
         """Why no write may reach the bus right now (a HOLD/E-stop latch or unarmed motors)."""
         rt = self.runtime
@@ -1456,6 +1500,11 @@ class HitlGate:
                     if stop is not None:
                         problem = stop
                 if problem is None:
+                    # The dispatch's own last check (a running bob.sequence: its stop reasons),
+                    # under this lock, right before the packets. It raises HitlDenied to refuse.
+                    pre_write = getattr(self._tls, "pre_write", None)
+                    if pre_write is not None:
+                        pre_write()
                     return orig(*args, **kwargs)
             self._audit("hitl.bus_guard", "DENY", {"method": name, "code": CODE_BUS_GUARD, "reason": problem})
             self.record_decision(

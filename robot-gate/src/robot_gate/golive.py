@@ -670,10 +670,40 @@ def _outside_margin(p: tuple[float, ...], lo: list[float], hi: list[float]) -> f
     return -_box_margin(p, lo, hi)
 
 
+def check_point_tool(envelope: dict[str, Any]) -> str | None:
+    """The motion tool the check run's one step names: the one the gate itself would use for this
+    envelope (``gate.pick_motion_tool`` on its ``allowed_tools``), or None when that tool is not
+    allowed (the envelope allows no motion tool at all)."""
+    from .gate import pick_motion_tool
+
+    try:
+        tools = [str(t) for t in (envelope.get("allowed_tools") or [])]
+    except (AttributeError, TypeError):
+        return None
+    tool = pick_motion_tool(tools)
+    if tool not in tools:
+        return None
+    # pick_motion_tool falls back to any "arm." name; a read or a stop is never a check run's motion.
+    if any(tool == s or tool.endswith("." + s) for s in _NOT_MOTION):
+        return None
+    return tool
+
+
+#: Tool names (or name endings) that read or stop and never move: never the check run's tool.
+_NOT_MOTION = ("state", "status", "estop", "estop.clear", "stop", "hold", "report")
+
+
+#: The check point stays at or above this height when the workspace has room there (Bob's
+#: workspace reaches 0.3 m below the table plane, z = 0; a check point under it reads wrong).
+CHECK_POINT_MIN_Z_M = 0.05
+
+
 def pick_check_point(envelope: dict[str, Any]) -> tuple[list[float], float] | None:
     """The point inside the workspace box farthest from its walls and from every exclusion zone,
-    and a slow speed under the cell's limit (at most 0.05 m/s, half the limit). None when the
-    envelope does not allow ``arm.move_bounded`` or no point keeps 1 cm from every wall."""
+    and a slow speed under the cell's limit (at most 0.05 m/s, half the limit). Points at or above
+    ``CHECK_POINT_MIN_Z_M`` come first; a lower point only when none of those keeps 1 cm from every
+    wall. None when the envelope allows no motion tool the gate would use (``check_point_tool``)
+    or no point keeps 1 cm from every wall."""
     try:
         ws = envelope["workspace"]
         lo = [float(x) for x in ws["min"]]
@@ -681,14 +711,16 @@ def pick_check_point(envelope: dict[str, Any]) -> tuple[list[float], float] | No
         exclusions = [([float(x) for x in e["min"]], [float(x) for x in e["max"]])
                       for e in envelope.get("exclusions") or []]
         vmax = float(envelope.get("max_tcp_velocity_mps") or 0.0)
-        tools = envelope.get("allowed_tools") or []
+        tool = check_point_tool(envelope)
     except (KeyError, TypeError, ValueError):
         return None
-    if len(lo) != 3 or len(hi) != 3 or any(not math.isfinite(v) for v in lo + hi) or "arm.move_bounded" not in tools:
+    if len(lo) != 3 or len(hi) != 3 or any(not math.isfinite(v) for v in lo + hi) or tool is None:
         return None
     if not math.isfinite(vmax):
         return None
     best, best_m = None, 0.01
+    high, high_key = None, (0.01, -math.inf)
+    mid = [(lo[a] + hi[a]) / 2 for a in range(3)]
     steps = 8
     for i in range(1, steps):
         for j in range(1, steps):
@@ -699,6 +731,12 @@ def pick_check_point(envelope: dict[str, Any]) -> tuple[list[float], float] | No
                     m = min(m, _outside_margin(p, elo, ehi))
                 if m > best_m:
                     best, best_m = p, m
+                # Among equal margins, the point nearest the workspace's middle (not the first found).
+                key = (round(m, 9), -round(math.dist(p, mid), 9))
+                if p[2] >= CHECK_POINT_MIN_Z_M and m > 0.01 and key > high_key:
+                    high, high_key = p, key
+    if high is not None:
+        best = high
     if best is None:
         return None
     speed = min(0.05, vmax / 2) if vmax > 0 else 0.0
@@ -707,12 +745,14 @@ def pick_check_point(envelope: dict[str, Any]) -> tuple[list[float], float] | No
     return [round(v, 4) for v in best], round(speed, 4)
 
 
-def check_run_plan(xyz: list[float], speed: float) -> dict[str, Any]:
+def check_run_plan(xyz: list[float], speed: float, tool: str = "arm.move_bounded") -> dict[str, Any]:
     """The one intent plan go-live sends at L0: one slow step, force 0, nothing moves. It names
-    the state it expects (L0, no card waiting) and asks the gate to draw no card."""
+    the state it expects (L0, no card waiting) and asks the gate to draw no card. ``tool`` is the
+    motion tool the step names (``check_point_tool`` of the cell's envelope)."""
     return {
         "goal": CHECK_GOAL,
-        "steps": [{"name": CHECK_STEP_NAME, "target_xyz_m": list(xyz), "velocity_mps": speed, "force_n": 0.0}],
+        "steps": [{"name": CHECK_STEP_NAME, "tool": str(tool), "target_xyz_m": list(xyz), "velocity_mps": speed,
+                   "force_n": 0.0}],
         "proposer_id": PROPOSER,
         "model_id": "none",
         "confidence": 1.0,
@@ -1583,8 +1623,10 @@ class _GoLive:
         except GateUnreachable as exc:
             raise self.fail(f"{exc}. No check run was sent.", 1) from None
         envelope = (state.doc or {}).get("envelope") if state.status == 200 and isinstance(state.doc, dict) else None
-        pick = pick_check_point(envelope if isinstance(envelope, dict) else {})
-        if pick is None:
+        envelope = envelope if isinstance(envelope, dict) else {}
+        pick = pick_check_point(envelope)
+        tool = check_point_tool(envelope)
+        if pick is None or tool is None:
             raise self.fail("Could not find a safe point inside the envelope for the check run. No check run was "
                             "sent.", 1)
         # Right before sending: the tier, the card and the HOLD once more. The gate checks the
@@ -1596,7 +1638,7 @@ class _GoLive:
             raise self.fail(f"No check run was sent: {why}.", 1)
         xyz, speed = pick
         try:
-            r = self.gate.post("/v1/plan/dry-run", check_run_plan(xyz, speed), timeout=DRY_RUN_TIMEOUT_S)
+            r = self.gate.post("/v1/plan/dry-run", check_run_plan(xyz, speed, tool), timeout=DRY_RUN_TIMEOUT_S)
         except GateUnreachable as exc:
             raise self.fail(f"{exc}. The check run may not be recorded.", 1) from None
         except pl.ConsoleRequestFailed as exc:

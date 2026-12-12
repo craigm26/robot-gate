@@ -6100,6 +6100,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Replace the phone link's certificate. Every phone must pair again",
     )
+    p_pon.add_argument(
+        "--camera",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Let the phone link pass camera frames to paired phones (one frame at a time, never stored). "
+        "The camera is on only while gate.yaml says phone_link: camera: true, read on each request; this "
+        "flag alone turns nothing on. --no-camera stops the link passing frames (default: keep what the "
+        "link's service says; off on a new one)",
+    )
     p_pon.set_defaults(func=_cmd_phone_on)
 
     p_poff = phone_sub.add_parser(
@@ -6171,6 +6180,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="NAME",
         help="Accept only these named poses in a move (repeatable; default: the gate decides)",
+    )
+    p_psv.add_argument(
+        "--camera",
+        action="store_true",
+        help="Let the link pass camera frames to paired phones. The camera is on only while gate.yaml "
+        "says phone_link: camera: true; this flag alone turns nothing on",
     )
     p_psv.set_defaults(func=_cmd_phone_serve)
 
