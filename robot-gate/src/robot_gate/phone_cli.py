@@ -634,14 +634,7 @@ def serve_argv(*, exe: str, cell: Path, gate_port: int, port: int, bind: str, ho
 def camera_in_gate_yaml(cell: Path) -> bool:
     """True only when the cell's gate.yaml says ``phone_link: {camera: true}`` (a YAML true, nothing
     else). No gate.yaml, one that does not parse, or one the link cannot read: False (off)."""
-    try:
-        import yaml
-
-        raw = yaml.safe_load((Path(cell) / "gate.yaml").read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001 - anything wrong with the file leaves the camera off
-        return False
-    section = raw.get("phone_link") if isinstance(raw, dict) else None
-    return isinstance(section, dict) and section.get("camera") is True
+    return pl.camera_in_gate_yaml(cell)
 
 
 def unit_camera_flag() -> bool:
@@ -1734,7 +1727,9 @@ def cmd_on(args: Any, out: TextIO | None = None, *, wait_s: float = 10.0, stdin:
     camera_arg = getattr(args, "camera", None)
     camera_flag = unit_camera_flag() if camera_arg is None else bool(camera_arg)
     extra_dirs["camera"] = camera_flag
-    camera_on = camera_flag or camera_in_gate_yaml(cell)
+    # The gate sends a phone a frame only when gate.yaml offers the camera (FIXLIST-091 C2), so
+    # that alone decides what this says, as /v1/ready does; the flag cannot turn it on.
+    camera_on = camera_in_gate_yaml(cell)
     serve_line = " ".join(shlex.quote(a) for a in serve_argv(
         exe="robot-gate", cell=cell, gate_port=gate.port, port=port, bind=bind, host=host, ip=ip,
         surfaces=person, model_surfaces=model, **extra_dirs))
@@ -1848,9 +1843,10 @@ def cmd_on(args: Any, out: TextIO | None = None, *, wait_s: float = 10.0, stdin:
     lines.append(f"  Service:     {UNIT_NAME} (systemd user unit"
                  + (f", starts and stops with {gate_unit})" if gate_unit else ")"))
     if camera_on:
-        lines.append("  Camera:      on (paired phones may view the robot's camera; robot-gate phone on "
-                     "--no-camera turns it off)" if camera_flag else
-                     "  Camera:      on (gate.yaml phone_link.camera)")
+        lines.append("  Camera:      on (gate.yaml phone_link.camera: paired phones may view the robot's camera)")
+    elif camera_flag:
+        lines.append("  Camera:      off: the gate sends a phone no frame until the cell's gate.yaml says "
+                     "phone_link: camera: true (--camera alone does not turn it on)")
     lines += linger_lines("the phone link", user, linger)
     lines += [HOLD_LINE, "Next: robot-gate phone pair"]
     _emit(payload, lines, as_json, out)
@@ -2064,8 +2060,9 @@ def link_state(cell: Path, state_dir: Path | None = None, *, gate_port: int | No
         "port": hello.get("port") if hello else None,
         "tls_sha256": pin,
         "pairing_open": bool(hello.get("pairing_open")) if hello else None,
-        # From the running link's listen.json; off when no link runs.
-        "camera": bool(hello.get("camera")) if hello else False,
+        # On only while a link runs and gate.yaml offers the camera: the gate sends a phone no
+        # frame otherwise, whatever the link was started with (FIXLIST-091 C2).
+        "camera": hello is not None and camera_in_gate_yaml(cell),
     }
 
 
