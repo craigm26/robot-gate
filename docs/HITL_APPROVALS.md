@@ -307,7 +307,8 @@ inside an AI agent session, and it turns the phone link on if it is off.
    and above L0 it says this and asks before the enroll call. It reads the robot's state
    again right before the enroll call, after the last question and also for a key that is
    already pinned, and sends nothing when the robot is armed, in full auto, or the gate
-   does not say. A key that is already pinned changes nothing. Three wrong tries, Ctrl-C or the timeout close the window,
+   does not say. A key that is already pinned changes nothing. Three wrong tries, Ctrl-C
+   or the timeout close the window,
    revoke exactly that device, and enroll nothing.
 
 The match code is what ties the key to the person's phone. The phone link sees every

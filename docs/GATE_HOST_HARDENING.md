@@ -205,9 +205,10 @@ What it exposes:
 - `POST /v1/pair/complete` only while `robot-gate phone pair` has a pairing window open.
   The window file holds the pairing id, the expiry and the SHA-256 of the one-time code,
   never the code. The window file and the record of what was forwarded are read only as
-  regular files of at most 64 KiB, without following a link and without waiting. A wrong code is answered by the link itself and never reaches the gate
-  (at most one such answer per second per address and 30 per window). The right code is
-  forwarded once, then the window closes.
+  regular files of at most 64 KiB, without following a link and without waiting. A wrong
+  code is answered by the link itself and never reaches the gate (at most one such answer
+  per second per address and 30 per window). The right code is forwarded once, then the
+  window closes.
 - Every other route needs a paired phone's bearer. A phone whose pairing is not finished
   may only call `GET /v1/ready`.
 
