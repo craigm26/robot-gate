@@ -1434,9 +1434,11 @@ class HitlGate:
 
     def _guarded(self, orig: Callable[..., Any], name: str) -> Callable[..., Any]:
         def guarded(*args: Any, **kwargs: Any) -> Any:
-            # The check and the write run under the runtime lock, which latch_estop/engage_hold
-            # also take: a HOLD either lands before the check (the write is refused) or waits
-            # for this one goal-position write to be sent. It never slips in between.
+            # The check and the write run under the runtime lock, which the rest of a HOLD
+            # (latch_estop, engage_hold) also takes. The HOLD's latch flag is set first, without
+            # that lock, so it can land between this check and this write: then this one
+            # goal-position write, already checked, is still sent, and every write after it
+            # sees the latch and is refused.
             lock = getattr(self.runtime, "_lock", None) or contextlib.nullcontext()
             with lock:
                 problem: str | None = None

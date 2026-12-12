@@ -1691,6 +1691,18 @@ class LocalAutonomyRunner:
                         lease_before=lease,
                     )
 
+            # A HOLD may have latched during the checks above (its flag is set without this
+            # lock): the latch wins and the runner does not start.
+            if self.runtime is not None and bool(getattr(self.runtime, "estop_latched", False)):
+                return self._fail_closed_hold(
+                    action="start",
+                    code="SOFTWARE_ESTOP_LATCHED",
+                    reason=f"Software HOLD latched ({getattr(self.runtime, 'estop_reason', None) or 'estop'}) "
+                    "before the runner started.",
+                    now_s=ts_now,
+                    lease_before=lease,
+                )
+
             prev_stage = self.stage
             self.dry_run = effective_dry_run
             self.running = True

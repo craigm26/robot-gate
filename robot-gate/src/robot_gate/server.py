@@ -313,6 +313,9 @@ PORT_NOT_CONFIGURED = "PORT_NOT_CONFIGURED"
 # Refusal codes for promotion and arming (SPEC-PAIRING v2 section 4). Request-promotion
 # answers them before any approval card is drawn; promote and arm carry them at approval.
 CODE_SOFTWARE_HOLD_LATCHED = "SOFTWARE_HOLD_LATCHED"
+#: A stop route latches at once, then waits at most this long for the caller's optional body
+#: before it runs the rest of the HOLD with the default reason.
+STOP_BODY_WAIT_S = 1.0
 CODE_LIVE_CHECK_INVALID = "LIVE_CHECK_INVALID"
 CODE_EVIDENCE_INCOMPLETE = "EVIDENCE_INCOMPLETE"
 CODE_WATCHDOG_BLOCKED = "WATCHDOG_BLOCKED"
@@ -1812,6 +1815,8 @@ class RobotGateRuntime:
         # Refusals that need no credentials (unknown device bearer, wrong pairing code, wrong
         # clear token, console call from another host) write coalesced rows, never one each.
         self.refusal_rows = RefusalRowLimiter(self.root / self.config.audit_path)
+        # Outcome of the most recent HOLD (see _record_last_hold); None until the first one.
+        self.last_hold: dict[str, Any] | None = None
         # One live check (or baseline capture) at a time in this gate. A HOLD never takes it.
         self._check_lock = threading.Lock()
         # Signature and receipt results for GET /v1/ready and the request-time refusals.
@@ -1835,13 +1840,32 @@ class RobotGateRuntime:
     @mode.setter
     def mode(self, value: str) -> None:
         prev = getattr(self, "_mode", "sim")
+        # The HOLD latch wins: the mode never becomes "armed" while it is set.
+        if value == "armed" and getattr(self, "estop_latched", False):
+            value = "sim"
         self._mode = value
+        if value == "armed" and getattr(self, "estop_latched", False):
+            # latch_hold_flags takes no lock, so a HOLD can latch between the check above and
+            # the write. Reading the flag again after the write closes that gap: either the
+            # HOLD's own `_mode = "sim"` comes after ours, or we see its flag here.
+            self._mode = value = "sim"
         # Leaving armed mode for any reason (disarm, hold, fault, latch failure) voids the
         # E-stop attestation: the person must attest again before the next arm.
         if prev == "armed" and value != "armed":
             hitl = getattr(self, "hitl", None)
             if hitl is not None:
                 hitl.void_attestation(f"left_armed_mode:{value}")
+
+    def _commit_armed(self) -> bool:
+        """Set the mode to armed unless a HOLD is latched (the caller holds the lock). Returns
+        True only when the motors are armed and no HOLD is latched after the write."""
+        if self.estop_latched:
+            return False
+        self.mode = "armed"
+        if self._mode == "armed" and not self.estop_latched:
+            return True
+        self.mode = "sim"  # a HOLD latched during the write: it wins
+        return False
 
     @property
     def servo_bus(self) -> Any:
@@ -2286,6 +2310,8 @@ class RobotGateRuntime:
             base["timeout_ms"] = data.get("timeout_ms", 3000)
             base["stop_count"] = data.get("stop_count", 0)
         except Exception as exc:
+            # The health call failed: say so, rather than guessing the watchdog's state.
+            base["state"] = "UNREACHABLE"
             base["error"] = str(exc)
         return base
 
@@ -2349,6 +2375,22 @@ class RobotGateRuntime:
                 return 200 <= getattr(resp, "status", 200) < 300
         except Exception:
             return False
+
+    def _restop_watchdog_after_clear(self) -> bool:
+        """Send the watchdog stop again for the latched HOLD (a release's /clear went out after
+        it). With the pusher on, the pusher records the send as this HOLD's stop."""
+        reason = self.estop_reason or "software_hold_latched"
+        pusher = self.watchdog_pusher
+        if pusher is None:
+            return self._notify_watchdog_stop(reason)
+        with pusher._stop_send_lock:
+            ok = self._notify_watchdog_stop(reason)
+            with pusher._lock:
+                pusher._stop_sent_for_hold = True
+                pusher.last_hold_stop_ok = ok
+                if ok:
+                    pusher.stops_sent += 1
+        return ok
 
     def _notify_watchdog_clear(self) -> bool:
         if not self.watchdog_url:
@@ -2558,6 +2600,12 @@ class RobotGateRuntime:
             return True, "latch_sim_only_verified", receipt, "not_measured"
         return True, "latch_verified", receipt, "ok"
 
+    def _hold_refusal_message(self, what: str) -> str:
+        return (
+            f"{CODE_SOFTWARE_HOLD_LATCHED}: a software HOLD latched while this {what} was being checked "
+            f"({self.estop_reason or 'hold'}); nothing was committed and the approval is used up."
+        )
+
     def _arm_preconditions(self) -> tuple[bool, str, GateReceipt | None]:
         """Hold, watchdog and Hard Receipt Latch checks shared by arming paths (caller holds the lock)."""
         ok, msg, receipt, _code = self._arm_preconditions_coded()
@@ -2581,6 +2629,13 @@ class RobotGateRuntime:
         if not ok:
             self.mode = "sim"
             return False, msg, receipt, CODE_LIVE_CHECK_INVALID
+        if self.estop_latched:  # again, after the slow watchdog probe and live check
+            return (
+                False,
+                f"cannot arm while software gateway hold is latched ({self.estop_reason or 'estop'})",
+                None,
+                CODE_SOFTWARE_HOLD_LATCHED,
+            )
         return True, "ok", receipt, None
 
     def arm(self, authorization: Any = None) -> tuple[bool, str]:
@@ -2612,7 +2667,18 @@ class RobotGateRuntime:
                     details={"reason": reason, "code": exc.code},
                 )
                 return False, reason, exc.code
-            self.mode = "armed"
+            # A HOLD may have latched during the slow steps above (the watchdog probe, the live
+            # check, the approval check): the latch wins. The approval stays spent, so it cannot
+            # arm the motors after the HOLD is released.
+            if not self._commit_armed():
+                msg = self._hold_refusal_message("arm")
+                append_audit_record(
+                    audit_path,
+                    event="harness.arm",
+                    decision="DENY",
+                    details={"reason": msg, "code": CODE_SOFTWARE_HOLD_LATCHED, "approval_spent": True},
+                )
+                return False, msg, CODE_SOFTWARE_HOLD_LATCHED
             append_audit_record(
                 audit_path,
                 event="harness.arm",
@@ -3038,6 +3104,8 @@ class RobotGateRuntime:
             "mode": mode,
             "tier": rec.level.name,
             "hold_latched": hold,
+            # The last HOLD's outcome: complete is True only when every step of it worked.
+            "hold": self._ready_hold(hold),
             "full_auto": getattr(self.full_auto, "session", None) is not None,
             "phone": phone,
             "approvers": {
@@ -3068,6 +3136,14 @@ class RobotGateRuntime:
             "steps": steps,
             "blocked_by": blocked_by,
             "next": nxt,
+        }
+
+    def _ready_hold(self, latched: bool) -> dict[str, Any]:
+        last = self.last_hold
+        return {
+            "latched": bool(latched),
+            "complete": None if last is None else bool(last.get("complete")),
+            "watchdog_notified": None if last is None else bool(last.get("watchdog_notified")),
         }
 
     def promotion_request_refusal(self, *, arm: bool, to_level: int | None) -> tuple[str, str] | None:
@@ -3250,24 +3326,75 @@ class RobotGateRuntime:
         self.estop_latched = True
         self.estop_reason = clean_hold_reason(reason, "operator_estop")
         # Disarm without the ``mode`` setter: its E-stop statement void writes an audit row,
-        # which latch_estop does later (best effort) for every HOLD.
+        # which latch_estop does later (best effort) for every HOLD. The setter refuses
+        # "armed" from here on, so an arm in flight cannot undo this.
         self._mode = "sim"
+        if was_clear:
+            # Until the rest of this HOLD has run, the last HOLD is not complete.
+            self.last_hold = {
+                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "reason": self.estop_reason,
+                "complete": False,
+                "watchdog_notified": False,
+                "step_errors": [],
+                "audit_error": None,
+            }
+        pusher = self.watchdog_pusher
+        if pusher is not None:
+            pusher._wake_event.set()  # the pusher's loop sends the watchdog stop at once
         return was_clear
 
-    def latch_estop(self, reason: str = "operator_estop", *, _pusher_sent_before: bool | None = None) -> dict[str, Any]:
+    def _pusher_stop_sent_for_current_hold(self) -> bool:
+        """True when a HOLD is latched and the pusher already sent the watchdog stop for it.
+        Read before a request latches, so a stop the pusher sends for this request's own latch
+        counts as this request's stop."""
+        pusher = self.watchdog_pusher
+        return bool(self.estop_latched and pusher is not None and pusher._stop_sent_for_hold)
+
+    def _record_last_hold(
+        self, reason: str, watchdog_notified: bool, step_errors: list[str], audit_error: str | None
+    ) -> bool:
+        """Keep the outcome of the HOLD that just ran (shown in /v1/status and /v1/ready).
+        Complete means every step worked, its audit row was written and, when a watchdog is
+        configured, the watchdog was told. Returns ``complete``."""
+        complete = bool(not step_errors and audit_error is None and (watchdog_notified or not self.watchdog_url))
+        self.last_hold = {
+            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "reason": reason,
+            "complete": complete,
+            "watchdog_notified": bool(watchdog_notified),
+            "step_errors": list(step_errors),
+            "audit_error": audit_error,
+        }
+        return complete
+
+    def latch_estop(
+        self,
+        reason: str = "operator_estop",
+        *,
+        _pusher_sent_before: bool | None = None,
+        _repeat_stop: bool = True,
+    ) -> dict[str, Any]:
         """Software HOLD (0 PL/SIL; not an ISO 13850 E-stop).
 
         Order: the latch flags first (no lock); then, under the runtime lock, the side effects
         (watchdog stop, zone lease revoke, autonomy runner HOLD, full-auto end); then the records
         (E-stop statement void, gate-decision STOP, ``harness.estop`` audit row). Every step is
         best effort: a failing step, including any audit write, is reported in the reply
-        (``hold_step_errors``, ``audit_error``) and never skips a later step or turns the HOLD
-        into an error.
+        (``hold_step_errors``, ``audit_error``, ``hold_complete``) and in ``last_hold``, and
+        never skips a later step or turns the HOLD into an error.
+
+        Watchdog: one stop per HOLD request, and ``watchdog_notified`` is True only when that
+        stop reached the watchdog. ``_pusher_sent_before`` says whether the pusher had already
+        sent the stop for a HOLD that was latched before this request. When it had not, a stop
+        the pusher's loop sends for this request's latch is this request's stop, and
+        ``watchdog_notified`` is that send's result. When it had, the request sends the stop
+        again (``_repeat_stop``), as it does with the pusher off.
         """
         reason = clean_hold_reason(reason, "operator_estop")
         pusher = self.watchdog_pusher
         if _pusher_sent_before is None:
-            _pusher_sent_before = bool(pusher is not None and pusher._stop_sent_for_hold)
+            _pusher_sent_before = self._pusher_stop_sent_for_current_hold()
         self.latch_hold_flags(reason)
         step_errors: list[str] = []
 
@@ -3282,10 +3409,14 @@ class RobotGateRuntime:
             # Again under the lock, so an arm or clear that held the lock cannot undo the latch.
             self.latch_hold_flags(reason)
             if pusher is not None:
-                watchdog_notified = bool(step("watchdog_stop", lambda: pusher.notify_stop(reason=reason), False))
-                if not watchdog_notified and not _pusher_sent_before:
-                    # The pusher's own loop saw the latch first and sent this hold's stop.
-                    watchdog_notified = bool(pusher.last_hold_stop_ok)
+                if _pusher_sent_before and _repeat_stop:
+                    # Already latched and told: tell the watchdog again for this HOLD.
+                    watchdog_notified = bool(step("watchdog_stop", lambda: self._notify_watchdog_stop(reason), False))
+                else:
+                    sent_now = bool(step("watchdog_stop", lambda: pusher.notify_stop(reason=reason), False))
+                    # When the pusher's own loop saw this latch first, it sent this HOLD's stop
+                    # (notify_stop waited for that send to finish); its result counts.
+                    watchdog_notified = sent_now or (not _pusher_sent_before and bool(pusher.last_hold_stop_ok))
             elif self.watchdog_url:
                 watchdog_notified = bool(step("watchdog_stop", lambda: self._notify_watchdog_stop(reason), False))
             else:
@@ -3323,10 +3454,12 @@ class RobotGateRuntime:
                 audit_error = "the HOLD is latched, but its audit row could not be written: " + next(
                     (e for e in step_errors if e.startswith("audit_row")), "unknown error"
                 )
+            complete = self._record_last_hold(reason, watchdog_notified, step_errors, audit_error)
             return {
                 "estop_latched": True,
                 "mode": self.mode,
                 "watchdog_notified": watchdog_notified,
+                "hold_complete": complete,
                 "audit_hash": rec["hash"] if rec else None,
                 "audit_error": audit_error,
                 "hold_step_errors": step_errors,
@@ -3370,6 +3503,9 @@ class RobotGateRuntime:
                     details={"reason": msg, "tier": tier, "operator": op},
                 )
                 return False, msg
+            # Sim first, then clear the latch: no moment where the latch is clear and the mode
+            # is still armed (the setter also voids the E-stop statement when leaving armed).
+            self.mode = "sim"
             self.estop_latched = False
             self.estop_reason = None
             if self.watchdog_pusher is not None:
@@ -3498,6 +3634,7 @@ class RobotGateRuntime:
                 "audit_error": audit_res.error,
                 "audit_checked_at": chk.checked_at_utc,
                 "watchdog": self._watchdog_status(),
+                "last_hold": dict(self.last_hold) if self.last_hold is not None else None,
                 "safety_boundary": SAFETY_BOUNDARY_STATEMENT,
             }
 
@@ -3544,30 +3681,30 @@ class RobotGateRuntime:
                 continue
         return out
 
-    def engage_hold(self, reason: str = "operator_software_hold") -> dict[str, Any]:
-        """Engage deterministic software HOLD latch (paired with hardwired ISO 13850 shop E-stops)."""
+    def engage_hold(
+        self, reason: str = "operator_software_hold", *, _pusher_sent_before: bool | None = None
+    ) -> dict[str, Any]:
+        """Engage deterministic software HOLD latch (paired with hardwired ISO 13850 shop E-stops).
+
+        A HOLD pressed while one is already latched tells the watchdog again (as 0.8.0 did); a
+        new HOLD sends exactly one watchdog stop. ``hold_complete`` is True only when every step
+        worked (see :meth:`latch_estop`) and the L3 auto-demotion did not fail."""
         reason = clean_hold_reason(reason, "operator_software_hold")
-        pusher_already_stopped = bool(
-            self.watchdog_pusher is not None and self.watchdog_pusher._stop_sent_for_hold
-        )
+        if _pusher_sent_before is None:
+            _pusher_sent_before = self._pusher_stop_sent_for_current_hold()
         self.latch_hold_flags(reason)
         with self._lock:
-            res = self.latch_estop(reason=reason, _pusher_sent_before=pusher_already_stopped)
+            res = self.latch_estop(reason=reason, _pusher_sent_before=_pusher_sent_before, _repeat_stop=True)
             try:
                 auto_dem = self._autodemote_if_l3(None, reason=f"software_hold:{reason}")
             except Exception as exc:  # noqa: BLE001 - the trust demotion happens before its audit row
                 res["hold_step_errors"].append(f"auto_demote: {type(exc).__name__}: {exc}"[:240])
-                auto_dem = None
-            if self.watchdog_pusher is not None:
-                watchdog_notified = (
-                    bool(res.get("watchdog_notified"))
-                    if not pusher_already_stopped
-                    else self._notify_watchdog_stop(reason)
+                res["hold_complete"] = self._record_last_hold(
+                    reason, bool(res.get("watchdog_notified")), res["hold_step_errors"], res.get("audit_error")
                 )
-            else:
-                watchdog_notified = bool(res.get("watchdog_notified"))
+                auto_dem = None
             wd = self._watchdog_status()
-            wd["stop_dispatched"] = watchdog_notified
+            wd["stop_dispatched"] = bool(res.get("watchdog_notified"))
             return {
                 **res,
                 "hold_latched": True,
@@ -3595,6 +3732,10 @@ class RobotGateRuntime:
                 physical_estop_verified=physical_estop_verified,
             )
             watchdog_cleared = self._notify_watchdog_clear() if ok else False
+            if ok and self.estop_latched:
+                # A HOLD latched while the watchdog clear was in flight: that clear must not
+                # leave the watchdog running. Tell it to stop again.
+                self._restop_watchdog_after_clear()
             wd = self._watchdog_status()
             if ok:
                 wd["clear_dispatched"] = watchdog_cleared
@@ -4009,6 +4150,11 @@ class RobotGateRuntime:
                 self.hitl.spend(approval)
             except HitlDenied as exc:
                 return _deny(403, f"{exc.code}: {exc.reason}", code=exc.code, recorded=True)
+            # A HOLD may have latched during the approval check or the servo read: the latch wins
+            # and nothing is promoted. The approval stays spent (as dispatch() does), so it cannot
+            # promote after the HOLD is released.
+            if self.estop_latched:
+                return _deny(412, self._hold_refusal_message("promotion"), code=CODE_SOFTWARE_HOLD_LATCHED)
 
             ok, res = self.trust_ladder.promote(rid, operator=op, force_demo=allow_override)
             if not ok:
@@ -4039,8 +4185,13 @@ class RobotGateRuntime:
             arm_error: str | None = None
             if approval is not None and bool(approval.pending.tool_args.get("arm")):
                 arm_ok, arm_msg, arm_receipt = self._arm_preconditions()
+                if arm_ok and not self._commit_armed():
+                    # A HOLD latched after the checks: the latch wins.
+                    arm_ok, arm_msg = False, (
+                        f"{CODE_SOFTWARE_HOLD_LATCHED}: a software HOLD latched before the motors were armed "
+                        f"({self.estop_reason or 'hold'}); the motors stay disarmed."
+                    )
                 if arm_ok:
-                    self.mode = "armed"
                     armed_now = True
                     append_audit_record(
                         audit_path,
@@ -7883,24 +8034,37 @@ def create_app(
         return host
 
     def _rate_limited_stop(
-        request: Request, kind: str, reason: str, run: Any, *, latch_was_clear: bool | None = None
+        request: Request,
+        kind: str,
+        reason: str,
+        run: Any,
+        *,
+        latch_was_clear: bool | None = None,
+        pusher_sent_before: bool | None = None,
     ) -> dict[str, Any]:
         """Stops need no bearer and are never refused. Over the per-source limit, a stop that
         would not change the latch (it is already latched) skips its repeat work and audit row."""
         source = _stop_source(request)
-        latch_clear = (not runtime.estop_latched) if latch_was_clear is None else latch_was_clear
+        # A release may have landed since this request's headers arrived: a stop that finds the
+        # latch clear now is a stop that changes the latch, and is never cut short.
+        latch_clear = bool(latch_was_clear) or not runtime.estop_latched
         process, suppressed = runtime.hold_limiter.admit(source, latch_clear=latch_clear)
+        if not process and not runtime.estop_latched:
+            process = True  # never answer "latched" unless the gate is latched at this moment
         if not process:
+            last = runtime.last_hold or {}
             return {
                 "hold_latched": True,
                 "estop_latched": True,
                 "rate_limited": True,
                 "already_latched": True,
                 "reason": runtime.estop_reason,
+                "hold_complete": last.get("complete"),
+                "watchdog_notified": last.get("watchdog_notified"),
                 "is_hardware_estop": False,
                 "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
             }
-        out = run(reason)
+        out = run(reason, _pusher_sent_before=pusher_sent_before)
         if suppressed:
             try:
                 append_audit_record(
@@ -7922,6 +8086,10 @@ def create_app(
     async def _run_stop(request: Request, kind: str, default_reason: str, run: Any) -> dict[str, Any]:
         # Latch before reading the body or waiting for a thread. An already-latched HOLD keeps
         # its reason; the full HOLD below records this request's reason.
+        # Whether the watchdog pusher had already sent the stop for an earlier HOLD, read
+        # before this request latches: a stop the pusher sends for this latch is this HOLD's one
+        # stop, never a reason to send a second.
+        pusher_sent_before = runtime._pusher_stop_sent_for_current_hold()
         latch_was_clear = not runtime.estop_latched
         if latch_was_clear:
             runtime.latch_hold_flags(default_reason)
@@ -7929,14 +8097,23 @@ def create_app(
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             stop_executor,
-            functools.partial(_rate_limited_stop, request, kind, reason, run, latch_was_clear=latch_was_clear),
+            functools.partial(
+                _rate_limited_stop,
+                request,
+                kind,
+                reason,
+                run,
+                latch_was_clear=latch_was_clear,
+                pusher_sent_before=pusher_sent_before,
+            ),
         )
 
     async def _lenient_stop_reason(request: Request, default: str) -> str:
         """Read a stop's optional reason without ever failing: any body (none, not JSON, not an
-        object, any Content-Type) still stops the robot, with the default reason."""
+        object, any Content-Type) still stops the robot, with the default reason. The rest of
+        the HOLD waits at most STOP_BODY_WAIT_S for the body, then runs with the default."""
         try:
-            raw = await request.body()
+            raw = await asyncio.wait_for(request.body(), timeout=STOP_BODY_WAIT_S)
             data = json.loads(raw) if raw else None
         except Exception:
             data = None
