@@ -8,11 +8,12 @@ phone link) and the chess bridge talk only to the gate, never to a sidecar port.
   ``GET /frame.jpg``) on loopback, at the URL in gate.yaml (``cameras: {oakd: {url: ...}}``,
   default ``http://127.0.0.1:8787``), with a short timeout.
 * Any further camera is one gate.yaml line (``cameras: {board: {url: http://127.0.0.1:8790}}``),
-  served by the same code. Only loopback URLs are ever fetched.
+  served by the same code. Only loopback URLs are ever fetched, straight to the host in the URL:
+  no proxy, and a redirect is a failure, never followed.
 
 Any failure gives the gate's placeholder JPEG with ``X-Camera-Connected: false``; a frame is
-never an error. ``cached=1`` answers from what the gate already holds and never waits: the first
-such request starts a fetch in the background and answers with the placeholder.
+never an error. ``cached=1`` starts at most one fetch in the background and waits for it at most
+``CACHED_WAIT_S``, then answers from what the gate holds (the placeholder when it holds nothing).
 
 Frames of a home: the gate keeps only the newest frame of each source in memory, never on
 disk, and logs no frame. Information only (0 PL/SIL); a frame is never a gate bound.
@@ -20,12 +21,13 @@ disk, and logs no frame. Information only (0 PL/SIL); a frame is never a gate bo
 
 from __future__ import annotations
 
+import http.client
+import io
 import re
+import socket
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from datetime import datetime
 from typing import Any
 
@@ -34,8 +36,13 @@ OAKD_SOURCE = "oakd"
 DEFAULT_OAKD_URL = "http://127.0.0.1:8787"
 #: The sidecar's colour frame route (oakd_depth.py: ``GET /frame.jpg``).
 OAKD_FRAME_PATH = "/frame.jpg"
-#: The whole fetch, from connect to the last byte.
+#: The whole fetch, from connect to the last byte (one deadline for every step).
 FETCH_TIMEOUT_S = 0.6
+#: The most a ``cached=1`` request waits for the fetch it starts, so a frame through the phone
+#: link is fresh (under the app's 1 s LIVE age) and the link's 0.6 s bound still holds.
+CACHED_WAIT_S = 0.3
+#: The most header bytes taken from a camera's answer.
+MAX_HEAD_BYTES = 64 * 1024
 #: A frame older than this is not shown as connected (the wrist camera uses the same 5 s).
 CONNECTED_MAX_AGE_S = 5.0
 MAX_FRAME_BYTES = 4 * 1024 * 1024
@@ -81,8 +88,8 @@ class HttpFrameSource:
     """One loopback HTTP camera (the OAK-D sidecar, or a further one named in gate.yaml).
 
     Keeps the newest good frame in memory. :meth:`frame` fetches one now (within
-    ``timeout_s``); :meth:`frame` with ``cached_only`` answers from memory and starts at most
-    one background fetch, so it never waits."""
+    ``timeout_s``); :meth:`frame` with ``cached_only`` starts at most one background fetch and
+    waits for it at most ``CACHED_WAIT_S`` before it answers from memory."""
 
     def __init__(self, name: str, url: str | None, *, path: str = OAKD_FRAME_PATH, timeout_s: float = FETCH_TIMEOUT_S,
                  default_device: str = "camera") -> None:
@@ -98,22 +105,68 @@ class HttpFrameSource:
         self._age_at_fetch_s: float = 0.0
         self._error: str | None = None if self.url else "no loopback URL is configured for this camera"
         self._fetching = False
+        self._fetched = threading.Event()  # set when the fetch in flight ends
+        self._fetched.set()
+
+    def _get(self) -> tuple[int, http.client.HTTPMessage, bytes]:
+        """One GET of the frame, straight to the loopback host in the URL (no proxy, no redirect),
+        within ``timeout_s`` in all: connect, the request, the headers and every byte of the body.
+        Raises TimeoutError past it."""
+        assert self.url is not None
+        parts = urllib.parse.urlsplit(self.url + self.path)
+        host, port = parts.hostname or "127.0.0.1", parts.port or 80
+        deadline = time.monotonic() + self.timeout_s
+
+        def left() -> float:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("the frame came too late")
+            return remaining
+
+        request = (f"GET {parts.path or '/'} HTTP/1.1\r\nHost: {parts.netloc}\r\nAccept: image/jpeg\r\n"
+                   "Connection: close\r\n\r\n").encode("latin-1")
+        raw = bytearray()
+        want: int | None = None
+        sock = socket.create_connection((host, port), timeout=left())
+        try:
+            sock.settimeout(left())
+            sock.sendall(request)
+            while True:
+                sock.settimeout(left())
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                raw += chunk
+                if len(raw) > MAX_FRAME_BYTES + MAX_HEAD_BYTES:
+                    raise ValueError("the answer is too large for a frame")
+                if want is None:
+                    end = raw.find(b"\r\n\r\n")
+                    if end < 0:
+                        if len(raw) > MAX_HEAD_BYTES:
+                            raise ValueError("the answer's headers are too large")
+                        continue
+                    found = re.search(rb"(?im)^content-length:[ \t]*(\d{1,12})[ \t]*$", bytes(raw[:end]))
+                    want = end + 4 + int(found.group(1)) if found else -1
+                if want >= 0 and len(raw) >= want:
+                    break  # a keep-alive camera need not close the connection
+        finally:
+            sock.close()
+        resp = http.client.HTTPResponse(_BytesSocket(bytes(raw)))  # type: ignore[arg-type]
+        resp.begin()
+        body = resp.read(MAX_FRAME_BYTES + 1)
+        return resp.status, resp.msg, body
 
     def _fetch(self) -> None:
         if self.url is None:
             return
-        started = time.monotonic()
         try:
-            req = urllib.request.Request(self.url + self.path, headers={"Accept": "image/jpeg"})
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:  # noqa: S310 - loopback only
-                body = resp.read(MAX_FRAME_BYTES + 1)
-                if resp.status != 200 or len(body) > MAX_FRAME_BYTES or not body.startswith(b"\xff\xd8"):
-                    raise ValueError(f"not a JPEG frame (HTTP {resp.status}, {len(body)} bytes)")
-                if time.monotonic() - started > self.timeout_s * 2:
-                    raise TimeoutError("the frame came too late")
-                device = resp.headers.get("X-Camera-Device") or self.default_device
-                age = _captured_age_s(resp.headers.get("X-Captured-At"), time.time())
-                connected = (resp.headers.get("X-Camera-Connected") or "true").strip().lower() != "false"
+            status, headers, body = self._get()
+            # Any other answer, a redirect included, is a failure: it is never followed.
+            if status != 200 or len(body) > MAX_FRAME_BYTES or not body.startswith(b"\xff\xd8"):
+                raise ValueError(f"not a JPEG frame (HTTP {status}, {len(body)} bytes)")
+            device = headers.get("X-Camera-Device") or self.default_device
+            age = _captured_age_s(headers.get("X-Captured-At"), time.time())
+            connected = (headers.get("X-Camera-Connected") or "true").strip().lower() != "false"
             if not connected:
                 raise ValueError("the camera says it is not connected")
             with self._lock:
@@ -126,24 +179,35 @@ class HttpFrameSource:
             with self._lock:
                 self._error = f"{type(exc).__name__}: {str(exc)[:120]}"
 
-    def _background(self) -> None:
+    def _background(self, done: threading.Event) -> None:
         try:
             self._fetch()
         finally:
             with self._lock:
                 self._fetching = False
+            done.set()
 
-    def _start_background(self) -> None:
+    def _start_background(self) -> threading.Event | None:
+        """Start one fetch in the background unless one is in flight; the event of the fetch in
+        flight (set when it ends), or None when there is no URL."""
         with self._lock:
-            if self._fetching or self.url is None:
-                return
+            if self.url is None:
+                return None
+            if self._fetching:
+                return self._fetched
             self._fetching = True
-        threading.Thread(target=self._background, name=f"camera-{self.name}", daemon=True).start()
+            done = self._fetched = threading.Event()
+        threading.Thread(target=self._background, args=(done,), name=f"camera-{self.name}", daemon=True).start()
+        return done
 
-    def frame(self, *, cached_only: bool) -> tuple[bytes | None, bool, str, int | None, str | None]:
-        """``(jpeg or None, connected, device, age_ms or None, error)``."""
+    def frame(self, *, cached_only: bool, wait_s: float = CACHED_WAIT_S) -> tuple[bytes | None, bool, str, int | None, str | None]:
+        """``(jpeg or None, connected, device, age_ms or None, error)``. With ``cached_only`` it
+        starts (or joins) one background fetch and waits for it at most ``wait_s``, so the frame
+        is fresh when the camera answers in time and the request is never held past the bound."""
         if cached_only:
-            self._start_background()
+            done = self._start_background()
+            if done is not None and wait_s > 0:
+                done.wait(wait_s)
         else:
             self._fetch()
         with self._lock:
@@ -152,6 +216,16 @@ class HttpFrameSource:
             age_s = self._age_at_fetch_s + (time.monotonic() - self._fetched_mono)
             connected = age_s < CONNECTED_MAX_AGE_S
             return (self._jpeg if connected else None), connected, self._device, int(age_s * 1000), self._error
+
+
+class _BytesSocket:
+    """A whole HTTP answer already read, for ``http.client.HTTPResponse`` to parse."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    def makefile(self, *_a: Any, **_k: Any) -> io.BytesIO:
+        return io.BytesIO(self._data)
 
 
 def camera_config(config: Any) -> dict[str, dict[str, Any]]:
@@ -177,6 +251,54 @@ def phone_camera_offered(config: Any) -> bool:
     """gate.yaml ``phone_link: {camera: true}`` (a YAML true, nothing else). Default off."""
     section = getattr(config, "phone_link", None)
     return isinstance(section, dict) and section.get("camera") is True
+
+
+#: The words a device bearer gets when gate.yaml does not offer the camera (the link uses them too).
+CAMERA_OFF_WORDS = ("Camera is off at the robot. A person at the robot turns it on with phone_link: camera: true "
+                    "in the cell's gate.yaml")
+
+
+def device_camera_refusal(request: Any, runtime: Any, path: str) -> tuple[int, dict[str, Any], dict[str, str] | None] | None:
+    """Who may use a camera route, decided for a device bearer on every bind (FIXLIST-091 C1, C2).
+
+    ``(status, body, headers)`` to refuse, or None to serve. A caller with no device bearer (the
+    workbench and the chess bridge on this machine, or the GRAFT_API_TOKEN holder) is not decided
+    here: the gate's middleware already did. A device bearer needs the camera scope (the
+    middleware checks it only for callers from another machine, so it is checked again here for
+    one on this machine, such as the phone link forwarding a phone's bearer), and then the
+    camera must be offered in gate.yaml (``phone_link: {camera: true}``), the same value
+    ``/v1/ready`` reports as ``camera.offered``."""
+    from .device_auth import TOKEN_PREFIX, provisional_allows, required_scope
+    from .hitl import deny_body
+
+    device = getattr(request.state, "device", None)
+    if device is None:
+        scheme, _, presented = (request.headers.get("authorization") or "").strip().partition(" ")
+        presented = presented.strip() if scheme.lower() == "bearer" else ""
+        if not presented.startswith(TOKEN_PREFIX):
+            return None
+        runtime.expire_pairing_enrollments()
+        device = runtime.device_bearers.verify(presented)
+    need = required_scope("GET", path)
+    refusal: tuple[int, str, str] | None = None
+    if device is None:
+        refusal = (401, "DEVICE_BEARER_INVALID", "unknown or revoked device bearer")
+    elif device.provisional and not provisional_allows("GET", path):
+        refusal = (403, "DEVICE_PROVISIONAL",
+                   "this phone is paired but not confirmed yet: type its match code at the robot first")
+    elif need is None or need not in device.scopes:
+        refusal = (403, "DEVICE_SCOPE_DENIED", f"this device bearer has no '{need or 'console'}' scope for {path}")
+    if refusal is not None:
+        status, code, words = refusal
+        client = getattr(request, "client", None)
+        runtime.refusal_rows.note("device.bearer", code, (client.host if client else "") or "unknown",
+                                  {"endpoint": path, "code": code,
+                                   "device_id": device.device_id if device is not None else None,
+                                   "scope_needed": need})
+        return status, deny_body(code, words), ({"WWW-Authenticate": "Bearer"} if status == 401 else None)
+    if not phone_camera_offered(runtime.config):
+        return 404, deny_body("CAMERA_OFF", CAMERA_OFF_WORDS), None
+    return None
 
 
 class CameraSources:

@@ -176,7 +176,8 @@ def test_oakd_cached_answers_from_memory_and_fetches_in_the_background(
     oakd.delay_s = 0.4
     t0 = time.monotonic()
     first = cell.client.get("/v1/camera/frame.jpg?source=oakd&cached=1")
-    assert time.monotonic() - t0 < 0.3, "cached=1 waited for the sidecar"
+    # FIXLIST-091 C5: cached=1 waits for the fetch it starts, at most cameras.CACHED_WAIT_S.
+    assert time.monotonic() - t0 < cameras.CACHED_WAIT_S + 0.2, "cached=1 waited past its bound"
     assert first.headers["x-camera-connected"] == "false" and first.content.startswith(b"\xff\xd8")
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:

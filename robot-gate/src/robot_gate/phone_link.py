@@ -32,7 +32,8 @@ GET at all. So the link is the check:
 * ``POST /v1/check`` sends the gate exactly ``{"live": true}``, one at a time, at most once per
   20 s per device;
 * ``GET /v1/camera/frame.jpg`` (0.9.1) is served only when the camera is turned on at the robot
-  and only to a bearer with the camera scope (a paired phone), at most 2 frames per second per
+  (gate.yaml ``phone_link: {camera: true}``, which the gate itself also requires of every device
+  bearer) and only to a bearer with the camera scope (a paired phone), at most 2 frames per second per
   device, on its own limiter and in-flight slots, within 0.6 s, from the gate's cached frame. The
   frame is passed on and kept nowhere; the log gets one line when a device starts viewing and one
   when it stops.
@@ -71,6 +72,7 @@ from typing import Any, Callable, Iterable, TextIO
 
 from . import __version__
 from .constants import DEFAULT_CONSOLE_PORT
+from .cameras import CAMERA_OFF_WORDS as _CAMERA_OFF_WORDS
 from .device_auth import (
     DEVICE_BEARERS_REL,
     PHONE_LINK_CERT_NAME,
@@ -129,6 +131,28 @@ STOPS_LOG_MAX = 1024 * 1024
 CHECK_BODY = b'{"live":true}'
 
 
+def camera_in_gate_yaml(cell: Path) -> bool:
+    """True only when the cell's gate.yaml says ``phone_link: {camera: true}`` (a YAML true, nothing
+    else). No gate.yaml, one that does not parse, or one the link cannot read: False (off)."""
+    try:
+        import yaml
+
+        raw = yaml.safe_load((Path(cell) / "gate.yaml").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 - anything wrong with the file leaves the camera off
+        return False
+    section = raw.get("phone_link") if isinstance(raw, dict) else None
+    return isinstance(section, dict) and section.get("camera") is True
+
+
+def _deny_code(data: bytes) -> str | None:
+    """The ``code`` of a JSON refusal body, or None."""
+    try:
+        doc = json.loads(data.decode("utf-8")) if len(data) < 65536 else None
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return doc.get("code") if isinstance(doc, dict) and isinstance(doc.get("code"), str) else None
+
+
 def phone_dir(cell_dir: Path) -> Path:
     """The link's state folder under the cell: ``<cell>/.robot-gate/phone``."""
     return Path(cell_dir) / PHONE_LINK_DIR_REL
@@ -163,6 +187,8 @@ CHECK = ("POST", "/v1/check")
 #: The link always asks the gate for its cached frame (``cached=1``), so the gate never waits for
 #: a first frame on the link's behalf.
 CAMERA_PATH = "/v1/camera/frame.jpg"
+#: The words of the link's LINK_CAMERA_OFF answer: the gate's own (cameras.CAMERA_OFF_WORDS).
+CAMERA_OFF_WORDS = _CAMERA_OFF_WORDS
 CAMERA = ("GET", CAMERA_PATH)
 #: Named camera sources a phone may ask for. Without a source the gate picks its default.
 CAMERA_SOURCES: tuple[str, ...] = ("wrist", "oakd")
@@ -1165,7 +1191,9 @@ class Config:
     route_rate_burst: int = 2
     ready_rate_per_s: float = 2.0  # GET /v1/ready: at most 2 per second per device
     ready_rate_burst: int = 2
-    #: The camera frame route (CAMERA). Off unless turned on at the robot.
+    #: The camera frame route (CAMERA). Off unless turned on at the robot: this, or gate.yaml
+    #: ``phone_link: {camera: true}`` read on each frame request. The gate decides last: it sends a
+    #: device bearer no frame unless gate.yaml offers the camera (FIXLIST-091 C2).
     camera: bool = False
     camera_timeout: float = 0.6  # the whole upstream answer, from connect to the last byte
     camera_rate_per_s: float = 2.0  # per device, its own limiter
@@ -2761,9 +2789,8 @@ class PhoneLink:
         if required_scope(*CAMERA) not in dev.scopes:
             raise _Reply(403, deny("LINK_SCOPE_DENIED", "this device may not view the robot's camera; only a "
                                    "paired phone may"), f"device={dev.device_id} camera-scope")
-        if not self.cfg.camera:
-            raise _Reply(404, deny("LINK_CAMERA_OFF", "Camera is off at the robot. A person at the robot turns it "
-                                   "on with robot-gate phone on --camera"), f"device={dev.device_id} camera-off")
+        if not (self.cfg.camera or camera_in_gate_yaml(self.cell_dir)):
+            raise _Reply(404, deny("LINK_CAMERA_OFF", CAMERA_OFF_WORDS), f"device={dev.device_id} camera-off")
         if not self.camera_rate.allow(dev.device_id):
             raise _Reply(429, deny("LINK_CAMERA_RATE_LIMITED", "at most 2 frames per second from each phone; "
                                    "stops are never limited"), f"device={dev.device_id} camera-rate")
@@ -2783,6 +2810,9 @@ class PhoneLink:
                                        f"{self.cfg.camera_timeout:g} s"), f"device={device_id} camera-timeout") from None
             except (OSError, http.client.HTTPException):
                 raise _Reply(502, deny("LINK_GATE_UNREACHABLE", "the gate did not answer"), "upstream") from None
+        if status == 404 and _deny_code(data) == "CAMERA_OFF":
+            # The gate's own off switch (gate.yaml): the same answer as the link's.
+            raise _Reply(404, deny("LINK_CAMERA_OFF", CAMERA_OFF_WORDS), f"device={device_id} camera-off-at-gate")
         if 200 <= status < 300 and device_id:
             self._camera_seen(device_id, req.camera_source)  # before the answer: its close may linger
         self._send(conn, status, data, ctype, extra_headers=passed)

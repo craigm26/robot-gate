@@ -95,3 +95,25 @@ def test_a_cell_that_names_arm_reach_records_its_l0_check_run(rig, sent) -> None
     after = ready(rig)
     assert after["evidence"]["ok"] is True and after["card"]["waiting"] is False
     assert rig.cell.writes == []
+
+
+# --- FIXLIST-091 C4 (Q2 L5): the check point stays at or above z = 0.05 m when it can ------------
+
+
+def test_bob_check_point_is_above_the_table_plane() -> None:
+    xyz, _speed = golive.pick_check_point(BOB_ENVELOPE)
+    assert xyz[2] >= golive.CHECK_POINT_MIN_Z_M == 0.05, xyz
+    ws = BOB_ENVELOPE["workspace"]
+    assert all(lo + 0.01 < c < hi - 0.01 for c, lo, hi in zip(xyz, ws["min"], ws["max"]))
+
+
+def test_check_point_avoids_exclusions_above_the_floor() -> None:
+    env = {**BOB_ENVELOPE, "exclusions": [{"min": [-0.2, -0.34, 0.05], "max": [0.1, 0.34, 0.25]}]}
+    xyz, _ = golive.pick_check_point(env)
+    assert xyz[2] >= 0.05 and xyz[0] > 0.1 + 0.01, xyz
+
+
+def test_a_workspace_wholly_below_the_floor_still_gets_its_point() -> None:
+    env = {**BOB_ENVELOPE, "workspace": {"min": [-0.2, -0.2, -0.3], "max": [0.3, 0.2, 0.04]}}
+    xyz, _ = golive.pick_check_point(env)
+    assert -0.3 < xyz[2] < 0.04, xyz  # no point at or above 0.05 m: the old choice stands

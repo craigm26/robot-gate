@@ -37,7 +37,9 @@ def test_required_scope_for_the_frame_route() -> None:
     assert da.required_scope("GET", "/v1/camera/frame.jpg") == "camera"
     assert da.required_scope("get", "/v1/camera/frame.jpg") == "camera"
     assert da.required_scope("GET", "/v1/ready") == "read"
-    assert da.required_scope("GET", "/v1/camera/status") == "read"
+    # FIXLIST-091 C1: every camera route needs the camera scope, the stream and status included.
+    assert da.required_scope("GET", "/v1/camera/status") == "camera"
+    assert da.required_scope("GET", "/v1/camera/stream.mjpg") == "camera"
     assert da.required_scope("POST", "/v1/plan/dry-run") == "propose"
 
 

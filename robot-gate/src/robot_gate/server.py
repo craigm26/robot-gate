@@ -10191,20 +10191,32 @@ def create_app(
         return res
 
     @app.get("/v1/camera/status")
-    def get_camera_status() -> dict[str, Any]:
-        """Inspect connected USB gripper camera status (auto-detects /dev/video*, never 500)."""
+    def get_camera_status(request: Request) -> Any:
+        """Inspect connected USB gripper camera status (auto-detects /dev/video*, never 500).
+        A device bearer needs the camera scope and the camera offered (cameras.device_camera_refusal)."""
+        from .cameras import device_camera_refusal
+
+        refused = device_camera_refusal(request, runtime, "/v1/camera/status")
+        if refused is not None:
+            return JSONResponse(status_code=refused[0], content=refused[1], headers=refused[2])
         return runtime.camera.status_snapshot(trigger_start=True, wait_s=1.8)
 
     @app.get("/v1/camera/frame.jpg")
-    def get_camera_frame(source: str | None = None, cached: str | None = None) -> Response:
+    def get_camera_frame(request: Request, source: str | None = None, cached: str | None = None) -> Response:
         """Serve the latest JPEG of a named camera (or the Warm Workshop offline status JPEG).
 
         ``source``: ``wrist`` (the default, the gripper camera) or ``oakd`` (one frame from the
         OAK-D sidecar on loopback), or another name from gate.yaml ``cameras``. ``cached=1``
-        answers from the frame the gate already holds and never waits for a first one (the
-        phone link always asks this way). A camera fault is never an error: the placeholder
+        answers from the frame the gate holds, after waiting at most cameras.CACHED_WAIT_S for a
+        fetch from an HTTP camera (the phone link always asks this way). A camera fault is never an error: the placeholder
         JPEG with ``X-Camera-Connected: false``. ``X-Camera-Frame-Age-Ms`` is the newest frame's
-        age, when there has been one."""
+        age, when there has been one. A device bearer needs the camera scope and the camera
+        offered in gate.yaml, on every bind (cameras.device_camera_refusal)."""
+        from .cameras import device_camera_refusal
+
+        refused = device_camera_refusal(request, runtime, "/v1/camera/frame.jpg")
+        if refused is not None:
+            return JSONResponse(status_code=refused[0], content=refused[1], headers=refused[2])
         cached_only = str(cached or "").strip().lower() in ("1", "true", "yes")
         got = runtime.cameras.frame(source, cached_only=cached_only, wait_s=1.8)
         if got is None:
@@ -10222,8 +10234,15 @@ def create_app(
         return Response(content=got["jpeg"], media_type="image/jpeg", headers=headers)
 
     @app.get("/v1/camera/stream.mjpg")
-    def get_camera_stream(max_frames: int = 0) -> StreamingResponse:
-        """Serve multipart MJPEG live gripper camera stream backed by thread-safe frame cache."""
+    def get_camera_stream(request: Request, max_frames: int = 0) -> Response:
+        """Serve multipart MJPEG live gripper camera stream backed by thread-safe frame cache.
+        A device bearer needs the camera scope and the camera offered (cameras.device_camera_refusal)."""
+        from .cameras import device_camera_refusal
+
+        refused = device_camera_refusal(request, runtime, "/v1/camera/stream.mjpg")
+        if refused is not None:
+            return JSONResponse(status_code=refused[0], content=refused[1], headers=refused[2])
+
         def _frame_generator():
             sent = 0
             while True:
