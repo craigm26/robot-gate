@@ -1871,46 +1871,253 @@ def _normalize_plan_args(args: dict[str, Any]) -> tuple[dict[str, Any], str | No
     return out, None
 
 
-def _hold_serving_gate(reason: str, *, timeout_s: float = 3.0) -> dict[str, Any]:
-    """POST /v1/hold to the gate on the cell URL (GRAFT_CELL_URL, default 127.0.0.1:8785).
-    Says whether a gate answered and whether it reports the HOLD latched. Never raises."""
-    import os
-    import urllib.error
-    import urllib.request
+#: A host a gate listens on for every address: reached on this computer's loopback.
+_WILDCARD_HOSTS = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1", "[::]": "::1"}
 
-    url = (os.environ.get("GRAFT_CELL_URL") or "http://127.0.0.1:8785").strip().rstrip("/")
-    out: dict[str, Any] = {"url": url, "answered": False, "hold_latched": False, "status": None, "error": None}
-    req = urllib.request.Request(
-        f"{url}/v1/hold",
-        data=json.dumps({"reason": reason}).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def _cell_cert_pin(root: Path) -> str | None:
+    """SHA-256 of the cell's own TLS certificate (the one ``serve --tls`` uses), or None."""
+    import hashlib
+    import ssl
+
+    from .device_auth import TLS_CERT_NAME, TLS_DIR_REL
+    from .state_files import read_state_file
+
     try:
-        with opener.open(req, timeout=timeout_s) as resp:
-            status, raw = int(getattr(resp, "status", 200)), resp.read()
-    except urllib.error.HTTPError as exc:
-        status, raw = int(exc.code), exc.read() if exc.fp is not None else b""
-    except Exception as exc:  # noqa: BLE001 - nothing answered; said so below
-        out["error"] = f"{type(exc).__name__}: {exc}"[:240]
-        out["say"] = f"no gate answered at {url} ({out['error']}); only this MCP server's own runtime is held"
-        return out
+        pem = read_state_file(Path(root) / TLS_DIR_REL / TLS_CERT_NAME, 64 * 1024).decode("ascii")
+        return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+    except Exception:  # noqa: BLE001 - no readable certificate: no pin
+        return None
+
+
+def _gate_url(scheme: str, host: str, port: int) -> str:
+    shown = f"[{host}]" if ":" in host else host
+    return f"{scheme}://{shown}:{port}"
+
+
+def _hold_one_gate(target: dict[str, Any], reason: str, deadline: float, out: dict[str, Any]) -> None:
+    """POST /v1/hold to one gate, then read which cell it serves (GET /v1/ready). Fills ``out``.
+    Never raises. ``target``: host, port, schemes (tried in order: https only when pinned or
+    named), pin (SHA-256 of the certificate the gate must present, or None)."""
+    import hashlib
+    import http.client
+    import ssl
+    import time
+
+    def remaining() -> float:
+        return max(0.05, deadline - time.monotonic())
+
+    host, port, pin = str(target["host"]), int(target["port"]), target.get("pin")
+
+    def connect(scheme: str) -> Any:
+        if scheme == "https":
+            if pin:
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE  # the pin is compared below instead
+            else:
+                ctx = ssl.create_default_context()
+            conn: Any = http.client.HTTPSConnection(host, port, timeout=remaining(), context=ctx)
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=remaining())
+        conn.connect()
+        if scheme == "https" and pin:
+            der = conn.sock.getpeercert(binary_form=True) or b""
+            if hashlib.sha256(der).hexdigest() != pin:
+                conn.close()
+                raise _NotThisCellsCertificate()
+        return conn
+
+    def exchange(scheme: str, method: str, path: str, body: bytes | None) -> tuple[int, Any]:
+        conn = connect(scheme)
+        try:
+            headers = {"Content-Type": "application/json"} if body is not None else {}
+            conn.request(method, path, body=body, headers=headers)
+            conn.sock.settimeout(remaining())
+            resp = conn.getresponse()
+            raw = resp.read(65536)
+            try:
+                doc = json.loads(raw or b"{}")
+            except ValueError:
+                doc = None
+            return int(resp.status), doc
+        finally:
+            conn.close()
+
+    schemes = list(target["schemes"])
+    out["url"] = _gate_url(schemes[0], host, port)
+    body = json.dumps({"reason": reason}).encode("utf-8")
+    for i, scheme in enumerate(schemes):
+        out["url"] = _gate_url(scheme, host, port)
+        try:
+            status, doc = exchange(scheme, "POST", "/v1/hold", body)
+        except _NotThisCellsCertificate:
+            out["error"] = "the certificate the gate presented is not this cell's"
+            out["say"] = f"the gate at {out['url']} presented a certificate that is not this cell's, so no HOLD was sent to it"
+            return
+        except ssl.SSLError as exc:
+            if i + 1 < len(schemes):
+                continue  # it does not speak TLS: the next scheme
+            out["error"] = f"{type(exc).__name__}: {exc}"[:240]
+            out["say"] = f"no gate answered at {out['url']} ({out['error']})"
+            return
+        except Exception as exc:  # noqa: BLE001 - nothing answered; said so
+            if i + 1 < len(schemes) and isinstance(exc, (http.client.RemoteDisconnected, ConnectionResetError)):
+                continue
+            out["error"] = f"{type(exc).__name__}: {exc}"[:240]
+            out["say"] = f"no gate answered at {out['url']} ({out['error']})"
+            return
+        break
     out["answered"] = True
     out["status"] = status
+    reports = bool(200 <= status < 300 and isinstance(doc, dict) and doc.get("hold_latched") is True)
+    out["gate_reports_latched"] = reports
+    if isinstance(doc, dict):
+        out["hold_complete"] = doc.get("hold_complete")
+    if not reports:
+        out["say"] = f"something answered at {out['url']} (HTTP {status}) but did not report a latched HOLD"
+        return
+    # Which cell does this gate serve? Its /v1/ready names it (read only).
     try:
-        body = json.loads(raw or b"{}")
-    except ValueError:
-        body = {}
-    latched = bool(200 <= status < 300 and isinstance(body, dict) and body.get("hold_latched") is True)
-    out["hold_latched"] = latched
-    if isinstance(body, dict):
-        out["hold_complete"] = body.get("hold_complete")
-    out["say"] = (
-        f"the gate at {url} reports the HOLD latched"
-        if latched
-        else f"something answered at {url} (HTTP {status}) but did not report a latched HOLD"
+        r_status, r_doc = exchange(scheme, "GET", "/v1/ready", None)
+    except Exception:  # noqa: BLE001 - the cell could not be read
+        r_status, r_doc = 0, None
+    robot = r_doc.get("robot") if r_status == 200 and isinstance(r_doc, dict) else None
+    out["robot"] = (
+        {k: robot.get(k) for k in ("ruri", "cell_id") if isinstance(robot.get(k), str)}
+        if isinstance(robot, dict)
+        else None
     )
+
+
+class _NotThisCellsCertificate(Exception):
+    """The TLS gate presented a certificate other than the cell's own."""
+
+
+def _hold_serving_gate(
+    reason: str,
+    *,
+    root: Path | None = None,
+    cell: Any = None,
+    timeout_s: float = 3.0,
+) -> dict[str, Any]:
+    """POST /v1/hold to the gate that serves the cell, and say what each gate answered.
+
+    The gate is the one that holds the cell's serve lock, at the host and port it recorded (a
+    wildcard host is reached on loopback; over https pinned to the cell's own certificate when
+    the cell has one and the gate speaks TLS). When ``GRAFT_CELL_URL`` names another address the
+    HOLD goes there as well. When no gate holds the serve lock, or where it listens cannot be
+    read, the HOLD goes to ``GRAFT_CELL_URL`` (default http://127.0.0.1:8785) as before.
+
+    A gate counts as latched for this cell (``hold_latched``) only when it reports the HOLD
+    latched and its ``/v1/ready`` names this cell (``cell``: a dict, or a callable returning
+    one, with ``ruri`` and ``cell_id``). Waits at most ``timeout_s`` in all. Never raises."""
+    import os
+    import threading
+    import time
+    import urllib.parse
+
+    from .gate import serving_gate_info
+
+    deadline = time.monotonic() + max(0.1, float(timeout_s))
+    targets: list[dict[str, Any]] = []
+    notes: list[str] = []
+    info: dict[str, Any] | None = None
+    if root is not None:
+        try:
+            info = serving_gate_info(Path(root))
+        except Exception:  # noqa: BLE001 - treated as a lock that could not be read
+            info = {}
+    pin = _cell_cert_pin(Path(root)) if root is not None else None
+    port = info.get("port") if info else None
+    if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535:
+        raw_host = str(info.get("host") or "").strip() if info else ""
+        host = _WILDCARD_HOSTS.get(raw_host, raw_host or "127.0.0.1")
+        targets.append({"host": host, "port": port, "schemes": ["https", "http"] if pin else ["http"], "pin": pin})
+    elif info is not None:
+        notes.append("a gate holds this cell's serve lock, but where it listens could not be read")
+    env_url = (os.environ.get("GRAFT_CELL_URL") or "").strip().rstrip("/")
+    if env_url or not targets:
+        url = env_url or "http://127.0.0.1:8785"
+        try:
+            parts = urllib.parse.urlsplit(url)
+            scheme = parts.scheme or "http"
+            e_host = parts.hostname or "127.0.0.1"
+            e_port = parts.port or (443 if scheme == "https" else 80)
+        except ValueError:
+            scheme, e_host, e_port = "", "", 0
+        same = lambda h: "127.0.0.1" if h == "localhost" else h  # noqa: E731
+        if scheme not in ("http", "https"):
+            notes.append(f"GRAFT_CELL_URL is not an http or https URL ({url[:80]}), so nothing was sent there")
+        elif not any(same(t["host"]) == same(e_host) and t["port"] == e_port for t in targets):
+            targets.append({"host": e_host, "port": e_port, "schemes": [scheme], "pin": pin if scheme == "https" else None})
+
+    results: list[dict[str, Any]] = []
+    threads: list[threading.Thread] = []
+    for t in targets:
+        res: dict[str, Any] = {
+            "url": _gate_url(t["schemes"][0], t["host"], t["port"]),
+            "answered": False,
+            "hold_latched": False,
+            "gate_reports_latched": False,
+            "this_cell": None,
+            "status": None,
+            "error": None,
+        }
+        results.append(res)
+        th = threading.Thread(
+            target=_hold_one_gate, args=(t, reason, deadline, res), name="robot-gate-mcp-hold", daemon=True
+        )
+        th.start()
+        threads.append(th)
+    # This cell's own name, read while the HOLD is on its way.
+    try:
+        mine = cell() if callable(cell) else cell
+    except Exception:  # noqa: BLE001 - nothing to compare with
+        mine = None
+    for th in threads:
+        th.join(max(0.0, deadline - time.monotonic()))
+    says: list[str] = []
+    for th, res in zip(threads, results):
+        if th.is_alive():
+            res["error"] = res["error"] or f"no reply within {timeout_s:g} s"
+            res["answered"] = False
+            res["say"] = f"no reply from {res['url']} within {timeout_s:g} s; it may or may not have latched"
+        elif res.get("gate_reports_latched"):
+            robot = res.get("robot")
+            if isinstance(mine, dict) and isinstance(robot, dict) and robot.get("cell_id") and robot.get("ruri"):
+                res["this_cell"] = bool(
+                    robot.get("cell_id") == mine.get("cell_id") and robot.get("ruri") == mine.get("ruri")
+                )
+            if res["this_cell"] is True:
+                res["hold_latched"] = True
+                res["say"] = f"the gate at {res['url']} reports the HOLD latched, and it serves this cell"
+            elif res["this_cell"] is False:
+                res["say"] = (
+                    f"a gate at {res['url']} reports the HOLD latched, but it serves another cell "
+                    f"({str(robot.get('cell_id'))[:64]}), not this one"
+                )
+            else:
+                res["say"] = (
+                    f"a gate at {res['url']} reports the HOLD latched, but it could not be matched to this cell"
+                )
+        says.append(str(res.get("say") or f"no gate answered at {res['url']}"))
+    latched = any(r["hold_latched"] for r in results)
+    first = results[0] if results else {"url": None, "answered": False, "status": None, "error": "no gate address"}
+    out: dict[str, Any] = {
+        "url": first["url"],
+        "answered": bool(first["answered"]),
+        "hold_latched": latched,
+        "status": first["status"],
+        "error": first["error"],
+        "gates": results,
+    }
+    if "hold_complete" in first:
+        out["hold_complete"] = first["hold_complete"]
+    text = "; ".join(notes + says)
+    if not latched:
+        text += ". Only this MCP server's own runtime is held for certain"
+    out["say"] = text
     return out
 
 
@@ -2098,7 +2305,11 @@ class RobotGateMCPServer:
             self.runtime.latch_hold_flags(reason)
             # The gate that serves the cell (and owns the servo bus) is a separate process: latch
             # it too, then finish this runtime's own HOLD. Both results are reported.
-            serving = _hold_serving_gate(reason)
+            serving = _hold_serving_gate(
+                reason,
+                root=self.root,
+                cell=lambda: {"ruri": self.runtime.hitl.ruri(), "cell_id": self.runtime.hitl.cell_id()},
+            )
             out = self.runtime.latch_estop(reason, _pusher_sent_before=pusher_sent_before)
             return {**out, "serving_gate": serving}
 

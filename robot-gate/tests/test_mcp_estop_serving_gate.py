@@ -1,8 +1,12 @@
 """The Python MCP ``robot_estop`` also latches the gate that serves the cell.
 
-When a robot-gate answers on the cell URL (``GRAFT_CELL_URL``), the tool sends ``POST /v1/hold``
-there as well as latching its own runtime, and reports both results. When nothing answers it
-says so. The tool's name, description, annotations and the tool count do not change.
+The tool latches its own runtime first, then sends ``POST /v1/hold`` to the gate that holds the
+cell's serve lock (the host and port that gate recorded; a wildcard host is reached on loopback;
+a TLS gate over https pinned to the cell's own certificate). When ``GRAFT_CELL_URL`` is set and
+names another address, the HOLD goes there as well. With no serve lock held it goes to
+``GRAFT_CELL_URL`` (or 127.0.0.1:8785) as before. A gate counts as latched for this cell only
+when its ``/v1/ready`` names this cell. When nothing answers it says so. The tool's name,
+description, annotations and the tool count do not change.
 
 A stand-in gate on 127.0.0.1:<random> records what it receives; nothing reaches a real gate.
 robot-gate is a software check (0 PL/SIL); a HOLD is not an ISO 13850 E-stop.
@@ -11,6 +15,7 @@ robot-gate is a software check (0 PL/SIL); a HOLD is not an ISO 13850 E-stop.
 from __future__ import annotations
 
 import json
+import ssl
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -20,22 +25,47 @@ import pytest
 
 pytest.importorskip("rcan.hitl")
 
+import port_guard  # noqa: E402
 from hold_support import build_cell, dead_url  # noqa: E402
+from robot_gate.gate import acquire_serve_lock  # noqa: E402
 from robot_gate.mcp_server import TOOL_ANNOTATIONS, TOOL_DEFINITIONS, RobotGateMCPServer  # noqa: E402
 
 
 class StandInGate:
-    """Answers POST /v1/hold like a robot-gate does, and records every request."""
+    """Answers POST /v1/hold like a robot-gate does, and GET /v1/ready with the cell it names
+    (``robot``), and records every request. ``tls`` serves https with that certificate pair."""
 
-    def __init__(self, *, reply: dict[str, Any] | None = None, status: int = 200) -> None:
+    def __init__(
+        self,
+        *,
+        reply: dict[str, Any] | None = None,
+        status: int = 200,
+        robot: dict[str, Any] | None = None,
+        tls: tuple[Path, Path] | None = None,
+    ) -> None:
         self.requests: list[tuple[str, str, dict[str, Any]]] = []
         self.reply = reply if reply is not None else {"hold_latched": True, "estop_latched": True, "hold_complete": True}
         self.status = status
+        self.robot = robot
         outer = self
 
         class H(BaseHTTPRequestHandler):
             def log_message(self, *a: Any) -> None:
                 pass
+
+            def do_GET(self) -> None:
+                outer.requests.append(("GET", self.path, {}))
+                if self.path != "/v1/ready" or outer.robot is None:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                data = json.dumps({"schema": "robot-gate.ready/0.1", "robot": outer.robot}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
 
             def do_POST(self) -> None:
                 n = int(self.headers.get("Content-Length") or 0)
@@ -53,7 +83,14 @@ class StandInGate:
                 self.wfile.write(data)
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
-        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.port = int(self.httpd.server_address[1])
+        scheme = "http"
+        if tls is not None:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(str(tls[0]), str(tls[1]))
+            self.httpd.socket = ctx.wrap_socket(self.httpd.socket, server_side=True)
+            scheme = "https"
+        self.url = f"{scheme}://127.0.0.1:{self.port}"
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
     def close(self) -> None:
@@ -66,13 +103,186 @@ def _server(tmp_path: Path, monkeypatch: Any) -> RobotGateMCPServer:
     return RobotGateMCPServer(cell.root, cell.cfg)
 
 
-def test_robot_estop_latches_the_serving_gate_and_reports_both(tmp_path: Path, monkeypatch: Any) -> None:
-    gate = StandInGate()
+def _this_cell(srv: RobotGateMCPServer) -> dict[str, Any]:
+    return {"ruri": srv.runtime.hitl.ruri(), "cell_id": srv.runtime.hitl.cell_id()}
+
+
+@pytest.fixture()
+def refused_ports(monkeypatch: Any) -> list[int]:
+    """Every connection the tests' port guard refused (8785 and 8795), recorded and still refused."""
+    seen: list[int] = []
+    real = port_guard._check
+
+    def check(address: Any, what: str) -> None:
+        if isinstance(address, tuple) and len(address) >= 2 and address[1] in port_guard.REAL_PORTS:
+            seen.append(int(address[1]))
+        real(address, what)
+
+    monkeypatch.setattr(port_guard, "_check", check)
+    return seen
+
+
+def _serve_lock(root: Path, host: str, port: int) -> Any:
+    """Hold the cell's serve lock as `robot-gate serve` does, recording ``host`` and ``port``."""
+    lock = acquire_serve_lock(root)
+    lock.write_info(host=host, port=port)
+    return lock
+
+
+def test_the_stop_goes_to_the_port_in_the_serve_lock_never_to_8785(
+    tmp_path: Path, monkeypatch: Any, refused_ports: list[int]
+) -> None:
+    srv = _server(tmp_path, monkeypatch)
+    monkeypatch.delenv("GRAFT_CELL_URL", raising=False)
+    gate = StandInGate(robot=_this_cell(srv))
+    lock = _serve_lock(srv.root, "127.0.0.1", gate.port)
     try:
-        srv = _server(tmp_path, monkeypatch)
+        out = srv._call_tool("robot_estop", {"reason": "agent saw a fault"})
+    finally:
+        lock.release()
+        gate.close()
+    assert refused_ports == [], "the stop was sent toward port 8785"
+    assert ("POST", "/v1/hold", {"reason": "agent saw a fault"}) in gate.requests
+    sg = out["serving_gate"]
+    assert sg["url"] == gate.url and sg["answered"] is True and sg["hold_latched"] is True
+    assert "8785" not in json.dumps(sg)
+    # The MCP runtime's own latch and the HOLD file stay as they were.
+    assert srv.runtime.estop_latched is True and out["estop_latched"] is True
+    assert (srv.root / ".robot-gate" / "hold.json").is_file()
+
+
+def test_a_wildcard_host_in_the_serve_lock_is_reached_on_loopback(
+    tmp_path: Path, monkeypatch: Any, refused_ports: list[int]
+) -> None:
+    srv = _server(tmp_path, monkeypatch)
+    gate = StandInGate(robot=_this_cell(srv))
+    lock = _serve_lock(srv.root, "0.0.0.0", gate.port)
+    try:
+        out = srv._call_tool("robot_estop", {"reason": "x"})
+    finally:
+        lock.release()
+        gate.close()
+    assert refused_ports == []
+    assert ("POST", "/v1/hold", {"reason": "x"}) in gate.requests
+    assert out["serving_gate"]["url"] == f"http://127.0.0.1:{gate.port}"
+    assert out["serving_gate"]["hold_latched"] is True
+
+
+def test_a_cell_url_that_differs_gets_the_hold_too_and_the_reply_says_which_answered(
+    tmp_path: Path, monkeypatch: Any, refused_ports: list[int]
+) -> None:
+    srv = _server(tmp_path, monkeypatch)
+    serving = StandInGate(robot=_this_cell(srv))
+    other = StandInGate(robot={"ruri": "rcan://local.rcan/graft/robot-gate/0000", "cell_id": "another_cell"})
+    lock = _serve_lock(srv.root, "127.0.0.1", serving.port)
+    monkeypatch.setenv("GRAFT_CELL_URL", other.url)
+    try:
+        out = srv._call_tool("robot_estop", {"reason": "x"})
+    finally:
+        lock.release()
+        serving.close()
+        other.close()
+    assert refused_ports == []
+    assert ("POST", "/v1/hold", {"reason": "x"}) in serving.requests
+    assert ("POST", "/v1/hold", {"reason": "x"}) in other.requests
+    sg = out["serving_gate"]
+    assert sg["url"] == serving.url and sg["hold_latched"] is True
+    by_url = {g["url"]: g for g in sg["gates"]}
+    assert by_url[serving.url]["hold_latched"] is True and by_url[serving.url]["this_cell"] is True
+    # The gate at GRAFT_CELL_URL latched, but it serves another cell: never reported as this cell's.
+    assert by_url[other.url]["answered"] is True and by_url[other.url]["this_cell"] is False
+    assert by_url[other.url]["hold_latched"] is False
+    assert serving.url in sg["say"] and other.url in sg["say"]
+
+
+def test_a_gate_that_cannot_be_matched_to_this_cell_is_not_reported_latched(
+    tmp_path: Path, monkeypatch: Any, refused_ports: list[int]
+) -> None:
+    srv = _server(tmp_path, monkeypatch)
+    gate = StandInGate(robot=None)  # answers the HOLD, but not /v1/ready
+    lock = _serve_lock(srv.root, "127.0.0.1", gate.port)
+    try:
+        out = srv._call_tool("robot_estop", {"reason": "x"})
+    finally:
+        lock.release()
+        gate.close()
+    sg = out["serving_gate"]
+    assert sg["answered"] is True and sg["hold_latched"] is False
+    assert "could not be matched to this cell" in sg["say"]
+    assert srv.runtime.estop_latched is True
+
+
+def test_a_tls_gate_is_reached_over_https_pinned_to_the_cells_certificate(
+    tmp_path: Path, monkeypatch: Any, refused_ports: list[int]
+) -> None:
+    from robot_gate.device_auth import TLS_DIR_REL, ensure_self_signed_cert
+
+    srv = _server(tmp_path, monkeypatch)
+    cert, key, _sha, _created = ensure_self_signed_cert(srv.root / TLS_DIR_REL)
+    gate = StandInGate(robot=_this_cell(srv), tls=(cert, key))
+    lock = _serve_lock(srv.root, "127.0.0.1", gate.port)
+    try:
+        out = srv._call_tool("robot_estop", {"reason": "tls"})
+    finally:
+        lock.release()
+        gate.close()
+    assert refused_ports == []
+    assert ("POST", "/v1/hold", {"reason": "tls"}) in gate.requests
+    sg = out["serving_gate"]
+    assert sg["url"] == f"https://127.0.0.1:{gate.port}" and sg["hold_latched"] is True
+
+
+def test_a_tls_gate_with_another_certificate_gets_no_request(
+    tmp_path: Path, monkeypatch: Any, refused_ports: list[int]
+) -> None:
+    from robot_gate.device_auth import TLS_DIR_REL, ensure_self_signed_cert
+
+    srv = _server(tmp_path, monkeypatch)
+    ensure_self_signed_cert(srv.root / TLS_DIR_REL)  # the cell's own certificate
+    cert, key, _sha, _created = ensure_self_signed_cert(tmp_path / "elsewhere-tls")
+    gate = StandInGate(robot=_this_cell(srv), tls=(cert, key))
+    lock = _serve_lock(srv.root, "127.0.0.1", gate.port)
+    try:
+        out = srv._call_tool("robot_estop", {"reason": "tls"})
+    finally:
+        lock.release()
+        gate.close()
+    assert gate.requests == []
+    sg = out["serving_gate"]
+    assert sg["hold_latched"] is False and "certificate" in sg["say"]
+    assert srv.runtime.estop_latched is True
+
+
+def test_a_gate_that_never_answers_costs_at_most_the_time_cap(tmp_path: Path, monkeypatch: Any) -> None:
+    import socket
+    import time
+
+    from robot_gate.mcp_server import _hold_serving_gate
+
+    srv = _server(tmp_path, monkeypatch)
+    quiet = socket.socket()
+    quiet.bind(("127.0.0.1", 0))
+    quiet.listen(4)  # accepts, never answers
+    lock = _serve_lock(srv.root, "127.0.0.1", quiet.getsockname()[1])
+    try:
+        t0 = time.monotonic()
+        res = _hold_serving_gate("x", root=srv.root, timeout_s=0.5)
+        took = time.monotonic() - t0
+    finally:
+        lock.release()
+        quiet.close()
+    assert took < 1.5
+    assert res["hold_latched"] is False and res["answered"] is False
+
+
+def test_robot_estop_latches_the_serving_gate_and_reports_both(tmp_path: Path, monkeypatch: Any) -> None:
+    srv = _server(tmp_path, monkeypatch)
+    gate = StandInGate(robot=_this_cell(srv))
+    try:
         monkeypatch.setenv("GRAFT_CELL_URL", gate.url)
         out = srv._call_tool("robot_estop", {"reason": "agent saw a fault"})
-        assert gate.requests == [("POST", "/v1/hold", {"reason": "agent saw a fault"})]
+        assert gate.requests[0] == ("POST", "/v1/hold", {"reason": "agent saw a fault"})
+        assert [r for r in gate.requests if r[0] == "POST"] == [("POST", "/v1/hold", {"reason": "agent saw a fault"})]
         assert out["estop_latched"] is True and srv.runtime.estop_latched is True
         sg = out["serving_gate"]
         assert sg["url"] == gate.url
