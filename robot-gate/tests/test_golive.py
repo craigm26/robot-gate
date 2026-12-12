@@ -228,6 +228,34 @@ def test_link_that_does_not_start_stops_go_live(rig, sent, monkeypatch: pytest.M
     assert posts(sent) == []
 
 
+def test_rs3_01_a_link_that_is_not_itself_stops_go_live(rig, sent, tmp_path: Path,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    """The link stopped and left listen.json; another listener with its own certificate took its
+    port. go-live calls it what it is, does not turn anything on and sends nothing."""
+    from phone_link_support import TlsImpostor
+
+    info_text = (rig.phone_dir / pl.LISTEN_NAME).read_text()
+    info = json.loads(info_text)
+    rig.link.stop()
+    (rig.phone_dir / pl.LISTEN_NAME).write_text(info_text)
+    imp = TlsImpostor(tmp_path, info["bind"], int(info["port"]), rig.gate_port)
+    monkeypatch.setattr(pc, "cmd_on", lambda *a, **kw: pytest.fail("phone on was run"))
+    try:
+        rc, term = go(rig)
+        out = term.text()
+        assert rc == 1, out
+        why = f"what answers at https://127.0.0.1:{info['port']} presents another certificate than the phone link's own"
+        assert f"[!!] {pc.NOT_ITSELF_SENTENCE}: {why}." in out
+        assert f"[!!] {pc.NOT_ITSELF_SENTENCE}: {why}. Nothing more was done." in out
+        assert "The phone link is on" not in out
+        assert posts(sent) == []
+        rc, term = go(rig, check=True)
+        assert rc == 1 and term.text().rstrip().endswith(
+            "Next: robot-gate phone status (the phone link is not answering as itself)")
+    finally:
+        imp.close()
+
+
 def test_provisional_phone_is_not_an_approver_yet(rig, sent) -> None:
     pair_phone(rig.cell, Phone("approver-new"), confirm=False)
     # The cell already pins two throwaway approvers: pair and enroll are done for a caller
@@ -807,7 +835,8 @@ def fake_cell(tmp_path: Path) -> Path:
 
 @pytest.fixture()
 def link_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(pc, "running_link", lambda pdir, **kw: {"address": "robot.local", "port": 8795})
+    monkeypatch.setattr(pc, "check_link", lambda pdir, **kw: pc.LinkCheck("on", link={"address": "robot.local",
+                                                                                     "port": 8795}))
 
 
 def test_gate_text_is_printed_harmlessly(fake_cell: Path, link_on: None, tmp_path: Path) -> None:

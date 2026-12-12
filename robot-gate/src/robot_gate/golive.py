@@ -346,7 +346,7 @@ def serial_fix_lines(sc: SerialCheck, cell: Path, gate_unit: str | None) -> list
 
 
 def checklist(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list[Any],
-              serial: SerialCheck) -> list[Row]:
+              serial: SerialCheck, link_problem: str | None = None) -> list[Row]:
     """The rows: a symbol and words each, the step words of 4.2 where they apply."""
     rows: list[Row] = []
     gate = ready.get("gate") if isinstance(ready.get("gate"), dict) else {}
@@ -362,6 +362,8 @@ def checklist(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
     if link:
         rows.append(Row("phone_link", OK, f"The phone link is on: https://{safe_text(link.get('address'), 120)}:"
                                           f"{safe_text(link.get('port'), 8)}"))
+    elif link_problem:
+        rows.append(Row("phone_link", BAD, f"{pc.NOT_ITSELF_SENTENCE}: {safe_text(link_problem, 240)}"))
     else:
         rows.append(Row("phone_link", NOTE, "The phone link is off. Phones cannot reach this robot, including "
                                             "their HOLD button"))
@@ -450,11 +452,13 @@ def checklist(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
 
 
 def next_line(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list[Any],
-              serial: SerialCheck) -> str | None:
+              serial: SerialCheck, link_problem: str | None = None) -> str | None:
     """The one "Next:" step for the read-only checklist, or None when ready."""
     nxt = ready.get("next")
     if loose:
         return f"close the folders above ({loose[0].chmod_line()}), then robot-gate go-live"
+    if link_problem:
+        return "robot-gate phone status (the phone link is not answering as itself)"
     if nxt == "hold_latched":
         return "clear the HOLD on the robot's own screen (robot-gate console, with the clear token)"
     if nxt == "watchdog":
@@ -882,6 +886,7 @@ class _GoLive:
         self.cell = Path(".")
         self.pdir = Path(".")
         self.link: dict[str, Any] | None = None
+        self.link_problem: str | None = None
         self.loose: list[Any] = []
         self.json_out: Any = term
 
@@ -946,7 +951,9 @@ class _GoLive:
             self.loose = pc.loose_secrets(self.cell, state_dir=self.pdir)
         except OSError:
             self.loose = []
-        self.link = pc.running_link(self.pdir)
+        chk = pc.check_link(self.pdir)
+        self.link = chk.link
+        self.link_problem = chk.problem if chk.state == "not_itself" else None
         return r.doc
 
     def header(self) -> list[str]:
@@ -954,7 +961,8 @@ class _GoLive:
         return [f"{OK} The gate answers at {self.gate.url} (robot-gate {__version__}), cell {self.cell}."]
 
     def print_checklist(self, ready: dict[str, Any]) -> list[Row]:
-        rows = checklist(ready, link=self.link, loose=self.loose, serial=self.serial(ready))
+        rows = checklist(ready, link=self.link, loose=self.loose, serial=self.serial(ready),
+                         link_problem=self.link_problem)
         for ln in self.header():
             self.term.line(ln)
         for row in rows:
@@ -966,16 +974,16 @@ class _GoLive:
     def read_only(self, ready: dict[str, Any], *, as_json: bool, why: str | None) -> int:
         serial = self.serial(ready)
         is_ready = ready.get("next") == "ready" and not self.loose
-        nxt = next_line(ready, link=self.link, loose=self.loose, serial=serial)
+        nxt = next_line(ready, link=self.link, loose=self.loose, serial=serial, link_problem=self.link_problem)
         if as_json:
-            rows = checklist(ready, link=self.link, loose=self.loose, serial=serial)
+            rows = checklist(ready, link=self.link, loose=self.loose, serial=serial, link_problem=self.link_problem)
             payload = {
                 "ok": is_ready, "ready": is_ready, "read_only": True,
                 "gate": self.gate.url if self.gate else None, "cell": str(self.cell),
                 "next": safe_text(ready.get("next"), 40), "next_step": nxt,
                 "rows": [r.as_json() for r in rows],
                 "phone_link": ({"on": True, "address": self.link.get("address"), "port": self.link.get("port")}
-                               if self.link else {"on": False}),
+                               if self.link else {"on": False, "problem": self.link_problem}),
                 "folders_to_close": [item.chmod_line() for item in self.loose],
                 "serial_port": {"path": serial.port, "source": serial.source, "candidates": serial.candidates,
                                 "problem": serial.problem},
@@ -1011,7 +1019,10 @@ class _GoLive:
             raise self.fail("The watchdog the gate is set to use does not answer, so the motors cannot be turned on.",
                             1, ["Next: start that watchdog, then robot-gate go-live"])
 
-        # The phone link.
+        # The phone link: only this cell's own, answering as itself.
+        if self.link_problem is not None:
+            raise self.fail(f"{pc.NOT_ITSELF_SENTENCE}: {safe_text(self.link_problem, 240)}. Nothing more was done.",
+                            1, ["   Check it with robot-gate phone status."])
         if self.link is None:
             self.turn_link_on()
 
@@ -1083,7 +1094,11 @@ class _GoLive:
                 t.line(f"   {ln}")
         if rc != 0:
             raise self.fail("The phone link did not start, so phones cannot reach this robot.", 2 if rc == 2 else 1)
-        self.link = pc.running_link(self.pdir)
+        chk = pc.check_link(self.pdir)
+        self.link = chk.link
+        if chk.state == "not_itself":
+            raise self.fail(f"{pc.NOT_ITSELF_SENTENCE}: {safe_text(chk.problem, 240)}. Nothing more was done.", 1,
+                            ["   Check it with robot-gate phone status."])
         if self.link is None:
             raise self.fail("The phone link does not answer on its address.", 1,
                             [f"   See: journalctl --user -u {pc.UNIT_NAME} -n 50"])

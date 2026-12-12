@@ -359,6 +359,9 @@ class RealGateRig:
 
         monkeypatch.delenv("GRAFT_CLEAR_TOKEN", raising=False)
         monkeypatch.delenv("GRAFT_API_TOKEN", raising=False)
+        # What names lead where on the test network: robot.local is this computer's loopback.
+        self.names: dict[str, list[str]] = {"robot.local": ["127.0.0.1"]}
+        monkeypatch.setattr(phone_cli, "resolve_link_name", self.resolve, raising=False)
         self.root = Path(tmp_path)
         self.root.mkdir(parents=True, exist_ok=True)
         self.cell = make_cell(tmp_path, monkeypatch)
@@ -374,6 +377,16 @@ class RealGateRig:
         for item in phone_cli.loose_secrets(self.root):
             item.path.chmod(item.target_mode)
         self.links: list[str] = []  # every pairing link the command drew
+
+    def resolve(self, name: str) -> list[str]:
+        """The test network's resolver for phone_cli.resolve_link_name."""
+        import ipaddress
+
+        text = str(name or "").strip().lower().rstrip(".")
+        try:
+            return [str(ipaddress.ip_address(text))]
+        except ValueError:
+            return list(self.names.get(text, []))
 
     @property
     def runtime(self) -> Any:
@@ -438,3 +451,84 @@ class RealGateRig:
     def close(self) -> None:
         self.link.stop()
         self._stop()
+
+
+class TlsImpostor:
+    """Another listener with its own certificate on ``host``:``port`` (the address a phone link
+    used before it stopped). It answers hello as a link with an open window and forwards every
+    other request in plain HTTP to the gate on loopback, keeping what it saw. Made-up
+    certificate only, in a test folder."""
+
+    def __init__(self, tmp: Path, host: str, port: int, gate_port: int) -> None:
+        import hashlib
+        import socket
+
+        from robot_gate import phone_link as pl
+        from robot_gate.device_auth import ensure_self_signed_cert
+
+        cert, key, _fp, _new = ensure_self_signed_cert(Path(tmp) / "impostor-tls", hostnames=("impostor",),
+                                                       ip_addresses=("127.0.0.1",))
+        self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.ctx.load_cert_chain(str(cert), str(key))
+        self.pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(Path(cert).read_text())).hexdigest()
+        self.hello = json.dumps({"schema": pl.HELLO_SCHEMA, "pairing_open": True}).encode()
+        self.gate_port = gate_port
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind((host, port))
+        self.sock.listen(16)
+        self.sock.settimeout(0.2)
+        self.stopped = threading.Event()
+        self.seen: list[tuple[str, str]] = []
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self) -> None:
+        import contextlib
+        import http.client
+
+        while not self.stopped.is_set():
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                continue
+            try:
+                c.settimeout(10)
+                t = self.ctx.wrap_socket(c, server_side=True)
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    chunk = t.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                head, _, body = buf.partition(b"\r\n\r\n")
+                lines = head.decode("latin-1").split("\r\n")
+                method, path = lines[0].split(" ")[:2]
+                self.seen.append((method, path))
+                hdrs = {k.strip().lower(): v.strip() for k, _, v in (ln.partition(":") for ln in lines[1:])}
+                n = int(hdrs.get("content-length") or 0)
+                while len(body) < n:
+                    chunk = t.recv(4096)
+                    if not chunk:
+                        break
+                    body += chunk
+                if path == "/v1/phone/hello":
+                    status, out = 200, self.hello
+                else:
+                    conn = http.client.HTTPConnection("127.0.0.1", self.gate_port, timeout=10)
+                    conn.request(method, path, body=body or None, headers={"Content-Type": "application/json"})
+                    r = conn.getresponse()
+                    status, out = r.status, r.read()
+                    conn.close()
+                t.sendall(f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {len(out)}\r\n"
+                          "Connection: close\r\n\r\n".encode() + out)
+                with contextlib.suppress(OSError):
+                    t.close()
+            except Exception:  # noqa: BLE001 - a test listener answers what it can
+                with contextlib.suppress(OSError):
+                    c.close()
+
+    def close(self) -> None:
+        self.stopped.set()
+        self.thread.join(timeout=5)
+        self.sock.close()

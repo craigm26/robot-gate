@@ -7,6 +7,7 @@ config folders are temporary; the gate is a mock on a random loopback port.
 from __future__ import annotations
 
 import io
+import ipaddress
 import json
 import os
 import re
@@ -115,8 +116,19 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(phone_cli, "port_holders", lambda port, addresses=None: [])
     monkeypatch.setattr(pl, "detect_lan_address", lambda: "192.168.1.20")
     monkeypatch.setattr(pl, "mdns_name", lambda: "cell.local")
+    # The test network: cell.local leads to the loopback address the test links listen on.
+    names = {"cell.local": ["127.0.0.1"]}
+
+    def resolve(name: str) -> list[str]:
+        text = str(name or "").strip().lower().rstrip(".")
+        try:
+            return [str(ipaddress.ip_address(text))]
+        except ValueError:
+            return list(names.get(text, []))
+
+    monkeypatch.setattr(phone_cli, "resolve_link_name", resolve, raising=False)
     try:
-        yield SimpleNamespace(home=home, cell=cell, gate=gate, fake=fake, tmp=tmp_path)
+        yield SimpleNamespace(home=home, cell=cell, gate=gate, fake=fake, tmp=tmp_path, names=names)
     finally:
         fake.stop_link()
         gate.close()
@@ -813,25 +825,33 @@ def test_version_problem() -> None:
 
 
 def test_running_link_pin_comes_from_the_live_certificate(env) -> None:
+    """RS3-01: the link is "on" only when the certificate it presents, listen.json's pin and the
+    certificate file in its folder are the same certificate."""
     link = _running_link(env)
     try:
         pdir = pl.phone_dir(env.cell)
         got = phone_cli.running_link(pdir)
         assert got is not None
-        assert got["tls_sha256"] == link.pin and got["pairing_open"] is False
-        # listen.json says another pin: the QR still carries what the link presents.
-        info = json.loads((pdir / pl.LISTEN_NAME).read_text())
+        assert got["tls_sha256"] == link.pin == got["listen_tls_sha256"] and got["pairing_open"] is False
+        assert phone_cli.check_link(pdir).state == "on"
+        # listen.json says another pin: not the link's own certificate, so no QR address at all.
+        good = (pdir / pl.LISTEN_NAME).read_text()
+        info = json.loads(good)
         info["tls_sha256"] = "0" * 64
         (pdir / pl.LISTEN_NAME).write_text(json.dumps(info))
+        assert phone_cli.running_link(pdir) is None
+        chk = phone_cli.check_link(pdir)
+        assert chk.state == "not_itself" and "another certificate" in chk.problem
+        (pdir / pl.LISTEN_NAME).write_text(good)
         got = phone_cli.running_link(pdir)
-        assert got["tls_sha256"] == link.pin and got["listen_tls_sha256"] == "0" * 64
         assert phone_cli.qr_address(got) == "cell.local"
         assert phone_cli.qr_address(got, ip="192.168.1.20") == "192.168.1.20"
         assert phone_cli.qr_address(got, host="Bob-Arm.local") == "bob-arm.local"
-        # A name outside the link's alphabet falls back to the IPv4 address.
+        # A name outside the link's alphabet falls back to the IPv4 address it listens on.
         assert phone_cli.qr_address({"address": "bob_arm.local", "bind": "192.168.1.20"}) == "192.168.1.20"
-        assert phone_cli.qr_address({"address": "x" * 70 + ".local", "bind": "0.0.0.0"},
-                                    lan_ip="10.0.0.7") == "10.0.0.7"
+        # Never to another address, and never to a loopback or unspecified one.
+        with pytest.raises(pl.LinkSetupError):
+            phone_cli.qr_address({"address": "x" * 70 + ".local", "bind": "127.0.0.1"})
     finally:
         link.stop()
     assert phone_cli.running_link(pl.phone_dir(env.cell)) is None
@@ -1109,7 +1129,6 @@ def test_pair_gives_the_ipv4_address_when_a_name_makes_the_link_too_long(monkeyp
     out = io.StringIO()
     run = phone_cli._PairRun(SimpleNamespace(host=None, ip=None), phone_cli.PairTerminal(io.StringIO(), out, {}))
     assert run.qr_host({"address": long_name, "bind": "10.0.0.7", "port": 8795}) == "10.0.0.7"
-    assert run.qr_host({"address": long_name, "bind": "127.0.0.1", "port": 8795}) == "192.168.1.20"
     assert "makes the pairing link too long" in out.getvalue()
     run = phone_cli._PairRun(SimpleNamespace(host=long_name.upper(), ip=None),
                              phone_cli.PairTerminal(io.StringIO(), io.StringIO(), {}))
@@ -1117,8 +1136,8 @@ def test_pair_gives_the_ipv4_address_when_a_name_makes_the_link_too_long(monkeyp
     # A name that fits is kept.
     run = phone_cli._PairRun(SimpleNamespace(host=None, ip=None), phone_cli.PairTerminal(io.StringIO(), io.StringIO(), {}))
     assert run.qr_host({"address": "cell.local", "bind": "10.0.0.7", "port": 8795}) == "cell.local"
-    # No IPv4 address to fall back to: refused, with --ip as the way out.
-    monkeypatch.setattr(pl, "detect_lan_address", lambda: None)
+    # The link listens on no IPv4 address of the network (RS4-08: never the LAN address of a
+    # link that listens elsewhere): refused, with --ip as the way out.
     out = io.StringIO()
     run = phone_cli._PairRun(SimpleNamespace(host=None, ip=None), phone_cli.PairTerminal(io.StringIO(), out, {}))
     with pytest.raises(phone_cli.PairFailed):
@@ -1136,3 +1155,62 @@ def test_pair_refuses_a_bad_host_or_ip_before_anything(monkeypatch: pytest.Monke
             run.main()
         assert cm.value.code == 2
         assert ("--host" if kw["host"] else "--ip") in out.getvalue()
+
+
+# --- RS4-08: the address phones are given is one the link listens on ---------------------------------
+
+
+def test_rs4_08_on_refuses_a_loopback_bind_with_another_address_for_phones(env) -> None:
+    rc, out = run(phone_cli.cmd_on, args(env, bind="127.0.0.1"))
+    assert rc == 2, out
+    assert ("the phone link would listen on 127.0.0.1, which only this computer reaches, while phones would be given "
+            "another address") in out
+    rc, out = run(phone_cli.cmd_on, args(env, bind="192.168.1.20", ip="192.168.1.21"))
+    assert rc == 2 and "--ip 192.168.1.21 is not the address the phone link listens on (192.168.1.20)" in out
+    rc, out = run(phone_cli.cmd_on, args(env, bind="192.168.1.20", host="cell.local"))
+    assert rc == 2 and "--host cell.local does not lead to 192.168.1.20" in out
+    assert not any(c[2] in ("enable", "restart", "start") for c in env.fake.calls if c[0] == "systemctl")
+    assert not (env.home / ".config" / "systemd" / "user" / phone_cli.UNIT_NAME).exists()
+
+
+def test_rs4_08_advertised_bind_problem() -> None:
+    p = phone_cli.advertised_bind_problem
+    assert p("127.0.0.1", host=None, ip="127.0.0.1") is None  # tests on this computer only
+    assert p("127.0.0.1", host="localhost", ip=None) is None
+    assert p("127.0.0.1", host=None, ip=None) is not None
+    assert p("192.168.1.20", host=None, ip=None) is None
+    assert p("192.168.1.20", host=None, ip="192.168.1.20") is None
+    assert p("192.168.1.20", host=None, ip="10.0.0.7") is not None
+
+
+def test_rs4_08_the_link_never_gives_phones_an_address_it_does_not_listen_on(env) -> None:
+    with pytest.raises(pl.LinkSetupError, match="listens on 127.0.0.1 but would give phones 192.168.1.20"):
+        pl.PhoneLink(pl.Config(cell_dir=env.cell, bind="127.0.0.1", port=0, upstream_port=env.gate.port,
+                               detect_lan=False, detect_mdns=False, ip="192.168.1.20",
+                               log_stream=io.StringIO())).start()
+    assert pl.read_listen_info(pl.phone_dir(env.cell)) is None
+    # The LAN address it found by itself is not where it listens: phones get the address it listens on.
+    link = pl.PhoneLink(pl.Config(cell_dir=env.cell, bind="127.0.0.1", port=0, upstream_port=env.gate.port,
+                                  detect_lan=False, lan_ip="192.168.1.20", detect_mdns=False,
+                                  log_stream=io.StringIO()))
+    link.start()
+    try:
+        assert pl.read_listen_info(pl.phone_dir(env.cell))["address"] == "127.0.0.1"
+    finally:
+        link.stop()
+
+
+def test_rs4_08_status_says_on_only_after_a_hello_at_the_address_phones_use(env) -> None:
+    env.fake.active = "active"
+    link = _running_link(env)
+    try:
+        assert run(phone_cli.cmd_status, args(env))[1].startswith("Phone link: on")
+        env.names["cell.local"] = ["192.168.1.99"]
+        rc, out = run(phone_cli.cmd_status, args(env))
+        assert rc == 1 and not out.startswith("Phone link: on"), out
+        assert ("the phone link is not answering as itself: phones are given cell.local, which points to "
+                "192.168.1.99, but the link listens on 127.0.0.1") in out
+        doc = json.loads(run(phone_cli.cmd_status, args(env, json=True))[1])
+        assert doc["link"]["on"] is False and doc["link"]["address"] is None
+    finally:
+        link.stop()

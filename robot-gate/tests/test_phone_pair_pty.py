@@ -34,8 +34,13 @@ from robot_gate import phone_link as pl
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux pseudo-terminals")
 
 LINK = re.compile(r"hearaura://robot/pair/2/[A-Z0-9.:-]+/[A-Z2-7]{26}/[A-Z2-7]{26}/[A-Z2-7]{26}")
-_CHILD = ("import fcntl, os, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
-          "os.execv(sys.executable, [sys.executable, '-m', 'robot_gate.cli'] + sys.argv[1:])")
+# The child makes the pty its controlling terminal, then runs the command. robot.local is the
+# test link's name and leads to its loopback address here (never asked of the real network).
+_CHILD = ("import fcntl, os, runpy, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
+          "import robot_gate.phone_cli as pc; "
+          "pc.resolve_link_name = lambda n: ['127.0.0.1'] if str(n).lower().rstrip('.') in "
+          "('robot.local', '127.0.0.1') else []; "
+          "sys.argv = ['robot-gate'] + sys.argv[1:]; runpy.run_module('robot_gate.cli', run_name='__main__')")
 
 
 @pytest.fixture(autouse=True)

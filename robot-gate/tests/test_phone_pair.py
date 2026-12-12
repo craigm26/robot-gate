@@ -896,3 +896,127 @@ def test_remove_is_person_only(rig: RealGateRig) -> None:
                               stdin=_TtyIO(), stdout=_TtyIO(), env={"GEMINI_CLI": "1"},
                               read_token=lambda: pytest.fail("token asked"))
     assert rc == 2 and "AI agent" in out.getvalue()
+
+
+# --- RS3-01 and RS4-08: the QR names only this cell's own running link ------------------------------
+
+
+def _no_qr(rig: RealGateRig, term: FakeTerm, before: int) -> str:
+    """Nothing was drawn, nothing was begun at the gate, nothing was enrolled."""
+    text = plain(term.text())
+    assert rig.links == [], text
+    assert pair_qr.UPPER_HALF not in term.text()
+    assert rig.approver_count() == before
+    assert rig.devices() == []
+    assert rig.runtime.pairing.pending_enrollments() == []
+    assert pl.read_pairing_window(rig.phone_dir) is None
+    return text
+
+
+def test_rs3_01_a_crashed_link_with_another_listener_on_its_port_draws_no_qr(rig: RealGateRig, tmp_path: Path) -> None:
+    """The verifier's case: the link stopped without removing listen.json (a crash), and another
+    listener with its own certificate took the address and port. Before 0.9.0's fix the QR carried
+    that listener's certificate and a phone paired through it."""
+    from phone_link_support import TlsImpostor
+
+    info_text = (rig.phone_dir / pl.LISTEN_NAME).read_text()
+    info = json.loads(info_text)
+    rig.link.stop()
+    (rig.phone_dir / pl.LISTEN_NAME).write_text(info_text)  # what a crash leaves behind
+    imp = TlsImpostor(tmp_path, info["bind"], int(info["port"]), rig.gate_port)
+    try:
+        before = rig.approver_count()
+        phone = Phone("approver-new-phone")
+        person = Person(rig, phone)
+        rc, term = run(rig, person)
+        text = _no_qr(rig, term, before)
+        assert rc == 1, text
+        assert f"[!!] {phone_cli.NOT_ITSELF_SENTENCE}: what answers at https://127.0.0.1:{info['port']} presents " \
+               "another certificate than the phone link's own. No pairing QR was shown. Nothing was started." in text
+        assert ("POST", "/v1/pair/complete") not in imp.seen
+        assert all(path == "/v1/phone/hello" for _m, path in imp.seen)
+    finally:
+        imp.close()
+
+
+def test_rs3_01_a_listener_of_another_user_draws_no_qr(rig: RealGateRig, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(phone_cli, "_link_listener_uids", lambda bind, port: [os.getuid() + 1])
+    before = rig.approver_count()
+    rc, term = run(rig, Person(rig, Phone("approver-new-phone")))
+    text = _no_qr(rig, term, before)
+    assert rc == 1, text
+    assert f"{phone_cli.NOT_ITSELF_SENTENCE}: https://127.0.0.1:{rig.link_port} is held by another user" in text
+    # A computer that does not show who listens: not verified, so no QR either.
+    monkeypatch.setattr(phone_cli, "_link_listener_uids", lambda bind, port: None)
+    rc, term = run(rig, Person(rig, Phone("approver-new-phone")))
+    text = _no_qr(rig, term, before)
+    assert rc == 1 and "does not show who listens" in text
+
+
+def test_rs3_01_the_three_certificates_must_be_one(rig: RealGateRig, tmp_path: Path) -> None:
+    """Presented, listen.json and the certificate file in the state folder."""
+    from robot_gate.device_auth import ensure_self_signed_cert
+
+    other, _key, _fp, _new = ensure_self_signed_cert(tmp_path / "other-tls", hostnames=("other",),
+                                                     ip_addresses=("127.0.0.1",))
+    cert_file = rig.phone_dir / pl.CERT_NAME
+    good_cert = cert_file.read_bytes()
+    listen = rig.phone_dir / pl.LISTEN_NAME
+    good_listen = listen.read_text()
+    before = rig.approver_count()
+    # 1. The file in the state folder is another certificate (listen.json and the link agree).
+    cert_file.write_bytes(Path(other).read_bytes())
+    rc, term = run(rig, Person(rig, Phone("approver-new-phone")))
+    assert rc == 1 and "listen.json names another certificate than the one in its folder" in _no_qr(rig, term, before)
+    # 2. listen.json and the file agree on another certificate than the one the link presents.
+    info = json.loads(good_listen)
+    info["tls_sha256"] = pl.cert_pin(cert_file)
+    listen.write_text(json.dumps(info))
+    rc, term = run(rig, Person(rig, Phone("approver-new-phone")))
+    assert rc == 1 and "presents another certificate than the phone link's own" in _no_qr(rig, term, before)
+    # 3. All three agree again: the normal case pairs.
+    cert_file.write_bytes(good_cert)
+    listen.write_text(good_listen)
+    rc, term = run(rig, Person(rig, Phone("approver-new-phone")))
+    assert rc == 0, plain(term.text())
+    assert rig.links and rig.links[-1].split("/")[-2] == pg.tls_pin_text(rig.link.pin)
+
+
+def test_rs4_08_an_address_that_leads_elsewhere_draws_no_qr(rig: RealGateRig) -> None:
+    """The link listens on 127.0.0.1 but the name it gives phones leads to a LAN address."""
+    rig.names["robot.local"] = ["192.168.1.20"]
+    before = rig.approver_count()
+    rc, term = run(rig, Person(rig, Phone("approver-new-phone")))
+    text = _no_qr(rig, term, before)
+    assert rc == 1, text
+    assert (f"[!!] {phone_cli.NOT_ITSELF_SENTENCE}: phones are given robot.local, which points to 192.168.1.20, "
+            "but the link listens on 127.0.0.1. No pairing QR was shown. Nothing was started.") in text
+    rig.names["robot.local"] = []
+    rc, term = run(rig, Person(rig, Phone("approver-new-phone")))
+    assert rc == 1 and "phones are given robot.local, which does not resolve here" in _no_qr(rig, term, before)
+
+
+def test_rs4_08_an_ip_or_host_that_does_not_lead_to_the_link_draws_no_qr(rig: RealGateRig) -> None:
+    before = rig.approver_count()
+    rc, term = run(rig, Person(rig, Phone("approver-new-phone")), ip="192.168.1.20")
+    text = _no_qr(rig, term, before)
+    assert rc == 2, text
+    assert ("[!!] The address 192.168.1.20 does not lead to the phone link, which listens on 127.0.0.1 (it leads to "
+            "192.168.1.20). No pairing QR was shown. Nothing was started.") in text
+    rig.names["other.local"] = ["192.168.1.30"]
+    rc, term = run(rig, Person(rig, Phone("approver-new-phone")), host="other.local")
+    assert rc == 2 and "The address other.local does not lead to the phone link" in _no_qr(rig, term, before)
+
+
+def test_rs3_01_no_qr_until_the_link_says_pairing_is_open(rig: RealGateRig, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The window is written, then hello through the link's own certificate must say
+    pairing_open; a link that does not hold the window gets no QR."""
+    monkeypatch.setattr(pl, "write_pairing_window", lambda *a, **kw: None)
+    before = rig.approver_count()
+    rc, term = run(rig, Person(rig, Phone("approver-new-phone")))
+    text = plain(term.text())
+    assert rc == 1, text
+    assert rig.links == [] and pair_qr.UPPER_HALF not in term.text()
+    assert ("[!!] The phone link did not open the pairing window, so a phone could not pair through it. No pairing "
+            "QR was shown. Nothing was enrolled.") in text
+    assert rig.approver_count() == before and rig.devices() == []

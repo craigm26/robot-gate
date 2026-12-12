@@ -982,34 +982,152 @@ def hello_probe(info: dict[str, Any], *, timeout: float = 2.0) -> dict[str, Any]
     return doc if doc.get("schema") == pl.HELLO_SCHEMA else None
 
 
-def running_link(state_dir: Path, *, timeout: float = 2.0) -> dict[str, Any] | None:
-    """The phone link that is running now: listen.json's bind, port and address, and
-    ``tls_sha256`` hashed from the certificate it presents (SPEC-PAIRING 2.4: the QR's TLS comes
-    from the running link, not from listen.json). None when it does not answer hello."""
-    info = pl.read_listen_info(state_dir)
+def resolve_link_name(name: str) -> list[str]:
+    """The IPv4 addresses a phone on this network would reach for ``name``: the address itself
+    for an IP address, an mDNS answer for a ``.local`` name, else the system resolver. Empty when
+    nothing answers. Tests replace this function."""
+    text = str(name or "").strip().lower().rstrip(".")
+    try:
+        return [str(ipaddress.ip_address(text))]
+    except ValueError:
+        pass
+    if not text:
+        return []
+    found: list[str] = []
+    if text.endswith(".local"):
+        with contextlib.suppress(OSError, ValueError):
+            found += [a for a in pl.mdns_lookup(text) if _is_ipv4(a)]
+    if not found:
+        try:
+            infos = socket.getaddrinfo(text, None, socket.AF_INET, socket.SOCK_STREAM)
+        except (OSError, UnicodeError, ValueError):
+            infos = []
+        found += [str(i[4][0]) for i in infos if i and len(i) > 4 and i[4]]
+    return sorted(set(found))
+
+
+def _link_listener_uids(bind: str, port: int) -> list[int] | None:
+    """The uids of every listening socket a connection to ``bind``:``port`` could reach (that
+    address, or a wildcard on the port). None when this computer does not show it (/proc)."""
+    try:
+        Path("/proc/net/tcp").read_bytes()
+    except OSError:
+        return None
+    want = {bind, f"::ffff:{bind}", "0.0.0.0", "::"}
+    return [int(s["uid"]) for s in _proc_listeners(int(port)) if s["address"] in want]
+
+
+#: What `phone pair` and go-live say when the phone link does not answer as itself.
+NOT_ITSELF_SENTENCE = "The phone link is not answering as itself"
+
+
+@dataclass
+class LinkCheck:
+    """The phone link as it is now. ``state`` is "on" (it answers as this cell's link, at the
+    address it gives phones), "off" (nothing listens where listen.json says) or "not_itself"
+    (something answers there, but not as this cell's link). ``problem`` says why it is not on."""
+
+    state: str
+    link: dict[str, Any] | None = None
+    problem: str | None = None
+
+    @property
+    def on(self) -> bool:
+        return self.state == "on"
+
+
+def check_link(state_dir: Path, *, timeout: float = 2.0, resolve: bool = True,
+               expect: dict[str, Any] | None = None) -> LinkCheck:
+    """Is the phone link of this cell running, and is it what phones would reach?
+
+    "on" only when all of these hold (SPEC-PAIRING 2.4, FIXLIST-gate-2 RS3-01 and RS4-08):
+
+    * listen.json names an IP address and a port, and every listener a connection there could
+      reach belongs to this user;
+    * the certificate it presents, the pin in listen.json and the certificate file in the state
+      folder are the same certificate;
+    * it answers hello with the link's schema;
+    * with ``resolve``, the address it gives phones reaches the address it listens on (an IP
+      address equal to it, or a name that resolves to it). So "on" is said only after a hello to
+      the address phones use.
+
+    With ``expect`` (a link this command checked before), the address, port and pin must still
+    be those. GET only; nothing is changed."""
+    sdir = Path(state_dir)
+    info = pl.read_listen_info(sdir)
     if info is None:
-        return None
+        return LinkCheck("off", problem="the phone link is off")
+    bind = str(info.get("bind") or "")
+    try:
+        port = int(info.get("port"))
+        bind = str(ipaddress.ip_address(bind))
+        if not 1 <= port <= 65535:
+            raise ValueError
+    except (TypeError, ValueError):
+        return LinkCheck("not_itself", problem="its listen.json does not name an address and a port")
+    where = f"https://{_clean(bind)}:{port}"
+    uids = globals()["_link_listener_uids"](bind, port)
+    if uids is None:
+        return LinkCheck("not_itself", problem=f"this computer does not show who listens at {where} (/proc/net/tcp)")
+    if not uids:
+        return LinkCheck("off", problem=f"the phone link does not answer at {where}")
+    if any(u != os.getuid() for u in uids):
+        return LinkCheck("not_itself", problem=f"{where} is held by another user, not this one")
+    try:
+        file_pin = pl.cert_pin(sdir / pl.CERT_NAME)
+    except (OSError, ValueError):
+        return LinkCheck("not_itself", problem="the certificate file in its folder cannot be read")
+    if info.get("tls_sha256") != file_pin:
+        return LinkCheck("not_itself", problem="its listen.json names another certificate than the one in its folder")
     pin, status, doc = link_get(info, timeout=timeout)
-    if pin is None or status != 200 or not isinstance(doc, dict) or doc.get("schema") != pl.HELLO_SCHEMA:
-        return None
-    return {"address": info.get("address"), "bind": info.get("bind"), "port": info.get("port"),
-            "tls_sha256": pin, "listen_tls_sha256": info.get("tls_sha256"),
+    if pin is None:
+        return LinkCheck("not_itself", problem=f"what listens at {where} does not answer over TLS")
+    if pin != file_pin:
+        return LinkCheck("not_itself", problem=f"what answers at {where} presents another certificate than the "
+                                               "phone link's own")
+    if status != 200 or not isinstance(doc, dict) or doc.get("schema") != pl.HELLO_SCHEMA:
+        return LinkCheck("not_itself", problem=f"what answers at {where} does not answer as the phone link")
+    address = info.get("address")
+    if not (isinstance(address, str) and address.strip()):
+        return LinkCheck("not_itself", problem="its listen.json does not say which address phones are given")
+    address = address.strip().lower()
+    if expect is not None and (str(expect.get("bind")) != bind or int(expect.get("port") or 0) != port
+                               or expect.get("tls_sha256") != pin
+                               or str(expect.get("address") or "").lower() != address):
+        return LinkCheck("not_itself", problem="the phone link now answers with another address or certificate")
+    if resolve:
+        reached = globals()["resolve_link_name"](address)
+        if bind not in reached:
+            if not reached:
+                why = f"phones are given {_clean(address, 120)}, which does not resolve here"
+            else:
+                why = (f"phones are given {_clean(address, 120)}, which points to {_clean(', '.join(reached), 120)}, "
+                       f"but the link listens on {bind}")
+            return LinkCheck("not_itself", problem=why)
+    link = {"address": address, "bind": bind, "port": port, "tls_sha256": pin, "listen_tls_sha256": file_pin,
             "pairing_open": bool(doc.get("pairing_open"))}
+    return LinkCheck("on", link=link)
 
 
-def qr_address(link: dict[str, Any], *, host: str | None = None, ip: str | None = None,
-               lan_ip: str | None = None) -> str:
+def running_link(state_dir: Path, *, timeout: float = 2.0) -> dict[str, Any] | None:
+    """The phone link that is running now, when :func:`check_link` says it is on: listen.json's
+    bind, port and address, and ``tls_sha256`` hashed from the certificate it presents (the
+    same as listen.json's and the certificate file's). None otherwise."""
+    return check_link(state_dir, timeout=timeout).link
+
+
+def qr_address(link: dict[str, Any], *, host: str | None = None, ip: str | None = None) -> str:
     """The HOST the pairing QR carries (SPEC-PAIRING 2.4, 3.1): ``--ip`` forces an address,
     ``--host`` a name; else the address the link gives phones (``<hostname>.local`` when it
     answers by mDNS). A name that does not fit the link's alphabet falls back to the IPv4
-    address the link listens on (or ``lan_ip``)."""
+    address the link listens on. The caller checks that the result reaches the link."""
     if ip:
         return pl.pick_address(ip=ip)  # type: ignore[return-value]
     for cand in (host, link.get("address")):
         if isinstance(cand, str) and cand and pl.link_host_ok(cand):
             return cand.lower()
-    for cand in (link.get("bind"), lan_ip):
-        if isinstance(cand, str) and cand not in ("0.0.0.0", "127.0.0.1") and pl.link_host_ok(cand):
+    for cand in (link.get("bind"),):
+        if isinstance(cand, str) and _is_ipv4(cand) and not cand.startswith(("0.", "127.")) and pl.link_host_ok(cand):
             return cand
     raise pl.LinkSetupError("the phone link has no address that fits a pairing code; pass --ip ADDRESS")
 
@@ -1127,6 +1245,39 @@ def cmd_serve(args: Any, out: TextIO | None = None) -> int:
     return pl.run_link(cfg, out=out)
 
 
+def _is_loopback(text: str) -> bool:
+    low = str(text or "").strip().lower()
+    if low == "localhost" or low.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(low).is_loopback
+    except ValueError:
+        return False
+
+
+def advertised_bind_problem(bind_addr: str, *, host: str | None, ip: str | None) -> str | None:
+    """Why phones would not reach a link that listens on ``bind_addr`` at the address it gives
+    them, before anything is written (FIXLIST-gate-2 RS4-08); None when nothing is wrong.
+
+    A loopback listener needs a loopback ``--ip`` or ``--host`` (only for tests on this
+    computer); ``--ip`` must be the address the link listens on; ``--host`` must resolve to it."""
+    if _is_loopback(bind_addr):
+        if (ip and _is_loopback(ip)) or (host and _is_loopback(host)):
+            return None
+        return (f"the phone link would listen on {bind_addr}, which only this computer reaches, while phones would "
+                "be given another address. Pass --bind with this computer's address on the robot's network")
+    if ip and str(ipaddress.ip_address(ip)) != bind_addr:
+        return (f"--ip {ip} is not the address the phone link listens on ({bind_addr}), so phones given it would not "
+                "reach the link. Pass the same address to --bind and --ip")
+    if host and not ip:
+        reached = globals()["resolve_link_name"](host)
+        if bind_addr not in reached:
+            where = f"it resolves to {', '.join(reached)}" if reached else "it does not resolve here"
+            return (f"--host {host} does not lead to {bind_addr}, where the phone link listens ({where}), so phones "
+                    "given it would not reach the link")
+    return None
+
+
 def _wait_for_listen(pdir: Path, *, after: float, timeout_s: float) -> dict[str, Any] | None:
     deadline = time.monotonic() + timeout_s
     while True:
@@ -1184,8 +1335,12 @@ def cmd_on(args: Any, out: TextIO | None = None, *, wait_s: float = 10.0, stdin:
     lan_problem = pl.find_lan_address()[1] if bind == "lan" and lan_ip is None else None
     try:
         bind_addr = pl.resolve_bind_address(bind, lan_ip, lan_problem)
+        advertised_problem = advertised_bind_problem(bind_addr, host=host, ip=ip)
     except pl.LinkSetupError as exc:
         return _setup_fail(str(exc), as_json, out)
+    if advertised_problem:
+        return _setup_fail(advertised_problem, as_json, out,
+                           next_step="robot-gate phone on --bind ADDRESS (this computer's address on the robot's network)")
     new_cert = bool(getattr(args, "new_certificate", False))
     had_cert = (pdir / pl.CERT_NAME).exists()
     prev_pin = (pl.read_listen_info(pdir) or {}).get("tls_sha256")
@@ -1265,10 +1420,12 @@ def cmd_on(args: Any, out: TextIO | None = None, *, wait_s: float = 10.0, stdin:
                            next_step=f"journalctl --user -u {UNIT_NAME} -n 50", code=1)
     # "On" only when a hello through the running link works and the gate is what listens on
     # 127.0.0.1. The pin shown is the one the running link presents.
-    live = running_link(pdir)
+    chk = check_link(pdir)
+    live = chk.link
     problem = None
     if live is None:
-        problem = f"the phone link does not answer at https://{_clean(info.get('bind'))}:{_clean(info.get('port'), 8)}"
+        problem = (chk.problem if chk.state == "not_itself" else
+                   f"the phone link does not answer at https://{_clean(info.get('bind'))}:{_clean(info.get('port'), 8)}")
     else:
         problem = listener_problem(pl.gate_listener_state(gate.port, os.getuid()), gate.port)
     if problem is not None:
@@ -1392,8 +1549,9 @@ def link_state(cell: Path, state_dir: Path | None = None, *, gate_port: int | No
     info = pl.read_listen_info(pdir)
     manager = user_manager_running()
     active = unit_active() if manager else None
-    hello = hello_probe(info) if info else None
-    pin = (info or {}).get("tls_sha256")
+    chk = check_link(pdir)
+    hello = chk.link
+    pin = (hello or {}).get("tls_sha256")
     if pin is None and (pdir / pl.CERT_NAME).exists():
         try:
             pin = pl.cert_pin(pdir / pl.CERT_NAME)
@@ -1402,9 +1560,10 @@ def link_state(cell: Path, state_dir: Path | None = None, *, gate_port: int | No
     if hello is None:
         if info is None and not active:
             problem = "the phone link is off"
+        elif chk.state == "not_itself":
+            problem = f"{NOT_ITSELF_SENTENCE[0].lower()}{NOT_ITSELF_SENTENCE[1:]}: {chk.problem}"
         else:
-            where = f" at https://{_clean((info or {}).get('bind'))}:{_clean((info or {}).get('port'), 8)}" if info else ""
-            problem = f"the phone link does not answer{where}"
+            problem = chk.problem or "the phone link does not answer"
     elif gate_port is not None:
         problem = listener_problem(pl.gate_listener_state(gate_port, os.getuid()), gate_port)
     else:
@@ -1416,8 +1575,8 @@ def link_state(cell: Path, state_dir: Path | None = None, *, gate_port: int | No
         "problem": problem,
         "service": UNIT_NAME if manager else None,
         "service_active": active,
-        "address": (info or {}).get("address") if hello else None,
-        "port": (info or {}).get("port") if hello else None,
+        "address": hello.get("address") if hello else None,
+        "port": hello.get("port") if hello else None,
         "tls_sha256": pin,
         "pairing_open": bool(hello.get("pairing_open")) if hello else None,
     }
@@ -1606,6 +1765,7 @@ NO_MATCH_LINE = ("The code did not match. Nothing was enrolled. If you did not m
 RESTARTED_LINE = "The robot restarted during pairing. Nothing was enrolled. Run robot-gate phone pair again."
 ANOTHER_OPEN_LINE = "Another pairing is open at this robot."
 ALREADY_PAIRED_QUESTION = "A phone is already paired. Pair this phone again, or another phone? [y/N] "
+LINK_STOPPED_LINE = "The phone link stopped. Phones cannot reach this robot, including their HOLD button."
 #: Fresh codes offered after the first one runs out ("a few times").
 FRESH_CODES = 3
 #: How often the gate's device and enrollment lists are read while the QR is up.
@@ -1828,6 +1988,7 @@ class _PairRun:
         self.screen = False
         self.resized = False
         self.said_end = False
+        self.link: dict[str, Any] | None = None
 
     # -- output --
 
@@ -1981,6 +2142,7 @@ class _PairRun:
             raise PairFailed(2)
         self.mark(OK, "The cell's secret folders and files are closed to other users.")
         link = self.ensure_link()
+        self.link = link
         self.mark(OK, f"The phone link is on: https://{link['address']}:{link['port']}.")
         host = self.qr_host(link)
         port = int(link["port"])
@@ -2045,11 +2207,26 @@ class _PairRun:
         # Step 6 and 7: the match code, then enroll.
         return self.confirm_and_enroll(dev, enrollment)
 
+    def not_itself(self, problem: str | None, *, during: bool = False) -> PairFailed:
+        """The phone link does not answer as itself: no QR is shown (or the one shown is gone)."""
+        tail = "Nothing was enrolled." if during else "No pairing QR was shown. Nothing was started."
+        return self.fail(f"{NOT_ITSELF_SENTENCE}: {_clean(problem, 240) or 'it did not pass the checks'}. {tail}", 1,
+                         extra=["   Check it with robot-gate phone status. robot-gate phone on --new-certificate "
+                                "starts it again with a fresh certificate."])
+
+    def link_stopped(self, problem: str | None) -> PairFailed:
+        """The phone link stopped while this run used it (RS3-06): say so, and what it means for HOLD."""
+        why = f" ({_clean(problem, 200)})" if problem else ""
+        return self.fail(f"{LINK_STOPPED_LINE[:-1]}{why}. Nothing was enrolled.", 1,
+                         extra=["   Run robot-gate phone status, then robot-gate phone pair again."])
+
     def ensure_link(self) -> dict[str, Any]:
         assert self.pdir is not None
-        link = running_link(self.pdir)
-        if link is not None:
-            return link
+        chk = check_link(self.pdir)
+        if chk.state == "not_itself":
+            raise self.not_itself(chk.problem)
+        if chk.link is not None:
+            return chk.link
         self.mark(NOTE, "The phone link is off. Turning it on now.")
         buf = _Lines()
         on_args = SimpleArgs(self.args, json=False, new_certificate=False)
@@ -2060,36 +2237,41 @@ class _PairRun:
         if rc != 0:
             raise self.fail("The phone link did not start, so no phone can reach this robot. Nothing was started.",
                             2 if rc == 2 else 1)
-        link = running_link(self.pdir)
-        if link is None:
+        chk = check_link(self.pdir)
+        if chk.state == "not_itself":
+            raise self.not_itself(chk.problem)
+        if chk.link is None:
             raise self.fail("The phone link does not answer on its address. Nothing was started.", 1,
                             extra=[f"   See: journalctl --user -u {UNIT_NAME} -n 50"])
-        return link
+        return chk.link
 
     def qr_host(self, link: dict[str, Any]) -> str:
+        """The address the QR gives phones. It must lead to the address the link listens on,
+        which the link check already proved for the link's own address."""
         args = self.args
         try:
             host = qr_address(link, host=getattr(args, "host", None), ip=getattr(args, "ip", None))
-        except pl.LinkSetupError:
-            try:
-                host = qr_address(link, host=getattr(args, "host", None), ip=getattr(args, "ip", None),
-                                  lan_ip=pl.detect_lan_address())
-            except pl.LinkSetupError as exc:
-                raise self.fail(f"{exc}.", 2) from None
+        except pl.LinkSetupError as exc:
+            raise self.fail(f"{exc}.", 2) from None
         low = host.lower()
         port = int(link["port"])
+        bind = str(link.get("bind") or "")
         if len(_sample_link(low, port)) > pairing.PAIRING_LINK_MAX_LEN and not _is_ipv4(low):
-            ipv4 = next((c for c in (link.get("bind"), pl.detect_lan_address())
-                         if isinstance(c, str) and _is_ipv4(c) and not c.startswith(("127.", "0."))), None)
-            if ipv4 is None:
+            if not (_is_ipv4(bind) and not bind.startswith(("127.", "0."))):
                 raise self.fail(f"The name {host} makes the pairing link longer than {pairing.PAIRING_LINK_MAX_LEN} "
-                                "characters, and this computer has no IPv4 address on the robot's network. "
-                                "Pass --ip ADDRESS.", 2)
-            self.mark(NOTE, f"The name {host} makes the pairing link too long, so the QR gives the address {ipv4}.")
-            low = ipv4
-        if low == "localhost" or low.endswith(".localhost") or low.startswith("127.") or low.startswith("0."):
+                                "characters, and the phone link does not listen on an IPv4 address of the robot's "
+                                "network. Pass --ip ADDRESS.", 2)
+            self.mark(NOTE, f"The name {host} makes the pairing link too long, so the QR gives the address {bind}.")
+            low = bind
+        if _is_loopback(low) or low.startswith("0."):
             raise self.fail(f"The phone link gives phones the address {host}, which points a phone at itself. "
                             "Pass --ip ADDRESS or --host NAME with this computer's address on the robot's network.", 2)
+        if low != str(link.get("address") or "").lower():
+            reached = globals()["resolve_link_name"](low)
+            if bind not in reached:
+                where = f"it leads to {', '.join(reached)}" if reached else "it does not resolve here"
+                raise self.fail(f"The address {host} does not lead to the phone link, which listens on {bind} "
+                                f"({where}). No pairing QR was shown. Nothing was started.", 2)
         return low
 
     def wait_for_room(self, n: int) -> None:
@@ -2155,6 +2337,16 @@ class _PairRun:
         pl.write_pairing_window(self.pdir, pairing_id=pid, expires_at_ms=expires,
                                 code_sha256=pg.one_time_code_sha256(code))
         code = ""
+        # The QR is drawn only once this cell's own link says, through its own certificate, that
+        # it holds the window (RS3-01).
+        chk = check_link(self.pdir, expect=self.link, resolve=False)
+        if not chk.on or chk.link is None or chk.link.get("pairing_open") is not True:
+            pl.close_pairing_window(self.pdir, pairing_id=pid)
+            if not chk.on:
+                raise self.not_itself(chk.problem) if chk.state == "not_itself" else self.link_stopped(chk.problem)
+            raise self.fail("The phone link did not open the pairing window, so a phone could not pair through it. "
+                            "No pairing QR was shown. Nothing was enrolled.", 1,
+                            extra=["   Check it with robot-gate phone status, then run robot-gate phone pair again."])
         return pid, plink, expires
 
     def show_and_wait(self, pid: str, plink: str, expires_at_ms: int) -> tuple[Any, ...]:

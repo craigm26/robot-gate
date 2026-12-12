@@ -93,6 +93,10 @@ PAIR_WINDOW_NAME = "pairing-window.json"
 STOPS_LOG_NAME = "stops.log"
 LISTEN_SCHEMA = "robot-gate.phone-listen/0.1"
 PAIR_WINDOW_SCHEMA = "robot-gate.phone-pairing-window/0.1"
+#: What the link forwarded for the last pairing window: its id, the gate's status and code only.
+PAIR_FORWARDED_NAME = "pairing-forwarded.json"
+PAIR_FORWARDED_SCHEMA = "robot-gate.phone-pairing-forwarded/0.1"
+_FORWARD_CODE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 HELLO_SCHEMA = "robot-gate.phone-hello/0.1"
 
 MAX_BODY = 256 * 1024
@@ -1028,6 +1032,22 @@ def gate_listener_state(port: int, expected_uid: int) -> str:
     return "ok" if all(u == expected_uid for u in uids) else "other"
 
 
+def advertised_address_problem(address: str | None, bound: str) -> str | None:
+    """Why phones given ``address`` would not reach a link listening on ``bound``, or None.
+
+    An IP address must be the address the link listens on. A name is checked by the commands
+    that show it to a phone (they resolve it and compare)."""
+    text = str(address or "").strip()
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    if str(ip) != str(ipaddress.ip_address(bound)):
+        return (f"the phone link listens on {bound} but would give phones {ip}, where it does not listen; "
+                "pass --bind and --ip with the same address")
+    return None
+
+
 def resolve_bind_address(bind: str, lan_ip: str | None, lan_problem: str | None = None) -> str:
     """The address the link listens on: the LAN address of the default route for ``"lan"``, or
     the address ``--bind`` names. Never every interface (0.0.0.0 or ::). Raises LinkSetupError."""
@@ -1246,6 +1266,44 @@ def read_pairing_window(pdir: Path) -> dict[str, Any] | None:
     return {"pairing_id": wid, "expires_at_ms": exp, "code_sha256": code}
 
 
+def write_pair_forwarded(pdir: Path, *, pairing_id: str, status: int | None, code: str | None) -> None:
+    """Record, next to the pairing window, that the link forwarded this window's right code to
+    the gate (``status`` None while the gate has not answered yet), and what the gate answered:
+    the HTTP status and the refusal code, never the body. ``phone pair`` reads it to tell a
+    phone the gate refused from a link that stopped. Never raises."""
+    payload = {"schema": PAIR_FORWARDED_SCHEMA, "pairing_id": str(pairing_id),
+               "status": int(status) if isinstance(status, int) else None,
+               "code": code if isinstance(code, str) and _FORWARD_CODE.fullmatch(code) else None,
+               "at_ms": int(time.time() * 1000)}
+    d = Path(pdir)
+    tmp = d / f".{PAIR_FORWARDED_NAME}.tmp-{os.getpid()}-{threading.get_ident()}"
+    try:
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            os.write(fd, (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(tmp, d / PAIR_FORWARDED_NAME)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
+def read_pair_forwarded(pdir: Path, pairing_id: str) -> dict[str, Any] | None:
+    """What the link recorded for ``pairing_id`` (``{"status": int or None, "code": str or None}``),
+    or None when it forwarded nothing for that window."""
+    try:
+        doc = json.loads((Path(pdir) / PAIR_FORWARDED_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict) or doc.get("schema") != PAIR_FORWARDED_SCHEMA or doc.get("pairing_id") != pairing_id:
+        return None
+    status = doc.get("status")
+    code = doc.get("code")
+    return {"status": status if isinstance(status, int) and not isinstance(status, bool) else None,
+            "code": code if isinstance(code, str) and _FORWARD_CODE.fullmatch(code) else None}
+
+
 def read_listen_info(pdir: Path) -> dict[str, Any] | None:
     """listen.json as the running link wrote it, or None."""
     try:
@@ -1342,10 +1400,20 @@ class PhoneLink:
         self._sock.settimeout(0.5)
         self.bound_host = host
         port = self._sock.getsockname()[1]
+        picked = not (self.cfg.advertise or self.cfg.host_name or self.cfg.ip)
         self.address = self.cfg.advertise or pick_address(
             host=self.cfg.host_name, ip=self.cfg.ip, lan_ip=self.lan_ip,
             mdns=mdns_lookup if self.cfg.detect_mdns else None,
         ) or host
+        if picked and self.lan_ip and str(self.lan_ip) != host:
+            # The name and the LAN address lead elsewhere: phones are given the address it listens on.
+            self.address = host
+        problem = advertised_address_problem(self.address, host)
+        if problem is not None:
+            with contextlib.suppress(OSError):
+                self._sock.close()
+            self._sock = None
+            raise LinkSetupError(problem)
         self._publish(host, port)
         return port
 
@@ -2269,6 +2337,9 @@ class PhoneLink:
             self._pair_done.add(wid)
             self._pair_wrong.pop(wid, None)
             self._remember_used_locked(window["code_sha256"], int(window["expires_at_ms"]))
+        # First the record that this window's code is on its way, then the window closes: a
+        # reader never sees the window gone without the record.
+        write_pair_forwarded(self.phone_dir, pairing_id=wid, status=None, code=None)
         close_pairing_window(self.phone_dir, pairing_id=wid)
         return True
 
@@ -2438,14 +2509,27 @@ class PhoneLink:
                     raise _Reply(502, deny("LINK_GATE_UNREACHABLE", "the gate did not answer"), "upstream") from None
                 except (OSError, http.client.HTTPException):
                     raise _Reply(502, deny("LINK_GATE_UNREACHABLE", "the gate did not answer"), "upstream") from None
-            except BaseException:
+            except BaseException as exc:
                 if turn is not None:
                     self._give_back_check_turn(*turn)  # never reached the gate, or failed there
+                if window is not None:
+                    # The right code left with this request; say what became of it.
+                    refused = exc if isinstance(exc, _Reply) else None
+                    write_pair_forwarded(self.phone_dir, pairing_id=window["pairing_id"],
+                                         status=refused.status if refused is not None else 502,
+                                         code=str(((refused.body if refused is not None else None) or {}).get("code")
+                                                  or "LINK_GATE_UNREACHABLE"))
                 raise
             if turn is not None and status >= 500:
                 self._give_back_check_turn(*turn)  # a check that failed upstream costs no turn
 
         note = f"device={device_id}" if device_id else ""
+        if route == PAIR_COMPLETE and window is not None:
+            gate_code = None
+            with contextlib.suppress(Exception):
+                parsed = json.loads(data.decode("utf-8")) if data else None
+                gate_code = parsed.get("code") if isinstance(parsed, dict) else None
+            write_pair_forwarded(self.phone_dir, pairing_id=window["pairing_id"], status=status, code=gate_code)
         if route == PAIR_COMPLETE:
             # The window closed before the code went to the gate. The gate stored any new bearer
             # (as a hash) in its own file; the link records nothing.
