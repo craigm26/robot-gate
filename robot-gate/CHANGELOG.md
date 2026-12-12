@@ -2,6 +2,131 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-12
+
+### Added
+
+- **A phone link, built in.** `robot-gate phone on` starts robot-gate's own HTTPS listener for
+  paired phones on this network (port 8795, the LAN address of the default route, never every
+  interface, never a tailnet or VPN interface by default), as a systemd user service with its own
+  self-signed certificate under `<cell>/.robot-gate/phone/`. The gate itself keeps listening on
+  loopback, so every local client works as before. The link answers an exact list of routes and
+  nothing else, checks each request's body against what the phone app sends, sets the proposer id
+  itself, and honours a device bearer exactly while the gate does. A stop from a phone needs no
+  bearer and never waits: it takes no lock that a gate call can hold, and at the connection ceiling
+  the oldest idle connection is evicted so a stop always gets in. A stop is reported as latched
+  only when the gate said so. `robot-gate phone off | status | remove ID | serve` complete the
+  group. `phone off` refuses while the robot is armed or when it cannot tell.
+
+- **Pairing a phone is one command and six digits.** `robot-gate phone pair` (a person at the
+  robot only) draws a short pairing QR in the terminal (41 columns by 21 rows), which the iPhone
+  Camera or HearAura 1.8.1 scans. The phone then shows a six-digit match code; the person types it
+  at the robot and the gate pins the phone's approver key in `safety.hitl_approvers`, re-signs
+  ROBOT.md and puts the cell at L0, disarmed. The command finds the gate's clear token itself
+  (nothing to type), refuses while the robot is armed, says first when enrolling will drop the
+  tier, and on every way of stopping (three wrong codes, Ctrl-C, a closed terminal, a signal, a
+  gate restart) closes the pairing window and revokes the device it did not enroll. The QR holds a
+  16-byte secret that is never sent over the network: the one-time code and the match key are
+  derived from it, so the match code confirms the phone's key end to end, and the phone link, which
+  sees the traffic, cannot make another key pass. Until the code is typed the phone's bearer is
+  provisional and can read only `GET /v1/ready`. Schema `robot-gate.pairing/0.2`: the link
+  `hearaura://robot/pair/2/<HOST>:<PORT>/<SECRET>/<TLS>/<CELL>`, with test vectors in
+  `tests/fixtures/pairing/`. See [docs/HITL_APPROVALS.md](../docs/HITL_APPROVALS.md).
+
+- **`GET /v1/ready` and `robot-gate go-live`: one checklist before a real move.** The route says,
+  from the gate's own facts, which step comes next: pair, enroll, declare the E-stop, record the
+  rest pose, live check, E-stop statement, check run, arm. It holds no runtime lock, verifies no
+  audit chain and reads no servo. `robot-gate go-live` prints the same checklist and does what a
+  command can do: turns the phone link on, asks for the E-stop's label and place
+  (`robot-gate estop add`, which writes `safety.estop.devices` and re-signs), records the rest
+  pose when you say the arm is in it, runs the live check through the gate, and records the one
+  check run L0 needs with a dry run that draws no card. Without a terminal, or with `--check` or
+  `--json`, it changes nothing, so an agent may run it to tell a person the next step. A paired,
+  enrolled phone may ask the gate for a live check (`POST /v1/check`). The gate refuses a check
+  from any caller while armed, in full auto, during a move or while another check runs
+  (409 `CHECK_NOT_NOW`), and nothing can arm while a check runs.
+
+- **A five-line install.** `uv tool install "robot-gate[robot]"` (a new extra: the server,
+  approvals and the SO-ARM101 driver), `robot-gate init --dir ~/cell` (now signs by default;
+  `--no-sign` to skip), `robot-gate install-systemd --user-unit --dir ~/cell --now` (a user unit
+  with an absolute path), `robot-gate phone pair`, `robot-gate go-live`.
+
+- `robot-gate audit repair` moves a torn last line of the audit log aside and records that it did.
+
+### Changed
+
+- **A HOLD is stronger.** The latch is set before any lock or worker thread, and the rest of a
+  HOLD no longer waits for the caller's body. Nothing can arm, promote or start full auto while the
+  latch is set, also when the HOLD lands in the middle of one; a release puts the mode to sim
+  before it clears the latch. Every demote disarms, and a promotion without `arm` never leaves
+  the cell armed. A HOLD that could not write its audit row or reach
+  the watchdog still latches and says which step failed (`hold_complete`, `watchdog_notified`,
+  `last_hold` in `/v1/status`). The latch is kept in `.robot-gate/hold.json`, so a HOLD survives a
+  gate restart and is cleared only at the console. The Python MCP `robot_estop` tool now also
+  latches the gate that serves the cell; before, it latched only its own copy.
+
+- **The audit log costs the same at any size, and a damaged line does not stop the cell.** An
+  append reads only the end of the file; chain checks run outside the lock a HOLD needs and are
+  cached while the file is unchanged; a torn last line (a power cut) no longer stops appends or,
+  after a restart, approvals, and is reported until repaired. Refusals from callers without
+  credentials are counted into one row per kind and source instead of one row each.
+
+- **Requests are refused before a signature is spent on them.** `POST /v1/trust/request-promotion`
+  answers 412 with `SOFTWARE_HOLD_LATCHED`, `LIVE_CHECK_INVALID`, `EVIDENCE_INCOMPLETE`,
+  `WATCHDOG_BLOCKED` or `APPROVALS_UNAVAILABLE` when the gate can already see the approval would
+  be refused; the approve-time checks are all still there, and their refusals now carry the same
+  codes.
+
+- **One servo port, chosen by the gate.** In order: `serial_port` in gate.yaml, the environment
+  variable, the single servo adapter under `/dev/serial/by-id`, the old fallback. No route opens a
+  device named by a caller (400 `PORT_NOT_CONFIGURED`), and a promotion reads servo health only
+  after its approval is accepted, always, on that port. The servo read GET no longer rewrites the
+  hardware baseline; `POST /v1/snapshot` does, and it needs every servo online.
+
+- **The gate never signs a manifest it did not verify, and never leaves one half written.**
+  Enrollment and `estop add` refuse when ROBOT.md's signature does not verify
+  (`MANIFEST_SIGNATURE_INVALID`), change the file under one lock with an atomic replace, and write
+  text values quoted. Enrollment works with and without robot-md installed, and on manifests with
+  and without front matter (with robot-md 2.6 installed, 0.8.0 refused every manifest written by
+  `robot-gate init`).
+
+- **One serving gate per cell.** `serve` takes a lock on the cell before it starts; a second one
+  is refused having changed nothing (`GATE_ALREADY_SERVING`). A runtime that is not the serving
+  one (the MCP server's, a command's) no longer rewrites the clear token file, revokes devices or
+  ends a full auto lease.
+
+- **Network binds.** On a non-loopback bind every request from another machine needs a
+  credential, reads included; only the stop routes, pairing completion and a short health reply
+  are open. An empty `--host` is refused. Console-only routes (release, E-stop clear, pairing,
+  enrollment) check the caller's own address per request. The docs pages are off.
+  `/api/memory/export` writes only under the cell's export folder. Bodies with non-finite numbers
+  or text that cannot be encoded are refused with 422, and never break a HOLD.
+
+- Pairing codes are now 16 characters of base32. `GET /v1/pair/enrollments` and
+  `GET /v1/pair/devices` carry `pairing_id`, `provisional`, `match_code_supported`,
+  `attempts_left` and `already_pinned`. The 0.8.0 console pairing page and its fingerprint compare
+  still work for older apps.
+
+- No generated or shipped systemd unit runs a pre-start check any more (it replaced a live receipt
+  with a simulated one at every start). Secret folders are created owner-only; `serve` warns about
+  loose ones and the phone commands refuse or offer to close them.
+
+### Notes
+
+- The phone side of this release is HearAura 1.8.1. A phone paired with 0.8.0 stays an approver
+  and keeps working where it reached the gate before. To use the phone link, pair it once more
+  with `robot-gate phone pair`.
+- Upgrading a cell made by 0.8.0 needs no manual step: it starts unlatched, nothing is revoked,
+  and ROBOT.md and the trust file are left as they are. Two things read differently afterwards: a
+  rest pose recorded while a servo was offline counts as not recorded, and `robot-gate check`
+  is refused while the serving gate has the motors on.
+- What is left open is listed in [docs/GATE_HOST_HARDENING.md](../docs/GATE_HOST_HARDENING.md)
+  under "Remaining holes". The main one: where agents run as the gate's own user, nothing but a
+  separate gate user stops such a process from reading the clear token and enrolling a key of its
+  own; the terminal check and the match code stop mistakes, not a hostile agent.
+- Software only, 0 PL/SIL. Pairing, approvals, the E-stop statement and a phone's HOLD never
+  replace the hardwired ISO 13850 E-stop.
+
 ## [0.8.0] - 2026-12-10
 
 ### Changed
