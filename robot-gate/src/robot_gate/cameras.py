@@ -146,7 +146,8 @@ class HttpFrameSource:
                         if len(raw) > MAX_HEAD_BYTES:
                             raise ValueError("the answer's headers are too large")
                         continue
-                    found = re.search(rb"(?im)^content-length:[ \t]*(\d{1,12})[ \t]*$", bytes(raw[:end]))
+                    # Each header line ends in CRLF: "$" matches before the LF, so the CR is allowed.
+                    found = re.search(rb"(?im)^content-length:[ \t]*(\d{1,12})[ \t]*\r?$", bytes(raw[:end]))
                     want = end + 4 + int(found.group(1)) if found else -1
                 if want >= 0 and len(raw) >= want:
                     break  # a keep-alive camera need not close the connection
