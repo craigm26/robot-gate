@@ -348,6 +348,8 @@ CODE_DRY_RUN_STATE_CHANGED = "DRY_RUN_STATE_CHANGED"
 CODE_MANIFEST_SIGNATURE_INVALID = "MANIFEST_SIGNATURE_INVALID"
 #: A live snapshot where a servo did not answer or reports a fault: no baseline is recorded.
 CODE_SNAPSHOT_INCOMPLETE = "SNAPSHOT_INCOMPLETE"
+#: The gate cannot read its approvers or its spent approvals: no approval could be accepted.
+CODE_APPROVALS_UNAVAILABLE = "APPROVALS_UNAVAILABLE"
 
 #: How long /v1/ready (and the request-time refusals) reuse a signature or receipt result
 #: whose files have not changed.
@@ -3343,8 +3345,12 @@ class RobotGateRuntime:
         """The go-live checklist: every fact, the steps in their fixed order, and the next one.
 
         ``bearer`` is the Authorization bearer the caller sent (the phone link forwards it); a
-        device bearer the gate verifies here names ``phone``. Unknown or revoked: ``phone`` is
-        null. Holds no runtime lock (see the section comment)."""
+        device bearer the gate verifies here names ``phone``. A device bearer that is unknown,
+        revoked, or revoked by this read (its enrollment ran out) raises
+        :class:`ReadyBearerInvalid` (401). ``next`` is ``hold_latched``, ``manifest_invalid``,
+        ``watchdog``, the first step not done, or ``ready``; at L3 and disarmed the arm step is
+        ``l3_not_offered`` (``blocked_by`` says so). Holds no runtime lock (see the section
+        comment)."""
         # A device bearer is verified first: an unknown or revoked one is refused (401), never
         # answered with the view for callers without a bearer.
         token = (bearer or "").strip()
@@ -3424,6 +3430,12 @@ class RobotGateRuntime:
             nxt, blocked_by = "watchdog", "watchdog"
         else:
             nxt = next((st["id"] for st in steps if not st["done"]), "ready")
+            if rec.level >= TrustLevel.L3_AUTONOMOUS_FROZEN and mode != "armed":
+                # Arming at L3 is not offered through approvals: the phone cannot do the arm
+                # step. Arm at the robot, or demote and arm from the phone.
+                blocked_by = "l3_not_offered"
+                if nxt == "arm":
+                    nxt = "l3_not_offered"
         return {
             "schema": READY_SCHEMA,
             "ts_ms": now_ms,
@@ -3483,11 +3495,26 @@ class RobotGateRuntime:
             "watchdog_notified": None if last is None else bool(last.get("watchdog_notified")),
         }
 
+    def approvals_request_refusal(self) -> tuple[str, str] | None:
+        """``(APPROVALS_UNAVAILABLE, reason)`` when the gate cannot read its approvers (the
+        signed ROBOT.md list) or its spent approvals, so no approval could be accepted; else
+        None. The reason is fixed words. Cached like /v1/ready; takes no runtime lock."""
+        problem = self._ready_approvals_problem()
+        if problem is None:
+            problem = self._ready_approvers()["problem"]
+        if problem is None:
+            return None
+        return CODE_APPROVALS_UNAVAILABLE, (
+            f"the robot cannot read its approvers ({problem}), so no approval could be accepted. "
+            "At the robot, run robot-gate go-live."
+        )
+
     def promotion_request_refusal(self, *, arm: bool, to_level: int | None) -> tuple[str, str] | None:
         """What the approval step would refuse for this request, decided now, before a card is
-        drawn: ``(code, reason)`` with code ``SOFTWARE_HOLD_LATCHED``, ``LIVE_CHECK_INVALID``
-        or ``EVIDENCE_INCOMPLETE``, else None. Takes no runtime lock. The approval step keeps
-        every one of its own checks; this only spares a Face ID."""
+        drawn: ``(code, reason)`` with code ``SOFTWARE_HOLD_LATCHED``, ``APPROVALS_UNAVAILABLE``,
+        ``WATCHDOG_BLOCKED`` (arming only), ``LIVE_CHECK_INVALID`` or ``EVIDENCE_INCOMPLETE``,
+        else None. Takes no runtime lock. The approval step keeps every one of its own checks;
+        this only spares a Face ID."""
         if self.estop_latched:
             return CODE_SOFTWARE_HOLD_LATCHED, (
                 f"release Software HOLD ({self.estop_reason or 'hold'}) before promoting or arming."
@@ -3497,6 +3524,15 @@ class RobotGateRuntime:
         target = cur + 1 if to_level is None else int(to_level)
         if target not in (cur, cur + 1) or (target == cur and not arm) or target >= int(TrustLevel.L3_AUTONOMOUS_FROZEN):
             return None  # a malformed request: request_promotion refuses it with its own code
+        approvals = self.approvals_request_refusal()
+        if approvals is not None:
+            return approvals
+        # The same watchdog answer /v1/ready gives (reused for up to 2 s).
+        if arm and self._ready_watchdog_blocks():
+            return CODE_WATCHDOG_BLOCKED, (
+                "the watchdog blocks arming: it is tripped or not answering. "
+                "At the robot, check graft-watchdog, then ask again."
+            )
         # The live check, as the approval step reads it: arming always needs a valid live
         # receipt; a promotion checks the receipt when there is one (or the motors are armed)
         # and otherwise the signed ROBOT.md and envelope.
@@ -8600,6 +8636,9 @@ def create_app(
     @app.post("/v1/hitl/estop-attest/request")
     def post_estop_attest_request(payload: dict[str, Any] = Body(default_factory=dict)) -> JSONResponse:
         """Ask a person to press, watch and release the hardwired E-stop and sign the statement."""
+        early = runtime.approvals_request_refusal()
+        if early is not None:
+            return JSONResponse(status_code=412, content=deny_body(early[0], early[1]))
         try:
             item = runtime.hitl.request_estop_attestation(
                 stop_device_id=payload.get("stop_device_id"),
