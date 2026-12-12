@@ -292,6 +292,9 @@ STOP_CODES = frozenset({
     "SOFTWARE_HOLD_LATCHED", "HITL_HOLD_DURING_DISPATCH", "BUS_GUARD_REFUSED", "HITL_BUS_GUARD",
     "HARD_RECEIPT_LATCH_DISARMED", "MANIFEST_CHANGED", "ESTOP_STATEMENT_EXPIRED", "SEQUENCE_TIMEOUT",
     "SEQUENCE_DISARMED", "SEQUENCE_DEMOTED", "SEQUENCE_NOT_ARRIVED",
+    # move_bob reads the trust tier before the armed check: an owner's demotion to L0 inside a
+    # step's window comes back as this code, and it is the owner's stop, not a fault.
+    "L0_OBSERVE_LIVE_REFUSED",
 })
 
 

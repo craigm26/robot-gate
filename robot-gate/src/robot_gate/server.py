@@ -3122,11 +3122,11 @@ class RobotGateRuntime:
             return False, running, None, CODE_CHECK_NOT_NOW
         wd_blocked, wd_reason, _ = self._watchdog_blocks_motion()
         if wd_blocked:
-            self.mode = "sim"
+            self._disarm_for_fault(bob_sequence.code_of(wd_reason))
             return False, f"cannot arm while graft-watchdog is tripped/unavailable ({wd_reason})", None, CODE_WATCHDOG_BLOCKED
         ok, msg, receipt = self.validate_latch()
         if not ok:
-            self.mode = "sim"
+            self._disarm_for_fault("HARD_RECEIPT_LATCH_INVALID")
             return False, msg, receipt, CODE_LIVE_CHECK_INVALID
         if self.estop_latched:  # again, after the slow watchdog probe and live check
             return (
@@ -10294,9 +10294,19 @@ def create_app(
         if refused is not None:
             return JSONResponse(status_code=refused[0], content=refused[1], headers=refused[2])
 
+        from .cameras import camera_on_in_gate_yaml
+        from .device_auth import TOKEN_PREFIX
+
+        _scheme, _, _presented = (request.headers.get("authorization") or "").strip().partition(" ")
+        device_bearer = getattr(request.state, "device", None) is not None or (
+            _scheme.lower() == "bearer" and _presented.strip().startswith(TOKEN_PREFIX))
+
         def _frame_generator():
             sent = 0
             while True:
+                # A device bearer's open stream ends as soon as gate.yaml stops offering the camera.
+                if device_bearer and not camera_on_in_gate_yaml(runtime.root):
+                    break
                 jpeg_bytes, _, _ = runtime.camera.get_frame_jpeg(wait_s=1.0)
                 yield (
                     b"--frame\r\n"
