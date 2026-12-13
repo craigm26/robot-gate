@@ -73,14 +73,20 @@ from typing import Any, Callable, Iterable, TextIO
 from . import __version__
 from .constants import DEFAULT_CONSOLE_PORT
 from .cameras import CAMERA_OFF_WORDS as _CAMERA_OFF_WORDS
+from .cameras import camera_product_label as _camera_product_label
+from .cameras import camera_source_names as _camera_source_names
+from .cameras import scrub_for_device as _scrub_for_device
 from .device_auth import (
     DEVICE_BEARERS_REL,
+    DEVICE_REPLY_TYPE_REFUSED,
+    DEVICE_REPLY_TYPE_REFUSED_WORDS,
     PHONE_LINK_CERT_NAME,
     PHONE_LINK_DIR_REL,
     PHONE_LINK_KEY_NAME,
     TLS_CERT_NAME,
     TLS_KEY_NAME,
     DeviceBearerStore,
+    device_reply_type_allowed,
     ensure_self_signed_cert,
     required_scope,
     verify_device_bearer_file,
@@ -144,6 +150,52 @@ def camera_in_gate_yaml(cell: Path) -> bool:
     return isinstance(section, dict) and section.get("camera") is True
 
 
+#: gate.yaml path -> (its stat key, the camera source names read from it).
+_GATE_YAML_SOURCES: dict[str, tuple[tuple[int, int, int, int], tuple[str, ...]]] = {}
+_GATE_YAML_SOURCES_LOCK = threading.Lock()
+
+
+def camera_sources_in_gate_yaml(cell: Path) -> tuple[str, ...]:
+    """The camera source names a phone may ask for, as the cell's gate.yaml says NOW: ``wrist``,
+    ``oakd`` and every name under ``cameras`` (the gate's own rule, cameras.camera_source_names:
+    stripped, lower case, ``[a-z][a-z0-9_]{0,31}``). Read per request like the camera switch and
+    cached by the file's mtime, ctime, size and inode. No gate.yaml, or one that does not parse:
+    ``wrist`` and ``oakd`` only (robot-gate 0.10.0, D1)."""
+    path = os.path.join(os.fspath(cell), "gate.yaml")
+    try:
+        st = os.stat(path)
+    except OSError:
+        return CAMERA_SOURCES
+    key = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+    with _GATE_YAML_SOURCES_LOCK:
+        hit = _GATE_YAML_SOURCES.get(path)
+    if hit is not None and hit[0] == key:
+        return hit[1]
+    try:
+        import yaml
+
+        raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        cams = raw.get("cameras") if isinstance(raw, dict) else None
+    except Exception:  # noqa: BLE001 - a file the link cannot read names no extra camera
+        cams = None
+    names = _camera_source_names(cams)
+    with _GATE_YAML_SOURCES_LOCK:
+        _GATE_YAML_SOURCES[path] = (key, names)
+    return names
+
+
+def camera_query_source(query: str, cell: Path) -> str | None:
+    """The source named by the exact query ``source=<name>`` when ``<name>`` is one the cell's
+    gate.yaml offers now (:func:`camera_sources_in_gate_yaml`), else None. Nothing is
+    normalised: ``source=WRIST``, a second member or an escape is refused."""
+    if not query.startswith("source="):
+        return None
+    name = query[len("source="):]
+    if not _CAMERA_NAME.fullmatch(name):
+        return None
+    return name if name in camera_sources_in_gate_yaml(cell) else None
+
+
 def _deny_code(data: bytes) -> str | None:
     """The ``code`` of a JSON refusal body, or None."""
     try:
@@ -190,14 +242,20 @@ CAMERA_PATH = "/v1/camera/frame.jpg"
 #: The words of the link's LINK_CAMERA_OFF answer: the gate's own (cameras.CAMERA_OFF_WORDS).
 CAMERA_OFF_WORDS = _CAMERA_OFF_WORDS
 CAMERA = ("GET", CAMERA_PATH)
-#: Named camera sources a phone may ask for. Without a source the gate picks its default.
+#: Camera sources every gate serves. A phone may also ask for any name under gate.yaml
+#: ``cameras`` (camera_sources_in_gate_yaml, read per request). Without a source the gate picks
+#: its default.
 CAMERA_SOURCES: tuple[str, ...] = ("wrist", "oakd")
-#: The exact query strings accepted after "?" on CAMERA_PATH, and the source each names.
+#: The exact query strings for the built-in sources, and the source each names.
 CAMERA_QUERIES: dict[str, str] = {f"source={name}": name for name in CAMERA_SOURCES}
+#: The form of a camera source name (the gate's own, cameras._NAME).
+_CAMERA_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
 #: Upstream response headers passed on, on the camera route only, and the values allowed.
+#: X-Camera-Device is a product label (cameras.camera_product_label): no path, by-id name or
+#: serial number reaches a phone (0.10.0, D2).
 CAMERA_HEADERS: dict[str, re.Pattern[str]] = {
     "X-Camera-Connected": re.compile(r"true|false"),
-    "X-Camera-Device": re.compile(r"[A-Za-z0-9_./:@-]{1,128}"),
+    "X-Camera-Device": re.compile(r"[A-Za-z0-9][A-Za-z0-9 .+()-]{0,63}"),
     "X-Camera-Frame-Age-Ms": re.compile(r"[0-9]{1,10}"),
 }
 
@@ -233,6 +291,23 @@ BEARER_ROUTES = frozenset(
         CAMERA,
     }
 )
+
+def scrub_reply_for_phone(data: bytes | None, ctype: str | None) -> bytes | None:
+    """A gate reply as the link sends it on to a phone: in a JSON body every device path, by-id
+    name, serial port, short serial number and loopback URL with a port is hidden, and a signed
+    document that had to change loses its signature fields (cameras.scrub_for_device). Any other
+    body, or one with nothing to hide, goes on byte for byte (robot-gate 0.10.0, G1)."""
+    if not data or not (ctype or "").split(";", 1)[0].strip().lower().endswith("json"):
+        return data
+    try:
+        doc = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return data
+    clean = _scrub_for_device(doc)
+    if clean == doc:
+        return data
+    return json.dumps(clean, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
 
 ALLOWED_ROUTES = STOP_ROUTES | BEARER_ROUTES | frozenset({PAIR_COMPLETE, HELLO})
 
@@ -1755,7 +1830,8 @@ class PhoneLink:
     def _log_path(target: str) -> str:
         if (("GET", target) in ALLOWED_ROUTES) or (("POST", target) in ALLOWED_ROUTES):
             return target
-        if target.startswith(CAMERA_PATH + "?") and target[len(CAMERA_PATH) + 1:] in CAMERA_QUERIES:
+        query = target[len(CAMERA_PATH) + 1:] if target.startswith(CAMERA_PATH + "?") else None
+        if query is not None and query.startswith("source=") and _CAMERA_NAME.fullmatch(query[len("source="):]):
             return target
         path, sep, _query = target.partition("?")
         shown = path[:96] + ("..." if len(path) > 96 else "") + ("?<query>" if sep else "")
@@ -1931,11 +2007,13 @@ class PhoneLink:
         method, target = parsed
         route_target, camera_source = target, None
         if method == "GET" and target.startswith(CAMERA_PATH + "?"):
-            # The one route with a query: exactly one of CAMERA_QUERIES, nothing normalised.
-            camera_source = CAMERA_QUERIES.get(target[len(CAMERA_PATH) + 1:])
+            # The one route with a query: exactly source=<name>, nothing normalised, the name one
+            # the cell's gate.yaml offers now (wrist, oakd and its cameras). The words list no
+            # names: nobody is verified yet at this point.
+            camera_source = camera_query_source(target[len(CAMERA_PATH) + 1:], self.cell_dir)
             if camera_source is None:
-                self._send(conn, 400, deny("LINK_CAMERA_SOURCE_UNKNOWN", "ask for source=wrist or source=oakd, "
-                                           "or no source for the robot's default camera"))
+                self._send(conn, 400, deny("LINK_CAMERA_SOURCE_UNKNOWN", "ask for a camera the robot names in "
+                                           "GET /v1/ready camera.sources, or no source for its default camera"))
                 self._log(ip, port, method, target, 400, t0, "camera-source")
                 return
             route_target = CAMERA_PATH
@@ -2112,8 +2190,15 @@ class PhoneLink:
         passed = []
         for name, form in CAMERA_HEADERS.items():
             v = r.getheader(name)
-            if v is not None and form.fullmatch(v.strip()):
-                passed.append((name, v.strip()))
+            if v is None:
+                continue
+            v = v.strip()
+            if name == "X-Camera-Device":
+                # Only a product label goes to a phone, whatever the gate sent (an older gate
+                # sends the device path): /dev/video0 becomes "USB camera" (D2).
+                v = _camera_product_label(v) if len(v) <= 256 else ""
+            if v and form.fullmatch(v):
+                passed.append((name, v))
         return r.status, ctype, data, passed
 
     def _camera_seen(self, device_id: str, source: str | None) -> None:
@@ -2779,8 +2864,21 @@ class PhoneLink:
                 self._gate_devices_at = float("-inf")
             self.bearers.refresh()  # so the new phone's first HOLD already names it
             note = "paired" if status == 200 else "pair-forwarded"
-        self._send(conn, status, data, ctype)
+        # Whatever the gate answered (an older gate scrubs nothing, and before 0.10.0 G1 no POST),
+        # no device path, by-id name, serial number or loopback URL reaches the phone, and only
+        # the reply types a phone may get (robot-gate 0.10.0, H1).
+        self._refuse_reply_type(data, ctype, device_id)
+        self._send(conn, status, scrub_reply_for_phone(data, ctype), ctype)
         return status, note
+
+    @staticmethod
+    def _refuse_reply_type(data: bytes | None, ctype: str | None, device_id: str | None) -> None:
+        """Raises _Reply 403 DEVICE_REPLY_TYPE_REFUSED for a gate reply with a body whose type is
+        not one a phone may get (device_auth.DEVICE_REPLY_TYPES, the gate's own list): a zip, a
+        page, text or bytes from an older gate never reach the phone (robot-gate 0.10.0, H1)."""
+        if data and not device_reply_type_allowed(ctype):
+            raise _Reply(403, deny(DEVICE_REPLY_TYPE_REFUSED, DEVICE_REPLY_TYPE_REFUSED_WORDS),
+                         f"device={device_id} reply-type" if device_id else "reply-type")
 
     # -- the camera frame --
 
@@ -2814,6 +2912,7 @@ class PhoneLink:
         if status == 404 and _deny_code(data) == "CAMERA_OFF":
             # The gate's own off switch (gate.yaml): the same answer as the link's.
             raise _Reply(404, deny("LINK_CAMERA_OFF", CAMERA_OFF_WORDS), f"device={device_id} camera-off-at-gate")
+        self._refuse_reply_type(data, ctype, device_id)
         if 200 <= status < 300 and device_id:
             self._camera_seen(device_id, req.camera_source)  # before the answer: its close may linger
         self._send(conn, status, data, ctype, extra_headers=passed)

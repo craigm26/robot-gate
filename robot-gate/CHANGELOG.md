@@ -2,6 +2,196 @@
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-12
+
+### Changed
+
+- **One arm model for Bob (SO-ARM101 / SO-101): the official URDF.** The SO-101 URDF from
+  TheRobotStudio/SO-ARM100 (Apache-2.0) ships as data in `robot_gate/data/so101/` with its
+  licence. One forward kinematics and one numeric inverse kinematics (`arm_model.py`) replace
+  the three copies 0.9.1 had: the move check (IK, the 5 mm `IK_UNREACHABLE` rule, the
+  envelope and the swept path), the `physical_bench_pose` telemetry and the ROS 2 adapter's
+  `analytical_fk_so_arm101` all use it. The 0.9.1 model put every joint zero at "arm straight
+  out" with 60/125/125/120 mm links; the arm's real zero is "upper arm up, forearm level" with a
+  117 mm shoulder, 116 and 135 mm links and a 159 mm tool, so 0.9.1 was 6 to 37 cm off.
+- Gate joint degrees map to URDF angles by an explicit sign and offset per joint
+  (`arm_model.BOB_URDF_JOINT_MAP`): pan +2.51 and lift +1.19 degrees from Bob's EEPROM
+  calibration, the others 0. **The pan direction is not measured on Bob.**
+  `arm_model.BOB_PAN_SIGN` is -1: + pan turns the arm to its left (+y), as in 0.9.1, so xyz
+  moves are not mirrored against 0.9.1 (a point with y > 0 is still reached with positive pan).
+  LeRobot's use of this URDF points the other way; calibration stage 2 measures it with one
+  small move (`docs/ARM_MODEL.md`).
+- **Named poses are checked at the point their joints reach (FK).** The typed `tcp_xyz_m`
+  values are kept and reported in `/v1/bob/status` (`named_pose_check`) when they disagree
+  with FK by more than 10 mm; `inspect_mat` and `retract` do (by 10 and 26 cm).
+  `named_poses[*].tcp_xyz_m` in status is now the FK point (`typed_tcp_xyz_m` holds the typed
+  number).
+- The IK computes in the URDF frame and checks its limits in gate degrees, the frame of every
+  joint command. No limit changed: joint limits, the IK safe ranges (wrist_flex +23.5 deg
+  included), speed and torque caps, envelope bounds, keep-outs and the 5 mm rule are as in
+  0.9.1.
+- `/v1/ready` `camera` adds `frame_sizes`: the newest cached frame size per HTTP camera, read
+  from the JPEG header (the OAK-D colour stream is 640x360).
+- `phone on` and `phone pair` turn the camera on by themselves: when the gate names a camera
+  source and `gate.yaml` does not already say `camera: false`, they write
+  `phone_link: {camera: true}` to the cell's `gate.yaml`. `--camera` writes true, `--no-camera`
+  writes false; `phone pair` takes both flags now. Never while the robot is armed or in full
+  auto (then nothing changes and the output says so). The edit changes or adds one line, or
+  appends two, and keeps every comment. `gate.yaml` is part of the live check, so the output
+  says to run the live check again.
+
+### Added
+
+- **`kinematics.base_to_surface_m`** (optional) in the signed ROBOT.md, at the top level or in
+  the embodiment: how far the arm's base (the bottom face of the URDF `base_link`) sits above
+  the surface it works on. Absent: nothing changes. Present: no tool point may go below the
+  surface (`BELOW_SURFACE`), and `/v1/bob/status` `surface` reports the named poses' heights
+  above it and the rule for chess heights (`z_base = height - base_to_surface_m`). A value
+  that is not a number in [0, 2] m refuses every move (`BASE_TO_SURFACE_INVALID`). There is
+  no default.
+- **Read-only servo survey:** `GET /v1/console/servo-survey` (loopback and the clear token).
+  Per servo: present position, load, current (register 0x45), voltage, temperature, and the
+  EEPROM minimum and maximum angle limits and offset. PING and READ packets only. Refused
+  (`SERVO_SURVEY_BUSY`) while a `bob.sequence` runs, a move is in flight, full auto is on or
+  the autonomy runner runs. Without a servo port it answers plain values marked `sim`.
+  Recorded in the audit log (`servo.survey`).
+- `cameras.jpeg_size` and `cameras.intrinsics_for_frame`: intrinsics from the camera's own
+  numbers, scaled for the same shape at another size, never a 640x480 guess.
+
+### Fixed
+
+- **A move checks the point it moves to (`TARGET_MISMATCH`).** With `pose` or `xyz_m` sent
+  together with `joints_deg`, 0.9.1 and the first 0.10.0 build checked one point and moved to
+  another: `pose=retract` with `shoulder_lift 70, elbow_flex 53` was checked at retract's point
+  while those joints put the tool below the base; `pose` with `xyz_m` moved the pose and
+  checked `xyz_m`. Now the checked point is always the FK of the joints that would be sent.
+  A pose or `xyz_m` that names a point more than 5 mm from it is refused with the new code
+  `TARGET_MISMATCH` ("A step's pose or point is not where its joints would go"), on
+  `/v1/bob/move`, the `bob.move` dry run and approval card, and the autonomy runner. A
+  `bob.sequence` step already takes exactly one of `xyz_m` and `pose` and no joints. The MCP
+  plan tools (`robot_dry_run_plan`, `robot_execute_plan`) move to `target_xyz_m` only and now
+  refuse a step whose `pose` or `joints_deg` names another point.
+
+- A `BELOW_SURFACE` refusal lowers an L3 robot to L1 exactly as an envelope refusal does
+  (`trust.auto_demote` audit row, `auto_demoted` in the reply).
+
+- `go-live` reads `/v1/ready` again after it turns the phone link on. That step may write
+  `phone_link.camera` to `gate.yaml`, which voids the live check; go-live used to decide from
+  the reading taken before it, skip the live check and say the steps were done. Now it says
+  the live check no longer counts and runs it again.
+
+- **The phone sees every camera the robot names.** The phone link took its camera list from a
+  fixed `wrist` and `oakd`, so a camera named in `gate.yaml` (Bob's
+  `cameras: {side: {url: http://127.0.0.1:8791}}`) got 400 through the link while the gate
+  served it. The link now takes the names from `wrist`, `oakd` and `gate.yaml` `cameras`, read
+  per request like the camera switch and with the gate's own name rule (stripped, lower case,
+  `[a-z][a-z0-9_]{0,31}`); the request is still exactly `source=<name>`, nothing normalised.
+  The camera on/off switch, the camera scope and the gate's 421 Host check are unchanged. A
+  source the gate does not serve now answers 404 with the stable code `CAMERA_SOURCE_UNKNOWN`
+  (it was a bare 404), and the link's own 400 `LINK_CAMERA_SOURCE_UNKNOWN` names no camera.
+  `/v1/ready` `camera.sources` lists the configured names.
+
+- **No device names reach a paired phone.** For a device bearer (a paired phone, through
+  the phone link or straight): `X-Camera-Device` is a product label such as
+  `Logitech Brio 101`, `OAK-D-Lite` or `USB camera`, never `/dev/video0` or a by-id name with
+  the camera's serial number (the gate sets it, and the link maps whatever an older gate sends);
+  `/v1/ready` sends `live_check.serial_port: null` with `serial_port_set`, an empty
+  `serial_by_id` and no `serial_not_chosen_reason`; and every string in a JSON reply that names
+  a device path, a by-id name, a serial port or a loopback URL with a port (the watchdog URL in
+  `/v1/status` and `/v1/health`, servo telemetry ports) has that part replaced by
+  `(hidden from phones)`; the words around it stay. The offline
+  placeholder picture prints fixed words, never the error text with candidate device paths or
+  a sidecar URL, for every caller. Callers on the robot without a device bearer get the full
+  replies as before.
+
+- **The same holds for every reply, not only reads.** The first 0.10.0 build scrubbed only
+  GET replies, so a phone that ran the live check (`POST /v1/check`, the go-live path) got
+  `metrics.mode` `bob_sts3215_readonly:/dev/serial/by-id/...` with the servo adapter's serial
+  number, and, when the port could not be opened, the exception text that quotes it.
+  `/v1/plan/execute` and the other move routes returned `HARDWARE_WRITE_ERROR` with the
+  exception text and a hint naming `/dev/ttyACM0`. Now one scrub covers every JSON reply to a
+  device bearer, GET or POST, at the gate, and the phone link applies the same scrub to every
+  JSON reply it passes to a phone (so an older gate leaks nothing either). It also hides
+  `[::1]:port`, `localhost:port`, `/home/` paths and short serial numbers such as `SN0001`
+  (also dropped from camera labels), and leaves hashes, ids, versions and ordinary words alone.
+  A signed document that had to change for a phone (the live check's receipt) is sent without
+  its signature fields and with `redacted_for_phone: true`, since the signature would no
+  longer verify; the receipt on disk and the reply to callers on the robot keep the signature.
+  The scrub runs after the route has answered, so a stop is never delayed by it.
+
+- **Freezing a skill needs a person's approval (`skill.freeze`).** `POST /v1/skills/freeze`
+  wrote `skills/<name>.yaml` for anything holding the master token, and the L3 lease trusts
+  a frozen skill file. Now a freeze needs a signed RCAN AUTHORIZE from a pinned approver, the
+  same check a trust promotion uses: `POST /v1/skills/freeze/request {skill_name}` draws a
+  `skill.freeze` card that names the skill and the SHA-256 of the exact file to be written (the
+  digest an L3 lease names), then `POST /v1/skills/freeze {skill_name, authorization}` writes
+  that file. The approval is bound to the skill's name, file digest, verified plan, tier and
+  the ROBOT.md and envelope hashes, and is used once: an approval for one skill cannot freeze
+  another, a new verified plan voids it, and a replay is refused (`HITL_AUTHORIZATION_REPLAYED`).
+  Without an approval the answer is 403 with the stable code `SKILL_FREEZE_APPROVAL_REQUIRED`
+  ("freezing a skill needs a person's signed approval"); an approval for another skill is 409
+  `SKILL_FREEZE_MISMATCH`. The MCP tool `robot_freeze_skill` carries no approval, so it is
+  refused with `SKILL_FREEZE_APPROVAL_REQUIRED` and writes nothing (its name, description and
+  schema are unchanged). A device bearer may call the request with the propose scope and the
+  freeze with the authorize scope; the phone link does not offer either route yet. Skill files
+  already on disk load as before. The library call `intent.freeze_verified_skill` still writes
+  without an approval; no gate route uses it.
+
+- **A paired phone gets only JSON, a camera frame or the camera stream.** Round 2 scrubbed
+  every JSON reply but sent any other reply as it was: on a network bind a paired phone's
+  bearer could `GET /v1/compliance-pack` and receive the zip, whose signed `gate_receipt.json`
+  names the servo adapter's by-id port and serial number, and `GET /` or `/console` (the HTML
+  console) names `/dev/ttyACM0`. Now a device bearer gets only `application/json`,
+  `image/jpeg`, `image/png` and the MJPEG camera stream (`multipart/x-mixed-replace`). The
+  compliance pack and the console are refused before they run, and any other reply type (a
+  zip, a page, text, bytes) after the route answered, both 403 with the stable code
+  `DEVICE_REPLY_TYPE_REFUSED` ("this reply is for the robot's own screen, not for a paired
+  phone. Open it on the robot itself."). An error inside a route reaches a device bearer as
+  JSON 500 `GATE_ERROR`, not server text, and a reply header that names a device is dropped.
+  The phone link applies the same allow-list to every reply it passes on, the camera frame
+  included, so an older gate cannot send a phone anything else either. Callers on the robot
+  (no device bearer) get the pack and the console as before.
+
+- **The phone scrub knows more forms.** Also hidden now: any 127.0.0.0/8 address with a port,
+  `::ffff:127.0.0.1` and the long IPv6 loopback forms (`[0:0:0:0:0:0:0:1]:8787`), a short
+  serial in any case (`sn0001`), `S/N 123456` and `S/N:ABC123`, `serial: 5A7B0123` and
+  `Serial Number: A1B2C3`, a bare by-id or by-path name without its folder
+  (`usb-1a86_USB_Serial-if00-port0-5A7B012345`), URL-encoded device paths (`%2Fdev%2FttyACM0`),
+  and dict keys as well as values (keys that hide to the same words are numbered). A string
+  under a `serial`, `serial_number` or `sn` key is hidden whole. Signatures, base64 and plan
+  bytes stay untouched, and ordinary words (`usb-c`, `serial port`, versions, times) are left
+  alone. No gate reply was found to send any of these forms.
+
+- A chat `move_xyz` with no usable target falls back to the FK point of the current `home`
+  pose, not 0.9.1's typed home point (0.08, 0.0, 0.16), which the arm cannot reach.
+
+### Notes
+
+- **`home` and `ready` retuned.** With the real geometry their 0.9.1 joints put the tool at
+  x 0.341 m and x 0.352 m, past the `so-arm101` preset keep-in (x up to 0.34 m), which refused
+  the chess plan's last step (`pose=ready`), the autonomy runner's `ready` and a move with no
+  target (`home`). New joints (pan, lift, elbow, wrist, roll): `home` (0, -40, 40, 12, 0) at
+  (0.308, 0.012, 0.180) m, `ready` (0, -32, 45, 15, 0) at (0.303, 0.012, 0.115) m, both inside
+  every joint limit and IK safe range; their `tcp_xyz_m` is now their FK point. The keep-in was
+  not touched. Every named pose sits inside the preset keep-in with at least 15 mm to spare (a
+  test holds this), and test cells use the preset as shipped. The new joints have not yet been
+  run on Bob.
+- Chess reach on the default board of the chess bridge (board level with the base, IK within
+  5 mm, IK safe limits): hover 0/64 -> 16/64, grab 2/64 -> 24/64, place 0/64 -> 22/64. Only
+  ranks 1 to 3 (far from Bob) are reachable; the near ranks need more elbow than +53 degrees
+  or more wrist than +23.5. If Bob's base sits 0.15 m above the board, the same limits reach
+  hover 50/64, grab 64/64, place 62/64 (the chess bridge must apply `base_to_surface_m`).
+- The plugin's `world-model-sweep.mjs` still assumes 640x480 camera frames and its own arm
+  model; the plugin is under directory review and was not changed.
+- **Plugin follow-up (plugin files not changed here).** Plugin plans that carry joints plus a
+  pose or a point now get `TARGET_MISMATCH` from the MCP plan tools: the plugin's geometry
+  kernel (`scripts/geometry-kernel.mjs`: the arch moves, the wiggle scan, the learning sweep and
+  the auto-home) sends `joints_deg` with a `target_m` that is its own FK under its old link
+  model, which the gate's URDF FK no longer matches; partial joints get "cannot be checked".
+  This fails closed. `scripts/live-bridge.mjs` still holds the old `home` and `ready` joints.
+  Both belong in the plugin PR, with a `skill.freeze` card and the `SKILL_FREEZE_APPROVAL_REQUIRED`
+  words for any plugin flow that froze skills through `robot_freeze_skill`.
+
 ## [0.9.1] - 2026-12-12
 
 ### Added

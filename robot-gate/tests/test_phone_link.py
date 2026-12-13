@@ -2907,7 +2907,7 @@ class TestNoRealPorts(unittest.TestCase):
             with socket.socket() as s:
                 s.connect(("127.0.0.1", 9))  # any other port reaches the (recorded) real call
         self.assertEqual(calls, [("127.0.0.1", 9)])
-        self.assertEqual(port_guard.REAL_PORTS, {8785, 8795})
+        self.assertEqual(port_guard.REAL_PORTS, {8772, 8785, 8787, 8788, 8791, 8795})
 
 
 def test_graft_cell_url_is_not_in_a_tests_environment():

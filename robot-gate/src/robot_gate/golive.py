@@ -80,6 +80,12 @@ L3_NEXT = ("lower the cell's level first: on the phone, Drop to L0 and disarm, o
 #: The ``next`` values for which lowering the level comes first: a statement signed at L3 is
 #: voided by the demotion, and the arm step cannot be done at L3.
 L3_FIRST = ("l3_not_offered", "estop_statement", "arm")
+#: go-live turned the phone link on, that wrote gate.yaml, and the live check stopped counting.
+LIVE_CHECK_VOIDED_BY_LINK = (
+    "Turning the phone link on changed gate.yaml (the camera setting), so the live check from "
+    "before no longer counts. It runs again below."
+)
+
 #: The live check's status word (GET /v1/ready ``live_check.status``) in plain words.
 CHECK_STATUS_WORDS = {
     "expired": "it ran out",
@@ -1377,7 +1383,14 @@ class _GoLive:
             raise self.fail(f"{pc.NO_GATE_SENTENCE}: {safe_text(self.link_no_gate, 240)}. Nothing more was done.",
                             1, ["   Check it with robot-gate phone status."])
         if self.link is None:
+            live_before = step_done(ready, "live_check")
             self.turn_link_on()
+            # Turning the link on can write phone_link.camera to gate.yaml (0.10.0 auto camera).
+            # gate.yaml is part of the live check, so read the checklist again and decide from it,
+            # never from the reading taken before the link step.
+            ready = self.ready()
+            if live_before is True and step_done(ready, "live_check") is False:
+                self.mark(NOTE, LIVE_CHECK_VOIDED_BY_LINK)
 
         # A phone and an approver.
         approvers = ready.get("approvers") if isinstance(ready.get("approvers"), dict) else {}

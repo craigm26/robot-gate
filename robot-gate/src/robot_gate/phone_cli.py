@@ -48,7 +48,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, TextIO
 
@@ -644,6 +644,98 @@ def unit_camera_flag() -> bool:
     except (OSError, UnicodeDecodeError):
         return False
     return "--camera" in argv[1:]
+
+
+@dataclass
+class CameraChange:
+    """What ``phone on`` / ``phone pair`` did with gate.yaml ``phone_link.camera`` (0.10.0)."""
+
+    action: str  # turned_on, turned_off, kept, not_changed_armed, not_changed_unknown, no_source, failed
+    camera_on: bool
+    changed: bool = False
+    live_check_again: bool = False
+    lines: list[str] = field(default_factory=list)
+
+    def payload(self) -> dict[str, Any]:
+        return {"action": self.action, "camera_on": self.camera_on, "changed": self.changed,
+                "live_check_again": self.live_check_again}
+
+
+CAMERA_ARMED_LINE = ("The robot is armed (or in full auto), so the camera setting in gate.yaml was not changed. "
+                     "Disarm it or press HOLD, then run this again.")
+CAMERA_UNKNOWN_LINE = ("The gate did not say whether the robot is armed or in full auto, so the camera setting in "
+                       "gate.yaml was not changed.")
+CAMERA_LIVE_CHECK_LINE = ("gate.yaml is part of the live check, so this change voids it: run the live check again "
+                          "before a live move (robot-gate go-live).")
+
+
+def _gate_has_camera_source(ready: dict[str, Any] | None) -> bool:
+    """The running gate names at least one camera source it serves (GET /v1/ready camera.sources)."""
+    cam = (ready or {}).get("camera")
+    sources = cam.get("sources") if isinstance(cam, dict) else None
+    return isinstance(sources, list) and any(isinstance(x, str) and x for x in sources)
+
+
+def auto_camera(cell: Path, gate_url: str, camera_arg: bool | None) -> CameraChange:
+    """Turn the robot's camera on for paired phones (Craig 12-12).
+
+    Without a flag: when gate.yaml has no ``phone_link.camera`` and the gate has a camera source,
+    write ``camera: true``; an explicit ``camera: false`` is kept. ``--camera`` writes true and
+    ``--no-camera`` writes false. Only while the robot is not armed and not in full auto (the gate
+    must say so). A minimal edit: the file's other lines and comments stay as they are."""
+    from . import gate_yaml_edit as gye
+
+    path = Path(cell) / "gate.yaml"
+    try:
+        current = gye.camera_value(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 - unreadable: say so, change nothing
+        return CameraChange("failed", camera_in_gate_yaml(cell), lines=[
+            "  Camera:      gate.yaml could not be read, so the camera setting was not changed."])
+    ready, _err = fetch_json(f"{gate_url}/v1/ready")
+    if camera_arg is False:
+        want: bool | None = False
+    elif camera_arg is True:
+        want = True
+    elif current is False:
+        return CameraChange("kept", False)  # an explicit false is kept, quietly (as before)
+    elif current is True:
+        want = True
+    elif _gate_has_camera_source(ready):
+        want = True
+    else:
+        return CameraChange("no_source", False)  # nothing to show: stays off, quietly (as before)
+    if current is want:
+        on = want is True
+        return CameraChange("kept", on, lines=[
+            "  Camera:      on (gate.yaml phone_link.camera: paired phones may view the robot's camera)"] if on else [])
+    armed: bool | None
+    full_auto: bool | None
+    if ready is not None and isinstance(ready.get("mode"), str) and isinstance(ready.get("full_auto"), bool):
+        armed, full_auto = ready.get("mode") == "armed", ready["full_auto"]
+    else:
+        armed, full_auto = gate_motion(gate_url)
+    if armed or full_auto:
+        return CameraChange("not_changed_armed", camera_in_gate_yaml(cell), lines=[f"  Camera:      {CAMERA_ARMED_LINE}"])
+    if armed is None or full_auto is None:
+        return CameraChange("not_changed_unknown", camera_in_gate_yaml(cell), lines=[f"  Camera:      {CAMERA_UNKNOWN_LINE}"])
+    try:
+        changed = gye.write_camera(path, bool(want))
+    except (gye.GateYamlEditError, OSError) as exc:
+        return CameraChange("failed", camera_in_gate_yaml(cell), lines=[
+            f"  Camera:      gate.yaml was not changed: {_clean(str(exc), 160)}. "
+            f"Set phone_link: camera: {'true' if want else 'false'} by hand."])
+    cfg = _gate_config(cell)
+    watched = list(getattr(cfg, "watched_paths", None) or ["gate.yaml"])
+    again = changed and "gate.yaml" in watched
+    if want:
+        lines = ["  Camera:      on: wrote phone_link: camera: true to gate.yaml (paired phones may view the robot's "
+                 "camera; robot-gate phone on --no-camera turns it off)"]
+    else:
+        lines = ["  Camera:      off: wrote phone_link: camera: false to gate.yaml"]
+    if again:
+        lines.append(f"  {CAMERA_LIVE_CHECK_LINE}")
+    return CameraChange("turned_on" if want else "turned_off", bool(want), changed=changed,
+                        live_check_again=again, lines=lines)
 
 
 def _surfaces(args: Any) -> tuple[tuple[str, ...] | None, tuple[str, ...] | None]:
@@ -1722,24 +1814,32 @@ def cmd_on(args: Any, out: TextIO | None = None, *, wait_s: float = 10.0, stdin:
     replaced = created and (had_cert or (isinstance(prev_pin, str) and prev_pin != pin))
     extra_dirs = dict(state_dir=pdir if sdir_arg else None,
                       bearers_file=bearers_file_for(cell, bfile_arg) if bfile_arg else None)
-    # --camera / --no-camera decide; without either (and from phone pair and go-live, which pass
-    # their own arguments) the unit keeps what it says now.
+    # 0.10.0: the camera turns on by itself (gate.yaml phone_link.camera: true) when the gate has
+    # a camera source and gate.yaml does not say false; --camera / --no-camera write true / false.
+    # Never while the robot is armed or in full auto.
     camera_arg = getattr(args, "camera", None)
-    camera_flag = unit_camera_flag() if camera_arg is None else bool(camera_arg)
-    extra_dirs["camera"] = camera_flag
+    cam_change = auto_camera(cell, gate.url, camera_arg)
     # The gate sends a phone a frame only when gate.yaml offers the camera (FIXLIST-091 C2), so
     # that alone decides what this says, as /v1/ready does; the flag cannot turn it on.
     camera_on = camera_in_gate_yaml(cell)
+    # The link unit passes frames with --camera: on whenever gate.yaml offers the camera (unless
+    # --no-camera); otherwise it keeps what the unit says now.
+    if camera_arg is None:
+        camera_flag = True if camera_on else unit_camera_flag()
+    else:
+        camera_flag = bool(camera_arg)
+    extra_dirs["camera"] = camera_flag
     serve_line = " ".join(shlex.quote(a) for a in serve_argv(
         exe="robot-gate", cell=cell, gate_port=gate.port, port=port, bind=bind, host=host, ip=ip,
         surfaces=person, model_surfaces=model, **extra_dirs))
 
     if not user_manager_running():
         payload = {"ok": False, "link": "off", "reason": "no systemd user manager", "tls_sha256": pin,
-                   "serve": serve_line, "next": serve_line}
+                   "serve": serve_line, "camera": camera_on, "camera_change": cam_change.payload(), "next": serve_line}
         lines = ["This computer has no systemd user manager, so the phone link cannot run as a service here.",
                  "Run it yourself in a terminal and keep that terminal open:",
                  f"  {serve_line}",
+                 *cam_change.lines,
                  HOLD_LINE,
                  f"Next: {serve_line}"]
         _emit(payload, lines, as_json, out)
@@ -1829,7 +1929,7 @@ def cmd_on(args: Any, out: TextIO | None = None, *, wait_s: float = 10.0, stdin:
         "port": info.get("port"), "url": url, "bind": live_bind, "interface": iface,
         "tls_sha256": live["tls_sha256"], "certificate_created": created, "certificate_replaced": replaced,
         "unit": str(unit_path), "unit_changed": changed, "gate_unit": gate_unit, "linger": linger,
-        "camera": camera_on, "next": "robot-gate phone pair",
+        "camera": camera_on, "camera_change": cam_change.payload(), "next": "robot-gate phone pair",
     }
     cert_note = "  (new)" if created and not replaced else ""
     lines = [
@@ -1842,9 +1942,8 @@ def cmd_on(args: Any, out: TextIO | None = None, *, wait_s: float = 10.0, stdin:
         lines.append("  This is a new certificate: every phone must pair again (robot-gate phone pair).")
     lines.append(f"  Service:     {UNIT_NAME} (systemd user unit"
                  + (f", starts and stops with {gate_unit})" if gate_unit else ")"))
-    if camera_on:
-        lines.append("  Camera:      on (gate.yaml phone_link.camera: paired phones may view the robot's camera)")
-    elif camera_flag:
+    lines += cam_change.lines
+    if not camera_on and camera_flag and cam_change.action not in ("not_changed_armed", "not_changed_unknown", "failed"):
         lines.append("  Camera:      off: the gate sends a phone no frame until the cell's gate.yaml says "
                      "phone_link: camera: true (--camera alone does not turn it on)")
     lines += linger_lines("the phone link", user, linger)
@@ -2852,15 +2951,33 @@ class _PairRun:
                          extra=["   Check it with robot-gate phone status."])
 
     def ensure_link(self) -> dict[str, Any]:
-        assert self.pdir is not None
+        assert self.pdir is not None and self.cell is not None
+        # 0.10.0: the camera turns on by itself (see auto_camera); pairing refused an armed robot
+        # already, and auto_camera asks the gate again right before it writes.
+        camera_arg = getattr(self.args, "camera", None)
+        cam = auto_camera(self.cell, f"http://127.0.0.1:{self.port}", camera_arg)
+        for ln in cam.lines:
+            self.mark(OK if cam.camera_on and cam.action in ("turned_on", "kept") else NOTE, ln.strip())
         chk = check_link(self.pdir, gate_port=self.port)
         if chk.state == "not_itself":
             raise self.not_itself(chk.problem)
         if chk.state == "no_gate":
             raise self.no_gate(chk.problem)
         if chk.link is not None:
-            return chk.link
-        self.mark(NOTE, "The phone link is off. Turning it on now.")
+            # A running link passes frames only with --camera: start it again when that must change.
+            want_flag = camera_in_gate_yaml(self.cell) if camera_arg is None else bool(camera_arg)
+            if want_flag == unit_camera_flag() or (camera_arg is None and not want_flag):
+                return chk.link
+            if not (user_unit_dir() / UNIT_NAME).is_file():
+                # Not this user's link service (phone serve in a terminal): never restarted here.
+                self.mark(NOTE, "The running phone link was not started by robot-gate phone on, so it is left as it "
+                          "is. Start it with --camera to pass camera frames." if want_flag
+                          else "The running phone link was not started by robot-gate phone on, so it is left as it is.")
+                return chk.link
+            self.mark(NOTE, "The phone link starts again so it can pass camera frames." if want_flag
+                      else "The phone link starts again without camera frames.")
+        else:
+            self.mark(NOTE, "The phone link is off. Turning it on now.")
         buf = _Lines()
         on_args = SimpleArgs(self.args, json=False, new_certificate=False)
         rc = globals()["cmd_on"](on_args, buf, stdin=self.term.inp, stdout=self.term.out, ask=self.term.ask)

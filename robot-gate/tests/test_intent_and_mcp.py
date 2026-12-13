@@ -205,9 +205,10 @@ def test_mcp_stdio_full_closed_loop_session(tmp_path: Path) -> None:
     exec_payload = json.loads(by_id[5]["result"]["content"][0]["text"])
     assert exec_payload["succeeded"] is True and exec_payload["completed_steps"] == 2
 
+    # robot-gate 0.10.0 (G2): the MCP tool carries no person's approval, so a freeze is refused.
     freeze_payload = json.loads(by_id[6]["result"]["content"][0]["text"])
-    assert freeze_payload["ok"] is True
-    assert (tmp_path / "skills" / "mcp_pick_place.yaml").exists()
+    assert freeze_payload["ok"] is False and freeze_payload["code"] == "SKILL_FREEZE_APPROVAL_REQUIRED"
+    assert not (tmp_path / "skills" / "mcp_pick_place.yaml").exists()
 
     audit_payload = json.loads(by_id[7]["result"]["content"][0]["text"])
     assert audit_payload["valid"] is True
@@ -230,5 +231,7 @@ def test_http_plan_endpoints(tmp_path: Path) -> None:
     # Dry-run -> execute -> freeze -> list skills
     assert client.post("/v1/plan/dry-run", json=plan_payload).json()["approved"] is True
     assert client.post("/v1/plan/execute", json=plan_payload).json()["succeeded"] is True
-    assert client.post("/v1/skills/freeze", json={"skill_name": "http_move"}).status_code == 200
-    assert "http_move.yaml" in client.get("/v1/skills").json()["skills"]
+    # robot-gate 0.10.0 (G2): the token alone cannot freeze; a person's skill.freeze approval is needed.
+    refused = client.post("/v1/skills/freeze", json={"skill_name": "http_move"})
+    assert refused.status_code == 403 and refused.json()["code"] == "SKILL_FREEZE_APPROVAL_REQUIRED"
+    assert "http_move.yaml" not in client.get("/v1/skills").json()["skills"]

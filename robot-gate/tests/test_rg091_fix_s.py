@@ -533,7 +533,7 @@ def test_s8_a_hold_ends_the_arrival_wait_at_once(l2, monkeypatch) -> None:
 
 # --- S9: a point the IK cannot reach is refused; the checks use the commanded joints' FK -------
 
-UNREACHABLE = [0.20, 0.02, 0.09]  # the IK's best joints land about 11 cm away
+UNREACHABLE = [0.20, 0.02, 0.09]  # the IK's best joints land about 7 cm away (0.10.0 URDF model)
 
 
 def test_s9_a_bob_move_dry_run_to_an_unreachable_point_is_refused_before_any_card(l2) -> None:
@@ -559,7 +559,7 @@ def test_s9_a_live_bob_move_to_an_unreachable_point_writes_nothing(l2) -> None:
 
 
 def test_s9_the_card_and_the_checks_describe_the_commanded_joints(l2) -> None:
-    point = [0.3122, 0.0, 0.05]  # at the edge of reach: the IK's joints land 4.4 mm away
+    point = [0.26, 0.0, 0.05]  # at the edge of reach (0.10.0 URDF model): the IK's joints land 4.2 mm away
     code, v = l2.runtime.move_bob(xyz_m=point, preview_only=True)
     assert v["decision"] == "ALLOW"
     fk = RobotGateRuntime._bob_fk_xyz_m(v["joints_deg"])

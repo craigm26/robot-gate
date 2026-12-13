@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import logging
 import functools
 from urllib.parse import urlparse
 import hmac
@@ -109,6 +110,9 @@ from .gate_decisions import ALLOW as _GD_ALLOW
 from .hitl import (
     CODE_PLAN_MISMATCH,
     CODE_REQUIRED,
+    CODE_SKILL_FREEZE_MISMATCH,
+    CODE_SKILL_FREEZE_REQUIRED,
+    TOOL_SKILL_FREEZE,
     DEFAULT_PROPOSER,
     PLAN_KIND_BOB_MOVE,
     PLAN_KIND_GRIPPER,
@@ -223,8 +227,12 @@ CONTACT_RESISTANCE_SAFETY_NOTICE = (
     "mechanical stops, or a hardwired ISO 13850 E-stop."
 )
 
-# Bob (SO-ARM101) measured physical IK safe ranges (calibrated on hardware;
-# keeps analytical IK clear of mechanical stops such as wrist_flex ~+26 deg).
+# Bob (SO-ARM101) IK safe ranges, in gate joint degrees (the frame every joint command and
+# BOB_JOINT_LIMITS_DEG use). The IK computes in the URDF frame and converts to gate degrees before
+# it checks these (robot-gate 0.10.0), so the joints and the limits are in one frame.
+# Provenance: so-arm101-actuator SAFE_RANGE_RAD (2026-05-10), possibly measured with zero at tick
+# 2048 rather than Bob's zero steps; the shoulder_lift +70 was re-verified on Bob in gate degrees.
+# The stage 1 servo survey reads the EEPROM limits that settle it. Unchanged here; never widened.
 BOB_IK_SAFE_LIMITS_DEG: dict[str, tuple[float, float]] = {
     "shoulder_pan": (-80.0, 80.0),
     "shoulder_lift": (-51.0, 70.0),
@@ -232,41 +240,132 @@ BOB_IK_SAFE_LIMITS_DEG: dict[str, tuple[float, float]] = {
     "wrist_flex": (-53.0, 23.5),
     "wrist_roll": (-110.0, 85.0),
 }
+#: The frame BOB_IK_SAFE_LIMITS_DEG are applied in.
+BOB_IK_SAFE_LIMITS_FRAME = "gate_deg"
 
-# Bob (SO-ARM101) kinematic link lengths (m) from ROBOT.md (d1=60, a1=125, a2=125, a3+roll+tip=120).
-BOB_KIN_D1_M = 0.060
-BOB_KIN_L1_M = 0.125
-BOB_KIN_L2_M = 0.125
-BOB_KIN_L3_M = 0.120
+# One arm model for every caller (robot-gate 0.10.0): the official SO-101 URDF (arm_model.py).
+# The 0.9.1 link lengths (d1 60, 125, 125, 120 mm, zero = arm straight out) are gone.
+from . import arm_model as bob_arm_model  # noqa: E402
 
-# Safe desk-verified named poses for Bob (SO-ARM101) strictly inside Envelope 0.2 keep-in
-# and well above table_surface_keepout (Z > 0.00 m).
+
+def bob_ik_limits_deg() -> dict[str, tuple[float, float]]:
+    """IK limits in gate degrees: the IK safe ranges inside the hard joint limits (never wider)."""
+    out: dict[str, tuple[float, float]] = {}
+    for jn, (lo, hi) in BOB_IK_SAFE_LIMITS_DEG.items():
+        hlo, hhi = BOB_JOINT_LIMITS_DEG[jn]
+        out[jn] = (max(lo, hlo), min(hi, hhi))
+    return out
+
+
+def bob_named_pose_xyz_m(name: str) -> tuple[float, float, float]:
+    """A named pose's tool point, computed by FK from its joints (never the typed tcp_xyz_m)."""
+    return bob_arm_model.fk_gate_xyz_m(BOB_NAMED_POSES[name]["joints_deg"])
+
+
+def bob_named_pose_report() -> dict[str, dict[str, Any]]:
+    """Per named pose: the FK point, the typed point, and whether they disagree (by more than
+    arm_model.NAMED_POSE_TOLERANCE_M). The typed point is reported, never used for a check."""
+    out: dict[str, dict[str, Any]] = {}
+    for name, spec in BOB_NAMED_POSES.items():
+        fk = bob_named_pose_xyz_m(name)
+        typed = spec.get("tcp_xyz_m")
+        diff = math.dist(fk, [float(v) for v in typed]) if isinstance(typed, (list, tuple)) and len(typed) == 3 else None
+        out[name] = {
+            "fk_xyz_m": list(fk),
+            "typed_tcp_xyz_m": list(typed) if typed is not None else None,
+            "typed_off_by_mm": round(diff * 1000.0, 1) if diff is not None else None,
+            "typed_disagrees": bool(diff is not None and diff > bob_arm_model.NAMED_POSE_TOLERANCE_M),
+        }
+    return out
+
+
+#: Largest base_to_surface_m the gate accepts (a declared height beyond this is a typo).
+BOB_BASE_TO_SURFACE_MAX_M = 2.0
+
+
+def base_to_surface_from_manifest(manifest: Any, embodiment: str | None = None) -> tuple[float | None, str | None]:
+    """The optional ``kinematics: {base_to_surface_m: H}`` in the signed ROBOT.md: how far the arm's
+    base (URDF base_link, its bottom face) sits above the surface it works on, metres. Read from
+    the embodiment's own ``kinematics`` first, then the top level. No default: absent is None."""
+    data = getattr(manifest, "data", None)
+    data = data if isinstance(data, dict) else {}
+    blocks: list[Any] = []
+    embs = data.get("embodiments")
+    if isinstance(embs, dict) and embodiment and isinstance(embs.get(embodiment), dict):
+        blocks.append(embs[embodiment].get("kinematics"))
+    blocks.append(data.get("kinematics"))
+    for blk in blocks:
+        if isinstance(blk, dict) and "base_to_surface_m" in blk:
+            v = blk.get("base_to_surface_m")
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+                return None, f"kinematics.base_to_surface_m must be a number of metres, got {v!r}"
+            if not 0.0 <= float(v) <= BOB_BASE_TO_SURFACE_MAX_M:
+                return None, f"kinematics.base_to_surface_m must be in [0, {BOB_BASE_TO_SURFACE_MAX_M}] m, got {v!r}"
+            return float(v), None
+    return None, None
+
+
+def bob_surface_facts(base_to_surface_m: float | None, problem: str | None) -> dict[str, Any]:
+    """The surface block of arm status: declared or not, its z in the base frame, and the named
+    poses' heights above it (only when declared)."""
+    if base_to_surface_m is None:
+        return {
+            "declared": False,
+            "base_to_surface_m": None,
+            "surface_z_m": None,
+            "problem": problem,
+            "note": "No kinematics.base_to_surface_m in ROBOT.md: the gate assumes no surface height.",
+        }
+    surface_z = -base_to_surface_m
+    return {
+        "declared": True,
+        "base_to_surface_m": base_to_surface_m,
+        "surface_z_m": round(surface_z, 4),
+        "problem": None,
+        "named_pose_height_above_surface_m": {
+            k: round(bob_named_pose_xyz_m(k)[2] - surface_z, 4) for k in BOB_NAMED_POSES
+        },
+        # The chess plan gives heights above the board: base-frame z = height - base_to_surface_m.
+        "chess_z_rule": "z_base = height_above_surface - base_to_surface_m",
+    }
+
+
+# Named poses for Bob (SO-ARM101). Each pose is checked at the point its joints reach by FK
+# (bob_named_pose_xyz_m). ``tcp_xyz_m`` is a typed point: kept as data and reported
+# (bob_named_pose_report) when it disagrees with FK, never used for a check. 0.10.0 retuned the
+# joints of ``home`` and ``ready`` so their FK point sits inside the so-arm101 preset keep-in with
+# at least 15 mm to spare (x <= 0.32 m), and typed their FK point; they have not yet been run on
+# Bob. ``inspect_mat`` and ``retract`` keep their 0.9.1 joints and typed points.
 BOB_NAMED_POSES: dict[str, dict[str, Any]] = {
     "home": {
         "label": "Home (Neutral Upright)",
         "description": "Centered upright neutral pose well clear of the workbench surface.",
         "joints_deg": {
             "shoulder_pan": 0.0,
-            "shoulder_lift": -25.0,
-            "elbow_flex": 30.0,
-            "wrist_flex": 0.0,
+            "shoulder_lift": -40.0,
+            "elbow_flex": 40.0,
+            "wrist_flex": 12.0,
             "wrist_roll": 0.0,
         },
         "gripper_pct": 50.0,
-        "tcp_xyz_m": [0.08, 0.00, 0.16],
+        # FK of the joints above (0.10.0 retune: was lift -25, elbow 30, wrist 0 at x 0.341 m,
+        # past the so-arm101 preset keep-in x 0.34 m).
+        "tcp_xyz_m": [0.308, 0.012, 0.180],
     },
     "ready": {
         "label": "Ready (Bench Task Pose)",
         "description": "Balanced forward work-ready pose above center of inspection mat.",
         "joints_deg": {
             "shoulder_pan": 0.0,
-            "shoulder_lift": -10.0,
-            "elbow_flex": 40.0,
-            "wrist_flex": -20.0,
+            "shoulder_lift": -32.0,
+            "elbow_flex": 45.0,
+            "wrist_flex": 15.0,
             "wrist_roll": 0.0,
         },
         "gripper_pct": 60.0,
-        "tcp_xyz_m": [0.16, 0.00, 0.14],
+        # FK of the joints above (0.10.0 retune: was lift -10, elbow 40, wrist -20 at x 0.352 m,
+        # past the so-arm101 preset keep-in x 0.34 m).
+        "tcp_xyz_m": [0.303, 0.012, 0.115],
     },
     "inspect_mat": {
         "label": "Inspect Mat (Camera Down)",
@@ -306,6 +405,11 @@ BOB_TRUST_CAPS: dict[int, dict[str, int]] = {
 
 #: A point the IK's joints miss (by their forward kinematics) by more than this is refused.
 BOB_IK_REACH_TOLERANCE_M = 0.005
+
+#: When a move names a pose or a point together with joints, the joints are what move: the gate
+#: checks their FK point, and refuses (TARGET_MISMATCH) a named pose or xyz_m farther than this
+#: from it. The same 5 mm rule as the IK.
+BOB_TARGET_MATCH_TOLERANCE_M = BOB_IK_REACH_TOLERANCE_M
 
 BOB_LIVE_PREFLIGHT_MIN_V = 10.5
 BOB_LIVE_PREFLIGHT_MAX_TEMP_C = 60.0
@@ -774,6 +878,43 @@ class FeetechSTS3215Bus:
         return self._offline_servo_row(
             sid, jname, "FAULT", error="READ_DATA timeout or malformed frame after PING"
         )
+
+    def _survey_port_present(self, port: str) -> bool:
+        return os.path.exists(port)
+
+    def _survey_open(self, port: str) -> int:
+        return self._open_port(port)
+
+    def _survey_close(self, handle: Any) -> None:
+        os.close(handle)
+
+    def _survey_exchange(self, handle: Any, tx: bytes, rx_len: int) -> bytes:
+        """One read-only packet out, its answer in (the survey builds only PING and READ)."""
+        assert termios is not None
+        termios.tcflush(handle, termios.TCIOFLUSH)
+        os.write(handle, tx)
+        return _read_exact_nonblocking(handle, rx_len, 0.06)
+
+    def survey_servos(self, *, sim_positions_deg: dict[str, float] | None = None) -> dict[str, Any]:
+        """Read-only servo survey (stage 1): position, load, current (0x45), voltage, temperature,
+        EEPROM angle limits and offset, per servo, on the configured port under the bus lock.
+        With no servo port present, plain sim values marked ``sim``."""
+        from . import servo_survey
+
+        port = self.default_port
+        joints = list(BOB_STS3215_JOINTS)
+        if not self._survey_port_present(port):
+            return servo_survey.sim_survey(joints, sim_positions_deg or {}, port=port,
+                                           why=f"{port} not present")
+        with self._bus_lock:
+            handle = self._survey_open(port)
+            try:
+                def exchange(tx: bytes, rx_len: int) -> bytes:
+                    return self._survey_exchange(handle, tx, rx_len)
+
+                return servo_survey.run_survey(exchange, joints, port=port)
+            finally:
+                self._survey_close(handle)
 
     def steps_to_gripper_pct(self, steps: int) -> float:
         span = max(1, self.open_steps - self.close_steps)
@@ -1495,22 +1636,44 @@ class GripperCameraManager:
             except Exception:
                 pass
 
-    def render_placeholder_jpeg(self, subtitle: str = "Gripper Camera Offline - Waiting for /dev/video*") -> bytes:
-        """Render a crisp Warm Workshop status JPEG using Pillow (always valid JPEG, never 500)."""
+    @staticmethod
+    def placeholder_lines(subtitle: str) -> list[str]:
+        """Every line of text the offline placeholder JPEG prints. Fixed words only: never a
+        device path, a by-id name or a URL (the picture goes to paired phones; D2). A subtitle
+        that names one is replaced."""
+        from .cameras import DEVICE_LEAK
+
+        sub = str(subtitle or "").strip() or "Gripper camera offline"
+        if DEVICE_LEAK.search(sub) or "/" in sub:
+            sub = "Camera offline"
+        return [
+            "GRAFT ROBOTICS  |  BOB GRIPPER CAMERA",
+            "CAMERA OFFLINE / NO SIGNAL",
+            sub[:72],
+            "Plug the USB camera into the robot computer and refresh.",
+            f"Timestamp (UTC): {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
+            "Deterministic L0 OBSERVE telemetry - zero actuator motion commanded.",
+        ]
+
+    def render_placeholder_jpeg(self, subtitle: str = "Gripper camera offline") -> bytes:
+        """Render a crisp Warm Workshop status JPEG using Pillow (always valid JPEG, never 500).
+        Its text is :meth:`placeholder_lines`."""
         from PIL import Image, ImageDraw
+
+        lines = self.placeholder_lines(subtitle)
 
         w, h = self._width, self._height
         img = Image.new("RGB", (w, h), (245, 242, 235))  # #F5F2EB Warm Workshop paper
         draw = ImageDraw.Draw(img)
         draw.rectangle([20, 20, w - 20, h - 20], fill=(255, 253, 249), outline=(218, 210, 195), width=2)
         draw.rectangle([20, 20, w - 20, 74], fill=(31, 111, 74))  # #1F6F4A moss header
-        draw.text((38, 38), "GRAFT ROBOTICS  |  BOB GRIPPER CAMERA", fill=(255, 253, 249))
+        draw.text((38, 38), lines[0], fill=(255, 253, 249))
         draw.rounded_rectangle([38, 102, 226, 134], radius=12, fill=(253, 235, 228), outline=(232, 93, 42), width=2)
-        draw.text((54, 112), "CAMERA OFFLINE / NO SIGNAL", fill=(194, 65, 12))
-        draw.text((38, 160), subtitle[:72], fill=(24, 23, 21))
-        draw.text((38, 192), "Plug USB gripper camera into Pi 5 (/dev/video0) and click Refresh.", fill=(87, 82, 74))
-        draw.text((38, 224), f"Timestamp (UTC): {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}", fill=(87, 82, 74))
-        draw.text((38, h - 54), "Deterministic L0 OBSERVE telemetry - zero actuator motion commanded.", fill=(31, 111, 74))
+        draw.text((54, 112), lines[1], fill=(194, 65, 12))
+        draw.text((38, 160), lines[2], fill=(24, 23, 21))
+        draw.text((38, 192), lines[3], fill=(87, 82, 74))
+        draw.text((38, 224), lines[4], fill=(87, 82, 74))
+        draw.text((38, h - 54), lines[5], fill=(31, 111, 74))
         out = io.BytesIO()
         img.save(out, format="JPEG", quality=85)
         return out.getvalue()
@@ -1548,8 +1711,8 @@ class GripperCameraManager:
             age_ms = int((now - self._latest_monotonic) * 1000) if self._latest_jpeg is not None else None
             if self._latest_jpeg is not None and (now - self._latest_monotonic) < 5.0:
                 return self._latest_jpeg, True, self._device, age_ms
-            err = self._error or "Gripper camera not detected on /dev/video*"
-        return self.render_placeholder_jpeg(err), False, None, age_ms
+        # Fixed words: the error text can list candidate device paths (D2).
+        return self.render_placeholder_jpeg("Gripper camera offline"), False, None, age_ms
 
     def get_frame_jpeg(self, *, wait_s: float = 1.8) -> tuple[bytes, bool, str | None]:
         self.ensure_started(wait_s=wait_s)
@@ -1557,8 +1720,7 @@ class GripperCameraManager:
             now = time.monotonic()
             if self._latest_jpeg is not None and (now - self._latest_monotonic) < 5.0:
                 return self._latest_jpeg, True, self._device
-            err = self._error or "Gripper camera not detected on /dev/video*"
-        return self.render_placeholder_jpeg(err), False, None
+        return self.render_placeholder_jpeg("Gripper camera offline"), False, None
 
 
 def _serialize_any(obj: Any) -> Any:
@@ -3728,6 +3890,49 @@ class RobotGateRuntime:
             self._ready_cache.get("watchdog", (self.watchdog_url,), lambda: self._watchdog_blocks_motion()[0])
         )
 
+    def survey_busy_reason(self) -> str | None:
+        """Why the read-only servo survey must wait (None when it may read now)."""
+        run = getattr(self, "_sequence_run", None)
+        if run is not None and getattr(run, "running", False):
+            return "a bob.sequence is running"
+        if self.hitl.moves_in_flight() > 0:
+            return "a move is in flight"
+        if getattr(self.full_auto, "session", None) is not None:
+            return "full auto is on"
+        if bool(getattr(self.autonomy_runner, "running", False)):
+            return "the autonomy runner is on"
+        return None
+
+    def servo_survey(self) -> tuple[int, dict[str, Any]]:
+        """Stage 1 read-only servo survey through the bus owner (console route). Refused while a
+        bob.sequence runs or a move is in flight. Sends only PING and READ packets."""
+        why = self.survey_busy_reason()
+        if why is not None:
+            return 409, deny_body("SERVO_SURVEY_BUSY", f"the servo survey waits: {why}; nothing was read")
+        bus = self.servo_bus
+        survey = getattr(bus, "survey_servos", None)
+        sim_pos = dict(getattr(self, "simulated_arm_joints_deg", {}) or {})
+        try:
+            if survey is None:
+                from . import servo_survey as _ss
+
+                body = _ss.sim_survey(list(BOB_STS3215_JOINTS), sim_pos,
+                                      port=str(getattr(bus, "default_port", "")), why="this bus has no survey")
+            else:
+                body = survey(sim_positions_deg=sim_pos)
+        except Exception as exc:  # noqa: BLE001 - a bus fault is an answer, not a crash
+            return 503, deny_body("SERVO_SURVEY_FAILED", f"the servo survey could not read the bus: {type(exc).__name__}")
+        append_audit_record(
+            self.root / self.config.audit_path,
+            event="servo.survey",
+            decision="READ",
+            details={"sim": bool(body.get("sim")), "online_servos": body.get("online_servos"),
+                     "port": body.get("port")},
+        )
+        body["is_hardware_estop"] = False
+        body["iso_13850_notice"] = SAFETY_BOUNDARY_STATEMENT
+        return 200, body
+
     def busy_reason(self) -> str | None:
         """Why the robot cannot take a live check or a new baseline now (None when it can).
         Reads flags only; takes no lock."""
@@ -3870,7 +4075,7 @@ class RobotGateRuntime:
                 "steps": steps,
                 "next": nxt,
             }
-        return {
+        doc = {
             "schema": READY_SCHEMA,
             "ts_ms": now_ms,
             "robot": {"ruri": facts["ruri"], "cell_id": facts["cell_id"]},
@@ -3924,8 +4129,33 @@ class RobotGateRuntime:
             "camera": {
                 "offered": camera_on_in_gate_yaml(self.root),
                 "sources": self.cameras.names(),
+                # 0.10.0, added: the newest cached frame size per HTTP source (the OAK-D colour
+                # stream is 640x360), read from the JPEG header; null before a first frame.
+                "frame_sizes": self.cameras.frame_sizes(),
             },
         }
+        if device is not None:
+            doc = self._ready_for_device(doc)
+        return doc
+
+    @staticmethod
+    def _ready_for_device(doc: dict[str, Any]) -> dict[str, Any]:
+        """``/v1/ready`` for a device bearer (a paired phone): no serial port name, no by-id path
+        (it carries the adapter's serial number), no reason that quotes one, and every other
+        string that names a device path or a loopback URL hidden (cameras.scrub_for_device).
+        ``serial_port_set`` says whether a port is chosen. Callers on the robot itself (no device
+        bearer: go-live, the console) get the full document (robot-gate 0.10.0, D2)."""
+        from .cameras import scrub_for_device
+
+        out = dict(doc)
+        lc = dict(out.get("live_check") or {})
+        if lc:
+            lc["serial_port_set"] = bool(lc.get("serial_port"))
+            lc["serial_port"] = None
+            lc["serial_by_id"] = []
+            lc["serial_not_chosen_reason"] = None
+            out["live_check"] = lc
+        return scrub_for_device(out)
 
     def _ready_hold(self, latched: bool) -> dict[str, Any]:
         last = self.last_hold
@@ -6631,10 +6861,25 @@ class RobotGateRuntime:
                     }
                 )
             cur_joint_map = {str(row["name"]): float(row["position_deg"]) for row in joints_view}
+            pose_report = bob_named_pose_report()
+            surface_m, surface_problem = self._bob_base_to_surface()
             return {
                 "embodiment": rid,
                 "active_pose": self.simulated_arm_pose,
                 "joints": joints_view,
+                # 0.10.0: the one arm model, the named-pose check (typed vs FK) and the surface.
+                "arm_model": {
+                    **bob_arm_model.model_facts(),
+                    "ik_limits_deg": {k: list(v) for k, v in bob_ik_limits_deg().items()},
+                    "ik_limits_frame": BOB_IK_SAFE_LIMITS_FRAME,
+                    "ik_reach_tolerance_m": BOB_IK_REACH_TOLERANCE_M,
+                },
+                "named_pose_check": {
+                    "tolerance_m": bob_arm_model.NAMED_POSE_TOLERANCE_M,
+                    "typed_points_disagree": sorted(k for k, v in pose_report.items() if v["typed_disagrees"]),
+                    "poses": pose_report,
+                },
+                "surface": bob_surface_facts(surface_m, surface_problem),
                 "physical_bench_pose": self._bob_physical_bench_pose(cur_joint_map),
                 "contact_resistance": contact_resistance,
                 "named_poses": {
@@ -6642,7 +6887,10 @@ class RobotGateRuntime:
                         "name": k,
                         "label": v["label"],
                         "description": v["description"],
-                        "tcp_xyz_m": list(v["tcp_xyz_m"]),
+                        # 0.10.0: the FK point of the pose's joints (what the gate checks).
+                        "tcp_xyz_m": list(bob_named_pose_xyz_m(k)),
+                        "typed_tcp_xyz_m": list(v["tcp_xyz_m"]),
+                        "typed_disagrees": pose_report[k]["typed_disagrees"],
                         "joints_deg": dict(v["joints_deg"]),
                         "gripper_pct": v["gripper_pct"],
                     }
@@ -6661,142 +6909,39 @@ class RobotGateRuntime:
                 "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
             }
 
+    def _bob_base_to_surface(self, manifest: Any = None) -> tuple[float | None, str | None]:
+        """``kinematics.base_to_surface_m`` from ROBOT.md: (value, None), (None, None) when not
+        declared, or (None, problem) when declared but not a number in [0, 2] m."""
+        if manifest is None:
+            try:
+                manifest = load_manifest(self.root / self.config.manifest_path)
+            except Exception:  # noqa: BLE001 - no manifest: nothing declared
+                return None, None
+        return base_to_surface_from_manifest(manifest, self.config.embodiment)
+
     @staticmethod
     def _bob_fk_xyz_m(joints_deg: dict[str, float]) -> tuple[float, float, float]:
-        """Exact SO-ARM101 forward kinematics matching ROBOT.md (+Y pitch pitches downward toward -Z)."""
-        pan = math.radians(float(joints_deg.get("shoulder_pan", 0.0)))
-        t1 = math.radians(float(joints_deg.get("shoulder_lift", 0.0)))
-        t12 = t1 + math.radians(float(joints_deg.get("elbow_flex", 0.0)))
-        t123 = t12 + math.radians(float(joints_deg.get("wrist_flex", 0.0)))
-        r = (
-            BOB_KIN_L1_M * math.cos(t1)
-            + BOB_KIN_L2_M * math.cos(t12)
-            + BOB_KIN_L3_M * math.cos(t123)
-        )
-        z = (
-            BOB_KIN_D1_M
-            - BOB_KIN_L1_M * math.sin(t1)
-            - BOB_KIN_L2_M * math.sin(t12)
-            - BOB_KIN_L3_M * math.sin(t123)
-        )
-        return (round(r * math.cos(pan), 4), round(r * math.sin(pan), 4), round(z, 4))
+        """Bob's tool point for gate joint degrees: the one arm model (SO-101 URDF, arm_model.py)."""
+        return bob_arm_model.fk_gate_xyz_m(joints_deg)
 
     @staticmethod
     def _bob_physical_bench_pose(joints_deg: dict[str, float]) -> dict[str, float]:
-        """Calibrated physical SO-ARM101 bench-frame pose (0 PL/SIL read-only telemetry).
-
-        Empirically calibrated on Bob: shoulder_lift=0 points vertical up (+Z),
-        elbow_flex=0 is 90 deg forward from upper arm, positive pan moves left (+left_mm),
-        and vertical_pitch_deg=180 points dead-vertical downward.
-        """
-        pan_rad = math.radians(float(joints_deg.get("shoulder_pan", 0.0)))
-        lift = float(joints_deg.get("shoulder_lift", 0.0))
-        elbow = float(joints_deg.get("elbow_flex", 0.0))
-        wrist = float(joints_deg.get("wrist_flex", 0.0))
-        t1 = math.radians(lift)
-        t2 = math.radians(lift + 90.0 + elbow)
-        t3 = math.radians(lift + 90.0 + elbow + wrist)
-        l1_mm = BOB_KIN_L1_M * 1000.0
-        l2_mm = BOB_KIN_L2_M * 1000.0
-        l3_mm = 90.0
-        d1_mm = BOB_KIN_D1_M * 1000.0
-        radial_mm = l1_mm * math.sin(t1) + l2_mm * math.sin(t2) + l3_mm * math.sin(t3)
-        height_rel_mm = d1_mm + l1_mm * math.cos(t1) + l2_mm * math.cos(t2) + l3_mm * math.cos(t3)
-        return {
-            "forward_mm": round(radial_mm * math.cos(pan_rad), 2),
-            "left_mm": round(radial_mm * math.sin(pan_rad), 2),
-            "height_rel_mm": round(height_rel_mm, 2),
-            "radial_mm": round(radial_mm, 2),
-            "vertical_pitch_deg": round(lift + 90.0 + elbow + wrist, 2),
-        }
+        """Physical SO-ARM101 bench-frame pose (0 PL/SIL read-only telemetry), from the same model
+        as every check (arm_model.bench_pose). ``left_mm`` is +y; which way + pan turns is
+        arm_model.BOB_PAN_SIGN (not yet measured on Bob)."""
+        return bob_arm_model.bench_pose(joints_deg)
 
     @staticmethod
     def _bob_ik_joints_deg(xyz_m: tuple[float, float, float]) -> dict[str, float]:
-        """Manifest-consistent analytical SO-ARM101 inverse kinematics.
+        """SO-ARM101 inverse kinematics on the one arm model (arm_model.ik_gate).
 
-        Uses Bob's verified +Y-down pitch convention (positive shoulder_lift,
-        elbow_flex, and wrist_flex pitch the gripper downward toward the table)
-        and stays strictly within BOB_IK_SAFE_LIMITS_DEG (including the ~26 deg
-        physical wrist_flex ceiling) while favoring steep downward pitch for
-        tabletop inspection and grasping.
+        Steepest approach first, inside the IK safe ranges in gate degrees (including the
+        wrist_flex +23.5 deg ceiling). For a point it cannot reach it returns the closest clamped
+        joints; the caller compares their FK with the target (the 5 mm IK_UNREACHABLE rule).
         """
-        x, y, z = float(xyz_m[0]), float(xyz_m[1]), float(xyz_m[2])
-        pan_lo, pan_hi = BOB_IK_SAFE_LIMITS_DEG["shoulder_pan"]
-        lift_lo, lift_hi = BOB_IK_SAFE_LIMITS_DEG["shoulder_lift"]
-        elb_lo, elb_hi = BOB_IK_SAFE_LIMITS_DEG["elbow_flex"]
-        wrist_lo, wrist_hi = BOB_IK_SAFE_LIMITS_DEG["wrist_flex"]
-
-        pan_deg = math.degrees(math.atan2(y, x)) if (abs(x) + abs(y)) > 1e-6 else 0.0
-        pan_deg = max(pan_lo, min(pan_hi, pan_deg))
-        pan_rad = math.radians(pan_deg)
-        r_tgt = x * math.cos(pan_rad) + y * math.sin(pan_rad)
-
-        best_exact: tuple[tuple[int, int], dict[str, float]] | None = None
-        best_approx: tuple[tuple[float, int], dict[str, float]] | None = None
-
-        for phi_deg in range(75, -16, -1):
-            phi = math.radians(phi_deg)
-            r_w = r_tgt - BOB_KIN_L3_M * math.cos(phi)
-            z_w = z + BOB_KIN_L3_M * math.sin(phi)
-            dz_w = BOB_KIN_D1_M - z_w
-            d2 = r_w * r_w + dz_w * dz_w
-            if d2 < 1e-8:
-                continue
-            cos_e = (d2 - BOB_KIN_L1_M * BOB_KIN_L1_M - BOB_KIN_L2_M * BOB_KIN_L2_M) / (
-                2.0 * BOB_KIN_L1_M * BOB_KIN_L2_M
-            )
-            for sign in (1.0, -1.0):
-                t2 = sign * math.acos(max(-1.0, min(1.0, cos_e)))
-                t1 = math.atan2(dz_w, r_w) - math.atan2(
-                    BOB_KIN_L2_M * math.sin(t2),
-                    BOB_KIN_L1_M + BOB_KIN_L2_M * math.cos(t2),
-                )
-                t3 = phi - t1 - t2
-                d1_d = math.degrees(t1)
-                d2_d = math.degrees(t2)
-                d3_d = math.degrees(t3)
-                in_limits = (
-                    -1.0 <= cos_e <= 1.0
-                    and lift_lo <= d1_d <= lift_hi
-                    and elb_lo <= d2_d <= elb_hi
-                    and wrist_lo <= d3_d <= wrist_hi
-                )
-                if in_limits:
-                    cand = {
-                        "shoulder_pan": round(pan_deg, 2),
-                        "shoulder_lift": round(d1_d, 2),
-                        "elbow_flex": round(d2_d, 2),
-                        "wrist_flex": round(d3_d, 2),
-                        "wrist_roll": 0.0,
-                    }
-                    score = (1 if sign > 0 else 0, phi_deg)
-                    if best_exact is None or score > best_exact[0]:
-                        best_exact = (score, cand)
-                else:
-                    cand = {
-                        "shoulder_pan": round(pan_deg, 2),
-                        "shoulder_lift": round(max(lift_lo, min(lift_hi, d1_d)), 2),
-                        "elbow_flex": round(max(elb_lo, min(elb_hi, d2_d)), 2),
-                        "wrist_flex": round(max(wrist_lo, min(wrist_hi, d3_d)), 2),
-                        "wrist_roll": 0.0,
-                    }
-                    fx, fy, fz = RobotGateRuntime._bob_fk_xyz_m(cand)
-                    err = math.sqrt((fx - x) ** 2 + (fy - y) ** 2 + (fz - z) ** 2)
-                    approx_score = (round(err, 4), -phi_deg)
-                    if best_approx is None or approx_score < best_approx[0]:
-                        best_approx = (approx_score, cand)
-
-        chosen = (
-            best_exact[1]
-            if best_exact is not None
-            else (
-                best_approx[1]
-                if best_approx is not None
-                else dict(BOB_NAMED_POSES["inspect_mat"]["joints_deg"])
-            )
-        )
+        res = bob_arm_model.ik_gate(xyz_m, bob_ik_limits_deg())
         clamped: dict[str, float] = {}
-        for jn, val in chosen.items():
+        for jn, val in res.joints_deg.items():
             lo, hi = BOB_JOINT_LIMITS_DEG[jn]
             clamped[jn] = round(max(lo, min(hi, float(val))), 2)
         return clamped
@@ -6993,6 +7138,9 @@ class RobotGateRuntime:
         resolved_pose: str | None = None
         resolved_joints: dict[str, float] = dict(self.simulated_arm_joints_deg)
         resolved_xyz_tuple: tuple[float, float, float] | None = None
+        pose_fk_xyz: tuple[float, float, float] | None = None
+        typed_xyz: tuple[float, float, float] | None = None
+        target_mismatch: str | None = None
 
         if pose is not None and str(pose).strip():
             pkey = str(pose).strip().lower().replace("-", "_").replace(" ", "_")
@@ -7005,11 +7153,9 @@ class RobotGateRuntime:
             spec = BOB_NAMED_POSES[pkey]
             resolved_pose = pkey
             resolved_joints = dict(spec["joints_deg"])
-            resolved_xyz_tuple = (
-                float(spec["tcp_xyz_m"][0]),
-                float(spec["tcp_xyz_m"][1]),
-                float(spec["tcp_xyz_m"][2]),
-            )
+            # The point the pose's joints reach (FK), never the typed tcp_xyz_m.
+            resolved_xyz_tuple = bob_named_pose_xyz_m(pkey)
+            pose_fk_xyz = resolved_xyz_tuple
             if resolved_gripper_pct is None and "gripper_pct" in spec:
                 resolved_gripper_pct = float(spec["gripper_pct"])
 
@@ -7073,6 +7219,7 @@ class RobotGateRuntime:
                     hint="Provide finite [x, y, z] coordinates in meters inside Bob's workspace.",
                 )
             resolved_xyz_tuple = (float(xyz_m[0]), float(xyz_m[1]), float(xyz_m[2]))
+            typed_xyz = resolved_xyz_tuple
             if joints_deg is None and resolved_pose is None:
                 resolved_joints = self._bob_ik_joints_deg(resolved_xyz_tuple)
                 # The IK returns its closest joints even for a point Bob cannot reach. Where those
@@ -7082,11 +7229,31 @@ class RobotGateRuntime:
                 ik_fk_xyz = self._bob_fk_xyz_m(resolved_joints)
                 ik_miss_m = math.dist(ik_fk_xyz, ik_requested_xyz)
 
+        if joints_deg is not None or resolved_pose is not None:
+            # The joints come from the pose and/or joints_deg (never from the IK): they are what
+            # moves, so their FK point is the one every check below sees. A named pose or an
+            # xyz_m sent with them must name that same point (within 5 mm), or the move is
+            # refused before any check passes (TARGET_MISMATCH, below the HOLD checks).
+            sent_fk_xyz = self._bob_fk_xyz_m(resolved_joints)
+            for label, named in (
+                (f"pose '{resolved_pose}'", pose_fk_xyz if joints_deg is not None else None),
+                ("xyz_m", typed_xyz),
+            ):
+                if named is not None and target_mismatch is None:
+                    off_m = math.dist(named, sent_fk_xyz)
+                    if off_m > BOB_TARGET_MATCH_TOLERANCE_M:
+                        target_mismatch = (
+                            f"TARGET_MISMATCH: {label} names {[round(v, 4) for v in named]}, but the joints "
+                            f"that would be sent put the tool at {[round(v, 4) for v in sent_fk_xyz]}, "
+                            f"{off_m * 1000:.1f} mm away (at most {BOB_TARGET_MATCH_TOLERANCE_M * 1000:.0f} mm)."
+                        )
+            resolved_xyz_tuple = sent_fk_xyz
+
         if resolved_xyz_tuple is None:
             # Default to home if nothing was specified
             resolved_pose = "home"
             resolved_joints = dict(BOB_NAMED_POSES["home"]["joints_deg"])
-            resolved_xyz_tuple = tuple(BOB_NAMED_POSES["home"]["tcp_xyz_m"])  # type: ignore[assignment]
+            resolved_xyz_tuple = bob_named_pose_xyz_m("home")
 
         resolved_xyz_list = [round(v, 4) for v in resolved_xyz_tuple]
 
@@ -7119,6 +7286,18 @@ class RobotGateRuntime:
                 resolved_xyz=resolved_xyz_list,
                 margin_m=0.0,
                 auto_dem=auto_dem,
+            )
+
+        if target_mismatch is not None:
+            return _err_resp(
+                200,
+                reason=target_mismatch,
+                hint="Send one target: a named pose, joints_deg, or xyz_m. With more than one they must name the same point.",
+                resolved_pose=resolved_pose,
+                resolved_joints=resolved_joints,
+                resolved_xyz=resolved_xyz_list,
+                margin_m=None,
+                code="TARGET_MISMATCH",
             )
 
         # 4) Rust graft-core Envelope 0.2 keep-in / keep-out / continuous swept-path / force / velocity check at EVERY trust level (L0-L3)!
@@ -7190,6 +7369,42 @@ class RobotGateRuntime:
                 resolved_xyz=resolved_xyz_list,
                 margin_m=margin_m,
                 auto_dem=auto_dem,
+            )
+
+        # 0.10.0: a declared base_to_surface_m (signed ROBOT.md kinematics) puts the surface at
+        # z = -base_to_surface_m; no tool point may go below it. Not declared: as before.
+        surface_m, surface_problem = self._bob_base_to_surface(manifest)
+        if surface_problem is not None:
+            return _err_resp(
+                200,
+                reason=f"BASE_TO_SURFACE_INVALID: {surface_problem}",
+                hint="Fix kinematics.base_to_surface_m in ROBOT.md (metres, or leave it out) and sign it again.",
+                resolved_pose=resolved_pose,
+                resolved_joints=resolved_joints,
+                resolved_xyz=resolved_xyz_list,
+                margin_m=margin_m,
+                code="BASE_TO_SURFACE_INVALID",
+            )
+        if surface_m is not None and resolved_xyz_tuple[2] < -surface_m:
+            # A boundary fault like an envelope refusal: an L3 robot drops to L1 the same way.
+            auto_dem = self._autodemote_if_l3(
+                emb.name,
+                reason=f"boundary_fault_below_surface: target={resolved_xyz_list} (surface z={-surface_m:.4f})",
+            )
+            return _err_resp(
+                200,
+                reason=(
+                    f"BELOW_SURFACE: the tool point {resolved_xyz_list} is "
+                    f"{(-surface_m - resolved_xyz_tuple[2]) * 1000:.1f} mm below the surface "
+                    f"(base_to_surface_m {surface_m} in ROBOT.md puts it at z = {-surface_m:.4f})."
+                ),
+                hint="Choose a point above the surface.",
+                resolved_pose=resolved_pose,
+                resolved_joints=resolved_joints,
+                resolved_xyz=resolved_xyz_list,
+                margin_m=margin_m,
+                auto_dem=auto_dem,
+                code="BELOW_SURFACE",
             )
 
         with self._lock:
@@ -8717,12 +8932,14 @@ class RobotGateRuntime:
         elif intent in ("move_pose", "move_xyz"):
             pose_name = str(args.get("pose") or "").strip().lower() if intent == "move_pose" else None
             if pose_name and pose_name in BOB_NAMED_POSES:
-                raw_xyz = list(BOB_NAMED_POSES[pose_name]["tcp_xyz_m"])
+                raw_xyz = list(bob_named_pose_xyz_m(pose_name))
             else:
                 pose_name = None
                 raw_xyz = args.get("target_xyz_m")
                 if not isinstance(raw_xyz, (list, tuple)) or len(raw_xyz) != 3:
-                    raw_xyz = [0.08, 0.0, 0.16]
+                    # The FK point of the current home pose (0.9.1 typed (0.08, 0.0, 0.16) here,
+                    # which the URDF arm cannot reach; robot-gate 0.10.0, G3).
+                    raw_xyz = list(bob_named_pose_xyz_m("home"))
             force_n = float(args.get("force_n", 6.0)) if _is_finite_float(args.get("force_n", 6.0)) else 6.0
             vel_mps = float(args.get("velocity_mps", 0.15)) if _is_finite_float(args.get("velocity_mps", 0.15)) else 0.15
             xyz_tuple = (float(raw_xyz[0]), float(raw_xyz[1]), float(raw_xyz[2]))
@@ -9048,6 +9265,19 @@ def _routed_path(request: Any) -> str:
     return str(request.scope.get("path") or "")
 
 
+def _device_bearer_presented(request: Any) -> bool:
+    """True when the caller is a device (a paired phone, watch or agent): the middleware
+    verified its bearer, or it presents a device bearer (``rgd_``) the gate checks itself (the
+    phone link forwards a phone's bearer from loopback). Such a caller never gets a device
+    path, a by-id name or a sidecar URL (robot-gate 0.10.0, D2)."""
+    from .device_auth import TOKEN_PREFIX
+
+    if getattr(getattr(request, "state", None), "device", None) is not None:
+        return True
+    scheme, _, presented = (request.headers.get("authorization") or "").strip().partition(" ")
+    return scheme.lower() == "bearer" and presented.strip().startswith(TOKEN_PREFIX)
+
+
 def _request_is_loopback(request: Any) -> bool:
     client = getattr(request, "client", None)
     return _peer_is_loopback(client.host if client is not None else None)
@@ -9323,6 +9553,81 @@ def create_app(
             "request.body.refused", code, source, {"endpoint": path, "code": code}
         ),
     )
+
+    @app.middleware("http")
+    async def _device_reply_scrub_middleware(request: Request, call_next):
+        """No reply to a device bearer (a paired phone, through the phone link or straight), GET
+        or POST, carries a device path, a by-id name, a serial port name, a serial number or a
+        loopback sidecar URL: each such part of a JSON reply is hidden (cameras.scrub_for_device),
+        and a signed document that had to change (the live check's receipt) loses its signature
+        fields. This runs after the route has answered, so a stop is never delayed by it. Callers
+        on the robot without a device bearer get the reply unchanged (robot-gate 0.10.0, D2, G1).
+
+        A device bearer gets only the reply types in ``device_auth.DEVICE_REPLY_TYPES`` (JSON, a
+        JPEG or PNG frame, the MJPEG camera stream): the compliance pack and the console page are
+        refused before they run, any other reply type after the route answered, and an error
+        inside a route reaches it as JSON, never as server text. Each refusal is 403
+        ``DEVICE_REPLY_TYPE_REFUSED`` (robot-gate 0.10.0, H1)."""
+        if not _device_bearer_presented(request):
+            return await call_next(request)
+        from .cameras import scrub_for_device, scrub_headers_for_device
+        from .device_auth import (
+            DEVICE_REFUSED_PATHS,
+            DEVICE_REPLY_TYPE_REFUSED,
+            DEVICE_REPLY_TYPE_REFUSED_WORDS,
+            device_reply_type_allowed,
+        )
+
+        def _refused() -> JSONResponse:
+            return JSONResponse(
+                status_code=403,
+                content=deny_body(DEVICE_REPLY_TYPE_REFUSED, DEVICE_REPLY_TYPE_REFUSED_WORDS),
+                headers={"Cache-Control": "no-store"},
+            )
+
+        if _routed_path(request) in DEVICE_REFUSED_PATHS:
+            return _refused()
+        try:
+            response = await call_next(request)
+        except Exception:
+            logging.getLogger(__name__).exception("route failed answering a device bearer")
+            return JSONResponse(
+                status_code=500,
+                content=deny_body("GATE_ERROR", "the robot hit an error answering this; the details are in "
+                                  "the robot's own log"),
+                headers={"Cache-Control": "no-store"},
+            )
+        ctype = response.headers.get("content-type")
+        if not ctype:
+            body = b"".join([chunk async for chunk in response.body_iterator])
+            if body:
+                return _refused()
+            out = Response(content=b"", status_code=response.status_code)
+            out.raw_headers = scrub_headers_for_device(response.raw_headers)
+            return out
+        if not device_reply_type_allowed(ctype):
+            closer = getattr(response.body_iterator, "aclose", None)
+            if closer is not None:
+                with contextlib.suppress(Exception):
+                    await closer()
+            return _refused()
+        response.raw_headers[:] = scrub_headers_for_device(response.raw_headers)
+        if not ctype.lower().startswith("application/json"):
+            return response
+        body = b"".join([chunk async for chunk in response.body_iterator])
+        try:
+            doc = json.loads(body.decode("utf-8")) if body else None
+        except (UnicodeDecodeError, ValueError):
+            doc = None
+        if doc is not None:
+            clean = scrub_for_device(doc)
+            if clean != doc:
+                body = json.dumps(clean, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        out = Response(content=body, status_code=response.status_code)
+        out.raw_headers = [(k, v) for k, v in response.raw_headers if k.lower() != b"content-length"] + [
+            (b"content-length", str(len(body)).encode("ascii"))
+        ]
+        return out
 
     @app.middleware("http")
     async def _private_network_access_middleware(request: Request, call_next):
@@ -10271,14 +10576,20 @@ def create_app(
         cached_only = str(cached or "").strip().lower() in ("1", "true", "yes")
         got = runtime.cameras.frame(source, cached_only=cached_only, wait_s=1.8)
         if got is None:
+            # A stable code, so a phone can tell "no such camera here" from an older gate.
+            from .cameras import CAMERA_SOURCE_UNKNOWN_WORDS
+
             return JSONResponse(
                 status_code=404,
-                content={"detail": "unknown camera source", "sources": runtime.cameras.names()},
+                content={**deny_body("CAMERA_SOURCE_UNKNOWN", CAMERA_SOURCE_UNKNOWN_WORDS),
+                         "detail": "unknown camera source", "sources": runtime.cameras.names()},
             )
         headers = {
             "Cache-Control": "no-store, no-cache, must-revalidate",
             "X-Camera-Connected": "true" if got["connected"] else "false",
-            "X-Camera-Device": got["device"],
+            # A paired phone gets the product label, never the device path (D2); callers on the
+            # robot itself (the workbench, the chess bridge) keep the device name.
+            "X-Camera-Device": got["label"] if _device_bearer_presented(request) else got["device"],
         }
         if got["age_ms"] is not None:
             headers["X-Camera-Frame-Age-Ms"] = str(max(0, int(got["age_ms"])))
@@ -10420,6 +10731,16 @@ def create_app(
     def _require_console(request: Request, *, action_label: str) -> None:
         _require_loopback_caller(request, action_label=action_label)
         _verify_admin_clear_token(request, action_label=action_label)
+
+    @app.get("/v1/console/servo-survey")
+    def get_console_servo_survey(request: Request) -> JSONResponse:
+        """Read-only servo survey (calibration stage 1): per servo, present position, load, current,
+        voltage, temperature and the EEPROM angle limits and offset. PING and READ packets only.
+        Console only (loopback and the clear token). Refused while a bob.sequence runs or a move
+        is in flight. Without a servo port, plain sim values marked ``sim``."""
+        _require_console(request, action_label="read the servo survey")
+        status, body = runtime.servo_survey()
+        return JSONResponse(status_code=status, content=body)
 
     @app.get("/v1/console/tls")
     def get_console_tls(request: Request) -> dict[str, Any]:
@@ -10974,7 +11295,9 @@ def create_app(
         IntentPlan,
         dry_run_plan,
         execute_verified_plan,
-        freeze_verified_skill,
+        frozen_skill_digest,
+        frozen_skill_text,
+        write_frozen_skill,
     )
 
     approved_dry_runs: dict[str, DryRunResult] = {}
@@ -11325,21 +11648,137 @@ def create_app(
             last_verified_state["exec"] = res
         return JSONResponse(status_code=200, content=res.to_dict())
 
-    @app.post("/v1/skills/freeze")
-    def post_freeze_skill(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    def _freeze_refused(status: int, code: str, reason: str, authorization: Any = None) -> JSONResponse:
+        """A refused freeze: nothing written, one ``skill.freeze`` DENY row, stable code."""
+        with contextlib.suppress(Exception):  # the refusal is answered either way
+            runtime.hitl.record_refusal("skill.freeze", code, reason, authorization)
+        rec = append_audit_record(
+            workspace_root / config.audit_path,
+            event="skill.freeze",
+            decision="DENY",
+            details={"code": code, "reason": reason[:240]},
+        )
+        return JSONResponse(
+            status_code=status,
+            content=deny_body(code, reason, ok=False, audit_hash=rec["hash"]),
+        )
+
+    def _freeze_candidate(skill_name: str, frozen_at_utc: str | None) -> tuple[str, str, str, str]:
+        """``(safe_name, yaml_text, skill_sha256, plan_hash)`` of the file a freeze of the last
+        verified plan would write. Raises ValueError (no verified plan, bad name)."""
+        if "plan" not in last_verified_state:
+            raise LookupError("no verified passing plan to freeze")
+        plan = last_verified_state["plan"]
+        safe_name, text = frozen_skill_text(
+            config, plan, last_verified_state["exec"], skill_name, frozen_at_utc=frozen_at_utc
+        )
+        return safe_name, text, frozen_skill_digest(f"{safe_name}.yaml", text), plan.plan_hash()
+
+    @app.post("/v1/skills/freeze/request")
+    def post_freeze_skill_request(payload: dict[str, Any] = Body(...)) -> Any:  # noqa: B008
+        """Hold a ``skill.freeze`` for a person's approval (robot-gate 0.10.0, G2). The card names
+        the skill and the digest of the exact file a freeze will write (the digest an L3 lease
+        names). Nothing is written here. Send the person's AUTHORIZE to ``POST /v1/skills/freeze``."""
         skill_name = str(payload.get("skill_name", "")).strip()
         if not skill_name:
             raise HTTPException(status_code=422, detail="skill_name is required")
-        if "plan" not in last_verified_state:
-            raise HTTPException(status_code=412, detail="no verified passing plan to freeze")
-        out_path = freeze_verified_skill(
+        frozen_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        try:
+            safe_name, text, digest, p_hash = _freeze_candidate(skill_name, frozen_at)
+        except LookupError as exc:
+            raise HTTPException(status_code=412, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        try:
+            item = runtime.hitl.request_skill_freeze(
+                skill_name=safe_name,
+                skill_sha256=digest,
+                plan_hash=p_hash,
+                skill_text=text,
+                frozen_at_utc=frozen_at,
+                proposer_id=str(payload.get("proposer_id") or DEFAULT_PROPOSER)[:128],
+            )
+        except HitlDenied as exc:
+            return JSONResponse(status_code=409 if exc.code == "HITL_PROPOSALS_THROTTLED" else 503,
+                                content=deny_body(exc.code, exc.reason))
+        return {
+            **item.public_view(),
+            "skill_name": safe_name,
+            "skill_sha256": digest,
+            "plan_hash": p_hash,
+            "skill_yaml": text,
+        }
+
+    @app.post("/v1/skills/freeze")
+    def post_freeze_skill(payload: dict[str, Any] = Body(...)) -> Any:
+        """Freeze the last verified passing plan as ``skills/<skill_name>.yaml``. Needs a
+        person's signed ``skill.freeze`` AUTHORIZE (``POST /v1/skills/freeze/request`` first),
+        bound to this skill's name, file digest and verified plan; single use. The master token
+        alone is refused with 403 ``SKILL_FREEZE_APPROVAL_REQUIRED``: an L3 lease trusts a frozen
+        skill, so no agent may make one on its own (robot-gate 0.10.0, G2)."""
+        skill_name = str(payload.get("skill_name", "")).strip()
+        if not skill_name:
+            raise HTTPException(status_code=422, detail="skill_name is required")
+        authorization = payload.get("authorization")
+        if authorization is None or authorization == {}:
+            return _freeze_refused(
+                403,
+                CODE_SKILL_FREEZE_REQUIRED,
+                "freezing a skill needs a person's signed approval: POST /v1/skills/freeze/request, approve "
+                "the card on a pinned approver phone, then send its AUTHORIZE here as `authorization`. "
+                "Nothing was frozen.",
+            )
+        item = runtime.hitl.current_pending()
+        frozen_at = (
+            str(item.extras.get("frozen_at_utc") or "")
+            if item is not None and item.tool_name == TOOL_SKILL_FREEZE
+            else None
+        )
+        try:
+            safe_name, text, digest, p_hash = _freeze_candidate(skill_name, frozen_at)
+        except LookupError as exc:
+            return _freeze_refused(412, "SKILL_FREEZE_NO_VERIFIED_PLAN", f"{exc}; nothing was frozen", authorization)
+        except ValueError as exc:
+            return _freeze_refused(422, "BODY_INVALID", str(exc), authorization)
+        try:
+            approval = runtime.hitl.check_skill_freeze(
+                authorization, skill_name=safe_name, skill_sha256=digest, plan_hash=p_hash
+            )
+            if approval.pending.extras.get("skill_text") != text:
+                raise HitlDenied(CODE_SKILL_FREEZE_MISMATCH, "the file differs from the one the person approved")
+            runtime.hitl.spend(approval)
+        except HitlDenied as exc:
+            status = 409 if exc.code == CODE_SKILL_FREEZE_MISMATCH else 403
+            rec = append_audit_record(
+                workspace_root / config.audit_path,
+                event="skill.freeze",
+                decision="DENY",
+                details={"code": exc.code, "reason": exc.reason[:240], "skill": safe_name},
+            )
+            return JSONResponse(
+                status_code=status,
+                content=deny_body(exc.code, f"{exc.reason}; nothing was frozen", ok=False, audit_hash=rec["hash"]),
+            )
+        out_path = write_frozen_skill(
             workspace_root,
             config,
-            last_verified_state["plan"],
-            last_verified_state["exec"],
-            skill_name,
+            safe_name,
+            text,
+            plan_hash=p_hash,
+            audit_extra={
+                "skill_sha256": digest,
+                "principal": approval.principal_id,
+                "authority": approval.message_id,
+            },
         )
-        return {"ok": True, "skill_path": str(out_path)}
+        return {
+            "ok": True,
+            "skill_path": str(out_path),
+            "skill_name": safe_name,
+            "skill_sha256": digest,
+            "verified_plan_hash": p_hash,
+            "principal": approval.principal_id,
+        }
 
     @app.get("/v1/skills")
     def get_skills() -> dict[str, Any]:

@@ -577,6 +577,72 @@ def execute_verified_plan(
     )
 
 
+def safe_skill_name(skill_name: str) -> str:
+    """The file stem a skill is saved under: letters, digits, ``-`` and ``_`` (others become ``_``)."""
+    safe_name = "".join(c if (c.isalnum() or c in "-_") else "_" for c in str(skill_name).strip())
+    if not safe_name:
+        raise ValueError("skill_name must contain alphanumeric characters")
+    return safe_name
+
+
+def frozen_skill_digest(file_name: str, content: str) -> str:
+    """The digest the gate knows a frozen skill by (the same value ``_discover_frozen_skills``
+    gives and the L3 lease names): SHA-256 over RFC 8785 ``{"file", "content"}``."""
+    from .bounded_bridge import sha256_canonical
+
+    return sha256_canonical({"file": file_name, "content": content})
+
+
+def frozen_skill_text(
+    config: GateConfig,
+    plan: IntentPlan,
+    exec_result: PlanExecutionResult,
+    skill_name: str,
+    *,
+    frozen_at_utc: str | None = None,
+) -> tuple[str, str]:
+    """``(safe_name, yaml_text)`` of the skill file a freeze would write, byte for byte, so a
+    person can approve exactly that file (robot-gate 0.10.0, G2)."""
+    if not exec_result.succeeded or exec_result.plan_hash != plan.plan_hash():
+        raise ValueError("Cannot freeze skill: execution did not succeed or plan_hash does not match")
+    safe_name = safe_skill_name(skill_name)
+    doc = {
+        "schema_version": "1.0",
+        "skill_name": safe_name,
+        "goal": plan.goal,
+        "embodiment": config.embodiment,
+        "verified_plan_hash": plan.plan_hash(),
+        "frozen_at_utc": frozen_at_utc or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "steps": [asdict(s) for s in plan.steps],
+    }
+    return safe_name, yaml.safe_dump(doc, sort_keys=False)
+
+
+def write_frozen_skill(
+    workspace_root: Path,
+    config: GateConfig,
+    safe_name: str,
+    text: str,
+    *,
+    plan_hash: str,
+    audit_extra: dict[str, Any] | None = None,
+) -> Path:
+    """Write ``skills/<safe_name>.yaml`` with exactly ``text`` and its ``skill.frozen`` audit row."""
+    root = workspace_root.resolve()
+    skills_dir = root / "skills"
+    skills_dir.mkdir(parents=True, exist_ok=True)
+    out_path = skills_dir / f"{safe_skill_name(safe_name)}.yaml"
+    out_path.write_text(text, encoding="utf-8")
+    append_audit_record(
+        root / config.audit_path,
+        event="skill.frozen",
+        decision="ALLOW",
+        details={"skill": out_path.stem, "plan_hash": plan_hash[:16], "path": str(out_path.name),
+                 **(audit_extra or {})},
+    )
+    return out_path
+
+
 def freeze_verified_skill(
     workspace_root: Path,
     config: GateConfig,
@@ -584,32 +650,11 @@ def freeze_verified_skill(
     exec_result: PlanExecutionResult,
     skill_name: str,
 ) -> Path:
-    """Freeze a 100%-verified plan into `skills/<skill_name>.yaml` for repeatable playback."""
-    if not exec_result.succeeded or exec_result.plan_hash != plan.plan_hash():
-        raise ValueError("Cannot freeze skill: execution did not succeed or plan_hash does not match")
-    safe_name = "".join(c if (c.isalnum() or c in "-_") else "_" for c in skill_name.strip())
-    if not safe_name:
-        raise ValueError("skill_name must contain alphanumeric characters")
+    """Freeze a 100%-verified plan into `skills/<skill_name>.yaml` for repeatable playback.
 
-    root = workspace_root.resolve()
-    skills_dir = root / "skills"
-    skills_dir.mkdir(parents=True, exist_ok=True)
-    out_path = skills_dir / f"{safe_name}.yaml"
-
-    doc = {
-        "schema_version": "1.0",
-        "skill_name": safe_name,
-        "goal": plan.goal,
-        "embodiment": config.embodiment,
-        "verified_plan_hash": plan.plan_hash(),
-        "frozen_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "steps": [asdict(s) for s in plan.steps],
-    }
-    out_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
-    append_audit_record(
-        root / config.audit_path,
-        event="skill.frozen",
-        decision="ALLOW",
-        details={"skill": safe_name, "plan_hash": plan.plan_hash()[:16], "path": str(out_path.name)},
-    )
-    return out_path
+    This library call writes the file with no approval. The gate's own freeze paths
+    (``POST /v1/skills/freeze``, the MCP ``robot_freeze_skill`` tool) never call it: since
+    robot-gate 0.10.0 (G2) a freeze over the gate needs a person's signed ``skill.freeze``
+    approval bound to the skill's digest."""
+    safe_name, text = frozen_skill_text(config, plan, exec_result, skill_name)
+    return write_frozen_skill(workspace_root, config, safe_name, text, plan_hash=plan.plan_hash())

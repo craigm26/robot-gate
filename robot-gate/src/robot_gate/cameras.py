@@ -23,12 +23,14 @@ from __future__ import annotations
 
 import http.client
 import io
+import math
 import os
 import re
 import socket
 import threading
 import time
 import urllib.parse
+from collections.abc import Iterable, Mapping
 from datetime import datetime
 from typing import Any
 
@@ -50,6 +52,171 @@ MAX_FRAME_BYTES = 4 * 1024 * 1024
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 _DEVICE_SAFE = re.compile(r"[^A-Za-z0-9_./:@-]+")
+
+
+#: What a phone (a device bearer) must never be sent: device paths, sysfs paths, run and home
+#: paths (also URL-encoded), by-id and by-path names (they carry serial numbers; also bare,
+#: without their folder), serial and video node names, short serial numbers (``SN0001``,
+#: ``S/N 123``, ``serial: 5A7B0123``) and loopback URLs with a port (the sidecars), with any
+#: 127.0.0.0/8 address, ``localhost``, ``[::1]``, the long IPv6 loopback forms and
+#: ``::ffff:127.0.0.1``. robot-gate 0.10.0 (D2, G1, H2).
+_V4_LOOPBACK = r"127(?:\.\d{1,3}){3}"
+_V6_LOOPBACK = r"(?:(?:0{1,4}:){7}0{0,3}1|(?:0{1,4}(?::0{1,4}){0,5})?::(?:0{1,4}:){0,5}0{0,3}1)"
+_V6_MAPPED = (r"(?:(?:0{1,4}:){5}|(?:0{1,4}(?::0{1,4}){0,4})?::)ffff:"
+              r"(?:127(?:\.\d{1,3}){3}|7f[0-9a-f]{2}:[0-9a-f]{1,4})")
+_LOOPBACK_HOSTPORT = (rf"(?:{_V4_LOOPBACK}|localhost|0\.0\.0\.0|\[(?:{_V6_LOOPBACK}|{_V6_MAPPED})\]"
+                      rf"|{_V6_MAPPED}|::1):\d{{1,5}}")
+#: ``SN0001`` (any case) or ``S/N 123`` / ``S/N:ABC123`` as a word of its own. Never inside base64
+#: or a hash, where ``+SN01...`` or ``/SN9...`` can occur by chance.
+_SHORT_SERIAL = (r"(?<![^\s:(\[,'\"])(?:S/N\s*[-_:#]?\s*(?=[A-Za-z0-9-]*\d)[A-Za-z0-9][A-Za-z0-9-]{2,}"
+                 r"|SN[-_:#]?\d[A-Za-z0-9]{2,})(?![A-Za-z0-9+/=_-])")
+#: ``serial: 5A7B0123``, ``Serial Number: A1B2``, ``serial_no=0042``, ``serial #A9F0``: a value
+#: with a digit in it after the word serial and a separator.
+_SERIAL_LABEL = (r"\bserial(?:[ _-]?(?:number|num|no\.?))?\s*[:=#]\s*"
+                 r"(?=[A-Za-z0-9_.-]*\d)[A-Za-z0-9][A-Za-z0-9_.-]{2,}")
+#: Characters that end a path or URL inside a sentence.
+_STOP = r"\s'\"`<>(){}\[\],;"
+#: A by-id or by-path name without its folder: ``usb-1a86_USB_Serial-if00-port0-5A7B012345``,
+#: ``pci-0000:00:14.0-usb-0:2:1.0-video-index0``. Plain words (``usb-c``) are not one.
+_BARE_DEVICE_NAME = (rf"(?<![\w.-])(?:usb|pci|platform)-(?=[^{_STOP}]*(?:_|-if\d|-port\d|-video-index\d|-event-))"
+                     rf"[^{_STOP}]+")
+#: A device folder, plain or URL-encoded (once or twice).
+_DEVICE_FOLDER = r"/dev/|/sys/|/run/|/home/|by-id|by-path|%(?:25)?2F(?:dev|sys|run|home)%(?:25)?2F"
+DEVICE_LEAK = re.compile(
+    rf"{_DEVICE_FOLDER}"
+    rf"|(?<![\w.-]){_LOOPBACK_HOSTPORT}"
+    r"|\btty(?:USB|ACM|AMA|THS|S)\d+|\bvideo\d+\b|\bconfigured:"
+    rf"|{_SHORT_SERIAL}|{_SERIAL_LABEL}|{_BARE_DEVICE_NAME}",
+    re.IGNORECASE,
+)
+#: The part of a string :data:`DEVICE_LEAK` is about: the whole path, URL or name, so only it
+#: is hidden and the words around it stay (``could not open port (hidden from phones) ...``).
+_DEVICE_LEAK_TOKEN = re.compile(
+    rf"[^{_STOP}]*(?:{_DEVICE_FOLDER})[^{_STOP}]*"
+    rf"|\b[a-z][a-z0-9+.-]*://{_LOOPBACK_HOSTPORT}[^{_STOP}]*"
+    rf"|(?<![\w.-]){_LOOPBACK_HOSTPORT}[^{_STOP}]*"
+    rf"|\btty(?:USB|ACM|AMA|THS|S)\d+\b|\bvideo\d+\b|\bconfigured:[^{_STOP}]*"
+    rf"|{_SHORT_SERIAL}|{_SERIAL_LABEL}|{_BARE_DEVICE_NAME}",
+    re.IGNORECASE,
+)
+#: What a phone sees in place of a hidden part.
+HIDDEN_FROM_PHONES = "(hidden from phones)"
+#: Key names of a signature over the document that holds them (a gate receipt, a signed
+#: message). A document that had to be changed for a phone loses them: they no longer verify.
+_SIGNATURE_KEY = re.compile(r"signature|^sig$|^pq_sig", re.IGNORECASE)
+#: Keys whose values are opaque bytes (signatures, base64, public keys, canonical plan bytes):
+#: never device words, and changing them by chance would break what a phone verifies.
+_OPAQUE_KEY = re.compile(r"signature|^sig$|^pq_sig|_b64$|_bytes$|_pub$", re.IGNORECASE)
+#: Keys whose string value is a serial number.
+_SERIAL_KEY = re.compile(r"serial|serial_?(?:number|num|no)|sn|s/n", re.IGNORECASE)
+#: A token that looks like a serial number: 8 or more letters and digits with at least one of
+#: each, or 8 or more hex digits.
+_SERIALISH = re.compile(r"(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{8,}|[0-9A-Fa-f]{8,}")
+#: USB vendor ids the robot's cameras come from, for a by-id name that gives only the id.
+_USB_VENDORS = {"046d": "Logitech", "03e7": "Luxonis", "045e": "Microsoft", "0c45": "Microdia", "05a3": "ARC"}
+_LABEL_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+()-]{0,31}")
+#: The label a phone gets for each kind of camera when nothing better is known.
+WRIST_LABEL = "USB camera"
+OAKD_LABEL = "OAK-D-Lite"
+
+
+def camera_product_label(text: Any, default: str = WRIST_LABEL) -> str:
+    """A camera name fit to show on a phone: a product label such as ``Logitech Brio 101`` or
+    ``OAK-D-Lite``, never a path, a by-id name, a serial number, a vid:pid or a URL.
+
+    A by-id name (``usb-046d_Brio_101_2624AP7552U8-video-index0``) gives its product words with
+    the serial dropped and a known vendor id named; a plain node (``/dev/video0``,
+    ``configured:video0``) gives ``default``. Anything else is kept only as words of letters,
+    digits and ``.+()-``, without serial-looking words."""
+    raw = str(text or "").strip()
+    if not raw:
+        return default
+    if "/" in raw or DEVICE_LEAK.search(raw) or re.match(r"(?:usb|pci|platform)-", raw, re.IGNORECASE):
+        base = raw.rsplit("/", 1)[-1]
+        if base.lower().startswith("configured:"):
+            base = base.split(":", 1)[1]
+        m = re.fullmatch(r"(?:usb|pci|platform)-(.+?)(?:-video-index\d+)?", base, re.IGNORECASE)
+        if m is None:
+            return default
+        toks = [t for t in m.group(1).split("_") if t]
+        vendor = toks[0] if toks else ""
+        words = toks[1:]
+        if re.fullmatch(r"[0-9A-Fa-f]{4}", vendor):
+            vname = _USB_VENDORS.get(vendor.lower())
+        else:
+            vname = vendor
+        raw = " ".join(([vname] if vname else []) + words)
+    words_out = []
+    for tok in re.split(r"[\s_]+", raw):
+        tok = tok.strip()
+        if not tok or _SERIALISH.fullmatch(tok) or not _LABEL_TOKEN.fullmatch(tok) or DEVICE_LEAK.search(tok):
+            continue
+        if re.fullmatch(r"[0-9A-Fa-f]{4}:[0-9A-Fa-f]{4}", tok):
+            continue
+        words_out.append(tok)
+    label = " ".join(words_out)[:64].strip()
+    return label or default
+
+
+def scrub_string_for_device(text: str, *, hidden: str = HIDDEN_FROM_PHONES) -> str:
+    """``text`` with every device path, by-id name, serial port, short serial number and
+    loopback URL with a port replaced by ``hidden``; the other words are kept. If anything
+    :data:`DEVICE_LEAK` knows is still left, the whole string becomes ``hidden``."""
+    if not DEVICE_LEAK.search(text):
+        return text
+    out = _DEVICE_LEAK_TOKEN.sub(hidden, text)
+    return hidden if DEVICE_LEAK.search(out) else out
+
+
+def scrub_for_device(obj: Any, *, hidden: str = HIDDEN_FROM_PHONES) -> Any:
+    """A copy of a JSON value with every device path, by-id name, serial port, short serial
+    number or loopback URL with a port in its strings replaced by ``hidden``
+    (:func:`scrub_string_for_device`), in keys as well as values (two keys that hide to the same
+    words are numbered), and a string under a serial-number key (``serial``, ``serial_number``,
+    ``sn``) hidden whole. Values under opaque keys (signatures, base64, plan bytes) are never
+    touched. A dict that had to change and carries signature fields (a signed gate receipt)
+    loses them and gets ``redacted_for_phone: true``, because they would no longer verify. For
+    every reply to a device bearer (a paired phone); callers on the robot itself get the reply
+    unchanged (robot-gate 0.10.0, D2, G1 and H2)."""
+    if isinstance(obj, str):
+        return scrub_string_for_device(obj, hidden=hidden)
+    if isinstance(obj, dict):
+        out: dict[Any, Any] = {}
+        for k, v in obj.items():
+            if isinstance(k, str) and _OPAQUE_KEY.search(k):
+                key, val = k, v
+            elif isinstance(k, str) and _SERIAL_KEY.fullmatch(k) and isinstance(v, str) and v.strip():
+                key, val = k, hidden
+            else:
+                key = scrub_string_for_device(k, hidden=hidden) if isinstance(k, str) else k
+                val = scrub_for_device(v, hidden=hidden)
+            if key != k and key in out:
+                # Two keys that hide to the same words both stay, numbered.
+                n = 2
+                while f"{key} {n}" in out:
+                    n += 1
+                key = f"{key} {n}"
+            out[key] = val
+        if out != obj and any(isinstance(k, str) and _SIGNATURE_KEY.search(k) for k in obj):
+            out = {k: v for k, v in out.items() if not (isinstance(k, str) and _SIGNATURE_KEY.search(k))}
+            out["redacted_for_phone"] = True
+        return out
+    if isinstance(obj, list):
+        return [scrub_for_device(v, hidden=hidden) for v in obj]
+    return obj
+
+
+def scrub_headers_for_device(raw_headers: Iterable[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
+    """Reply headers fit for a device bearer: a header whose name or value names a device path, a
+    by-id name, a serial port, a serial number or a loopback URL is dropped, not rewritten
+    (robot-gate 0.10.0, H1)."""
+    out = []
+    for k, v in raw_headers:
+        text = k.decode("latin-1") + ": " + v.decode("latin-1")
+        if scrub_string_for_device(text) != text:
+            continue
+        out.append((k, v))
+    return out
 
 
 def device_header(text: Any) -> str:
@@ -85,6 +252,57 @@ def _captured_age_s(value: str | None, now_wall: float) -> float | None:
     return max(0.0, now_wall - ts)
 
 
+def jpeg_size(data: bytes | None) -> tuple[int, int] | None:
+    """(width, height) from a JPEG's SOF marker, or None. Reads bytes only (robot-gate 0.10.0:
+    the OAK-D colour stream is 640x360, so no camera size is ever assumed)."""
+    if not data or not data.startswith(b"\xff\xd8"):
+        return None
+    i, n = 2, len(data)
+    while i + 4 <= n:
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        marker = data[i + 1]
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7 or marker == 0xFF:
+            i += 1 if marker == 0xFF else 2
+            continue
+        seg = (data[i + 2] << 8) | data[i + 3]
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            if i + 9 <= n:
+                h = (data[i + 5] << 8) | data[i + 6]
+                w = (data[i + 7] << 8) | data[i + 8]
+                return (w, h) if w > 0 and h > 0 else None
+            return None
+        if marker == 0xDA:  # start of scan: no SOF found before it
+            return None
+        i += 2 + seg
+    return None
+
+
+def intrinsics_for_frame(size: tuple[int, int] | None, reported: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Pinhole intrinsics for a frame of ``size`` from what the camera reported (the OAK-D sidecar
+    gives fx, fy, cx, cy with the width and height they belong to). Scaled when the frame is the
+    same shape at another resolution. None when nothing fits: never a 640x480 guess."""
+    if size is None or not isinstance(reported, Mapping):
+        return None
+    try:
+        fx, fy, cx, cy = (float(reported[k]) for k in ("fx", "fy", "cx", "cy"))
+        rw, rh = int(reported["width"]), int(reported["height"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    w, h = size
+    if rw <= 0 or rh <= 0 or not all(math.isfinite(v) and abs(v) < 1e7 for v in (fx, fy, cx, cy)):
+        return None
+    if (rw, rh) == (w, h):
+        sx = sy = 1.0
+    elif rw * h == rh * w:  # same shape, another resolution
+        sx, sy = w / rw, h / rh
+    else:
+        return None  # a crop or another stream: the reported numbers do not describe this frame
+    return {"fx": fx * sx, "fy": fy * sy, "cx": cx * sx, "cy": cy * sy, "width": w, "height": h,
+            "provenance": "camera" if (sx, sy) == (1.0, 1.0) else "camera_scaled"}
+
+
 class HttpFrameSource:
     """One loopback HTTP camera (the OAK-D sidecar, or a further one named in gate.yaml).
 
@@ -108,6 +326,12 @@ class HttpFrameSource:
         self._fetching = False
         self._fetched = threading.Event()  # set when the fetch in flight ends
         self._fetched.set()
+
+    def frame_size(self) -> tuple[int, int] | None:
+        """The newest cached frame's (width, height), read from its JPEG header; never fetches."""
+        with self._lock:
+            jpeg = self._jpeg
+        return jpeg_size(jpeg)
 
     def _get(self) -> tuple[int, http.client.HTTPMessage, bytes]:
         """One GET of the frame, straight to the loopback host in the URL (no proxy, no redirect),
@@ -230,16 +454,37 @@ class _BytesSocket:
         return io.BytesIO(self._data)
 
 
-def camera_config(config: Any) -> dict[str, dict[str, Any]]:
-    """Named HTTP camera sources from gate.yaml ``cameras``, with ``oakd`` always present (its
-    URL defaults to the sidecar's ``http://127.0.0.1:8787``). ``wrist`` is never here."""
-    raw = getattr(config, "cameras", None)
-    raw = raw if isinstance(raw, dict) else {}
-    out: dict[str, dict[str, Any]] = {OAKD_SOURCE: {"url": DEFAULT_OAKD_URL, "path": OAKD_FRAME_PATH}}
+def configured_camera_entries(raw: Any) -> list[tuple[str, dict[str, Any]]]:
+    """The gate.yaml ``cameras`` entries the gate serves, as (name, entry): the name stripped and
+    lower-cased, matching ``[a-z][a-z0-9_]{0,31}``, not ``wrist``, its entry a mapping. One
+    rule for the gate (:func:`camera_config`) and the phone link's camera list."""
+    out: list[tuple[str, dict[str, Any]]] = []
+    if not isinstance(raw, dict):
+        return out
     for name, entry in raw.items():
         key = str(name).strip().lower()
         if key == DEFAULT_SOURCE or not _NAME.fullmatch(key) or not isinstance(entry, dict):
             continue
+        out.append((key, entry))
+    return out
+
+
+def camera_source_names(raw: Any) -> tuple[str, ...]:
+    """Every source name the gate serves for gate.yaml ``cameras`` = ``raw``: ``wrist``, ``oakd``,
+    then each configured one, in order, once."""
+    names = [DEFAULT_SOURCE, OAKD_SOURCE]
+    for key, _entry in configured_camera_entries(raw):
+        if key not in names:
+            names.append(key)
+    return tuple(names)
+
+
+def camera_config(config: Any) -> dict[str, dict[str, Any]]:
+    """Named HTTP camera sources from gate.yaml ``cameras``, with ``oakd`` always present (its
+    URL defaults to the sidecar's ``http://127.0.0.1:8787``). ``wrist`` is never here."""
+    raw = getattr(config, "cameras", None)
+    out: dict[str, dict[str, Any]] = {OAKD_SOURCE: {"url": DEFAULT_OAKD_URL, "path": OAKD_FRAME_PATH}}
+    for key, entry in configured_camera_entries(raw):
         base = dict(out.get(key) or {"path": "/frame.jpg"})
         if entry.get("url") is not None:
             base["url"] = entry.get("url")
@@ -282,6 +527,10 @@ def camera_on_in_gate_yaml(cell: Any) -> bool:
 
 
 #: The words a device bearer gets when gate.yaml does not offer the camera (the link uses them too).
+#: The words for a camera source the gate does not serve (404 CAMERA_SOURCE_UNKNOWN).
+CAMERA_SOURCE_UNKNOWN_WORDS = ("This robot has no camera by that name. The names it serves are in GET /v1/ready "
+                               "camera.sources")
+
 CAMERA_OFF_WORDS = ("Camera is off at the robot. A person at the robot turns it on with phone_link: camera: true "
                     "in the cell's gate.yaml")
 
@@ -393,19 +642,33 @@ class CameraSources:
     def names(self) -> list[str]:
         return [DEFAULT_SOURCE, *self.http.keys()]
 
+    def frame_sizes(self) -> dict[str, list[int] | None]:
+        """The newest cached frame size per HTTP source (no fetch, no device opened)."""
+        out: dict[str, list[int] | None] = {}
+        for name, src in self.http.items():
+            size = src.frame_size()
+            out[name] = list(size) if size else None
+        return out
+
     def frame(self, source: str | None, *, cached_only: bool, wait_s: float = 1.8) -> dict[str, Any] | None:
         """``{"jpeg", "connected", "device", "age_ms"}`` for ``source`` (None: the wrist camera),
-        or None for a source the gate does not have. Never raises for a camera fault."""
+        or None for a source the gate does not have. Never raises for a camera fault. ``label``
+        is the product label a phone gets instead of ``device`` (:func:`camera_product_label`)."""
         name = (source or DEFAULT_SOURCE).strip().lower()
         if name == DEFAULT_SOURCE:
             jpeg, connected, device, age_ms = self.wrist.get_frame_with_age(wait_s=0.0 if cached_only else wait_s)
-            return {"jpeg": jpeg, "connected": connected, "device": device_header(device), "age_ms": age_ms}
+            return {"jpeg": jpeg, "connected": connected, "device": device_header(device), "age_ms": age_ms,
+                    "label": camera_product_label(device, WRIST_LABEL)}
         src = self.http.get(name)
         if src is None:
             return None
-        jpeg, connected, device, age_ms, err = src.frame(cached_only=cached_only)
+        jpeg, connected, device, age_ms, _err = src.frame(cached_only=cached_only)
+        default = OAKD_LABEL if name == OAKD_SOURCE else name
         if jpeg is None or not connected:
+            # Fixed words only: the error text can name a device path or a URL (D2).
             label = "Overhead camera (OAK-D)" if name == OAKD_SOURCE else f"Camera {name}"
-            jpeg = self.wrist.render_placeholder_jpeg(f"{label} offline - {err or 'no frame'}")
-            return {"jpeg": jpeg, "connected": False, "device": device_header(device), "age_ms": age_ms}
-        return {"jpeg": jpeg, "connected": True, "device": device_header(device), "age_ms": age_ms}
+            jpeg = self.wrist.render_placeholder_jpeg(f"{label} offline")
+            return {"jpeg": jpeg, "connected": False, "device": device_header(device), "age_ms": age_ms,
+                    "label": camera_product_label(device, default)}
+        return {"jpeg": jpeg, "connected": True, "device": device_header(device), "age_ms": age_ms,
+                "label": camera_product_label(device, default)}

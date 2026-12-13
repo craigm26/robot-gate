@@ -84,8 +84,8 @@ from .intent import (
     PlanExecutionResult,
     dry_run_plan,
     execute_verified_plan,
-    freeze_verified_skill,
 )
+from .hitl import CODE_SKILL_FREEZE_REQUIRED
 from .manifest import (
     PRESET_EMBODIMENTS,
     EmbodimentSpec,
@@ -1874,6 +1874,55 @@ def _render_prompt(name: str, arguments: dict[str, Any]) -> dict[str, Any] | Non
     }
 
 
+def _plan_step_target_mismatch(step: dict[str, Any]) -> str | None:
+    """A plan step moves to ``target_xyz_m`` and only there. A ``pose`` or ``joints_deg`` sent with
+    it must name that same point (Bob's FK, within the gate's 5 mm rule), else TARGET_MISMATCH; so
+    the point checked is always the point moved to. Partial joints cannot be checked: refused."""
+    from . import arm_model as _arm
+    from .server import (
+        BOB_NAMED_POSES,
+        BOB_TARGET_MATCH_TOLERANCE_M,
+        bob_named_pose_xyz_m,
+    )
+
+    if step.get("pose") is None and step.get("joints_deg") is None:
+        return None
+    try:
+        tgt = [float(v) for v in step["target_xyz_m"]]
+        if len(tgt) != 3 or not all(math.isfinite(v) for v in tgt):
+            return None  # IntentPlan refuses a malformed target itself
+    except (TypeError, ValueError):
+        return None
+    named: list[tuple[str, tuple[float, float, float] | None]] = []
+    pose = step.get("pose")
+    if pose is not None:
+        key = str(pose).strip().lower().replace("-", "_").replace(" ", "_")
+        named.append((f"pose '{pose}'", bob_named_pose_xyz_m(key) if key in BOB_NAMED_POSES else None))
+    joints = step.get("joints_deg")
+    if joints is not None:
+        vals: dict[str, float] | None = None
+        try:
+            if isinstance(joints, dict) and all(n in joints for n in _arm.ARM_JOINTS):
+                vals = {n: float(joints[n]) for n in _arm.ARM_JOINTS}
+            elif isinstance(joints, (list, tuple)) and len(joints) in (5, 6):
+                vals = {n: float(v) for n, v in zip(_arm.ARM_JOINTS, joints[:5])}
+        except (TypeError, ValueError):
+            vals = None
+        if vals is not None and not all(math.isfinite(v) for v in vals.values()):
+            vals = None
+        named.append(("joints_deg", _arm.fk_gate_xyz_m(vals) if vals is not None else None))
+    for label, pt in named:
+        if pt is None:
+            return f"TARGET_MISMATCH: {label} cannot be checked against target_xyz_m; send target_xyz_m only"
+        off = math.dist(pt, tgt)
+        if off > BOB_TARGET_MATCH_TOLERANCE_M:
+            return (
+                f"TARGET_MISMATCH: {label} puts the tool at {[round(v, 4) for v in pt]}, "
+                f"{off * 1000:.1f} mm from target_xyz_m {[round(v, 4) for v in tgt]}; send one target"
+            )
+    return None
+
+
 def _normalize_plan_args(args: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
     """Normalize MCP plan arguments so plugin-style step keys (target_m, label) work cleanly."""
     if not isinstance(args, dict):
@@ -1892,6 +1941,9 @@ def _normalize_plan_args(args: dict[str, Any]) -> tuple[dict[str, Any], str | No
             return {}, f"steps[{idx}] missing target_xyz_m (or target_m) [x, y, z] coordinates"
         if not s.get("name"):
             s["name"] = str(s.get("label") or f"step_{idx + 1}")
+        mismatch = _plan_step_target_mismatch(s)
+        if mismatch is not None:
+            return {}, f"steps[{idx}] {mismatch}"
         norm_steps.append(s)
     out = dict(args)
     out["goal"] = str(args.get("goal") or "Verified motion plan")
@@ -2427,17 +2479,17 @@ class RobotGateMCPServer:
             return res.to_dict()
 
         if name == "robot_freeze_skill":
-            if self._last_verified is None:
-                return {"ok": False, "error": "No verified passing plan in this session to freeze."}
-            plan, exec_res = self._last_verified
-            out_path = freeze_verified_skill(
-                self.root, self.config, plan, exec_res, str(args["skill_name"])
-            )
+            # robot-gate 0.10.0 (G2): a frozen skill is what an L3 lease trusts, so freezing one
+            # needs a person's signed skill.freeze approval. This tool carries no approval, so it
+            # is refused; nothing is written.
             return {
-                "ok": True,
-                "skill_path": str(out_path),
-                "verified_plan_hash": plan.plan_hash(),
-                "note": "Workspace fingerprint updated; run robot_run_gate_check to sign the new skill.",
+                "ok": False,
+                "code": CODE_SKILL_FREEZE_REQUIRED,
+                "error": (
+                    "Freezing a skill needs a person's signed approval. Use the gate: POST "
+                    "/v1/skills/freeze/request, approve the card on a pinned approver phone, then POST "
+                    "/v1/skills/freeze with its AUTHORIZE. Nothing was frozen."
+                ),
             }
 
         if name == "robot_estop":

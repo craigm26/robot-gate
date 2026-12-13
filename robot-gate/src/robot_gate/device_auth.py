@@ -121,6 +121,7 @@ ROUTE_SCOPES: dict[str, str] = {
     "/v1/pending/reject": SCOPE_PROPOSE,
     "/v1/hitl/estop-attest/request": SCOPE_PROPOSE,
     "/v1/trust/request-promotion": SCOPE_PROPOSE,
+    "/v1/skills/freeze/request": SCOPE_PROPOSE,
     "/v1/chat/command": SCOPE_PROPOSE,
     "/v1/trust/demote": SCOPE_PROPOSE,
     "/v1/disarm": SCOPE_PROPOSE,
@@ -130,6 +131,8 @@ ROUTE_SCOPES: dict[str, str] = {
     "/v1/gripper/command": SCOPE_AUTHORIZE,
     "/v1/arm": SCOPE_AUTHORIZE,
     "/v1/trust/promote": SCOPE_AUTHORIZE,
+    # robot-gate 0.10.0 (G2): a freeze carries a person's signed skill.freeze approval.
+    "/v1/skills/freeze": SCOPE_AUTHORIZE,
     "/v1/hitl/estop-attest": SCOPE_AUTHORIZE,
     "/v1/autonomy/full-auto/request": SCOPE_AUTHORIZE,
     "/v1/autonomy/full-auto/activate": SCOPE_AUTHORIZE,
@@ -137,6 +140,31 @@ ROUTE_SCOPES: dict[str, str] = {
     # The live check is a request to read the gate's own hardware, never an approval.
     "/v1/check": SCOPE_PROPOSE,
 }
+
+#: The reply types a device bearer (a paired phone, straight or through the phone link) may get:
+#: JSON, a JPEG or PNG frame, and the MJPEG camera stream. Every other reply (a zip, the HTML
+#: console, text, bytes) is refused with :data:`DEVICE_REPLY_TYPE_REFUSED`: only JSON is scrubbed
+#: of device names, and a frame or stream carries pixels, not words (robot-gate 0.10.0, H1).
+DEVICE_REPLY_TYPES = frozenset({"application/json", "image/jpeg", "image/png", "multipart/x-mixed-replace"})
+
+#: Paths whose reply is for the robot's own screen: refused to a device bearer before they run,
+#: whatever the method. The compliance pack is a zip holding the signed gate receipt (with the
+#: servo port's by-id name), gate.yaml and the audit log; the console page names serial ports.
+DEVICE_REFUSED_PATHS = frozenset({"/", "/console", "/v1/compliance-pack"})
+
+#: The stable code for a reply a device bearer may not get.
+DEVICE_REPLY_TYPE_REFUSED = "DEVICE_REPLY_TYPE_REFUSED"
+#: The plain words that go with it.
+DEVICE_REPLY_TYPE_REFUSED_WORDS = (
+    "this reply is for the robot's own screen, not for a paired phone. Open it on the robot itself."
+)
+
+
+def device_reply_type_allowed(content_type: str | None) -> bool:
+    """True when a reply of ``content_type`` may go to a device bearer (:data:`DEVICE_REPLY_TYPES`)."""
+    media = (content_type or "").split(";", 1)[0].strip().lower()
+    return media in DEVICE_REPLY_TYPES
+
 
 #: The one route a provisional bearer (paired, match code not yet typed at the robot) may
 #: call. Stops need no bearer at all. Every other route the gate checks a bearer on answers

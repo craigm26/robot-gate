@@ -109,7 +109,7 @@ class TestCameraFrame(CameraOn):
         self.assertEqual(r.body, self.gate.camera_jpeg)
         self.assertEqual(r.headers["content-type"], "image/jpeg")
         self.assertEqual(r.headers["x-camera-connected"], "true")
-        self.assertEqual(r.headers["x-camera-device"], "/dev/video-test")
+        self.assertEqual(r.headers["x-camera-device"], "USB camera")  # 0.10.0 D2: a label, never the path
         self.assertEqual(r.headers["x-camera-frame-age-ms"], "120")
         self.assertEqual(r.headers["cache-control"], "no-store")
         for dropped in ("set-cookie", "x-upstream-secret", "server", "date"):

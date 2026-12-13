@@ -125,8 +125,15 @@ forwarded header (`serve` runs uvicorn with proxy headers off).
   `.robot-gate/memory/exports/` with a name the gate chooses and refuses `out_path`; the
   `robot-gate memory export-dataset --out` command is the way to write elsewhere.
 - `/v1/release`, `/v1/estop/clear`, `/v1/interop/peers`, `/v1/pair/begin`,
-  `/v1/pair/revoke`, `/v1/approvers/enroll` and `/v1/console/tls` answer only a
-  caller on the gate host, with the clear token. Clearing a HOLD is done at the cell.
+  `/v1/pair/revoke`, `/v1/approvers/enroll`, `/v1/console/tls` and (0.10.0)
+  `/v1/console/servo-survey` answer only a caller on the gate host, with the clear token.
+  Clearing a HOLD is done at the cell.
+- `GET /v1/console/servo-survey` (0.10.0) reads each servo: present position, load, current
+  (register 0x45), voltage, temperature, and the EEPROM angle limits and offset. It sends PING
+  and READ packets only; the packet builder refuses every write instruction. It is refused
+  (409 `SERVO_SURVEY_BUSY`) while a `bob.sequence` runs, a move is in flight, full auto is on or
+  the autonomy runner runs. With no servo port it answers plain values marked `sim`. Each survey
+  writes a `servo.survey` audit row.
 
 ## TLS
 
@@ -211,6 +218,34 @@ What it exposes:
   window closes.
 - Every other route needs a paired phone's bearer. A phone whose pairing is not finished
   may only call `GET /v1/ready`.
+- The camera frame (`GET /v1/camera/frame.jpg`, exactly `?source=<name>` or no query) for
+  the names `wrist`, `oakd` and each `gate.yaml` `cameras` entry, read per request, only
+  while `gate.yaml` says `phone_link: camera: true`.
+
+What a paired phone never gets (0.10.0): a device path (also URL-encoded), a by-id or by-path
+name (it carries the device's serial number; also without its folder), a serial port name, a
+serial number marked as one (`SN0001` in any case, `S/N 123`, `serial: 5A7B0123`, or the value
+of a `serial` key), a `/home/` path or a loopback sidecar URL with its port (any 127.0.0.0/8
+address, `[::1]:`, the long IPv6 loopback forms, `::ffff:127.0.0.1`, `localhost:`). The gate
+hides each such part of every JSON reply to a device bearer, in keys as well as values, GET or POST (the live check's reply and
+a move's `HARDWARE_WRITE_ERROR` included), with `(hidden from phones)`, and the phone link
+does the same to every JSON reply it passes on, whatever gate answered. A signed document that
+had to change (the live check's receipt) reaches the phone without its signature fields and
+with `redacted_for_phone: true`; the receipt on disk keeps them. `/v1/ready` sends
+`live_check.serial_port: null` with `serial_port_set`, an empty `serial_by_id` and no
+`serial_not_chosen_reason`. `X-Camera-Device` is a product label ("Logitech Brio 101",
+"OAK-D-Lite", "USB camera"), set by the gate for a device bearer and again by the link, and
+the offline placeholder picture prints fixed words. Callers on the robot without a device
+bearer (go-live, the console, the chess bridge) get the full replies.
+
+A device bearer also gets only these reply types: JSON, a JPEG or PNG frame, and the MJPEG
+camera stream. The compliance pack (a zip holding the signed receipt, gate.yaml and the audit
+log) and the HTML console are refused to it before they run, on every bind, and any other
+reply type (a zip, a page, text, bytes) after the route answered: 403
+`DEVICE_REPLY_TYPE_REFUSED`. An error inside a route reaches it as JSON 500 `GATE_ERROR`,
+never as server text, and a reply header that names a device is dropped. The phone link
+applies the same list (`device_auth.DEVICE_REPLY_TYPES`) to every reply it passes on. Fetch
+the compliance pack at the robot, or with the master token.
 
 What it never forwards: the console routes, the clear token header, any route that
 clears a HOLD or an E-stop latch, `/v1/pair/begin`, `/v1/pair/revoke`,
@@ -352,6 +387,35 @@ next to the log and writes an `audit.repair` row; it refuses any other damage an
 nothing.
 
 ## Remaining holes
+
+- 0.10.0 arm model: the pan direction (`arm_model.BOB_PAN_SIGN`, -1 = + pan turns left, as in
+  0.9.1) is not measured. If it is wrong, every point with y not 0 is reached on the mirror
+  side, and with an asymmetric keep-out the gate would check the mirror point. Calibration
+  stage 2 measures it with one small move before any xyz move off the centre line.
+- The IK safe ranges are in the gate's joint frame, but some of them may have been measured with
+  a tick-2048 zero (the lift zero is 2230). Until the servo survey's EEPROM numbers and a
+  measured move settle it, the ranges stay as in 0.9.1 and are intersected with the joint limits.
+- The named poses `home` and `ready` were retuned in 0.10.0 (inside the `so-arm101` preset
+  keep-in with 15 mm to spare, keep-in unchanged) and have not yet been run on Bob. Watch the
+  first move to each.
+- `kinematics.base_to_surface_m` is read by the gate (below-surface check and status), but the
+  chess bridge still assumes the board is level with the base.
+- A skill freeze needs a person's signed `skill.freeze` approval bound to the skill file's
+  digest (0.10.0), but a skill file put under `skills/` by hand (anything that can write the
+  cell folder) is still listed, and an L3 lease can name it. Signed frozen skills are planned
+  (`graft.frozen_skill/0.2`). The phone link does not yet offer the freeze routes, so the
+  approval reaches the gate through the agent or a direct bearer.
+- Two other ways still write a skill file without an approval: `robot-gate pack install`
+  (`skillpacks.install_skill_pack`) and the library call `intent.freeze_verified_skill`. Both
+  need local file access to the cell folder (no gate route or MCP tool reaches either), the
+  same hole as a hand-placed file. Signed frozen skills (R7b) close all three.
+- The phone scrub hides patterns it knows (device paths, by-id and by-path names, serial
+  ports, marked serial numbers, loopback URLs, `/home/` paths), and only in JSON; any other
+  reply type is refused to a phone instead. A LAN host name or address in a reply, or a serial
+  number with no marker around it and not under a `serial` key, is not hidden; no reply
+  carries one today.
+- The servo survey reads servos 1 to 6 one at a time under the bus lock; while it runs (about
+  0.5 s on a healthy bus, longer with silent servos) a move waits for the bus.
 
 - The Host check that blocks DNS rebinding covers the camera routes only. Other read routes
   still answer a page that reaches the gate under another name.

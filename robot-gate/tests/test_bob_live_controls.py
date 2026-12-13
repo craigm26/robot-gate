@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import concurrent.futures
 import io
-import json
 import math
 from pathlib import Path
 from typing import Any
@@ -11,12 +10,12 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from hitl_support import Cockpit, Phone, enroll, record_gate_run
+from bob_test_cell import so_arm101_test_manifest
 from robot_gate.trust import TrustLevel
 from robot_gate.gate import GateConfig
 from robot_gate.manifest import (
     generate_ed25519_keypair,
     load_manifest,
-    render_preset_manifest,
     sign_manifest,
 )
 from robot_gate.server import (
@@ -40,7 +39,7 @@ BOB_PHONE = Phone("bob-test-phone")
 
 def _make_bob_workspace(root: Path) -> GateConfig:
     m_path = root / "ROBOT.md"
-    m_path.write_text(render_preset_manifest("so-arm101"), encoding="utf-8")
+    m_path.write_text(so_arm101_test_manifest(), encoding="utf-8")
     enroll(m_path, [BOB_PHONE])
     cfg = GateConfig(embodiment="so_arm101", require_signed_manifest=True, signing_kid="bob-test-1")
     priv = root / cfg.private_key_path  # type: ignore[operator]
@@ -879,11 +878,16 @@ def test_bob_so_arm101_analytical_ik_and_inspect_mat_downward_pitch() -> None:
     assert inspect_pitch >= 35.0
 
     # 2. Reachable tabletop targets solve accurately with downward pitch and respect physical stops
+    #    (robot-gate 0.10.0: the one SO-101 URDF model, arm_model.py).
+    from robot_gate import arm_model
+    from robot_gate.server import bob_ik_limits_deg
+
     for target in (
         (0.33, 0.0, 0.02),
         (0.32, 0.0, 0.08),
         (0.30, 0.12, 0.06),
         (0.30, -0.12, 0.04),
+        (0.30, 0.0, 0.06),
     ):
         sol = RobotGateRuntime._bob_ik_joints_deg(target)
         for jn, (lo, hi) in BOB_IK_SAFE_LIMITS_DEG.items():
@@ -891,22 +895,24 @@ def test_bob_so_arm101_analytical_ik_and_inspect_mat_downward_pitch() -> None:
         fx, fy, fz = RobotGateRuntime._bob_fk_xyz_m(sol)
         err_m = math.sqrt((fx - target[0]) ** 2 + (fy - target[1]) ** 2 + (fz - target[2]) ** 2)
         assert err_m < 0.002, f"{target}: FK error {err_m:.4f} m too large (got {(fx, fy, fz)})"
-        total_pitch = sol["shoulder_lift"] + sol["elbow_flex"] + sol["wrist_flex"]
-        assert total_pitch >= 25.0, f"{target}: expected downward pitch >= 25 deg, got {total_pitch:.2f} deg"
+        pitch = arm_model.pitch_down_deg(arm_model.fk_urdf(arm_model.gate_to_urdf_deg(sol)))
+        assert pitch >= 35.0, f"{target}: expected downward pitch >= 35 deg, got {pitch:.2f} deg"
 
-    # 3. Lateral Y targets match shoulder_pan sign
+    # 3. Lateral Y targets and the pan sign: + pan turns left (+y), as in 0.9.1 (arm_model.BOB_PAN_SIGN).
+    assert arm_model.BOB_PAN_SIGN == -1.0
     sol_left = RobotGateRuntime._bob_ik_joints_deg((0.30, 0.12, 0.06))
     sol_right = RobotGateRuntime._bob_ik_joints_deg((0.30, -0.12, 0.06))
     assert sol_left["shoulder_pan"] > 15.0
     assert sol_right["shoulder_pan"] < -15.0
 
-    # 4. Near-base targets remain strictly inside physical safe limits with downward pitch
-    for near_target in ((0.28, 0.12, 0.06), (0.18, 0.0, 0.11), (0.22, 0.0, 0.05)):
+    # 4. Low targets close to the base need more elbow than the IK safe range (+53): the IK
+    #    misses them by more than 5 mm and the gate refuses them (IK_UNREACHABLE).
+    for near_target in ((0.18, 0.0, 0.11), (0.22, 0.0, 0.05)):
+        res = arm_model.ik_gate(near_target, bob_ik_limits_deg())
+        assert res.within_limits is False and res.miss_m > 0.005
         sol = RobotGateRuntime._bob_ik_joints_deg(near_target)
         for jn, (lo, hi) in BOB_IK_SAFE_LIMITS_DEG.items():
             assert lo <= sol[jn] <= hi
-        total_pitch = sol["shoulder_lift"] + sol["elbow_flex"] + sol["wrist_flex"]
-        assert total_pitch >= 10.0
 
 
 def test_contact_resistance_and_gripper_object_heuristics(tmp_path: Path, monkeypatch) -> None:
@@ -1053,14 +1059,10 @@ def test_contact_resistance_and_gripper_object_heuristics(tmp_path: Path, monkey
     mv = ck.live_move({"pose": "ready", "live_hardware": True, "confirm_hardware_estop": True}).json()
     assert mv["decision"] == "ALLOW" and mv["executed_on_hardware"] is True
 
-    # Ready pose commands elbow_flex=40.0 deg; simulate physical stall at 28.0 deg (12 deg error) + 24% load
-    state["angles_deg"] = {
-        "shoulder_pan": 0.0,
-        "shoulder_lift": -10.0,
-        "elbow_flex": 28.0,
-        "wrist_flex": -20.0,
-        "wrist_roll": 0.0,
-    }
+    # Ready pose commands elbow_flex=45.0 deg (0.10.0 joints); simulate a physical stall 12 deg short + 24% load
+    ready_j = BOB_NAMED_POSES["ready"]["joints_deg"]
+    assert ready_j["elbow_flex"] == 45.0
+    state["angles_deg"] = {**ready_j, "elbow_flex": ready_j["elbow_flex"] - 12.0}
     state["loads_pct"] = {"elbow_flex": 24.0}
     r_err = client.get("/v1/servos/read").json()
     cr_err = r_err["contact_resistance"]
@@ -1136,9 +1138,12 @@ def test_bob_physical_bench_pose_telemetry(tmp_path: Path, monkeypatch) -> None:
     p_drop = RobotGateRuntime._bob_physical_bench_pose(drop)
 
     assert p_lift["height_rel_mm"] > p_grasp["height_rel_mm"] + 35.0
+    # 0.10.0: the SO-101 URDF with + pan = left, as 0.9.1 (arm_model.BOB_PAN_SIGN, unmeasured on Bob).
     assert p_grasp["left_mm"] < 0.0
     assert p_drop["left_mm"] > 0.0
-    assert abs(p_grasp["vertical_pitch_deg"] - 175.4) < 0.2
+    # 90 + the tool's pitch below horizontal (URDF lift offset +1.19 deg included).
+    assert abs(p_grasp["vertical_pitch_deg"] - 176.6) < 0.2
+    assert abs(p_grasp["height_rel_mm"] - (-145.9)) < 0.5
 
     cfg = _make_bob_workspace(tmp_path)
     app = create_app(tmp_path, cfg)
