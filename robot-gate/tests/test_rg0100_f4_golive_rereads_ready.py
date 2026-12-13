@@ -16,23 +16,33 @@ import pytest
 
 pytest.importorskip("rcan.hitl")
 
-from test_golive import _safe_process, baseline_recorded, go, live_check_valid, paired, posts, ready, rig, sent  # noqa: E402,F401
+from test_golive import (  # noqa: F401
+    _safe_process,
+    baseline_recorded,
+    go,
+    live_check_valid,
+    paired,
+    posts,
+    ready,
+    rig,
+    sent,
+)
 
-from robot_gate import golive  # noqa: E402
-from robot_gate import phone_cli as pc  # noqa: E402
-from robot_gate import phone_link as pl  # noqa: E402
-from robot_gate.gate_yaml_edit import write_camera  # noqa: E402
+from robot_gate import golive
+from robot_gate import phone_cli as pc
+from robot_gate import phone_link as pl
+from robot_gate.gate_yaml_edit import write_camera
 
 
-def _link_on_that_writes_camera(rig: Any, calls: list[Any]):
+def _link_on_that_writes_camera(the_rig: Any, calls: list[Any]):
     def fake_on(a: Any, out: Any, **_kw: Any) -> int:
         calls.append(a)
         # What 0.10.0's auto camera does inside `phone on`: one line in gate.yaml.
-        assert write_camera(rig.root / "gate.yaml", True) is True
-        rig.link = pl.PhoneLink(pl.Config(cell_dir=rig.root, bind="127.0.0.1", port=0, upstream_port=rig.gate_port,
+        assert write_camera(the_rig.root / "gate.yaml", True) is True
+        the_rig.link = pl.PhoneLink(pl.Config(cell_dir=the_rig.root, bind="127.0.0.1", port=0, upstream_port=the_rig.gate_port,
                                           detect_lan=False, detect_mdns=False, advertise="robot.local",
                                           log_stream=_io.StringIO()))
-        rig.link_port = rig.link.start()
+        the_rig.link_port = the_rig.link.start()
         out.write("Phone link on. Camera on.\n")
         return 0
 
@@ -74,7 +84,7 @@ def test_a_link_step_that_writes_nothing_keeps_the_live_check(rig, sent, monkeyp
         return 0
 
     monkeypatch.setattr(pc, "cmd_on", fake_on)
-    rc, term = go(rig, [""])
+    _rc, term = go(rig, [""])
     out = term.text()
     assert getattr(golive, "LIVE_CHECK_VOIDED_BY_LINK", "<no sentence>") not in out
     assert "/v1/check" not in [p for p, _b in posts(sent)]

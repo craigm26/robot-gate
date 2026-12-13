@@ -1879,7 +1879,11 @@ def _plan_step_target_mismatch(step: dict[str, Any]) -> str | None:
     it must name that same point (Bob's FK, within the gate's 5 mm rule), else TARGET_MISMATCH; so
     the point checked is always the point moved to. Partial joints cannot be checked: refused."""
     from . import arm_model as _arm
-    from .server import BOB_NAMED_POSES, BOB_TARGET_MATCH_TOLERANCE_M, bob_named_pose_xyz_m
+    from .server import (
+        BOB_NAMED_POSES,
+        BOB_TARGET_MATCH_TOLERANCE_M,
+        bob_named_pose_xyz_m,
+    )
 
     if step.get("pose") is None and step.get("joints_deg") is None:
         return None

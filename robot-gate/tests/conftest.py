@@ -45,7 +45,7 @@ def _refuse_serial(path: object) -> None:
     for cand in (text, real):
         if cand.startswith("/dev/tty") or cand.startswith("/dev/serial"):
             raise PermissionError(f"tests must not open real serial devices ({text})")
-        if cand.startswith("/dev/video") or cand.startswith("/dev/v4l"):
+        if cand.startswith(("/dev/video", "/dev/v4l")):
             raise PermissionError(f"tests must not open real camera devices ({text})")
 
 

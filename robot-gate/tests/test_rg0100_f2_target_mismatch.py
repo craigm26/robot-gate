@@ -15,8 +15,8 @@ from hold_support import build_cell
 
 from robot_gate import arm_model as A
 from robot_gate import sequence as seqmod
-from robot_gate.mcp_server import RobotGateMCPServer
 from robot_gate import server as S
+from robot_gate.mcp_server import RobotGateMCPServer
 from robot_gate.server import BOB_NAMED_POSES, bob_named_pose_xyz_m
 
 #: The S0 check's example: retract with a lift of 70 and an elbow of 53.

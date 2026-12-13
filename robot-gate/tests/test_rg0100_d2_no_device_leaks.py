@@ -20,8 +20,8 @@ from hold_support import build_cell
 from test_phone_link_camera import FRAME, CameraOn
 from test_ready import pair_phone
 
-from robot_gate import phone_link as pl
 from robot_gate import cameras as C
+from robot_gate import phone_link as pl
 from robot_gate.gate_yaml_edit import write_camera
 from robot_gate.serial_port import SOURCE_BY_ID, ServoPortChoice
 from robot_gate.server import GripperCameraManager

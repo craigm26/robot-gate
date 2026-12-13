@@ -9,9 +9,9 @@ target (``home``) were refused. The joints were retuned; the keep-in was not tou
 from __future__ import annotations
 
 import pytest
+import test_hitl_authorize as tha
 from hold_support import build_cell
 
-import test_hitl_authorize as tha
 from robot_gate import arm_model as A
 from robot_gate.manifest import PRESET_EMBODIMENTS, render_preset_manifest
 from robot_gate.server import (
