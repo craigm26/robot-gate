@@ -863,6 +863,43 @@ class FeetechSTS3215Bus:
             sid, jname, "FAULT", error="READ_DATA timeout or malformed frame after PING"
         )
 
+    def _survey_port_present(self, port: str) -> bool:
+        return os.path.exists(port)
+
+    def _survey_open(self, port: str) -> int:
+        return self._open_port(port)
+
+    def _survey_close(self, handle: Any) -> None:
+        os.close(handle)
+
+    def _survey_exchange(self, handle: Any, tx: bytes, rx_len: int) -> bytes:
+        """One read-only packet out, its answer in (the survey builds only PING and READ)."""
+        assert termios is not None
+        termios.tcflush(handle, termios.TCIOFLUSH)
+        os.write(handle, tx)
+        return _read_exact_nonblocking(handle, rx_len, 0.06)
+
+    def survey_servos(self, *, sim_positions_deg: dict[str, float] | None = None) -> dict[str, Any]:
+        """Read-only servo survey (stage 1): position, load, current (0x45), voltage, temperature,
+        EEPROM angle limits and offset, per servo, on the configured port under the bus lock.
+        With no servo port present, plain sim values marked ``sim``."""
+        from . import servo_survey
+
+        port = self.default_port
+        joints = list(BOB_STS3215_JOINTS)
+        if not self._survey_port_present(port):
+            return servo_survey.sim_survey(joints, sim_positions_deg or {}, port=port,
+                                           why=f"{port} not present")
+        with self._bus_lock:
+            handle = self._survey_open(port)
+            try:
+                def exchange(tx: bytes, rx_len: int) -> bytes:
+                    return self._survey_exchange(handle, tx, rx_len)
+
+                return servo_survey.run_survey(exchange, joints, port=port)
+            finally:
+                self._survey_close(handle)
+
     def steps_to_gripper_pct(self, steps: int) -> float:
         span = max(1, self.open_steps - self.close_steps)
         pct = ((float(steps) - float(self.close_steps)) / float(span)) * 100.0
@@ -3815,6 +3852,49 @@ class RobotGateRuntime:
         return bool(
             self._ready_cache.get("watchdog", (self.watchdog_url,), lambda: self._watchdog_blocks_motion()[0])
         )
+
+    def survey_busy_reason(self) -> str | None:
+        """Why the read-only servo survey must wait (None when it may read now)."""
+        run = getattr(self, "_sequence_run", None)
+        if run is not None and getattr(run, "running", False):
+            return "a bob.sequence is running"
+        if self.hitl.moves_in_flight() > 0:
+            return "a move is in flight"
+        if getattr(self.full_auto, "session", None) is not None:
+            return "full auto is on"
+        if bool(getattr(self.autonomy_runner, "running", False)):
+            return "the autonomy runner is on"
+        return None
+
+    def servo_survey(self) -> tuple[int, dict[str, Any]]:
+        """Stage 1 read-only servo survey through the bus owner (console route). Refused while a
+        bob.sequence runs or a move is in flight. Sends only PING and READ packets."""
+        why = self.survey_busy_reason()
+        if why is not None:
+            return 409, deny_body("SERVO_SURVEY_BUSY", f"the servo survey waits: {why}; nothing was read")
+        bus = self.servo_bus
+        survey = getattr(bus, "survey_servos", None)
+        sim_pos = dict(getattr(self, "simulated_arm_joints_deg", {}) or {})
+        try:
+            if survey is None:
+                from . import servo_survey as _ss
+
+                body = _ss.sim_survey(list(BOB_STS3215_JOINTS), sim_pos,
+                                      port=str(getattr(bus, "default_port", "")), why="this bus has no survey")
+            else:
+                body = survey(sim_positions_deg=sim_pos)
+        except Exception as exc:  # noqa: BLE001 - a bus fault is an answer, not a crash
+            return 503, deny_body("SERVO_SURVEY_FAILED", f"the servo survey could not read the bus: {type(exc).__name__}")
+        append_audit_record(
+            self.root / self.config.audit_path,
+            event="servo.survey",
+            decision="READ",
+            details={"sim": bool(body.get("sim")), "online_servos": body.get("online_servos"),
+                     "port": body.get("port")},
+        )
+        body["is_hardware_estop"] = False
+        body["iso_13850_notice"] = SAFETY_BOUNDARY_STATEMENT
+        return 200, body
 
     def busy_reason(self) -> str | None:
         """Why the robot cannot take a live check or a new baseline now (None when it can).
@@ -10450,6 +10530,16 @@ def create_app(
     def _require_console(request: Request, *, action_label: str) -> None:
         _require_loopback_caller(request, action_label=action_label)
         _verify_admin_clear_token(request, action_label=action_label)
+
+    @app.get("/v1/console/servo-survey")
+    def get_console_servo_survey(request: Request) -> JSONResponse:
+        """Read-only servo survey (calibration stage 1): per servo, present position, load, current,
+        voltage, temperature and the EEPROM angle limits and offset. PING and READ packets only.
+        Console only (loopback and the clear token). Refused while a bob.sequence runs or a move
+        is in flight. Without a servo port, plain sim values marked ``sim``."""
+        _require_console(request, action_label="read the servo survey")
+        status, body = runtime.servo_survey()
+        return JSONResponse(status_code=status, content=body)
 
     @app.get("/v1/console/tls")
     def get_console_tls(request: Request) -> dict[str, Any]:
