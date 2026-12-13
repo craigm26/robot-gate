@@ -218,6 +218,18 @@ What it exposes:
   window closes.
 - Every other route needs a paired phone's bearer. A phone whose pairing is not finished
   may only call `GET /v1/ready`.
+- The camera frame (`GET /v1/camera/frame.jpg`, exactly `?source=<name>` or no query) for
+  the names `wrist`, `oakd` and each `gate.yaml` `cameras` entry, read per request, only
+  while `gate.yaml` says `phone_link: camera: true`.
+
+What a paired phone never gets (0.10.0): a device path, a by-id name (it carries the device's
+serial number), a serial port name or a loopback sidecar URL with its port. The gate hides
+every such string in its JSON replies to a device bearer, and `/v1/ready` sends
+`live_check.serial_port: null` with `serial_port_set`, an empty `serial_by_id` and no
+`serial_not_chosen_reason`. `X-Camera-Device` is a product label ("Logitech Brio 101",
+"OAK-D-Lite", "USB camera"), set by the gate for a device bearer and again by the link, and
+the offline placeholder picture prints fixed words. Callers on the robot without a device
+bearer (go-live, the console, the chess bridge) get the full replies.
 
 What it never forwards: the console routes, the clear token header, any route that
 clears a HOLD or an E-stop latch, `/v1/pair/begin`, `/v1/pair/revoke`,

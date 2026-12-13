@@ -73,6 +73,7 @@ from typing import Any, Callable, Iterable, TextIO
 from . import __version__
 from .constants import DEFAULT_CONSOLE_PORT
 from .cameras import CAMERA_OFF_WORDS as _CAMERA_OFF_WORDS
+from .cameras import camera_product_label as _camera_product_label
 from .cameras import camera_source_names as _camera_source_names
 from .device_auth import (
     DEVICE_BEARERS_REL,
@@ -246,9 +247,11 @@ CAMERA_QUERIES: dict[str, str] = {f"source={name}": name for name in CAMERA_SOUR
 #: The form of a camera source name (the gate's own, cameras._NAME).
 _CAMERA_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
 #: Upstream response headers passed on, on the camera route only, and the values allowed.
+#: X-Camera-Device is a product label (cameras.camera_product_label): no path, by-id name or
+#: serial number reaches a phone (0.10.0, D2).
 CAMERA_HEADERS: dict[str, re.Pattern[str]] = {
     "X-Camera-Connected": re.compile(r"true|false"),
-    "X-Camera-Device": re.compile(r"[A-Za-z0-9_./:@-]{1,128}"),
+    "X-Camera-Device": re.compile(r"[A-Za-z0-9][A-Za-z0-9 .+()-]{0,63}"),
     "X-Camera-Frame-Age-Ms": re.compile(r"[0-9]{1,10}"),
 }
 
@@ -2166,8 +2169,15 @@ class PhoneLink:
         passed = []
         for name, form in CAMERA_HEADERS.items():
             v = r.getheader(name)
-            if v is not None and form.fullmatch(v.strip()):
-                passed.append((name, v.strip()))
+            if v is None:
+                continue
+            v = v.strip()
+            if name == "X-Camera-Device":
+                # Only a product label goes to a phone, whatever the gate sent (an older gate
+                # sends the device path): /dev/video0 becomes "USB camera" (D2).
+                v = _camera_product_label(v) if len(v) <= 256 else ""
+            if v and form.fullmatch(v):
+                passed.append((name, v))
         return r.status, ctype, data, passed
 
     def _camera_seen(self, device_id: str, source: str | None) -> None:

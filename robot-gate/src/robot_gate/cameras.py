@@ -54,6 +54,76 @@ _NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 _DEVICE_SAFE = re.compile(r"[^A-Za-z0-9_./:@-]+")
 
 
+#: What a phone (a device bearer) must never be sent: device paths, sysfs paths, by-id names
+#: (they carry serial numbers), serial and video node names, and loopback URLs with a port
+#: (the sidecars). robot-gate 0.10.0 (D2).
+DEVICE_LEAK = re.compile(
+    r"/dev/|/sys/|/run/|by-id|by-path|\b(?:127\.0\.0\.1|localhost|0\.0\.0\.0|::1|\[::1\]):\d{1,5}"
+    r"|\btty(?:USB|ACM|AMA|THS|S)\d+|\bvideo\d+\b|\bconfigured:",
+    re.IGNORECASE,
+)
+#: A token that looks like a serial number: 8 or more letters and digits with at least one of
+#: each, or 8 or more hex digits.
+_SERIALISH = re.compile(r"(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{8,}|[0-9A-Fa-f]{8,}")
+#: USB vendor ids the robot's cameras come from, for a by-id name that gives only the id.
+_USB_VENDORS = {"046d": "Logitech", "03e7": "Luxonis", "045e": "Microsoft", "0c45": "Microdia", "05a3": "ARC"}
+_LABEL_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+()-]{0,31}")
+#: The label a phone gets for each kind of camera when nothing better is known.
+WRIST_LABEL = "USB camera"
+OAKD_LABEL = "OAK-D-Lite"
+
+
+def camera_product_label(text: Any, default: str = WRIST_LABEL) -> str:
+    """A camera name fit to show on a phone: a product label such as ``Logitech Brio 101`` or
+    ``OAK-D-Lite``, never a path, a by-id name, a serial number, a vid:pid or a URL.
+
+    A by-id name (``usb-046d_Brio_101_2624AP7552U8-video-index0``) gives its product words with
+    the serial dropped and a known vendor id named; a plain node (``/dev/video0``,
+    ``configured:video0``) gives ``default``. Anything else is kept only as words of letters,
+    digits and ``.+()-``, without serial-looking words."""
+    raw = str(text or "").strip()
+    if not raw:
+        return default
+    if "/" in raw or DEVICE_LEAK.search(raw) or re.match(r"(?:usb|pci|platform)-", raw, re.IGNORECASE):
+        base = raw.rsplit("/", 1)[-1]
+        if base.lower().startswith("configured:"):
+            base = base.split(":", 1)[1]
+        m = re.fullmatch(r"(?:usb|pci|platform)-(.+?)(?:-video-index\d+)?", base, re.IGNORECASE)
+        if m is None:
+            return default
+        toks = [t for t in m.group(1).split("_") if t]
+        vendor = toks[0] if toks else ""
+        words = toks[1:]
+        if re.fullmatch(r"[0-9A-Fa-f]{4}", vendor):
+            vname = _USB_VENDORS.get(vendor.lower())
+        else:
+            vname = vendor
+        raw = " ".join(([vname] if vname else []) + words)
+    words_out = []
+    for tok in re.split(r"[\s_]+", raw):
+        tok = tok.strip()
+        if not tok or _SERIALISH.fullmatch(tok) or not _LABEL_TOKEN.fullmatch(tok) or DEVICE_LEAK.search(tok):
+            continue
+        if re.fullmatch(r"[0-9A-Fa-f]{4}:[0-9A-Fa-f]{4}", tok):
+            continue
+        words_out.append(tok)
+    label = " ".join(words_out)[:64].strip()
+    return label or default
+
+
+def scrub_for_device(obj: Any, *, hidden: str = "hidden from phones") -> Any:
+    """A copy of a JSON value with every string that names a device path, a by-id name, a serial
+    port or a loopback URL with a port replaced by ``hidden``. Keys are kept. For replies to a
+    device bearer (a paired phone); callers on the robot itself get the reply unchanged."""
+    if isinstance(obj, str):
+        return hidden if DEVICE_LEAK.search(obj) else obj
+    if isinstance(obj, dict):
+        return {k: scrub_for_device(v, hidden=hidden) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [scrub_for_device(v, hidden=hidden) for v in obj]
+    return obj
+
+
 def device_header(text: Any) -> str:
     """A camera name fit for the ``X-Camera-Device`` header: letters, digits and ``_./:@-``
     only (spaces become ``-``), at most 128 characters, ``none`` when empty."""
@@ -487,17 +557,23 @@ class CameraSources:
 
     def frame(self, source: str | None, *, cached_only: bool, wait_s: float = 1.8) -> dict[str, Any] | None:
         """``{"jpeg", "connected", "device", "age_ms"}`` for ``source`` (None: the wrist camera),
-        or None for a source the gate does not have. Never raises for a camera fault."""
+        or None for a source the gate does not have. Never raises for a camera fault. ``label``
+        is the product label a phone gets instead of ``device`` (:func:`camera_product_label`)."""
         name = (source or DEFAULT_SOURCE).strip().lower()
         if name == DEFAULT_SOURCE:
             jpeg, connected, device, age_ms = self.wrist.get_frame_with_age(wait_s=0.0 if cached_only else wait_s)
-            return {"jpeg": jpeg, "connected": connected, "device": device_header(device), "age_ms": age_ms}
+            return {"jpeg": jpeg, "connected": connected, "device": device_header(device), "age_ms": age_ms,
+                    "label": camera_product_label(device, WRIST_LABEL)}
         src = self.http.get(name)
         if src is None:
             return None
-        jpeg, connected, device, age_ms, err = src.frame(cached_only=cached_only)
+        jpeg, connected, device, age_ms, _err = src.frame(cached_only=cached_only)
+        default = OAKD_LABEL if name == OAKD_SOURCE else name
         if jpeg is None or not connected:
+            # Fixed words only: the error text can name a device path or a URL (D2).
             label = "Overhead camera (OAK-D)" if name == OAKD_SOURCE else f"Camera {name}"
-            jpeg = self.wrist.render_placeholder_jpeg(f"{label} offline - {err or 'no frame'}")
-            return {"jpeg": jpeg, "connected": False, "device": device_header(device), "age_ms": age_ms}
-        return {"jpeg": jpeg, "connected": True, "device": device_header(device), "age_ms": age_ms}
+            jpeg = self.wrist.render_placeholder_jpeg(f"{label} offline")
+            return {"jpeg": jpeg, "connected": False, "device": device_header(device), "age_ms": age_ms,
+                    "label": camera_product_label(device, default)}
+        return {"jpeg": jpeg, "connected": True, "device": device_header(device), "age_ms": age_ms,
+                "label": camera_product_label(device, default)}

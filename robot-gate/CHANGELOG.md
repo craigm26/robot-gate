@@ -91,6 +91,18 @@
   (it was a bare 404), and the link's own 400 `LINK_CAMERA_SOURCE_UNKNOWN` names no camera.
   `/v1/ready` `camera.sources` lists the configured names.
 
+- **No device names reach a paired phone.** For a device bearer (a paired phone, through
+  the phone link or straight): `X-Camera-Device` is a product label such as
+  `Logitech Brio 101`, `OAK-D-Lite` or `USB camera`, never `/dev/video0` or a by-id name with
+  the camera's serial number (the gate sets it, and the link maps whatever an older gate sends);
+  `/v1/ready` sends `live_check.serial_port: null` with `serial_port_set`, an empty
+  `serial_by_id` and no `serial_not_chosen_reason`; and every string in a JSON reply that names
+  a device path, a by-id name, a serial port or a loopback URL with a port (the watchdog URL in
+  `/v1/status` and `/v1/health`, servo telemetry ports) reads `hidden from phones`. The offline
+  placeholder picture prints fixed words, never the error text with candidate device paths or
+  a sidecar URL, for every caller. Callers on the robot without a device bearer get the full
+  replies as before.
+
 ### Notes
 
 - **`home` and `ready` retuned.** With the real geometry their 0.9.1 joints put the tool at

@@ -1632,22 +1632,44 @@ class GripperCameraManager:
             except Exception:
                 pass
 
-    def render_placeholder_jpeg(self, subtitle: str = "Gripper Camera Offline - Waiting for /dev/video*") -> bytes:
-        """Render a crisp Warm Workshop status JPEG using Pillow (always valid JPEG, never 500)."""
+    @staticmethod
+    def placeholder_lines(subtitle: str) -> list[str]:
+        """Every line of text the offline placeholder JPEG prints. Fixed words only: never a
+        device path, a by-id name or a URL (the picture goes to paired phones; D2). A subtitle
+        that names one is replaced."""
+        from .cameras import DEVICE_LEAK
+
+        sub = str(subtitle or "").strip() or "Gripper camera offline"
+        if DEVICE_LEAK.search(sub) or "/" in sub:
+            sub = "Camera offline"
+        return [
+            "GRAFT ROBOTICS  |  BOB GRIPPER CAMERA",
+            "CAMERA OFFLINE / NO SIGNAL",
+            sub[:72],
+            "Plug the USB camera into the robot computer and refresh.",
+            f"Timestamp (UTC): {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
+            "Deterministic L0 OBSERVE telemetry - zero actuator motion commanded.",
+        ]
+
+    def render_placeholder_jpeg(self, subtitle: str = "Gripper camera offline") -> bytes:
+        """Render a crisp Warm Workshop status JPEG using Pillow (always valid JPEG, never 500).
+        Its text is :meth:`placeholder_lines`."""
         from PIL import Image, ImageDraw
+
+        lines = self.placeholder_lines(subtitle)
 
         w, h = self._width, self._height
         img = Image.new("RGB", (w, h), (245, 242, 235))  # #F5F2EB Warm Workshop paper
         draw = ImageDraw.Draw(img)
         draw.rectangle([20, 20, w - 20, h - 20], fill=(255, 253, 249), outline=(218, 210, 195), width=2)
         draw.rectangle([20, 20, w - 20, 74], fill=(31, 111, 74))  # #1F6F4A moss header
-        draw.text((38, 38), "GRAFT ROBOTICS  |  BOB GRIPPER CAMERA", fill=(255, 253, 249))
+        draw.text((38, 38), lines[0], fill=(255, 253, 249))
         draw.rounded_rectangle([38, 102, 226, 134], radius=12, fill=(253, 235, 228), outline=(232, 93, 42), width=2)
-        draw.text((54, 112), "CAMERA OFFLINE / NO SIGNAL", fill=(194, 65, 12))
-        draw.text((38, 160), subtitle[:72], fill=(24, 23, 21))
-        draw.text((38, 192), "Plug USB gripper camera into Pi 5 (/dev/video0) and click Refresh.", fill=(87, 82, 74))
-        draw.text((38, 224), f"Timestamp (UTC): {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}", fill=(87, 82, 74))
-        draw.text((38, h - 54), "Deterministic L0 OBSERVE telemetry - zero actuator motion commanded.", fill=(31, 111, 74))
+        draw.text((54, 112), lines[1], fill=(194, 65, 12))
+        draw.text((38, 160), lines[2], fill=(24, 23, 21))
+        draw.text((38, 192), lines[3], fill=(87, 82, 74))
+        draw.text((38, 224), lines[4], fill=(87, 82, 74))
+        draw.text((38, h - 54), lines[5], fill=(31, 111, 74))
         out = io.BytesIO()
         img.save(out, format="JPEG", quality=85)
         return out.getvalue()
@@ -1685,8 +1707,8 @@ class GripperCameraManager:
             age_ms = int((now - self._latest_monotonic) * 1000) if self._latest_jpeg is not None else None
             if self._latest_jpeg is not None and (now - self._latest_monotonic) < 5.0:
                 return self._latest_jpeg, True, self._device, age_ms
-            err = self._error or "Gripper camera not detected on /dev/video*"
-        return self.render_placeholder_jpeg(err), False, None, age_ms
+        # Fixed words: the error text can list candidate device paths (D2).
+        return self.render_placeholder_jpeg("Gripper camera offline"), False, None, age_ms
 
     def get_frame_jpeg(self, *, wait_s: float = 1.8) -> tuple[bytes, bool, str | None]:
         self.ensure_started(wait_s=wait_s)
@@ -1694,8 +1716,7 @@ class GripperCameraManager:
             now = time.monotonic()
             if self._latest_jpeg is not None and (now - self._latest_monotonic) < 5.0:
                 return self._latest_jpeg, True, self._device
-            err = self._error or "Gripper camera not detected on /dev/video*"
-        return self.render_placeholder_jpeg(err), False, None
+        return self.render_placeholder_jpeg("Gripper camera offline"), False, None
 
 
 def _serialize_any(obj: Any) -> Any:
@@ -4050,7 +4071,7 @@ class RobotGateRuntime:
                 "steps": steps,
                 "next": nxt,
             }
-        return {
+        doc = {
             "schema": READY_SCHEMA,
             "ts_ms": now_ms,
             "robot": {"ruri": facts["ruri"], "cell_id": facts["cell_id"]},
@@ -4109,6 +4130,28 @@ class RobotGateRuntime:
                 "frame_sizes": self.cameras.frame_sizes(),
             },
         }
+        if device is not None:
+            doc = self._ready_for_device(doc)
+        return doc
+
+    @staticmethod
+    def _ready_for_device(doc: dict[str, Any]) -> dict[str, Any]:
+        """``/v1/ready`` for a device bearer (a paired phone): no serial port name, no by-id path
+        (it carries the adapter's serial number), no reason that quotes one, and every other
+        string that names a device path or a loopback URL hidden (cameras.scrub_for_device).
+        ``serial_port_set`` says whether a port is chosen. Callers on the robot itself (no device
+        bearer: go-live, the console) get the full document (robot-gate 0.10.0, D2)."""
+        from .cameras import scrub_for_device
+
+        out = dict(doc)
+        lc = dict(out.get("live_check") or {})
+        if lc:
+            lc["serial_port_set"] = bool(lc.get("serial_port"))
+            lc["serial_port"] = None
+            lc["serial_by_id"] = []
+            lc["serial_not_chosen_reason"] = None
+            out["live_check"] = lc
+        return scrub_for_device(out)
 
     def _ready_hold(self, latched: bool) -> dict[str, Any]:
         last = self.last_hold
@@ -9216,6 +9259,19 @@ def _routed_path(request: Any) -> str:
     return str(request.scope.get("path") or "")
 
 
+def _device_bearer_presented(request: Any) -> bool:
+    """True when the caller is a device (a paired phone, watch or agent): the middleware
+    verified its bearer, or it presents a device bearer (``rgd_``) the gate checks itself (the
+    phone link forwards a phone's bearer from loopback). Such a caller never gets a device
+    path, a by-id name or a sidecar URL (robot-gate 0.10.0, D2)."""
+    from .device_auth import TOKEN_PREFIX
+
+    if getattr(getattr(request, "state", None), "device", None) is not None:
+        return True
+    scheme, _, presented = (request.headers.get("authorization") or "").strip().partition(" ")
+    return scheme.lower() == "bearer" and presented.strip().startswith(TOKEN_PREFIX)
+
+
 def _request_is_loopback(request: Any) -> bool:
     client = getattr(request, "client", None)
     return _peer_is_loopback(client.host if client is not None else None)
@@ -9491,6 +9547,34 @@ def create_app(
             "request.body.refused", code, source, {"endpoint": path, "code": code}
         ),
     )
+
+    @app.middleware("http")
+    async def _device_reply_scrub_middleware(request: Request, call_next):
+        """A device bearer's GET reads (a paired phone, through the phone link or straight) never
+        carry a device path, a by-id name, a serial port name or a loopback sidecar URL: every
+        such string in a JSON reply is hidden (cameras.scrub_for_device). Callers on the robot
+        without a device bearer get the reply unchanged (robot-gate 0.10.0, D2)."""
+        response = await call_next(request)
+        if request.method != "GET" or not _device_bearer_presented(request):
+            return response
+        if not (response.headers.get("content-type") or "").lower().startswith("application/json"):
+            return response
+        from .cameras import scrub_for_device
+
+        body = b"".join([chunk async for chunk in response.body_iterator])
+        try:
+            doc = json.loads(body.decode("utf-8")) if body else None
+        except (UnicodeDecodeError, ValueError):
+            doc = None
+        if doc is not None:
+            clean = scrub_for_device(doc)
+            if clean != doc:
+                body = json.dumps(clean, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        out = Response(content=body, status_code=response.status_code)
+        out.raw_headers = [(k, v) for k, v in response.raw_headers if k.lower() != b"content-length"] + [
+            (b"content-length", str(len(body)).encode("ascii"))
+        ]
+        return out
 
     @app.middleware("http")
     async def _private_network_access_middleware(request: Request, call_next):
@@ -10450,7 +10534,9 @@ def create_app(
         headers = {
             "Cache-Control": "no-store, no-cache, must-revalidate",
             "X-Camera-Connected": "true" if got["connected"] else "false",
-            "X-Camera-Device": got["device"],
+            # A paired phone gets the product label, never the device path (D2); callers on the
+            # robot itself (the workbench, the chess bridge) keep the device name.
+            "X-Camera-Device": got["label"] if _device_bearer_presented(request) else got["device"],
         }
         if got["age_ms"] is not None:
             headers["X-Camera-Frame-Age-Ms"] = str(max(0, int(got["age_ms"])))
