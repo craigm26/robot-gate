@@ -55,30 +55,48 @@ _DEVICE_SAFE = re.compile(r"[^A-Za-z0-9_./:@-]+")
 
 
 #: What a phone (a device bearer) must never be sent: device paths, sysfs paths, run and home
-#: paths, by-id names (they carry serial numbers), serial and video node names, short serial
-#: numbers (``SN0001``) and loopback URLs with a port (the sidecars), also written
-#: ``[::1]:8787`` or ``localhost:8791``. robot-gate 0.10.0 (D2, G1).
-_LOOPBACK_HOSTPORT = r"(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]|::1):\d{1,5}"
-#: ``SN0001`` as a word of its own (start, space or punctuation before it, case as written).
-#: Never inside base64 or a hash, where ``+SN01...`` or ``/SN9...`` can occur by chance.
-_SHORT_SERIAL = r"(?<![^\s:(\[,'\"])(?-i:S/?N[-_:#]?\d[A-Za-z0-9]{2,})(?![A-Za-z0-9+/=_-])"
-DEVICE_LEAK = re.compile(
-    r"/dev/|/sys/|/run/|/home/|by-id|by-path"
-    rf"|(?<![\w.-]){_LOOPBACK_HOSTPORT}"
-    r"|\btty(?:USB|ACM|AMA|THS|S)\d+|\bvideo\d+\b|\bconfigured:"
-    rf"|{_SHORT_SERIAL}",
-    re.IGNORECASE,
-)
+#: paths (also URL-encoded), by-id and by-path names (they carry serial numbers; also bare,
+#: without their folder), serial and video node names, short serial numbers (``SN0001``,
+#: ``S/N 123``, ``serial: 5A7B0123``) and loopback URLs with a port (the sidecars), with any
+#: 127.0.0.0/8 address, ``localhost``, ``[::1]``, the long IPv6 loopback forms and
+#: ``::ffff:127.0.0.1``. robot-gate 0.10.0 (D2, G1, H2).
+_V4_LOOPBACK = r"127(?:\.\d{1,3}){3}"
+_V6_LOOPBACK = r"(?:(?:0{1,4}:){7}0{0,3}1|(?:0{1,4}(?::0{1,4}){0,5})?::(?:0{1,4}:){0,5}0{0,3}1)"
+_V6_MAPPED = (r"(?:(?:0{1,4}:){5}|(?:0{1,4}(?::0{1,4}){0,4})?::)ffff:"
+              r"(?:127(?:\.\d{1,3}){3}|7f[0-9a-f]{2}:[0-9a-f]{1,4})")
+_LOOPBACK_HOSTPORT = (rf"(?:{_V4_LOOPBACK}|localhost|0\.0\.0\.0|\[(?:{_V6_LOOPBACK}|{_V6_MAPPED})\]"
+                      rf"|{_V6_MAPPED}|::1):\d{{1,5}}")
+#: ``SN0001`` (any case) or ``S/N 123`` / ``S/N:ABC123`` as a word of its own. Never inside base64
+#: or a hash, where ``+SN01...`` or ``/SN9...`` can occur by chance.
+_SHORT_SERIAL = (r"(?<![^\s:(\[,'\"])(?:S/N\s*[-_:#]?\s*(?=[A-Za-z0-9-]*\d)[A-Za-z0-9][A-Za-z0-9-]{2,}"
+                 r"|SN[-_:#]?\d[A-Za-z0-9]{2,})(?![A-Za-z0-9+/=_-])")
+#: ``serial: 5A7B0123``, ``Serial Number: A1B2``, ``serial_no=0042``, ``serial #A9F0``: a value
+#: with a digit in it after the word serial and a separator.
+_SERIAL_LABEL = (r"\bserial(?:[ _-]?(?:number|num|no\.?))?\s*[:=#]\s*"
+                 r"(?=[A-Za-z0-9_.-]*\d)[A-Za-z0-9][A-Za-z0-9_.-]{2,}")
 #: Characters that end a path or URL inside a sentence.
 _STOP = r"\s'\"`<>(){}\[\],;"
+#: A by-id or by-path name without its folder: ``usb-1a86_USB_Serial-if00-port0-5A7B012345``,
+#: ``pci-0000:00:14.0-usb-0:2:1.0-video-index0``. Plain words (``usb-c``) are not one.
+_BARE_DEVICE_NAME = (rf"(?<![\w.-])(?:usb|pci|platform)-(?=[^{_STOP}]*(?:_|-if\d|-port\d|-video-index\d|-event-))"
+                     rf"[^{_STOP}]+")
+#: A device folder, plain or URL-encoded (once or twice).
+_DEVICE_FOLDER = r"/dev/|/sys/|/run/|/home/|by-id|by-path|%(?:25)?2F(?:dev|sys|run|home)%(?:25)?2F"
+DEVICE_LEAK = re.compile(
+    rf"{_DEVICE_FOLDER}"
+    rf"|(?<![\w.-]){_LOOPBACK_HOSTPORT}"
+    r"|\btty(?:USB|ACM|AMA|THS|S)\d+|\bvideo\d+\b|\bconfigured:"
+    rf"|{_SHORT_SERIAL}|{_SERIAL_LABEL}|{_BARE_DEVICE_NAME}",
+    re.IGNORECASE,
+)
 #: The part of a string :data:`DEVICE_LEAK` is about: the whole path, URL or name, so only it
 #: is hidden and the words around it stay (``could not open port (hidden from phones) ...``).
 _DEVICE_LEAK_TOKEN = re.compile(
-    rf"[^{_STOP}]*(?:/dev/|/sys/|/run/|/home/|by-id|by-path)[^{_STOP}]*"
+    rf"[^{_STOP}]*(?:{_DEVICE_FOLDER})[^{_STOP}]*"
     rf"|\b[a-z][a-z0-9+.-]*://{_LOOPBACK_HOSTPORT}[^{_STOP}]*"
     rf"|(?<![\w.-]){_LOOPBACK_HOSTPORT}[^{_STOP}]*"
     rf"|\btty(?:USB|ACM|AMA|THS|S)\d+\b|\bvideo\d+\b|\bconfigured:[^{_STOP}]*"
-    rf"|{_SHORT_SERIAL}",
+    rf"|{_SHORT_SERIAL}|{_SERIAL_LABEL}|{_BARE_DEVICE_NAME}",
     re.IGNORECASE,
 )
 #: What a phone sees in place of a hidden part.
@@ -89,6 +107,8 @@ _SIGNATURE_KEY = re.compile(r"signature|^sig$|^pq_sig", re.IGNORECASE)
 #: Keys whose values are opaque bytes (signatures, base64, public keys, canonical plan bytes):
 #: never device words, and changing them by chance would break what a phone verifies.
 _OPAQUE_KEY = re.compile(r"signature|^sig$|^pq_sig|_b64$|_bytes$|_pub$", re.IGNORECASE)
+#: Keys whose string value is a serial number.
+_SERIAL_KEY = re.compile(r"serial|serial_?(?:number|num|no)|sn|s/n", re.IGNORECASE)
 #: A token that looks like a serial number: 8 or more letters and digits with at least one of
 #: each, or 8 or more hex digits.
 _SERIALISH = re.compile(r"(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{8,}|[0-9A-Fa-f]{8,}")
@@ -151,17 +171,32 @@ def scrub_string_for_device(text: str, *, hidden: str = HIDDEN_FROM_PHONES) -> s
 def scrub_for_device(obj: Any, *, hidden: str = HIDDEN_FROM_PHONES) -> Any:
     """A copy of a JSON value with every device path, by-id name, serial port, short serial
     number or loopback URL with a port in its strings replaced by ``hidden``
-    (:func:`scrub_string_for_device`). Keys are kept. A dict that had to change and carries
-    signature fields (a signed gate receipt) loses them and gets ``redacted_for_phone: true``,
-    because they would no longer verify. For every reply to a device bearer (a paired phone);
-    callers on the robot itself get the reply unchanged (robot-gate 0.10.0, D2 and G1)."""
+    (:func:`scrub_string_for_device`), in keys as well as values (two keys that hide to the same
+    words are numbered), and a string under a serial-number key (``serial``, ``serial_number``,
+    ``sn``) hidden whole. Values under opaque keys (signatures, base64, plan bytes) are never
+    touched. A dict that had to change and carries signature fields (a signed gate receipt)
+    loses them and gets ``redacted_for_phone: true``, because they would no longer verify. For
+    every reply to a device bearer (a paired phone); callers on the robot itself get the reply
+    unchanged (robot-gate 0.10.0, D2, G1 and H2)."""
     if isinstance(obj, str):
         return scrub_string_for_device(obj, hidden=hidden)
     if isinstance(obj, dict):
-        out = {
-            k: v if isinstance(k, str) and _OPAQUE_KEY.search(k) else scrub_for_device(v, hidden=hidden)
-            for k, v in obj.items()
-        }
+        out: dict[Any, Any] = {}
+        for k, v in obj.items():
+            if isinstance(k, str) and _OPAQUE_KEY.search(k):
+                key, val = k, v
+            elif isinstance(k, str) and _SERIAL_KEY.fullmatch(k) and isinstance(v, str) and v.strip():
+                key, val = k, hidden
+            else:
+                key = scrub_string_for_device(k, hidden=hidden) if isinstance(k, str) else k
+                val = scrub_for_device(v, hidden=hidden)
+            if key != k and key in out:
+                # Two keys that hide to the same words both stay, numbered.
+                n = 2
+                while f"{key} {n}" in out:
+                    n += 1
+                key = f"{key} {n}"
+            out[key] = val
         if out != obj and any(isinstance(k, str) and _SIGNATURE_KEY.search(k) for k in obj):
             out = {k: v for k, v in out.items() if not (isinstance(k, str) and _SIGNATURE_KEY.search(k))}
             out["redacted_for_phone"] = True
