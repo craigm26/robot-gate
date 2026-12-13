@@ -84,8 +84,8 @@ from .intent import (
     PlanExecutionResult,
     dry_run_plan,
     execute_verified_plan,
-    freeze_verified_skill,
 )
+from .hitl import CODE_SKILL_FREEZE_REQUIRED
 from .manifest import (
     PRESET_EMBODIMENTS,
     EmbodimentSpec,
@@ -2479,17 +2479,17 @@ class RobotGateMCPServer:
             return res.to_dict()
 
         if name == "robot_freeze_skill":
-            if self._last_verified is None:
-                return {"ok": False, "error": "No verified passing plan in this session to freeze."}
-            plan, exec_res = self._last_verified
-            out_path = freeze_verified_skill(
-                self.root, self.config, plan, exec_res, str(args["skill_name"])
-            )
+            # robot-gate 0.10.0 (G2): a frozen skill is what an L3 lease trusts, so freezing one
+            # needs a person's signed skill.freeze approval. This tool carries no approval, so it
+            # is refused; nothing is written.
             return {
-                "ok": True,
-                "skill_path": str(out_path),
-                "verified_plan_hash": plan.plan_hash(),
-                "note": "Workspace fingerprint updated; run robot_run_gate_check to sign the new skill.",
+                "ok": False,
+                "code": CODE_SKILL_FREEZE_REQUIRED,
+                "error": (
+                    "Freezing a skill needs a person's signed approval. Use the gate: POST "
+                    "/v1/skills/freeze/request, approve the card on a pinned approver phone, then POST "
+                    "/v1/skills/freeze with its AUTHORIZE. Nothing was frozen."
+                ),
             }
 
         if name == "robot_estop":

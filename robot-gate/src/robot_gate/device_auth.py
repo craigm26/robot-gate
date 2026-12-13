@@ -121,6 +121,7 @@ ROUTE_SCOPES: dict[str, str] = {
     "/v1/pending/reject": SCOPE_PROPOSE,
     "/v1/hitl/estop-attest/request": SCOPE_PROPOSE,
     "/v1/trust/request-promotion": SCOPE_PROPOSE,
+    "/v1/skills/freeze/request": SCOPE_PROPOSE,
     "/v1/chat/command": SCOPE_PROPOSE,
     "/v1/trust/demote": SCOPE_PROPOSE,
     "/v1/disarm": SCOPE_PROPOSE,
@@ -130,6 +131,8 @@ ROUTE_SCOPES: dict[str, str] = {
     "/v1/gripper/command": SCOPE_AUTHORIZE,
     "/v1/arm": SCOPE_AUTHORIZE,
     "/v1/trust/promote": SCOPE_AUTHORIZE,
+    # robot-gate 0.10.0 (G2): a freeze carries a person's signed skill.freeze approval.
+    "/v1/skills/freeze": SCOPE_AUTHORIZE,
     "/v1/hitl/estop-attest": SCOPE_AUTHORIZE,
     "/v1/autonomy/full-auto/request": SCOPE_AUTHORIZE,
     "/v1/autonomy/full-auto/activate": SCOPE_AUTHORIZE,

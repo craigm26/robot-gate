@@ -83,6 +83,10 @@ CODE_HOLD_DURING_DISPATCH = "SOFTWARE_HOLD_LATCHED"
 CODE_CELL_KEY = "HITL_CELL_KEY_UNAVAILABLE"
 CODE_L3_NOT_OFFERED = "HITL_L3_NOT_OFFERED"
 CODE_DECISION_LOG = "HITL_DECISION_LOG_FAILED"
+#: A skill freeze sent without a person's signed ``skill.freeze`` approval (robot-gate 0.10.0, G2).
+CODE_SKILL_FREEZE_REQUIRED = "SKILL_FREEZE_APPROVAL_REQUIRED"
+#: A ``skill.freeze`` approval sent for another skill (name, file digest or verified plan).
+CODE_SKILL_FREEZE_MISMATCH = "SKILL_FREEZE_MISMATCH"
 #: An evidence dry run asked for no card to be waiting, and one was (nothing was drawn).
 CODE_DRY_RUN_STATE_CHANGED = "DRY_RUN_STATE_CHANGED"
 
@@ -96,6 +100,8 @@ PLAN_KINDS = (PLAN_KIND_INTENT, PLAN_KIND_BOB_MOVE, PLAN_KIND_GRIPPER)
 TOOL_PLAN_EXECUTE = "plan.execute"
 TOOL_TRUST_PROMOTE = "trust.promote"
 TOOL_ESTOP_ATTEST = "safety.estop_attest"
+#: Freezing a verified plan as a skill the L3 lease may then trust (robot-gate 0.10.0, G2).
+TOOL_SKILL_FREEZE = "skill.freeze"
 REQUIRES_AUTH_FROM_ROLE = 3
 
 #: Consecutive DENYs (preflight refusals or human REJECTs) before an agent's
@@ -1139,6 +1145,54 @@ class HitlGate:
             },
         )
 
+    def skill_freeze_tool_args_now(self, *, skill_name: str, skill_sha256: str, plan_hash: str) -> dict[str, Any]:
+        """``tool_args`` of a ``skill.freeze`` approval, from the gate's own state now: the skill
+        file's digest (the value the L3 lease names), the verified plan, the tier and both
+        manifest hashes. A different skill, plan, tier or a re-sign voids the approval."""
+        md_sha, env_sha = self.manifest_hashes()
+        return {
+            "robot_id": self.cell_id(),
+            "skill_name": skill_name,
+            "skill_sha256": skill_sha256,
+            "plan_hash": plan_hash,
+            "trust_tier": self.trust_tier_name(),
+            "robot_md_sha256": md_sha,
+            "envelope_sha256": env_sha,
+        }
+
+    def request_skill_freeze(
+        self,
+        *,
+        skill_name: str,
+        skill_sha256: str,
+        plan_hash: str,
+        skill_text: str,
+        frozen_at_utc: str,
+        proposer_id: str,
+    ) -> PendingItem:
+        """Hold a ``skill.freeze`` for a person's approval: the card names the skill and the
+        digest of the exact file that will be written (robot-gate 0.10.0, G2)."""
+        if _rh is None:
+            raise HitlDenied(CODE_UNAVAILABLE, "rcan>=3.11 (rcan.hitl) is not installed")
+        tool_args = self.skill_freeze_tool_args_now(
+            skill_name=skill_name, skill_sha256=skill_sha256, plan_hash=plan_hash
+        )
+        return self._issue(
+            tool_name=TOOL_SKILL_FREEZE,
+            tool_args=tool_args,
+            proposer_id=proposer_id,
+            model_id="none",
+            confidence=1.0,
+            display={
+                "summary": f"Freeze this exact run as the skill {skill_name!r} so the robot can repeat it",
+                "skill_name": skill_name,
+                "skill_sha256": skill_sha256,
+                "plan_hash": plan_hash,
+                "is_hardware_estop": False,
+            },
+            extras={"skill_text": skill_text, "frozen_at_utc": frozen_at_utc},
+        )
+
     # --- verification ----------------------------------------------------
     @staticmethod
     def _code_for(reason: str) -> str:
@@ -1250,6 +1304,45 @@ class HitlGate:
             return Approval(result=res, pending=item)
         except HitlDenied as exc:
             self._audit_deny(TOOL_TRUST_PROMOTE, exc, authorization)
+            raise
+
+    def check_skill_freeze(
+        self, authorization: Any, *, skill_name: str, skill_sha256: str, plan_hash: str
+    ) -> Approval:
+        """Verify an AUTHORIZE for the pending ``skill.freeze`` item, for this skill only: the
+        name, the file digest and the verified plan must be the ones the person was shown.
+        Does not spend it. Raises :class:`HitlDenied` (and audits the refusal)."""
+        try:
+            self._precheck(authorization)
+            item = self.current_pending()
+            if item is None or item.tool_name != TOOL_SKILL_FREEZE:
+                raise HitlDenied(CODE_NO_PENDING, "no pending skill.freeze item (POST /v1/skills/freeze/request)")
+            args = item.tool_args
+            if (
+                args.get("skill_name") != skill_name
+                or args.get("skill_sha256") != skill_sha256
+                or args.get("plan_hash") != plan_hash
+            ):
+                raise HitlDenied(
+                    CODE_SKILL_FREEZE_MISMATCH,
+                    "this approval is for another skill (its name, file digest or verified plan differ); "
+                    "nothing was frozen",
+                )
+            res = _rh.verify_against_pending(
+                authorization,
+                pending=item.message,
+                approvers=self.approvers(),
+                now_ms=self.now_ms(),
+                current_tool_args=self.skill_freeze_tool_args_now(
+                    skill_name=skill_name, skill_sha256=skill_sha256, plan_hash=plan_hash
+                ),
+                tool_name=TOOL_SKILL_FREEZE,
+            )
+            if not res.accepted:
+                raise HitlDenied(self._code_for(res.reason), res.reason)
+            return Approval(result=res, pending=item)
+        except HitlDenied as exc:
+            self._audit_deny(TOOL_SKILL_FREEZE, exc, authorization)
             raise
 
     def _consume(self, result: Any) -> None:

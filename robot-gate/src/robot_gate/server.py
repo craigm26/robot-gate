@@ -109,6 +109,9 @@ from .gate_decisions import ALLOW as _GD_ALLOW
 from .hitl import (
     CODE_PLAN_MISMATCH,
     CODE_REQUIRED,
+    CODE_SKILL_FREEZE_MISMATCH,
+    CODE_SKILL_FREEZE_REQUIRED,
+    TOOL_SKILL_FREEZE,
     DEFAULT_PROPOSER,
     PLAN_KIND_BOB_MOVE,
     PLAN_KIND_GRIPPER,
@@ -11244,7 +11247,9 @@ def create_app(
         IntentPlan,
         dry_run_plan,
         execute_verified_plan,
-        freeze_verified_skill,
+        frozen_skill_digest,
+        frozen_skill_text,
+        write_frozen_skill,
     )
 
     approved_dry_runs: dict[str, DryRunResult] = {}
@@ -11595,21 +11600,137 @@ def create_app(
             last_verified_state["exec"] = res
         return JSONResponse(status_code=200, content=res.to_dict())
 
-    @app.post("/v1/skills/freeze")
-    def post_freeze_skill(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    def _freeze_refused(status: int, code: str, reason: str, authorization: Any = None) -> JSONResponse:
+        """A refused freeze: nothing written, one ``skill.freeze`` DENY row, stable code."""
+        with contextlib.suppress(Exception):  # the refusal is answered either way
+            runtime.hitl.record_refusal("skill.freeze", code, reason, authorization)
+        rec = append_audit_record(
+            workspace_root / config.audit_path,
+            event="skill.freeze",
+            decision="DENY",
+            details={"code": code, "reason": reason[:240]},
+        )
+        return JSONResponse(
+            status_code=status,
+            content=deny_body(code, reason, ok=False, audit_hash=rec["hash"]),
+        )
+
+    def _freeze_candidate(skill_name: str, frozen_at_utc: str | None) -> tuple[str, str, str, str]:
+        """``(safe_name, yaml_text, skill_sha256, plan_hash)`` of the file a freeze of the last
+        verified plan would write. Raises ValueError (no verified plan, bad name)."""
+        if "plan" not in last_verified_state:
+            raise LookupError("no verified passing plan to freeze")
+        plan = last_verified_state["plan"]
+        safe_name, text = frozen_skill_text(
+            config, plan, last_verified_state["exec"], skill_name, frozen_at_utc=frozen_at_utc
+        )
+        return safe_name, text, frozen_skill_digest(f"{safe_name}.yaml", text), plan.plan_hash()
+
+    @app.post("/v1/skills/freeze/request")
+    def post_freeze_skill_request(payload: dict[str, Any] = Body(...)) -> Any:  # noqa: B008
+        """Hold a ``skill.freeze`` for a person's approval (robot-gate 0.10.0, G2). The card names
+        the skill and the digest of the exact file a freeze will write (the digest an L3 lease
+        names). Nothing is written here. Send the person's AUTHORIZE to ``POST /v1/skills/freeze``."""
         skill_name = str(payload.get("skill_name", "")).strip()
         if not skill_name:
             raise HTTPException(status_code=422, detail="skill_name is required")
-        if "plan" not in last_verified_state:
-            raise HTTPException(status_code=412, detail="no verified passing plan to freeze")
-        out_path = freeze_verified_skill(
+        frozen_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        try:
+            safe_name, text, digest, p_hash = _freeze_candidate(skill_name, frozen_at)
+        except LookupError as exc:
+            raise HTTPException(status_code=412, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        try:
+            item = runtime.hitl.request_skill_freeze(
+                skill_name=safe_name,
+                skill_sha256=digest,
+                plan_hash=p_hash,
+                skill_text=text,
+                frozen_at_utc=frozen_at,
+                proposer_id=str(payload.get("proposer_id") or DEFAULT_PROPOSER)[:128],
+            )
+        except HitlDenied as exc:
+            return JSONResponse(status_code=409 if exc.code == "HITL_PROPOSALS_THROTTLED" else 503,
+                                content=deny_body(exc.code, exc.reason))
+        return {
+            **item.public_view(),
+            "skill_name": safe_name,
+            "skill_sha256": digest,
+            "plan_hash": p_hash,
+            "skill_yaml": text,
+        }
+
+    @app.post("/v1/skills/freeze")
+    def post_freeze_skill(payload: dict[str, Any] = Body(...)) -> Any:
+        """Freeze the last verified passing plan as ``skills/<skill_name>.yaml``. Needs a
+        person's signed ``skill.freeze`` AUTHORIZE (``POST /v1/skills/freeze/request`` first),
+        bound to this skill's name, file digest and verified plan; single use. The master token
+        alone is refused with 403 ``SKILL_FREEZE_APPROVAL_REQUIRED``: an L3 lease trusts a frozen
+        skill, so no agent may make one on its own (robot-gate 0.10.0, G2)."""
+        skill_name = str(payload.get("skill_name", "")).strip()
+        if not skill_name:
+            raise HTTPException(status_code=422, detail="skill_name is required")
+        authorization = payload.get("authorization")
+        if authorization is None or authorization == {}:
+            return _freeze_refused(
+                403,
+                CODE_SKILL_FREEZE_REQUIRED,
+                "freezing a skill needs a person's signed approval: POST /v1/skills/freeze/request, approve "
+                "the card on a pinned approver phone, then send its AUTHORIZE here as `authorization`. "
+                "Nothing was frozen.",
+            )
+        item = runtime.hitl.current_pending()
+        frozen_at = (
+            str(item.extras.get("frozen_at_utc") or "")
+            if item is not None and item.tool_name == TOOL_SKILL_FREEZE
+            else None
+        )
+        try:
+            safe_name, text, digest, p_hash = _freeze_candidate(skill_name, frozen_at)
+        except LookupError as exc:
+            return _freeze_refused(412, "SKILL_FREEZE_NO_VERIFIED_PLAN", f"{exc}; nothing was frozen", authorization)
+        except ValueError as exc:
+            return _freeze_refused(422, "BODY_INVALID", str(exc), authorization)
+        try:
+            approval = runtime.hitl.check_skill_freeze(
+                authorization, skill_name=safe_name, skill_sha256=digest, plan_hash=p_hash
+            )
+            if approval.pending.extras.get("skill_text") != text:
+                raise HitlDenied(CODE_SKILL_FREEZE_MISMATCH, "the file differs from the one the person approved")
+            runtime.hitl.spend(approval)
+        except HitlDenied as exc:
+            status = 409 if exc.code == CODE_SKILL_FREEZE_MISMATCH else 403
+            rec = append_audit_record(
+                workspace_root / config.audit_path,
+                event="skill.freeze",
+                decision="DENY",
+                details={"code": exc.code, "reason": exc.reason[:240], "skill": safe_name},
+            )
+            return JSONResponse(
+                status_code=status,
+                content=deny_body(exc.code, f"{exc.reason}; nothing was frozen", ok=False, audit_hash=rec["hash"]),
+            )
+        out_path = write_frozen_skill(
             workspace_root,
             config,
-            last_verified_state["plan"],
-            last_verified_state["exec"],
-            skill_name,
+            safe_name,
+            text,
+            plan_hash=p_hash,
+            audit_extra={
+                "skill_sha256": digest,
+                "principal": approval.principal_id,
+                "authority": approval.message_id,
+            },
         )
-        return {"ok": True, "skill_path": str(out_path)}
+        return {
+            "ok": True,
+            "skill_path": str(out_path),
+            "skill_name": safe_name,
+            "skill_sha256": digest,
+            "verified_plan_hash": p_hash,
+            "principal": approval.principal_id,
+        }
 
     @app.get("/v1/skills")
     def get_skills() -> dict[str, Any]:
