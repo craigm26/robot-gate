@@ -326,35 +326,42 @@ def bob_surface_facts(base_to_surface_m: float | None, problem: str | None) -> d
     }
 
 
-# Safe desk-verified named poses for Bob (SO-ARM101). Each pose is checked at the point its joints
-# reach by FK (bob_named_pose_xyz_m). ``tcp_xyz_m`` is the 0.9.1 typed point: kept as data and
-# reported (bob_named_pose_report) when it disagrees with FK, never used for a check.
+# Named poses for Bob (SO-ARM101). Each pose is checked at the point its joints reach by FK
+# (bob_named_pose_xyz_m). ``tcp_xyz_m`` is a typed point: kept as data and reported
+# (bob_named_pose_report) when it disagrees with FK, never used for a check. 0.10.0 retuned the
+# joints of ``home`` and ``ready`` so their FK point sits inside the so-arm101 preset keep-in with
+# at least 15 mm to spare (x <= 0.32 m), and typed their FK point; they have not yet been run on
+# Bob. ``inspect_mat`` and ``retract`` keep their 0.9.1 joints and typed points.
 BOB_NAMED_POSES: dict[str, dict[str, Any]] = {
     "home": {
         "label": "Home (Neutral Upright)",
         "description": "Centered upright neutral pose well clear of the workbench surface.",
         "joints_deg": {
             "shoulder_pan": 0.0,
-            "shoulder_lift": -25.0,
-            "elbow_flex": 30.0,
-            "wrist_flex": 0.0,
+            "shoulder_lift": -40.0,
+            "elbow_flex": 40.0,
+            "wrist_flex": 12.0,
             "wrist_roll": 0.0,
         },
         "gripper_pct": 50.0,
-        "tcp_xyz_m": [0.08, 0.00, 0.16],
+        # FK of the joints above (0.10.0 retune: was lift -25, elbow 30, wrist 0 at x 0.341 m,
+        # past the so-arm101 preset keep-in x 0.34 m).
+        "tcp_xyz_m": [0.308, 0.012, 0.180],
     },
     "ready": {
         "label": "Ready (Bench Task Pose)",
         "description": "Balanced forward work-ready pose above center of inspection mat.",
         "joints_deg": {
             "shoulder_pan": 0.0,
-            "shoulder_lift": -10.0,
-            "elbow_flex": 40.0,
-            "wrist_flex": -20.0,
+            "shoulder_lift": -32.0,
+            "elbow_flex": 45.0,
+            "wrist_flex": 15.0,
             "wrist_roll": 0.0,
         },
         "gripper_pct": 60.0,
-        "tcp_xyz_m": [0.16, 0.00, 0.14],
+        # FK of the joints above (0.10.0 retune: was lift -10, elbow 40, wrist -20 at x 0.352 m,
+        # past the so-arm101 preset keep-in x 0.34 m).
+        "tcp_xyz_m": [0.303, 0.012, 0.115],
     },
     "inspect_mat": {
         "label": "Inspect Mat (Camera Down)",

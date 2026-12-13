@@ -367,8 +367,9 @@ nothing.
 - The IK safe ranges are in the gate's joint frame, but some of them may have been measured with
   a tick-2048 zero (the lift zero is 2230). Until the servo survey's EEPROM numbers and a
   measured move settle it, the ranges stay as in 0.9.1 and are intersected with the joint limits.
-- The named poses `home` and `ready` reach about 0.34 to 0.35 m forward, past the `so-arm101`
-  preset's keep-in (x up to 0.34 m); a cell made from the preset refuses them.
+- The named poses `home` and `ready` were retuned in 0.10.0 (inside the `so-arm101` preset
+  keep-in with 15 mm to spare, keep-in unchanged) and have not yet been run on Bob. Watch the
+  first move to each.
 - `kinematics.base_to_surface_m` is read by the gate (below-surface check and status), but the
   chess bridge still assumes the board is level with the base.
 - The servo survey reads servos 1 to 6 one at a time under the bus lock; while it runs (about

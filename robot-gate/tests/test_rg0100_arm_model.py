@@ -217,9 +217,11 @@ def test_named_poses_are_checked_at_their_fk_point_and_typed_points_are_reported
     for name in S.BOB_NAMED_POSES:
         assert rep[name]["fk_xyz_m"] == list(A.fk_gate_xyz_m(S.BOB_NAMED_POSES[name]["joints_deg"]))
         assert S.bob_named_pose_xyz_m(name) == tuple(rep[name]["fk_xyz_m"])
-    # Every 0.9.1 typed point is 10 to 26 cm from where the joints put the tool.
-    assert all(v["typed_disagrees"] for v in rep.values())
-    assert rep["home"]["fk_xyz_m"] == pytest.approx([0.341, 0.013, 0.197], abs=0.002)
+    # The 0.9.1 typed points of inspect_mat and retract are 10 to 26 cm from where the joints put
+    # the tool; home and ready were retuned in 0.10.0 and typed at their FK point.
+    assert rep["inspect_mat"]["typed_disagrees"] and rep["retract"]["typed_disagrees"]
+    assert not rep["home"]["typed_disagrees"] and not rep["ready"]["typed_disagrees"]
+    assert rep["home"]["fk_xyz_m"] == pytest.approx([0.308, 0.012, 0.180], abs=0.002)
 
 
 def test_ik_round_trips_inside_the_limits_and_keeps_the_wrist_cap() -> None:

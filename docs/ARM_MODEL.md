@@ -46,8 +46,23 @@ Limits stay in gate degrees: the joint limits and the IK safe ranges (wrist_flex
 ## Named poses
 
 `home`, `ready`, `inspect_mat` and `retract` are checked at the point their joints reach.
-`/v1/bob/status` lists both points per pose (`tcp_xyz_m` = FK, `typed_tcp_xyz_m` = the number
-written in 0.9.1) and `named_pose_check` names the poses where they differ by more than 10 mm.
+`/v1/bob/status` lists both points per pose (`tcp_xyz_m` = FK, `typed_tcp_xyz_m` = the typed
+number) and `named_pose_check` names the poses where they differ by more than 10 mm.
+
+| pose | joints (pan, lift, elbow, wrist, roll) | FK point (m) |
+|---|---|---|
+| home | (0, -40, 40, 12, 0) | (0.308, 0.012, 0.180) |
+| ready | (0, -32, 45, 15, 0) | (0.303, 0.012, 0.115) |
+| inspect_mat | (0, -35, 52, 23, 0) | (0.274, 0.010, 0.078) |
+| retract | (0, -45, 55, 10, 0) | (0.290, 0.011, 0.131) |
+
+0.10.0 retuned `home` (was lift -25, elbow 30, wrist 0, at x 0.341 m) and `ready` (was lift
+-10, elbow 40, wrist -20, at x 0.352 m): with the URDF both were past the `so-arm101` preset
+keep-in (x up to 0.34 m), which refused the chess plan's last step (`pose=ready`), the autonomy
+runner's `ready` and a move with no target (`home`). The keep-in did not change. Every named
+pose now sits inside the preset keep-in with at least 15 mm to spare (a test holds this), and
+`home` and `ready` are typed at their FK point. The new joints have not yet been run on Bob:
+watch the first move to each.
 
 ## `kinematics.base_to_surface_m`
 

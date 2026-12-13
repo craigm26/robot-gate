@@ -23,8 +23,9 @@
   small move (`docs/ARM_MODEL.md`).
 - **Named poses are checked at the point their joints reach (FK).** The typed `tcp_xyz_m`
   values are kept and reported in `/v1/bob/status` (`named_pose_check`) when they disagree
-  with FK by more than 10 mm; all four do (by 10 to 26 cm). `named_poses[*].tcp_xyz_m` in
-  status is now the FK point (`typed_tcp_xyz_m` holds the old number).
+  with FK by more than 10 mm; `inspect_mat` and `retract` do (by 10 and 26 cm).
+  `named_poses[*].tcp_xyz_m` in status is now the FK point (`typed_tcp_xyz_m` holds the typed
+  number).
 - The IK computes in the URDF frame and checks its limits in gate degrees, the frame of every
   joint command. No limit changed: joint limits, the IK safe ranges (wrist_flex +23.5 deg
   included), speed and torque caps, envelope bounds, keep-outs and the 5 mm rule are as in
@@ -59,10 +60,15 @@
 
 ### Notes
 
-- With the real geometry, `home` (x 0.341 m) and `ready` (x 0.352 m) lie past the
-  `so-arm101` preset's keep-in (x up to 0.34 m), so a cell made from the preset refuses those
-  two poses. The preset was not widened. A cell whose signed envelope reaches them is
-  unaffected.
+- **`home` and `ready` retuned.** With the real geometry their 0.9.1 joints put the tool at
+  x 0.341 m and x 0.352 m, past the `so-arm101` preset keep-in (x up to 0.34 m), which refused
+  the chess plan's last step (`pose=ready`), the autonomy runner's `ready` and a move with no
+  target (`home`). New joints (pan, lift, elbow, wrist, roll): `home` (0, -40, 40, 12, 0) at
+  (0.308, 0.012, 0.180) m, `ready` (0, -32, 45, 15, 0) at (0.303, 0.012, 0.115) m, both inside
+  every joint limit and IK safe range; their `tcp_xyz_m` is now their FK point. The keep-in was
+  not touched. Every named pose sits inside the preset keep-in with at least 15 mm to spare (a
+  test holds this), and test cells use the preset as shipped. The new joints have not yet been
+  run on Bob.
 - Chess reach on the default board of the chess bridge (board level with the base, IK within
   5 mm, IK safe limits): hover 0/64 -> 16/64, grab 2/64 -> 24/64, place 0/64 -> 22/64. Only
   ranks 1 to 3 (far from Bob) are reachable; the near ranks need more elbow than +53 degrees

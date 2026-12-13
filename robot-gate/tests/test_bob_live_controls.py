@@ -1059,14 +1059,10 @@ def test_contact_resistance_and_gripper_object_heuristics(tmp_path: Path, monkey
     mv = ck.live_move({"pose": "ready", "live_hardware": True, "confirm_hardware_estop": True}).json()
     assert mv["decision"] == "ALLOW" and mv["executed_on_hardware"] is True
 
-    # Ready pose commands elbow_flex=40.0 deg; simulate physical stall at 28.0 deg (12 deg error) + 24% load
-    state["angles_deg"] = {
-        "shoulder_pan": 0.0,
-        "shoulder_lift": -10.0,
-        "elbow_flex": 28.0,
-        "wrist_flex": -20.0,
-        "wrist_roll": 0.0,
-    }
+    # Ready pose commands elbow_flex=45.0 deg (0.10.0 joints); simulate a physical stall 12 deg short + 24% load
+    ready_j = BOB_NAMED_POSES["ready"]["joints_deg"]
+    assert ready_j["elbow_flex"] == 45.0
+    state["angles_deg"] = {**ready_j, "elbow_flex": ready_j["elbow_flex"] - 12.0}
     state["loads_pct"] = {"elbow_flex": 24.0}
     r_err = client.get("/v1/servos/read").json()
     cr_err = r_err["contact_resistance"]
