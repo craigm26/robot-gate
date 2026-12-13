@@ -75,6 +75,11 @@
 - A `BELOW_SURFACE` refusal lowers an L3 robot to L1 exactly as an envelope refusal does
   (`trust.auto_demote` audit row, `auto_demoted` in the reply).
 
+- `go-live` reads `/v1/ready` again after it turns the phone link on. That step may write
+  `phone_link.camera` to `gate.yaml`, which voids the live check; go-live used to decide from
+  the reading taken before it, skip the live check and say the steps were done. Now it says
+  the live check no longer counts and runs it again.
+
 ### Notes
 
 - **`home` and `ready` retuned.** With the real geometry their 0.9.1 joints put the tool at
