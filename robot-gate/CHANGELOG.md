@@ -98,10 +98,47 @@
   `/v1/ready` sends `live_check.serial_port: null` with `serial_port_set`, an empty
   `serial_by_id` and no `serial_not_chosen_reason`; and every string in a JSON reply that names
   a device path, a by-id name, a serial port or a loopback URL with a port (the watchdog URL in
-  `/v1/status` and `/v1/health`, servo telemetry ports) reads `hidden from phones`. The offline
+  `/v1/status` and `/v1/health`, servo telemetry ports) has that part replaced by
+  `(hidden from phones)`; the words around it stay. The offline
   placeholder picture prints fixed words, never the error text with candidate device paths or
   a sidecar URL, for every caller. Callers on the robot without a device bearer get the full
   replies as before.
+
+- **The same holds for every reply, not only reads.** The first 0.10.0 build scrubbed only
+  GET replies, so a phone that ran the live check (`POST /v1/check`, the go-live path) got
+  `metrics.mode` `bob_sts3215_readonly:/dev/serial/by-id/...` with the servo adapter's serial
+  number, and, when the port could not be opened, the exception text that quotes it.
+  `/v1/plan/execute` and the other move routes returned `HARDWARE_WRITE_ERROR` with the
+  exception text and a hint naming `/dev/ttyACM0`. Now one scrub covers every JSON reply to a
+  device bearer, GET or POST, at the gate, and the phone link applies the same scrub to every
+  JSON reply it passes to a phone (so an older gate leaks nothing either). It also hides
+  `[::1]:port`, `localhost:port`, `/home/` paths and short serial numbers such as `SN0001`
+  (also dropped from camera labels), and leaves hashes, ids, versions and ordinary words alone.
+  A signed document that had to change for a phone (the live check's receipt) is sent without
+  its signature fields and with `redacted_for_phone: true`, since the signature would no
+  longer verify; the receipt on disk and the reply to callers on the robot keep the signature.
+  The scrub runs after the route has answered, so a stop is never delayed by it.
+
+- **Freezing a skill needs a person's approval (`skill.freeze`).** `POST /v1/skills/freeze`
+  wrote `skills/<name>.yaml` for anything holding the master token, and the L3 lease trusts
+  a frozen skill file. Now a freeze needs a signed RCAN AUTHORIZE from a pinned approver, the
+  same check a trust promotion uses: `POST /v1/skills/freeze/request {skill_name}` draws a
+  `skill.freeze` card that names the skill and the SHA-256 of the exact file to be written (the
+  digest an L3 lease names), then `POST /v1/skills/freeze {skill_name, authorization}` writes
+  that file. The approval is bound to the skill's name, file digest, verified plan, tier and
+  the ROBOT.md and envelope hashes, and is used once: an approval for one skill cannot freeze
+  another, a new verified plan voids it, and a replay is refused (`HITL_AUTHORIZATION_REPLAYED`).
+  Without an approval the answer is 403 with the stable code `SKILL_FREEZE_APPROVAL_REQUIRED`
+  ("freezing a skill needs a person's signed approval"); an approval for another skill is 409
+  `SKILL_FREEZE_MISMATCH`. The MCP tool `robot_freeze_skill` carries no approval, so it is
+  refused with `SKILL_FREEZE_APPROVAL_REQUIRED` and writes nothing (its name, description and
+  schema are unchanged). A device bearer may call the request with the propose scope and the
+  freeze with the authorize scope; the phone link does not offer either route yet. Skill files
+  already on disk load as before. The library call `intent.freeze_verified_skill` still writes
+  without an approval; no gate route uses it.
+
+- A chat `move_xyz` with no usable target falls back to the FK point of the current `home`
+  pose, not 0.9.1's typed home point (0.08, 0.0, 0.16), which the arm cannot reach.
 
 ### Notes
 
@@ -121,6 +158,14 @@
   hover 50/64, grab 64/64, place 62/64 (the chess bridge must apply `base_to_surface_m`).
 - The plugin's `world-model-sweep.mjs` still assumes 640x480 camera frames and its own arm
   model; the plugin is under directory review and was not changed.
+- **Plugin follow-up (plugin files not changed here).** Plugin plans that carry joints plus a
+  pose or a point now get `TARGET_MISMATCH` from the MCP plan tools: the plugin's geometry
+  kernel (`scripts/geometry-kernel.mjs`: the arch moves, the wiggle scan, the learning sweep and
+  the auto-home) sends `joints_deg` with a `target_m` that is its own FK under its old link
+  model, which the gate's URDF FK no longer matches; partial joints get "cannot be checked".
+  This fails closed. `scripts/live-bridge.mjs` still holds the old `home` and `ready` joints.
+  Both belong in the plugin PR, with a `skill.freeze` card and the `SKILL_FREEZE_APPROVAL_REQUIRED`
+  words for any plugin flow that froze skills through `robot_freeze_skill`.
 
 ## [0.9.1] - 2026-12-12
 

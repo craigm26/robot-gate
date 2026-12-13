@@ -223,8 +223,13 @@ What it exposes:
   while `gate.yaml` says `phone_link: camera: true`.
 
 What a paired phone never gets (0.10.0): a device path, a by-id name (it carries the device's
-serial number), a serial port name or a loopback sidecar URL with its port. The gate hides
-every such string in its JSON replies to a device bearer, and `/v1/ready` sends
+serial number), a serial port name, a short serial number such as `SN0001`, a `/home/` path or
+a loopback sidecar URL with its port (`127.0.0.1:`, `[::1]:`, `localhost:`). The gate hides
+each such part of every JSON reply to a device bearer, GET or POST (the live check's reply and
+a move's `HARDWARE_WRITE_ERROR` included), with `(hidden from phones)`, and the phone link
+does the same to every JSON reply it passes on, whatever gate answered. A signed document that
+had to change (the live check's receipt) reaches the phone without its signature fields and
+with `redacted_for_phone: true`; the receipt on disk keeps them. `/v1/ready` sends
 `live_check.serial_port: null` with `serial_port_set`, an empty `serial_by_id` and no
 `serial_not_chosen_reason`. `X-Camera-Device` is a product label ("Logitech Brio 101",
 "OAK-D-Lite", "USB camera"), set by the gate for a device bearer and again by the link, and
@@ -384,6 +389,14 @@ nothing.
   first move to each.
 - `kinematics.base_to_surface_m` is read by the gate (below-surface check and status), but the
   chess bridge still assumes the board is level with the base.
+- A skill freeze needs a person's signed `skill.freeze` approval bound to the skill file's
+  digest (0.10.0), but a skill file put under `skills/` by hand (anything that can write the
+  cell folder) is still listed, and an L3 lease can name it. Signed frozen skills are planned
+  (`graft.frozen_skill/0.2`). The phone link does not yet offer the freeze routes, so the
+  approval reaches the gate through the agent or a direct bearer.
+- The phone scrub hides patterns it knows (device paths, by-id names, serial ports, short
+  `SN` serial numbers, loopback URLs, `/home/` paths). A LAN host name or address in a reply,
+  or a serial number with no such marker around it, is not hidden; no reply carries one today.
 - The servo survey reads servos 1 to 6 one at a time under the bus lock; while it runs (about
   0.5 s on a healthy bus, longer with silent servos) a move waits for the bus.
 
