@@ -168,37 +168,22 @@ def analytical_fk_fairino_fr5(q: Sequence[float]) -> tuple[float, float, float]:
 
 
 def analytical_fk_so_arm101(q: Sequence[float]) -> tuple[float, float, float]:
-    """Analytical forward kinematics for LeRobot SO-ARM101 5-DoF arm (+ optional 6th gripper joint, meters).
+    """SO-ARM101 / SO-101 forward kinematics for a ROS 2 JointTrajectory (radians, metres).
 
-    Joint convention:
-      q[0]: base yaw (rad)
-      q[1]: shoulder pitch from vertical +Z toward +radial (rad)
-      q[2]: elbow pitch (rad)
-      q[3]: wrist pitch (rad)
-      q[4]: wrist roll (rad, leaves TCP center invariant)
+    robot-gate 0.10.0: the one arm model (``arm_model``, the official SO-101 URDF), the same one
+    the gate's own move check uses. ``q`` is in URDF joint order and units, as ROS 2 and LeRobot
+    publish them: shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll (radians, zero
+    at the middle of each joint's range). The tool point is the URDF's ``gripper_frame_link`` in
+    ``base_link``.
     """
     if len(q) < 5:
         raise ValueError(f"so_arm101 analytical FK requires at least 5 joint angles, got {len(q)}")
     angles = [float(q[i]) for i in range(5)]
     if not all(math.isfinite(v) for v in angles):
         raise ValueError("so_arm101 analytical FK received non-finite joint angle")
+    from .arm_model import ARM_JOINTS, fk_urdf_rad
 
-    q0, q1, q2, q3 = angles[0], angles[1], angles[2], angles[3]
-    d1 = 0.062
-    a1 = 0.0388
-    l1 = 0.116
-    l2 = 0.135
-    l3 = 0.061
-
-    th1 = q1
-    th12 = q1 + q2
-    th123 = q1 + q2 + q3
-
-    r = a1 + l1 * math.sin(th1) + l2 * math.sin(th12) + l3 * math.sin(th123)
-    z = d1 + l1 * math.cos(th1) + l2 * math.cos(th12) + l3 * math.cos(th123)
-    x = r * math.cos(q0)
-    y = r * math.sin(q0)
-    return (x, y, z)
+    return fk_urdf_rad(dict(zip(ARM_JOINTS, angles)))
 
 
 _DEFAULT_FK_REGISTRY: dict[str, tuple[Callable[[Sequence[float]], tuple[float, float, float]], int]] = {

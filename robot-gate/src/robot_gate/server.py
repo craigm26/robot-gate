@@ -223,8 +223,12 @@ CONTACT_RESISTANCE_SAFETY_NOTICE = (
     "mechanical stops, or a hardwired ISO 13850 E-stop."
 )
 
-# Bob (SO-ARM101) measured physical IK safe ranges (calibrated on hardware;
-# keeps analytical IK clear of mechanical stops such as wrist_flex ~+26 deg).
+# Bob (SO-ARM101) IK safe ranges, in gate joint degrees (the frame every joint command and
+# BOB_JOINT_LIMITS_DEG use). The IK computes in the URDF frame and converts to gate degrees before
+# it checks these (robot-gate 0.10.0), so the joints and the limits are in one frame.
+# Provenance: so-arm101-actuator SAFE_RANGE_RAD (2026-05-10), possibly measured with zero at tick
+# 2048 rather than Bob's zero steps; the shoulder_lift +70 was re-verified on Bob in gate degrees.
+# The stage 1 servo survey reads the EEPROM limits that settle it. Unchanged here; never widened.
 BOB_IK_SAFE_LIMITS_DEG: dict[str, tuple[float, float]] = {
     "shoulder_pan": (-80.0, 80.0),
     "shoulder_lift": (-51.0, 70.0),
@@ -232,15 +236,99 @@ BOB_IK_SAFE_LIMITS_DEG: dict[str, tuple[float, float]] = {
     "wrist_flex": (-53.0, 23.5),
     "wrist_roll": (-110.0, 85.0),
 }
+#: The frame BOB_IK_SAFE_LIMITS_DEG are applied in.
+BOB_IK_SAFE_LIMITS_FRAME = "gate_deg"
 
-# Bob (SO-ARM101) kinematic link lengths (m) from ROBOT.md (d1=60, a1=125, a2=125, a3+roll+tip=120).
-BOB_KIN_D1_M = 0.060
-BOB_KIN_L1_M = 0.125
-BOB_KIN_L2_M = 0.125
-BOB_KIN_L3_M = 0.120
+# One arm model for every caller (robot-gate 0.10.0): the official SO-101 URDF (arm_model.py).
+# The 0.9.1 link lengths (d1 60, 125, 125, 120 mm, zero = arm straight out) are gone.
+from . import arm_model as bob_arm_model  # noqa: E402
 
-# Safe desk-verified named poses for Bob (SO-ARM101) strictly inside Envelope 0.2 keep-in
-# and well above table_surface_keepout (Z > 0.00 m).
+
+def bob_ik_limits_deg() -> dict[str, tuple[float, float]]:
+    """IK limits in gate degrees: the IK safe ranges inside the hard joint limits (never wider)."""
+    out: dict[str, tuple[float, float]] = {}
+    for jn, (lo, hi) in BOB_IK_SAFE_LIMITS_DEG.items():
+        hlo, hhi = BOB_JOINT_LIMITS_DEG[jn]
+        out[jn] = (max(lo, hlo), min(hi, hhi))
+    return out
+
+
+def bob_named_pose_xyz_m(name: str) -> tuple[float, float, float]:
+    """A named pose's tool point, computed by FK from its joints (never the typed tcp_xyz_m)."""
+    return bob_arm_model.fk_gate_xyz_m(BOB_NAMED_POSES[name]["joints_deg"])
+
+
+def bob_named_pose_report() -> dict[str, dict[str, Any]]:
+    """Per named pose: the FK point, the typed point, and whether they disagree (by more than
+    arm_model.NAMED_POSE_TOLERANCE_M). The typed point is reported, never used for a check."""
+    out: dict[str, dict[str, Any]] = {}
+    for name, spec in BOB_NAMED_POSES.items():
+        fk = bob_named_pose_xyz_m(name)
+        typed = spec.get("tcp_xyz_m")
+        diff = math.dist(fk, [float(v) for v in typed]) if isinstance(typed, (list, tuple)) and len(typed) == 3 else None
+        out[name] = {
+            "fk_xyz_m": list(fk),
+            "typed_tcp_xyz_m": list(typed) if typed is not None else None,
+            "typed_off_by_mm": round(diff * 1000.0, 1) if diff is not None else None,
+            "typed_disagrees": bool(diff is not None and diff > bob_arm_model.NAMED_POSE_TOLERANCE_M),
+        }
+    return out
+
+
+#: Largest base_to_surface_m the gate accepts (a declared height beyond this is a typo).
+BOB_BASE_TO_SURFACE_MAX_M = 2.0
+
+
+def base_to_surface_from_manifest(manifest: Any, embodiment: str | None = None) -> tuple[float | None, str | None]:
+    """The optional ``kinematics: {base_to_surface_m: H}`` in the signed ROBOT.md: how far the arm's
+    base (URDF base_link, its bottom face) sits above the surface it works on, metres. Read from
+    the embodiment's own ``kinematics`` first, then the top level. No default: absent is None."""
+    data = getattr(manifest, "data", None)
+    data = data if isinstance(data, dict) else {}
+    blocks: list[Any] = []
+    embs = data.get("embodiments")
+    if isinstance(embs, dict) and embodiment and isinstance(embs.get(embodiment), dict):
+        blocks.append(embs[embodiment].get("kinematics"))
+    blocks.append(data.get("kinematics"))
+    for blk in blocks:
+        if isinstance(blk, dict) and "base_to_surface_m" in blk:
+            v = blk.get("base_to_surface_m")
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+                return None, f"kinematics.base_to_surface_m must be a number of metres, got {v!r}"
+            if not 0.0 <= float(v) <= BOB_BASE_TO_SURFACE_MAX_M:
+                return None, f"kinematics.base_to_surface_m must be in [0, {BOB_BASE_TO_SURFACE_MAX_M}] m, got {v!r}"
+            return float(v), None
+    return None, None
+
+
+def bob_surface_facts(base_to_surface_m: float | None, problem: str | None) -> dict[str, Any]:
+    """The surface block of arm status: declared or not, its z in the base frame, and the named
+    poses' heights above it (only when declared)."""
+    if base_to_surface_m is None:
+        return {
+            "declared": False,
+            "base_to_surface_m": None,
+            "surface_z_m": None,
+            "problem": problem,
+            "note": "No kinematics.base_to_surface_m in ROBOT.md: the gate assumes no surface height.",
+        }
+    surface_z = -base_to_surface_m
+    return {
+        "declared": True,
+        "base_to_surface_m": base_to_surface_m,
+        "surface_z_m": round(surface_z, 4),
+        "problem": None,
+        "named_pose_height_above_surface_m": {
+            k: round(bob_named_pose_xyz_m(k)[2] - surface_z, 4) for k in BOB_NAMED_POSES
+        },
+        # The chess plan gives heights above the board: base-frame z = height - base_to_surface_m.
+        "chess_z_rule": "z_base = height_above_surface - base_to_surface_m",
+    }
+
+
+# Safe desk-verified named poses for Bob (SO-ARM101). Each pose is checked at the point its joints
+# reach by FK (bob_named_pose_xyz_m). ``tcp_xyz_m`` is the 0.9.1 typed point: kept as data and
+# reported (bob_named_pose_report) when it disagrees with FK, never used for a check.
 BOB_NAMED_POSES: dict[str, dict[str, Any]] = {
     "home": {
         "label": "Home (Neutral Upright)",
@@ -6631,10 +6719,25 @@ class RobotGateRuntime:
                     }
                 )
             cur_joint_map = {str(row["name"]): float(row["position_deg"]) for row in joints_view}
+            pose_report = bob_named_pose_report()
+            surface_m, surface_problem = self._bob_base_to_surface()
             return {
                 "embodiment": rid,
                 "active_pose": self.simulated_arm_pose,
                 "joints": joints_view,
+                # 0.10.0: the one arm model, the named-pose check (typed vs FK) and the surface.
+                "arm_model": {
+                    **bob_arm_model.model_facts(),
+                    "ik_limits_deg": {k: list(v) for k, v in bob_ik_limits_deg().items()},
+                    "ik_limits_frame": BOB_IK_SAFE_LIMITS_FRAME,
+                    "ik_reach_tolerance_m": BOB_IK_REACH_TOLERANCE_M,
+                },
+                "named_pose_check": {
+                    "tolerance_m": bob_arm_model.NAMED_POSE_TOLERANCE_M,
+                    "typed_points_disagree": sorted(k for k, v in pose_report.items() if v["typed_disagrees"]),
+                    "poses": pose_report,
+                },
+                "surface": bob_surface_facts(surface_m, surface_problem),
                 "physical_bench_pose": self._bob_physical_bench_pose(cur_joint_map),
                 "contact_resistance": contact_resistance,
                 "named_poses": {
@@ -6642,7 +6745,10 @@ class RobotGateRuntime:
                         "name": k,
                         "label": v["label"],
                         "description": v["description"],
-                        "tcp_xyz_m": list(v["tcp_xyz_m"]),
+                        # 0.10.0: the FK point of the pose's joints (what the gate checks).
+                        "tcp_xyz_m": list(bob_named_pose_xyz_m(k)),
+                        "typed_tcp_xyz_m": list(v["tcp_xyz_m"]),
+                        "typed_disagrees": pose_report[k]["typed_disagrees"],
                         "joints_deg": dict(v["joints_deg"]),
                         "gripper_pct": v["gripper_pct"],
                     }
@@ -6661,142 +6767,39 @@ class RobotGateRuntime:
                 "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
             }
 
+    def _bob_base_to_surface(self, manifest: Any = None) -> tuple[float | None, str | None]:
+        """``kinematics.base_to_surface_m`` from ROBOT.md: (value, None), (None, None) when not
+        declared, or (None, problem) when declared but not a number in [0, 2] m."""
+        if manifest is None:
+            try:
+                manifest = load_manifest(self.root / self.config.manifest_path)
+            except Exception:  # noqa: BLE001 - no manifest: nothing declared
+                return None, None
+        return base_to_surface_from_manifest(manifest, self.config.embodiment)
+
     @staticmethod
     def _bob_fk_xyz_m(joints_deg: dict[str, float]) -> tuple[float, float, float]:
-        """Exact SO-ARM101 forward kinematics matching ROBOT.md (+Y pitch pitches downward toward -Z)."""
-        pan = math.radians(float(joints_deg.get("shoulder_pan", 0.0)))
-        t1 = math.radians(float(joints_deg.get("shoulder_lift", 0.0)))
-        t12 = t1 + math.radians(float(joints_deg.get("elbow_flex", 0.0)))
-        t123 = t12 + math.radians(float(joints_deg.get("wrist_flex", 0.0)))
-        r = (
-            BOB_KIN_L1_M * math.cos(t1)
-            + BOB_KIN_L2_M * math.cos(t12)
-            + BOB_KIN_L3_M * math.cos(t123)
-        )
-        z = (
-            BOB_KIN_D1_M
-            - BOB_KIN_L1_M * math.sin(t1)
-            - BOB_KIN_L2_M * math.sin(t12)
-            - BOB_KIN_L3_M * math.sin(t123)
-        )
-        return (round(r * math.cos(pan), 4), round(r * math.sin(pan), 4), round(z, 4))
+        """Bob's tool point for gate joint degrees: the one arm model (SO-101 URDF, arm_model.py)."""
+        return bob_arm_model.fk_gate_xyz_m(joints_deg)
 
     @staticmethod
     def _bob_physical_bench_pose(joints_deg: dict[str, float]) -> dict[str, float]:
-        """Calibrated physical SO-ARM101 bench-frame pose (0 PL/SIL read-only telemetry).
-
-        Empirically calibrated on Bob: shoulder_lift=0 points vertical up (+Z),
-        elbow_flex=0 is 90 deg forward from upper arm, positive pan moves left (+left_mm),
-        and vertical_pitch_deg=180 points dead-vertical downward.
-        """
-        pan_rad = math.radians(float(joints_deg.get("shoulder_pan", 0.0)))
-        lift = float(joints_deg.get("shoulder_lift", 0.0))
-        elbow = float(joints_deg.get("elbow_flex", 0.0))
-        wrist = float(joints_deg.get("wrist_flex", 0.0))
-        t1 = math.radians(lift)
-        t2 = math.radians(lift + 90.0 + elbow)
-        t3 = math.radians(lift + 90.0 + elbow + wrist)
-        l1_mm = BOB_KIN_L1_M * 1000.0
-        l2_mm = BOB_KIN_L2_M * 1000.0
-        l3_mm = 90.0
-        d1_mm = BOB_KIN_D1_M * 1000.0
-        radial_mm = l1_mm * math.sin(t1) + l2_mm * math.sin(t2) + l3_mm * math.sin(t3)
-        height_rel_mm = d1_mm + l1_mm * math.cos(t1) + l2_mm * math.cos(t2) + l3_mm * math.cos(t3)
-        return {
-            "forward_mm": round(radial_mm * math.cos(pan_rad), 2),
-            "left_mm": round(radial_mm * math.sin(pan_rad), 2),
-            "height_rel_mm": round(height_rel_mm, 2),
-            "radial_mm": round(radial_mm, 2),
-            "vertical_pitch_deg": round(lift + 90.0 + elbow + wrist, 2),
-        }
+        """Physical SO-ARM101 bench-frame pose (0 PL/SIL read-only telemetry), from the same model
+        as every check (arm_model.bench_pose). ``left_mm`` is +y; which way + pan turns is
+        arm_model.BOB_PAN_SIGN (not yet measured on Bob)."""
+        return bob_arm_model.bench_pose(joints_deg)
 
     @staticmethod
     def _bob_ik_joints_deg(xyz_m: tuple[float, float, float]) -> dict[str, float]:
-        """Manifest-consistent analytical SO-ARM101 inverse kinematics.
+        """SO-ARM101 inverse kinematics on the one arm model (arm_model.ik_gate).
 
-        Uses Bob's verified +Y-down pitch convention (positive shoulder_lift,
-        elbow_flex, and wrist_flex pitch the gripper downward toward the table)
-        and stays strictly within BOB_IK_SAFE_LIMITS_DEG (including the ~26 deg
-        physical wrist_flex ceiling) while favoring steep downward pitch for
-        tabletop inspection and grasping.
+        Steepest approach first, inside the IK safe ranges in gate degrees (including the
+        wrist_flex +23.5 deg ceiling). For a point it cannot reach it returns the closest clamped
+        joints; the caller compares their FK with the target (the 5 mm IK_UNREACHABLE rule).
         """
-        x, y, z = float(xyz_m[0]), float(xyz_m[1]), float(xyz_m[2])
-        pan_lo, pan_hi = BOB_IK_SAFE_LIMITS_DEG["shoulder_pan"]
-        lift_lo, lift_hi = BOB_IK_SAFE_LIMITS_DEG["shoulder_lift"]
-        elb_lo, elb_hi = BOB_IK_SAFE_LIMITS_DEG["elbow_flex"]
-        wrist_lo, wrist_hi = BOB_IK_SAFE_LIMITS_DEG["wrist_flex"]
-
-        pan_deg = math.degrees(math.atan2(y, x)) if (abs(x) + abs(y)) > 1e-6 else 0.0
-        pan_deg = max(pan_lo, min(pan_hi, pan_deg))
-        pan_rad = math.radians(pan_deg)
-        r_tgt = x * math.cos(pan_rad) + y * math.sin(pan_rad)
-
-        best_exact: tuple[tuple[int, int], dict[str, float]] | None = None
-        best_approx: tuple[tuple[float, int], dict[str, float]] | None = None
-
-        for phi_deg in range(75, -16, -1):
-            phi = math.radians(phi_deg)
-            r_w = r_tgt - BOB_KIN_L3_M * math.cos(phi)
-            z_w = z + BOB_KIN_L3_M * math.sin(phi)
-            dz_w = BOB_KIN_D1_M - z_w
-            d2 = r_w * r_w + dz_w * dz_w
-            if d2 < 1e-8:
-                continue
-            cos_e = (d2 - BOB_KIN_L1_M * BOB_KIN_L1_M - BOB_KIN_L2_M * BOB_KIN_L2_M) / (
-                2.0 * BOB_KIN_L1_M * BOB_KIN_L2_M
-            )
-            for sign in (1.0, -1.0):
-                t2 = sign * math.acos(max(-1.0, min(1.0, cos_e)))
-                t1 = math.atan2(dz_w, r_w) - math.atan2(
-                    BOB_KIN_L2_M * math.sin(t2),
-                    BOB_KIN_L1_M + BOB_KIN_L2_M * math.cos(t2),
-                )
-                t3 = phi - t1 - t2
-                d1_d = math.degrees(t1)
-                d2_d = math.degrees(t2)
-                d3_d = math.degrees(t3)
-                in_limits = (
-                    -1.0 <= cos_e <= 1.0
-                    and lift_lo <= d1_d <= lift_hi
-                    and elb_lo <= d2_d <= elb_hi
-                    and wrist_lo <= d3_d <= wrist_hi
-                )
-                if in_limits:
-                    cand = {
-                        "shoulder_pan": round(pan_deg, 2),
-                        "shoulder_lift": round(d1_d, 2),
-                        "elbow_flex": round(d2_d, 2),
-                        "wrist_flex": round(d3_d, 2),
-                        "wrist_roll": 0.0,
-                    }
-                    score = (1 if sign > 0 else 0, phi_deg)
-                    if best_exact is None or score > best_exact[0]:
-                        best_exact = (score, cand)
-                else:
-                    cand = {
-                        "shoulder_pan": round(pan_deg, 2),
-                        "shoulder_lift": round(max(lift_lo, min(lift_hi, d1_d)), 2),
-                        "elbow_flex": round(max(elb_lo, min(elb_hi, d2_d)), 2),
-                        "wrist_flex": round(max(wrist_lo, min(wrist_hi, d3_d)), 2),
-                        "wrist_roll": 0.0,
-                    }
-                    fx, fy, fz = RobotGateRuntime._bob_fk_xyz_m(cand)
-                    err = math.sqrt((fx - x) ** 2 + (fy - y) ** 2 + (fz - z) ** 2)
-                    approx_score = (round(err, 4), -phi_deg)
-                    if best_approx is None or approx_score < best_approx[0]:
-                        best_approx = (approx_score, cand)
-
-        chosen = (
-            best_exact[1]
-            if best_exact is not None
-            else (
-                best_approx[1]
-                if best_approx is not None
-                else dict(BOB_NAMED_POSES["inspect_mat"]["joints_deg"])
-            )
-        )
+        res = bob_arm_model.ik_gate(xyz_m, bob_ik_limits_deg())
         clamped: dict[str, float] = {}
-        for jn, val in chosen.items():
+        for jn, val in res.joints_deg.items():
             lo, hi = BOB_JOINT_LIMITS_DEG[jn]
             clamped[jn] = round(max(lo, min(hi, float(val))), 2)
         return clamped
@@ -7005,11 +7008,8 @@ class RobotGateRuntime:
             spec = BOB_NAMED_POSES[pkey]
             resolved_pose = pkey
             resolved_joints = dict(spec["joints_deg"])
-            resolved_xyz_tuple = (
-                float(spec["tcp_xyz_m"][0]),
-                float(spec["tcp_xyz_m"][1]),
-                float(spec["tcp_xyz_m"][2]),
-            )
+            # The point the pose's joints reach (FK), never the typed tcp_xyz_m.
+            resolved_xyz_tuple = bob_named_pose_xyz_m(pkey)
             if resolved_gripper_pct is None and "gripper_pct" in spec:
                 resolved_gripper_pct = float(spec["gripper_pct"])
 
@@ -7086,7 +7086,7 @@ class RobotGateRuntime:
             # Default to home if nothing was specified
             resolved_pose = "home"
             resolved_joints = dict(BOB_NAMED_POSES["home"]["joints_deg"])
-            resolved_xyz_tuple = tuple(BOB_NAMED_POSES["home"]["tcp_xyz_m"])  # type: ignore[assignment]
+            resolved_xyz_tuple = bob_named_pose_xyz_m("home")
 
         resolved_xyz_list = [round(v, 4) for v in resolved_xyz_tuple]
 
@@ -7190,6 +7190,36 @@ class RobotGateRuntime:
                 resolved_xyz=resolved_xyz_list,
                 margin_m=margin_m,
                 auto_dem=auto_dem,
+            )
+
+        # 0.10.0: a declared base_to_surface_m (signed ROBOT.md kinematics) puts the surface at
+        # z = -base_to_surface_m; no tool point may go below it. Not declared: as before.
+        surface_m, surface_problem = self._bob_base_to_surface(manifest)
+        if surface_problem is not None:
+            return _err_resp(
+                200,
+                reason=f"BASE_TO_SURFACE_INVALID: {surface_problem}",
+                hint="Fix kinematics.base_to_surface_m in ROBOT.md (metres, or leave it out) and sign it again.",
+                resolved_pose=resolved_pose,
+                resolved_joints=resolved_joints,
+                resolved_xyz=resolved_xyz_list,
+                margin_m=margin_m,
+                code="BASE_TO_SURFACE_INVALID",
+            )
+        if surface_m is not None and resolved_xyz_tuple[2] < -surface_m:
+            return _err_resp(
+                200,
+                reason=(
+                    f"BELOW_SURFACE: the tool point {resolved_xyz_list} is "
+                    f"{(-surface_m - resolved_xyz_tuple[2]) * 1000:.1f} mm below the surface "
+                    f"(base_to_surface_m {surface_m} in ROBOT.md puts it at z = {-surface_m:.4f})."
+                ),
+                hint="Choose a point above the surface.",
+                resolved_pose=resolved_pose,
+                resolved_joints=resolved_joints,
+                resolved_xyz=resolved_xyz_list,
+                margin_m=margin_m,
+                code="BELOW_SURFACE",
             )
 
         with self._lock:
@@ -8717,7 +8747,7 @@ class RobotGateRuntime:
         elif intent in ("move_pose", "move_xyz"):
             pose_name = str(args.get("pose") or "").strip().lower() if intent == "move_pose" else None
             if pose_name and pose_name in BOB_NAMED_POSES:
-                raw_xyz = list(BOB_NAMED_POSES[pose_name]["tcp_xyz_m"])
+                raw_xyz = list(bob_named_pose_xyz_m(pose_name))
             else:
                 pose_name = None
                 raw_xyz = args.get("target_xyz_m")

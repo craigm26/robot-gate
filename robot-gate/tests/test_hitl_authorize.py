@@ -22,6 +22,7 @@ from fastapi.routing import APIRoute  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from hitl_support import Cockpit, Phone, enroll, gate_clean_dry_run  # noqa: E402
+from bob_test_cell import so_arm101_test_manifest
 from robot_gate.gate import GateConfig  # noqa: E402
 from robot_gate.hitl import (  # noqa: E402
     CODE_ESTOP_ATTESTATION_REQUIRED,
@@ -89,7 +90,7 @@ def _healthy_servos(**_kw: Any) -> dict[str, Any]:
 
 def _make_workspace(root: Path, phones: list[Phone]) -> GateConfig:
     m_path = root / "ROBOT.md"
-    m_path.write_text(render_preset_manifest("so-arm101"), encoding="utf-8")
+    m_path.write_text(so_arm101_test_manifest(), encoding="utf-8")
     enroll(m_path, phones)
     cfg = GateConfig(embodiment="so_arm101", require_signed_manifest=True, signing_kid="hitl-test-1")
     priv = root / cfg.private_key_path  # type: ignore[operator]
