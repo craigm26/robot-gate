@@ -125,8 +125,15 @@ forwarded header (`serve` runs uvicorn with proxy headers off).
   `.robot-gate/memory/exports/` with a name the gate chooses and refuses `out_path`; the
   `robot-gate memory export-dataset --out` command is the way to write elsewhere.
 - `/v1/release`, `/v1/estop/clear`, `/v1/interop/peers`, `/v1/pair/begin`,
-  `/v1/pair/revoke`, `/v1/approvers/enroll` and `/v1/console/tls` answer only a
-  caller on the gate host, with the clear token. Clearing a HOLD is done at the cell.
+  `/v1/pair/revoke`, `/v1/approvers/enroll`, `/v1/console/tls` and (0.10.0)
+  `/v1/console/servo-survey` answer only a caller on the gate host, with the clear token.
+  Clearing a HOLD is done at the cell.
+- `GET /v1/console/servo-survey` (0.10.0) reads each servo: present position, load, current
+  (register 0x45), voltage, temperature, and the EEPROM angle limits and offset. It sends PING
+  and READ packets only; the packet builder refuses every write instruction. It is refused
+  (409 `SERVO_SURVEY_BUSY`) while a `bob.sequence` runs, a move is in flight, full auto is on or
+  the autonomy runner runs. With no servo port it answers plain values marked `sim`. Each survey
+  writes a `servo.survey` audit row.
 
 ## TLS
 
@@ -352,6 +359,19 @@ next to the log and writes an `audit.repair` row; it refuses any other damage an
 nothing.
 
 ## Remaining holes
+
+- 0.10.0 arm model: the pan direction (`arm_model.BOB_PAN_SIGN`, +1 = + pan turns right) comes
+  from LeRobot's use of the same URDF, not from a measurement on Bob. If it is wrong, every point
+  with y not 0 is reached on the mirror side. Check it with one small move before trusting points.
+- The IK safe ranges are in the gate's joint frame, but some of them may have been measured with
+  a tick-2048 zero (the lift zero is 2230). Until the servo survey's EEPROM numbers and a
+  measured move settle it, the ranges stay as in 0.9.1 and are intersected with the joint limits.
+- The named poses `home` and `ready` reach about 0.34 to 0.35 m forward, past the `so-arm101`
+  preset's keep-in (x up to 0.34 m); a cell made from the preset refuses them.
+- `kinematics.base_to_surface_m` is read by the gate (below-surface check and status), but the
+  chess bridge still assumes the board is level with the base.
+- The servo survey reads servos 1 to 6 one at a time under the bus lock; while it runs (about
+  0.5 s on a healthy bus, longer with silent servos) a move waits for the bus.
 
 - The Host check that blocks DNS rebinding covers the camera routes only. Other read routes
   still answer a page that reaches the gate under another name.

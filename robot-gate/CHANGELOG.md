@@ -2,6 +2,74 @@
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-12
+
+### Changed
+
+- **One arm model for Bob (SO-ARM101 / SO-101): the official URDF.** The SO-101 URDF from
+  TheRobotStudio/SO-ARM100 (Apache-2.0) ships as data in `robot_gate/data/so101/` with its
+  licence. One forward kinematics and one numeric inverse kinematics (`arm_model.py`) replace
+  the three copies 0.9.1 had: the move check (IK, the 5 mm `IK_UNREACHABLE` rule, the
+  envelope and the swept path), the `physical_bench_pose` telemetry and the ROS 2 adapter's
+  `analytical_fk_so_arm101` all use it. The 0.9.1 model put every joint zero at "arm straight
+  out" with 60/125/125/120 mm links; the arm's real zero is "upper arm up, forearm level" with a
+  117 mm shoulder, 116 and 135 mm links and a 159 mm tool, so 0.9.1 was 6 to 37 cm off.
+- Gate joint degrees map to URDF angles by an explicit sign and offset per joint
+  (`arm_model.BOB_URDF_JOINT_MAP`): pan +2.51 and lift +1.19 degrees from Bob's EEPROM
+  calibration, the others 0. **The pan direction is not measured on Bob.**
+  `arm_model.BOB_PAN_SIGN` is +1: + pan turns the arm to its right (-y), as LeRobot uses this
+  URDF with the same tick direction. 0.9.1 assumed + pan = left. A point with y > 0 is now
+  reached with negative pan.
+- **Named poses are checked at the point their joints reach (FK).** The typed `tcp_xyz_m`
+  values are kept and reported in `/v1/bob/status` (`named_pose_check`) when they disagree
+  with FK by more than 10 mm; all four do (by 10 to 26 cm). `named_poses[*].tcp_xyz_m` in
+  status is now the FK point (`typed_tcp_xyz_m` holds the old number).
+- The IK computes in the URDF frame and checks its limits in gate degrees, the frame of every
+  joint command. No limit changed: joint limits, the IK safe ranges (wrist_flex +23.5 deg
+  included), speed and torque caps, envelope bounds, keep-outs and the 5 mm rule are as in
+  0.9.1.
+- `/v1/ready` `camera` adds `frame_sizes`: the newest cached frame size per HTTP camera, read
+  from the JPEG header (the OAK-D colour stream is 640x360).
+- `phone on` and `phone pair` turn the camera on by themselves: when the gate names a camera
+  source and `gate.yaml` does not already say `camera: false`, they write
+  `phone_link: {camera: true}` to the cell's `gate.yaml`. `--camera` writes true, `--no-camera`
+  writes false; `phone pair` takes both flags now. Never while the robot is armed or in full
+  auto (then nothing changes and the output says so). The edit changes or adds one line, or
+  appends two, and keeps every comment. `gate.yaml` is part of the live check, so the output
+  says to run the live check again.
+
+### Added
+
+- **`kinematics.base_to_surface_m`** (optional) in the signed ROBOT.md, at the top level or in
+  the embodiment: how far the arm's base (the bottom face of the URDF `base_link`) sits above
+  the surface it works on. Absent: nothing changes. Present: no tool point may go below the
+  surface (`BELOW_SURFACE`), and `/v1/bob/status` `surface` reports the named poses' heights
+  above it and the rule for chess heights (`z_base = height - base_to_surface_m`). A value
+  that is not a number in [0, 2] m refuses every move (`BASE_TO_SURFACE_INVALID`). There is
+  no default.
+- **Read-only servo survey:** `GET /v1/console/servo-survey` (loopback and the clear token).
+  Per servo: present position, load, current (register 0x45), voltage, temperature, and the
+  EEPROM minimum and maximum angle limits and offset. PING and READ packets only. Refused
+  (`SERVO_SURVEY_BUSY`) while a `bob.sequence` runs, a move is in flight, full auto is on or
+  the autonomy runner runs. Without a servo port it answers plain values marked `sim`.
+  Recorded in the audit log (`servo.survey`).
+- `cameras.jpeg_size` and `cameras.intrinsics_for_frame`: intrinsics from the camera's own
+  numbers, scaled for the same shape at another size, never a 640x480 guess.
+
+### Notes
+
+- With the real geometry, `home` (x 0.341 m) and `ready` (x 0.352 m) lie past the
+  `so-arm101` preset's keep-in (x up to 0.34 m), so a cell made from the preset refuses those
+  two poses. The preset was not widened. A cell whose signed envelope reaches them is
+  unaffected.
+- Chess reach on the default board of the chess bridge (board level with the base, IK within
+  5 mm, IK safe limits): hover 0/64 -> 16/64, grab 2/64 -> 24/64, place 0/64 -> 22/64. Only
+  ranks 1 to 3 (far from Bob) are reachable; the near ranks need more elbow than +53 degrees
+  or more wrist than +23.5. If Bob's base sits 0.15 m above the board, the same limits reach
+  hover 50/64, grab 64/64, place 62/64 (the chess bridge must apply `base_to_surface_m`).
+- The plugin's `world-model-sweep.mjs` still assumes 640x480 camera frames and its own arm
+  model; the plugin is under directory review and was not changed.
+
 ## [0.9.1] - 2026-12-12
 
 ### Added
