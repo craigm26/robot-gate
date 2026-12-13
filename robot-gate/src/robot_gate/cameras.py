@@ -30,7 +30,7 @@ import socket
 import threading
 import time
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import datetime
 from typing import Any
 
@@ -169,6 +169,19 @@ def scrub_for_device(obj: Any, *, hidden: str = HIDDEN_FROM_PHONES) -> Any:
     if isinstance(obj, list):
         return [scrub_for_device(v, hidden=hidden) for v in obj]
     return obj
+
+
+def scrub_headers_for_device(raw_headers: Iterable[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
+    """Reply headers fit for a device bearer: a header whose name or value names a device path, a
+    by-id name, a serial port, a serial number or a loopback URL is dropped, not rewritten
+    (robot-gate 0.10.0, H1)."""
+    out = []
+    for k, v in raw_headers:
+        text = k.decode("latin-1") + ": " + v.decode("latin-1")
+        if scrub_string_for_device(text) != text:
+            continue
+        out.append((k, v))
+    return out
 
 
 def device_header(text: Any) -> str:

@@ -78,12 +78,15 @@ from .cameras import camera_source_names as _camera_source_names
 from .cameras import scrub_for_device as _scrub_for_device
 from .device_auth import (
     DEVICE_BEARERS_REL,
+    DEVICE_REPLY_TYPE_REFUSED,
+    DEVICE_REPLY_TYPE_REFUSED_WORDS,
     PHONE_LINK_CERT_NAME,
     PHONE_LINK_DIR_REL,
     PHONE_LINK_KEY_NAME,
     TLS_CERT_NAME,
     TLS_KEY_NAME,
     DeviceBearerStore,
+    device_reply_type_allowed,
     ensure_self_signed_cert,
     required_scope,
     verify_device_bearer_file,
@@ -2862,9 +2865,20 @@ class PhoneLink:
             self.bearers.refresh()  # so the new phone's first HOLD already names it
             note = "paired" if status == 200 else "pair-forwarded"
         # Whatever the gate answered (an older gate scrubs nothing, and before 0.10.0 G1 no POST),
-        # no device path, by-id name, serial number or loopback URL reaches the phone.
+        # no device path, by-id name, serial number or loopback URL reaches the phone, and only
+        # the reply types a phone may get (robot-gate 0.10.0, H1).
+        self._refuse_reply_type(data, ctype, device_id)
         self._send(conn, status, scrub_reply_for_phone(data, ctype), ctype)
         return status, note
+
+    @staticmethod
+    def _refuse_reply_type(data: bytes | None, ctype: str | None, device_id: str | None) -> None:
+        """Raises _Reply 403 DEVICE_REPLY_TYPE_REFUSED for a gate reply with a body whose type is
+        not one a phone may get (device_auth.DEVICE_REPLY_TYPES, the gate's own list): a zip, a
+        page, text or bytes from an older gate never reach the phone (robot-gate 0.10.0, H1)."""
+        if data and not device_reply_type_allowed(ctype):
+            raise _Reply(403, deny(DEVICE_REPLY_TYPE_REFUSED, DEVICE_REPLY_TYPE_REFUSED_WORDS),
+                         f"device={device_id} reply-type" if device_id else "reply-type")
 
     # -- the camera frame --
 
@@ -2898,6 +2912,7 @@ class PhoneLink:
         if status == 404 and _deny_code(data) == "CAMERA_OFF":
             # The gate's own off switch (gate.yaml): the same answer as the link's.
             raise _Reply(404, deny("LINK_CAMERA_OFF", CAMERA_OFF_WORDS), f"device={device_id} camera-off-at-gate")
+        self._refuse_reply_type(data, ctype, device_id)
         if 200 <= status < 300 and device_id:
             self._camera_seen(device_id, req.camera_source)  # before the answer: its close may linger
         self._send(conn, status, data, ctype, extra_headers=passed)

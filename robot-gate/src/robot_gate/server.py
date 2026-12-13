@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import logging
 import functools
 from urllib.parse import urlparse
 import hmac
@@ -9560,14 +9561,59 @@ def create_app(
         loopback sidecar URL: each such part of a JSON reply is hidden (cameras.scrub_for_device),
         and a signed document that had to change (the live check's receipt) loses its signature
         fields. This runs after the route has answered, so a stop is never delayed by it. Callers
-        on the robot without a device bearer get the reply unchanged (robot-gate 0.10.0, D2, G1)."""
-        response = await call_next(request)
-        if not _device_bearer_presented(request):
-            return response
-        if not (response.headers.get("content-type") or "").lower().startswith("application/json"):
-            return response
-        from .cameras import scrub_for_device
+        on the robot without a device bearer get the reply unchanged (robot-gate 0.10.0, D2, G1).
 
+        A device bearer gets only the reply types in ``device_auth.DEVICE_REPLY_TYPES`` (JSON, a
+        JPEG or PNG frame, the MJPEG camera stream): the compliance pack and the console page are
+        refused before they run, any other reply type after the route answered, and an error
+        inside a route reaches it as JSON, never as server text. Each refusal is 403
+        ``DEVICE_REPLY_TYPE_REFUSED`` (robot-gate 0.10.0, H1)."""
+        if not _device_bearer_presented(request):
+            return await call_next(request)
+        from .cameras import scrub_for_device, scrub_headers_for_device
+        from .device_auth import (
+            DEVICE_REFUSED_PATHS,
+            DEVICE_REPLY_TYPE_REFUSED,
+            DEVICE_REPLY_TYPE_REFUSED_WORDS,
+            device_reply_type_allowed,
+        )
+
+        def _refused() -> JSONResponse:
+            return JSONResponse(
+                status_code=403,
+                content=deny_body(DEVICE_REPLY_TYPE_REFUSED, DEVICE_REPLY_TYPE_REFUSED_WORDS),
+                headers={"Cache-Control": "no-store"},
+            )
+
+        if _routed_path(request) in DEVICE_REFUSED_PATHS:
+            return _refused()
+        try:
+            response = await call_next(request)
+        except Exception:
+            logging.getLogger(__name__).exception("route failed answering a device bearer")
+            return JSONResponse(
+                status_code=500,
+                content=deny_body("GATE_ERROR", "the robot hit an error answering this; the details are in "
+                                  "the robot's own log"),
+                headers={"Cache-Control": "no-store"},
+            )
+        ctype = response.headers.get("content-type")
+        if not ctype:
+            body = b"".join([chunk async for chunk in response.body_iterator])
+            if body:
+                return _refused()
+            out = Response(content=b"", status_code=response.status_code)
+            out.raw_headers = scrub_headers_for_device(response.raw_headers)
+            return out
+        if not device_reply_type_allowed(ctype):
+            closer = getattr(response.body_iterator, "aclose", None)
+            if closer is not None:
+                with contextlib.suppress(Exception):
+                    await closer()
+            return _refused()
+        response.raw_headers[:] = scrub_headers_for_device(response.raw_headers)
+        if not ctype.lower().startswith("application/json"):
+            return response
         body = b"".join([chunk async for chunk in response.body_iterator])
         try:
             doc = json.loads(body.decode("utf-8")) if body else None
