@@ -202,7 +202,7 @@ def test_every_fk_caller_uses_the_one_model() -> None:
 
 
 def test_joint_map_is_explicit_and_round_trips() -> None:
-    assert A.BOB_PAN_SIGN == 1.0  # default from the evidence; unmeasured on Bob
+    assert A.BOB_PAN_SIGN == -1.0  # 0.9.1 direction (+ pan = left); unmeasured on Bob
     assert A.BOB_URDF_JOINT_MAP["shoulder_pan"].sign == A.BOB_PAN_SIGN
     assert A.BOB_URDF_JOINT_MAP["shoulder_lift"].offset_deg == pytest.approx(1.187, abs=1e-3)
     j = {"shoulder_pan": 12.0, "shoulder_lift": -20.0, "elbow_flex": 33.0, "wrist_flex": 5.0, "wrist_roll": -7.0}
@@ -219,7 +219,7 @@ def test_named_poses_are_checked_at_their_fk_point_and_typed_points_are_reported
         assert S.bob_named_pose_xyz_m(name) == tuple(rep[name]["fk_xyz_m"])
     # Every 0.9.1 typed point is 10 to 26 cm from where the joints put the tool.
     assert all(v["typed_disagrees"] for v in rep.values())
-    assert rep["home"]["fk_xyz_m"] == pytest.approx([0.341, -0.013, 0.197], abs=0.002)
+    assert rep["home"]["fk_xyz_m"] == pytest.approx([0.341, 0.013, 0.197], abs=0.002)
 
 
 def test_ik_round_trips_inside_the_limits_and_keeps_the_wrist_cap() -> None:
@@ -249,12 +249,12 @@ def test_ik_refuses_what_it_cannot_reach_by_the_5mm_rule() -> None:
 
 def test_pan_direction_follows_the_constant(monkeypatch: pytest.MonkeyPatch) -> None:
     lim = S.bob_ik_limits_deg()
-    target = A.fk_gate({"shoulder_pan": -25.0, "shoulder_lift": 0.0, "elbow_flex": 30.0, "wrist_flex": 10.0})
-    assert target[1] > 0.05  # negative pan puts the tool on the left (+y) by default
+    target = A.fk_gate({"shoulder_pan": 25.0, "shoulder_lift": 0.0, "elbow_flex": 30.0, "wrist_flex": 10.0})
+    assert target[1] > 0.05  # positive pan puts the tool on the left (+y), as in 0.9.1
     left = A.ik_gate(target, lim)
-    assert left.within_limits and left.joints_deg["shoulder_pan"] < 0  # + pan = right by default
-    flipped = {n: (A.JointMap(-1.0, m.offset_deg, m.source) if n == "shoulder_pan" else m)
+    assert left.within_limits and left.joints_deg["shoulder_pan"] > 0  # + pan = left by default
+    flipped = {n: (A.JointMap(1.0, m.offset_deg, m.source) if n == "shoulder_pan" else m)
                for n, m in A.BOB_URDF_JOINT_MAP.items()}
     monkeypatch.setattr(A, "BOB_URDF_JOINT_MAP", flipped)
     left2 = A.ik_gate(target, lim)
-    assert left2.within_limits and left2.joints_deg["shoulder_pan"] > 0
+    assert left2.within_limits and left2.joints_deg["shoulder_pan"] < 0

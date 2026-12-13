@@ -360,9 +360,10 @@ nothing.
 
 ## Remaining holes
 
-- 0.10.0 arm model: the pan direction (`arm_model.BOB_PAN_SIGN`, +1 = + pan turns right) comes
-  from LeRobot's use of the same URDF, not from a measurement on Bob. If it is wrong, every point
-  with y not 0 is reached on the mirror side. Check it with one small move before trusting points.
+- 0.10.0 arm model: the pan direction (`arm_model.BOB_PAN_SIGN`, -1 = + pan turns left, as in
+  0.9.1) is not measured. If it is wrong, every point with y not 0 is reached on the mirror
+  side, and with an asymmetric keep-out the gate would check the mirror point. Calibration
+  stage 2 measures it with one small move before any xyz move off the centre line.
 - The IK safe ranges are in the gate's joint frame, but some of them may have been measured with
   a tick-2048 zero (the lift zero is 2230). Until the servo survey's EEPROM numbers and a
   measured move settle it, the ranges stay as in 0.9.1 and are intersected with the joint limits.

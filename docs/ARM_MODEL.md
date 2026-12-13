@@ -22,15 +22,23 @@ pan 1970, lift 2230, elbow 2047, wrist 2048, roll 2188. The URDF angle is
 
 | joint | sign | offset (deg) | where it comes from |
 |---|---|---|---|
-| shoulder_pan | `BOB_PAN_SIGN` (+1) | +2.51 | Bob's LeRobot calibration midpoint (not measured as a move) |
+| shoulder_pan | `BOB_PAN_SIGN` (-1) | +2.51 | Bob's LeRobot calibration midpoint (not measured as a move) |
 | shoulder_lift | +1 | +1.19 | same |
 | elbow_flex | +1 | 0 | same |
 | wrist_flex | +1 | 0 | same |
 | wrist_roll | +1 | 0 | same |
 
-`BOB_PAN_SIGN = +1` means a positive pan turns the arm to its right (-y), as LeRobot uses this
-URDF with the same tick direction. It has not been checked on Bob. To flip it, set
-`BOB_PAN_SIGN = -1` in `arm_model.py`; the IK, the checks and the telemetry follow.
+`BOB_PAN_SIGN = -1` means a positive gate pan turns the arm to its left (+y), the direction
+0.9.1 used. **It is unmeasured.** The evidence is split: LeRobot feeds the same tick direction
+into this URDF unchanged, where a positive pan turns right; the 0.9.1 bench docstring said a
+positive pan turns left and called itself empirically calibrated on Bob, and it was right about
+the lift and elbow zeros. The chess bridge and every past live run used 0.9.1's direction, so
+the gate keeps it: an xyz move is not mirrored against 0.9.1. It is one named constant in
+`arm_model.py`; the IK, the checks and the telemetry follow it.
+
+Calibration stage 2 measures it with one small move: a few degrees of positive pan from a
+centred pose, watched by a camera, before any xyz move off the centre line. If the arm turns to
+its right, set `BOB_PAN_SIGN = +1`.
 
 Limits stay in gate degrees: the joint limits and the IK safe ranges (wrist_flex at most
 +23.5) are checked against the commanded numbers, never against URDF angles.

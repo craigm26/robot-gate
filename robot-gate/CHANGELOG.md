@@ -17,9 +17,10 @@
 - Gate joint degrees map to URDF angles by an explicit sign and offset per joint
   (`arm_model.BOB_URDF_JOINT_MAP`): pan +2.51 and lift +1.19 degrees from Bob's EEPROM
   calibration, the others 0. **The pan direction is not measured on Bob.**
-  `arm_model.BOB_PAN_SIGN` is +1: + pan turns the arm to its right (-y), as LeRobot uses this
-  URDF with the same tick direction. 0.9.1 assumed + pan = left. A point with y > 0 is now
-  reached with negative pan.
+  `arm_model.BOB_PAN_SIGN` is -1: + pan turns the arm to its left (+y), as in 0.9.1, so xyz
+  moves are not mirrored against 0.9.1 (a point with y > 0 is still reached with positive pan).
+  LeRobot's use of this URDF points the other way; calibration stage 2 measures it with one
+  small move (`docs/ARM_MODEL.md`).
 - **Named poses are checked at the point their joints reach (FK).** The typed `tcp_xyz_m`
   values are kept and reported in `/v1/bob/status` (`named_pose_check`) when they disagree
   with FK by more than 10 mm; all four do (by 10 to 26 cm). `named_poses[*].tcp_xyz_m` in

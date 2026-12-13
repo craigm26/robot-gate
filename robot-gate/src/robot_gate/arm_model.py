@@ -18,12 +18,13 @@ Frames:
   (``sts3215.BOB_STS3215_JOINTS``). They map to URDF angles with an explicit sign and offset per
   joint (:data:`BOB_URDF_JOINT_MAP`): ``urdf_deg = sign * (gate_deg + offset_deg)``.
 
-The pan direction is not measured on Bob. :data:`BOB_PAN_SIGN` is +1 by default: robot-gate's
-pan degrees run the same way as LeRobot's raw ticks (no sign flip, drive_mode 0), and LeRobot
-feeds those degrees into this URDF unchanged, where positive pan turns the arm to its right
-(-y). The 0.9.1 bench telemetry docstring said the opposite (positive pan = left), without a
-record of how that was found. One small pan move watched by a camera settles it (calibration
-stage 2 or 3); until then, a target with y > 0 is reached with negative pan.
+The pan direction is not measured on Bob. :data:`BOB_PAN_SIGN` is -1: a positive gate pan turns
+the arm to its left (+y), as robot-gate 0.9.1 did. Its bench docstring called that empirically
+calibrated on Bob and was right about the lift and elbow zeros, and the chess bridge and every
+past live run used it. The other reading (LeRobot feeds the same tick direction into this URDF
+unchanged, where positive pan turns right) would mirror every xyz move against 0.9.1, so the
+gate keeps 0.9.1's direction until a measurement settles it. Calibration stage 2 measures it
+with one small pan move watched by a camera; if the arm turns right, set ``BOB_PAN_SIGN = +1``.
 
 This module is pure Python (no numpy) and does no I/O except reading the vendored URDF once.
 0 PL/SIL: a kinematic model is a software check and never replaces a hardwired ISO 13850 E-stop.
@@ -46,9 +47,10 @@ TIP_LINK = "gripper_frame_link"
 #: The five arm joints (the gripper does not move the tool point).
 ARM_JOINTS: tuple[str, ...] = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll")
 
-#: Gate pan to URDF pan direction (+1: same sense). See the module docstring: the default comes
-#: from the tick direction and LeRobot's use of this URDF; Bob's real pan direction is unmeasured.
-BOB_PAN_SIGN: float = 1.0
+#: Gate pan to URDF pan direction. -1: a positive gate pan turns the arm left (+y), as in 0.9.1,
+#: so xyz moves are not mirrored against 0.9.1. Unmeasured on Bob (see the module docstring);
+#: calibration stage 2 measures it with one small move. The one place the pan direction is set.
+BOB_PAN_SIGN: float = -1.0
 
 
 @dataclass(frozen=True)

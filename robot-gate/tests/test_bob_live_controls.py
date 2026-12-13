@@ -898,12 +898,12 @@ def test_bob_so_arm101_analytical_ik_and_inspect_mat_downward_pitch() -> None:
         pitch = arm_model.pitch_down_deg(arm_model.fk_urdf(arm_model.gate_to_urdf_deg(sol)))
         assert pitch >= 35.0, f"{target}: expected downward pitch >= 35 deg, got {pitch:.2f} deg"
 
-    # 3. Lateral Y targets and the pan sign: + pan turns right (-y) by default (arm_model.BOB_PAN_SIGN).
-    assert arm_model.BOB_PAN_SIGN == 1.0
+    # 3. Lateral Y targets and the pan sign: + pan turns left (+y), as in 0.9.1 (arm_model.BOB_PAN_SIGN).
+    assert arm_model.BOB_PAN_SIGN == -1.0
     sol_left = RobotGateRuntime._bob_ik_joints_deg((0.30, 0.12, 0.06))
     sol_right = RobotGateRuntime._bob_ik_joints_deg((0.30, -0.12, 0.06))
-    assert sol_left["shoulder_pan"] < -15.0
-    assert sol_right["shoulder_pan"] > 15.0
+    assert sol_left["shoulder_pan"] > 15.0
+    assert sol_right["shoulder_pan"] < -15.0
 
     # 4. Low targets close to the base need more elbow than the IK safe range (+53): the IK
     #    misses them by more than 5 mm and the gate refuses them (IK_UNREACHABLE).
@@ -1142,9 +1142,9 @@ def test_bob_physical_bench_pose_telemetry(tmp_path: Path, monkeypatch) -> None:
     p_drop = RobotGateRuntime._bob_physical_bench_pose(drop)
 
     assert p_lift["height_rel_mm"] > p_grasp["height_rel_mm"] + 35.0
-    # 0.10.0: the SO-101 URDF with + pan = right (arm_model.BOB_PAN_SIGN, unmeasured on Bob).
-    assert p_grasp["left_mm"] > 0.0
-    assert p_drop["left_mm"] < 0.0
+    # 0.10.0: the SO-101 URDF with + pan = left, as 0.9.1 (arm_model.BOB_PAN_SIGN, unmeasured on Bob).
+    assert p_grasp["left_mm"] < 0.0
+    assert p_drop["left_mm"] > 0.0
     # 90 + the tool's pitch below horizontal (URDF lift offset +1.19 deg included).
     assert abs(p_grasp["vertical_pitch_deg"] - 176.6) < 0.2
     assert abs(p_grasp["height_rel_mm"] - (-145.9)) < 0.5
