@@ -13,8 +13,9 @@ import socket
 from typing import Any
 
 #: The real gate's port and the real phone link's port, and (0.10.0) the sidecars on the robot
-#: computer: 8772 (another robot service), 8787 (OAK-D) and 8788 (iPhone LiDAR bridge).
-REAL_PORTS = frozenset({8772, 8785, 8787, 8788, 8795})
+#: computer: 8772 (another robot service), 8787 (OAK-D), 8788 (iPhone LiDAR bridge) and 8791
+#: (the side camera named in Bob's gate.yaml).
+REAL_PORTS = frozenset({8772, 8785, 8787, 8788, 8791, 8795})
 
 _real_connect = socket.socket.connect
 _real_connect_ex = socket.socket.connect_ex

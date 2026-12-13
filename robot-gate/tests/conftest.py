@@ -6,6 +6,9 @@ serial port and talk to live servos. Every test runs with the default port
 pointed at a path that does not exist, and opening any ``/dev/tty*`` path
 raises instead of reaching hardware. Tests use mock serial only.
 
+No test may open a camera device (``/dev/video*``, ``/dev/v4l``), and the gripper camera
+manager is off in every test (``BOB_CAMERA_DISABLED=1``).
+
 No test may connect to or bind ports 8785 (the gate) and 8795 (the phone link)
 (``port_guard``, applied at import), and ``GRAFT_CELL_URL`` is removed from every
 test's environment, so nothing a test runs can find the real gate.
@@ -21,6 +24,9 @@ import port_guard  # noqa: F401 - refuses ports 8785 and 8795 from here on
 import pytest
 
 os.environ["BOB_SERIAL_PORT"] = "/nonexistent/robot-gate-test-serial"
+# The gripper camera manager opens /dev/video* through ffmpeg or OpenCV, which the open() guard
+# below cannot see: no test starts it.
+os.environ["BOB_CAMERA_DISABLED"] = "1"
 
 _REAL_OS_OPEN = os.open
 
@@ -39,6 +45,8 @@ def _refuse_serial(path: object) -> None:
     for cand in (text, real):
         if cand.startswith("/dev/tty") or cand.startswith("/dev/serial"):
             raise PermissionError(f"tests must not open real serial devices ({text})")
+        if cand.startswith("/dev/video") or cand.startswith("/dev/v4l"):
+            raise PermissionError(f"tests must not open real camera devices ({text})")
 
 
 def _guarded_os_open(path, flags, mode=0o777, *args, **kwargs):  # type: ignore[no-untyped-def]
