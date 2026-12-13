@@ -73,9 +73,11 @@ def test_parser_flags() -> None:
     assert p.parse_args(["phone", "serve"]).camera is False
     assert p.parse_args(["phone", "on", "--camera"]).camera is True
     assert p.parse_args(["phone", "on", "--no-camera"]).camera is False
-    assert p.parse_args(["phone", "on"]).camera is None, "phone on keeps what the unit says"
-    with pytest.raises(SystemExit):
-        p.parse_args(["phone", "pair", "--camera"])
+    assert p.parse_args(["phone", "on"]).camera is None, "phone on decides by itself (0.10.0 automatic camera)"
+    # 0.10.0: phone pair takes --camera / --no-camera too.
+    assert p.parse_args(["phone", "pair", "--camera"]).camera is True
+    assert p.parse_args(["phone", "pair", "--no-camera"]).camera is False
+    assert p.parse_args(["phone", "pair"]).camera is None
 
 
 # --- the unit --------------------------------------------------------------------------------
@@ -150,10 +152,13 @@ def test_on_without_the_flag_keeps_the_unit_setting_and_no_camera_turns_it_off(c
     rc, out = run(phone_cli.cmd_on, phone_cli.SimpleArgs(args(cenv), camera=None), wait_s=2.0)
     assert rc == 0, out
     assert "--camera" in phone_cli.unit_exec_argv(_unit_path(cenv).read_text())
+    # 0.10.0: --no-camera writes camera: false to gate.yaml and drops the flag.
     rc, out = run(phone_cli.cmd_on, args(cenv, camera=False), wait_s=2.0)
     assert rc == 0, out
     assert "--camera" not in phone_cli.unit_exec_argv(_unit_path(cenv).read_text())
-    assert not any(ln.startswith("  Camera:") for ln in out.splitlines())
+    cam = [ln for ln in out.splitlines() if ln.startswith("  Camera:")]
+    assert cam == ["  Camera:      off: wrote phone_link: camera: false to gate.yaml"], out
+    assert phone_cli.camera_in_gate_yaml(cenv.cell) is False
     rc, out = run(phone_cli.cmd_status, args(cenv))
     assert "  Camera:      off" in out.splitlines(), out
 
@@ -165,18 +170,22 @@ def test_status_says_off_by_default(cenv) -> None:
     assert "  Camera:      off" in out.splitlines(), out
 
 
-def test_on_with_camera_but_gate_yaml_off_says_off_and_why(cenv) -> None:
-    """FIXLIST-091 C2: the gate refuses a phone the camera unless gate.yaml offers it, so phone on
-    and phone status say off, as /v1/ready does, and name what turns it on."""
+def test_on_with_camera_turns_it_on_and_an_armed_robot_keeps_gate_yaml_as_it_is(cenv) -> None:
+    """0.10.0: --camera writes phone_link: camera: true (the gate still decides from gate.yaml).
+    While the robot is armed, gate.yaml is not changed and phone on says why."""
+    (cenv.cell / "gate.yaml").write_text("robot_id: test\nphone_link:\n  camera: false\n")
+    cenv.gate.ready_status = 200
+    cenv.gate.ready_doc = {"mode": "armed", "full_auto": False, "camera": {"sources": ["wrist", "oakd"]}}
     rc, out = run(phone_cli.cmd_on, args(cenv, camera=True), wait_s=2.0)
     assert rc == 0, out
-    assert "--camera" in phone_cli.unit_exec_argv(_unit_path(cenv).read_text())
+    assert (cenv.cell / "gate.yaml").read_text() == "robot_id: test\nphone_link:\n  camera: false\n"
     cam = [ln for ln in out.splitlines() if ln.startswith("  Camera:")]
-    assert len(cam) == 1 and cam[0].startswith("  Camera:      off") and "gate.yaml" in cam[0], out
-    rc, out = run(phone_cli.cmd_on, args(cenv, camera=True, json=True), wait_s=2.0)
-    assert '"camera": false' in out, out
+    assert len(cam) == 1 and "armed" in cam[0] and "not changed" in cam[0], out
     rc, out = run(phone_cli.cmd_status, args(cenv))
     assert "  Camera:      off" in out.splitlines(), out
-    (cenv.cell / "gate.yaml").write_text("robot_id: test\nphone_link:\n  camera: true\n")
+    cenv.gate.ready_doc = {"mode": "disarmed", "full_auto": False, "camera": {"sources": ["wrist", "oakd"]}}
+    rc, out = run(phone_cli.cmd_on, args(cenv, camera=True, json=True), wait_s=2.0)
+    assert '"camera": true' in out, out
     rc, out = run(phone_cli.cmd_status, args(cenv))
     assert "  Camera:      on" in out.splitlines(), out
+

@@ -254,6 +254,9 @@ def test_right_code_first_time(rig: RealGateRig) -> None:
     assert "[ok] Read the gate's clear token from its file (not shown, not saved)." in lines
     screen = term.text().split(pair_qr.ALT_SCREEN_ON, 1)[1].split(pair_qr.ALT_SCREEN_OFF, 1)[0]
     assert phone_cli.SCAN_LINE in " ".join(screen.split())  # under the QR, wrapped to the window
+    # 0.10.0: the camera turned on by itself (the gate names camera sources; not armed).
+    assert phone_cli.camera_in_gate_yaml(rig.root) is True
+    assert any(ln.startswith("[ok] Camera:      on: wrote phone_link: camera: true") for ln in lines), text
     assert phone_cli.SCAN_LINE not in text  # gone with the alternate screen
     assert "[ok] A phone connected: Test iPhone." in lines
     cell_id = rig.runtime.hitl.cell_id()

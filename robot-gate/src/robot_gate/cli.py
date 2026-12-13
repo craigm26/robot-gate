@@ -6104,10 +6104,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--camera",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Let the phone link pass camera frames to paired phones (one frame at a time, never stored). "
-        "The camera is on only while gate.yaml says phone_link: camera: true, read on each request; this "
-        "flag alone turns nothing on. --no-camera stops the link passing frames (default: keep what the "
-        "link's service says; off on a new one)",
+        help="Let paired phones view the robot's camera (one frame at a time, never stored): writes "
+        "phone_link: camera: true to gate.yaml and starts the link with frames. --no-camera writes camera: "
+        "false. Without either, the camera turns on when the gate has a camera source and gate.yaml does not "
+        "say false. gate.yaml is changed only while the robot is not armed",
     )
     p_pon.set_defaults(func=_cmd_phone_on)
 
@@ -6161,6 +6161,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--ask-token",
         action="store_true",
         help="Ask for the gate's clear token (not shown) instead of reading the file the gate writes",
+    )
+    p_ppr.add_argument(
+        "--camera",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Let paired phones view the robot's camera: writes phone_link: camera: true to gate.yaml "
+        "(--no-camera writes false). Without either, the camera turns on when the gate has a camera source "
+        "and gate.yaml does not say false. Never while the robot is armed",
     )
     p_ppr.set_defaults(func=_cmd_phone_pair)
 
