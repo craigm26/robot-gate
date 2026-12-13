@@ -8936,7 +8936,9 @@ class RobotGateRuntime:
                 pose_name = None
                 raw_xyz = args.get("target_xyz_m")
                 if not isinstance(raw_xyz, (list, tuple)) or len(raw_xyz) != 3:
-                    raw_xyz = [0.08, 0.0, 0.16]
+                    # The FK point of the current home pose (0.9.1 typed (0.08, 0.0, 0.16) here,
+                    # which the URDF arm cannot reach; robot-gate 0.10.0, G3).
+                    raw_xyz = list(bob_named_pose_xyz_m("home"))
             force_n = float(args.get("force_n", 6.0)) if _is_finite_float(args.get("force_n", 6.0)) else 6.0
             vel_mps = float(args.get("velocity_mps", 0.15)) if _is_finite_float(args.get("velocity_mps", 0.15)) else 0.15
             xyz_tuple = (float(raw_xyz[0]), float(raw_xyz[1]), float(raw_xyz[2]))
