@@ -137,6 +137,31 @@
   already on disk load as before. The library call `intent.freeze_verified_skill` still writes
   without an approval; no gate route uses it.
 
+- **A paired phone gets only JSON, a camera frame or the camera stream.** Round 2 scrubbed
+  every JSON reply but sent any other reply as it was: on a network bind a paired phone's
+  bearer could `GET /v1/compliance-pack` and receive the zip, whose signed `gate_receipt.json`
+  names the servo adapter's by-id port and serial number, and `GET /` or `/console` (the HTML
+  console) names `/dev/ttyACM0`. Now a device bearer gets only `application/json`,
+  `image/jpeg`, `image/png` and the MJPEG camera stream (`multipart/x-mixed-replace`). The
+  compliance pack and the console are refused before they run, and any other reply type (a
+  zip, a page, text, bytes) after the route answered, both 403 with the stable code
+  `DEVICE_REPLY_TYPE_REFUSED` ("this reply is for the robot's own screen, not for a paired
+  phone. Open it on the robot itself."). An error inside a route reaches a device bearer as
+  JSON 500 `GATE_ERROR`, not server text, and a reply header that names a device is dropped.
+  The phone link applies the same allow-list to every reply it passes on, the camera frame
+  included, so an older gate cannot send a phone anything else either. Callers on the robot
+  (no device bearer) get the pack and the console as before.
+
+- **The phone scrub knows more forms.** Also hidden now: any 127.0.0.0/8 address with a port,
+  `::ffff:127.0.0.1` and the long IPv6 loopback forms (`[0:0:0:0:0:0:0:1]:8787`), a short
+  serial in any case (`sn0001`), `S/N 123456` and `S/N:ABC123`, `serial: 5A7B0123` and
+  `Serial Number: A1B2C3`, a bare by-id or by-path name without its folder
+  (`usb-1a86_USB_Serial-if00-port0-5A7B012345`), URL-encoded device paths (`%2Fdev%2FttyACM0`),
+  and dict keys as well as values (keys that hide to the same words are numbered). A string
+  under a `serial`, `serial_number` or `sn` key is hidden whole. Signatures, base64 and plan
+  bytes stay untouched, and ordinary words (`usb-c`, `serial port`, versions, times) are left
+  alone. No gate reply was found to send any of these forms.
+
 - A chat `move_xyz` with no usable target falls back to the FK point of the current `home`
   pose, not 0.9.1's typed home point (0.08, 0.0, 0.16), which the arm cannot reach.
 
