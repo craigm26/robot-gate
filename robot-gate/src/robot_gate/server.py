@@ -9550,12 +9550,14 @@ def create_app(
 
     @app.middleware("http")
     async def _device_reply_scrub_middleware(request: Request, call_next):
-        """A device bearer's GET reads (a paired phone, through the phone link or straight) never
-        carry a device path, a by-id name, a serial port name or a loopback sidecar URL: every
-        such string in a JSON reply is hidden (cameras.scrub_for_device). Callers on the robot
-        without a device bearer get the reply unchanged (robot-gate 0.10.0, D2)."""
+        """No reply to a device bearer (a paired phone, through the phone link or straight), GET
+        or POST, carries a device path, a by-id name, a serial port name, a serial number or a
+        loopback sidecar URL: each such part of a JSON reply is hidden (cameras.scrub_for_device),
+        and a signed document that had to change (the live check's receipt) loses its signature
+        fields. This runs after the route has answered, so a stop is never delayed by it. Callers
+        on the robot without a device bearer get the reply unchanged (robot-gate 0.10.0, D2, G1)."""
         response = await call_next(request)
-        if request.method != "GET" or not _device_bearer_presented(request):
+        if not _device_bearer_presented(request):
             return response
         if not (response.headers.get("content-type") or "").lower().startswith("application/json"):
             return response

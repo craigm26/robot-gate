@@ -75,6 +75,7 @@ from .constants import DEFAULT_CONSOLE_PORT
 from .cameras import CAMERA_OFF_WORDS as _CAMERA_OFF_WORDS
 from .cameras import camera_product_label as _camera_product_label
 from .cameras import camera_source_names as _camera_source_names
+from .cameras import scrub_for_device as _scrub_for_device
 from .device_auth import (
     DEVICE_BEARERS_REL,
     PHONE_LINK_CERT_NAME,
@@ -287,6 +288,23 @@ BEARER_ROUTES = frozenset(
         CAMERA,
     }
 )
+
+def scrub_reply_for_phone(data: bytes | None, ctype: str | None) -> bytes | None:
+    """A gate reply as the link sends it on to a phone: in a JSON body every device path, by-id
+    name, serial port, short serial number and loopback URL with a port is hidden, and a signed
+    document that had to change loses its signature fields (cameras.scrub_for_device). Any other
+    body, or one with nothing to hide, goes on byte for byte (robot-gate 0.10.0, G1)."""
+    if not data or not (ctype or "").split(";", 1)[0].strip().lower().endswith("json"):
+        return data
+    try:
+        doc = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return data
+    clean = _scrub_for_device(doc)
+    if clean == doc:
+        return data
+    return json.dumps(clean, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
 
 ALLOWED_ROUTES = STOP_ROUTES | BEARER_ROUTES | frozenset({PAIR_COMPLETE, HELLO})
 
@@ -2843,7 +2861,9 @@ class PhoneLink:
                 self._gate_devices_at = float("-inf")
             self.bearers.refresh()  # so the new phone's first HOLD already names it
             note = "paired" if status == 200 else "pair-forwarded"
-        self._send(conn, status, data, ctype)
+        # Whatever the gate answered (an older gate scrubs nothing, and before 0.10.0 G1 no POST),
+        # no device path, by-id name, serial number or loopback URL reaches the phone.
+        self._send(conn, status, scrub_reply_for_phone(data, ctype), ctype)
         return status, note
 
     # -- the camera frame --

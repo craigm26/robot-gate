@@ -54,14 +54,36 @@ _NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 _DEVICE_SAFE = re.compile(r"[^A-Za-z0-9_./:@-]+")
 
 
-#: What a phone (a device bearer) must never be sent: device paths, sysfs paths, by-id names
-#: (they carry serial numbers), serial and video node names, and loopback URLs with a port
-#: (the sidecars). robot-gate 0.10.0 (D2).
+#: What a phone (a device bearer) must never be sent: device paths, sysfs paths, run and home
+#: paths, by-id names (they carry serial numbers), serial and video node names, short serial
+#: numbers (``SN0001``) and loopback URLs with a port (the sidecars), also written
+#: ``[::1]:8787`` or ``localhost:8791``. robot-gate 0.10.0 (D2, G1).
+_LOOPBACK_HOSTPORT = r"(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]|::1):\d{1,5}"
+_SHORT_SERIAL = r"\bS/?N[-_:#]?\d[A-Za-z0-9]{2,}\b"
 DEVICE_LEAK = re.compile(
-    r"/dev/|/sys/|/run/|by-id|by-path|\b(?:127\.0\.0\.1|localhost|0\.0\.0\.0|::1|\[::1\]):\d{1,5}"
-    r"|\btty(?:USB|ACM|AMA|THS|S)\d+|\bvideo\d+\b|\bconfigured:",
+    r"/dev/|/sys/|/run/|/home/|by-id|by-path"
+    rf"|(?<![\w.-]){_LOOPBACK_HOSTPORT}"
+    r"|\btty(?:USB|ACM|AMA|THS|S)\d+|\bvideo\d+\b|\bconfigured:"
+    rf"|{_SHORT_SERIAL}",
     re.IGNORECASE,
 )
+#: Characters that end a path or URL inside a sentence.
+_STOP = r"\s'\"`<>(){}\[\],;"
+#: The part of a string :data:`DEVICE_LEAK` is about: the whole path, URL or name, so only it
+#: is hidden and the words around it stay (``could not open port (hidden from phones) ...``).
+_DEVICE_LEAK_TOKEN = re.compile(
+    rf"[^{_STOP}]*(?:/dev/|/sys/|/run/|/home/|by-id|by-path)[^{_STOP}]*"
+    rf"|\b[a-z][a-z0-9+.-]*://{_LOOPBACK_HOSTPORT}[^{_STOP}]*"
+    rf"|(?<![\w.-]){_LOOPBACK_HOSTPORT}[^{_STOP}]*"
+    rf"|\btty(?:USB|ACM|AMA|THS|S)\d+\b|\bvideo\d+\b|\bconfigured:[^{_STOP}]*"
+    rf"|{_SHORT_SERIAL}",
+    re.IGNORECASE,
+)
+#: What a phone sees in place of a hidden part.
+HIDDEN_FROM_PHONES = "(hidden from phones)"
+#: Key names of a signature over the document that holds them (a gate receipt, a signed
+#: message). A document that had to be changed for a phone loses them: they no longer verify.
+_SIGNATURE_KEY = re.compile(r"signature|^sig$|^pq_sig", re.IGNORECASE)
 #: A token that looks like a serial number: 8 or more letters and digits with at least one of
 #: each, or 8 or more hex digits.
 _SERIALISH = re.compile(r"(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{8,}|[0-9A-Fa-f]{8,}")
@@ -111,14 +133,31 @@ def camera_product_label(text: Any, default: str = WRIST_LABEL) -> str:
     return label or default
 
 
-def scrub_for_device(obj: Any, *, hidden: str = "hidden from phones") -> Any:
-    """A copy of a JSON value with every string that names a device path, a by-id name, a serial
-    port or a loopback URL with a port replaced by ``hidden``. Keys are kept. For replies to a
-    device bearer (a paired phone); callers on the robot itself get the reply unchanged."""
+def scrub_string_for_device(text: str, *, hidden: str = HIDDEN_FROM_PHONES) -> str:
+    """``text`` with every device path, by-id name, serial port, short serial number and
+    loopback URL with a port replaced by ``hidden``; the other words are kept. If anything
+    :data:`DEVICE_LEAK` knows is still left, the whole string becomes ``hidden``."""
+    if not DEVICE_LEAK.search(text):
+        return text
+    out = _DEVICE_LEAK_TOKEN.sub(hidden, text)
+    return hidden if DEVICE_LEAK.search(out) else out
+
+
+def scrub_for_device(obj: Any, *, hidden: str = HIDDEN_FROM_PHONES) -> Any:
+    """A copy of a JSON value with every device path, by-id name, serial port, short serial
+    number or loopback URL with a port in its strings replaced by ``hidden``
+    (:func:`scrub_string_for_device`). Keys are kept. A dict that had to change and carries
+    signature fields (a signed gate receipt) loses them and gets ``redacted_for_phone: true``,
+    because they would no longer verify. For every reply to a device bearer (a paired phone);
+    callers on the robot itself get the reply unchanged (robot-gate 0.10.0, D2 and G1)."""
     if isinstance(obj, str):
-        return hidden if DEVICE_LEAK.search(obj) else obj
+        return scrub_string_for_device(obj, hidden=hidden)
     if isinstance(obj, dict):
-        return {k: scrub_for_device(v, hidden=hidden) for k, v in obj.items()}
+        out = {k: scrub_for_device(v, hidden=hidden) for k, v in obj.items()}
+        if out != obj and any(isinstance(k, str) and _SIGNATURE_KEY.search(k) for k in obj):
+            out = {k: v for k, v in out.items() if not (isinstance(k, str) and _SIGNATURE_KEY.search(k))}
+            out["redacted_for_phone"] = True
+        return out
     if isinstance(obj, list):
         return [scrub_for_device(v, hidden=hidden) for v in obj]
     return obj

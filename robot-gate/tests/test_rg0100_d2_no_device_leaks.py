@@ -105,7 +105,7 @@ def test_labels_never_carry_a_path_or_a_serial() -> None:
         assert not LEAK.search(C.camera_product_label(raw))
     assert C.camera_product_label(None, "OAK-D-Lite") == "OAK-D-Lite"
     assert C.scrub_for_device({"a": [f"port {SERIAL_ADAPTER}", "http://127.0.0.1:8791", "ok"]}) == {
-        "a": ["hidden from phones", "hidden from phones", "ok"]}
+        "a": ["port (hidden from phones)", "(hidden from phones)", "ok"]}  # only the device part (G1)
 
 
 def test_the_offline_placeholder_prints_no_path_or_url(monkeypatch) -> None:
