@@ -7339,6 +7339,11 @@ class RobotGateRuntime:
                 code="BASE_TO_SURFACE_INVALID",
             )
         if surface_m is not None and resolved_xyz_tuple[2] < -surface_m:
+            # A boundary fault like an envelope refusal: an L3 robot drops to L1 the same way.
+            auto_dem = self._autodemote_if_l3(
+                emb.name,
+                reason=f"boundary_fault_below_surface: target={resolved_xyz_list} (surface z={-surface_m:.4f})",
+            )
             return _err_resp(
                 200,
                 reason=(
@@ -7351,6 +7356,7 @@ class RobotGateRuntime:
                 resolved_joints=resolved_joints,
                 resolved_xyz=resolved_xyz_list,
                 margin_m=margin_m,
+                auto_dem=auto_dem,
                 code="BELOW_SURFACE",
             )
 

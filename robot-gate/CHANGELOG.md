@@ -72,6 +72,9 @@
   plan tools (`robot_dry_run_plan`, `robot_execute_plan`) move to `target_xyz_m` only and now
   refuse a step whose `pose` or `joints_deg` names another point.
 
+- A `BELOW_SURFACE` refusal lowers an L3 robot to L1 exactly as an envelope refusal does
+  (`trust.auto_demote` audit row, `auto_demoted` in the reply).
+
 ### Notes
 
 - **`home` and `ready` retuned.** With the real geometry their 0.9.1 joints put the tool at
