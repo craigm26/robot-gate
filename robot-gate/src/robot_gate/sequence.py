@@ -279,6 +279,7 @@ _WORDS = {
     "MANIFEST_PROVENANCE_INVALID": "ROBOT.md or the envelope does not verify",
     "ESTOP_STATEMENT_EXPIRED": "The E-stop statement is no longer current",
     "IK_UNREACHABLE": "Bob cannot reach a step's point",
+    "TARGET_MISMATCH": "A step's pose or point is not where its joints would go",
     "SEQUENCE_NOT_ARRIVED": "Bob did not reach a step's position in time",
     "WATCHDOG_TRIPPED": "The watchdog stopped the motors",
     "WATCHDOG_UNREACHABLE": "The watchdog did not answer, so the motors were stopped",

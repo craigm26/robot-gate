@@ -58,6 +58,20 @@
 - `cameras.jpeg_size` and `cameras.intrinsics_for_frame`: intrinsics from the camera's own
   numbers, scaled for the same shape at another size, never a 640x480 guess.
 
+### Fixed
+
+- **A move checks the point it moves to (`TARGET_MISMATCH`).** With `pose` or `xyz_m` sent
+  together with `joints_deg`, 0.9.1 and the first 0.10.0 build checked one point and moved to
+  another: `pose=retract` with `shoulder_lift 70, elbow_flex 53` was checked at retract's point
+  while those joints put the tool below the base; `pose` with `xyz_m` moved the pose and
+  checked `xyz_m`. Now the checked point is always the FK of the joints that would be sent.
+  A pose or `xyz_m` that names a point more than 5 mm from it is refused with the new code
+  `TARGET_MISMATCH` ("A step's pose or point is not where its joints would go"), on
+  `/v1/bob/move`, the `bob.move` dry run and approval card, and the autonomy runner. A
+  `bob.sequence` step already takes exactly one of `xyz_m` and `pose` and no joints. The MCP
+  plan tools (`robot_dry_run_plan`, `robot_execute_plan`) move to `target_xyz_m` only and now
+  refuse a step whose `pose` or `joints_deg` names another point.
+
 ### Notes
 
 - **`home` and `ready` retuned.** With the real geometry their 0.9.1 joints put the tool at

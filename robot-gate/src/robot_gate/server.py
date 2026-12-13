@@ -402,6 +402,11 @@ BOB_TRUST_CAPS: dict[int, dict[str, int]] = {
 #: A point the IK's joints miss (by their forward kinematics) by more than this is refused.
 BOB_IK_REACH_TOLERANCE_M = 0.005
 
+#: When a move names a pose or a point together with joints, the joints are what move: the gate
+#: checks their FK point, and refuses (TARGET_MISMATCH) a named pose or xyz_m farther than this
+#: from it. The same 5 mm rule as the IK.
+BOB_TARGET_MATCH_TOLERANCE_M = BOB_IK_REACH_TOLERANCE_M
+
 BOB_LIVE_PREFLIGHT_MIN_V = 10.5
 BOB_LIVE_PREFLIGHT_MAX_TEMP_C = 60.0
 
@@ -7086,6 +7091,9 @@ class RobotGateRuntime:
         resolved_pose: str | None = None
         resolved_joints: dict[str, float] = dict(self.simulated_arm_joints_deg)
         resolved_xyz_tuple: tuple[float, float, float] | None = None
+        pose_fk_xyz: tuple[float, float, float] | None = None
+        typed_xyz: tuple[float, float, float] | None = None
+        target_mismatch: str | None = None
 
         if pose is not None and str(pose).strip():
             pkey = str(pose).strip().lower().replace("-", "_").replace(" ", "_")
@@ -7100,6 +7108,7 @@ class RobotGateRuntime:
             resolved_joints = dict(spec["joints_deg"])
             # The point the pose's joints reach (FK), never the typed tcp_xyz_m.
             resolved_xyz_tuple = bob_named_pose_xyz_m(pkey)
+            pose_fk_xyz = resolved_xyz_tuple
             if resolved_gripper_pct is None and "gripper_pct" in spec:
                 resolved_gripper_pct = float(spec["gripper_pct"])
 
@@ -7163,6 +7172,7 @@ class RobotGateRuntime:
                     hint="Provide finite [x, y, z] coordinates in meters inside Bob's workspace.",
                 )
             resolved_xyz_tuple = (float(xyz_m[0]), float(xyz_m[1]), float(xyz_m[2]))
+            typed_xyz = resolved_xyz_tuple
             if joints_deg is None and resolved_pose is None:
                 resolved_joints = self._bob_ik_joints_deg(resolved_xyz_tuple)
                 # The IK returns its closest joints even for a point Bob cannot reach. Where those
@@ -7171,6 +7181,26 @@ class RobotGateRuntime:
                 ik_requested_xyz = resolved_xyz_tuple
                 ik_fk_xyz = self._bob_fk_xyz_m(resolved_joints)
                 ik_miss_m = math.dist(ik_fk_xyz, ik_requested_xyz)
+
+        if joints_deg is not None or resolved_pose is not None:
+            # The joints come from the pose and/or joints_deg (never from the IK): they are what
+            # moves, so their FK point is the one every check below sees. A named pose or an
+            # xyz_m sent with them must name that same point (within 5 mm), or the move is
+            # refused before any check passes (TARGET_MISMATCH, below the HOLD checks).
+            sent_fk_xyz = self._bob_fk_xyz_m(resolved_joints)
+            for label, named in (
+                (f"pose '{resolved_pose}'", pose_fk_xyz if joints_deg is not None else None),
+                ("xyz_m", typed_xyz),
+            ):
+                if named is not None and target_mismatch is None:
+                    off_m = math.dist(named, sent_fk_xyz)
+                    if off_m > BOB_TARGET_MATCH_TOLERANCE_M:
+                        target_mismatch = (
+                            f"TARGET_MISMATCH: {label} names {[round(v, 4) for v in named]}, but the joints "
+                            f"that would be sent put the tool at {[round(v, 4) for v in sent_fk_xyz]}, "
+                            f"{off_m * 1000:.1f} mm away (at most {BOB_TARGET_MATCH_TOLERANCE_M * 1000:.0f} mm)."
+                        )
+            resolved_xyz_tuple = sent_fk_xyz
 
         if resolved_xyz_tuple is None:
             # Default to home if nothing was specified
@@ -7209,6 +7239,18 @@ class RobotGateRuntime:
                 resolved_xyz=resolved_xyz_list,
                 margin_m=0.0,
                 auto_dem=auto_dem,
+            )
+
+        if target_mismatch is not None:
+            return _err_resp(
+                200,
+                reason=target_mismatch,
+                hint="Send one target: a named pose, joints_deg, or xyz_m. With more than one they must name the same point.",
+                resolved_pose=resolved_pose,
+                resolved_joints=resolved_joints,
+                resolved_xyz=resolved_xyz_list,
+                margin_m=None,
+                code="TARGET_MISMATCH",
             )
 
         # 4) Rust graft-core Envelope 0.2 keep-in / keep-out / continuous swept-path / force / velocity check at EVERY trust level (L0-L3)!
