@@ -202,6 +202,12 @@ def test_the_scrub_hides_only_the_device_words() -> None:
                  "rcan://example.com/bob/arm/12345678", "12:30:00", "L1_ATOMIC_ASSIST", "SN mode", "unsigned",
                  "localhost", "the video feed", "MAC address"):
         assert C.scrub_for_device(keep) == keep, keep
+    # Base64, signatures and canonical bytes are never touched: "+SN0123..." can occur there by
+    # chance, and a changed signature or plan bytes would fail the phone's own check.
+    for b64 in ("AbC+SN0123abcd/xyz==", "q/SN9abcdef", "Zm9v/dev/YmFy"):
+        assert C.scrub_for_device({"pending_auth": {"sig": b64}, "canonical_plan_bytes": b64}) == {
+            "pending_auth": {"sig": b64}, "canonical_plan_bytes": b64}
+    assert C.scrub_for_device("AbC+SN0123abcd/xyz==") == "AbC+SN0123abcd/xyz=="
     # A signed document that had to change loses its signature fields; one that did not keeps them.
     signed = {"stages": [{"mode": f"bob_sts3215_readonly:{SERIAL_ADAPTER}"}], "signature_b64": "x", "signature_alg": "a"}
     out = C.scrub_for_device(signed)

@@ -59,7 +59,9 @@ _DEVICE_SAFE = re.compile(r"[^A-Za-z0-9_./:@-]+")
 #: numbers (``SN0001``) and loopback URLs with a port (the sidecars), also written
 #: ``[::1]:8787`` or ``localhost:8791``. robot-gate 0.10.0 (D2, G1).
 _LOOPBACK_HOSTPORT = r"(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]|::1):\d{1,5}"
-_SHORT_SERIAL = r"\bS/?N[-_:#]?\d[A-Za-z0-9]{2,}\b"
+#: ``SN0001`` as a word of its own (start, space or punctuation before it, case as written).
+#: Never inside base64 or a hash, where ``+SN01...`` or ``/SN9...`` can occur by chance.
+_SHORT_SERIAL = r"(?<![^\s:(\[,'\"])(?-i:S/?N[-_:#]?\d[A-Za-z0-9]{2,})(?![A-Za-z0-9+/=_-])"
 DEVICE_LEAK = re.compile(
     r"/dev/|/sys/|/run/|/home/|by-id|by-path"
     rf"|(?<![\w.-]){_LOOPBACK_HOSTPORT}"
@@ -84,6 +86,9 @@ HIDDEN_FROM_PHONES = "(hidden from phones)"
 #: Key names of a signature over the document that holds them (a gate receipt, a signed
 #: message). A document that had to be changed for a phone loses them: they no longer verify.
 _SIGNATURE_KEY = re.compile(r"signature|^sig$|^pq_sig", re.IGNORECASE)
+#: Keys whose values are opaque bytes (signatures, base64, public keys, canonical plan bytes):
+#: never device words, and changing them by chance would break what a phone verifies.
+_OPAQUE_KEY = re.compile(r"signature|^sig$|^pq_sig|_b64$|_bytes$|_pub$", re.IGNORECASE)
 #: A token that looks like a serial number: 8 or more letters and digits with at least one of
 #: each, or 8 or more hex digits.
 _SERIALISH = re.compile(r"(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{8,}|[0-9A-Fa-f]{8,}")
@@ -153,7 +158,10 @@ def scrub_for_device(obj: Any, *, hidden: str = HIDDEN_FROM_PHONES) -> Any:
     if isinstance(obj, str):
         return scrub_string_for_device(obj, hidden=hidden)
     if isinstance(obj, dict):
-        out = {k: scrub_for_device(v, hidden=hidden) for k, v in obj.items()}
+        out = {
+            k: v if isinstance(k, str) and _OPAQUE_KEY.search(k) else scrub_for_device(v, hidden=hidden)
+            for k, v in obj.items()
+        }
         if out != obj and any(isinstance(k, str) and _SIGNATURE_KEY.search(k) for k in obj):
             out = {k: v for k, v in out.items() if not (isinstance(k, str) and _SIGNATURE_KEY.search(k))}
             out["redacted_for_phone"] = True
