@@ -80,6 +80,17 @@
   the reading taken before it, skip the live check and say the steps were done. Now it says
   the live check no longer counts and runs it again.
 
+- **The phone sees every camera the robot names.** The phone link took its camera list from a
+  fixed `wrist` and `oakd`, so a camera named in `gate.yaml` (Bob's
+  `cameras: {side: {url: http://127.0.0.1:8791}}`) got 400 through the link while the gate
+  served it. The link now takes the names from `wrist`, `oakd` and `gate.yaml` `cameras`, read
+  per request like the camera switch and with the gate's own name rule (stripped, lower case,
+  `[a-z][a-z0-9_]{0,31}`); the request is still exactly `source=<name>`, nothing normalised.
+  The camera on/off switch, the camera scope and the gate's 421 Host check are unchanged. A
+  source the gate does not serve now answers 404 with the stable code `CAMERA_SOURCE_UNKNOWN`
+  (it was a bare 404), and the link's own 400 `LINK_CAMERA_SOURCE_UNKNOWN` names no camera.
+  `/v1/ready` `camera.sources` lists the configured names.
+
 ### Notes
 
 - **`home` and `ready` retuned.** With the real geometry their 0.9.1 joints put the tool at

@@ -289,16 +289,37 @@ class _BytesSocket:
         return io.BytesIO(self._data)
 
 
-def camera_config(config: Any) -> dict[str, dict[str, Any]]:
-    """Named HTTP camera sources from gate.yaml ``cameras``, with ``oakd`` always present (its
-    URL defaults to the sidecar's ``http://127.0.0.1:8787``). ``wrist`` is never here."""
-    raw = getattr(config, "cameras", None)
-    raw = raw if isinstance(raw, dict) else {}
-    out: dict[str, dict[str, Any]] = {OAKD_SOURCE: {"url": DEFAULT_OAKD_URL, "path": OAKD_FRAME_PATH}}
+def configured_camera_entries(raw: Any) -> list[tuple[str, dict[str, Any]]]:
+    """The gate.yaml ``cameras`` entries the gate serves, as (name, entry): the name stripped and
+    lower-cased, matching ``[a-z][a-z0-9_]{0,31}``, not ``wrist``, its entry a mapping. One
+    rule for the gate (:func:`camera_config`) and the phone link's camera list."""
+    out: list[tuple[str, dict[str, Any]]] = []
+    if not isinstance(raw, dict):
+        return out
     for name, entry in raw.items():
         key = str(name).strip().lower()
         if key == DEFAULT_SOURCE or not _NAME.fullmatch(key) or not isinstance(entry, dict):
             continue
+        out.append((key, entry))
+    return out
+
+
+def camera_source_names(raw: Any) -> tuple[str, ...]:
+    """Every source name the gate serves for gate.yaml ``cameras`` = ``raw``: ``wrist``, ``oakd``,
+    then each configured one, in order, once."""
+    names = [DEFAULT_SOURCE, OAKD_SOURCE]
+    for key, _entry in configured_camera_entries(raw):
+        if key not in names:
+            names.append(key)
+    return tuple(names)
+
+
+def camera_config(config: Any) -> dict[str, dict[str, Any]]:
+    """Named HTTP camera sources from gate.yaml ``cameras``, with ``oakd`` always present (its
+    URL defaults to the sidecar's ``http://127.0.0.1:8787``). ``wrist`` is never here."""
+    raw = getattr(config, "cameras", None)
+    out: dict[str, dict[str, Any]] = {OAKD_SOURCE: {"url": DEFAULT_OAKD_URL, "path": OAKD_FRAME_PATH}}
+    for key, entry in configured_camera_entries(raw):
         base = dict(out.get(key) or {"path": "/frame.jpg"})
         if entry.get("url") is not None:
             base["url"] = entry.get("url")
@@ -341,6 +362,10 @@ def camera_on_in_gate_yaml(cell: Any) -> bool:
 
 
 #: The words a device bearer gets when gate.yaml does not offer the camera (the link uses them too).
+#: The words for a camera source the gate does not serve (404 CAMERA_SOURCE_UNKNOWN).
+CAMERA_SOURCE_UNKNOWN_WORDS = ("This robot has no camera by that name. The names it serves are in GET /v1/ready "
+                               "camera.sources")
+
 CAMERA_OFF_WORDS = ("Camera is off at the robot. A person at the robot turns it on with phone_link: camera: true "
                     "in the cell's gate.yaml")
 

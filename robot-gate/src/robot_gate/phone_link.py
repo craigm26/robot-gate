@@ -73,6 +73,7 @@ from typing import Any, Callable, Iterable, TextIO
 from . import __version__
 from .constants import DEFAULT_CONSOLE_PORT
 from .cameras import CAMERA_OFF_WORDS as _CAMERA_OFF_WORDS
+from .cameras import camera_source_names as _camera_source_names
 from .device_auth import (
     DEVICE_BEARERS_REL,
     PHONE_LINK_CERT_NAME,
@@ -144,6 +145,52 @@ def camera_in_gate_yaml(cell: Path) -> bool:
     return isinstance(section, dict) and section.get("camera") is True
 
 
+#: gate.yaml path -> (its stat key, the camera source names read from it).
+_GATE_YAML_SOURCES: dict[str, tuple[tuple[int, int, int, int], tuple[str, ...]]] = {}
+_GATE_YAML_SOURCES_LOCK = threading.Lock()
+
+
+def camera_sources_in_gate_yaml(cell: Path) -> tuple[str, ...]:
+    """The camera source names a phone may ask for, as the cell's gate.yaml says NOW: ``wrist``,
+    ``oakd`` and every name under ``cameras`` (the gate's own rule, cameras.camera_source_names:
+    stripped, lower case, ``[a-z][a-z0-9_]{0,31}``). Read per request like the camera switch and
+    cached by the file's mtime, ctime, size and inode. No gate.yaml, or one that does not parse:
+    ``wrist`` and ``oakd`` only (robot-gate 0.10.0, D1)."""
+    path = os.path.join(os.fspath(cell), "gate.yaml")
+    try:
+        st = os.stat(path)
+    except OSError:
+        return CAMERA_SOURCES
+    key = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+    with _GATE_YAML_SOURCES_LOCK:
+        hit = _GATE_YAML_SOURCES.get(path)
+    if hit is not None and hit[0] == key:
+        return hit[1]
+    try:
+        import yaml
+
+        raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        cams = raw.get("cameras") if isinstance(raw, dict) else None
+    except Exception:  # noqa: BLE001 - a file the link cannot read names no extra camera
+        cams = None
+    names = _camera_source_names(cams)
+    with _GATE_YAML_SOURCES_LOCK:
+        _GATE_YAML_SOURCES[path] = (key, names)
+    return names
+
+
+def camera_query_source(query: str, cell: Path) -> str | None:
+    """The source named by the exact query ``source=<name>`` when ``<name>`` is one the cell's
+    gate.yaml offers now (:func:`camera_sources_in_gate_yaml`), else None. Nothing is
+    normalised: ``source=WRIST``, a second member or an escape is refused."""
+    if not query.startswith("source="):
+        return None
+    name = query[len("source="):]
+    if not _CAMERA_NAME.fullmatch(name):
+        return None
+    return name if name in camera_sources_in_gate_yaml(cell) else None
+
+
 def _deny_code(data: bytes) -> str | None:
     """The ``code`` of a JSON refusal body, or None."""
     try:
@@ -190,10 +237,14 @@ CAMERA_PATH = "/v1/camera/frame.jpg"
 #: The words of the link's LINK_CAMERA_OFF answer: the gate's own (cameras.CAMERA_OFF_WORDS).
 CAMERA_OFF_WORDS = _CAMERA_OFF_WORDS
 CAMERA = ("GET", CAMERA_PATH)
-#: Named camera sources a phone may ask for. Without a source the gate picks its default.
+#: Camera sources every gate serves. A phone may also ask for any name under gate.yaml
+#: ``cameras`` (camera_sources_in_gate_yaml, read per request). Without a source the gate picks
+#: its default.
 CAMERA_SOURCES: tuple[str, ...] = ("wrist", "oakd")
-#: The exact query strings accepted after "?" on CAMERA_PATH, and the source each names.
+#: The exact query strings for the built-in sources, and the source each names.
 CAMERA_QUERIES: dict[str, str] = {f"source={name}": name for name in CAMERA_SOURCES}
+#: The form of a camera source name (the gate's own, cameras._NAME).
+_CAMERA_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
 #: Upstream response headers passed on, on the camera route only, and the values allowed.
 CAMERA_HEADERS: dict[str, re.Pattern[str]] = {
     "X-Camera-Connected": re.compile(r"true|false"),
@@ -1755,7 +1806,8 @@ class PhoneLink:
     def _log_path(target: str) -> str:
         if (("GET", target) in ALLOWED_ROUTES) or (("POST", target) in ALLOWED_ROUTES):
             return target
-        if target.startswith(CAMERA_PATH + "?") and target[len(CAMERA_PATH) + 1:] in CAMERA_QUERIES:
+        query = target[len(CAMERA_PATH) + 1:] if target.startswith(CAMERA_PATH + "?") else None
+        if query is not None and query.startswith("source=") and _CAMERA_NAME.fullmatch(query[len("source="):]):
             return target
         path, sep, _query = target.partition("?")
         shown = path[:96] + ("..." if len(path) > 96 else "") + ("?<query>" if sep else "")
@@ -1931,11 +1983,13 @@ class PhoneLink:
         method, target = parsed
         route_target, camera_source = target, None
         if method == "GET" and target.startswith(CAMERA_PATH + "?"):
-            # The one route with a query: exactly one of CAMERA_QUERIES, nothing normalised.
-            camera_source = CAMERA_QUERIES.get(target[len(CAMERA_PATH) + 1:])
+            # The one route with a query: exactly source=<name>, nothing normalised, the name one
+            # the cell's gate.yaml offers now (wrist, oakd and its cameras). The words list no
+            # names: nobody is verified yet at this point.
+            camera_source = camera_query_source(target[len(CAMERA_PATH) + 1:], self.cell_dir)
             if camera_source is None:
-                self._send(conn, 400, deny("LINK_CAMERA_SOURCE_UNKNOWN", "ask for source=wrist or source=oakd, "
-                                           "or no source for the robot's default camera"))
+                self._send(conn, 400, deny("LINK_CAMERA_SOURCE_UNKNOWN", "ask for a camera the robot names in "
+                                           "GET /v1/ready camera.sources, or no source for its default camera"))
                 self._log(ip, port, method, target, 400, t0, "camera-source")
                 return
             route_target = CAMERA_PATH

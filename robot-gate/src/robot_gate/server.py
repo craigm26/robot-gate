@@ -10439,9 +10439,13 @@ def create_app(
         cached_only = str(cached or "").strip().lower() in ("1", "true", "yes")
         got = runtime.cameras.frame(source, cached_only=cached_only, wait_s=1.8)
         if got is None:
+            # A stable code, so a phone can tell "no such camera here" from an older gate.
+            from .cameras import CAMERA_SOURCE_UNKNOWN_WORDS
+
             return JSONResponse(
                 status_code=404,
-                content={"detail": "unknown camera source", "sources": runtime.cameras.names()},
+                content={**deny_body("CAMERA_SOURCE_UNKNOWN", CAMERA_SOURCE_UNKNOWN_WORDS),
+                         "detail": "unknown camera source", "sources": runtime.cameras.names()},
             )
         headers = {
             "Cache-Control": "no-store, no-cache, must-revalidate",
