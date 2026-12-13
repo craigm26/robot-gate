@@ -23,14 +23,15 @@ from __future__ import annotations
 
 import http.client
 import io
+import math
 import os
 import re
 import socket
 import threading
 import time
 import urllib.parse
-from datetime import datetime
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Any
 
 DEFAULT_SOURCE = "wrist"
@@ -125,7 +126,7 @@ def intrinsics_for_frame(size: tuple[int, int] | None, reported: Mapping[str, An
     except (KeyError, TypeError, ValueError):
         return None
     w, h = size
-    if rw <= 0 or rh <= 0 or not all(v == v and abs(v) < 1e7 for v in (fx, fy, cx, cy)):
+    if rw <= 0 or rh <= 0 or not all(math.isfinite(v) and abs(v) < 1e7 for v in (fx, fy, cx, cy)):
         return None
     if (rw, rh) == (w, h):
         sx = sy = 1.0

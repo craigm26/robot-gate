@@ -37,7 +37,6 @@ from robot_gate.hitl import (  # noqa: E402
 from robot_gate.manifest import (  # noqa: E402
     generate_ed25519_keypair,
     load_manifest,
-    render_preset_manifest,
     sign_manifest,
 )
 from robot_gate.server import BOB_STS3215_JOINTS, GRIPPER_SERVO_ID, FeetechSTS3215Bus, create_app  # noqa: E402

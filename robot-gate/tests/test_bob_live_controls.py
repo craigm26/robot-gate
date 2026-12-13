@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import concurrent.futures
 import io
-import json
 import math
 from pathlib import Path
 from typing import Any
@@ -17,7 +16,6 @@ from robot_gate.gate import GateConfig
 from robot_gate.manifest import (
     generate_ed25519_keypair,
     load_manifest,
-    render_preset_manifest,
     sign_manifest,
 )
 from robot_gate.server import (
