@@ -30,6 +30,7 @@ import threading
 import time
 import urllib.parse
 from datetime import datetime
+from collections.abc import Mapping
 from typing import Any
 
 DEFAULT_SOURCE = "wrist"
@@ -85,6 +86,57 @@ def _captured_age_s(value: str | None, now_wall: float) -> float | None:
     return max(0.0, now_wall - ts)
 
 
+def jpeg_size(data: bytes | None) -> tuple[int, int] | None:
+    """(width, height) from a JPEG's SOF marker, or None. Reads bytes only (robot-gate 0.10.0:
+    the OAK-D colour stream is 640x360, so no camera size is ever assumed)."""
+    if not data or not data.startswith(b"\xff\xd8"):
+        return None
+    i, n = 2, len(data)
+    while i + 4 <= n:
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        marker = data[i + 1]
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7 or marker == 0xFF:
+            i += 1 if marker == 0xFF else 2
+            continue
+        seg = (data[i + 2] << 8) | data[i + 3]
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            if i + 9 <= n:
+                h = (data[i + 5] << 8) | data[i + 6]
+                w = (data[i + 7] << 8) | data[i + 8]
+                return (w, h) if w > 0 and h > 0 else None
+            return None
+        if marker == 0xDA:  # start of scan: no SOF found before it
+            return None
+        i += 2 + seg
+    return None
+
+
+def intrinsics_for_frame(size: tuple[int, int] | None, reported: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Pinhole intrinsics for a frame of ``size`` from what the camera reported (the OAK-D sidecar
+    gives fx, fy, cx, cy with the width and height they belong to). Scaled when the frame is the
+    same shape at another resolution. None when nothing fits: never a 640x480 guess."""
+    if size is None or not isinstance(reported, Mapping):
+        return None
+    try:
+        fx, fy, cx, cy = (float(reported[k]) for k in ("fx", "fy", "cx", "cy"))
+        rw, rh = int(reported["width"]), int(reported["height"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    w, h = size
+    if rw <= 0 or rh <= 0 or not all(v == v and abs(v) < 1e7 for v in (fx, fy, cx, cy)):
+        return None
+    if (rw, rh) == (w, h):
+        sx = sy = 1.0
+    elif rw * h == rh * w:  # same shape, another resolution
+        sx, sy = w / rw, h / rh
+    else:
+        return None  # a crop or another stream: the reported numbers do not describe this frame
+    return {"fx": fx * sx, "fy": fy * sy, "cx": cx * sx, "cy": cy * sy, "width": w, "height": h,
+            "provenance": "camera" if (sx, sy) == (1.0, 1.0) else "camera_scaled"}
+
+
 class HttpFrameSource:
     """One loopback HTTP camera (the OAK-D sidecar, or a further one named in gate.yaml).
 
@@ -108,6 +160,12 @@ class HttpFrameSource:
         self._fetching = False
         self._fetched = threading.Event()  # set when the fetch in flight ends
         self._fetched.set()
+
+    def frame_size(self) -> tuple[int, int] | None:
+        """The newest cached frame's (width, height), read from its JPEG header; never fetches."""
+        with self._lock:
+            jpeg = self._jpeg
+        return jpeg_size(jpeg)
 
     def _get(self) -> tuple[int, http.client.HTTPMessage, bytes]:
         """One GET of the frame, straight to the loopback host in the URL (no proxy, no redirect),
@@ -392,6 +450,14 @@ class CameraSources:
 
     def names(self) -> list[str]:
         return [DEFAULT_SOURCE, *self.http.keys()]
+
+    def frame_sizes(self) -> dict[str, list[int] | None]:
+        """The newest cached frame size per HTTP source (no fetch, no device opened)."""
+        out: dict[str, list[int] | None] = {}
+        for name, src in self.http.items():
+            size = src.frame_size()
+            out[name] = list(size) if size else None
+        return out
 
     def frame(self, source: str | None, *, cached_only: bool, wait_s: float = 1.8) -> dict[str, Any] | None:
         """``{"jpeg", "connected", "device", "age_ms"}`` for ``source`` (None: the wrist camera),

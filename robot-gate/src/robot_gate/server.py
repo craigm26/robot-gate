@@ -4092,6 +4092,9 @@ class RobotGateRuntime:
             "camera": {
                 "offered": camera_on_in_gate_yaml(self.root),
                 "sources": self.cameras.names(),
+                # 0.10.0, added: the newest cached frame size per HTTP source (the OAK-D colour
+                # stream is 640x360), read from the JPEG header; null before a first frame.
+                "frame_sizes": self.cameras.frame_sizes(),
             },
         }
 

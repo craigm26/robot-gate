@@ -229,9 +229,11 @@ def test_a_further_camera_is_one_gate_yaml_line(tmp_path: Path, monkeypatch: pyt
 def test_ready_says_whether_the_camera_is_offered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cell = make_cell(tmp_path, monkeypatch)
     doc = cell.client.get("/v1/ready").json()
-    assert doc["camera"] == {"offered": False, "sources": ["wrist", "oakd"]}
+    # 0.10.0 added frame_sizes (null before a first frame).
+    assert doc["camera"] == {"offered": False, "sources": ["wrist", "oakd"], "frame_sizes": {"oakd": None}}
     on = _cell_with(tmp_path / "on", monkeypatch, phone_link={"camera": True})
-    assert on.client.get("/v1/ready").json()["camera"] == {"offered": True, "sources": ["wrist", "oakd"]}
+    assert on.client.get("/v1/ready").json()["camera"] == {"offered": True, "sources": ["wrist", "oakd"],
+                                                           "frame_sizes": {"oakd": None}}
 
 
 @pytest.mark.parametrize("value", ["true", 1, "yes", None, ["camera"]])
