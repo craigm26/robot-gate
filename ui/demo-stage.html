@@ -1,0 +1,850 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>Graft Robotics · DuckOps Multi-Robot Demo Stage</title>
+<style>
+  :root {
+    --bg-canvas: #070708; --bg-chrome: #111114; --bg-card: #131317; --bg-elevated: #17171D;
+    --bg-control: #1E1E24; --bg-active: #26262F;
+    --border: #26262E; --border-subtle: rgba(255,255,255,0.08); --border-focus: #3D3D4A;
+    --text-primary: #ECECF1; --text-secondary: #A1A4B0; --text-muted: #7B7E8A;
+    --c-l0: #2DD4BF; --c-l0-bg: rgba(45,212,191,0.11); --c-l0-bd: rgba(45,212,191,0.34);
+    --c-allow: #34D399; --c-allow-bg: rgba(52,211,153,0.12); --c-allow-bd: rgba(52,211,153,0.36);
+    --c-warn: #F59E0B; --c-warn-bg: rgba(245,158,11,0.13); --c-warn-bd: rgba(245,158,11,0.40);
+    --c-deny: #F05252; --c-deny-bg: rgba(240,82,82,0.14); --c-deny-bd: rgba(240,82,82,0.44);
+    --c-blue: #60A5FA; --c-blue-bg: rgba(96,165,250,0.12); --c-blue-bd: rgba(96,165,250,0.38);
+    --c-accent: #38BDF8; --cta-ink: #070708;
+    --svg-bg: #0B0C10; --svg-grid: #191B24; --svg-rack: #1E222D; --svg-bay: #292F3E;
+    --font-sans: var(--host-font-sans, -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif);
+    --font-mono: var(--host-font-mono, "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    --radius-sm: 6px; --radius-md: 8px; --radius-lg: 10px;
+  }
+  [data-theme="light"] {
+    --bg-canvas: #F8F9FB; --bg-chrome: #F1F2F6; --bg-card: #FFFFFF; --bg-elevated: #F5F6FA;
+    --bg-control: #ECEEF4; --bg-active: #E1E4EE;
+    --border: #DCDFE8; --border-subtle: rgba(17,17,20,0.09); --border-focus: #B8BECE;
+    --text-primary: #111318; --text-secondary: #4D5160; --text-muted: #6C7080;
+    --c-l0: #0D9488; --c-l0-bg: rgba(13,148,136,0.09); --c-l0-bd: rgba(13,148,136,0.34);
+    --c-allow: #059669; --c-allow-bg: rgba(5,150,105,0.09); --c-allow-bd: rgba(5,150,105,0.34);
+    --c-warn: #D97706; --c-warn-bg: rgba(217,119,6,0.10); --c-warn-bd: rgba(217,119,6,0.36);
+    --c-deny: #DC2626; --c-deny-bg: rgba(220,38,38,0.09); --c-deny-bd: rgba(220,38,38,0.38);
+    --c-blue: #2563EB; --c-blue-bg: rgba(37,99,235,0.09); --c-blue-bd: rgba(37,99,235,0.34);
+    --c-accent: #0284C7; --cta-ink: #FFFFFF;
+    --svg-bg: #F4F6FA; --svg-grid: #E3E7F0; --svg-rack: #D5DCE8; --svg-bay: #FFFFFF;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    background: var(--bg-canvas); color: var(--text-primary); font-family: var(--font-sans);
+    font-size: 12.5px; line-height: 1.38; -webkit-font-smoothing: antialiased; overflow-x: hidden;
+  }
+  .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .shell {
+    width: 100%; max-width: 960px; margin: 0 auto; background: var(--bg-card);
+    border: 1px solid var(--border); border-radius: var(--radius-lg); overflow: hidden;
+  }
+  .hdr {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    padding: 8px 12px; background: var(--bg-chrome); border-bottom: 1px solid var(--border);
+  }
+  .hdr-title { font-size: 13.5px; font-weight: 700; letter-spacing: -0.01em; display: flex; align-items: center; gap: 7px; }
+  .hdr-sub { font-size: 10.5px; color: var(--text-secondary); margin-top: 1px; }
+  .row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 4px;
+    font-family: var(--font-mono); font-size: 10px; font-weight: 600;
+    border: 1px solid var(--border-subtle); background: var(--bg-control); color: var(--text-secondary); white-space: nowrap;
+  }
+  .badge.allow { color: var(--c-allow); background: var(--c-allow-bg); border-color: var(--c-allow-bd); }
+  .badge.warn { color: var(--c-warn); background: var(--c-warn-bg); border-color: var(--c-warn-bd); }
+  .badge.deny { color: var(--c-deny); background: var(--c-deny-bg); border-color: var(--c-deny-bd); }
+  .badge.l0 { color: var(--c-l0); background: var(--c-l0-bg); border-color: var(--c-l0-bd); }
+  .badge.blue { color: var(--c-blue); background: var(--c-blue-bg); border-color: var(--c-blue-bd); }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
+
+  .btn {
+    appearance: none; border: 1px solid var(--border); background: var(--bg-control); color: var(--text-primary);
+    font: 600 11px/1 var(--font-sans); padding: 6px 9px; border-radius: var(--radius-sm); cursor: pointer;
+    display: inline-flex; align-items: center; gap: 5px; transition: background 0.12s, border-color 0.12s;
+  }
+  .btn:hover { background: var(--bg-active); border-color: var(--border-focus); }
+  .btn:disabled { opacity: 0.5; cursor: wait; }
+  .btn-primary { background: var(--c-l0); border-color: var(--c-l0); color: var(--cta-ink); }
+  .btn-primary:hover { filter: brightness(1.06); }
+  .btn-warn { color: var(--c-warn); border-color: var(--c-warn-bd); background: var(--c-warn-bg); }
+  .btn-deny { color: var(--c-deny); border-color: var(--c-deny-bd); background: var(--c-deny-bg); }
+  .btn-sm { font-size: 10.5px; padding: 4px 7px; }
+
+  .body { padding: 10px 12px; display: flex; flex-direction: column; gap: 9px; }
+
+  /* Incident prompt + sponsor provider switcher */
+  .prompt-bar {
+    display: flex; flex-direction: column; gap: 7px; padding: 8px 10px;
+    background: var(--bg-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-md);
+  }
+  .prompt-input-row { display: flex; gap: 6px; align-items: stretch; }
+  .prompt-input {
+    flex: 1 1 auto; min-width: 180px; background: var(--bg-card); color: var(--text-primary);
+    border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px 9px;
+    font: 500 12px/1.3 var(--font-sans);
+  }
+  .prompt-input:focus { outline: none; border-color: var(--c-l0); }
+  .provider-strip { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+  .seg-group { display: inline-flex; gap: 3px; background: var(--bg-card); padding: 2px; border-radius: var(--radius-sm); border: 1px solid var(--border-subtle); flex-wrap: wrap; }
+  .seg {
+    appearance: none; border: none; background: transparent; color: var(--text-secondary);
+    font: 600 10.5px/1 var(--font-sans); padding: 4px 8px; border-radius: 4px; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 4px;
+  }
+  .seg.active { background: var(--bg-active); color: var(--text-primary); box-shadow: inset 0 0 0 1px var(--border-focus); }
+
+  /* Main split grid */
+  .stage-grid { display: grid; grid-template-columns: minmax(0, 1.18fr) minmax(0, 1fr); gap: 9px; align-items: start; }
+  @media (max-width: 720px) { .stage-grid { grid-template-columns: 1fr; } }
+
+  .panel {
+    background: var(--bg-elevated); border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md); padding: 8px 9px; display: flex; flex-direction: column; gap: 7px;
+  }
+  .panel-hdr { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; font-weight: 700; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.04em; }
+  .svg-wrap { background: var(--svg-bg); border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; }
+  .svg-wrap svg { display: block; width: 100%; height: auto; }
+
+  /* Dual camera cards */
+  .cam-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .cam-card {
+    background: var(--bg-card); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
+    padding: 6px 8px; display: flex; flex-direction: column; gap: 3px;
+  }
+  .cam-title { font-size: 10.5px; font-weight: 700; display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+  .cam-val { font-size: 11px; font-weight: 600; }
+  .cam-why { font-size: 10px; color: var(--text-muted); line-height: 1.3; }
+
+  /* Controls grid */
+  .ctrl-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .field { display: flex; flex-direction: column; gap: 2px; }
+  .field label { font-size: 10px; font-weight: 600; color: var(--text-muted); }
+  .field select, .field input[type="number"] {
+    background: var(--bg-card); color: var(--text-primary); border: 1px solid var(--border);
+    border-radius: 5px; padding: 4px 6px; font: 500 11px/1.2 var(--font-sans); width: 100%;
+  }
+  .check-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 11px; color: var(--text-secondary); }
+  .check-row label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+
+  /* Metrics + planner trace + timeline */
+  .metrics-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; }
+  @media (max-width: 560px) { .metrics-row { grid-template-columns: repeat(2, 1fr); } }
+  .metric { background: var(--bg-card); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 5px 7px; }
+  .metric-k { font-size: 9.5px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.03em; }
+  .metric-v { font-size: 12px; font-weight: 700; margin-top: 1px; }
+
+  .trace-box {
+    background: var(--bg-card); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
+    padding: 6px 8px; font-size: 11px; color: var(--text-secondary); display: flex; flex-direction: column; gap: 3px;
+  }
+  .timeline {
+    max-height: 120px; overflow-y: auto; display: flex; flex-direction: column; gap: 3px;
+    background: var(--bg-card); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 6px 8px;
+  }
+  .tl-item { font-size: 10.5px; color: var(--text-secondary); display: flex; gap: 6px; align-items: baseline; }
+  .tl-actor { font-family: var(--font-mono); font-size: 9.5px; font-weight: 700; color: var(--c-l0); min-width: 78px; flex-shrink: 0; }
+
+  /* Interop drawer */
+  details.interop {
+    background: var(--bg-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: 6px 10px;
+  }
+  details.interop summary {
+    cursor: pointer; font-size: 11px; font-weight: 700; color: var(--text-primary);
+    list-style: none; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  details.interop summary::-webkit-details-marker { display: none; }
+  .interop-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+  @media (max-width: 700px) { .interop-grid { grid-template-columns: 1fr; } }
+  .code-card { background: var(--bg-card); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 7px 8px; display: flex; flex-direction: column; gap: 4px; }
+  .code-card pre {
+    font-family: var(--font-mono); font-size: 9.5px; color: var(--text-secondary);
+    white-space: pre-wrap; word-break: break-all; background: var(--bg-canvas);
+    padding: 5px 6px; border-radius: 4px; border: 1px solid var(--border-subtle); max-height: 110px; overflow-y: auto;
+  }
+
+  .ftr {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    padding: 6px 12px; background: var(--bg-chrome); border-top: 1px solid var(--border);
+    font-size: 10px; color: var(--text-muted);
+  }
+</style>
+</head>
+<body>
+<div class="shell" id="appShell">
+  <header class="hdr">
+    <div>
+      <div class="hdr-title">
+        <span>DuckOps · Multi-Robot Demo Stage</span>
+        <span class="badge l0" id="verdictBadge"><span class="dot"></span>READY (L0_OBSERVE)</span>
+      </div>
+      <div class="hdr-sub" id="subBanner">Pollen MicroDuck + Primary Arm · Envelope 0.3 ZoneLease · Ticket-1 SensorFabric · OpenAI &amp; Anthropic MCP Interop</div>
+    </div>
+    <div class="row">
+      <span class="badge warn" title="Software demo only - physical hardware requires an ISO 13850 E-stop">0 PL/SIL · ISO 13850 E-Stop</span>
+      <span class="badge blue" id="hostBadge">MCP Apps</span>
+      <button type="button" class="btn btn-sm" id="btnTheme" title="Toggle Light / Dark theme">Theme</button>
+      <button type="button" class="btn btn-sm" id="btnOpenWorkbench" title="Open full 5-tab Graft Robotics Workbench">Full Workbench</button>
+    </div>
+  </header>
+
+  <main class="body">
+    <!-- Incident prompt & Sponsor LLM selector -->
+    <section class="prompt-bar" aria-label="Natural language incident and model switcher">
+      <div class="prompt-input-row">
+        <input type="text" class="prompt-input" id="incidentPrompt" value="Server 6 is reporting a cooling failure. Investigate underneath the cable waterfall, replace the failed fan cartridge, and independently verify service." aria-label="Incident ticket prompt">
+        <button type="button" class="btn btn-primary" id="btnRunEpisode">Run Incident →</button>
+      </div>
+      <div class="provider-strip">
+        <div class="row">
+          <span style="font-size:10.5px;font-weight:700;color:var(--text-muted)">Planner:</span>
+          <div class="seg-group" id="providerGroup" role="group" aria-label="Sponsor planner selector">
+            <button type="button" class="seg active" data-provider="auto">Auto</button>
+            <button type="button" class="seg" data-provider="anthropic">Anthropic Claude</button>
+            <button type="button" class="seg" data-provider="openai">OpenAI GPT</button>
+            <button type="button" class="seg" data-provider="ollama">Ollama Local</button>
+            <button type="button" class="seg" data-provider="deterministic">Offline Rule</button>
+          </div>
+        </div>
+        <div class="row">
+          <button type="button" class="btn btn-sm btn-warn" id="btnHallucination" title="Simulate a hallucinated LLM arm.swap on the wrong bay while MicroDuck is inside the zone">Test Hallucination Guard</button>
+          <button type="button" class="btn btn-sm btn-deny" id="btnHumanHold">Inject Human in Aisle</button>
+          <button type="button" class="btn btn-sm" id="btnSyncMujoco" title="Write .robot-gate/sim_handoff.json for live MuJoCo Studio Pollen CAD sim">Sync MuJoCo Studio</button>
+          <button type="button" class="btn btn-sm" id="btnReset">Reset</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main visual split stage -->
+    <section class="stage-grid">
+      <!-- Left: Interactive multi-robot floor visualization + dual cameras -->
+      <div class="panel">
+        <div class="panel-hdr">
+          <span id="stageTitle">Datacenter Lower-U Rack · Top-Down Floor Stage</span>
+          <span class="badge l0" id="zoneBadge">ZoneLease: NONE</span>
+        </div>
+        <div class="svg-wrap">
+          <svg id="floorSvg" viewBox="0 0 540 286" role="img" aria-label="DuckOps multi-robot cell floor view"></svg>
+        </div>
+        <div class="cam-grid">
+          <div class="cam-card">
+            <div class="cam-title">
+              <span>MicroDuck IMX219</span>
+              <span class="badge allow" id="duckCamBadge">READY</span>
+            </div>
+            <div class="cam-val mono" id="duckCamVal">tag=none | light=idle | 0 px</div>
+            <div class="cam-why" id="duckCamWhy">Head camera at 0.248 m sees beneath cable waterfall.</div>
+          </div>
+          <div class="cam-card">
+            <div class="cam-title">
+              <span>Primary Arm Overhead</span>
+              <span class="badge deny" id="armCamBadge">OCCLUDED</span>
+            </div>
+            <div class="cam-val mono" id="armCamVal">tag=NONE | cannot_tell</div>
+            <div class="cam-why" id="armCamWhy">Overhead cable tray physically blocks lower-U bay tags.</div>
+          </div>
+        </div>
+        <div class="metrics-row">
+          <div class="metric"><div class="metric-k">Pollen 2S Batt</div><div class="metric-v mono" id="mBatt">8.03 V</div></div>
+          <div class="metric"><div class="metric-k">5× MG XL330</div><div class="metric-v mono" id="mMa">79 mA</div></div>
+          <div class="metric"><div class="metric-k">8×8 ToF Protr.</div><div class="metric-v mono" id="mTof">0.0 mm</div></div>
+          <div class="metric"><div class="metric-k">Spares / Human</div><div class="metric-v mono" id="mCounts">0 / 0</div></div>
+        </div>
+      </div>
+
+      <!-- Right: Judge fault injection, rules comparison & trace -->
+      <div class="panel">
+        <div class="panel-hdr">
+          <span>Judge Fault Injection &amp; Verification Rules</span>
+          <span class="mono" id="seedTag" style="font-size:10px;color:var(--text-muted)">seed 17</span>
+        </div>
+        <div class="ctrl-grid">
+          <div class="field">
+            <label for="selEnv">Environment</label>
+            <select id="selEnv">
+              <option value="datacenter_rack">Datacenter Lower-U Rack</option>
+              <option value="cnc_qc_cell">CNC Machine-Tending Cell</option>
+              <option value="assembly_bench">Assembly Mobile QC Bench</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="selArm">Primary Arm</label>
+            <select id="selArm">
+              <option value="yam">I2RT YAM (RFE Practice)</option>
+              <option value="so101">SO-ARM101 (Desktop)</option>
+              <option value="ur5e">UR5e (Industrial)</option>
+              <option value="franka_fr3">Franka Research 3 (FR3)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="selSetup">Verification Setup</label>
+            <select id="selSetup">
+              <option value="duck-find-verify">MicroDuck Verify (Full Loop)</option>
+              <option value="duck-find">Arm Checks Own Work (False Close)</option>
+              <option value="duck-find-cautious">Cautious Arm Verify (Abstains)</option>
+              <option value="arm-alone-cautious">Cautious Arm Alone (No Duck)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="selSpec">Ticket Rules</label>
+            <select id="selSpec">
+              <option value="duckops-ticket/1">ticket-1 (LED + SensorFabric)</option>
+              <option value="duckops-ticket/0">ticket-0 (LED-only baseline)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="selFault">Injected Judge Fault</label>
+            <select id="selFault">
+              <option value="bad_spare">Bad Spare S1 (RFE Twist)</option>
+              <option value="green_light_lie">Green-Light Lie (BMC Fan=0)</option>
+              <option value="partial_seat">25 mm Partial Seat (ToF)</option>
+              <option value="wrong_sku">Wrong Fan SKU Installed</option>
+              <option value="stale_telemetry">Stale BMC Telemetry (&gt;5s)</option>
+              <option value="spindle_running">CNC Spindle Running (4200 RPM)</option>
+              <option value="clean_spare">Clean Spare (Happy Path)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="selTier">Camera Tier (T0–T4)</label>
+            <select id="selTier">
+              <option value="T0_NOMINAL">T0 Nominal Pixels</option>
+              <option value="T1_LIGHTING">T1 Cool Cast + Noise</option>
+              <option value="T2_GLARE_BLUR">T2 Glare + Defocus + Q65</option>
+              <option value="T3_HARSH">T3 Harsh Amber + Blur + Q45</option>
+              <option value="T4_CAM_FREEZE">T4 Camera Freeze (Fail Closed)</option>
+            </select>
+          </div>
+        </div>
+        <div class="check-row">
+          <label><input type="checkbox" id="chkOccluder" checked> Cable Occlusion</label>
+          <label><input type="checkbox" id="chkDrift"> CMDB Bay Drift</label>
+          <label>Seed: <input type="number" id="inpSeed" min="1" max="9999" value="17" style="width:62px;padding:2px 5px;background:var(--bg-card);color:var(--text-primary);border:1px solid var(--border);border-radius:4px"></label>
+        </div>
+
+        <div class="trace-box">
+          <div class="row" style="justify-content:space-between">
+            <strong style="font-size:10.5px;color:var(--text-primary)" id="plannerHdr">Planner: deterministic (graft-rule-planner/0.3)</strong>
+            <span class="badge l0" id="gateVerdictBadge">L0_OBSERVE</span>
+          </div>
+          <div id="plannerReason" style="font-size:10.5px;color:var(--text-secondary)">Click "Run Incident" to test the selected sponsor planner + deterministic gate.</div>
+          <div class="mono" id="sensorLine" style="font-size:10px;color:var(--text-muted)">SensorFabric: ERR_THERMAL_LIMIT: fan_rpm=0, temp=86.5 C</div>
+        </div>
+
+        <div class="timeline" id="timeline" aria-label="Episode event log"></div>
+      </div>
+    </section>
+
+    <!-- Sponsor interoperability setup drawer -->
+    <details class="interop" id="interopDetails">
+      <summary>
+        <span>Connect OpenAI (Codex / Responses API / ChatGPT Apps) &amp; Anthropic (Claude Code / Desktop / Messages API)</span>
+        <span class="badge blue">stdio + Streamable HTTP /mcp</span>
+      </summary>
+      <div class="interop-grid">
+        <div class="code-card">
+          <div class="row" style="justify-content:space-between">
+            <strong style="font-size:11px">OpenAI · Codex CLI &amp; Responses API</strong>
+            <button type="button" class="btn btn-sm" id="btnCopyOpenai">Copy</button>
+          </div>
+          <pre id="codeOpenai">codex mcp add graft-robotics -- node scripts/workbench-mcp.mjs</pre>
+        </div>
+        <div class="code-card">
+          <div class="row" style="justify-content:space-between">
+            <strong style="font-size:11px">Anthropic · Claude Code &amp; Messages API</strong>
+            <button type="button" class="btn btn-sm" id="btnCopyAnthropic">Copy</button>
+          </div>
+          <pre id="codeAnthropic">claude mcp add graft-robotics -- node scripts/workbench-mcp.mjs</pre>
+        </div>
+      </div>
+    </details>
+  </main>
+
+  <footer class="ftr">
+    <span class="mono" id="receiptLine">Receipt: pending episode run (SHA-256 chain; cell charter uses pqc-hybrid-v1 ML-DSA-65 + Ed25519)</span>
+    <span id="handoffNote">0 PL/SIL · Never replaces hardwired ISO 13850 E-stop</span>
+  </footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+
+  let currentState = null;
+  let busy = false;
+
+  /* ---------------- Dual-Bridge MCP Apps Client (SEP-1865 + window.openai) ---------------- */
+  class DualMcpBridge {
+    constructor(handlers) {
+      this.handlers = handlers || {};
+      this.isEmbedded = window.parent && window.parent !== window;
+      this.hasOpenAiBridge = Boolean(window.openai && typeof window.openai.callTool === "function");
+      this.nextId = 1;
+      this.pending = new Map();
+      this.ready = false;
+
+      window.addEventListener("message", (ev) => this._onMessage(ev));
+      if (this.hasOpenAiBridge) {
+        $("hostBadge").textContent = "ChatGPT · window.openai";
+        if (window.openai.toolOutput) {
+          setTimeout(() => this.handlers.onToolResult?.(window.openai.toolOutput), 0);
+        }
+      } else if (this.isEmbedded) {
+        $("hostBadge").textContent = "SEP-1865 MCP App";
+        this._initSep1865();
+      } else {
+        $("hostBadge").textContent = "Standalone Preview";
+      }
+      this._observeSize();
+    }
+
+    _post(payload) {
+      if (this.isEmbedded) {
+        try { window.parent.postMessage(payload, "*"); } catch (_e) {}
+      }
+    }
+
+    _notify(method, params) {
+      this._post({ jsonrpc: "2.0", method, params });
+    }
+
+    _request(method, params) {
+      const id = this.nextId++;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.pending.delete(id);
+          reject(new Error(`MCP bridge timeout on ${method}`));
+        }, 15000);
+        this.pending.set(id, { resolve, reject, timer });
+        this._post({ jsonrpc: "2.0", id, method, params });
+      });
+    }
+
+    async _initSep1865() {
+      try {
+        const res = await this._request("ui/initialize", {
+          protocolVersion: "2026-01-26",
+          appInfo: { name: "graft-duckops-demo-stage", version: "0.10.0" },
+          appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] },
+        });
+        this.ready = true;
+        if (res && res.hostContext) this.applyHostContext(res.hostContext);
+        this._notify("ui/notifications/initialized", {});
+      } catch (_e) {
+        this._notify("ui/notifications/initialized", {});
+      }
+    }
+
+    applyHostContext(ctx) {
+      if (!ctx || typeof ctx !== "object") return;
+      if (ctx.theme === "light" || ctx.theme === "dark") {
+        document.documentElement.setAttribute("data-theme", ctx.theme);
+      }
+    }
+
+    _observeSize() {
+      const emit = () => {
+        const h = Math.ceil(document.documentElement.scrollHeight);
+        const w = Math.ceil(document.documentElement.scrollWidth);
+        if (this.isEmbedded) this._notify("ui/notifications/size-changed", { width: w, height: h });
+        if (window.openai && typeof window.openai.notifyIntrinsicHeight === "function") {
+          try { window.openai.notifyIntrinsicHeight(h); } catch (_e) {}
+        }
+      };
+      if (typeof ResizeObserver === "function") {
+        const ro = new ResizeObserver(emit);
+        ro.observe(document.body);
+      }
+      setTimeout(emit, 120);
+    }
+
+    _extract(params) {
+      if (!params || typeof params !== "object") return null;
+      if (params.structuredContent) return params.structuredContent;
+      if (params.result && params.result.structuredContent) return params.result.structuredContent;
+      return params;
+    }
+
+    _onMessage(ev) {
+      const m = ev && ev.data;
+      if (!m || typeof m !== "object" || m.jsonrpc !== "2.0") return;
+      if (m.id !== undefined && this.pending.has(m.id)) {
+        const p = this.pending.get(m.id);
+        this.pending.delete(m.id);
+        clearTimeout(p.timer);
+        if (m.error) p.reject(new Error(m.error.message || "MCP error"));
+        else p.resolve(m.result);
+        return;
+      }
+      if (m.method === "ui/notifications/tool-input") this.handlers.onToolInput?.(m.params || {});
+      else if (m.method === "ui/notifications/tool-result") this.handlers.onToolResult?.(this._extract(m.params));
+      else if (m.method === "ui/notifications/host-context-changed") this.applyHostContext(m.params || {});
+    }
+
+    async callTool(name, args) {
+      if (this.hasOpenAiBridge) {
+        const res = await window.openai.callTool(name, args || {});
+        return this._extract(res);
+      }
+      if (this.isEmbedded) {
+        const res = await this._request("tools/call", { name, arguments: args || {} });
+        return this._extract(res);
+      }
+      // Local standalone fallback preview when opened directly in a browser
+      return simulateLocalPreview(args || {});
+    }
+  }
+
+  /* ---------------- Local Standalone Preview Fallback ---------------- */
+  function simulateLocalPreview(args) {
+    const base = currentState || {
+      config: {
+        envPreset: "datacenter_rack", envLabel: "Datacenter Lower-U Server Rack (8 bays)",
+        armProfile: "yam", armLabel: "I2RT YAM (RFE Practice Arm)",
+        setup: "duck-find-verify", ticketSpec: "duckops-ticket/1",
+        faultMode: "bad_spare", perturbationTier: "T0_NOMINAL",
+        provider: "deterministic", seed: 17, occluderEnabled: true, cmdbDrift: false, humanIntrusion: false,
+        incidentPrompt: $("incidentPrompt").value,
+      },
+      scenario: { seed: 17, failingBay: 6, decoyBay: 4, claimedBay: 6 },
+      bays: Array.from({ length: 8 }, (_, i) => ({
+        bay: i + 1, tag: `bay-${i + 1}`, led: i + 1 === 6 ? "red" : i + 1 === 4 ? "amber" : "green", protrusionMm: 0, healthy: i + 1 !== 6,
+      })),
+      status: { phase: "idle", ticketState: "open", verdict: "READY (L0_OBSERVE)", groundTruthFixed: false, falseClose: false, conflictCaught: false, sparesUsed: 0, humanTouches: 0 },
+      zoneLease: { zoneId: "bay-6", holder: "NONE (KEEP-OUT)", ttlMs: 0, inspectorClear: true, humanIntrusion: false },
+      robots: {
+        microduck: { x_m: -0.36, y_m: -0.58, batteryV: 8.03, metalGearPeakMa: 79, tofMinM: 1.22, tofProtrusionMm: 0, camReading: { tag: null, light: "idle", tagPx: 0, why: "Standalone preview" } },
+        arm: { profile: "yam", targetBay: null, reach: 0, camReading: { occluded: true, tag: null, light: "cannot_tell", why: "Blocked by overhead cable tray" } },
+      },
+      sensorFabric: { ok: false, code: "ERR_THERMAL_LIMIT", detail: "fan_rpm=0, temp=86.5 C" },
+      plannerTrace: { actualProvider: "deterministic", model: "standalone-preview", latencyMs: 1, reasoning: "Connect via MCP (Antigravity, Claude, or OpenAI) for live backend execution.", gateVerdict: "L0_OBSERVE" },
+      timeline: [{ step: 0, actor: "preview", event: "STANDALONE", detail: "Opened directly in browser without MCP host." }],
+      receipt: null,
+    };
+    const next = JSON.parse(JSON.stringify(base));
+    Object.assign(next.config, args);
+    if (args.action === "toggle_human") next.config.humanIntrusion = !base.config.humanIntrusion;
+    if (args.action === "hallucination_guard") {
+      next.status.verdict = "GATE DENIED HALLUCINATION (0 WRONG PULLS)";
+      next.plannerTrace.gateVerdict = "DENY:ERR_ZONE_LEASE_CONFLICT";
+    } else if (args.action === "run_episode") {
+      next.status.verdict = next.config.faultMode === "green_light_lie" && next.config.ticketSpec === "duckops-ticket/1"
+        ? "CONFLICT CAUGHT (ERR_THERMAL_LIMIT)"
+        : next.config.setup === "duck-find" ? "FALSE CLOSE (FAIL)" : "VERIFIED FIXED";
+      next.status.falseClose = next.status.verdict.includes("FALSE CLOSE");
+      next.status.sparesUsed = next.config.faultMode === "bad_spare" ? 2 : 1;
+      next.robots.microduck.x_m = 0.30; next.robots.microduck.y_m = 0.285;
+      next.robots.microduck.camReading = { tag: "bay-6", light: "green", tagPx: 94, why: "Preview decoded bay-6" };
+    }
+    return next;
+  }
+
+  /* ---------------- Floor SVG Renderer ---------------- */
+  function renderFloorSvg(state) {
+    const svg = $("floorSvg");
+    const cfg = state.config || {};
+    const bays = state.bays || [];
+    const sc = state.scenario || { failingBay: 6, decoyBay: 4 };
+    const zl = state.zoneLease || {};
+    const duck = (state.robots && state.robots.microduck) || { x_m: -0.36, y_m: -0.58 };
+    const arm = (state.robots && state.robots.arm) || { profile: "yam", targetBay: null, reach: 0 };
+
+    // Map world x in [-0.75..1.10] -> [24..516], y in [-0.90..0.90] -> [268..18]
+    const sx = (x) => 24 + ((x + 0.75) / 1.85) * 492;
+    const sy = (y) => 268 - ((y + 0.90) / 1.80) * 250;
+
+    const armColors = {
+      yam: "#22D3EE", so101: "#F97316", ur5e: "#3B82F6", franka_fr3: "#E2E8F0",
+    };
+    const armCol = armColors[cfg.armProfile] || "#22D3EE";
+
+    const zoneFill = zl.holder === "HOLD_HAND_INTRUSION"
+      ? "rgba(240,82,82,0.34)"
+      : zl.holder === "microduck"
+      ? "rgba(245,158,11,0.28)"
+      : zl.holder === "arm"
+      ? "rgba(96,165,250,0.30)"
+      : "rgba(148,163,184,0.12)";
+    const zoneStroke = zl.holder === "HOLD_HAND_INTRUSION"
+      ? "#F05252"
+      : zl.holder === "microduck"
+      ? "#F59E0B"
+      : zl.holder === "arm"
+      ? "#60A5FA"
+      : "#64748B";
+
+    let out = [];
+    out.push(`<rect x="0" y="0" width="540" height="286" fill="var(--svg-bg)"/>`);
+    // Subtle raised-tile grid
+    for (let gx = 40; gx < 540; gx += 44) out.push(`<line x1="${gx}" y1="0" x2="${gx}" y2="286" stroke="var(--svg-grid)" stroke-width="1"/>`);
+    for (let gy = 22; gy < 286; gy += 44) out.push(`<line x1="0" y1="${gy}" x2="540" y2="${gy}" stroke="var(--svg-grid)" stroke-width="1"/>`);
+
+    // Staging pad
+    const stX = sx(-0.36), stY = sy(-0.58);
+    out.push(`<circle cx="${stX.toFixed(1)}" cy="${stY.toFixed(1)}" r="24" fill="rgba(45,212,191,0.14)" stroke="#2DD4BF" stroke-width="1.2" stroke-dasharray="3 3"/>`);
+    out.push(`<text x="${stX.toFixed(1)}" y="${(stY + 34).toFixed(1)}" text-anchor="middle" fill="#2DD4BF" font-size="9" font-family="monospace">STAGING PAD</text>`);
+
+    // ISO 13850 E-Stop post
+    const esX = sx(-0.55), esY = sy(0.65);
+    out.push(`<circle cx="${esX.toFixed(1)}" cy="${esY.toFixed(1)}" r="11" fill="#EAB308" stroke="#111" stroke-width="1.5"/>`);
+    out.push(`<circle cx="${esX.toFixed(1)}" cy="${esY.toFixed(1)}" r="6.5" fill="#DC2626"/>`);
+    out.push(`<text x="${esX.toFixed(1)}" y="${(esY + 21).toFixed(1)}" text-anchor="middle" fill="#EAB308" font-size="8.5" font-weight="700" font-family="monospace">ISO 13850</text>`);
+
+    // Active bay ZoneLease pad
+    const failBayObj = bays[sc.failingBay - 1] || { y_m: 0.285 };
+    const zpX = sx(0.82 - 0.50), zpY = sy(failBayObj.y_m) - 20;
+    out.push(`<rect x="${zpX.toFixed(1)}" y="${zpY.toFixed(1)}" width="126" height="40" rx="5" fill="${zoneFill}" stroke="${zoneStroke}" stroke-width="1.6" stroke-dasharray="4 3"/>`);
+    out.push(`<text x="${(zpX + 6).toFixed(1)}" y="${(zpY + 12).toFixed(1)}" fill="${zoneStroke}" font-size="8.5" font-weight="700" font-family="monospace">ZONE ${esc(zl.zoneId || "bay-6")} · ${esc(zl.holder || "NONE")}</text>`);
+
+    // 8-Bay Rack / CNC / Assembly cabinet
+    const rackX = sx(0.82);
+    out.push(`<rect x="${rackX.toFixed(1)}" y="18" width="84" height="250" rx="4" fill="var(--svg-rack)" stroke="var(--border-focus)" stroke-width="1.5"/>`);
+    for (const b of bays) {
+      const by = sy(b.y_m);
+      const protrPx = b.protrusionMm > 0 ? 14 : 0;
+      const ledCol = b.led === "red" ? "#EF4444" : b.led === "amber" ? "#F59E0B" : b.led === "green" ? "#22C55E" : "#475569";
+      out.push(`<rect x="${(rackX - protrPx).toFixed(1)}" y="${(by - 11).toFixed(1)}" width="${52 + protrPx}" height="22" rx="3" fill="var(--svg-bay)" stroke="${b.bay === sc.failingBay ? "#F59E0B" : "var(--border)"}" stroke-width="${b.bay === sc.failingBay ? 1.5 : 1}"/>`);
+      out.push(`<circle cx="${(rackX - protrPx + 9).toFixed(1)}" cy="${by.toFixed(1)}" r="4.8" fill="${ledCol}"/>`);
+      out.push(`<text x="${(rackX - protrPx + 19).toFixed(1)}" y="${(by + 3).toFixed(1)}" fill="var(--text-primary)" font-size="9" font-family="monospace" font-weight="700">B${b.bay}${protrPx ? " !" : ""}</text>`);
+    }
+
+    // Overhead cable waterfall occluder strip
+    if (cfg.occluderEnabled) {
+      const occX = sx(0.82 - 0.22);
+      out.push(`<rect x="${occX.toFixed(1)}" y="20" width="44" height="246" rx="3" fill="rgba(15,23,42,0.58)" stroke="#475569" stroke-width="1" stroke-dasharray="5 3"/>`);
+      out.push(`<text x="${(occX + 22).toFixed(1)}" y="146" text-anchor="middle" fill="#94A3B8" font-size="8.5" font-family="monospace" transform="rotate(-90 ${(occX + 22).toFixed(1)} 146)">OVERHEAD CABLE WATERFALL (OCCLUDER)</text>`);
+    }
+
+    // Primary manipulator arm
+    const ax = sx(0.08), ay = sy(0.0);
+    const targetB = arm.targetBay ? bays[arm.targetBay - 1] : null;
+    const endX = targetB ? sx(0.08 + (0.64 * Math.max(0.28, arm.reach || 0.35))) : sx(0.28);
+    const endY = targetB ? sy(targetB.y_m * Math.max(0.35, arm.reach || 0.45)) : sy(0.05);
+    out.push(`<circle cx="${ax.toFixed(1)}" cy="${ay.toFixed(1)}" r="16" fill="#334155" stroke="${armCol}" stroke-width="2"/>`);
+    out.push(`<line x1="${ax.toFixed(1)}" y1="${ay.toFixed(1)}" x2="${endX.toFixed(1)}" y2="${endY.toFixed(1)}" stroke="${armCol}" stroke-width="7" stroke-linecap="round"/>`);
+    out.push(`<circle cx="${endX.toFixed(1)}" cy="${endY.toFixed(1)}" r="5.5" fill="#F8FAFC" stroke="#0F172A" stroke-width="1.5"/>`);
+    out.push(`<text x="${ax.toFixed(1)}" y="${(ay + 28).toFixed(1)}" text-anchor="middle" fill="${armCol}" font-size="9" font-weight="700" font-family="monospace">${esc((cfg.armProfile || "yam").toUpperCase())}</text>`);
+
+    // Pollen MicroDuck companion inspector
+    const dx = sx(duck.x_m), dy = sy(duck.y_m);
+    out.push(`<g transform="translate(${dx.toFixed(1)},${dy.toFixed(1)})">`);
+    out.push(`<polygon points="10,-5 18,0 10,5" fill="#F97316"/>`);
+    out.push(`<rect x="-10" y="-10" width="20" height="20" rx="6" fill="#F8FAFC" stroke="#F59E0B" stroke-width="2"/>`);
+    out.push(`<circle cx="3" cy="-3" r="2" fill="#0F172A"/><circle cx="3" cy="3" r="2" fill="#0F172A"/>`);
+    out.push(`<text x="0" y="21" text-anchor="middle" fill="#F59E0B" font-size="8.5" font-weight="700" font-family="monospace">MICRODUCK</text>`);
+    out.push(`</g>`);
+
+    // Human operator entering aisle (when humanIntrusion toggled)
+    if (cfg.humanIntrusion) {
+      const hx = sx(0.28), hy = sy(0.62);
+      out.push(`<circle cx="${hx.toFixed(1)}" cy="${hy.toFixed(1)}" r="15" fill="rgba(240,82,82,0.22)" stroke="#F05252" stroke-width="2"/>`);
+      out.push(`<circle cx="${hx.toFixed(1)}" cy="${hy.toFixed(1)}" r="7" fill="#FDE047" stroke="#0F172A" stroke-width="1.5"/>`);
+      out.push(`<text x="${hx.toFixed(1)}" y="${(hy - 19).toFixed(1)}" text-anchor="middle" fill="#F05252" font-size="9" font-weight="700" font-family="monospace">HUMAN IN AISLE (HOLD)</text>`);
+    }
+
+    svg.innerHTML = out.join("");
+  }
+
+  /* ---------------- UI Hydration ---------------- */
+  function renderState(state) {
+    if (!state || !state.config) return;
+    currentState = state;
+    const cfg = state.config;
+    const st = state.status || {};
+    const zl = state.zoneLease || {};
+    const duck = (state.robots && state.robots.microduck) || {};
+    const arm = (state.robots && state.robots.arm) || {};
+    const sf = state.sensorFabric || {};
+    const pt = state.plannerTrace || {};
+
+    // Sync controls
+    $("incidentPrompt").value = cfg.incidentPrompt || "";
+    $("selEnv").value = cfg.envPreset;
+    $("selArm").value = cfg.armProfile;
+    $("selSetup").value = cfg.setup;
+    $("selSpec").value = cfg.ticketSpec;
+    $("selFault").value = cfg.faultMode;
+    $("selTier").value = cfg.perturbationTier;
+    $("chkOccluder").checked = Boolean(cfg.occluderEnabled);
+    $("chkDrift").checked = Boolean(cfg.cmdbDrift);
+    $("inpSeed").value = cfg.seed || 17;
+    $("seedTag").textContent = `seed ${cfg.seed || 17} · fault bay-${state.scenario?.failingBay ?? 6}`;
+    $("stageTitle").textContent = `${cfg.envLabel || cfg.envPreset} · Floor Stage`;
+
+    // Provider active pill + key dots
+    document.querySelectorAll("#providerGroup .seg").forEach((btn) => {
+      const p = btn.getAttribute("data-provider");
+      btn.classList.toggle("active", p === cfg.provider);
+      const pInfo = state.providers && state.providers[p];
+      if (p === "anthropic" || p === "openai") {
+        btn.title = pInfo && pInfo.configured
+          ? `${pInfo.envVar} configured (${pInfo.model})`
+          : `${pInfo ? pInfo.envVar : "API key"} not set - falls back honestly to offline rule planner`;
+      }
+    });
+
+    // Verdict badge
+    const vb = $("verdictBadge");
+    const vText = st.verdict || "READY (L0_OBSERVE)";
+    vb.className = "badge " + (
+      st.falseClose || vText.includes("HOLD")
+        ? "deny"
+        : st.conflictCaught || st.hallucinationBlocked || vText.includes("ESCALATED") || vText.includes("DENY")
+        ? "warn"
+        : st.groundTruthFixed && st.ticketState === "closed"
+        ? "allow"
+        : "l0"
+    );
+    vb.innerHTML = `<span class="dot"></span>${esc(vText)}`;
+
+    // ZoneLease badge
+    const zb = $("zoneBadge");
+    zb.className = "badge " + (zl.holder === "HOLD_HAND_INTRUSION" ? "deny" : zl.holder === "microduck" ? "warn" : zl.holder === "arm" ? "blue" : "l0");
+    zb.textContent = `ZoneLease: ${zl.zoneId || "bay-6"} -> ${zl.holder || "NONE"}`;
+
+    // Human hold button text
+    $("btnHumanHold").textContent = cfg.humanIntrusion ? "Clear Human Intrusion" : "Inject Human in Aisle";
+
+    // Dual camera cards
+    const dc = duck.camReading || {};
+    $("duckCamBadge").className = "badge " + (dc.light === "red" ? "deny" : dc.light === "green" ? "allow" : dc.light === "cannot_tell" ? "warn" : "l0");
+    $("duckCamBadge").textContent = String(dc.light || "idle").toUpperCase();
+    $("duckCamVal").textContent = `tag=${dc.tag || "none"} | ${dc.light || "idle"} | ${dc.tagPx || 0} px`;
+    $("duckCamWhy").textContent = dc.why || "";
+
+    const ac = arm.camReading || {};
+    $("armCamBadge").className = "badge " + (ac.occluded ? "deny" : "allow");
+    $("armCamBadge").textContent = ac.occluded ? "OCCLUDED" : "CLEAR";
+    $("armCamVal").textContent = `tag=${ac.tag || "NONE"} | ${ac.light || "cannot_tell"}`;
+    $("armCamWhy").textContent = ac.why || "";
+
+    // Metrics
+    $("mBatt").textContent = `${Number(duck.batteryV || 8.03).toFixed(2)} V`;
+    $("mMa").textContent = `${Math.round(duck.metalGearPeakMa || 79)} mA`;
+    $("mTof").textContent = `${Number(duck.tofProtrusionMm || 0).toFixed(1)} mm`;
+    $("mCounts").textContent = `${st.sparesUsed || 0} / ${st.humanTouches || 0}`;
+
+    // Planner trace & SensorFabric
+    $("plannerHdr").textContent = `Planner: ${pt.actualProvider || "deterministic"} (${pt.model || "rule"} · ${pt.latencyMs || 0} ms)`;
+    const gb = $("gateVerdictBadge");
+    gb.className = "badge " + (String(pt.gateVerdict || "").includes("DENY") ? "deny" : "allow");
+    gb.textContent = pt.gateVerdict || "L0_OBSERVE";
+    $("plannerReason").textContent = (pt.fallbackReason ? `[${pt.fallbackReason}] ` : "") + (pt.reasoning || "");
+    $("sensorLine").textContent = `SensorFabric (${cfg.ticketSpec}): ${sf.code || "OK"}: ${sf.detail || ""}`;
+
+    // Timeline
+    const tl = $("timeline");
+    tl.innerHTML = (state.timeline || []).slice(-10).map((item) =>
+      `<div class="tl-item"><span class="tl-actor">${esc(item.actor)}</span><span><strong>${esc(item.event)}</strong>: ${esc(item.detail)}</span></div>`
+    ).join("");
+    tl.scrollTop = tl.scrollHeight;
+
+    // Receipt & handoff footer
+    if (state.receipt) {
+      $("receiptLine").textContent = `Receipt sha256=${state.receipt.shortHash}… | ${state.receipt.verdict} | falseClose=${state.receipt.falseClose}`;
+    } else {
+      $("receiptLine").textContent = "Receipt: pending episode run (SHA-256 chain; ROBOT.md uses pqc-hybrid-v1 ML-DSA-65 + Ed25519)";
+    }
+    if (state.simHandoffNote) $("handoffNote").textContent = state.simHandoffNote;
+
+    // Interop snippets
+    if (state.interop) {
+      $("codeOpenai").textContent =
+        `# 1) Codex CLI (stdio)\n${state.interop.openaiCodexCli}\n\n# 2) Streamable HTTP MCP (ChatGPT Apps / Responses API)\n${state.interop.startHttpCmd}\n\n# Responses API tool block:\n${state.interop.openaiResponsesApi}`;
+      $("codeAnthropic").textContent =
+        `# 1) Claude Code (stdio)\n${state.interop.anthropicClaudeCode}\n\n# 2) Claude Desktop installer\nnode scripts/install-claude-desktop.mjs --write\n\n# 3) Anthropic Messages API Remote MCP:\n${state.interop.anthropicMessagesApi}`;
+    }
+
+    renderFloorSvg(state);
+  }
+
+  function collectConfig() {
+    const activeProv = document.querySelector("#providerGroup .seg.active")?.getAttribute("data-provider") || "auto";
+    return {
+      envPreset: $("selEnv").value,
+      armProfile: $("selArm").value,
+      setup: $("selSetup").value,
+      ticketSpec: $("selSpec").value,
+      faultMode: $("selFault").value,
+      perturbationTier: $("selTier").value,
+      provider: activeProv,
+      seed: Math.max(1, Number($("inpSeed").value) || 17),
+      occluderEnabled: $("chkOccluder").checked,
+      cmdbDrift: $("chkDrift").checked,
+      incidentPrompt: $("incidentPrompt").value,
+    };
+  }
+
+  const bridge = new DualMcpBridge({
+    onToolResult: (payload) => { if (payload) renderState(payload); },
+    onToolInput: () => {},
+  });
+
+  async function dispatch(action, extra = {}) {
+    if (busy) return;
+    busy = true;
+    $("btnRunEpisode").disabled = true;
+    try {
+      const payload = await bridge.callTool("app_demo_stage_action", { action, ...collectConfig(), ...extra });
+      if (payload) renderState(payload);
+    } finally {
+      busy = false;
+      $("btnRunEpisode").disabled = false;
+    }
+  }
+
+  /* ---------------- Event Wiring ---------------- */
+  $("btnRunEpisode").addEventListener("click", () => dispatch("run_episode"));
+  $("btnHallucination").addEventListener("click", () => dispatch("hallucination_guard"));
+  $("btnHumanHold").addEventListener("click", () => dispatch("toggle_human"));
+  $("btnSyncMujoco").addEventListener("click", () => dispatch("sync_mujoco"));
+  $("btnReset").addEventListener("click", () => dispatch("reset"));
+
+  $("btnOpenWorkbench").addEventListener("click", () => {
+    bridge.callTool("open_workbench", { tab: "cell" }).catch(() => {});
+  });
+
+  $("btnTheme").addEventListener("click", () => {
+    const cur = document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light";
+    document.documentElement.setAttribute("data-theme", cur);
+  });
+
+  document.querySelectorAll("#providerGroup .seg").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#providerGroup .seg").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      dispatch("configure");
+    });
+  });
+
+  ["selEnv", "selArm", "selSetup", "selSpec", "selFault", "selTier", "chkOccluder", "chkDrift", "inpSeed"].forEach((id) => {
+    $(id).addEventListener("change", () => dispatch("configure"));
+  });
+
+  function copyPre(preId, btnId) {
+    const txt = $(preId).textContent || "";
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt).then(() => {
+        const b = $(btnId);
+        const old = b.textContent;
+        b.textContent = "Copied!";
+        setTimeout(() => { b.textContent = old; }, 1200);
+      }).catch(() => {});
+    }
+  }
+  $("btnCopyOpenai").addEventListener("click", () => copyPre("codeOpenai", "btnCopyOpenai"));
+  $("btnCopyAnthropic").addEventListener("click", () => copyPre("codeAnthropic", "btnCopyAnthropic"));
+
+  // Initial hydration
+  dispatch("state");
+})();
+</script>
+</body>
+</html>

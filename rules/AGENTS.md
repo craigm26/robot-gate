@@ -1,6 +1,6 @@
 # Graft Robotics - Deterministic Robot-Control Rules
 
-Follow these mandatory invariants on every robotics task (`scripts/workbench-mcp.mjs`, **15 model + 21 app-only = 36 MCP tools**):
+Follow these mandatory invariants on every robotics task (`scripts/workbench-mcp.mjs`, **16 model + 22 app-only = 38 MCP tools**, stdio + opt-in `--http` Streamable HTTP):
 
 1. **Zero Safety-Integrity Credit (`0 PL/SIL`), Monotonic Invariant & Hardwired `ISO 13850` E-Stop:**
    - Software pre-flight checks, swept-path/whole-arm collision checks, `safety-gate.mjs`, `robot-gate`, Cell Swap Memory (`.graftmem.json`), T1 Micro-Heads, T2 Local VLMs/LoRA adapters, SmolVLA skills, scene marks, OAK-D/iPhone LiDAR depth, STS3215 servo load / contact-resistance sensing, simulation rollouts, and `software_hold` provide **0 PL/SIL** credit.

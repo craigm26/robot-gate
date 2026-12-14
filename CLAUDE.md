@@ -31,9 +31,9 @@ Beginners never write IK or raw joint/XYZ coordinates. Follow this loop for ever
 - Cell Swap Memory packs (`graft.cell_memory/0.1` at `.robot-gate/memory/cell_memory.graftmem.json` and `.robot-gate/memory/packs/<pack_id>.graftmem.json`) and adjustable weight adapters (`.robot-gate/memory/adapters/`) require `pqc-hybrid-v1` + RFC 8785 JCS + `pack_sha256` + SHA-256 adapter digest pinning, verifiable offline across Python (`robot-gate memory verify --require-pq`), Node.js (`scripts/cell-memory.mjs`), and Rust (`graft-verify memory <pack> --pubkey <pub> --require-pq`).
 - Missing or invalid signatures hard-block actuation. Signed receipts live at `.robot-gate/gate_receipt.json` and the SHA-256 hash-chained ledger at `.robot-gate/audit_log.jsonl`.
 
-## 5. MCP Surface Map (36 Tools, 3 Modes, 4-Tier Cascade & Active Sensors)
+## 5. MCP Surface Map (38 Tools, 4 MCP Apps, 3 Modes, 4-Tier Cascade & Active Sensors)
 
-`scripts/workbench-mcp.mjs` (`io.modelcontextprotocol/ui`) exposes **15 model + 21 app-only = 36 MCP tools** across 3 Workbench modes (**Guided** / **Operator** / **Engineer**) and **2D Ortho** & **3D World Mesh**:
+`scripts/workbench-mcp.mjs` (`io.modelcontextprotocol/ui` + `openai/outputTemplate`, stdio + opt-in `--http`) exposes **16 model + 22 app-only = 38 MCP tools** across 3 Workbench modes (**Guided** / **Operator** / **Engineer**), the focused **DuckOps Demo Stage** (`open_demo_stage` / `ui://graft-robotics/demo-stage.html`), and **2D Ortho** & **3D World Mesh**:
 
 - **Cell & Charter:** `open_workbench`, `get_cell_status` (includes compact `cellMemory` summary), `scaffold_robot_cell` (28 presets, strictly opt-in `optIn: { cellMemory, localVlm, microHead }` default OFF), `open_charter_viewer`
 - **Verified Motion & Hold:** `propose_motion` (attaches optional `cascadeProvenance` rendered on `ui/motion-approval.html`), `execute_verified_motion`, `software_hold`

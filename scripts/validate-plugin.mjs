@@ -87,6 +87,7 @@ const UI_FILES = [
   "ui/workbench.html",
   "ui/motion-approval.html",
   "ui/cell-scaffolder.html",
+  "ui/demo-stage.html",
 ];
 
 /* -------------------------------------------------------------------------- */
@@ -751,7 +752,7 @@ async function main() {
       return `server=${init.serverInfo.name}@${init.serverInfo.version}, entrypoints=[${agUi.entrypoints.join(", ")}]`;
     });
 
-    await check("mcp", "tools/list: 15 model + 21 app-only tools, exact entrypoints & eager tool parity", async () => {
+    await check("mcp", "tools/list: 16 model + 22 app-only tools, exact entrypoints & eager tool parity", async () => {
       const listed = await mcp.request("tools/list", {});
       assert(Array.isArray(listed.tools), "tools/list must return tools array");
 
@@ -767,13 +768,13 @@ async function main() {
         }
       }
 
-      assert.equal(modelTools.length, 15, `Expected 15 model tools, got ${modelTools.length}: ${modelTools.join(", ")}`);
-      assert.equal(appOnlyTools.length, 21, `Expected 21 app-only tools, got ${appOnlyTools.length}: ${appOnlyTools.join(", ")}`);
-      for (const reqModel of ["run_compliance_check", "check_annex_m_contact", "export_compliance_bundle", "workbench_say", "get_scene_marks", "annotate_scene", "watch_space", "cell_memory"]) {
-        assert(modelTools.includes(reqModel), `Missing expected compliance/scene/watch/memory model tool: ${reqModel}`);
+      assert.equal(modelTools.length, 16, `Expected 16 model tools, got ${modelTools.length}: ${modelTools.join(", ")}`);
+      assert.equal(appOnlyTools.length, 22, `Expected 22 app-only tools, got ${appOnlyTools.length}: ${appOnlyTools.join(", ")}`);
+      for (const reqModel of ["open_demo_stage", "run_compliance_check", "check_annex_m_contact", "export_compliance_bundle", "workbench_say", "get_scene_marks", "annotate_scene", "watch_space", "cell_memory"]) {
+        assert(modelTools.includes(reqModel), `Missing expected model tool: ${reqModel}`);
       }
-      for (const reqApp of ["app_get_camera_frame", "app_preview_joints", "app_export_sim_handoff", "app_bob_move_pose", "app_command_gripper", "app_arm_hardware", "app_run_compliance", "app_chat", "app_scene_marks", "workbench_memory_state", "workbench_memory_action"]) {
-        assert(appOnlyTools.includes(reqApp), `Missing expected live-bridge/compliance/kinematics/memory app-only tool: ${reqApp}`);
+      for (const reqApp of ["app_demo_stage_action", "app_get_camera_frame", "app_preview_joints", "app_export_sim_handoff", "app_bob_move_pose", "app_command_gripper", "app_arm_hardware", "app_run_compliance", "app_chat", "app_scene_marks", "workbench_memory_state", "workbench_memory_action"]) {
+        assert(appOnlyTools.includes(reqApp), `Missing expected app-only tool: ${reqApp}`);
       }
 
       // Verify exact entrypoints
@@ -781,6 +782,11 @@ async function main() {
       const wbEps = wb?._meta?.["com.google.antigravity/ui"]?.entrypoints?.map((e) => e.type) || [];
       assert(wbEps.includes("global") && wbEps.includes("aux_pane"), `open_workbench must declare global+aux_pane, got [${wbEps.join(", ")}]`);
       assert.equal(wb?._meta?.ui?.resourceUri, "ui://graft-robotics/workbench.html");
+      assert.equal(wb?._meta?.["openai/outputTemplate"], "ui://graft-robotics/workbench.html");
+
+      const ds = liveToolsByName.get("open_demo_stage");
+      assert.equal(ds?._meta?.ui?.resourceUri, "ui://graft-robotics/demo-stage.html");
+      assert.equal(ds?._meta?.["openai/outputTemplate"], "ui://graft-robotics/demo-stage.html");
 
       const pm = liveToolsByName.get("propose_motion");
       assert.equal(pm?._meta?.ui?.resourceUri, "ui://graft-robotics/motion-approval.html");
@@ -820,17 +826,20 @@ async function main() {
       assert.equal(liveToolsByName.get("workbench_memory_state")?.annotations?.readOnlyHint, true, "workbench_memory_state must be readOnlyHint: true");
       assert.equal(liveToolsByName.get("workbench_memory_state")?.annotations?.destructiveHint, false, "workbench_memory_state must be destructiveHint: false");
       assert.equal(liveToolsByName.get("workbench_memory_action")?.annotations?.destructiveHint, false, "workbench_memory_action must be destructiveHint: false");
+      assert.equal(liveToolsByName.get("open_demo_stage")?.annotations?.destructiveHint, false, "open_demo_stage must be destructiveHint: false");
+      assert.equal(liveToolsByName.get("app_demo_stage_action")?.annotations?.destructiveHint, false, "app_demo_stage_action must be destructiveHint: false");
 
-      return `15 model + 21 app-only = ${listed.tools.length} tools, all annotated; all ${eagerToolNames.length} eager tools verified`;
+      return `16 model + 22 app-only = ${listed.tools.length} tools, all annotated; all ${eagerToolNames.length} eager tools verified`;
     });
 
-    await check("mcp", "resources/list & resources/read serve all 3 ui:// HTML apps with strict CSP", async () => {
+    await check("mcp", "resources/list & resources/read serve all 4 ui:// HTML apps with strict CSP", async () => {
       const resList = await mcp.request("resources/list", {});
       const uris = (resList.resources || []).map((r) => r.uri);
       const expectedUris = [
         "ui://graft-robotics/workbench.html",
         "ui://graft-robotics/motion-approval.html",
         "ui://graft-robotics/cell-scaffolder.html",
+        "ui://graft-robotics/demo-stage.html",
       ];
       for (const uri of expectedUris) {
         assert(uris.includes(uri), `resources/list missing ${uri}`);
@@ -844,7 +853,7 @@ async function main() {
         assert(!item.text.includes("was not present on disk"), `${uri} served fallback HTML instead of real UI asset`);
         assert(item.text.length > 5000, `${uri} HTML unexpectedly short (${item.text.length} bytes)`);
       }
-      return `3 ui:// resources verified (mimeType=text/html;profile=mcp-app, strict CSP)`;
+      return `4 ui:// resources verified (mimeType=text/html;profile=mcp-app, strict CSP)`;
     });
 
     await check("ui", "Cross-worker UI callTool() names & argument keys match workbench-mcp.mjs inputSchema.properties", () => {

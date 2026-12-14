@@ -501,7 +501,7 @@ test("exportWorldModelSimArtifacts writes scene.xml + report and links sim_hando
   }
 });
 
-test("workbench-mcp preserves exact 15 model + 21 app-only = 36 MCP tools and links simRehearsal via app_export_sim_handoff", async () => {
+test("workbench-mcp preserves exact 16 model + 22 app-only = 38 MCP tools and links simRehearsal via app_export_sim_handoff", async () => {
   const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), "graft-wmsim-mcp-"));
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "graft-wmsim-state-"));
   scaffoldCell({ workspaceDir: wsDir, cellName: "mcp-sim-cell", preset: "so-arm101" });
@@ -542,8 +542,8 @@ test("workbench-mcp preserves exact 15 model + 21 app-only = 36 MCP tools and li
     const listed = await rpc("tools/list", {});
     const modelTools = listed.tools.filter((t) => !(Array.isArray(t._meta?.ui?.visibility) && t._meta.ui.visibility.length === 1 && t._meta.ui.visibility[0] === "app"));
     const appTools = listed.tools.filter((t) => Array.isArray(t._meta?.ui?.visibility) && t._meta.ui.visibility.length === 1 && t._meta.ui.visibility[0] === "app");
-    assert.equal(modelTools.length, 15, `Expected 15 model tools, got ${modelTools.length}`);
-    assert.equal(appTools.length, 21, `Expected 21 app-only tools, got ${appTools.length}`);
+    assert.equal(modelTools.length, 16, `Expected 16 model tools, got ${modelTools.length}`);
+    assert.equal(appTools.length, 22, `Expected 22 app-only tools, got ${appTools.length}`);
 
     const handoffRes = await rpc("tools/call", {
       name: "app_export_sim_handoff",

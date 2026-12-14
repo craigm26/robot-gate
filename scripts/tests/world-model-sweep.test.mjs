@@ -491,8 +491,8 @@ test("workbench-mcp exposes worldModelSweep metadata and exports sweeps via exis
     const listed = await rpc("tools/list", {});
     const modelTools = listed.tools.filter((t) => !(Array.isArray(t._meta?.ui?.visibility) && t._meta.ui.visibility.length === 1 && t._meta.ui.visibility[0] === "app"));
     const appTools = listed.tools.filter((t) => Array.isArray(t._meta?.ui?.visibility) && t._meta.ui.visibility.length === 1 && t._meta.ui.visibility[0] === "app");
-    assert.equal(modelTools.length, 15, `Expected 15 model tools, got ${modelTools.length}`);
-    assert.equal(appTools.length, 21, `Expected 21 app-only tools, got ${appTools.length}`);
+    assert.equal(modelTools.length, 16, `Expected 16 model tools, got ${modelTools.length}`);
+    assert.equal(appTools.length, 22, `Expected 22 app-only tools, got ${appTools.length}`);
 
     // Read-only CellState starts with worldModelSweep.present === false
     const st0 = await rpc("tools/call", { name: "get_cell_status", arguments: { workspaceDir: wsDir } });

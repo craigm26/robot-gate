@@ -47,6 +47,7 @@ const UI_RESOURCES = [
   "ui://graft-robotics/workbench.html",
   "ui://graft-robotics/motion-approval.html",
   "ui://graft-robotics/cell-scaffolder.html",
+  "ui://graft-robotics/demo-stage.html",
 ];
 
 /* -------------------------------------------------------------------------- */
@@ -640,7 +641,7 @@ async function main() {
         assert(html.includes("ui/notifications/size-changed"), `${uri} missing SEP-1865 ui/notifications/size-changed emitter`);
       }
 
-      return `3 ui:// MCP Apps verified (mimeType=text/html;profile=mcp-app, strict CSP, ui/notifications/initialized + size-changed)`;
+      return `4 ui:// MCP Apps verified (mimeType=text/html;profile=mcp-app, strict CSP, ui/notifications/initialized + size-changed)`;
     });
   } finally {
     if (mcp) await mcp.close();

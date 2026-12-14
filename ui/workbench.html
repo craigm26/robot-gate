@@ -1771,6 +1771,7 @@
       <button type="button" class="nav-tab" role="tab" data-tab="charter" aria-selected="false">Charter</button>
       <button type="button" class="nav-tab" role="tab" data-tab="receipts" aria-selected="false">Receipts</button>
       <button type="button" class="nav-tab" role="tab" data-tab="bench" aria-selected="false">Bench</button>
+      <button type="button" class="nav-tab" role="tab" data-tab="demo" aria-selected="false">Demo</button>
     </nav>
   </header>
   <!-- Crimson Full-Width SW HOLD Latched Safety Banner -->
@@ -2960,6 +2961,67 @@
               </thead>
               <tbody id="manifestBody"></tbody>
             </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="tab-pane" id="tab-demo" role="tabpanel">
+      <div style="display:flex;flex-direction:column;gap:10px;padding:12px;max-width:960px;margin:0 auto">
+        <div class="card" style="padding:12px;display:flex;flex-direction:column;gap:8px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <div>
+              <div style="font-size:14px;font-weight:700">DuckOps · Multi-Robot Demo Stage (Pollen MicroDuck + Primary Arm)</div>
+              <div style="font-size:11px;color:var(--text-secondary)">Focused hackathon stage: Envelope 0.3 ZoneLease + Ticket-1 SensorFabric + vendor-neutral OpenAI &amp; Anthropic MCP interoperability (0 PL/SIL; ISO 13850 E-stop required).</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <span class="badge l0" id="wbDemoVerdictBadge">READY (L0_OBSERVE)</span>
+              <button type="button" class="btn btn-sm btn-accent" id="btnWbOpenDemoCard">Open Focused Demo Card</button>
+            </div>
+          </div>
+
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+            <label style="font-size:11px;color:var(--text-secondary)">Sponsor Planner:
+              <select id="wbDemoProvider" style="margin-left:4px;background:var(--bg-control);color:var(--text-primary);border:1px solid var(--border);border-radius:5px;padding:3px 6px;font-size:11px">
+                <option value="auto">Auto (Anthropic -> OpenAI -> Rule)</option>
+                <option value="anthropic">Anthropic Claude (ANTHROPIC_API_KEY)</option>
+                <option value="openai">OpenAI GPT (OPENAI_API_KEY)</option>
+                <option value="ollama">Local Ollama (:11434)</option>
+                <option value="deterministic">Offline Deterministic Rule</option>
+              </select>
+            </label>
+            <button type="button" class="btn btn-sm btn-primary" id="btnWbDemoBadSpare">Run Bad Spare S1 (RFE Twist)</button>
+            <button type="button" class="btn btn-sm" id="btnWbDemoGreenLie">Run Green-Light Lie (Ticket-1)</button>
+            <button type="button" class="btn btn-sm" id="btnWbDemoArmBlind">Compare Arm Self-Check (False Close)</button>
+            <button type="button" class="btn btn-sm" id="btnWbDemoHallucination">Test Hallucination Guard</button>
+            <button type="button" class="btn btn-sm" id="btnWbDemoSyncSim">Sync MuJoCo Studio</button>
+          </div>
+
+          <div id="wbDemoSummary" class="mono" style="font-size:11px;padding:8px 10px;border-radius:6px;background:var(--bg-elevated);border:1px solid var(--border-subtle);color:var(--text-secondary);white-space:pre-wrap">Click any scenario above to run DuckOps through the active sponsor planner and deterministic Envelope 0.3 gate.</div>
+        </div>
+
+        <div class="card" style="padding:12px;display:flex;flex-direction:column;gap:8px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <div style="font-size:13px;font-weight:700">OpenAI &amp; Anthropic MCP Interoperability (stdio + Streamable HTTP /mcp)</div>
+            <span class="badge l0">SEP-1865 + window.openai</span>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px">
+            <div style="background:var(--bg-elevated);border:1px solid var(--border-subtle);border-radius:6px;padding:8px">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+                <strong style="font-size:11.5px">OpenAI Codex CLI / ChatGPT Apps</strong>
+                <button type="button" class="btn btn-sm" data-copy="wbInteropOpenai">Copy</button>
+              </div>
+              <pre id="wbInteropOpenai" class="mono" style="font-size:10px;white-space:pre-wrap;color:var(--text-secondary);margin:0">node scripts/install-openai-codex.mjs --write
+node scripts/workbench-mcp.mjs --http --port 8790</pre>
+            </div>
+            <div style="background:var(--bg-elevated);border:1px solid var(--border-subtle);border-radius:6px;padding:8px">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+                <strong style="font-size:11.5px">Anthropic Claude Code / Desktop / API</strong>
+                <button type="button" class="btn btn-sm" data-copy="wbInteropAnthropic">Copy</button>
+              </div>
+              <pre id="wbInteropAnthropic" class="mono" style="font-size:10px;white-space:pre-wrap;color:var(--text-secondary);margin:0">node scripts/install-claude-desktop.mjs --write
+claude mcp add graft-robotics -- node scripts/workbench-mcp.mjs</pre>
+            </div>
           </div>
         </div>
       </div>
@@ -7759,7 +7821,7 @@
     const wasHydrated = hydratedOnce; hydratedOnce = true;
     if (typeof data.workspaceDir === "string" && data.workspaceDir.trim()) { state.workspaceDir = data.workspaceDir.trim(); }
     const tab = data.tab || data.activeTab;
-    if (tab && ["cell", "bounds", "charter", "receipts", "bench"].includes(tab)) { switchTab(tab); }
+    if (tab && ["cell", "bounds", "charter", "receipts", "bench", "demo"].includes(tab)) { switchTab(tab); }
     if (data.cellName || data.cell_name) state.cellName = data.cellName || data.cell_name;
     if (data.preset || data.presetId) state.presetId = data.preset || data.presetId;
     if (data.mode === "live_bridge" || data.mode === "sim") { state.mode = data.mode; state.simMode = state.mode !== "live_bridge"; }
@@ -8393,6 +8455,7 @@
     if (tab === "charter") renderCharter();
     if (tab === "receipts") renderReceipts();
     if (tab === "bench") { renderBench(); if (!state.networkScanned) scanNetworkHosts(true); }
+    if (tab === "demo") { refreshWbDemoTab(); }
     requestAnimationFrame(renderCanvases);
   }
 
@@ -12663,6 +12726,48 @@
     }, 1000); window.addEventListener("resize", () => requestAnimationFrame(renderCanvases));
   }
 
+  /* ==================== DUCKOPS DEMO TAB WIRING ==================== */
+  function renderWbDemoResult(res) {
+    if (!res || !res.status) return;
+    const badge = $("wbDemoVerdictBadge");
+    if (badge) {
+      badge.textContent = res.status.verdict || "READY";
+      badge.className = "badge " + (res.status.falseClose ? "deny" : res.status.conflictCaught || res.status.hallucinationBlocked ? "l1" : res.status.groundTruthFixed ? "allow" : "l0");
+    }
+    const sum = $("wbDemoSummary");
+    if (sum) {
+      const pt = res.plannerTrace || {};
+      const lines = [
+        "Verdict: " + (res.status.verdict || "READY") + " | Setup: " + (res.config?.setup || "") + " | Spec: " + (res.config?.ticketSpec || ""),
+        "Planner: " + (pt.actualProvider || "deterministic") + " (" + (pt.model || "rule") + ", " + (pt.latencyMs || 0) + " ms) | Gate: " + (pt.gateVerdict || "L0_OBSERVE"),
+        "ZoneLease: " + (res.zoneLease?.zoneId || "bay-6") + " -> " + (res.zoneLease?.holder || "NONE") + " | SensorFabric: " + (res.sensorFabric?.code || "OK") + ": " + (res.sensorFabric?.detail || ""),
+        res.receipt ? ("Receipt sha256=" + res.receipt.shortHash + "… | falseClose=" + res.receipt.falseClose) : "",
+        res.simHandoffNote ? ("MuJoCo Sync: " + res.simHandoffNote) : "",
+      ].filter(Boolean);
+      sum.textContent = lines.join("\n");
+    }
+  }
+  async function refreshWbDemoTab(action, extra) {
+    try {
+      const prov = $("wbDemoProvider") ? $("wbDemoProvider").value : "auto";
+      const payload = Object.assign({ action: action || "state", provider: prov }, extra || {});
+      const res = await bridge.callTool("app_demo_stage_action", payload);
+      renderWbDemoResult(res);
+    } catch (_e) {}
+  }
+  function wireDemoTabEvents() {
+    const bind = (id, fn) => { const el = $(id); if (el) el.addEventListener("click", fn); };
+    bind("btnWbDemoBadSpare", () => refreshWbDemoTab("run_episode", { faultMode: "bad_spare", setup: "duck-find-verify", ticketSpec: "duckops-ticket/1" }));
+    bind("btnWbDemoGreenLie", () => refreshWbDemoTab("run_episode", { faultMode: "green_light_lie", setup: "duck-find-verify", ticketSpec: "duckops-ticket/1" }));
+    bind("btnWbDemoArmBlind", () => refreshWbDemoTab("run_episode", { faultMode: "bad_spare", setup: "duck-find", ticketSpec: "duckops-ticket/1" }));
+    bind("btnWbDemoHallucination", () => refreshWbDemoTab("hallucination_guard", {}));
+    bind("btnWbDemoSyncSim", () => refreshWbDemoTab("sync_mujoco", {}));
+    bind("btnWbOpenDemoCard", () => {
+      const prov = $("wbDemoProvider") ? $("wbDemoProvider").value : "auto";
+      bridge.callTool("open_demo_stage", { faultMode: "bad_spare", setup: "duck-find-verify", ticketSpec: "duckops-ticket/1", provider: prov, autoRun: true }).catch(() => {});
+    });
+  }
+
   /* ==================== BOOT ==================== */
   const annexSel = $("annexMRegion");
   if (annexSel && !annexSel.options.length) {
@@ -12672,7 +12777,7 @@
   state.jointDrawerOpen = state.expMode !== "guided"; state.teachDrawerOpen = state.expMode === "engineer";
   state.memoryDrawerOpen = state.expMode !== "guided";
   syncJointDrawerVisibility(); syncTeachDrawerVisibility(); syncWatchSpaceVisibility(); syncMemoryDrawerVisibility(); wireEvents();
-  wireSceneAndChat(); renderAll(); bridge.start();
+  wireDemoTabEvents(); wireSceneAndChat(); renderAll(); bridge.start();
 })();</script>
 </body>
 </html>

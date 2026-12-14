@@ -2,9 +2,10 @@
 /**
  * Graft Robotics Workbench MCP Server - Zero-Dependency Node.js ESM (>=20)
  *
- * Newline-delimited JSON-RPC 2.0 stdio MCP server exposing:
- * - 15 model-callable tools + 21 app-only tools (_meta.ui.visibility: ["app"]) = 36 total
- * - 3 ui:// MCP App HTML resources (strict CSP, text/html;profile=mcp-app) + graft://cell/state
+ * Newline-delimited JSON-RPC 2.0 stdio (or opt-in `--http` Streamable HTTP) MCP server exposing:
+ * - 16 model-callable tools + 22 app-only tools (_meta.ui.visibility: ["app"]) = 38 total
+ * - 4 ui:// MCP App HTML resources (strict CSP, text/html;profile=mcp-app) + graft://cell/state
+ *   interoperable with Antigravity, Anthropic (Claude Desktop/Code/Messages API), and OpenAI (Codex/ChatGPT Apps/Responses API)
  * - Live HTTP bridging to robot-gate (:8785), opt-in robot-md-gateway (:8080),
  *   OAK-D Lite depth (:8787), and iPhone LiDAR Side Cam (:8788/:8789, graft.lidar_sensor/0.1)
  * - Deterministic 5-stage Kay-Kajiya swept-path gate, pqc-hybrid-v1 (ML-DSA-65 + Ed25519) signing,
@@ -16,13 +17,30 @@
  */
 
 import { execFile, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+
+import {
+  DEMO_ARM_PROFILES,
+  DEMO_ENV_PRESETS,
+  DEMO_FAULT_MODES,
+  DEMO_PROVIDERS,
+  DEMO_SETUPS,
+  DEMO_TICKET_SPECS,
+  DEMO_TIERS,
+  buildInteropSnippets,
+  exportDemoSimHandoff,
+  getDemoStageState,
+  runDemoEpisode,
+  runHallucinationGuardDemo,
+} from "./duckops-demo-engine.mjs";
 
 import {
   getAllRobotStageVisuals,
@@ -2956,6 +2974,12 @@ const UI_RESOURCES = Object.freeze({
     description: "Inline card for choosing a robot preset and scaffolding an L0_OBSERVE cell signed with ML-DSA-65 and Ed25519.",
     mimeType: MCP_APP_MIME,
   },
+  "ui://graft-robotics/demo-stage.html": {
+    filename: "demo-stage.html",
+    name: "DuckOps Multi-Robot Demo Stage",
+    description: "Focused multi-robot datacenter/factory demo card (Pollen MicroDuck + primary arm + Envelope 0.3 ZoneLease + Ticket-1 SensorFabric) interoperable with OpenAI, Anthropic, and Antigravity.",
+    mimeType: MCP_APP_MIME,
+  },
 });
 
 function buildFallbackHtml(title, uri, filename) {
@@ -2973,7 +2997,7 @@ function readUiHtml(uri) {
 }
 
 /* -------------------------------------------------------------------------- */
-/*  MCP Tool Definitions (EXACTLY 15 Model-Callable + 21 App-Only = 36 Tools) */
+/*  MCP Tool Definitions (EXACTLY 16 Model-Callable + 22 App-Only = 38 Tools) */
 /* -------------------------------------------------------------------------- */
 
 const APP_ONLY_META = Object.freeze({ ui: { visibility: ["app"] } });
@@ -2981,10 +3005,16 @@ const WORKBENCH_APP_ONLY_META = Object.freeze({
   ui: { resourceUri: "ui://graft-robotics/workbench.html", visibility: ["app"] },
   "ui/resourceUri": "ui://graft-robotics/workbench.html",
 });
+const DEMO_STAGE_APP_ONLY_META = Object.freeze({
+  ui: { resourceUri: "ui://graft-robotics/demo-stage.html", visibility: ["app"] },
+  "ui/resourceUri": "ui://graft-robotics/demo-stage.html",
+});
 const MODEL_AND_APP_META = Object.freeze({ ui: { visibility: ["model", "app"] } });
 const uiMeta = (uri, extra = {}) => ({
   ui: { resourceUri: uri, visibility: ["model", "app"] },
   "ui/resourceUri": uri,
+  "openai/outputTemplate": uri,
+  "openai/widgetAccessible": true,
   ...extra,
 });
 const WS_PROP = { type: "string", description: "Optional robot cell workspace directory." };
@@ -2998,14 +3028,14 @@ const PRESET_ENUM = [
 ];
 
 const TOOL_DEFINITIONS = [
-  /* --- 15 Model-Callable Tools --- */
+  /* --- 16 Model-Callable Tools --- */
   {
     name: "open_workbench",
-    description: "Open the Graft Robotics Workbench UI (swept-path cockpit, bounds, signed charter, receipts, bench tools). Works in sim or live mode.",
+    description: "Open the Graft Robotics Workbench UI (swept-path cockpit, bounds, signed charter, receipts, bench tools, and DuckOps demo tab). Works in sim or live mode.",
     inputSchema: {
       type: "object",
       properties: {
-        tab: { type: "string", enum: ["cell", "bounds", "charter", "receipts", "bench"], description: "Initial tab to focus." },
+        tab: { type: "string", enum: ["cell", "bounds", "charter", "receipts", "bench", "demo"], description: "Initial tab to focus." },
         openTrust: { type: "string", description: "Optional Trust Ladder target hint (e.g. 'L1_ATOMIC')." },
         workspaceDir: WS_PROP,
       },
@@ -3016,6 +3046,34 @@ const TOOL_DEFINITIONS = [
         entrypoints: [
           { type: "global", title: "Graft Robotics Workbench" },
           { type: "aux_pane", title: "Graft Robotics Workbench" },
+        ],
+      },
+    }),
+  },
+  {
+    name: "open_demo_stage",
+    description: "Open the lightweight focused DuckOps Multi-Robot Demo Stage card (Pollen MicroDuck + primary arm + Envelope 0.3 ZoneLease + Ticket-1 SensorFabric + live OpenAI/Anthropic planner switcher). Works inline in ChatGPT Apps, Claude Desktop/Code, and Antigravity (0 PL/SIL).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        envPreset: { type: "string", enum: [...DEMO_ENV_PRESETS], description: "Floor environment preset." },
+        armProfile: { type: "string", enum: [...DEMO_ARM_PROFILES], description: "Primary manipulator preset." },
+        setup: { type: "string", enum: [...DEMO_SETUPS], description: "Verification setup to compare." },
+        ticketSpec: { type: "string", enum: [...DEMO_TICKET_SPECS], description: "Ticket verification rule set." },
+        faultMode: { type: "string", enum: [...DEMO_FAULT_MODES], description: "Injected judge fault mode." },
+        perturbationTier: { type: "string", enum: [...DEMO_TIERS], description: "Camera perturbation tier (T0-T4)." },
+        provider: { type: "string", enum: [...DEMO_PROVIDERS], description: "Sponsor planner backend (auto, anthropic, openai, ollama, deterministic)." },
+        seed: { type: "number", description: "Scenario seed (default 17)." },
+        incidentPrompt: { type: "string", description: "Plain-English incident ticket prompt." },
+        autoRun: { type: "boolean", description: "Run the episode immediately when opening the card." },
+        workspaceDir: WS_PROP,
+      },
+      additionalProperties: true,
+    },
+    _meta: uiMeta("ui://graft-robotics/demo-stage.html", {
+      "com.google.antigravity/ui": {
+        entrypoints: [
+          { type: "aux_pane", title: "DuckOps Demo Stage" },
         ],
       },
     }),
@@ -3897,6 +3955,31 @@ const TOOL_DEFINITIONS = [
     },
     _meta: WORKBENCH_APP_ONLY_META,
   },
+  {
+    name: "app_demo_stage_action",
+    description: "App-only: drive the focused DuckOps Multi-Robot Demo Stage (configure, run_episode, hallucination_guard, toggle_human, sync_mujoco, reset). 0 PL/SIL.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceDir: WS_PROP,
+        action: { type: "string", enum: ["state", "configure", "run_episode", "toggle_human", "hallucination_guard", "sync_mujoco", "reset"] },
+        envPreset: { type: "string", enum: [...DEMO_ENV_PRESETS] },
+        armProfile: { type: "string", enum: [...DEMO_ARM_PROFILES] },
+        setup: { type: "string", enum: [...DEMO_SETUPS] },
+        ticketSpec: { type: "string", enum: [...DEMO_TICKET_SPECS] },
+        faultMode: { type: "string", enum: [...DEMO_FAULT_MODES] },
+        perturbationTier: { type: "string", enum: [...DEMO_TIERS] },
+        provider: { type: "string", enum: [...DEMO_PROVIDERS] },
+        seed: { type: "number" },
+        occluderEnabled: { type: "boolean" },
+        cmdbDrift: { type: "boolean" },
+        humanIntrusion: { type: "boolean" },
+        incidentPrompt: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+    _meta: DEMO_STAGE_APP_ONLY_META,
+  },
 ];
 
 const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze(["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]);
@@ -3912,6 +3995,7 @@ const MOTION = { readOnlyHint: false, destructiveHint: true, idempotentHint: fal
 
 const TOOL_ANNOTATIONS = Object.freeze({
   open_workbench: { title: "Open the Workbench", ...RO_BRIDGE },
+  open_demo_stage: { title: "Open the DuckOps Multi-Robot Demo Stage", ...RO_BRIDGE },
   propose_motion: { title: "Check a proposed move", ...WRITE },
   execute_verified_motion: { title: "Run a checked move on the robot", ...MOTION },
   scaffold_robot_cell: { title: "Set up a robot cell", ...OVERWRITE },
@@ -3947,6 +4031,7 @@ const TOOL_ANNOTATIONS = Object.freeze({
   app_export_sim_handoff: { title: "Export Real-to-Sim handoff JSON", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   workbench_memory_state: { title: "Read Cell Swap Memory, adapters, and cascade telemetry", ...RO },
   workbench_memory_action: { title: "Manage Cell Swap Memory, packs, and adapters", ...WRITE },
+  app_demo_stage_action: { title: "Drive the DuckOps Multi-Robot Demo Stage", ...WRITE },
 });
 
 for (const tool of TOOL_DEFINITIONS) {
@@ -3969,6 +4054,7 @@ const TAB_ALIASES = Object.freeze({
   charter: "charter",
   receipts: "receipts", audit: "receipts", logs: "receipts", history: "receipts",
   bench: "bench", hardware: "bench", camera: "bench", servos: "bench", probe: "bench",
+  demo: "demo", duckops: "demo", stage: "demo", hackathon: "demo", interop: "demo",
 });
 const normalizeTabName = (tab) => (typeof tab === "string" ? TAB_ALIASES[tab.trim().toLowerCase()] || "cell" : "cell");
 
@@ -5129,6 +5215,69 @@ async function handleToolCall(name, rawArgs) {
           helperSensorPair: buildHelperSensorPairing(state.workspaceDir || workspaceDir),
           presets: PRESET_LIST,
           demoMoves: DEMO_MOVES,
+        },
+      };
+    }
+
+    case "open_demo_stage": {
+      const overrides = {};
+      for (const k of ["envPreset", "armProfile", "setup", "ticketSpec", "faultMode", "perturbationTier", "provider", "seed", "incidentPrompt", "occluderEnabled", "cmdbDrift", "humanIntrusion"]) {
+        if (args[k] !== undefined) overrides[k] = args[k];
+      }
+      const demo = args.autoRun
+        ? await runDemoEpisode(workspaceDir, overrides)
+        : getDemoStageState(workspaceDir, overrides);
+      const interop = buildInteropSnippets({ mcpScriptPath: path.join(SCRIPT_DIR, "workbench-mcp.mjs") });
+      return {
+        content: [
+          {
+            type: "text",
+            text:
+              `Opened DuckOps Multi-Robot Demo Stage (${demo.config.envPreset} / ${demo.config.armProfile} / ${demo.config.faultMode} / ${demo.config.ticketSpec}).\n` +
+              `Verdict: ${demo.status.verdict} | Planner: ${demo.plannerTrace.actualProvider} (${demo.plannerTrace.model}) | ZoneLease: ${demo.zoneLease.holder}.\n` +
+              "Safety: 0 PL/SIL software simulation only; never replaces a hardwired ISO 13850 E-stop.",
+          },
+        ],
+        structuredContent: {
+          ...demo,
+          interop,
+        },
+      };
+    }
+
+    case "app_demo_stage_action": {
+      const action = String(args.action || "state").trim().toLowerCase();
+      const overrides = {};
+      for (const k of ["envPreset", "armProfile", "setup", "ticketSpec", "faultMode", "perturbationTier", "provider", "seed", "incidentPrompt", "occluderEnabled", "cmdbDrift", "humanIntrusion"]) {
+        if (args[k] !== undefined) overrides[k] = args[k];
+      }
+      let demo;
+      if (action === "run_episode") {
+        demo = await runDemoEpisode(workspaceDir, overrides);
+      } else if (action === "hallucination_guard") {
+        demo = runHallucinationGuardDemo(workspaceDir, overrides);
+      } else if (action === "toggle_human") {
+        const cur = getDemoStageState(workspaceDir);
+        demo = await runDemoEpisode(workspaceDir, { ...cur.config, ...overrides, humanIntrusion: !cur.config.humanIntrusion });
+      } else if (action === "sync_mujoco") {
+        demo = exportDemoSimHandoff(workspaceDir).session;
+      } else if (action === "reset") {
+        const cur = getDemoStageState(workspaceDir);
+        demo = getDemoStageState(workspaceDir, { ...cur.config, ...overrides, humanIntrusion: false });
+      } else {
+        demo = getDemoStageState(workspaceDir, overrides);
+      }
+      const interop = buildInteropSnippets({ mcpScriptPath: path.join(SCRIPT_DIR, "workbench-mcp.mjs") });
+      return {
+        content: [
+          {
+            type: "text",
+            text: `DuckOps Demo (${action}): ${demo.status.verdict} | Planner: ${demo.plannerTrace.actualProvider} | ZoneLease: ${demo.zoneLease.holder}. (0 PL/SIL)`,
+          },
+        ],
+        structuredContent: {
+          ...demo,
+          interop,
         },
       };
     }
@@ -8217,33 +8366,33 @@ function buildPromptMessages(name, args = {}) {
   }
 }
 
-async function handleRequest(req) {
+async function dispatchJsonRpc(req) {
   const { id, method, params } = req;
   const isNotification = id === undefined || id === null;
+  const ok = (result) => (isNotification ? null : { jsonrpc: "2.0", id, result });
+  const fail = (code, message, data = undefined) =>
+    isNotification ? null : { jsonrpc: "2.0", id, error: data !== undefined ? { code, message, data } : { code, message } };
 
   try {
     switch (method) {
       case "initialize": {
         const requestedVersion = typeof params?.protocolVersion === "string" ? params.protocolVersion.trim() : "";
         const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion) ? requestedVersion : SUPPORTED_PROTOCOL_VERSIONS[0];
-        if (!isNotification) {
-          writeResult(id, {
-            protocolVersion,
-            capabilities: {
-              tools: {},
-              resources: {},
-              prompts: {},
-              extensions: {
-                "io.modelcontextprotocol/ui": { mimeTypes: [MCP_APP_MIME] },
-                "com.google.antigravity/ui": { entrypoints: ["aux_pane", "global", "file"] },
-              },
+        return ok({
+          protocolVersion,
+          capabilities: {
+            tools: {},
+            resources: {},
+            prompts: {},
+            extensions: {
+              "io.modelcontextprotocol/ui": { mimeTypes: [MCP_APP_MIME] },
+              "com.google.antigravity/ui": { entrypoints: ["aux_pane", "global", "file"] },
             },
-            serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
-            instructions:
-              "Graft Robotics Workbench MCP server (0 PL/SIL software boundary; never replaces a physical ISO 13850 E-stop). Prefer inline visual cards (open_workbench, scaffold_robot_cell preview, propose_motion) over raw JSON dumps and reply in 2-4 concise plain-English lines. Explain L0_OBSERVE as read-only Observe mode (motors locked until promoted to L1_ATOMIC). Always call propose_motion before execute_verified_motion.",
-          });
-        }
-        return;
+          },
+          serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
+          instructions:
+            "Graft Robotics Workbench MCP server (0 PL/SIL software boundary; never replaces a physical ISO 13850 E-stop). Prefer inline visual cards (open_workbench, open_demo_stage, scaffold_robot_cell preview, propose_motion) over raw JSON dumps and reply in 2-4 concise plain-English lines. Explain L0_OBSERVE as read-only Observe mode (motors locked until promoted to L1_ATOMIC). Always call propose_motion before execute_verified_motion.",
+        });
       }
 
       case "notifications/initialized":
@@ -8251,108 +8400,283 @@ async function handleRequest(req) {
       case "notifications/cancelled":
       case "notifications/roots/list_changed":
       case "$/cancelRequest":
-        return;
+        return null;
 
       case "ping":
-        if (!isNotification) writeResult(id, {});
-        return;
+        return ok({});
 
       case "tools/list":
-        if (!isNotification) writeResult(id, { tools: TOOL_DEFINITIONS });
-        return;
+        return ok({ tools: TOOL_DEFINITIONS });
 
       case "tools/call": {
         const toolName = params?.name;
         if (!toolName || typeof toolName !== "string") {
-          if (!isNotification) writeError(id, -32602, "Invalid params: missing tool name");
-          return;
+          return fail(-32602, "Invalid params: missing tool name");
         }
         const result = await handleToolCall(toolName, params?.arguments || {});
-        if (!isNotification) writeResult(id, result);
-        return;
+        return ok(result);
       }
 
       case "resources/list":
-        if (!isNotification) {
-          writeResult(id, {
-            resources: [
-              ...Object.entries(UI_RESOURCES).map(([uri, meta]) => ({ uri, name: meta.name, description: meta.description, mimeType: meta.mimeType, _meta: UI_CSP_META })),
-              { uri: "graft://cell/state", name: "Graft Cell State", description: "Current cell envelope, trust tier, charter verification and signature profile, servo telemetry, iPhone LiDAR participant, and receipts (JSON).", mimeType: "application/json" },
-            ],
-          });
-        }
-        return;
+        return ok({
+          resources: [
+            ...Object.entries(UI_RESOURCES).map(([uri, meta]) => ({ uri, name: meta.name, description: meta.description, mimeType: meta.mimeType, _meta: UI_CSP_META })),
+            { uri: "graft://cell/state", name: "Graft Cell State", description: "Current cell envelope, trust tier, charter verification and signature profile, servo telemetry, iPhone LiDAR participant, and receipts (JSON).", mimeType: "application/json" },
+          ],
+        });
 
       case "resources/read": {
         const uri = params?.uri;
         if (!uri || typeof uri !== "string") {
-          if (!isNotification) writeError(id, -32602, "Invalid params: missing resource uri");
-          return;
+          return fail(-32602, "Invalid params: missing resource uri");
         }
         if (uri in UI_RESOURCES) {
-          if (!isNotification) writeResult(id, { contents: [{ uri, mimeType: MCP_APP_MIME, text: readUiHtml(uri), _meta: UI_CSP_META }] });
-          return;
+          return ok({ contents: [{ uri, mimeType: MCP_APP_MIME, text: readUiHtml(uri), _meta: UI_CSP_META }] });
         }
         if (uri === "graft://cell/state") {
           const state = await loadEnrichedCellState(getActiveWorkspaceDir(), { probeLive: true, readServos: true, allowAutoBind: true });
-          if (!isNotification) writeResult(id, { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(state, null, 2) }] });
-          return;
+          return ok({ contents: [{ uri, mimeType: "application/json", text: JSON.stringify(state, null, 2) }] });
         }
-        if (!isNotification) writeError(id, -32002, `Resource not found: ${uri}`);
-        return;
+        return fail(-32002, `Resource not found: ${uri}`);
       }
 
       case "resources/templates/list":
-        if (!isNotification) writeResult(id, { resourceTemplates: [] });
-        return;
+        return ok({ resourceTemplates: [] });
 
       case "prompts/list":
-        if (!isNotification) writeResult(id, { prompts: MCP_PROMPTS });
-        return;
+        return ok({ prompts: MCP_PROMPTS });
 
       case "prompts/get": {
         const promptResult = typeof params?.name === "string" ? buildPromptMessages(params.name, params?.arguments) : null;
         if (!promptResult) {
-          if (!isNotification) writeError(id, -32602, `Unknown prompt: ${String(params?.name || "")}`);
-          return;
+          return fail(-32602, `Unknown prompt: ${String(params?.name || "")}`);
         }
-        if (!isNotification) writeResult(id, promptResult);
-        return;
+        return ok(promptResult);
       }
 
       default:
-        if (!isNotification) writeError(id, -32601, `Method not found: ${method}`);
+        return fail(-32601, `Method not found: ${method}`);
     }
   } catch (err) {
-    if (!isNotification) writeError(id, typeof err?.jsonRpcCode === "number" ? err.jsonRpcCode : -32603, err?.message || "Internal server error");
+    return fail(typeof err?.jsonRpcCode === "number" ? err.jsonRpcCode : -32603, err?.message || "Internal server error");
   }
 }
 
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-let queue = Promise.resolve();
+async function handleRequest(req) {
+  const response = await dispatchJsonRpc(req);
+  if (response) writeMessage(response);
+}
 
-rl.on("line", (line) => {
-  const trimmed = line.trim();
-  if (!trimmed) return;
-  let msg;
-  try {
-    msg = JSON.parse(trimmed);
-  } catch (err) {
-    writeError(null, -32700, `Parse error: ${err.message}`);
-    return;
+function parseTransportCli(argv) {
+  const opts = { http: false, host: "127.0.0.1", port: 8790, bearerTokenEnv: null };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--http") opts.http = true;
+    else if (a === "--host" && argv[i + 1]) opts.host = argv[++i];
+    else if (a === "--port" && argv[i + 1] !== undefined) {
+      const p = Number(argv[++i]);
+      opts.port = Number.isFinite(p) && p >= 0 ? Math.floor(p) : 8790;
+    }
+    else if (a === "--bearer-token-env" && argv[i + 1]) opts.bearerTokenEnv = argv[++i];
   }
-  if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
-    if (msg && msg.id !== undefined) writeError(msg.id, -32600, "Invalid JSON-RPC 2.0 request");
-    return;
-  }
-  queue = queue.then(() => handleRequest(msg)).catch((err) => {
-    process.stderr.write(`[graft-mcp] unhandled error: ${err?.stack || err}\n`);
-  });
-});
+  return opts;
+}
 
-rl.on("close", () => {
-  queue.finally(() => {
-    // Drain buffered stdout writes (>64 KB JSON-RPC responses) before exiting.
-    process.stdout.write("", () => process.exit(0));
+function startStreamableHttpServer(opts) {
+  const isLoopback = ["127.0.0.1", "localhost", "::1"].includes(opts.host);
+  const expectedToken = opts.bearerTokenEnv ? String(process.env[opts.bearerTokenEnv] || "").trim() : "";
+  if (!isLoopback && !expectedToken) {
+    process.stderr.write(`[graft-mcp] Refusing non-loopback HTTP bind (${opts.host}) without --bearer-token-env set.\n`);
+    process.exit(2);
+  }
+  const sessions = new Set();
+
+  const sendJson = (res, status, obj, extraHeaders = {}) => {
+    const body = JSON.stringify(obj);
+    res.writeHead(status, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version",
+      "Access-Control-Expose-Headers": "Mcp-Session-Id",
+      ...extraHeaders,
+    });
+    res.end(body);
+  };
+
+  const authOk = (req) => {
+    if (!expectedToken) return true;
+    const hdr = String(req.headers.authorization || "");
+    const got = hdr.startsWith("Bearer ") ? hdr.slice(7).trim() : "";
+    if (got.length !== expectedToken.length) return false;
+    return crypto.timingSafeEqual(Buffer.from(got), Buffer.from(expectedToken));
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+    const pathname = reqUrl.pathname.replace(/\/+$/, "") || "/";
+
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version",
+      });
+      res.end();
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/health") {
+      sendJson(res, 200, {
+        ok: true,
+        transport: "streamable-http",
+        server: SERVER_NAME,
+        version: SERVER_VERSION,
+        tools: TOOL_DEFINITIONS.length,
+        uiResources: Object.keys(UI_RESOURCES),
+        safetyCredit: "0 PL/SIL",
+        hardwareEstopRequired: true,
+      });
+      return;
+    }
+
+    if (pathname !== "/mcp") {
+      sendJson(res, 404, { error: "Not found. Use POST /mcp for MCP Streamable HTTP or GET /health." });
+      return;
+    }
+
+    if (!authOk(req)) {
+      sendJson(res, 401, { jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized: valid Bearer token required" } });
+      return;
+    }
+
+    if (req.method === "DELETE") {
+      const sid = String(req.headers["mcp-session-id"] || "");
+      if (sid) sessions.delete(sid);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    if (req.method === "GET") {
+      // Streamable HTTP SSE stream for optional server-to-client keepalive/notifications
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+        "Access-Control-Allow-Origin": "*",
+      });
+      res.write(": graft-robotics-workbench streamable-http ready\n\n");
+      const ping = setInterval(() => {
+        if (!res.writableEnded) res.write(": keepalive\n\n");
+      }, 25000);
+      req.on("close", () => clearInterval(ping));
+      return;
+    }
+
+    if (req.method !== "POST") {
+      sendJson(res, 405, { error: "Method not allowed" });
+      return;
+    }
+
+    const chunks = [];
+    let totalBytes = 0;
+    for await (const chunk of req) {
+      totalBytes += chunk.length;
+      if (totalBytes > 2 * 1024 * 1024) {
+        sendJson(res, 413, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Request body too large" } });
+        return;
+      }
+      chunks.push(chunk);
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    } catch (err) {
+      sendJson(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: `Parse error: ${err.message}` } });
+      return;
+    }
+
+    let sessionId = String(req.headers["mcp-session-id"] || "").trim();
+    if (!sessionId) {
+      sessionId = crypto.randomUUID();
+      sessions.add(sessionId);
+    }
+
+    if (Array.isArray(parsed)) {
+      const out = [];
+      for (const item of parsed) {
+        if (!item || typeof item !== "object" || item.jsonrpc !== "2.0" || typeof item.method !== "string") {
+          out.push({ jsonrpc: "2.0", id: item?.id ?? null, error: { code: -32600, message: "Invalid JSON-RPC 2.0 request" } });
+          continue;
+        }
+        const r = await dispatchJsonRpc(item);
+        if (r) out.push(r);
+      }
+      if (out.length === 0) {
+        res.writeHead(202, { "Mcp-Session-Id": sessionId });
+        res.end();
+        return;
+      }
+      sendJson(res, 200, out, { "Mcp-Session-Id": sessionId });
+      return;
+    }
+
+    if (!parsed || typeof parsed !== "object" || parsed.jsonrpc !== "2.0" || typeof parsed.method !== "string") {
+      sendJson(res, 400, { jsonrpc: "2.0", id: parsed?.id ?? null, error: { code: -32600, message: "Invalid JSON-RPC 2.0 request" } });
+      return;
+    }
+
+    const response = await dispatchJsonRpc(parsed);
+    if (!response) {
+      res.writeHead(202, { "Mcp-Session-Id": sessionId });
+      res.end();
+      return;
+    }
+    sendJson(res, 200, response, { "Mcp-Session-Id": sessionId });
   });
-});
+
+  server.listen(opts.port, opts.host, () => {
+    const addr = server.address();
+    const port = typeof addr === "object" && addr ? addr.port : opts.port;
+    process.stderr.write(
+      `[graft-mcp] Streamable HTTP MCP ready on http://${opts.host}:${port}/mcp (health: /health | tools: ${TOOL_DEFINITIONS.length} | 0 PL/SIL)\n`,
+    );
+  });
+}
+
+const transportOpts = parseTransportCli(process.argv.slice(2));
+if (transportOpts.http) {
+  startStreamableHttpServer(transportOpts);
+} else {
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  let queue = Promise.resolve();
+
+  rl.on("line", (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch (err) {
+      writeError(null, -32700, `Parse error: ${err.message}`);
+      return;
+    }
+    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
+      if (msg && msg.id !== undefined) writeError(msg.id, -32600, "Invalid JSON-RPC 2.0 request");
+      return;
+    }
+    queue = queue.then(() => handleRequest(msg)).catch((err) => {
+      process.stderr.write(`[graft-mcp] unhandled error: ${err?.stack || err}\n`);
+    });
+  });
+
+  rl.on("close", () => {
+    queue.finally(() => {
+      // Drain buffered stdout writes (>64 KB JSON-RPC responses) before exiting.
+      process.stdout.write("", () => process.exit(0));
+    });
+  });
+}
