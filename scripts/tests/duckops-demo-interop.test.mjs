@@ -21,6 +21,20 @@ const WORKBENCH_MCP = path.resolve(HERE, "..", "workbench-mcp.mjs");
 test("DuckOps Demo Engine: all 4 'Why a Small Robot?' fleet scenarios (G1 + Go2 + MicroDuck)", async () => {
   const ws = fs.mkdtempSync(path.join(os.tmpdir(), "graft-demo-fleet4-"));
   try {
+    // 0. 6-Robot Hyperscale AI Hall (2x Pollen Roller-Skate MicroDucks + 1x Walking MicroDuck)
+    const hall = await runDemoEpisode(ws, {
+      envPreset: "hyperscale_hall",
+      armProfile: "humanoid_g1",
+      setup: "duck-find-verify",
+      faultMode: "front_green_rear_broken",
+      provider: "deterministic",
+    });
+    assert.equal(hall.status.ticketState, "closed");
+    assert.equal(hall.status.sparesUsed, 2);
+    assert.equal(hall.status.groundTruthFixed, true);
+    assert.equal(hall.status.falseClose, false);
+    assert(hall.fleetClearance.microduck.includes("Roller-Skate"));
+
     // 1. Two-Sided Rack (Front GREEN, Rear BROKEN): MicroDuck clears 31 cm crossbar & recovers S2!
     const twoSided = await runDemoEpisode(ws, {
       envPreset: "two_sided_rack",

@@ -30,6 +30,7 @@ export const DEMO_SAFETY_NOTICE =
   "0 PL/SIL software simulation & coordination demo only; never energizes motors and never replaces a hardwired ISO 13850 E-stop or dedicated ISO 13849-1 hardware safety controller.";
 
 export const DEMO_ENV_PRESETS = Object.freeze([
+  "hyperscale_hall",
   "two_sided_rack",
   "subfloor_plenum",
   "under_rail_spotter",
@@ -75,6 +76,7 @@ const ARM_LABELS = Object.freeze({
 });
 
 const ENV_LABELS = Object.freeze({
+  hyperscale_hall: "6-Robot Hyperscale AI Hall (2x Pollen Roller-Skate + 1x Walking MicroDuck)",
   two_sided_rack: "Two-Sided Rack (Front Cold / Rear Hot Aisle · 31 cm Crossbar)",
   subfloor_plenum: "35 cm Raised-Floor Subfloor Plenum (600 mm Stanchions)",
   under_rail_spotter: "Under-Rail Spotter (Extended 25 kg 2U GPU Sled)",
@@ -85,6 +87,13 @@ const ENV_LABELS = Object.freeze({
 });
 
 export const FLEET_CLEARANCE_SPECS = Object.freeze({
+  hyperscale_hall: {
+    barrier: "Full EIA-310 + OCP ORv3 Hall: 31 cm crossbar + 38 cm 2U sled + 35 cm crash-cart lane + subfloor hatch",
+    humanoidG1: "ROW-A COLD AISLE ONLY (1.32 m; blocked by 31 cm crossbar & 35 cm crash-cart gap)",
+    quadrupedGo2: "MAIN AISLE PATROL ONLY (40x70 cm; halted outside crossbar, sled, & crash cart)",
+    drone: "BANNED (intake dust & FOD near live 48OU GPU servers)",
+    microduck: "3x FLEET CLEARS ALL (2x Pollen 2-Wheel Roller-Skate Ducks glide smooth aisles + 1x Walker steps over lips)",
+  },
   two_sided_rack: {
     barrier: "31 cm under-rack crossbar + 32 cm rear Hot-Aisle cable cage",
     humanoidG1: "BLOCKED (1.32 m tall, 56 cm shoulders; 15-30 m row detour)",
@@ -148,6 +157,9 @@ function bayY(bay) {
 }
 
 function defaultIncidentPrompt(envPreset, claimedBay) {
+  if (envPreset === "hyperscale_hall") {
+    return `6-Robot Hyperscale Hall: Dispatch Duck-Roller-1 (Pollen 2-wheel skates) under Rack A12 31 cm crossbar for rear UQD Bay ${claimedBay}, Duck-Walker-2 under Rack A14 2U sled & subfloor leak, and Duck-Roller-3 past Row-B 35 cm crash cart.`;
+  }
   if (envPreset === "two_sided_rack") {
     return `Server ${claimedBay} (Two-Sided Cold/Hot Aisle Rack) reports cooling failure. Swap from Cold Aisle, send MicroDuck under the 31 cm crossbar into the Hot Aisle, and verify BOTH front and rear quick-disconnect latch.`;
   }
@@ -219,7 +231,7 @@ function createInitialSession(workspaceDir, overrides = {}) {
   const armProfile = DEMO_ARM_PROFILES.includes(overrides.armProfile) ? overrides.armProfile : "humanoid_g1";
   const setup = DEMO_SETUPS.includes(overrides.setup) ? overrides.setup : "duck-find-verify";
   const ticketSpec = DEMO_TICKET_SPECS.includes(overrides.ticketSpec) ? overrides.ticketSpec : "duckops-ticket/1";
-  const defaultFault = envPreset === "two_sided_rack" ? "front_green_rear_broken" : "bad_spare";
+  const defaultFault = envPreset === "two_sided_rack" || envPreset === "hyperscale_hall" ? "front_green_rear_broken" : "bad_spare";
   const faultMode = DEMO_FAULT_MODES.includes(overrides.faultMode) ? overrides.faultMode : defaultFault;
   const perturbationTier = DEMO_TIERS.includes(overrides.perturbationTier) ? overrides.perturbationTier : "T0_NOMINAL";
   const provider = DEMO_PROVIDERS.includes(overrides.provider) ? overrides.provider : "auto";
@@ -323,7 +335,7 @@ function createInitialSession(workspaceDir, overrides = {}) {
         reach: 0,
         camReading: {
           camera: armProfile === "humanoid_g1" ? "humanoid_head_cam (1.24 m)" : "arm_overhead_cam (640x480)",
-          occluded: occluderEnabled || ["two_sided_rack", "subfloor_plenum", "under_rail_spotter", "congested_aisle_triage"].includes(envPreset),
+          occluded: occluderEnabled || ["hyperscale_hall", "two_sided_rack", "subfloor_plenum", "under_rail_spotter", "congested_aisle_triage"].includes(envPreset),
           tag: null,
           light: "cannot_tell",
           why: clearance.humanoidG1,
@@ -638,7 +650,7 @@ function applySpareOutcome(session, bay, firstTry) {
   const target = session.bays[bay - 1];
   const wrongBay = bay !== session.scenario.failingBay;
   const fm = session.config.faultMode;
-  const isTwoSided = session.config.envPreset === "two_sided_rack";
+  const isTwoSided = session.config.envPreset === "two_sided_rack" || session.config.envPreset === "hyperscale_hall";
 
   if (wrongBay) {
     session.status.wrongPulls += 1;
@@ -791,7 +803,7 @@ export async function runDemoEpisode(workspaceDir, overrides = {}, opts = {}) {
   const session = createInitialSession(workspaceDir, overrides);
   const cfg = session.config;
   const sc = session.scenario;
-  const isTwoSided = cfg.envPreset === "two_sided_rack";
+  const isTwoSided = cfg.envPreset === "two_sided_rack" || cfg.envPreset === "hyperscale_hall";
   const log = (actor, event, detail) => {
     session.timeline.push({ step: session.timeline.length, actor, event, detail });
   };
@@ -1129,7 +1141,7 @@ export function exportDemoSimHandoff(workspaceDir) {
     rack_face_x_m: RACK_FACE_X_M,
     rear_face_x_m: REAR_FACE_X_M,
     staging_xy_m: STAGING_XY_M,
-    bays: session.bays.map((b) => ({ bay: b.bay, tag: b.tag, xyz_m: [RACK_FACE_X_M, b.y_m, session.config.envPreset === "two_sided_rack" ? 0.43 : 0.24] })),
+    bays: session.bays.map((b) => ({ bay: b.bay, tag: b.tag, xyz_m: [RACK_FACE_X_M, b.y_m, session.config.envPreset === "two_sided_rack" || session.config.envPreset === "hyperscale_hall" ? 0.43 : 0.24] })),
     exportedAt: new Date().toISOString(),
   };
   fs.writeFileSync(handoffPath, `${JSON.stringify(handoff, null, 2)}\n`, "utf8");

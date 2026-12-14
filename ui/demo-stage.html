@@ -314,6 +314,7 @@
           <div class="field">
             <label for="selEnv">Datacenter Scenario</label>
             <select id="selEnv">
+              <option value="hyperscale_hall">0. 6-Robot Hyperscale Hall (2x Roller + 1x Walker Duck)</option>
               <option value="two_sided_rack">1. Two-Sided Rack (31 cm Crossbar)</option>
               <option value="subfloor_plenum">2. 35 cm Subfloor Plenum Leak</option>
               <option value="under_rail_spotter">3. Under-Rail 2U GPU Spotter</option>
@@ -591,7 +592,7 @@
     const sx = (x) => 18 + ((x + 0.80) / 2.75) * 524;
     const sy = (y) => 268 - ((y + 0.96) / 1.92) * 250;
 
-    const isTwoSided = env === "two_sided_rack";
+    const isTwoSided = env === "two_sided_rack" || env === "hyperscale_hall";
     const zoneFill = zl.holder === "HOLD_HAND_INTRUSION" ? "rgba(240,82,82,0.34)"
       : zl.holder === "microduck" ? "rgba(245,158,11,0.28)"
       : zl.holder === "arm" ? "rgba(96,165,250,0.30)" : "rgba(148,163,184,0.12)";
@@ -715,8 +716,16 @@
     out.push(faceLeft ? `<polygon points="-10,-5 -18,0 -10,5" fill="#F97316"/>` : `<polygon points="10,-5 18,0 10,5" fill="#F97316"/>`);
     out.push(`<rect x="-10" y="-10" width="20" height="20" rx="6" fill="#F8FAFC" stroke="#F59E0B" stroke-width="2"/>`);
     out.push(`<circle cx="${faceLeft ? -3 : 3}" cy="-3" r="2" fill="#0F172A"/><circle cx="${faceLeft ? -3 : 3}" cy="3" r="2" fill="#0F172A"/>`);
-    out.push(`<text x="0" y="20" text-anchor="middle" fill="#F59E0B" font-size="8.5" font-weight="700" font-family="monospace">MICRODUCK (25 cm)</text>`);
+    out.push(`<text x="0" y="20" text-anchor="middle" fill="#F59E0B" font-size="8.5" font-weight="700" font-family="monospace">${env === "hyperscale_hall" ? "DUCK-ROLLER-1 (SKATES)" : "MICRODUCK (25 cm)"}</text>`);
     out.push(`</g>`);
+
+    if (env === "hyperscale_hall") {
+      // Companion Duck-Walker-2 (Orange bipedal under A14 2U sled) & Duck-Roller-3 (Emerald skates in Row-B 35 cm lane)
+      const d2x = sx(0.54), d2y = sy(0.76);
+      out.push(`<g transform="translate(${d2x.toFixed(1)},${d2y.toFixed(1)})"><rect x="-8" y="-8" width="16" height="16" rx="5" fill="#FFEDD5" stroke="#F97316" stroke-width="2"/><text x="0" y="18" text-anchor="middle" fill="#FB923C" font-size="7.5" font-weight="700" font-family="monospace">DUCK-W2 (WALK)</text></g>`);
+      const d3x = sx(-0.52), d3y = sy(0.56);
+      out.push(`<g transform="translate(${d3x.toFixed(1)},${d3y.toFixed(1)})"><rect x="-8" y="-8" width="16" height="16" rx="5" fill="#D1FAE5" stroke="#10B981" stroke-width="2"/><text x="0" y="18" text-anchor="middle" fill="#34D399" font-size="7.5" font-weight="700" font-family="monospace">DUCK-R3 (SKATES)</text></g>`);
+    }
 
     if (cfg.humanIntrusion) {
       const hx = sx(0.28), hy = sy(0.68);
