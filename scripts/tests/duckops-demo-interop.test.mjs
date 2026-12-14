@@ -18,6 +18,68 @@ import { buildCodexTomlBlock, mergeCodexToml } from "../install-openai-codex.mjs
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WORKBENCH_MCP = path.resolve(HERE, "..", "workbench-mcp.mjs");
 
+test("DuckOps Demo Engine: all 4 'Why a Small Robot?' fleet scenarios (G1 + Go2 + MicroDuck)", async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "graft-demo-fleet4-"));
+  try {
+    // 1. Two-Sided Rack (Front GREEN, Rear BROKEN): MicroDuck clears 31 cm crossbar & recovers S2!
+    const twoSided = await runDemoEpisode(ws, {
+      envPreset: "two_sided_rack",
+      armProfile: "humanoid_g1",
+      setup: "duck-find-verify",
+      faultMode: "front_green_rear_broken",
+      provider: "deterministic",
+    });
+    assert.equal(twoSided.status.ticketState, "closed");
+    assert.equal(twoSided.status.sparesUsed, 2);
+    assert.equal(twoSided.status.groundTruthFixed, true);
+    assert.equal(twoSided.status.falseClose, false);
+    assert(twoSided.fleetClearance.barrier.includes("31 cm"));
+
+    // 1b. Two-Sided Rack with G1 checking Cold-Aisle front only -> FALSE CLOSE!
+    const twoSidedBlind = await runDemoEpisode(ws, {
+      envPreset: "two_sided_rack",
+      armProfile: "humanoid_g1",
+      setup: "duck-find",
+      faultMode: "front_green_rear_broken",
+      provider: "deterministic",
+    });
+    assert.equal(twoSidedBlind.status.falseClose, true);
+    assert(twoSidedBlind.status.verdict.includes("FALSE CLOSE"));
+
+    // 2. 35 cm Subfloor Plenum Leak
+    const subfloor = await runDemoEpisode(ws, {
+      envPreset: "subfloor_plenum",
+      armProfile: "humanoid_g1",
+      faultMode: "clean_spare",
+      provider: "deterministic",
+    });
+    assert.equal(subfloor.status.groundTruthFixed, true);
+    assert(subfloor.fleetClearance.barrier.includes("35 cm"));
+
+    // 3. Under-Rail 2U GPU Spotter -> halts push-in on pinched fiber!
+    const rail = await runDemoEpisode(ws, {
+      envPreset: "under_rail_spotter",
+      armProfile: "humanoid_g1",
+      provider: "deterministic",
+    });
+    assert.equal(rail.status.ticketState, "to_person");
+    assert.equal(rail.status.conflictCaught, true);
+    assert.equal(rail.sensorFabric.code, "HOLD_PINCHED_FIBER");
+
+    // 4. Congested 35 cm Cold Aisle Triage
+    const congested = await runDemoEpisode(ws, {
+      envPreset: "congested_aisle_triage",
+      armProfile: "humanoid_g1",
+      faultMode: "bad_spare",
+      provider: "deterministic",
+    });
+    assert.equal(congested.status.groundTruthFixed, true);
+    assert.equal(congested.status.sparesUsed, 2);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
 test("DuckOps Demo Engine: bad_spare recovers via S2 while arm self-check false-closes", async () => {
   const ws = fs.mkdtempSync(path.join(os.tmpdir(), "graft-demo-bad-"));
   try {

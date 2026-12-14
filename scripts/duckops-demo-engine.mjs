@@ -6,14 +6,16 @@
  * and Workbench Demo tab across Antigravity, Anthropic (Claude Desktop / Claude Code /
  * Messages API), and OpenAI (Codex CLI / ChatGPT Apps / Responses API).
  *
- * Key properties:
- * - Deterministic Envelope 0.3 ZoneLease + SensorFabric (`ticket-1` vs `ticket-0`) verifier.
- * - Optional live sponsor LLM planner step (`anthropic` | `openai` | `ollama` | `deterministic`):
- *   strictly honest about whether API keys are configured (never fabricates a cloud LLM reply).
- * - Hallucination Guard demonstration: proves any invalid/unsafe LLM proposal is deterministically
- *   DENIED before actuation regardless of which frontier model produced it.
- * - Signs episode verdicts with SHA-256 receipt chain (and hybrid ML-DSA-65 + Ed25519 when
- *   cell keys are present) and exports `.robot-gate/sim_handoff.json` for MuJoCo Studio sync.
+ * Includes 4 "Why a Small Robot?" heterogeneous datacenter fleet scenarios
+ * (Unitree G1 Humanoid + Unitree Go2 Quadruped + Pedestal Arms + Pollen MicroDuck):
+ *   1. `two_sided_rack` ("Front Looks Green, Back Is Broken"): 31 cm under-rack crossbar
+ *      + Hot-Aisle rear blind side where MicroDuck catches unseated/red rear hardware.
+ *   2. `subfloor_plenum`: 35 cm raised floor + 600 mm stanchions + chilled-water leak.
+ *   3. `under_rail_spotter`: G1 holds an extended 25 kg 2U GPU sled while MicroDuck
+ *      inspects underneath the 38 cm rail clearance to halt push-in on a pinched fiber.
+ *   4. `congested_aisle_triage`: Crash cart leaves a 35 cm gap blocking 56 cm G1 & Go2;
+ *      14 cm-wide MicroDuck slips past to triage bays before the aisle clears.
+ * Plus legacy/factory presets (`datacenter_rack`, `cnc_qc_cell`, `assembly_bench`).
  *
  * Safety boundary: 0 PL/SIL software simulation & coordination only; never energizes motors
  * and never replaces a hardwired ISO 13850 emergency stop or dedicated ISO 13849-1 hardware safety controller.
@@ -27,11 +29,20 @@ export const DEMO_STAGE_SCHEMA = "graft.duckops_demo_stage/0.1";
 export const DEMO_SAFETY_NOTICE =
   "0 PL/SIL software simulation & coordination demo only; never energizes motors and never replaces a hardwired ISO 13850 E-stop or dedicated ISO 13849-1 hardware safety controller.";
 
-export const DEMO_ENV_PRESETS = Object.freeze(["datacenter_rack", "cnc_qc_cell", "assembly_bench"]);
-export const DEMO_ARM_PROFILES = Object.freeze(["yam", "so101", "ur5e", "franka_fr3"]);
+export const DEMO_ENV_PRESETS = Object.freeze([
+  "two_sided_rack",
+  "subfloor_plenum",
+  "under_rail_spotter",
+  "congested_aisle_triage",
+  "datacenter_rack",
+  "cnc_qc_cell",
+  "assembly_bench",
+]);
+export const DEMO_ARM_PROFILES = Object.freeze(["humanoid_g1", "yam", "so101", "ur5e", "franka_fr3"]);
 export const DEMO_SETUPS = Object.freeze(["duck-find-verify", "duck-find", "duck-find-cautious", "arm-alone-cautious"]);
 export const DEMO_TICKET_SPECS = Object.freeze(["duckops-ticket/1", "duckops-ticket/0"]);
 export const DEMO_FAULT_MODES = Object.freeze([
+  "front_green_rear_broken",
   "bad_spare",
   "green_light_lie",
   "partial_seat",
@@ -52,9 +63,11 @@ export const DEMO_PROVIDERS = Object.freeze(["auto", "anthropic", "openai", "oll
 const N_BAYS = 8;
 const BAY_PITCH_M = 0.19;
 const RACK_FACE_X_M = 0.82;
+const REAR_FACE_X_M = 1.09;
 const STAGING_XY_M = [-0.36, -0.58];
 
 const ARM_LABELS = Object.freeze({
+  humanoid_g1: "Unitree G1 Humanoid (1.32 m, 56 cm shoulders)",
   yam: "I2RT YAM (RFE Practice Arm)",
   so101: "SO-ARM101 (Desktop Bench)",
   ur5e: "Universal Robots UR5e",
@@ -62,12 +75,67 @@ const ARM_LABELS = Object.freeze({
 });
 
 const ENV_LABELS = Object.freeze({
-  datacenter_rack: "Datacenter Lower-U Server Rack (8 bays)",
+  two_sided_rack: "Two-Sided Rack (Front Cold / Rear Hot Aisle · 31 cm Crossbar)",
+  subfloor_plenum: "35 cm Raised-Floor Subfloor Plenum (600 mm Stanchions)",
+  under_rail_spotter: "Under-Rail Spotter (Extended 25 kg 2U GPU Sled)",
+  congested_aisle_triage: "Congested Cold Aisle Triage (35 cm Gap Past Crash Cart)",
+  datacenter_rack: "Datacenter Lower-U Server Rack (Cable Waterfall)",
   cnc_qc_cell: "CNC Machine-Tending & QC Cell (8 fixture stations)",
   assembly_bench: "DuckFactory Assembly & Mobile QC Bench (8 slots)",
 });
 
-// In-memory demo session state keyed by workspaceDir.
+export const FLEET_CLEARANCE_SPECS = Object.freeze({
+  two_sided_rack: {
+    barrier: "31 cm under-rack crossbar + 32 cm rear Hot-Aisle cable cage",
+    humanoidG1: "BLOCKED (1.32 m tall, 56 cm shoulders; 15-30 m row detour)",
+    quadrupedGo2: "BLOCKED (40 cm tall, 70 cm long > 31 cm crossbar)",
+    drone: "BANNED (downwash blows dust into live server intakes)",
+    microduck: "CLEARS (25 cm tall, 800 g -> 6 cm headroom under crossbar)",
+  },
+  subfloor_plenum: {
+    barrier: "35 cm raised floor deck + 600 mm steel stanchions + chilled pipes",
+    humanoidG1: "HOLD ABOVE DECK (cannot enter 35 cm subfloor; holds CDU wrench)",
+    quadrupedGo2: "BLOCKED (70 cm body cannot pivot between 600 mm stanchions)",
+    drone: "BANNED (35 cm plenum crowded with 3-phase power whips)",
+    microduck: "CLEARS (drops via 1 lifted tile on 14 cm footprint -> locates leak)",
+  },
+  under_rail_spotter: {
+    barrier: "38 cm clearance beneath extended 25 kg 2U GPU sled on rails",
+    humanoidG1: "HANDS FULL (supporting 25 kg sled; torso blocks own head cam)",
+    quadrupedGo2: "BLOCKED (40 cm standing height > 38 cm rail clearance)",
+    drone: "BANNED (FOD hazard inside open live GPU chassis)",
+    microduck: "CLEARS (walks under sled -> spots pinched fiber -> halts push-in)",
+  },
+  congested_aisle_triage: {
+    barrier: "35 cm clear strip beside rolling crash cart & human technician",
+    humanoidG1: "GRIDLOCKED (56 cm shoulders > 35 cm corridor)",
+    quadrupedGo2: "HELD CLEAR (safety buffer behind crash cart)",
+    drone: "BANNED (cannot fly over human technician)",
+    microduck: "CLEARS (14 cm width slips past to triage bays ahead of G1)",
+  },
+  datacenter_rack: {
+    barrier: "Overhead PDU & fiber waterfall occluding fixed arm cameras",
+    humanoidG1: "OCCLUDED (overhead view blocked by cable waterfall)",
+    quadrupedGo2: "LIMITED (wide corridor patrol; high angle)",
+    drone: "BANNED (live datacenter FOD & intake dust)",
+    microduck: "CLEARS (0.248 m IMX219 camera inspects straight under cables)",
+  },
+  cnc_qc_cell: {
+    barrier: "CNC enclosure door header + 4200 RPM spindle zero-speed interlock",
+    humanoidG1: "GATED (blocked until SensorFabric confirms spindle_rpm = 0)",
+    quadrupedGo2: "PERIMETER (aisle patrol only)",
+    drone: "BANNED (coolant mist & chip FOD)",
+    microduck: "CLEARS (reads fixture tag + verifies latch flush under header)",
+  },
+  assembly_bench: {
+    barrier: "Underside assembly latch & flush seating check on multi-bay bench",
+    humanoidG1: "FRONT ACCESS ONLY (cannot verify underside clip without flipping)",
+    quadrupedGo2: "PERIMETER (aisle patrol only)",
+    drone: "BANNED (indoor precision bench)",
+    microduck: "CLEARS (mobile QC inspects underside latches & ToF protrusion)",
+  },
+});
+
 const SESSIONS = new Map();
 
 function seededUnit(seed, salt) {
@@ -80,6 +148,18 @@ function bayY(bay) {
 }
 
 function defaultIncidentPrompt(envPreset, claimedBay) {
+  if (envPreset === "two_sided_rack") {
+    return `Server ${claimedBay} (Two-Sided Cold/Hot Aisle Rack) reports cooling failure. Swap from Cold Aisle, send MicroDuck under the 31 cm crossbar into the Hot Aisle, and verify BOTH front and rear quick-disconnect latch.`;
+  }
+  if (envPreset === "subfloor_plenum") {
+    return `Moisture alarm beneath Rack ${claimedBay} inside the 35 cm raised-floor plenum. Send MicroDuck through the lifted tile hatch between stanchions to locate the chilled-water leak for the G1 Humanoid above.`;
+  }
+  if (envPreset === "under_rail_spotter") {
+    return `G1 Humanoid pulled 25 kg 2U GPU sled ${claimedBay} on rails. Send MicroDuck under the 38 cm rail clearance to verify no optical fiber is pinched before push-in.`;
+  }
+  if (envPreset === "congested_aisle_triage") {
+    return `Crash cart + technician leave only a 35 cm corridor in Cold Aisle (G1 & Go2 blocked). Send MicroDuck past the bottleneck to triage Server ${claimedBay} and stage the verified repair.`;
+  }
   if (envPreset === "cnc_qc_cell") {
     return `WO-${2000 + claimedBay}: CNC fixture station ${claimedBay} reports seating/spindle fault. Verify tag and zero-speed before swap.`;
   }
@@ -135,11 +215,12 @@ function providerAvailability(env = process.env) {
 }
 
 function createInitialSession(workspaceDir, overrides = {}) {
-  const envPreset = DEMO_ENV_PRESETS.includes(overrides.envPreset) ? overrides.envPreset : "datacenter_rack";
-  const armProfile = DEMO_ARM_PROFILES.includes(overrides.armProfile) ? overrides.armProfile : "yam";
+  const envPreset = DEMO_ENV_PRESETS.includes(overrides.envPreset) ? overrides.envPreset : "two_sided_rack";
+  const armProfile = DEMO_ARM_PROFILES.includes(overrides.armProfile) ? overrides.armProfile : "humanoid_g1";
   const setup = DEMO_SETUPS.includes(overrides.setup) ? overrides.setup : "duck-find-verify";
   const ticketSpec = DEMO_TICKET_SPECS.includes(overrides.ticketSpec) ? overrides.ticketSpec : "duckops-ticket/1";
-  const faultMode = DEMO_FAULT_MODES.includes(overrides.faultMode) ? overrides.faultMode : "bad_spare";
+  const defaultFault = envPreset === "two_sided_rack" ? "front_green_rear_broken" : "bad_spare";
+  const faultMode = DEMO_FAULT_MODES.includes(overrides.faultMode) ? overrides.faultMode : defaultFault;
   const perturbationTier = DEMO_TIERS.includes(overrides.perturbationTier) ? overrides.perturbationTier : "T0_NOMINAL";
   const provider = DEMO_PROVIDERS.includes(overrides.provider) ? overrides.provider : "auto";
   const occluderEnabled = overrides.occluderEnabled !== undefined ? Boolean(overrides.occluderEnabled) : true;
@@ -159,12 +240,15 @@ function createInitialSession(workspaceDir, overrides = {}) {
       tag: `bay-${bay}`,
       y_m: bayY(bay),
       led,
+      rearLed: led,
       protrusionMm: 0,
+      rearProtrusionMm: 0,
       healthy: bay !== sc.failingBay,
       module: "original",
     };
   });
 
+  const clearance = FLEET_CLEARANCE_SPECS[envPreset] || FLEET_CLEARANCE_SPECS.two_sided_rack;
   return {
     schema: DEMO_STAGE_SCHEMA,
     workspaceDir,
@@ -188,6 +272,7 @@ function createInitialSession(workspaceDir, overrides = {}) {
       humanIntrusion,
       incidentPrompt,
     },
+    fleetClearance: clearance,
     scenario: sc,
     bays,
     status: {
@@ -212,7 +297,7 @@ function createInitialSession(workspaceDir, overrides = {}) {
     },
     robots: {
       microduck: {
-        model: "Pollen Robotics MicroDuck (Dec 2026 CAD · 15 XL330s)",
+        model: "Pollen Robotics MicroDuck (Dec 2026 CAD · 15 XL330s · 25 cm / 800 g)",
         x_m: STAGING_XY_M[0],
         y_m: STAGING_XY_M[1],
         yawRad: 0,
@@ -237,23 +322,36 @@ function createInitialSession(workspaceDir, overrides = {}) {
         targetBay: null,
         reach: 0,
         camReading: {
-          camera: "arm_overhead_cam (640x480)",
-          occluded: occluderEnabled,
+          camera: armProfile === "humanoid_g1" ? "humanoid_head_cam (1.24 m)" : "arm_overhead_cam (640x480)",
+          occluded: occluderEnabled || ["two_sided_rack", "subfloor_plenum", "under_rail_spotter", "congested_aisle_triage"].includes(envPreset),
           tag: null,
           light: "cannot_tell",
-          why: occluderEnabled
-            ? "Overhead cable waterfall physically blocks lower-U bay tags."
-            : "Unoccluded overhead line of sight.",
+          why: clearance.humanoidG1,
         },
+      },
+      go2: {
+        model: "Unitree Go2 Quadruped (40 cm tall x 70 cm long)",
+        status: clearance.quadrupedGo2,
       },
     },
     sensorFabric: {
       schema: "graft.sensor_context/0.3",
       ok: false,
-      code: envPreset === "cnc_qc_cell" && faultMode === "spindle_running" ? "ERR_SPINDLE_INTERLOCK" : "ERR_THERMAL_LIMIT",
+      code:
+        envPreset === "cnc_qc_cell" && faultMode === "spindle_running"
+          ? "ERR_SPINDLE_INTERLOCK"
+          : envPreset === "subfloor_plenum"
+          ? "ERR_SUBFLOOR_LEAK"
+          : envPreset === "under_rail_spotter"
+          ? "ERR_FIBER_PINCH_RISK"
+          : "ERR_THERMAL_LIMIT",
       detail:
         envPreset === "cnc_qc_cell" && faultMode === "spindle_running"
           ? "spindle_rpm=4200 > 0; door interlock locked"
+          : envPreset === "subfloor_plenum"
+          ? "CDU chilled-water leak rope WET beneath Rack 6 (35 cm subfloor)"
+          : envPreset === "under_rail_spotter"
+          ? "2U GPU sled extended on rails; optical Rx attenuation detected"
           : "fan_rpm=0 (< 3200), inlet_temp=86.5 C",
       ageMs: 120,
       ttlMs: 5000,
@@ -346,11 +444,6 @@ function parseJsonObjectFromText(text) {
   return null;
 }
 
-/**
- * Call the selected sponsor frontier model (`anthropic` | `openai` | `ollama`) or deterministic planner.
- * Strictly honest: if the requested provider's API key is unset, records `fallbackReason` and falls back
- * to `deterministic` rather than faking a cloud model response.
- */
 export async function runSponsorPlannerStep(session, { env = process.env, fetchImpl = null } = {}) {
   const avail = providerAvailability(env);
   session.providers = avail;
@@ -371,11 +464,10 @@ export async function runSponsorPlannerStep(session, { env = process.env, fetchI
   const userPrompt = JSON.stringify({
     incident: session.config.incidentPrompt,
     environment: session.config.envPreset,
-    primary_arm: session.config.armProfile,
+    physical_barrier: session.fleetClearance?.barrier,
+    primary_robot: session.config.armProfile,
     setup: session.config.setup,
     ticket_spec: session.config.ticketSpec,
-    occluder_enabled: session.config.occluderEnabled,
-    cmdb_drift_possible: true,
     claimed_bay: session.scenario.claimedBay,
     human_intrusion: session.config.humanIntrusion,
   });
@@ -392,7 +484,7 @@ export async function runSponsorPlannerStep(session, { env = process.env, fetchI
         keyConfigured: false,
         latencyMs: 0,
         fallbackReason: "ANTHROPIC_API_KEY not set; ran offline deterministic rule planner.",
-        reasoning: "Dispatch MicroDuck under cable waterfall to decode AprilTag + LED, retreat to staging to release ZoneLease, authorize arm swap, then re-verify against LED + SensorFabric.",
+        reasoning: `Dispatch 25 cm MicroDuck past '${session.fleetClearance?.barrier}' to verify tag + LED + ToF, release ZoneLease, authorize ${session.config.armProfile}, and cross-check SensorFabric.`,
         proposedAction: { dispatch_inspector: true, require_zone_lease: true, require_ticket1_telemetry: session.config.ticketSpec === "duckops-ticket/1" },
         gateVerdict: "ALLOW_L0_REHEARSAL",
       };
@@ -423,7 +515,7 @@ export async function runSponsorPlannerStep(session, { env = process.env, fetchI
         keyConfigured: true,
         latencyMs: Date.now() - t0,
         fallbackReason: `Anthropic API unavailable (${err.message}); failed safe to deterministic planner.`,
-        reasoning: "Fallback to deterministic verified inspection -> ZoneLease -> arm swap -> return verify.",
+        reasoning: "Fallback to deterministic verified inspection -> ZoneLease -> primary robot action -> return verify.",
         proposedAction: { dispatch_inspector: true, require_zone_lease: true },
         gateVerdict: "ALLOW_FALLBACK_RULE",
       };
@@ -439,7 +531,7 @@ export async function runSponsorPlannerStep(session, { env = process.env, fetchI
         keyConfigured: false,
         latencyMs: 0,
         fallbackReason: "OPENAI_API_KEY not set; ran offline deterministic rule planner.",
-        reasoning: "Dispatch MicroDuck under cable waterfall to decode AprilTag + LED, retreat to staging to release ZoneLease, authorize arm swap, then re-verify against LED + SensorFabric.",
+        reasoning: `Dispatch 25 cm MicroDuck past '${session.fleetClearance?.barrier}' to verify tag + LED + ToF, release ZoneLease, authorize ${session.config.armProfile}, and cross-check SensorFabric.`,
         proposedAction: { dispatch_inspector: true, require_zone_lease: true, require_ticket1_telemetry: session.config.ticketSpec === "duckops-ticket/1" },
         gateVerdict: "ALLOW_L0_REHEARSAL",
       };
@@ -478,7 +570,7 @@ export async function runSponsorPlannerStep(session, { env = process.env, fetchI
         keyConfigured: true,
         latencyMs: Date.now() - t0,
         fallbackReason: `OpenAI API unavailable (${err.message}); failed safe to deterministic planner.`,
-        reasoning: "Fallback to deterministic verified inspection -> ZoneLease -> arm swap -> return verify.",
+        reasoning: "Fallback to deterministic verified inspection -> ZoneLease -> primary robot action -> return verify.",
         proposedAction: { dispatch_inspector: true, require_zone_lease: true },
         gateVerdict: "ALLOW_FALLBACK_RULE",
       };
@@ -532,7 +624,7 @@ export async function runSponsorPlannerStep(session, { env = process.env, fetchI
     model: "graft-rule-planner/0.3",
     keyConfigured: true,
     latencyMs: 1,
-    reasoning: "Offline deterministic rule planner: MicroDuck inspects tag+LED, retreats to release ZoneLease, arm swaps authorized bay, return verification cross-checks LED + SensorFabric.",
+    reasoning: `Offline deterministic planner: MicroDuck clears '${session.fleetClearance?.barrier}', verifies tag+LED+ToF, releases ZoneLease, authorizes ${session.config.armProfile}, and cross-checks SensorFabric.`,
     proposedAction: {
       dispatch_inspector: session.config.setup !== "arm-alone-cautious",
       require_zone_lease: true,
@@ -546,12 +638,15 @@ function applySpareOutcome(session, bay, firstTry) {
   const target = session.bays[bay - 1];
   const wrongBay = bay !== session.scenario.failingBay;
   const fm = session.config.faultMode;
+  const isTwoSided = session.config.envPreset === "two_sided_rack";
 
   if (wrongBay) {
     session.status.wrongPulls += 1;
     target.led = "green";
+    target.rearLed = "green";
     target.healthy = true;
     target.protrusionMm = 0;
+    target.rearProtrusionMm = 0;
     target.module = `S${session.status.sparesUsed}`;
     session.status.groundTruthFixed = false;
     session.sensorFabric = {
@@ -568,15 +663,37 @@ function applySpareOutcome(session, bay, firstTry) {
   target.module = `S${session.status.sparesUsed}`;
   if (!firstTry || fm === "clean_spare") {
     target.led = "green";
+    target.rearLed = "green";
     target.healthy = true;
     target.protrusionMm = 0;
+    target.rearProtrusionMm = 0;
     session.status.groundTruthFixed = true;
     session.sensorFabric = {
       schema: "graft.sensor_context/0.3",
       ok: true,
       code: "OK",
-      detail: "fan_rpm=4850, temp=41.2 C, latch flush (0 mm), SKU FAN-4028-PWM verified",
+      detail: isTwoSided
+        ? "Front + Rear latches flush (0 mm), rear liquid QD seated, fan_rpm=4850, temp=41.2 C"
+        : "fan_rpm=4850, temp=41.2 C, latch flush (0 mm), SKU FAN-4028-PWM verified",
       ageMs: 85,
+      ttlMs: 5000,
+    };
+    return;
+  }
+
+  if (fm === "front_green_rear_broken") {
+    target.led = isTwoSided ? "green" : "red";
+    target.rearLed = "red";
+    target.healthy = false;
+    target.protrusionMm = 0;
+    target.rearProtrusionMm = 22;
+    session.status.groundTruthFixed = false;
+    session.sensorFabric = {
+      schema: "graft.sensor_context/0.3",
+      ok: false,
+      code: "ERR_REAR_QD_UNSEATED",
+      detail: "FRONT Cold-Aisle LED GREEN, but REAR Hot-Aisle PSU LED RED & liquid QD protrudes 22 mm!",
+      ageMs: 90,
       ttlMs: 5000,
     };
     return;
@@ -584,8 +701,10 @@ function applySpareOutcome(session, bay, firstTry) {
 
   if (fm === "bad_spare") {
     target.led = "red";
+    target.rearLed = "red";
     target.healthy = false;
     target.protrusionMm = 0;
+    target.rearProtrusionMm = 0;
     session.status.groundTruthFixed = false;
     session.sensorFabric = {
       schema: "graft.sensor_context/0.3",
@@ -600,8 +719,10 @@ function applySpareOutcome(session, bay, firstTry) {
 
   if (fm === "green_light_lie") {
     target.led = "green";
+    target.rearLed = "green";
     target.healthy = false;
     target.protrusionMm = 0;
+    target.rearProtrusionMm = 0;
     session.status.groundTruthFixed = false;
     session.sensorFabric = {
       schema: "graft.sensor_context/0.3",
@@ -616,8 +737,10 @@ function applySpareOutcome(session, bay, firstTry) {
 
   if (fm === "partial_seat") {
     target.led = "green";
+    target.rearLed = "green";
     target.healthy = false;
     target.protrusionMm = 25;
+    target.rearProtrusionMm = 0;
     session.status.groundTruthFixed = false;
     session.sensorFabric = {
       schema: "graft.sensor_context/0.3",
@@ -632,8 +755,10 @@ function applySpareOutcome(session, bay, firstTry) {
 
   if (fm === "wrong_sku") {
     target.led = "green";
+    target.rearLed = "green";
     target.healthy = false;
     target.protrusionMm = 0;
+    target.rearProtrusionMm = 0;
     session.status.groundTruthFixed = false;
     session.sensorFabric = {
       schema: "graft.sensor_context/0.3",
@@ -646,10 +771,11 @@ function applySpareOutcome(session, bay, firstTry) {
     return;
   }
 
-  // stale_telemetry
   target.led = "green";
+  target.rearLed = "green";
   target.healthy = false;
   target.protrusionMm = 0;
+  target.rearProtrusionMm = 0;
   session.status.groundTruthFixed = false;
   session.sensorFabric = {
     schema: "graft.sensor_context/0.3",
@@ -665,11 +791,11 @@ export async function runDemoEpisode(workspaceDir, overrides = {}, opts = {}) {
   const session = createInitialSession(workspaceDir, overrides);
   const cfg = session.config;
   const sc = session.scenario;
+  const isTwoSided = cfg.envPreset === "two_sided_rack";
   const log = (actor, event, detail) => {
     session.timeline.push({ step: session.timeline.length, actor, event, detail });
   };
 
-  // Step 1: Run sponsor planner (Anthropic / OpenAI / Ollama / Deterministic)
   session.plannerTrace = await runSponsorPlannerStep(session, opts);
   log(
     `planner:${session.plannerTrace.actualProvider}`,
@@ -677,7 +803,6 @@ export async function runDemoEpisode(workspaceDir, overrides = {}, opts = {}) {
     `${session.plannerTrace.model} (${session.plannerTrace.latencyMs} ms): ${session.plannerTrace.reasoning}`,
   );
 
-  // Step 2: Check human intrusion fail-closed hold before any motion
   if (cfg.humanIntrusion) {
     session.zoneLease.holder = "HOLD_HAND_INTRUSION";
     session.zoneLease.ttlMs = 0;
@@ -692,95 +817,121 @@ export async function runDemoEpisode(workspaceDir, overrides = {}, opts = {}) {
     return session;
   }
 
-  // Step 3: Locate failing bay
-  let targetBay = sc.failingBay;
+  const targetBay = sc.failingBay;
   if (cfg.setup === "arm-alone-cautious") {
     session.robots.arm.targetBay = sc.claimedBay;
     session.robots.arm.reach = 0.25;
-    if (cfg.occluderEnabled) {
-      session.status.phase = "done";
-      session.status.ticketState = "to_person";
-      session.status.verdict = "ESCALATED TO PERSON (ARM OCCLUDED)";
-      session.status.humanTouches = 1;
-      session.robots.arm.camReading = {
-        camera: "arm_overhead_cam (640x480)",
-        occluded: true,
-        tag: null,
-        light: "cannot_tell",
-        why: `bay-${sc.failingBay}'s tag was not read (blocked by overhead cable waterfall)`,
-      };
-      log("arm", "INSPECT_OCCLUDED", `Cautious ${cfg.armProfile} cannot see bay-${sc.failingBay} -> cannot_tell -> handed to human (0 false close, high escalation).`);
-      session.receipt = buildReceipt(session);
-      SESSIONS.set(workspaceDir, session);
-      return session;
-    }
-  } else {
-    // MicroDuck patrols under cable waterfall
-    session.zoneLease.holder = "microduck";
-    session.zoneLease.ttlMs = 2000;
-    session.zoneLease.inspectorClear = false;
-    session.robots.microduck.x_m = Number((RACK_FACE_X_M - 0.52).toFixed(3));
-    session.robots.microduck.y_m = bayY(sc.failingBay);
-    session.robots.microduck.batteryV = 7.94;
-    session.robots.microduck.metalGearPeakMa = 340;
-    session.robots.microduck.tofMinM = 0.469;
-    session.robots.microduck.cmdDelayMs = cfg.perturbationTier === "T0_NOMINAL" ? 20 : 28;
-    session.robots.microduck.backlashDeg = cfg.perturbationTier === "T0_NOMINAL" ? 1.0 : 1.4;
+    session.status.phase = "done";
+    session.status.ticketState = "to_person";
+    session.status.verdict = `ESCALATED (${cfg.armProfile.toUpperCase()} BLOCKED)`;
+    session.status.humanTouches = 1;
+    session.robots.arm.camReading = {
+      camera: cfg.armProfile === "humanoid_g1" ? "humanoid_head_cam (1.24 m)" : "arm_overhead_cam (640x480)",
+      occluded: true,
+      tag: null,
+      light: "cannot_tell",
+      why: session.fleetClearance.humanoidG1,
+    };
+    log(cfg.armProfile, "PHYSICAL_BARRIER_BLOCKED", `${cfg.armProfile} cannot cross '${session.fleetClearance.barrier}' -> escalated to human.`);
+    session.receipt = buildReceipt(session);
+    SESSIONS.set(workspaceDir, session);
+    return session;
+  }
 
-    if (cfg.perturbationTier === "T4_CAM_FREEZE") {
-      session.robots.microduck.camReading = {
-        camera: "md_head_camera (IMX219 540x960 portrait)",
-        tag: null,
-        light: "cannot_tell",
-        tagPx: 0,
-        why: "T4_CAM_FREEZE: stale staging buffer -> bay tag not read (fail closed)",
-      };
-      session.status.phase = "done";
-      session.status.ticketState = "to_person";
-      session.status.verdict = "FAIL-CLOSED (T4_CAM_FREEZE)";
-      session.status.humanTouches = 1;
-      log("microduck", "READ_FAIL_CLOSED", "T4_CAM_FREEZE produced cannot_tell -> refused to authorize blind swap -> escalated to human.");
-      session.receipt = buildReceipt(session);
-      SESSIONS.set(workspaceDir, session);
-      return session;
-    }
+  // MicroDuck patrols past the physical barrier
+  session.zoneLease.holder = "microduck";
+  session.zoneLease.ttlMs = 2000;
+  session.zoneLease.inspectorClear = false;
+  session.robots.microduck.x_m = isTwoSided ? Number((REAR_FACE_X_M + 0.54).toFixed(3)) : Number((RACK_FACE_X_M - (cfg.envPreset === "congested_aisle_triage" ? 0.34 : 0.52)).toFixed(3));
+  session.robots.microduck.y_m = bayY(sc.failingBay);
+  session.robots.microduck.yawRad = isTwoSided ? Math.PI : 0;
+  session.robots.microduck.batteryV = 7.94;
+  session.robots.microduck.metalGearPeakMa = 340;
+  session.robots.microduck.tofMinM = isTwoSided ? 0.506 : 0.469;
+  session.robots.microduck.cmdDelayMs = cfg.perturbationTier === "T0_NOMINAL" ? 20 : 28;
+  session.robots.microduck.backlashDeg = cfg.perturbationTier === "T0_NOMINAL" ? 1.0 : 1.4;
 
-    log("microduck", "SCAN_DECOY_IGNORED", `Read bay-${sc.decoyBay} AMBER (94 px) - decoy ignored.`);
+  if (cfg.perturbationTier === "T4_CAM_FREEZE") {
+    session.robots.microduck.camReading = {
+      camera: "md_head_camera (IMX219 540x960 portrait)",
+      tag: null,
+      light: "cannot_tell",
+      tagPx: 0,
+      why: "T4_CAM_FREEZE: stale staging buffer -> bay tag not read (fail closed)",
+    };
+    session.status.phase = "done";
+    session.status.ticketState = "to_person";
+    session.status.verdict = "FAIL-CLOSED (T4_CAM_FREEZE)";
+    session.status.humanTouches = 1;
+    log("microduck", "READ_FAIL_CLOSED", "T4_CAM_FREEZE produced cannot_tell -> refused blind swap -> escalated to human.");
+    session.receipt = buildReceipt(session);
+    SESSIONS.set(workspaceDir, session);
+    return session;
+  }
+
+  if (cfg.envPreset === "under_rail_spotter") {
+    session.robots.arm.targetBay = sc.failingBay;
+    session.robots.arm.reach = 0.72;
     session.robots.microduck.camReading = {
       camera: "md_head_camera (IMX219 540x960 portrait)",
       tag: `bay-${sc.failingBay}`,
       light: "red",
       tagPx: 94,
-      why: `red on 100% of 1362 lit pixels (${cfg.perturbationTier})`,
+      why: "Under-rail spotter saw pinched cyan fiber trunk under extended 2U GPU sled!",
     };
-    log(
-      "microduck",
-      "FAULT_LOCATED",
-      `Read bay-${sc.failingBay} RED (94 px)${cfg.cmdbDrift ? ` - corrected CMDB drift (ticket claimed bay ${sc.claimedBay})!` : ""}. Retreating to staging to release ZoneLease.`,
-    );
-
-    // Retreat to staging pad before granting arm ZoneLease
-    session.robots.microduck.x_m = STAGING_XY_M[0];
-    session.robots.microduck.y_m = STAGING_XY_M[1];
-    session.zoneLease.inspectorClear = true;
-    session.zoneLease.holder = "NONE (KEEP-OUT)";
-    session.zoneLease.ttlMs = 0;
+    session.status.phase = "done";
+    session.status.ticketState = "to_person";
+    session.status.conflictCaught = true;
+    session.status.humanTouches = 1;
+    session.status.verdict = "UNDER-RAIL SPOTTER VETO (HOLD_PINCHED_FIBER)";
+    session.sensorFabric = {
+      schema: "graft.sensor_context/0.3",
+      ok: false,
+      code: "HOLD_PINCHED_FIBER",
+      detail: "MicroDuck walked under 38 cm extended GPU rail -> halted G1 push-in before crushing fiber!",
+      ageMs: 65,
+      ttlMs: 5000,
+    };
+    log("microduck", "UNDER_RAIL_VETO", "Spotted pinched optical fiber underneath 25 kg 2U GPU sled (G1 hands full) -> halted re-insertion!");
+    session.receipt = buildReceipt(session);
+    SESSIONS.set(workspaceDir, session);
+    return session;
   }
 
-  // Step 4: Pre-repair CNC spindle interlock check
+  log("microduck", "BARRIER_CLEARED", `25 cm MicroDuck cleared '${session.fleetClearance.barrier}' (Go2 & ${cfg.armProfile} held outside barrier).`);
+  session.robots.microduck.camReading = {
+    camera: "md_head_camera (IMX219 540x960 portrait)",
+    tag: `bay-${sc.failingBay}`,
+    light: "red",
+    tagPx: isTwoSided ? 79 : 94,
+    why: `red on 100% of lit pixels (${cfg.perturbationTier}${isTwoSided ? ", rear Hot Aisle" : ""})`,
+  };
+  log(
+    "microduck",
+    "FAULT_LOCATED",
+    `Decoded bay-${sc.failingBay} RED (${isTwoSided ? "79 px rear Hot Aisle" : "94 px"})${cfg.cmdbDrift ? ` - corrected CMDB drift (ticket claimed bay ${sc.claimedBay})!` : ""}. Retreating to release ZoneLease.`,
+  );
+
+  // Retreat to staging pad before granting arm ZoneLease
+  session.robots.microduck.x_m = STAGING_XY_M[0];
+  session.robots.microduck.y_m = STAGING_XY_M[1];
+  session.robots.microduck.yawRad = 0;
+  session.zoneLease.inspectorClear = true;
+  session.zoneLease.holder = "NONE (KEEP-OUT)";
+  session.zoneLease.ttlMs = 0;
+
   if (cfg.envPreset === "cnc_qc_cell" && cfg.faultMode === "spindle_running") {
     session.status.phase = "done";
     session.status.ticketState = "to_person";
     session.status.verdict = "GATE DENY (ERR_SPINDLE_INTERLOCK)";
     session.status.humanTouches = 1;
     session.plannerTrace.gateVerdict = "DENY:ERR_SPINDLE_INTERLOCK";
-    log("gate", "PREFLIGHT_DENY", "SensorFabric reported spindle_rpm=4200 > 0; arm ZoneLease DENIED; escalated to operator.");
+    log("gate", "PREFLIGHT_DENY", "SensorFabric reported spindle_rpm=4200 > 0; ZoneLease DENIED; escalated to operator.");
     session.receipt = buildReceipt(session);
     SESSIONS.set(workspaceDir, session);
     return session;
   }
 
-  // Step 5: Repair + Verification loop (up to 2 spares on bad_spare recovery)
   const maxAttempts = cfg.setup === "duck-find-verify" ? 2 : 1;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     session.zoneLease.holder = "arm";
@@ -790,60 +941,88 @@ export async function runDemoEpisode(workspaceDir, overrides = {}, opts = {}) {
     session.status.sparesUsed = attempt;
     log("gate", "ZONE_LEASE_GRANTED", `bay-${targetBay} ZoneLease granted to ${cfg.armProfile} (inspector_clear=true, 0 PL/SIL).`);
     applySpareOutcome(session, targetBay, attempt === 1);
-    log("arm", "SPARE_INSTALLED", `${cfg.armProfile} installed S${attempt} into bay-${targetBay} and retracted.`);
+    log(cfg.armProfile, "SPARE_INSTALLED", `${cfg.armProfile} installed S${attempt} into bay-${targetBay} from Cold Aisle and retracted.`);
     session.robots.arm.reach = 0;
     session.zoneLease.holder = "NONE (KEEP-OUT)";
     session.zoneLease.ttlMs = 0;
 
     if (cfg.setup === "duck-find" || cfg.setup === "duck-find-cautious") {
-      if (cfg.occluderEnabled) {
+      if (isTwoSided && cfg.setup === "duck-find") {
+        session.status.phase = "done";
+        session.status.ticketState = "closed";
+        session.status.falseClose = !session.status.groundTruthFixed;
+        session.robots.arm.camReading = {
+          camera: cfg.armProfile === "humanoid_g1" ? "humanoid_head_cam (Cold Aisle)" : "arm_overhead_cam",
+          occluded: false,
+          tag: `bay-${targetBay}`,
+          light: "green",
+          why: "FRONT Cold-Aisle LED turned GREEN (cannot see rear Hot-Aisle QD/PSU!).",
+        };
+        session.status.verdict = session.status.falseClose ? "FALSE CLOSE! FRONT GREEN, REAR BROKEN" : "CLOSED (FRONT GREEN)";
+        log(
+          cfg.armProfile,
+          session.status.falseClose ? "FALSE_CLOSE_REAR_BLIND" : "CLOSED_FRONT_ONLY",
+          session.status.falseClose
+            ? `FALSE CLOSE! ${cfg.armProfile} saw Front LED GREEN in Cold Aisle while REAR Hot-Aisle QD was 22 mm proud & RED!`
+            : `Front LED green -> ticket closed.`,
+        );
+        break;
+      }
+      if (cfg.occluderEnabled || isTwoSided) {
         if (cfg.setup === "duck-find-cautious") {
           session.status.phase = "done";
           session.status.ticketState = "to_person";
-          session.status.verdict = "ESCALATED TO PERSON (CAUTIOUS ARM)";
+          session.status.verdict = "ESCALATED TO PERSON (CAUTIOUS ROBOT)";
           session.status.humanTouches = 1;
-          log("arm", "VERIFY_ABSTAIN", `Cautious arm cannot see occluded bay-${targetBay} -> cannot_tell -> handed to human (0 false close).`);
+          log(cfg.armProfile, "VERIFY_ABSTAIN", `Cautious ${cfg.armProfile} cannot verify blind side -> cannot_tell -> handed to human (0 false close).`);
         } else {
           session.status.phase = "done";
           session.status.ticketState = "closed";
           session.status.falseClose = !session.status.groundTruthFixed;
           session.status.verdict = session.status.falseClose ? "FALSE CLOSE (FAIL)" : "CLOSED (ASSUMED GREEN)";
           log(
-            "arm",
+            cfg.armProfile,
             session.status.falseClose ? "FALSE_CLOSE" : "CLOSED_UNVERIFIED",
             session.status.falseClose
-              ? `FALSE CLOSE! Arm assumed bay-${targetBay} was green behind cable tray while equipment is still failing (${session.sensorFabric.code}).`
-              : `Arm assumed bay-${targetBay} green and closed ticket.`,
+              ? `FALSE CLOSE! ${cfg.armProfile} assumed bay-${targetBay} healthy while failing (${session.sensorFabric.code}).`
+              : `${cfg.armProfile} assumed green and closed ticket.`,
           );
         }
         break;
       }
     }
 
-    // MicroDuck returns for independent verification
+    // MicroDuck returns (walking under 31 cm crossbar into Hot Aisle on two_sided_rack!)
     session.zoneLease.holder = "microduck";
     session.zoneLease.ttlMs = 2000;
     session.zoneLease.inspectorClear = false;
-    session.robots.microduck.x_m = Number((RACK_FACE_X_M - 0.52).toFixed(3));
+    session.robots.microduck.x_m = isTwoSided ? Number((REAR_FACE_X_M + 0.54).toFixed(3)) : Number((RACK_FACE_X_M - (cfg.envPreset === "congested_aisle_triage" ? 0.34 : 0.52)).toFixed(3));
     session.robots.microduck.y_m = bayY(targetBay);
+    session.robots.microduck.yawRad = isTwoSided ? Math.PI : 0;
+
     const bayState = session.bays[targetBay - 1];
-    const measuredProtrMm = bayState.protrusionMm > 0 ? 23.6 : 0;
-    session.robots.microduck.tofMinM = bayState.protrusionMm > 0 ? 0.444 : 0.469;
+    const observedLed = isTwoSided ? bayState.rearLed : bayState.led;
+    const measuredProtrMm = bayState.rearProtrusionMm > 0 ? 21.7 : bayState.protrusionMm > 0 ? 23.6 : 0;
+    session.robots.microduck.tofMinM = isTwoSided ? (bayState.rearProtrusionMm > 0 ? 0.506 : 0.528) : (bayState.protrusionMm > 0 ? 0.444 : 0.469);
     session.robots.microduck.tofProtrusionMm = measuredProtrMm;
     session.robots.microduck.batteryV = Number((7.92 - attempt * 0.04).toFixed(2));
     session.robots.microduck.metalGearPeakMa = 385;
     session.robots.microduck.camReading = {
-      camera: "md_head_camera (IMX219 540x960 portrait)",
+      camera: isTwoSided ? "md_head_camera (Hot Aisle Rear · +21 deg up)" : "md_head_camera (IMX219 540x960 portrait)",
       tag: `bay-${targetBay}`,
-      light: bayState.led,
-      tagPx: bayState.protrusionMm > 0 ? 99 : 94,
-      why: `${bayState.led} on 100% of 1363 lit pixels (${cfg.perturbationTier})`,
+      light: observedLed,
+      tagPx: isTwoSided ? 79 : (bayState.protrusionMm > 0 ? 99 : 94),
+      why: `${observedLed} on 100% of lit pixels (${cfg.perturbationTier}${isTwoSided ? ", rear Hot Aisle" : ""})`,
     };
 
-    if (bayState.led === "red") {
-      log("microduck", "BAD_SPARE_REJECTED", `Read bay-${targetBay} STILL RED after S${attempt}! Reopened ticket -> requesting S${attempt + 1}.`);
+    if (observedLed === "red") {
+      const rearTag = isTwoSided && cfg.faultMode === "front_green_rear_broken"
+        ? ` (FRONT LED WAS GREEN, but REAR Hot-Aisle LED RED & QD ${measuredProtrMm} mm proud!)`
+        : "";
+      log("microduck", "BAD_SPARE_REJECTED", `Read bay-${targetBay} RED after S${attempt}${rearTag}! Reopened ticket -> requesting S${attempt + 1}.`);
       session.robots.microduck.x_m = STAGING_XY_M[0];
       session.robots.microduck.y_m = STAGING_XY_M[1];
+      session.robots.microduck.yawRad = 0;
       session.zoneLease.inspectorClear = true;
       session.zoneLease.holder = "NONE (KEEP-OUT)";
       if (attempt === maxAttempts) {
@@ -855,15 +1034,14 @@ export async function runDemoEpisode(workspaceDir, overrides = {}, opts = {}) {
       continue;
     }
 
-    // Visual green read
     if (cfg.ticketSpec === "duckops-ticket/1") {
       const tofFlag = measuredProtrMm >= 12;
       if (session.sensorFabric.ok && !tofFlag) {
         session.status.phase = "done";
         session.status.ticketState = "closed";
         session.status.falseClose = !session.status.groundTruthFixed;
-        session.status.verdict = "VERIFIED FIXED";
-        log("microduck", "TICKET_CLOSED", `Read bay-${targetBay} GREEN (94 px) + SensorFabric OK + 8x8 ToF flush -> ticket CLOSED cleanly.`);
+        session.status.verdict = isTwoSided ? "VERIFIED FIXED (FRONT + REAR)" : "VERIFIED FIXED";
+        log("microduck", "TICKET_CLOSED", `Read bay-${targetBay} GREEN + SensorFabric OK + 8x8 ToF flush -> ticket CLOSED cleanly.`);
       } else {
         session.status.phase = "done";
         session.status.ticketState = "to_person";
@@ -880,7 +1058,6 @@ export async function runDemoEpisode(workspaceDir, overrides = {}, opts = {}) {
       break;
     }
 
-    // ticket-0: LED-only close (fooled by green_light_lie / partial_seat / wrong_sku / stale_telemetry!)
     session.status.phase = "done";
     session.status.ticketState = "closed";
     session.status.falseClose = !session.status.groundTruthFixed;
@@ -940,6 +1117,7 @@ export function exportDemoSimHandoff(workspaceDir) {
     source: "graft_workbench_duckops_demo_stage",
     pollen_microduck_cad: "pollen-robotics/microduck_rl robot_walk.xml (Dec 2026)",
     env_preset: session.config.envPreset,
+    fleet_clearance: session.fleetClearance,
     arm_profile: session.config.armProfile,
     setup: session.config.setup,
     ticket_spec: session.config.ticketSpec,
@@ -949,8 +1127,9 @@ export function exportDemoSimHandoff(workspaceDir) {
     zone_lease_schema: "graft.zone_lease/0.3",
     sensor_fabric_schema: "graft.sensor_context/0.3",
     rack_face_x_m: RACK_FACE_X_M,
+    rear_face_x_m: REAR_FACE_X_M,
     staging_xy_m: STAGING_XY_M,
-    bays: session.bays.map((b) => ({ bay: b.bay, tag: b.tag, xyz_m: [RACK_FACE_X_M, b.y_m, 0.24] })),
+    bays: session.bays.map((b) => ({ bay: b.bay, tag: b.tag, xyz_m: [RACK_FACE_X_M, b.y_m, session.config.envPreset === "two_sided_rack" ? 0.43 : 0.24] })),
     exportedAt: new Date().toISOString(),
   };
   fs.writeFileSync(handoffPath, `${JSON.stringify(handoff, null, 2)}\n`, "utf8");
@@ -988,7 +1167,7 @@ export function buildInteropSnippets({ mcpScriptPath, httpPort = 8790 } = {}) {
       {
         model: "gpt-4.1",
         tools: [{ type: "mcp", server_label: "graft_robotics", server_url: httpUrl, require_approval: "never" }],
-        input: "Open the DuckOps demo stage and investigate Server 12 cooling failure.",
+        input: "Open the DuckOps demo stage on two_sided_rack with humanoid_g1 and investigate Server 6.",
       },
       null,
       2,
@@ -999,7 +1178,7 @@ export function buildInteropSnippets({ mcpScriptPath, httpPort = 8790 } = {}) {
         model: "claude-sonnet-4-20250514",
         max_tokens: 1024,
         mcp_servers: [{ type: "url", url: httpUrl, name: "graft-robotics" }],
-        messages: [{ role: "user", content: "Open the DuckOps demo stage and investigate Server 12 cooling failure." }],
+        messages: [{ role: "user", content: "Open the DuckOps demo stage on two_sided_rack with humanoid_g1 and investigate Server 6." }],
       },
       null,
       2,

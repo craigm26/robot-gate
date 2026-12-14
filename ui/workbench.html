@@ -2990,9 +2990,11 @@
                 <option value="deterministic">Offline Deterministic Rule</option>
               </select>
             </label>
-            <button type="button" class="btn btn-sm btn-primary" id="btnWbDemoBadSpare">Run Bad Spare S1 (RFE Twist)</button>
-            <button type="button" class="btn btn-sm" id="btnWbDemoGreenLie">Run Green-Light Lie (Ticket-1)</button>
-            <button type="button" class="btn btn-sm" id="btnWbDemoArmBlind">Compare Arm Self-Check (False Close)</button>
+            <button type="button" class="btn btn-sm btn-primary" id="btnWbDemoTwoSided">1. Two-Sided Rack (Front Green / Rear Broken)</button>
+            <button type="button" class="btn btn-sm" id="btnWbDemoSubfloor">2. 35 cm Subfloor Leak</button>
+            <button type="button" class="btn btn-sm" id="btnWbDemoUnderRail">3. Under-Rail GPU Spotter</button>
+            <button type="button" class="btn btn-sm" id="btnWbDemoCongested">4. 35 cm Congested Aisle</button>
+            <button type="button" class="btn btn-sm" id="btnWbDemoArmBlind">Compare G1 Front-Only (False Close)</button>
             <button type="button" class="btn btn-sm" id="btnWbDemoHallucination">Test Hallucination Guard</button>
             <button type="button" class="btn btn-sm" id="btnWbDemoSyncSim">Sync MuJoCo Studio</button>
           </div>
@@ -12757,14 +12759,16 @@ claude mcp add graft-robotics -- node scripts/workbench-mcp.mjs</pre>
   }
   function wireDemoTabEvents() {
     const bind = (id, fn) => { const el = $(id); if (el) el.addEventListener("click", fn); };
-    bind("btnWbDemoBadSpare", () => refreshWbDemoTab("run_episode", { faultMode: "bad_spare", setup: "duck-find-verify", ticketSpec: "duckops-ticket/1" }));
-    bind("btnWbDemoGreenLie", () => refreshWbDemoTab("run_episode", { faultMode: "green_light_lie", setup: "duck-find-verify", ticketSpec: "duckops-ticket/1" }));
-    bind("btnWbDemoArmBlind", () => refreshWbDemoTab("run_episode", { faultMode: "bad_spare", setup: "duck-find", ticketSpec: "duckops-ticket/1" }));
+    bind("btnWbDemoTwoSided", () => refreshWbDemoTab("run_episode", { envPreset: "two_sided_rack", armProfile: "humanoid_g1", faultMode: "front_green_rear_broken", setup: "duck-find-verify", ticketSpec: "duckops-ticket/1" }));
+    bind("btnWbDemoSubfloor", () => refreshWbDemoTab("run_episode", { envPreset: "subfloor_plenum", armProfile: "humanoid_g1", faultMode: "clean_spare", setup: "duck-find-verify", ticketSpec: "duckops-ticket/1" }));
+    bind("btnWbDemoUnderRail", () => refreshWbDemoTab("run_episode", { envPreset: "under_rail_spotter", armProfile: "humanoid_g1", faultMode: "bad_spare", setup: "duck-find-verify", ticketSpec: "duckops-ticket/1" }));
+    bind("btnWbDemoCongested", () => refreshWbDemoTab("run_episode", { envPreset: "congested_aisle_triage", armProfile: "humanoid_g1", faultMode: "bad_spare", setup: "duck-find-verify", ticketSpec: "duckops-ticket/1" }));
+    bind("btnWbDemoArmBlind", () => refreshWbDemoTab("run_episode", { envPreset: "two_sided_rack", armProfile: "humanoid_g1", faultMode: "front_green_rear_broken", setup: "duck-find", ticketSpec: "duckops-ticket/1" }));
     bind("btnWbDemoHallucination", () => refreshWbDemoTab("hallucination_guard", {}));
     bind("btnWbDemoSyncSim", () => refreshWbDemoTab("sync_mujoco", {}));
     bind("btnWbOpenDemoCard", () => {
       const prov = $("wbDemoProvider") ? $("wbDemoProvider").value : "auto";
-      bridge.callTool("open_demo_stage", { faultMode: "bad_spare", setup: "duck-find-verify", ticketSpec: "duckops-ticket/1", provider: prov, autoRun: true }).catch(() => {});
+      bridge.callTool("open_demo_stage", { envPreset: "two_sided_rack", armProfile: "humanoid_g1", faultMode: "front_green_rear_broken", setup: "duck-find-verify", ticketSpec: "duckops-ticket/1", provider: prov, autoRun: true }).catch(() => {});
     });
   }
 
