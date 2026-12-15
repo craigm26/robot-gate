@@ -135,6 +135,59 @@ fn check_spoc_authority<'py>(
 }
 
 #[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (
+    active_principal=None,
+    active_role=None,
+    active_scope=None,
+    active_sig_valid=true,
+    active_expired=false,
+    requester_principal="",
+    requester_role="viewer",
+    target_scope="scope://default",
+    action="observe"
+))]
+#[allow(clippy::too_many_arguments)]
+fn check_segment_spoc_authority<'py>(
+    py: Python<'py>,
+    active_principal: Option<&str>,
+    active_role: Option<&str>,
+    active_scope: Option<&str>,
+    active_sig_valid: bool,
+    active_expired: bool,
+    requester_principal: &str,
+    requester_role: &str,
+    target_scope: &str,
+    action: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let v = spoc::check_segment_spoc_authority(
+        active_principal,
+        active_role,
+        active_scope,
+        active_sig_valid,
+        active_expired,
+        requester_principal,
+        requester_role,
+        target_scope,
+        action,
+    );
+    let d = PyDict::new(py);
+    d.set_item("allowed", v.allowed)?;
+    d.set_item("code", v.code)?;
+    d.set_item("reason", v.reason)?;
+    d.set_item("requester_principal", v.requester_principal)?;
+    d.set_item("requester_role", v.requester_role)?;
+    d.set_item("target_scope", v.target_scope)?;
+    d.set_item("action", v.action)?;
+    d.set_item("active_principal", v.active_principal)?;
+    d.set_item("active_role", v.active_role)?;
+    d.set_item("active_scope", v.active_scope)?;
+    d.set_item("zero_pl_sil_credit", v.zero_pl_sil_credit)?;
+    d.set_item("disclaimer", v.disclaimer)?;
+    Ok(d)
+}
+
+#[cfg(feature = "python")]
 #[pymodule]
 fn graft_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
@@ -145,6 +198,7 @@ fn graft_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(check_annex_m_contact, m)?)?;
     m.add_function(wrap_pyfunction!(list_annex_m_regions, m)?)?;
     m.add_function(wrap_pyfunction!(check_spoc_authority, m)?)?;
+    m.add_function(wrap_pyfunction!(check_segment_spoc_authority, m)?)?;
     Ok(())
 }
 
@@ -440,5 +494,250 @@ mod tests {
         let bad_holder = check_spoc_authority(Some("unknown_plc"), "ai_planner");
         assert!(!bad_holder.allowed);
         assert!(bad_holder.reason.starts_with("UNKNOWN_SPOC_HOLDER"));
+    }
+
+    #[test]
+    fn test_segment_spoc_rbac_preemption_scope_and_fail_closed_matrix() {
+        use super::spoc::check_segment_spoc_authority;
+
+        let row3 = "scope://campus-ia/hall-2/pod-a/row-3";
+        let row3_bay = "scope://campus-ia/hall-2/pod-a/row-3/rack-a12";
+        let row1 = "scope://campus-ia/hall-2/pod-a/row-1";
+
+        // 1. AI/MCP requesters ALWAYS fail closed regardless of scope or lease state
+        for (p, r) in [
+            ("ai_planner", "teleoperator"),
+            ("mcp_client", "safety_officer"),
+            ("ai:duckops-agent", "teleoperator"),
+            ("mcp:workbench", "commissioning_admin"),
+            ("op:alice", "ai_planner"),
+            ("op:alice", "mcp_client"),
+            ("", "safety_officer"),
+        ] {
+            let v = check_segment_spoc_authority(
+                None,
+                None,
+                None,
+                true,
+                false,
+                p,
+                r,
+                row3,
+                "observe",
+            );
+            assert!(!v.allowed, "AI/MCP requester ({p}, {r}) must fail closed");
+            assert_eq!(v.code, "SEGMENT_SPOC_AI_DENIED");
+            assert!(v.zero_pl_sil_credit);
+            assert!(!v.disclaimer.contains('\u{2014}'));
+        }
+
+        // 2. RBAC role permissions: viewer can observe and hold, never actuate or preempt
+        assert!(
+            check_segment_spoc_authority(None, None, None, true, false, "op:viewer1", "viewer", row3, "observe")
+                .allowed
+        );
+        assert!(
+            check_segment_spoc_authority(
+                Some("op:alice"),
+                Some("safety_officer"),
+                Some(row3),
+                false, // even tampered lease never blocks software HOLD
+                false,
+                "op:viewer1",
+                "viewer",
+                row3,
+                "hold"
+            )
+            .allowed
+        );
+        let viewer_act = check_segment_spoc_authority(
+            Some("op:viewer1"),
+            Some("viewer"),
+            Some(row3),
+            true,
+            false,
+            "op:viewer1",
+            "viewer",
+            row3,
+            "actuate",
+        );
+        assert!(!viewer_act.allowed);
+        assert_eq!(viewer_act.code, "RBAC_PERMISSION_DENIED");
+
+        // 3. Active holder can actuate on leased scope and child scopes, but another operator is denied
+        let holder_ok = check_segment_spoc_authority(
+            Some("op:alice"),
+            Some("teleoperator"),
+            Some(row3),
+            true,
+            false,
+            "op:alice",
+            "teleoperator",
+            row3_bay,
+            "actuate",
+        );
+        assert!(holder_ok.allowed);
+        assert_eq!(holder_ok.code, "SEGMENT_SPOC_HELD_BY_REQUESTER");
+
+        let other_denied = check_segment_spoc_authority(
+            Some("op:alice"),
+            Some("teleoperator"),
+            Some(row3),
+            true,
+            false,
+            "op:bob",
+            "teleoperator",
+            row3_bay,
+            "actuate",
+        );
+        assert!(!other_denied.allowed);
+        assert_eq!(other_denied.code, "SEGMENT_SPOC_CONFLICT");
+
+        // Disjoint sibling row-1 is unaffected by row-3 lease (for observe/propose)
+        let sibling_obs = check_segment_spoc_authority(
+            Some("op:alice"),
+            Some("teleoperator"),
+            Some(row3),
+            true,
+            false,
+            "op:bob",
+            "teleoperator",
+            row1,
+            "propose",
+        );
+        assert!(sibling_obs.allowed);
+        assert_eq!(sibling_obs.code, "NO_ACTIVE_SEGMENT_SPOC");
+
+        // 4. Supervisor preemption requires strictly higher RBAC rank
+        let peer_preempt = check_segment_spoc_authority(
+            Some("op:alice"),
+            Some("commissioning_admin"),
+            Some(row3),
+            true,
+            false,
+            "op:bob",
+            "commissioning_admin",
+            row3,
+            "preempt",
+        );
+        assert!(!peer_preempt.allowed);
+        assert_eq!(peer_preempt.code, "SEGMENT_SPOC_PREEMPT_DENIED");
+
+        let safety_preempt = check_segment_spoc_authority(
+            Some("op:alice"),
+            Some("commissioning_admin"),
+            Some(row3),
+            true,
+            false,
+            "op:chief",
+            "safety_officer",
+            row3,
+            "preempt",
+        );
+        assert!(safety_preempt.allowed);
+        assert_eq!(safety_preempt.code, "SEGMENT_SPOC_PREEMPT_ALLOWED");
+
+        // 5. Invalid/tampered signature fails closed on overlapping scope
+        let bad_sig = check_segment_spoc_authority(
+            Some("op:alice"),
+            Some("teleoperator"),
+            Some(row3),
+            false,
+            false,
+            "op:alice",
+            "teleoperator",
+            row3_bay,
+            "actuate",
+        );
+        assert!(!bad_sig.allowed);
+        assert_eq!(bad_sig.code, "SEGMENT_SPOC_INVALID_SIGNATURE");
+
+        // 6. Expired lease fails closed for actuation
+        let expired = check_segment_spoc_authority(
+            Some("op:alice"),
+            Some("teleoperator"),
+            Some(row3),
+            true,
+            true,
+            "op:alice",
+            "teleoperator",
+            row3,
+            "actuate",
+        );
+        assert!(!expired.allowed);
+        assert_eq!(expired.code, "SEGMENT_SPOC_LEASE_EXPIRED");
+
+        // 7. Malformed scope URI fails closed
+        let bad_scope = check_segment_spoc_authority(
+            None,
+            None,
+            None,
+            true,
+            false,
+            "op:alice",
+            "teleoperator",
+            "scope://campus-ia/../secret",
+            "observe",
+        );
+        assert!(!bad_scope.allowed);
+        assert_eq!(bad_scope.code, "INVALID_SCOPE_URI");
+
+        // 8. RBAC self-escalation on own lease MUST fail closed (signed lease role caps authority)
+        let esc_lockout = check_segment_spoc_authority(
+            Some("op:alice"),
+            Some("teleoperator"),
+            Some(row3),
+            true,
+            false,
+            "op:alice",
+            "safety_officer",
+            row3_bay,
+            "safety_lockout",
+        );
+        assert!(!esc_lockout.allowed);
+        assert_eq!(esc_lockout.code, "RBAC_PERMISSION_DENIED");
+
+        let esc_comm = check_segment_spoc_authority(
+            Some("op:alice"),
+            Some("teleoperator"),
+            Some(row3),
+            true,
+            false,
+            "op:alice",
+            "commissioning_admin",
+            row3,
+            "commission",
+        );
+        assert!(!esc_comm.allowed);
+        assert_eq!(esc_comm.code, "RBAC_PERMISSION_DENIED");
+
+        let esc_role_only = check_segment_spoc_authority(
+            Some("op:alice"),
+            Some("teleoperator"),
+            Some(row3),
+            true,
+            false,
+            "op:alice",
+            "safety_officer",
+            row3,
+            "actuate",
+        );
+        assert!(!esc_role_only.allowed);
+        assert_eq!(esc_role_only.code, "RBAC_PERMISSION_DENIED");
+
+        // Downward/same-rank read-only observe by holder stays allowed
+        let down_obs = check_segment_spoc_authority(
+            Some("op:alice"),
+            Some("teleoperator"),
+            Some(row3),
+            true,
+            false,
+            "op:alice",
+            "viewer",
+            row3_bay,
+            "observe",
+        );
+        assert!(down_obs.allowed);
+        assert_eq!(down_obs.code, "SEGMENT_SPOC_HELD_BY_REQUESTER");
     }
 }

@@ -43,6 +43,9 @@ class AuditIOStats:
         "append_bytes_read",
         "tail_reads",
         "tail_bytes_read",
+        "tail_cache_hits",
+        "tail_cache_invalidations",
+        "tail_reverified",
         "verify_full",
         "verify_incremental",
         "verify_cache_hits",
@@ -72,9 +75,9 @@ audit_io_stats = AuditIOStats()
 
 @dataclass(frozen=True)
 class _TailState:
-    """The head of a log as this process last wrote it: file identity, size, modification and
-    change times, and hash. The change time also moves when someone edits the file and puts the
-    modification time back."""
+    """The head of a log as this process last wrote or verified it: file identity, size,
+    modification and change times, hash, trailing-newline flag, and tail self-hash status.
+    The change time also moves when someone edits the file and puts the modification time back."""
 
     dev: int
     ino: int
@@ -82,9 +85,49 @@ class _TailState:
     mtime_ns: int
     ctime_ns: int
     head_hash: str
+    ends_with_newline: bool = True
+    tail_verified: bool = True
 
 
 _TAIL_CACHE: dict[str, _TailState] = {}
+
+
+def _stat_matches_tail(cached: _TailState, st: os.stat_result) -> bool:
+    return (cached.dev, cached.ino, cached.size, cached.mtime_ns, cached.ctime_ns) == (
+        st.st_dev,
+        st.st_ino,
+        st.st_size,
+        st.st_mtime_ns,
+        st.st_ctime_ns,
+    )
+
+
+def invalidate_audit_tail_cache(audit_path: Path | None = None) -> None:
+    """Drop cached tail-hash metadata for ``audit_path`` (or all paths when None)."""
+    with _AUDIT_THREAD_LOCK:
+        if audit_path is None:
+            _TAIL_CACHE.clear()
+        else:
+            _TAIL_CACHE.pop(_cache_key(Path(audit_path)), None)
+
+
+def get_audit_tail_cache_entry(audit_path: Path) -> dict[str, Any] | None:
+    """Return a snapshot of the in-memory tail-hash cache entry for ``audit_path``, or None."""
+    key = _cache_key(Path(audit_path))
+    with _AUDIT_THREAD_LOCK:
+        st = _TAIL_CACHE.get(key)
+        if st is None:
+            return None
+        return {
+            "dev": st.dev,
+            "ino": st.ino,
+            "size": st.size,
+            "mtime_ns": st.mtime_ns,
+            "ctime_ns": st.ctime_ns,
+            "head_hash": st.head_hash,
+            "ends_with_newline": st.ends_with_newline,
+            "tail_verified": st.tail_verified,
+        }
 
 
 @dataclass(frozen=True)
@@ -99,17 +142,38 @@ def _compute_record_hash(entry_without_hash: dict[str, Any]) -> str:
     return sha256_canonical(entry_without_hash)
 
 
-def _line_hash(raw: bytes) -> str | None:
-    """The chain hash a complete line carries, or None when the line is blank or damaged."""
+def _line_hash_and_verified(raw: bytes) -> tuple[str | None, bool]:
+    """Return ``(chain_hash, self_hash_valid)`` for a complete line, or ``(None, False)`` when
+    blank or damaged."""
     if not raw.strip():
-        return None
+        return None, False
     try:
         rec = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
-        return None
+        return None, False
     if not isinstance(rec, dict):
-        return None
-    return str(rec.get("hash", GENESIS_HASH))
+        return None, False
+    if "entryHash" in rec or "prevHash" in rec:
+        recorded = rec.get("entryHash")
+        if not isinstance(recorded, str) or not recorded:
+            return str(rec.get("entryHash", GENESIS_HASH)), False
+        body = {k: v for k, v in rec.items() if k not in ("entryHash", "signature")}
+        expected = _compute_record_hash(body)
+        valid = recorded in (expected, expected.removeprefix("sha256:"))
+        return recorded, valid
+    recorded = rec.get("hash")
+    if not isinstance(recorded, str) or not recorded:
+        return str(rec.get("hash", GENESIS_HASH)), False
+    body = {k: v for k, v in rec.items() if k != "hash"}
+    expected = _compute_record_hash(body)
+    valid = recorded in (expected, expected.removeprefix("sha256:"))
+    return recorded, valid
+
+
+def _line_hash(raw: bytes) -> str | None:
+    """The chain hash a complete line carries, or None when the line is blank or damaged."""
+    h, _ = _line_hash_and_verified(raw)
+    return h
 
 
 def _pread(fd: int, size: int, offset: int) -> bytes:
@@ -142,27 +206,73 @@ def _iter_lines_backward(fd: int, size: int, *, stat_field: str):
             yield raw
 
 
+def _scan_tail_hash_verified(
+    fd: int, size: int, *, stat_field: str = "append_bytes_read"
+) -> tuple[str, bool]:
+    """Return ``(tail_hash, tail_verified)`` for the last parseable line, reading backward only
+    as far as needed. A torn or damaged trailing line is skipped (never removed) and marks
+    ``tail_verified=False`` so callers know the tail has unverified damage."""
+    saw_damaged = False
+    for raw in _iter_lines_backward(fd, size, stat_field=stat_field):
+        if not raw.strip():
+            continue
+        h, valid = _line_hash_and_verified(raw)
+        if h is not None:
+            return h, (valid and not saw_damaged)
+        saw_damaged = True
+    return GENESIS_HASH, (not saw_damaged)
+
+
 def _scan_tail_hash(fd: int, size: int, *, stat_field: str = "append_bytes_read") -> str:
     """The hash of the last line that parses, reading only as far back as needed. A torn or
     damaged line is skipped, never removed: verify_audit_chain still reports it."""
-    for raw in _iter_lines_backward(fd, size, stat_field=stat_field):
-        h = _line_hash(raw)
-        if h is not None:
-            return h
-    return GENESIS_HASH
+    h, _ = _scan_tail_hash_verified(fd, size, stat_field=stat_field)
+    return h
 
 
 def read_audit_tail_hash(audit_path: Path) -> str:
-    """The hash a new row would chain from (the last line that parses), read from the end."""
-    try:
-        fd = os.open(audit_path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
-    except FileNotFoundError:
-        return GENESIS_HASH
-    try:
-        audit_io_stats.add("tail_reads")
-        return _scan_tail_hash(fd, os.fstat(fd).st_size, stat_field="tail_bytes_read")
-    finally:
-        os.close(fd)
+    """The hash a new row would chain from (the last line that parses), cached O(1) by file
+    identity, size, mtime and ctime, and invalidated + re-verified on external truncation or
+    modification."""
+    key = _cache_key(audit_path)
+    with _AUDIT_THREAD_LOCK:
+        try:
+            fd = os.open(audit_path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        except FileNotFoundError:
+            if _TAIL_CACHE.pop(key, None) is not None:
+                audit_io_stats.add("tail_cache_invalidations")
+            return GENESIS_HASH
+        try:
+            st = os.fstat(fd)
+            cached = _TAIL_CACHE.get(key)
+            if st.st_size == 0:
+                if cached is not None:
+                    _TAIL_CACHE.pop(key, None)
+                    audit_io_stats.add("tail_cache_invalidations")
+                return GENESIS_HASH
+            if cached is not None and _stat_matches_tail(cached, st):
+                audit_io_stats.add("tail_cache_hits")
+                return cached.head_hash
+            if cached is not None:
+                _TAIL_CACHE.pop(key, None)
+                audit_io_stats.add("tail_cache_invalidations")
+            audit_io_stats.add("tail_reads")
+            head_hash, tail_verified = _scan_tail_hash_verified(fd, st.st_size, stat_field="tail_bytes_read")
+            ends_nl = _pread(fd, 1, st.st_size - 1) == b"\n"
+            audit_io_stats.add("tail_reverified")
+            _TAIL_CACHE[key] = _TailState(
+                st.st_dev,
+                st.st_ino,
+                st.st_size,
+                st.st_mtime_ns,
+                st.st_ctime_ns,
+                head_hash,
+                ends_with_newline=ends_nl,
+                tail_verified=tail_verified,
+            )
+            return head_hash
+        finally:
+            os.close(fd)
 
 
 def read_audit_tail_records(
@@ -262,14 +372,21 @@ def append_audit_records(
                 cached = _TAIL_CACHE.get(key)
                 needs_newline = False
                 if st.st_size == 0:
+                    if cached is not None:
+                        _TAIL_CACHE.pop(key, None)
+                        audit_io_stats.add("tail_cache_invalidations")
                     prev_hash = GENESIS_HASH
-                elif cached is not None and (
-                    cached.dev, cached.ino, cached.size, cached.mtime_ns, cached.ctime_ns
-                ) == (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns):
+                elif cached is not None and _stat_matches_tail(cached, st):
                     prev_hash = cached.head_hash
+                    needs_newline = not cached.ends_with_newline
+                    audit_io_stats.add("tail_cache_hits")
                 else:
+                    if cached is not None:
+                        _TAIL_CACHE.pop(key, None)
+                        audit_io_stats.add("tail_cache_invalidations")
                     audit_io_stats.add("append_tail_scans")
-                    prev_hash = _scan_tail_hash(fd, st.st_size)
+                    prev_hash, _tail_ok = _scan_tail_hash_verified(fd, st.st_size, stat_field="append_bytes_read")
+                    audit_io_stats.add("tail_reverified")
                     needs_newline = _pread(fd, 1, st.st_size - 1) != b"\n"
                 records: list[dict[str, Any]] = []
                 chunks: list[bytes] = [b"\n"] if needs_newline else []
@@ -292,7 +409,14 @@ def append_audit_records(
                     view = view[n or 0 :]
                 after = os.fstat(fd)
                 _TAIL_CACHE[key] = _TailState(
-                    after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns, prev_hash
+                    after.st_dev,
+                    after.st_ino,
+                    after.st_size,
+                    after.st_mtime_ns,
+                    after.st_ctime_ns,
+                    prev_hash,
+                    ends_with_newline=True,
+                    tail_verified=True,
                 )
                 audit_io_stats.add("appends", len(records))
                 return records

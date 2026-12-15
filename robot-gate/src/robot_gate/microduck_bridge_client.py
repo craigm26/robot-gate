@@ -20,6 +20,8 @@ import json
 import math
 import os
 import socket
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -35,6 +37,34 @@ PAIRING_FILENAME: str = "microduck_pairing.json"
 MAX_VX_MPS: float = microduck_facts.MAX_VX_MPS
 MAX_VY_MPS: float = microduck_facts.MAX_VY_MPS
 MAX_VYAW_RPS: float = microduck_facts.MAX_VYAW_RPS
+MAX_MICRODUCK_DURATION_S: float = 5.0
+DEFAULT_DRIVE_CADENCE_S: float = 0.05
+
+
+def clamp_microduck_twist(
+    vx: float = 0.0,
+    vy: float = 0.0,
+    vyaw: float = 0.0,
+    duration_s: float = 0.0,
+    *,
+    max_duration_s: float = MAX_MICRODUCK_DURATION_S,
+) -> dict[str, float]:
+    """Validate finite numeric inputs and monotonically clamp MicroDuck velocity and duration."""
+    for name, val in (("vx", vx), ("vy", vy), ("vyaw", vyaw), ("duration_s", duration_s)):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise ValueError(f"{name} must be a finite number (got {val!r})")
+    dur = float(duration_s)
+    if dur < 0.0:
+        raise ValueError(f"duration_s must be >= 0 (got {duration_s!r})")
+    cap_dur = float(max_duration_s)
+    if not math.isfinite(cap_dur) or cap_dur <= 0.0:
+        cap_dur = MAX_MICRODUCK_DURATION_S
+    return {
+        "vx": max(-MAX_VX_MPS, min(MAX_VX_MPS, float(vx))),
+        "vy": max(-MAX_VY_MPS, min(MAX_VY_MPS, float(vy))),
+        "vyaw": max(-MAX_VYAW_RPS, min(MAX_VYAW_RPS, float(vyaw))),
+        "duration_s": min(dur, cap_dur),
+    }
 
 
 def _utc_now() -> str:
@@ -155,6 +185,10 @@ class MicroDuckBridgeClient:
             self._sock = None
         self._buf = b""
 
+    @property
+    def is_connected(self) -> bool:
+        return self._sock is not None
+
     def _read_json_line(self) -> dict[str, Any]:
         if self._sock is None:
             raise MicroDuckBridgeError("Client is not connected")
@@ -232,6 +266,149 @@ class MicroDuckBridgeClient:
             }
         )
         return self.call("robot.stop", {})
+
+    def drive(
+        self,
+        vx: float,
+        vy: float = 0.0,
+        vyaw: float = 0.0,
+        duration_s: float = 0.0,
+        *,
+        cadence_s: float = DEFAULT_DRIVE_CADENCE_S,
+        should_abort: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Drive a bounded clamped twist for ``duration_s`` seconds, always ending with ``stop()``."""
+        clamped = clamp_microduck_twist(vx, vy, vyaw, duration_s)
+        step_s = max(0.01, float(cadence_s))
+        ticks = max(1, int(round(clamped["duration_s"] / step_s))) if clamped["duration_s"] > 0.0 else 1
+        aborted = False
+        sent_ticks = 0
+        try:
+            for idx in range(ticks):
+                if should_abort is not None and should_abort():
+                    aborted = True
+                    break
+                self.move(clamped["vx"], clamped["vy"], clamped["vyaw"])
+                sent_ticks += 1
+                if clamped["duration_s"] > 0.0 and idx + 1 < ticks:
+                    time.sleep(step_s)
+        finally:
+            self.stop()
+        return {
+            "ok": not aborted,
+            "aborted": aborted,
+            "ticks": sent_ticks,
+            "clamped": clamped,
+            "software_pl_sil_credit": 0,
+            "is_hardware_estop": False,
+        }
+
+
+class MockMicroDuckBridgeClient:
+    """Injectable offline MicroDuck bridge client for deterministic testing (0 PL/SIL)."""
+
+    def __init__(
+        self,
+        *,
+        connected: bool = True,
+        battery_volts: float = 7.6,
+        battery_percent: int = 82,
+        loop_hz: float = 50.0,
+        fail_health: bool = False,
+        fail_move: bool = False,
+        simulate_sleep: bool = False,
+    ) -> None:
+        self._connected = bool(connected)
+        self.battery_volts = float(battery_volts)
+        self.battery_percent = int(battery_percent)
+        self.loop_hz = float(loop_hz)
+        self.fail_health = bool(fail_health)
+        self.fail_move = bool(fail_move)
+        self.simulate_sleep = bool(simulate_sleep)
+        self.calls: list[dict[str, Any]] = []
+        self.greeting: dict[str, Any] | None = {"transport": "mock", "bridge": "mock-microduck/1"}
+
+    @property
+    def is_connected(self) -> bool:
+        return self._connected
+
+    def connect(self) -> dict[str, Any]:
+        self._connected = True
+        return dict(self.greeting or {})
+
+    def close(self) -> None:
+        self._connected = False
+
+    def health(self) -> dict[str, Any]:
+        self.calls.append({"method": "robot.health"})
+        if not self._connected or self.fail_health:
+            raise MicroDuckBridgeError("mock microduck bridge unreachable")
+        return {
+            "ok": True,
+            "loop_hz": self.loop_hz,
+            "missed_ticks": 0,
+            "battery": {"volts": self.battery_volts, "percent": self.battery_percent},
+            "sensors": {"imu": "ready", "bus": "ok"},
+            "envelope": {
+                "max_vx_mps": MAX_VX_MPS,
+                "max_vy_mps": MAX_VY_MPS,
+                "max_vyaw_rps": MAX_VYAW_RPS,
+            },
+            "software_pl_sil_credit": 0,
+            "is_hardware_estop": False,
+        }
+
+    def move(self, vx: float, vy: float = 0.0, vyaw: float = 0.0) -> None:
+        if not self._connected or self.fail_move:
+            raise MicroDuckBridgeError("mock microduck bridge move failed")
+        clamped = clamp_microduck_twist(vx, vy, vyaw, 0.0)
+        self.calls.append(
+            {
+                "method": "robot.move",
+                "vx": clamped["vx"],
+                "vy": clamped["vy"],
+                "vyaw": clamped["vyaw"],
+            }
+        )
+
+    def stop(self) -> dict[str, Any]:
+        self.calls.append({"method": "robot.stop"})
+        if not self._connected:
+            raise MicroDuckBridgeError("mock microduck bridge disconnected")
+        return {"ok": True, "stopped": True, "software_pl_sil_credit": 0, "is_hardware_estop": False}
+
+    def drive(
+        self,
+        vx: float,
+        vy: float = 0.0,
+        vyaw: float = 0.0,
+        duration_s: float = 0.0,
+        *,
+        cadence_s: float = DEFAULT_DRIVE_CADENCE_S,
+        should_abort: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        clamped = clamp_microduck_twist(vx, vy, vyaw, duration_s)
+        aborted = False
+        sent_ticks = 0
+        try:
+            if should_abort is not None and should_abort():
+                aborted = True
+            else:
+                self.move(clamped["vx"], clamped["vy"], clamped["vyaw"])
+                sent_ticks = 1
+                if self.simulate_sleep and clamped["duration_s"] > 0.0:
+                    time.sleep(min(clamped["duration_s"], float(cadence_s)))
+        finally:
+            if self._connected:
+                self.stop()
+        return {
+            "ok": not aborted,
+            "aborted": aborted,
+            "ticks": sent_ticks,
+            "clamped": clamped,
+            "software_pl_sil_credit": 0,
+            "is_hardware_estop": False,
+        }
 
 
 def resolve_token(token: str | None = None, token_file: str | Path | None = None) -> str | None:

@@ -29,6 +29,8 @@ Mandatory Safety Boundary:
 from __future__ import annotations
 
 import json
+import os
+import secrets
 import threading
 import time
 import uuid
@@ -46,6 +48,9 @@ from .bounded_bridge import canonical_json_bytes, sha256_canonical
 INTENT_PROPOSAL_SCHEMA = "graft.intent_proposal/0.3"
 CAUSAL_RECEIPT_SCHEMA = "graft.causal_receipt/0.3"
 ZONE_LEASE_SNAPSHOT_SCHEMA = "graft.zone_leases/0.3"
+ZONE_LEASE_JOURNAL_SCHEMA = "graft.zone_lease_journal/0.3"
+ZONE_LEASE_JOURNAL_FILENAME = "zone_leases.json"
+ERR_ZONE_LEASE_DAEMON_RESTART = "DAEMON_RESTART_KEEP_OUT"
 TRUSTED_PEERS_SCHEMA = "graft.trusted_peers/0.3"
 TRUSTED_PEERS_FILENAME = "trusted_peers.json"
 
@@ -1271,6 +1276,7 @@ class ZoneLease:
     renew_count: int = 0
     revoked: bool = False
     revocation_reason: str | None = None
+    boot_id: str | None = None
 
     def is_active(self, now_monotonic_s: float | None = None) -> bool:
         if self.revoked:
@@ -1299,6 +1305,7 @@ class ZoneLease:
             "renew_count": self.renew_count,
             "revoked": self.revoked,
             "revocation_reason": self.revocation_reason,
+            "boot_id": self.boot_id,
         }
 
 
@@ -1322,6 +1329,33 @@ class ZoneLeaseResult:
         }
 
 
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write a JSON document using temp-file + fsync + os.replace (mode 0600)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}-{secrets.token_hex(6)}")
+    raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        view = memoryview(raw)
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
+        os.fsync(fd)
+    except Exception:
+        os.close(fd)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
 class ZoneLeaseManager:
     """Time-bounded shared-space mutual exclusion manager (monotonic clock, fail-closed).
 
@@ -1329,6 +1363,11 @@ class ZoneLeaseManager:
     unless the querying robot holds a valid, non-expired, non-revoked lease.
     TTLs are strictly clamped to `[500, 5000] ms` using `time.monotonic()`,
     making lease expiry immune to NTP wall-clock jumps.
+
+    When `journal_path` is provided, every state change is atomically persisted to disk
+    together with a per-daemon `boot_id` nonce. On reload/restart, prior leases are NEVER
+    resumed: every prior lease is explicitly revoked to `KEEP_OUT` (`DAEMON_RESTART_KEEP_OUT`)
+    and audited (`restart is never resume` invariant; 0 PL/SIL software credit).
     """
 
     def __init__(
@@ -1338,15 +1377,210 @@ class ZoneLeaseManager:
         strict_declared_zones: bool = False,
         monotonic_fn: Callable[[], float] | None = None,
         audit_chain: Path | str | list[dict[str, Any]] | Callable[..., Any] | None = None,
+        journal_path: Path | str | None = None,
+        boot_id: str | None = None,
     ) -> None:
         self._monotonic_fn = monotonic_fn or time.monotonic
         self._strict_declared_zones = bool(strict_declared_zones)
         self._audit_chain = audit_chain
+        self._journal_path: Path | None = Path(journal_path) if journal_path is not None else None
+        clean_boot = str(boot_id).strip() if isinstance(boot_id, str) and boot_id.strip() else ""
+        self._boot_id: str = clean_boot or f"boot-{uuid.uuid4().hex[:16]}"
         self._zone_metadata: dict[str, dict[str, Any]] = {}
         self._leases: dict[str, ZoneLease] = {}
+        self._restart_revoked_leases: list[ZoneLease] = []
+        self._prior_boot_id: str | None = None
         self._lock = threading.RLock()
+        if self._journal_path is not None:
+            self._load_journal_fail_closed_locked()
         for z in zones or ():
             self.declare_zone(str(z))
+
+    @property
+    def boot_id(self) -> str:
+        return self._boot_id
+
+    @property
+    def journal_path(self) -> Path | None:
+        return self._journal_path
+
+    @property
+    def prior_boot_id(self) -> str | None:
+        return self._prior_boot_id
+
+    @property
+    def restart_revoked_leases(self) -> tuple[ZoneLease, ...]:
+        with self._lock:
+            return tuple(self._restart_revoked_leases)
+
+    def _serialize_journal_locked(self) -> dict[str, Any]:
+        leases_doc: dict[str, dict[str, Any]] = {}
+        for zid in sorted(self._leases.keys()):
+            lease = self._leases[zid]
+            leases_doc[zid] = {
+                "lease_id": lease.lease_id,
+                "zone_id": lease.zone_id,
+                "holder_robot_id": lease.holder_robot_id,
+                "ttl_ms": lease.ttl_ms,
+                "acquired_at_utc": lease.acquired_at_utc,
+                "renew_count": lease.renew_count,
+                "revoked": lease.revoked,
+                "revocation_reason": lease.revocation_reason,
+                "boot_id": lease.boot_id or self._boot_id,
+            }
+        body: dict[str, Any] = {
+            "schema": ZONE_LEASE_JOURNAL_SCHEMA,
+            "boot_id": self._boot_id,
+            "updated_at_utc": current_utc_iso(),
+            "clock": "monotonic",
+            "fail_closed_default": "KEEP_OUT",
+            "restart_is_never_resume": True,
+            "software_pl_sil_credit": 0,
+            "zones": {k: dict(v) for k, v in sorted(self._zone_metadata.items())},
+            "leases": leases_doc,
+        }
+        body["journal_sha256"] = sha256_canonical(body)
+        return body
+
+    def _persist_journal_locked(self) -> None:
+        if self._journal_path is None:
+            return
+        _atomic_write_json(self._journal_path, self._serialize_journal_locked())
+
+    def _load_journal_fail_closed_locked(self) -> None:
+        """Load any prior ZoneLease journal on boot, NEVER resuming prior leases.
+
+        Every prior lease from a previous daemon boot (or journal reload) is marked
+        expired and revoked to KEEP_OUT, recorded in the audit log, and persisted under
+        this daemon's fresh boot_id. Corrupt or tampered journals fail closed to KEEP_OUT.
+        """
+        jp = self._journal_path
+        if jp is None or not jp.exists():
+            return
+        now = float(self._monotonic_fn())
+        try:
+            raw = json.loads(jp.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("journal root must be a JSON object")
+        except Exception as exc:  # noqa: BLE001 - fail closed on corrupt journal
+            _record_audit(
+                self._audit_chain,
+                event="zone_lease.journal.corrupt",
+                decision="DENY",
+                details={
+                    "boot_id": self._boot_id,
+                    "reason": f"corrupt zone lease journal; all zones fail closed to KEEP_OUT ({exc})",
+                    "fail_closed_default": "KEEP_OUT",
+                    "software_pl_sil_credit": 0,
+                },
+            )
+            self._persist_journal_locked()
+            return
+
+        recorded_sha = raw.get("journal_sha256")
+        body_no_sha = {k: v for k, v in raw.items() if k != "journal_sha256"}
+        digest_valid = isinstance(recorded_sha, str) and recorded_sha == sha256_canonical(body_no_sha)
+        if not digest_valid:
+            _record_audit(
+                self._audit_chain,
+                event="zone_lease.journal.tampered",
+                decision="DENY",
+                details={
+                    "boot_id": self._boot_id,
+                    "reason": "zone lease journal digest mismatch; failing closed to KEEP_OUT",
+                    "fail_closed_default": "KEEP_OUT",
+                    "software_pl_sil_credit": 0,
+                },
+            )
+
+        prior_boot = str(raw.get("boot_id") or "unknown").strip() or "unknown"
+        self._prior_boot_id = prior_boot
+
+        raw_zones = raw.get("zones")
+        if isinstance(raw_zones, dict):
+            for zid, meta in raw_zones.items():
+                clean_zid = str(zid).strip()
+                if clean_zid:
+                    self._zone_metadata[clean_zid] = dict(meta) if isinstance(meta, dict) else {}
+
+        revoked_count = 0
+        raw_leases = raw.get("leases")
+        if isinstance(raw_leases, dict):
+            for zid, entry in raw_leases.items():
+                if not isinstance(entry, dict):
+                    continue
+                clean_zid = str(entry.get("zone_id") or zid).strip()
+                if not clean_zid:
+                    continue
+                if clean_zid not in self._zone_metadata:
+                    self._zone_metadata[clean_zid] = {}
+                lease_id = str(entry.get("lease_id") or f"prior-{uuid.uuid4().hex[:8]}").strip()
+                holder = str(entry.get("holder_robot_id") or "unknown").strip() or "unknown"
+                ttl_ms = _clamp_ttl_ms(entry.get("ttl_ms", DEFAULT_ZONE_LEASE_TTL_MS))
+                acquired_utc = str(entry.get("acquired_at_utc") or current_utc_iso())
+                renew_count = max(0, int(entry.get("renew_count") or 0))
+                lease_boot = str(entry.get("boot_id") or prior_boot).strip() or prior_boot
+                was_revoked = bool(entry.get("revoked", False))
+                prior_reason = entry.get("revocation_reason")
+
+                if was_revoked:
+                    rev_reason = str(prior_reason or ERR_ZONE_LEASE_DAEMON_RESTART)
+                else:
+                    if lease_boot != self._boot_id:
+                        rev_reason = f"{ERR_ZONE_LEASE_DAEMON_RESTART}:prior_boot={lease_boot}"
+                    else:
+                        rev_reason = f"{ERR_ZONE_LEASE_DAEMON_RESTART}:reload_never_resumes"
+
+                revoked_lease = ZoneLease(
+                    lease_id=lease_id,
+                    zone_id=clean_zid,
+                    holder_robot_id=holder,
+                    ttl_ms=ttl_ms,
+                    acquired_monotonic_s=now - 1.0,
+                    expires_monotonic_s=now - 1.0,
+                    acquired_at_utc=acquired_utc,
+                    renew_count=renew_count,
+                    revoked=True,
+                    revocation_reason=rev_reason,
+                    boot_id=lease_boot,
+                )
+                self._leases[clean_zid] = revoked_lease
+                if not was_revoked:
+                    revoked_count += 1
+                    self._restart_revoked_leases.append(revoked_lease)
+                    _record_audit(
+                        self._audit_chain,
+                        event="zone_lease.restart_revoke",
+                        decision="REVOKE",
+                        details={
+                            "zone_id": clean_zid,
+                            "lease_id": lease_id,
+                            "holder_robot_id": holder,
+                            "prior_boot_id": lease_boot,
+                            "boot_id": self._boot_id,
+                            "reason": rev_reason,
+                            "fail_closed_default": "KEEP_OUT",
+                            "restart_is_never_resume": True,
+                            "software_pl_sil_credit": 0,
+                        },
+                    )
+
+        _record_audit(
+            self._audit_chain,
+            event="zone_lease.journal.reload",
+            decision="REVOKE" if revoked_count > 0 else "ALLOW",
+            details={
+                "prior_boot_id": prior_boot,
+                "boot_id": self._boot_id,
+                "revoked_prior_leases": revoked_count,
+                "declared_zones": len(self._zone_metadata),
+                "digest_valid": digest_valid,
+                "fail_closed_default": "KEEP_OUT",
+                "restart_is_never_resume": True,
+                "software_pl_sil_credit": 0,
+            },
+        )
+        self._persist_journal_locked()
 
     def declare_zone(self, zone_id: str, metadata: dict[str, Any] | None = None) -> None:
         zid = str(zone_id).strip()
@@ -1354,6 +1588,7 @@ class ZoneLeaseManager:
             raise ValueError("zone_id must be non-empty")
         with self._lock:
             self._zone_metadata[zid] = dict(metadata or {})
+            self._persist_journal_locked()
 
     def _active_lease_locked(self, zone_id: str, now: float) -> ZoneLease | None:
         lease = self._leases.get(zone_id)
@@ -1421,8 +1656,10 @@ class ZoneLeaseManager:
                 acquired_monotonic_s=now,
                 expires_monotonic_s=now + (clamped_ttl / 1000.0),
                 acquired_at_utc=current_utc_iso(),
+                boot_id=self._boot_id,
             )
             self._leases[zid] = lease
+            self._persist_journal_locked()
             _record_audit(
                 self._audit_chain,
                 event="zone_lease.acquire",
@@ -1432,6 +1669,7 @@ class ZoneLeaseManager:
                     "lease_id": lease.lease_id,
                     "holder_robot_id": holder,
                     "ttl_ms": clamped_ttl,
+                    "boot_id": self._boot_id,
                 },
             )
             return ZoneLeaseResult(
@@ -1487,6 +1725,7 @@ class ZoneLeaseManager:
                 renew_count=current.renew_count + 1,
             )
             self._leases[zid] = renewed
+            self._persist_journal_locked()
             _record_audit(
                 self._audit_chain,
                 event="zone_lease.renew",
@@ -1538,6 +1777,7 @@ class ZoneLeaseManager:
                 )
             released = replace(current, revoked=True, revocation_reason="RELEASED")
             self._leases[zid] = released
+            self._persist_journal_locked()
             _record_audit(
                 self._audit_chain,
                 event="zone_lease.release",
@@ -1581,6 +1821,8 @@ class ZoneLeaseManager:
                             "reason": str(reason),
                         },
                     )
+            if revoked_leases:
+                self._persist_journal_locked()
         return revoked_leases
 
     def is_zone_keepout_for(self, zone_id: str, robot_id: str) -> bool:
@@ -1638,6 +1880,11 @@ class ZoneLeaseManager:
                     }
             return {
                 "schema": ZONE_LEASE_SNAPSHOT_SCHEMA,
+                "boot_id": self._boot_id,
+                "prior_boot_id": self._prior_boot_id,
+                "journal_persisted": self._journal_path is not None,
+                "restart_revoked_count": len(self._restart_revoked_leases),
+                "restart_is_never_resume": True,
                 "clock": "monotonic",
                 "fail_closed_default": "KEEP_OUT",
                 "ttl_bounds_ms": {
@@ -1665,6 +1912,7 @@ __all__ = [
     "ERR_TARGET_MISMATCH",
     "ERR_UNTRUSTED_PEER",
     "ERR_ZONE_LEASE_CONFLICT",
+    "ERR_ZONE_LEASE_DAEMON_RESTART",
     "ERR_ZONE_LEASE_EXPIRED",
     "ERR_ZONE_LEASE_NOT_FOUND",
     "ERR_ZONE_LEASE_REVOKED",
@@ -1678,6 +1926,8 @@ __all__ = [
     "TRUSTED_PEERS_FILENAME",
     "TRUSTED_PEERS_SCHEMA",
     "VALID_PEER_ROLES",
+    "ZONE_LEASE_JOURNAL_FILENAME",
+    "ZONE_LEASE_JOURNAL_SCHEMA",
     "ZONE_LEASE_SNAPSHOT_SCHEMA",
     "CausalReceipt",
     "DelegationGate",

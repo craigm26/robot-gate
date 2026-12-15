@@ -77,6 +77,8 @@ REMOTE_NOC_ACTUATION_AND_ESCALATION_ROUTES: frozenset[str] = frozenset(
         "/v1/chat/command",
         "/v1/autonomy/runner",
         "/v1/interop/propose",
+        "/v1/microduck/propose",
+        "/v1/microduck/execute",
         "/v1/arm",
         "/v1/trust/promote",
         "/v1/trust/request-promotion",
@@ -224,6 +226,9 @@ ROUTE_SCOPES: dict[str, str] = {
     "/v1/check": SCOPE_PROPOSE,
     # Scoped segment HOLD on ShopSwarmBoard (0 PL/SIL, always safety-direction).
     "/v1/swarm/hold": SCOPE_HOLD,
+    # Single-bus-owner MicroDuck routes (propose vs execute authority split).
+    "/v1/microduck/propose": SCOPE_PROPOSE,
+    "/v1/microduck/execute": SCOPE_AUTHORIZE,
 }
 
 #: The reply types a device bearer (a paired phone, straight or through the phone link) may get:

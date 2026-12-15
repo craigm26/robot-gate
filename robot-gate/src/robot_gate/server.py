@@ -171,6 +171,7 @@ from .interop import (
     ERR_ZONE_LEASE_UNAUTHORIZED,
     ISO_13850_INTEROP_SAFETY_BOUNDARY,
     TRUSTED_PEERS_FILENAME,
+    ZONE_LEASE_JOURNAL_FILENAME,
     DelegationGate,
     IntentProposal,
     TrustedPeer,
@@ -193,6 +194,16 @@ from .manifest import (
     write_manifest_text,
 )
 from .mechanics import EndEffectorConfig, GraspIntent, evaluate_grasp_intent
+from . import microduck_facts
+from .microduck_bridge_client import (
+    MAX_MICRODUCK_DURATION_S,
+    MAX_VX_MPS as MICRODUCK_MAX_VX_MPS,
+    MAX_VY_MPS as MICRODUCK_MAX_VY_MPS,
+    MAX_VYAW_RPS as MICRODUCK_MAX_VYAW_RPS,
+    MicroDuckBridgeError,
+    clamp_microduck_twist,
+)
+from .spoc import check_spoc_authority
 from .semantic_guard import (
     RuleBasedVLMStubCritic,
     SemanticActionProposal,
@@ -2200,6 +2211,7 @@ class RobotGateRuntime:
         serving: bool = False,
         cell_scope_uri: str | None = None,
         session_mode: str = SESSION_MODE_LOCAL_LAN,
+        microduck_client: Any = None,
     ) -> None:
         """``serving=True`` only for the gate that ``robot-gate serve`` runs (``create_app``).
         Only that runtime does start-of-gate work: it writes the clear token file, revokes
@@ -2356,7 +2368,14 @@ class RobotGateRuntime:
 
         # Envelope 0.3 Universal Dual-Projection Sensor Fabric & Multi-Robot Interop Gate
         self.sensor_fabric = SensorFabric()
-        self.zone_lease_manager = ZoneLeaseManager(audit_chain=self.root / self.config.audit_path)
+        self.zone_lease_manager = ZoneLeaseManager(
+            audit_chain=self.root / self.config.audit_path,
+            journal_path=(self.root / ".robot-gate" / ZONE_LEASE_JOURNAL_FILENAME) if self.serving else None,
+        )
+        self.microduck_client: Any = microduck_client
+        self._microduck_lock = threading.RLock()
+        self._microduck_proposals: dict[str, dict[str, Any]] = {}
+        self._microduck_proposal_ttl_s: float = 30.0
         self.cell_scope_uri: str | None = normalize_scope_uri(cell_scope_uri)
         self.session_mode: str = normalize_session_mode(session_mode)
         self._hardware_interlock_attestation: HardwareInterlockAttestation | None = None
@@ -3243,6 +3262,708 @@ class RobotGateRuntime:
             **res,
             "local_cell_latched": local_cell_latched,
             "revoked_zone_leases": revoked_zone_leases,
+        }
+
+    # --- P1 MicroDuck Single-Bus-Owner Governance (0 PL/SIL) ---
+
+    def _microduck_limits(self) -> dict[str, float]:
+        return {
+            "max_vx": float(MICRODUCK_MAX_VX_MPS),
+            "max_vy": float(MICRODUCK_MAX_VY_MPS),
+            "max_vyaw": float(MICRODUCK_MAX_VYAW_RPS),
+            "max_duration_s": float(MAX_MICRODUCK_DURATION_S),
+            "battery_floor_v": float(microduck_facts.MIN_BATTERY_V),
+        }
+
+    def _microduck_base_fields(self) -> dict[str, Any]:
+        return {
+            "software_pl_sil_credit": 0,
+            "is_hardware_estop": False,
+            "iso_13850_notice": SAFETY_BOUNDARY_STATEMENT,
+        }
+
+    def _prune_microduck_proposals_locked(self, now_mono: float) -> None:
+        expired_ids = [
+            pid
+            for pid, prop in self._microduck_proposals.items()
+            if now_mono > float(prop.get("expires_mono", 0.0)) or (prop.get("consumed") and len(self._microduck_proposals) > 128)
+        ]
+        for pid in expired_ids:
+            self._microduck_proposals.pop(pid, None)
+
+    def microduck_status(self, *, session_mode: str | None = None) -> dict[str, Any]:
+        """Read-only status for the single-bus-owner MicroDuck bridge (0 PL/SIL)."""
+        eff_mode = session_mode or self.session_mode
+        rid = self._active_robot_id()
+        trust_rec = self.trust_ladder.get(rid)
+        hard_gates = self.sensor_fabric.evaluate_hard_gates()
+        client = self.microduck_client
+        connected = False
+        health_doc: dict[str, Any] | None = None
+        bridge_error: str | None = None
+        if client is not None:
+            if getattr(client, "is_connected", True):
+                try:
+                    raw_health = client.health()
+                    if isinstance(raw_health, dict):
+                        health_doc = dict(raw_health)
+                        connected = bool(raw_health.get("ok", True))
+                    else:
+                        connected = True
+                except Exception as exc:  # noqa: BLE001 - fail closed status probe
+                    connected = False
+                    bridge_error = f"{type(exc).__name__}: {exc}"[:200]
+        if self.estop_latched:
+            state = "held"
+        elif connected:
+            state = "idle"
+        else:
+            state = "disconnected"
+        out: dict[str, Any] = {
+            "ok": True,
+            "connected": connected,
+            "state": state,
+            "held": bool(self.estop_latched),
+            "trust_level": trust_rec.level.name,
+            "session_mode": eff_mode,
+            "limits": self._microduck_limits(),
+            "health": health_doc,
+            "hard_gates": {
+                "passed": bool(hard_gates.get("passed", False)),
+                "violations": list(hard_gates.get("violations") or []),
+            },
+            **self._microduck_base_fields(),
+        }
+        if bridge_error:
+            out["bridge_error"] = bridge_error
+        return out
+
+    def microduck_propose(
+        self,
+        payload: dict[str, Any],
+        *,
+        session_mode: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Validate, monotonically clamp, and gate a MicroDuck command without actuating hardware."""
+        audit_path = self.root / self.config.audit_path
+        base = self._microduck_base_fields()
+        if not isinstance(payload, dict):
+            return 422, {
+                "ok": False,
+                "decision": "DENY",
+                "proposal_id": None,
+                "code": "ERR_INVALID_PAYLOAD",
+                "reason": "request body must be a JSON object",
+                **base,
+            }
+
+        action = str(payload.get("action") or "move").strip().lower()
+        if action not in ("move", "stop"):
+            return 422, {
+                "ok": False,
+                "decision": "DENY",
+                "proposal_id": None,
+                "code": "ERR_INVALID_ACTION",
+                "reason": f"unsupported MicroDuck action {action!r} (expected 'move' or 'stop')",
+                **base,
+            }
+
+        if action == "move":
+            try:
+                clamped = clamp_microduck_twist(
+                    vx=payload.get("vx", 0.0),
+                    vy=payload.get("vy", 0.0),
+                    vyaw=payload.get("vyaw", 0.0),
+                    duration_s=payload.get("duration_s", 0.5),
+                    max_duration_s=MAX_MICRODUCK_DURATION_S,
+                )
+            except ValueError as exc:
+                append_audit_record(
+                    audit_path,
+                    event="microduck.propose",
+                    decision="DENY",
+                    details={"action": action, "code": "ERR_INVALID_NUMERIC", "reason": str(exc)[:240]},
+                )
+                return 422, {
+                    "ok": False,
+                    "decision": "DENY",
+                    "proposal_id": None,
+                    "code": "ERR_INVALID_NUMERIC",
+                    "reason": str(exc),
+                    **base,
+                }
+        else:
+            clamped = {"vx": 0.0, "vy": 0.0, "vyaw": 0.0, "duration_s": 0.0}
+
+        raw_scope = payload.get("scope_uri")
+        try:
+            eff_scope = normalize_scope_uri(raw_scope) if raw_scope is not None else self.cell_scope_uri
+        except ValueError as exc:
+            return 422, {
+                "ok": False,
+                "decision": "DENY",
+                "proposal_id": None,
+                "code": "INVALID_SCOPE_URI",
+                "reason": str(exc),
+                **base,
+            }
+
+        zone_id = payload.get("zone_id") or payload.get("require_zone_lease")
+        actor_id = payload.get("actor_id") or payload.get("robot_id")
+        reason_note = str(payload.get("reason") or "")[:240]
+        requester = str(payload.get("requester") or "ai_planner").strip().lower()
+
+        if action != "stop":
+            if self.estop_latched:
+                msg = f"software HOLD latched ({self.estop_reason or 'hold'}); MicroDuck proposal refused"
+                append_audit_record(
+                    audit_path,
+                    event="microduck.propose",
+                    decision="DENY",
+                    details={"action": action, "code": CODE_SOFTWARE_HOLD_LATCHED, "reason": msg},
+                )
+                return 409, {
+                    "ok": False,
+                    "decision": "HOLD",
+                    "proposal_id": None,
+                    "code": CODE_SOFTWARE_HOLD_LATCHED,
+                    "reason": msg,
+                    **base,
+                }
+
+            held_scope, hold_info = self.swarm_board.is_scope_held(eff_scope)
+            if held_scope:
+                msg = f"segment HOLD active on scope '{(hold_info or {}).get('scope_uri', eff_scope)}'"
+                append_audit_record(
+                    audit_path,
+                    event="microduck.propose",
+                    decision="DENY",
+                    details={"action": action, "code": "ERR_SEGMENT_HOLD_ACTIVE", "scope_uri": eff_scope, "reason": msg},
+                )
+                return 409, {
+                    "ok": False,
+                    "decision": "HOLD",
+                    "proposal_id": None,
+                    "code": "ERR_SEGMENT_HOLD_ACTIVE",
+                    "reason": msg,
+                    **base,
+                }
+
+            fg_ok, fg_code, fg_reason, _ = self.evaluate_local_fabric_and_zone_gates(
+                actor_id=actor_id,
+                zone_id=zone_id,
+            )
+            if not fg_ok:
+                append_audit_record(
+                    audit_path,
+                    event="microduck.propose",
+                    decision="DENY",
+                    details={"action": action, "code": fg_code, "zone_id": zone_id, "reason": fg_reason[:240]},
+                )
+                status = 409 if fg_code == ERR_ZONE_LEASE_CONFLICT else 403
+                return status, {
+                    "ok": False,
+                    "decision": "DENY",
+                    "proposal_id": None,
+                    "code": fg_code,
+                    "reason": fg_reason,
+                    **base,
+                }
+
+            spoc_res = check_spoc_authority(self.root, requester=requester)
+            if not spoc_res.allowed:
+                append_audit_record(
+                    audit_path,
+                    event="microduck.propose",
+                    decision="DENY",
+                    details={"action": action, "code": "ERR_SPOC_DENIED", "reason": spoc_res.reason[:240]},
+                )
+                return 403, {
+                    "ok": False,
+                    "decision": "DENY",
+                    "proposal_id": None,
+                    "code": "ERR_SPOC_DENIED",
+                    "reason": spoc_res.reason,
+                    **base,
+                }
+
+        now_mono = time.monotonic()
+        proposal_id = f"mdprop-{secrets.token_hex(6)}"
+        with self._microduck_lock:
+            self._prune_microduck_proposals_locked(now_mono)
+            self._microduck_proposals[proposal_id] = {
+                "proposal_id": proposal_id,
+                "action": action,
+                "clamped": dict(clamped),
+                "zone_id": str(zone_id).strip() if isinstance(zone_id, str) and zone_id.strip() else None,
+                "actor_id": str(actor_id).strip() if isinstance(actor_id, str) and actor_id.strip() else None,
+                "scope_uri": eff_scope,
+                "requester": requester,
+                "reason": reason_note,
+                "created_mono": now_mono,
+                "expires_mono": now_mono + float(self._microduck_proposal_ttl_s),
+                "consumed": False,
+            }
+
+        trust_level = self.trust_ladder.get(self._active_robot_id()).level.name
+        rec = append_audit_record(
+            audit_path,
+            event="microduck.propose",
+            decision="ALLOW",
+            details={
+                "proposal_id": proposal_id,
+                "action": action,
+                "clamped": clamped,
+                "zone_id": zone_id,
+                "scope_uri": eff_scope,
+                "trust_level": trust_level,
+                "session_mode": session_mode or self.session_mode,
+                "software_pl_sil_credit": 0,
+            },
+        )
+        return 200, {
+            "ok": True,
+            "decision": "ALLOW",
+            "proposal_id": proposal_id,
+            "action": action,
+            "clamped": clamped,
+            "trust_level": trust_level,
+            "expires_in_s": float(self._microduck_proposal_ttl_s),
+            "audit_hash": rec["hash"],
+            **base,
+        }
+
+    def microduck_execute(
+        self,
+        payload: dict[str, Any],
+        *,
+        session_mode: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Execute a previously proposed MicroDuck command through the single-bus-owner client."""
+        audit_path = self.root / self.config.audit_path
+        base = self._microduck_base_fields()
+        if not isinstance(payload, dict):
+            return 422, {
+                "ok": False,
+                "decision": "DENY",
+                "executed": False,
+                "proposal_id": None,
+                "code": "ERR_INVALID_PAYLOAD",
+                "reason": "request body must be a JSON object",
+                **base,
+            }
+
+        proposal_id = str(payload.get("proposal_id") or "").strip() or None
+        raw_action = payload.get("action")
+        requested_action = str(raw_action).strip().lower() if isinstance(raw_action, str) and raw_action.strip() else None
+
+        now_mono = time.monotonic()
+        prop: dict[str, Any] | None = None
+        with self._microduck_lock:
+            self._prune_microduck_proposals_locked(now_mono)
+            if proposal_id is not None:
+                prop = self._microduck_proposals.get(proposal_id)
+                if prop is None:
+                    append_audit_record(
+                        audit_path,
+                        event="microduck.execute",
+                        decision="DENY",
+                        details={"proposal_id": proposal_id, "code": "ERR_PROPOSAL_NOT_FOUND"},
+                    )
+                    return 403, {
+                        "ok": False,
+                        "decision": "DENY",
+                        "executed": False,
+                        "proposal_id": proposal_id,
+                        "code": "ERR_PROPOSAL_NOT_FOUND",
+                        "reason": f"unknown or expired MicroDuck proposal_id {proposal_id!r}",
+                        **base,
+                    }
+                if prop.get("consumed"):
+                    append_audit_record(
+                        audit_path,
+                        event="microduck.execute",
+                        decision="DENY",
+                        details={"proposal_id": proposal_id, "code": "ERR_PROPOSAL_REPLAYED"},
+                    )
+                    return 403, {
+                        "ok": False,
+                        "decision": "DENY",
+                        "executed": False,
+                        "proposal_id": proposal_id,
+                        "code": "ERR_PROPOSAL_REPLAYED",
+                        "reason": f"MicroDuck proposal_id {proposal_id!r} was already consumed (single-use)",
+                        **base,
+                    }
+                if now_mono > float(prop.get("expires_mono", 0.0)):
+                    append_audit_record(
+                        audit_path,
+                        event="microduck.execute",
+                        decision="DENY",
+                        details={"proposal_id": proposal_id, "code": "ERR_PROPOSAL_EXPIRED"},
+                    )
+                    return 403, {
+                        "ok": False,
+                        "decision": "DENY",
+                        "executed": False,
+                        "proposal_id": proposal_id,
+                        "code": "ERR_PROPOSAL_EXPIRED",
+                        "reason": f"MicroDuck proposal_id {proposal_id!r} expired",
+                        **base,
+                    }
+            elif requested_action != "stop":
+                append_audit_record(
+                    audit_path,
+                    event="microduck.execute",
+                    decision="DENY",
+                    details={"action": requested_action, "code": "ERR_PROPOSAL_REQUIRED"},
+                )
+                return 403, {
+                    "ok": False,
+                    "decision": "DENY",
+                    "executed": False,
+                    "proposal_id": None,
+                    "code": "ERR_PROPOSAL_REQUIRED",
+                    "reason": "proposal_id from POST /v1/microduck/propose is required for MicroDuck actuation",
+                    **base,
+                }
+
+        if prop is not None:
+            action = str(prop["action"])
+            if requested_action is not None and requested_action != action:
+                return 403, {
+                    "ok": False,
+                    "decision": "DENY",
+                    "executed": False,
+                    "proposal_id": proposal_id,
+                    "code": "ERR_PROPOSAL_MISMATCH",
+                    "reason": f"execute action {requested_action!r} does not match proposed action {action!r}",
+                    **base,
+                }
+            clamped = dict(prop["clamped"])
+            # Monotonic bounds check: execute may never widen proposed clamped bounds
+            if action == "move" and any(k in payload for k in ("vx", "vy", "vyaw", "duration_s")):
+                try:
+                    req_clamped = clamp_microduck_twist(
+                        vx=payload.get("vx", clamped["vx"]),
+                        vy=payload.get("vy", clamped["vy"]),
+                        vyaw=payload.get("vyaw", clamped["vyaw"]),
+                        duration_s=payload.get("duration_s", clamped["duration_s"]),
+                        max_duration_s=MAX_MICRODUCK_DURATION_S,
+                    )
+                except ValueError as exc:
+                    return 422, {
+                        "ok": False,
+                        "decision": "DENY",
+                        "executed": False,
+                        "proposal_id": proposal_id,
+                        "code": "ERR_INVALID_NUMERIC",
+                        "reason": str(exc),
+                        **base,
+                    }
+                if (
+                    abs(req_clamped["vx"]) > abs(clamped["vx"]) + 1e-9
+                    or abs(req_clamped["vy"]) > abs(clamped["vy"]) + 1e-9
+                    or abs(req_clamped["vyaw"]) > abs(clamped["vyaw"]) + 1e-9
+                    or req_clamped["duration_s"] > clamped["duration_s"] + 1e-9
+                ):
+                    return 403, {
+                        "ok": False,
+                        "decision": "DENY",
+                        "executed": False,
+                        "proposal_id": proposal_id,
+                        "code": "ERR_BOUNDS_WIDENING_FORBIDDEN",
+                        "reason": "execute parameters may never widen proposed MicroDuck bounds",
+                        **base,
+                    }
+                clamped = req_clamped
+            eff_zone = payload.get("zone_id") or payload.get("require_zone_lease") or prop.get("zone_id")
+            eff_actor = payload.get("actor_id") or payload.get("robot_id") or prop.get("actor_id")
+            raw_scope = payload.get("scope_uri")
+            try:
+                eff_scope = normalize_scope_uri(raw_scope) if raw_scope is not None else prop.get("scope_uri")
+            except ValueError as exc:
+                return 422, {
+                    "ok": False,
+                    "decision": "DENY",
+                    "executed": False,
+                    "proposal_id": proposal_id,
+                    "code": "INVALID_SCOPE_URI",
+                    "reason": str(exc),
+                    **base,
+                }
+            requester = str(payload.get("requester") or prop.get("requester") or "ai_planner").strip().lower()
+        else:
+            action = "stop"
+            clamped = {"vx": 0.0, "vy": 0.0, "vyaw": 0.0, "duration_s": 0.0}
+            eff_zone = payload.get("zone_id") or payload.get("require_zone_lease")
+            eff_actor = payload.get("actor_id") or payload.get("robot_id")
+            eff_scope = self.cell_scope_uri
+            requester = str(payload.get("requester") or "ai_planner").strip().lower()
+
+        rid = self._active_robot_id()
+        trust_rec = self.trust_ladder.get(rid)
+
+        if action != "stop":
+            # 1. Re-check HOLD & Segment HOLD (TOCTOU)
+            if self.estop_latched:
+                msg = f"software HOLD latched ({self.estop_reason or 'hold'}); MicroDuck execution refused"
+                append_audit_record(
+                    audit_path,
+                    event="microduck.execute",
+                    decision="DENY",
+                    details={"proposal_id": proposal_id, "code": CODE_SOFTWARE_HOLD_LATCHED, "reason": msg},
+                )
+                return 409, {
+                    "ok": False,
+                    "decision": "HOLD",
+                    "executed": False,
+                    "proposal_id": proposal_id,
+                    "code": CODE_SOFTWARE_HOLD_LATCHED,
+                    "reason": msg,
+                    **base,
+                }
+
+            held_scope, hold_info = self.swarm_board.is_scope_held(eff_scope)
+            if held_scope:
+                msg = f"segment HOLD active on scope '{(hold_info or {}).get('scope_uri', eff_scope)}'"
+                append_audit_record(
+                    audit_path,
+                    event="microduck.execute",
+                    decision="DENY",
+                    details={"proposal_id": proposal_id, "code": "ERR_SEGMENT_HOLD_ACTIVE", "reason": msg},
+                )
+                return 409, {
+                    "ok": False,
+                    "decision": "HOLD",
+                    "executed": False,
+                    "proposal_id": proposal_id,
+                    "code": "ERR_SEGMENT_HOLD_ACTIVE",
+                    "reason": msg,
+                    **base,
+                }
+
+            # 2. Enforce L0_OBSERVE read-only default (live actuation requires L1+)
+            if trust_rec.level == TrustLevel.L0_OBSERVE:
+                msg = (
+                    "Cell is in L0_OBSERVE (read-only); promote to L1_ATOMIC_ASSIST or higher "
+                    "before live MicroDuck actuation"
+                )
+                append_audit_record(
+                    audit_path,
+                    event="microduck.execute",
+                    decision="DENY",
+                    details={
+                        "proposal_id": proposal_id,
+                        "code": "ERR_L0_OBSERVE_ONLY",
+                        "trust_level": trust_rec.level.name,
+                        "reason": msg,
+                    },
+                )
+                return 403, {
+                    "ok": False,
+                    "decision": "DENY",
+                    "executed": False,
+                    "proposal_id": proposal_id,
+                    "code": "ERR_L0_OBSERVE_ONLY",
+                    "reason": msg,
+                    "trust_level": trust_rec.level.name,
+                    **base,
+                }
+
+            # 3. Re-check SensorFabric hard gates & ZoneLease keep-outs (TOCTOU)
+            zones_to_check: list[str | None] = [eff_zone]
+            if prop is not None and prop.get("zone_id") and prop.get("zone_id") != eff_zone:
+                zones_to_check.append(prop.get("zone_id"))
+            for z_check in zones_to_check:
+                fg_ok, fg_code, fg_reason, _ = self.evaluate_local_fabric_and_zone_gates(
+                    actor_id=eff_actor,
+                    zone_id=z_check,
+                )
+                if not fg_ok:
+                    append_audit_record(
+                        audit_path,
+                        event="microduck.execute",
+                        decision="DENY",
+                        details={"proposal_id": proposal_id, "code": fg_code, "zone_id": z_check, "reason": fg_reason[:240]},
+                    )
+                    status = 409 if fg_code == ERR_ZONE_LEASE_CONFLICT else 403
+                    return status, {
+                        "ok": False,
+                        "decision": "DENY",
+                        "executed": False,
+                        "proposal_id": proposal_id,
+                        "code": fg_code,
+                        "reason": fg_reason,
+                        **base,
+                    }
+
+            # 4. Re-check SPOC authority
+            spoc_res = check_spoc_authority(self.root, requester=requester)
+            if not spoc_res.allowed:
+                append_audit_record(
+                    audit_path,
+                    event="microduck.execute",
+                    decision="DENY",
+                    details={"proposal_id": proposal_id, "code": "ERR_SPOC_DENIED", "reason": spoc_res.reason[:240]},
+                )
+                return 403, {
+                    "ok": False,
+                    "decision": "DENY",
+                    "executed": False,
+                    "proposal_id": proposal_id,
+                    "code": "ERR_SPOC_DENIED",
+                    "reason": spoc_res.reason,
+                    **base,
+                }
+
+        client = self.microduck_client
+        if client is None or not getattr(client, "is_connected", True):
+            msg = "MicroDuck bridge client is not connected or configured on this robot-gate daemon"
+            append_audit_record(
+                audit_path,
+                event="microduck.execute",
+                decision="DENY",
+                details={"proposal_id": proposal_id, "action": action, "code": "ERR_MICRODUCK_UNAVAILABLE"},
+            )
+            return 503, {
+                "ok": False,
+                "decision": "DENY",
+                "executed": False,
+                "proposal_id": proposal_id,
+                "code": "ERR_MICRODUCK_UNAVAILABLE",
+                "reason": msg,
+                **base,
+            }
+
+        # Check MicroDuck battery floor before moving
+        if action != "stop":
+            try:
+                health = client.health()
+                bat = health.get("battery") if isinstance(health, dict) else None
+                volts = bat.get("volts") if isinstance(bat, dict) else None
+                if (
+                    volts is not None
+                    and not isinstance(volts, bool)
+                    and isinstance(volts, (int, float))
+                    and math.isfinite(float(volts))
+                    and float(volts) < float(microduck_facts.MIN_BATTERY_V)
+                ):
+                    msg = (
+                        f"MicroDuck battery {float(volts):.2f} V is below conservative floor "
+                        f"{microduck_facts.MIN_BATTERY_V:.1f} V; move refused"
+                    )
+                    append_audit_record(
+                        audit_path,
+                        event="microduck.execute",
+                        decision="DENY",
+                        details={
+                            "proposal_id": proposal_id,
+                            "code": "ERR_MICRODUCK_LOW_BATTERY",
+                            "battery_volts": float(volts),
+                        },
+                    )
+                    return 409, {
+                        "ok": False,
+                        "decision": "DENY",
+                        "executed": False,
+                        "proposal_id": proposal_id,
+                        "code": "ERR_MICRODUCK_LOW_BATTERY",
+                        "reason": msg,
+                        **base,
+                    }
+            except (MicroDuckBridgeError, OSError) as exc:
+                msg = f"MicroDuck bridge health check failed before actuation: {exc}"
+                append_audit_record(
+                    audit_path,
+                    event="microduck.execute",
+                    decision="DENY",
+                    details={"proposal_id": proposal_id, "code": "ERR_MICRODUCK_BRIDGE_ERROR", "reason": msg[:240]},
+                )
+                return 503, {
+                    "ok": False,
+                    "decision": "DENY",
+                    "executed": False,
+                    "proposal_id": proposal_id,
+                    "code": "ERR_MICRODUCK_BRIDGE_ERROR",
+                    "reason": msg,
+                    **base,
+                }
+
+        # Atomically mark single-use proposal consumed before bus dispatch
+        if prop is not None:
+            with self._microduck_lock:
+                if prop.get("consumed"):
+                    return 403, {
+                        "ok": False,
+                        "decision": "DENY",
+                        "executed": False,
+                        "proposal_id": proposal_id,
+                        "code": "ERR_PROPOSAL_REPLAYED",
+                        "reason": f"MicroDuck proposal_id {proposal_id!r} was already consumed",
+                        **base,
+                    }
+                prop["consumed"] = True
+
+        try:
+            if action == "stop":
+                drive_res: dict[str, Any] = {"stopped": True, "bridge": client.stop()}
+            elif hasattr(client, "drive"):
+                drive_res = client.drive(
+                    clamped["vx"],
+                    clamped["vy"],
+                    clamped["vyaw"],
+                    clamped["duration_s"],
+                    should_abort=lambda: bool(self.estop_latched),
+                )
+            else:
+                client.move(clamped["vx"], clamped["vy"], clamped["vyaw"])
+                client.stop()
+                drive_res = {"ok": True, "ticks": 1, "clamped": clamped}
+        except (MicroDuckBridgeError, OSError, ValueError) as exc:
+            msg = f"MicroDuck bridge execution failed: {exc}"
+            append_audit_record(
+                audit_path,
+                event="microduck.execute",
+                decision="DENY",
+                details={"proposal_id": proposal_id, "action": action, "code": "ERR_MICRODUCK_BRIDGE_ERROR", "reason": msg[:240]},
+            )
+            return 503, {
+                "ok": False,
+                "decision": "DENY",
+                "executed": False,
+                "proposal_id": proposal_id,
+                "code": "ERR_MICRODUCK_BRIDGE_ERROR",
+                "reason": msg,
+                **base,
+            }
+
+        rec = append_audit_record(
+            audit_path,
+            event="microduck.execute",
+            decision="ALLOW",
+            details={
+                "proposal_id": proposal_id,
+                "action": action,
+                "clamped": clamped,
+                "zone_id": eff_zone,
+                "scope_uri": eff_scope,
+                "trust_level": trust_rec.level.name,
+                "session_mode": session_mode or self.session_mode,
+                "software_pl_sil_credit": 0,
+            },
+        )
+        return 200, {
+            "ok": True,
+            "decision": "ALLOW",
+            "executed": True,
+            "proposal_id": proposal_id,
+            "action": action,
+            "clamped": clamped,
+            "trust_level": trust_rec.level.name,
+            "bridge_result": drive_res,
+            "audit_hash": rec["hash"],
+            **base,
         }
 
     def hardware_interlock_attestation_payload(
@@ -5065,6 +5786,8 @@ class RobotGateRuntime:
                 "zone_lease_revoke",
                 lambda: self.zone_lease_manager.revoke_holder(self._active_robot_id(), reason=f"estop:{reason}"),
             )
+            if getattr(self, "microduck_client", None) is not None and getattr(self.microduck_client, "is_connected", True):
+                step("microduck_stop", lambda: self.microduck_client.stop())
             if getattr(self, "autonomy_runner", None) is not None:
                 step("autonomy_runner_hold", lambda: self.autonomy_runner.on_software_hold(reason=reason))
             if getattr(self, "full_auto", None) is not None:
@@ -10012,6 +10735,7 @@ def create_app(
     serving: bool = True,
     session_mode: str = SESSION_MODE_LOCAL_LAN,
     cell_scope_uri: str | None = None,
+    microduck_client: Any = None,
 ):
     """Build the FastAPI app for `robot-gate serve` (API + Offline Graft Cell Console UI).
 
@@ -10042,6 +10766,7 @@ def create_app(
         serving=serving,
         cell_scope_uri=cell_scope_uri,
         session_mode=session_mode,
+        microduck_client=microduck_client,
     )
     if api_token is not None and api_token.strip():
         runtime._configured_api_token = api_token.strip()
@@ -10410,6 +11135,8 @@ def create_app(
                     content=deny_body(
                         ERR_REMOTE_ACTUATION_DENIED,
                         reason_msg,
+                        ok=False,
+                        **({"executed": False} if path == "/v1/microduck/execute" else {}),
                         session_mode=effective_session_mode,
                         software_pl_sil_credit=0,
                         is_hardware_estop=False,
@@ -11135,6 +11862,37 @@ def create_app(
     def post_swarm_hold(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
         """Engage fail-closed scoped segment HOLD on ShopSwarmBoard (0 PL/SIL; never replaces ISO 13850 E-stop)."""
         return runtime.swarm_engage_hold(payload)
+
+    # --- P1 MicroDuck Single-Bus-Owner Routes (0 PL/SIL) ---
+
+    @app.get("/v1/microduck/status")
+    def get_microduck_status(request: Request) -> dict[str, Any]:
+        """Read-only MicroDuck bridge status, limits, HOLD state, and hard-gate snapshot (0 PL/SIL)."""
+        return runtime.microduck_status(session_mode=getattr(request.state, "session_mode", runtime.session_mode))
+
+    @app.post("/v1/microduck/propose")
+    def post_microduck_propose(
+        request: Request,
+        payload: dict[str, Any] = Body(default_factory=dict),
+    ) -> JSONResponse:
+        """Propose and monotonically clamp a MicroDuck command (dry-run only; gated by HOLD, SensorFabric, ZoneLease, Remote-NOC)."""
+        status_code, body = runtime.microduck_propose(
+            payload,
+            session_mode=getattr(request.state, "session_mode", runtime.session_mode),
+        )
+        return JSONResponse(status_code=status_code, content=body)
+
+    @app.post("/v1/microduck/execute")
+    def post_microduck_execute(
+        request: Request,
+        payload: dict[str, Any] = Body(default_factory=dict),
+    ) -> JSONResponse:
+        """Execute a proposed MicroDuck command through the single-bus-owner client (requires L1+, local/interlocked, unheld, valid gates)."""
+        status_code, body = runtime.microduck_execute(
+            payload,
+            session_mode=getattr(request.state, "session_mode", runtime.session_mode),
+        )
+        return JSONResponse(status_code=status_code, content=body)
 
     @app.get("/v1/workspace")
     def get_workspace() -> dict[str, Any]:
