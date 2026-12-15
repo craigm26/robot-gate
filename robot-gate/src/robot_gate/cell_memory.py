@@ -66,9 +66,11 @@ CELL_MEMORY_SAFETY_NOTICE = (
 
 VALID_ENTRY_POLICIES: frozenset[str] = frozenset({"allow", "escalate_l1", "veto_hazard"})
 VALID_ADAPTER_KINDS: frozenset[str] = frozenset(
-    {"lora_vlm", "onnx_grasp_head", "onnx_embedder", "micro_vla"}
+    {"lora_vlm", "onnx_grasp_head", "onnx_embedder", "micro_vla", "jepa_world_model", "jepa_360_encoder"}
 )
-VALID_ADAPTER_BACKENDS: frozenset[str] = frozenset({"ollama", "vllm", "llama_cpp", "onnxruntime"})
+VALID_ADAPTER_BACKENDS: frozenset[str] = frozenset(
+    {"ollama", "vllm", "llama_cpp", "onnxruntime", "jepa_sidecar"}
+)
 VALID_VLM_BACKENDS: frozenset[str] = frozenset({"ollama", "vllm", "llama_cpp"})
 VALID_TIERS: tuple[str, ...] = ("T0", "T1", "T2", "T3")
 

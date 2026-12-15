@@ -1580,7 +1580,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "cell_memory_adapters",
         "description": (
             "List, register, activate, deactivate, or verify SHA-256 pinned adjustable weight adapters "
-            "(lora_vlm, onnx_grasp_head, onnx_embedder, micro_vla) for Ollama, vLLM multi-LoRA, llama.cpp, or ONNX Runtime (0 PL/SIL)."
+            "(lora_vlm, onnx_grasp_head, onnx_embedder, micro_vla, jepa_world_model, jepa_360_encoder) "
+            "for Ollama, vLLM multi-LoRA, llama.cpp, ONNX Runtime, or local JEPA sidecars (0 PL/SIL)."
         ),
         "inputSchema": {
             "type": "object",
@@ -1591,9 +1592,12 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "default": "list",
                 },
                 "adapter_id": {"type": "string"},
-                "kind": {"type": "string", "enum": ["lora_vlm", "onnx_grasp_head", "onnx_embedder", "micro_vla"]},
+                "kind": {
+                    "type": "string",
+                    "enum": ["lora_vlm", "onnx_grasp_head", "onnx_embedder", "micro_vla", "jepa_world_model", "jepa_360_encoder"],
+                },
                 "base_model": {"type": "string", "default": "gemma4:e2b"},
-                "backend": {"type": "string", "enum": ["ollama", "vllm", "llama_cpp", "onnxruntime"]},
+                "backend": {"type": "string", "enum": ["ollama", "vllm", "llama_cpp", "onnxruntime", "jepa_sidecar"]},
                 "path_or_ref": {"type": "string"},
                 "sha256": {"type": "string"},
                 "size_mb": {"type": "number"},

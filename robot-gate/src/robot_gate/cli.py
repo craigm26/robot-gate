@@ -6705,14 +6705,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_modr.add_argument("--id", dest="adapter_id", required=True, help="Unique adapter ID")
     p_modr.add_argument(
         "--kind",
-        choices=["lora_vlm", "onnx_grasp_head", "onnx_embedder", "micro_vla"],
+        choices=["lora_vlm", "onnx_grasp_head", "onnx_embedder", "micro_vla", "jepa_world_model", "jepa_360_encoder"],
         required=True,
         help="Adapter kind",
     )
     p_modr.add_argument("--base-model", default="gemma4:e2b", help="Base model name (default: gemma4:e2b)")
     p_modr.add_argument(
         "--backend",
-        choices=["ollama", "vllm", "llama_cpp", "onnxruntime"],
+        choices=["ollama", "vllm", "llama_cpp", "onnxruntime", "jepa_sidecar"],
         required=True,
         help="Serving backend",
     )

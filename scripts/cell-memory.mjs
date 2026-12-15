@@ -57,8 +57,21 @@ export const EMBEDDING_SPEC = Object.freeze({
 });
 
 export const VALID_POLICIES = Object.freeze(["allow", "escalate_l1", "veto_hazard"]);
-export const VALID_ADAPTER_KINDS = Object.freeze(["lora_vlm", "onnx_grasp_head", "onnx_embedder", "micro_vla"]);
-export const VALID_ADAPTER_BACKENDS = Object.freeze(["ollama", "vllm", "llama_cpp", "onnxruntime"]);
+export const VALID_ADAPTER_KINDS = Object.freeze([
+  "lora_vlm",
+  "onnx_grasp_head",
+  "onnx_embedder",
+  "micro_vla",
+  "jepa_world_model",
+  "jepa_360_encoder",
+]);
+export const VALID_ADAPTER_BACKENDS = Object.freeze([
+  "ollama",
+  "vllm",
+  "llama_cpp",
+  "onnxruntime",
+  "jepa_sidecar",
+]);
 export const VALID_VLM_BACKENDS = Object.freeze(["ollama", "vllm", "llama_cpp"]);
 export const DEFAULT_T2_MODEL = "gemma4:e2b";
 export const DEFAULT_T2_ENDPOINTS = Object.freeze({
