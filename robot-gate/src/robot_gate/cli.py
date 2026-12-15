@@ -6586,6 +6586,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_mdi.add_argument("--json", action="store_true", help="Output structured JSON")
     p_mdi.set_defaults(func=_cmd_microduck_import_castor)
 
+    p_mdt = md_sub.add_parser(
+        "thermal",
+        help="Read live Qwiic MLX90640/AMG8833 thermal telemetry from robot-gate (:8785) or /run/thermald.sock (0 PL/SIL)",
+    )
+    p_mdt.add_argument("--source", choices=["auto", "gate", "socket"], default="auto", help="Read source (default: auto)")
+    p_mdt.add_argument("--gate-url", default="http://127.0.0.1:8785", help="Local robot-gate HTTP URL (default: http://127.0.0.1:8785)")
+    p_mdt.add_argument("--socket", default="/run/thermald.sock", help="Local thermald Unix socket path (default: /run/thermald.sock)")
+    p_mdt.add_argument("--include-grid", action="store_true", help="Include raw 24x32/8x8 temperature grid in JSON output")
+    p_mdt.add_argument("--watch", action="store_true", help="Continuously poll live thermal frames until Ctrl+C")
+    p_mdt.add_argument("--interval", type=float, default=0.5, help="Poll interval seconds for --watch (default: 0.5)")
+    p_mdt.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_mdt.set_defaults(func=_cmd_microduck_thermal)
+
     # --- Tier-1 Signed Cell Swap Memory (`robot-gate memory`) ---
     p_mem = sub.add_parser(
         "memory",
@@ -7001,6 +7014,87 @@ def _cmd_microduck_import_castor(args: argparse.Namespace) -> int:
     print(f"  Pairing: {pair_path} (transport={transport}, endpoint={sock_path if transport == 'unix' else f'{host}:{port}'})")
     print("  Next   : robot-gate microduck health --dir " + str(root))
     return 0
+
+
+def _read_microduck_thermal_once(args: argparse.Namespace) -> dict[str, Any]:
+    import urllib.request
+    from .microduck_thermal import ThermalSocketClient, ThermalSocketError
+
+    src = str(getattr(args, "source", "auto") or "auto")
+    sock_path = str(getattr(args, "socket", "/run/thermald.sock") or "/run/thermald.sock")
+    gate_url = str(getattr(args, "gate_url", "http://127.0.0.1:8785") or "http://127.0.0.1:8785").rstrip("/")
+    include_grid = bool(getattr(args, "include_grid", False))
+
+    if src in ("auto", "socket") and Path(sock_path).exists():
+        try:
+            with ThermalSocketClient(sock_path, timeout_s=2.0) as client:
+                frame = client.latest(include_grid=include_grid)
+                return {"ok": True, "transport": "unix", "endpoint": sock_path, **frame}
+        except ThermalSocketError as exc:
+            if src == "socket":
+                raise RuntimeError(str(exc)) from exc
+
+    if src in ("auto", "gate"):
+        url = f"{gate_url}/v1/microduck/thermal?include_grid={'true' if include_grid else 'false'}"
+        req = urllib.request.Request(url, method="GET")
+        tok = (os.environ.get("GRAFT_API_TOKEN") or "").strip()
+        if tok:
+            req.add_header("Authorization", f"Bearer {tok}")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=2.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if isinstance(data, dict):
+            return {"transport": "http", "endpoint": url, **data}
+    raise RuntimeError(f"No live MicroDuck thermal stream reachable via {sock_path} or {gate_url}/v1/microduck/thermal")
+
+
+def _cmd_microduck_thermal(args: argparse.Namespace) -> int:
+    interval = max(0.1, float(getattr(args, "interval", 0.5) or 0.5))
+    try:
+        while True:
+            snap = _read_microduck_thermal_once(args)
+            if args.json:
+                print(json.dumps(snap, indent=None if args.watch else 2))
+            else:
+                sensor = snap.get("sensor") or "mlx90640_qwiic_110deg"
+                connected = bool(snap.get("connected"))
+                trust = bool(snap.get("trustworthy"))
+                max_c = snap.get("max_temp_c")
+                min_c = snap.get("min_temp_c")
+                mean_c = snap.get("mean_temp_c")
+                az = snap.get("hotspot_az_deg")
+                el = snap.get("hotspot_el_deg")
+                dist = snap.get("fused_hotspot_dist_m")
+                alerts = []
+                if snap.get("hot_spot_detected"):
+                    alerts.append("HOTSPOT")
+                if snap.get("cold_leak_detected"):
+                    alerts.append("COLD_LEAK")
+                if snap.get("human_presence_detected"):
+                    alerts.append("HUMAN_HEAT")
+                alert_str = ",".join(alerts) if alerts else ("UNTRUSTWORTHY" if not trust else "NOMINAL")
+                temp_str = (
+                    f"max={max_c:.1f}C min={min_c:.1f}C mean={mean_c:.1f}C"
+                    if isinstance(max_c, (int, float)) and isinstance(min_c, (int, float)) and isinstance(mean_c, (int, float))
+                    else "no-frame"
+                )
+                dist_str = f" dist={dist:.2f}m" if isinstance(dist, (int, float)) else ""
+                bear_str = f" az={az:+.1f}deg el={el:+.1f}deg" if isinstance(az, (int, float)) and isinstance(el, (int, float)) else ""
+                print(
+                    f"[{sensor}] connected={connected} trustworthy={trust} seq={snap.get('seq', 0)} "
+                    f"{temp_str}{bear_str}{dist_str} [{alert_str}] (0 PL/SIL)"
+                )
+            if not args.watch:
+                return 0
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"MicroDuck thermal read failed: {exc}", file=sys.stderr)
+        return 1
 
 
 def _parse_csv_vec3(raw: str | None, flag_name: str) -> list[float] | None:

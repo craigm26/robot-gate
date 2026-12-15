@@ -203,6 +203,10 @@ from .microduck_bridge_client import (
     MicroDuckBridgeError,
     clamp_microduck_twist,
 )
+from .microduck_thermal import (
+    DEFAULT_THERMAL_TTL_S,
+    MicroDuckThermalStore,
+)
 from .spoc import check_spoc_authority
 from .semantic_guard import (
     RuleBasedVLMStubCritic,
@@ -2373,6 +2377,7 @@ class RobotGateRuntime:
             journal_path=(self.root / ".robot-gate" / ZONE_LEASE_JOURNAL_FILENAME) if self.serving else None,
         )
         self.microduck_client: Any = microduck_client
+        self.microduck_thermal = MicroDuckThermalStore()
         self._microduck_lock = threading.RLock()
         self._microduck_proposals: dict[str, dict[str, Any]] = {}
         self._microduck_proposal_ttl_s: float = 30.0
@@ -3328,6 +3333,7 @@ class RobotGateRuntime:
             "session_mode": eff_mode,
             "limits": self._microduck_limits(),
             "health": health_doc,
+            "thermal": self.microduck_thermal.summary(),
             "hard_gates": {
                 "passed": bool(hard_gates.get("passed", False)),
                 "violations": list(hard_gates.get("violations") or []),
@@ -3337,6 +3343,69 @@ class RobotGateRuntime:
         if bridge_error:
             out["bridge_error"] = bridge_error
         return out
+
+    def microduck_thermal_ingest(
+        self,
+        payload: dict[str, Any],
+        *,
+        session_mode: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Ingest a live Qwiic MLX90640/AMG8833 thermal frame into RAM (0 PL/SIL; never widens bounds)."""
+        eff_mode = session_mode or self.session_mode
+        base = self._microduck_base_fields()
+        if eff_mode != SESSION_MODE_LOCAL_LAN:
+            return 403, {
+                "ok": False,
+                "code": ERR_REMOTE_ACTUATION_DENIED,
+                "reason": "Remote-NOC L0_OBSERVE sessions are read-only and may not push thermal ingest frames",
+                "session_mode": eff_mode,
+                **base,
+            }
+        if not isinstance(payload, dict):
+            return 422, {
+                "ok": False,
+                "code": "ERR_INVALID_THERMAL_PAYLOAD",
+                "reason": "thermal ingest payload must be a JSON object",
+                **base,
+            }
+        try:
+            res = self.microduck_thermal.ingest(payload)
+        except ValueError as exc:
+            return 422, {
+                "ok": False,
+                "code": "ERR_INVALID_THERMAL_PAYLOAD",
+                "reason": str(exc)[:240],
+                **base,
+            }
+        return 200, {**res, "session_mode": eff_mode}
+
+    def microduck_thermal_latest(
+        self,
+        *,
+        include_grid: bool = True,
+        max_age_s: float = DEFAULT_THERMAL_TTL_S,
+        session_mode: str | None = None,
+    ) -> dict[str, Any]:
+        """Read-only latest MicroDuck Qwiic MLX90640/AMG8833 thermal frame and staleness state (0 PL/SIL)."""
+        eff_mode = session_mode or self.session_mode
+        out = self.microduck_thermal.latest(include_grid=include_grid, max_age_s=max_age_s)
+        out["session_mode"] = eff_mode
+        return out
+
+    def microduck_thermal_history(
+        self,
+        *,
+        limit: int = 20,
+        session_mode: str | None = None,
+    ) -> dict[str, Any]:
+        """Read-only bounded ring of compact zero-pixel thermal summaries (0 PL/SIL)."""
+        eff_mode = session_mode or self.session_mode
+        return {
+            "ok": True,
+            "session_mode": eff_mode,
+            "frames": self.microduck_thermal.history(limit=limit),
+            **self._microduck_base_fields(),
+        }
 
     def microduck_propose(
         self,
@@ -11893,6 +11962,42 @@ def create_app(
             session_mode=getattr(request.state, "session_mode", runtime.session_mode),
         )
         return JSONResponse(status_code=status_code, content=body)
+
+    @app.get("/v1/microduck/thermal")
+    def get_microduck_thermal(
+        request: Request,
+        include_grid: bool = True,
+        max_age_s: float = DEFAULT_THERMAL_TTL_S,
+    ) -> dict[str, Any]:
+        """Read-only latest Qwiic MLX90640/AMG8833 thermal frame and hotspot/ToF telemetry (0 PL/SIL)."""
+        return runtime.microduck_thermal_latest(
+            include_grid=bool(include_grid),
+            max_age_s=float(max_age_s),
+            session_mode=getattr(request.state, "session_mode", runtime.session_mode),
+        )
+
+    @app.post("/v1/microduck/thermal")
+    def post_microduck_thermal(
+        request: Request,
+        payload: dict[str, Any] = Body(default_factory=dict),
+    ) -> JSONResponse:
+        """Ingest a live Qwiic MLX90640/AMG8833 thermal frame from MicroDuck thermald (0 PL/SIL; RAM-only)."""
+        status_code, body = runtime.microduck_thermal_ingest(
+            payload,
+            session_mode=getattr(request.state, "session_mode", runtime.session_mode),
+        )
+        return JSONResponse(status_code=status_code, content=body)
+
+    @app.get("/v1/microduck/thermal/history")
+    def get_microduck_thermal_history(
+        request: Request,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """Read-only recent zero-pixel thermal frame summaries (0 PL/SIL)."""
+        return runtime.microduck_thermal_history(
+            limit=int(limit),
+            session_mode=getattr(request.state, "session_mode", runtime.session_mode),
+        )
 
     @app.get("/v1/workspace")
     def get_workspace() -> dict[str, Any]:

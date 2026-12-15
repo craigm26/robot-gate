@@ -2138,9 +2138,24 @@ async function probeMicroduckEndpoints(workspaceDir) {
       pairCmd: `robot-gate microduck pair --socket "${sockPath}" --dir .`,
     });
   }
+  const thermalSockPath = process.env.GRAFT_MICRODUCK_THERMAL_SOCKET || "/run/thermald.sock";
+  if (fs.existsSync(thermalSockPath)) {
+    found.push({
+      transport: "unix",
+      socketPath: thermalSockPath,
+      kind: "mlx90640_thermald",
+      reachable: await probeTcpOrUnix({ path: thermalSockPath }, 250),
+      label: `Local MLX90640 thermald (${thermalSockPath})`,
+      pairCmd: `robot-gate microduck thermal --socket "${thermalSockPath}"`,
+    });
+  }
   const port = Number(process.env.GRAFT_MICRODUCK_PORT || pairing?.port || 7788);
+  const thermalPort = Number(process.env.GRAFT_MICRODUCK_THERMAL_PORT || 7789);
   const hosts = Array.from(new Set([pairing?.host, "127.0.0.1", "microduck.local", "duckling.local"].filter(Boolean)));
-  const checks = await Promise.all(hosts.map(async (host) => ({ host, ok: await probeTcpOrUnix({ host, port }, 250) })));
+  const [checks, thermalChecks] = await Promise.all([
+    Promise.all(hosts.map(async (host) => ({ host, ok: await probeTcpOrUnix({ host, port }, 250) }))),
+    Promise.all(hosts.map(async (host) => ({ host, ok: await probeTcpOrUnix({ host, port: thermalPort }, 250) }))),
+  ]);
   for (const c of checks) {
     if (c.ok) {
       found.push({
@@ -2150,6 +2165,19 @@ async function probeMicroduckEndpoints(workspaceDir) {
         reachable: true,
         label: `microduck-bridge (${c.host}:${port})`,
         pairCmd: `robot-gate microduck pair --host ${c.host} --port ${port} --dir .`,
+      });
+    }
+  }
+  for (const tc of thermalChecks) {
+    if (tc.ok) {
+      found.push({
+        transport: "tcp",
+        host: tc.host,
+        port: thermalPort,
+        kind: "mlx90640_thermald",
+        reachable: true,
+        label: `MLX90640 thermald (${tc.host}:${thermalPort})`,
+        pairCmd: `robot-gate microduck thermal --gate-url http://127.0.0.1:8785`,
       });
     }
   }

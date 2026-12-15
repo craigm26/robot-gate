@@ -79,6 +79,7 @@ REMOTE_NOC_ACTUATION_AND_ESCALATION_ROUTES: frozenset[str] = frozenset(
         "/v1/interop/propose",
         "/v1/microduck/propose",
         "/v1/microduck/execute",
+        "/v1/microduck/thermal",
         "/v1/arm",
         "/v1/trust/promote",
         "/v1/trust/request-promotion",
