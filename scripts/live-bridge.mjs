@@ -35,6 +35,8 @@ export const SERVO_LOAD_SAFETY_NOTICE =
   "0 PL/SIL software load sensing only; never replaces hardware torque limits, mechanical stops, or a hardwired ISO 13850 E-stop.";
 export const LIDAR_PARTICIPANT_SAFETY_NOTICE =
   "0 PL/SIL software perception and depth estimate only; never commands motion and never replaces a hardwired ISO 13850 E-stop.";
+export const SWARM_BRIDGE_SAFETY_NOTICE =
+  "0 PL/SIL software swarm coordination and segment HOLD proxy only; never widens signed ROBOT.md bounds and never replaces hardwired ISO 13850 E-stops.";
 
 export const BOB_NAMED_POSES = Object.freeze({
   home: Object.freeze({
@@ -712,7 +714,106 @@ export function createLiveBridge({
 
   const arm = (payload = {}) => postCell("/v1/arm", payload && typeof payload === "object" ? payload : {});
   const disarm = (payload = {}) => postCell("/v1/disarm", payload && typeof payload === "object" ? payload : {});
-  const engageHold = (reason = "Operator software HOLD engaged") => postCell("/v1/hold", { reason: String(reason || "Operator software HOLD engaged") });
+  const engageHold = (reason = "Operator software HOLD engaged", { scopeUri = undefined, source = undefined } = {}) =>
+    postCell(
+      "/v1/hold",
+      stripUndefined({
+        reason: String(reason || "Operator software HOLD engaged"),
+        scope_uri: scopeUri ? String(scopeUri) : undefined,
+        source: source ? String(source) : undefined,
+      }),
+    );
+
+  // ShopSwarmBoard HTTP proxy helpers (`/v1/swarm/*`, 0 PL/SIL) matching robot-gate server contract.
+  const getSwarmBoard = ({ scopeUri = undefined, scope_uri = undefined, limit = undefined } = {}) => {
+    const params = new URLSearchParams();
+    const scopeVal = scopeUri ?? scope_uri;
+    if (scopeVal && String(scopeVal).trim()) params.set("scope_uri", String(scopeVal).trim());
+    if (Number.isFinite(Number(limit)) && Number(limit) > 0) params.set("limit", String(Math.round(Number(limit))));
+    const qs = params.toString();
+    return requestJson(resolvedCellUrl, `/v1/swarm/board${qs ? `?${qs}` : ""}`, { method: "GET", timeoutMs: callTimeoutMs });
+  };
+
+  const createSwarmTask = ({
+    title = undefined,
+    summary = undefined,
+    role = undefined,
+    scopeUri = undefined,
+    scope_uri = undefined,
+    priority = undefined,
+    payload = undefined,
+    createdBy = undefined,
+    created_by = undefined,
+    taskId = undefined,
+    task_id = undefined,
+  } = {}) =>
+    postCell(
+      "/v1/swarm/tasks",
+      stripUndefined({
+        title: title ?? summary,
+        summary,
+        role,
+        scope_uri: scope_uri ?? scopeUri,
+        priority,
+        payload,
+        created_by: created_by ?? createdBy,
+        task_id: task_id ?? taskId,
+      }),
+    );
+
+  const claimSwarmTask = (taskId, { agentId = undefined, agent_id = undefined, claimer = undefined, role = undefined } = {}) => {
+    const tid = String(taskId ?? "").trim();
+    if (!tid) {
+      return Promise.resolve({ ok: false, reachable: false, status: 400, latencyMs: 0, data: null, error: "taskId is required" });
+    }
+    return postCell(
+      `/v1/swarm/tasks/${encodeURIComponent(tid)}/claim`,
+      stripUndefined({
+        agent_id: agent_id ?? agentId ?? claimer,
+        claimer,
+        role,
+      }),
+    );
+  };
+
+  const completeSwarmTask = (
+    taskId,
+    { agentId = undefined, agent_id = undefined, claimer = undefined, outcome = undefined, verdict = undefined, evidence = undefined, note = undefined } = {},
+  ) => {
+    const tid = String(taskId ?? "").trim();
+    if (!tid) {
+      return Promise.resolve({ ok: false, reachable: false, status: 400, latencyMs: 0, data: null, error: "taskId is required" });
+    }
+    return postCell(
+      `/v1/swarm/tasks/${encodeURIComponent(tid)}/complete`,
+      stripUndefined({
+        agent_id: agent_id ?? agentId ?? claimer,
+        claimer,
+        outcome: outcome ?? verdict ?? "completed",
+        verdict,
+        evidence,
+        note,
+      }),
+    );
+  };
+
+  const engageSwarmHold = ({
+    scopeUri = undefined,
+    scope_uri = undefined,
+    reason = "Operator segment software HOLD engaged",
+    source = "graft-workbench",
+    latchLocalCell = undefined,
+    latch_local_cell = undefined,
+  } = {}) =>
+    postCell(
+      "/v1/swarm/hold",
+      stripUndefined({
+        scope_uri: scope_uri ?? scopeUri,
+        reason: String(reason || "Operator segment software HOLD engaged"),
+        source: String(source || "graft-workbench"),
+        latch_local_cell: latch_local_cell !== undefined ? Boolean(latch_local_cell) : (latchLocalCell !== undefined ? Boolean(latchLocalCell) : undefined),
+      }),
+    );
 
   const releaseHold = ({ operator = "graft-workbench", physical_estop_verified = false, tier = "commission", clearToken = null } = {}) => {
     const token = (typeof clearToken === "string" && clearToken.trim()) || readLocalClearToken(resolvedCellUrl);
@@ -777,6 +878,54 @@ export function createLiveBridge({
     releaseHold,
     executePlan,
     dispatchGateway,
+    getSwarmBoard,
+    createSwarmTask,
+    claimSwarmTask,
+    completeSwarmTask,
+    engageSwarmHold,
+  };
+}
+
+/**
+ * Propagate an unauthenticated software HOLD (`POST /v1/hold`) directly to a target cell's
+ * single-bus-owner `robot-gate` daemon. Fail-closed on invalid URL or transport error.
+ * Boundary: 0 PL/SIL software HOLD only; never replaces a hardwired ISO 13850 E-stop.
+ */
+export async function postHoldToGate(
+  gateUrl,
+  { reason = "Operator segment software HOLD engaged", scopeUri = undefined, source = "graft-workbench", timeoutMs = CALL_TIMEOUT_MS } = {},
+) {
+  const raw = typeof gateUrl === "string" ? gateUrl.trim() : "";
+  if (!raw) {
+    return { ok: false, reachable: false, status: 0, latencyMs: 0, data: null, error: "gateUrl is required", safetyCredit: "0 PL/SIL" };
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return { ok: false, reachable: false, status: 0, latencyMs: 0, data: null, error: `Invalid gateUrl '${raw}'`, safetyCredit: "0 PL/SIL" };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, reachable: false, status: 0, latencyMs: 0, data: null, error: `Unsupported protocol '${parsed.protocol}'`, safetyCredit: "0 PL/SIL" };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, reachable: false, status: 0, latencyMs: 0, data: null, error: "gateUrl must not contain embedded credentials", safetyCredit: "0 PL/SIL" };
+  }
+  const baseUrl = parsed.toString().replace(/\/+$/, "");
+  const res = await fetchJsonResilient(baseUrl, "/v1/hold", {
+    method: "POST",
+    body: stripUndefined({
+      reason: String(reason || "Operator segment software HOLD engaged"),
+      scope_uri: scopeUri ? String(scopeUri) : undefined,
+      source: source ? String(source) : undefined,
+    }),
+    timeoutMs,
+  });
+  return {
+    ...res,
+    gateUrl: baseUrl,
+    safetyCredit: "0 PL/SIL",
+    isHardwareEstop: false,
   };
 }
 

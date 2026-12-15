@@ -425,6 +425,8 @@ def execute_verified_plan(
     dry_run: DryRunResult,
     sensor_observer: SensorObserver | None = None,
     authorization: Any = None,
+    zone_id: str | None = None,
+    actor_id: str | None = None,
 ) -> PlanExecutionResult:
     """Execute a dry-run-approved plan step-by-step with postcondition checks & retries.
 
@@ -452,6 +454,30 @@ def execute_verified_plan(
             error=err,
             recovery_hint="Run robot_dry_run_plan on the current plan and resolve any collisions first.",
         )
+
+    if hasattr(runtime, "evaluate_local_fabric_and_zone_gates"):
+        fg_ok, fg_code, fg_reason, _ = runtime.evaluate_local_fabric_and_zone_gates(
+            actor_id=actor_id,
+            zone_id=zone_id,
+        )
+        if not fg_ok:
+            err = f"{fg_code}: {fg_reason}"
+            append_audit_record(
+                audit_path,
+                event="intent.execute",
+                decision="DENY",
+                details={"goal": plan.goal, "plan_hash": p_hash[:16], "reason": err[:240], "code": fg_code},
+            )
+            return PlanExecutionResult(
+                succeeded=False,
+                plan_hash=p_hash,
+                goal=plan.goal,
+                completed_steps=0,
+                total_steps=len(plan.steps),
+                error=err,
+                recovery_hint="Resolve active SensorFabric hard-gate violations or acquire the required ZoneLease before executing.",
+                code=fg_code,
+            )
 
     approval = None
     if runtime.mode == "armed":
@@ -493,12 +519,17 @@ def execute_verified_plan(
 
         while attempts <= step.max_retries:
             attempts += 1
-            inv = runtime.invoke(
-                tool=step.tool,
-                target_xyz_m=step.target_xyz_m,
-                force_n=step.force_n,
-                velocity_mps=step.velocity_mps,
-            )
+            inv_kwargs: dict[str, Any] = {
+                "tool": step.tool,
+                "target_xyz_m": step.target_xyz_m,
+                "force_n": step.force_n,
+                "velocity_mps": step.velocity_mps,
+            }
+            if zone_id is not None:
+                inv_kwargs["zone_id"] = zone_id
+            if actor_id is not None:
+                inv_kwargs["actor_id"] = actor_id
+            inv = runtime.invoke(**inv_kwargs)
             last_decision = str(inv.get("decision", "DENY"))
             if last_decision != "ALLOW":
                 last_post = PostconditionResult(

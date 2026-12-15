@@ -811,6 +811,86 @@ def _run_optional_mujoco_smoke(mjcf_path: Path) -> tuple[bool, str]:
         return False, f"mujoco simulation failed on {mjcf_path.name}: {exc}"
 
 
+def evaluate_fabric_and_zone_gates(
+    *,
+    sensor_fabric: Any | None = None,
+    zone_lease_manager: Any | None = None,
+    actor_id: str | None = None,
+    zone_id: str | None = None,
+) -> tuple[bool, str, str, dict[str, Any]]:
+    """Deterministic fail-closed evaluation of SensorFabric hard gates and ZoneLease keep-outs.
+
+    Backward-compatible with single-robot cells:
+    - When `sensor_fabric` has zero registered hard-gate sensors, `evaluate_hard_gates()` passes.
+    - When `zone_lease_manager` has no active conflicting leases and no explicit `zone_id` is
+      requested, the zone check passes.
+    - Fails closed whenever ANY hard-gate sensor has a violation/staleness, OR an explicit
+      `zone_id` is a keep-out for `actor_id`, OR another actor holds an active lease on a
+      tracked zone, OR a zone marked `required_for_local_actuation=True` is a keep-out.
+    """
+    details: dict[str, Any] = {"software_pl_sil_credit": 0}
+    if sensor_fabric is not None:
+        hard_gates = sensor_fabric.evaluate_hard_gates()
+        details["hard_gates"] = hard_gates
+        if not hard_gates.get("passed", False):
+            codes = hard_gates.get("reason_codes") or ["ERR_LOCAL_GATE_DENIED"]
+            code = str(codes[0])
+            msgs = "; ".join(
+                str(v.get("message", v.get("code", "")))
+                for v in hard_gates.get("violations", [])
+            )
+            return (
+                False,
+                code,
+                msgs or f"sensor fabric hard gate denied action ({code})",
+                details,
+            )
+
+    if zone_lease_manager is not None:
+        effective_actor = str(actor_id or "").strip()
+        explicit_zone = str(zone_id).strip() if isinstance(zone_id, str) and zone_id.strip() else None
+        if explicit_zone is not None:
+            details["checked_zone_id"] = explicit_zone
+            details["actor_id"] = effective_actor
+            if zone_lease_manager.is_zone_keepout_for(explicit_zone, effective_actor):
+                return (
+                    False,
+                    "ERR_ZONE_LEASE_CONFLICT",
+                    f"actor '{effective_actor or 'unknown'}' does not hold active lease on zone '{explicit_zone}' (hard keep-out)",
+                    details,
+                )
+
+        snap = zone_lease_manager.snapshot()
+        zones = snap.get("zones") if isinstance(snap, dict) else {}
+        if isinstance(zones, dict):
+            for zid in sorted(zones.keys()):
+                zinfo = zones[zid]
+                if not isinstance(zinfo, dict):
+                    continue
+                status = zinfo.get("status")
+                meta = zinfo.get("metadata") if isinstance(zinfo.get("metadata"), dict) else {}
+                requires_local = meta.get("required_for_local_actuation") is True
+                if status == "HELD" or requires_local:
+                    if zone_lease_manager.is_zone_keepout_for(zid, effective_actor):
+                        holder = zinfo.get("holder_robot_id")
+                        details["checked_zone_id"] = zid
+                        details["actor_id"] = effective_actor
+                        details["current_holder"] = holder
+                        if holder:
+                            msg = (
+                                f"zone '{zid}' is actively leased by '{holder}'; "
+                                f"hard keep-out for actor '{effective_actor or 'unknown'}'"
+                            )
+                        else:
+                            msg = (
+                                f"zone '{zid}' requires an active lease for local actuation; "
+                                f"hard keep-out for actor '{effective_actor or 'unknown'}'"
+                            )
+                        return False, "ERR_ZONE_LEASE_CONFLICT", msg, details
+
+    return True, "OK", "sensor fabric hard gates and zone leases clear", details
+
+
 def run_gate_check(
     workspace_root: Path,
     config: GateConfig,
@@ -821,6 +901,10 @@ def run_gate_check(
     enforce_change_check: bool = False,
     spoc_requester: str = "ai_planner",
     wait_for_other_check: bool = True,
+    sensor_fabric: Any | None = None,
+    zone_lease_manager: Any | None = None,
+    zone_id: str | None = None,
+    actor_id: str | None = None,
 ) -> GateReceipt:
     """Execute deterministic gate stages and emit a signed GateReceipt.
 
@@ -850,6 +934,10 @@ def run_gate_check(
             record_audit=record_audit,
             enforce_change_check=enforce_change_check,
             spoc_requester=spoc_requester,
+            sensor_fabric=sensor_fabric,
+            zone_lease_manager=zone_lease_manager,
+            zone_id=zone_id,
+            actor_id=actor_id,
         )
 
 
@@ -883,6 +971,10 @@ def _run_gate_check_locked(
     record_audit: bool = True,
     enforce_change_check: bool = False,
     spoc_requester: str = "ai_planner",
+    sensor_fabric: Any | None = None,
+    zone_lease_manager: Any | None = None,
+    zone_id: str | None = None,
+    actor_id: str | None = None,
 ) -> GateReceipt:
     """The check itself (the caller holds the cell's check lock).
 
@@ -1252,6 +1344,31 @@ def _run_gate_check_locked(
                     "active_holder": spoc_res.active_holder,
                     "expired": spoc_res.expired,
                     "lease_sha256": (spoc_res.lease_sha256 or "")[:16],
+                },
+            )
+        )
+
+    # --- Optional SensorFabric & ZoneLease Stage: fail-closed when passed ---
+    if sensor_fabric is not None or zone_lease_manager is not None:
+        resolved_actor = actor_id or embodiment_name
+        fg_ok, fg_code, fg_msg, fg_details = evaluate_fabric_and_zone_gates(
+            sensor_fabric=sensor_fabric,
+            zone_lease_manager=zone_lease_manager,
+            actor_id=resolved_actor,
+            zone_id=zone_id,
+        )
+        stages.append(
+            StageReport(
+                name="sensor_and_zone_gates",
+                passed=fg_ok,
+                status="PASS" if fg_ok else "FAIL",
+                summary=fg_msg if fg_ok else f"{fg_code}: {fg_msg}",
+                failures=[] if fg_ok else [f"{fg_code}: {fg_msg}"],
+                metrics={
+                    "code": fg_code,
+                    "actor_id": resolved_actor,
+                    "zone_id": fg_details.get("checked_zone_id"),
+                    "software_pl_sil_credit": 0,
                 },
             )
         )

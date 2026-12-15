@@ -1,23 +1,25 @@
 /**
- * Graft Robotics Integrator Fleet, Factory, Line, Tray/Part Recipe & Batch Queue Catalog
- * Zero-dependency Node ESM. Stores structured integrator operations data at
+ * Graft Robotics Dual-Domain Integrator Fleet, Datacenter Topology & Batch Queue Catalog
+ * Zero-dependency Node ESM. Stores structured factory & datacenter operations data at
  * <workspaceDir>/.robot-gate/integrator_catalog.json (mode 0600, atomic write).
  *
- * Hierarchy:
- *   Client -> Factory (Site) -> Production Line -> Robot Cell (each physical robot
- *   keeps its own signed ROBOT.md workspace + SPOC lease) + Reusable CNC Tray &
- *   No-CAD Adaptive Part Recipes + Guided Operator Batch Queue.
+ * Dual-Domain Hierarchies (unified via structured Scope URIs `scope://...`):
+ *   - Factory:    Client -> Factory (Site) -> Production Line -> Robot Cell
+ *   - Datacenter: Tenant -> Campus -> Hall -> Pod -> Row -> Aisle -> Rack/Bay/Subfloor -> Cell
+ *   (each physical robot keeps its own signed ROBOT.md workspace + single-bus-owner robot-gate)
  *
  * Supports:
+ *   - Hierarchical Scope URI parsing & segment-prefix matching (whole-hall OR isolated row/aisle)
+ *   - Physical clearance metadata (crossbarCm, aisleWidthCm, grateType, cameraPolicy, elevationRangeU)
  *   - RFC-4180 CSV & structured JSON bulk import/export (rejects leaked private keys)
  *   - Sub-minute 3-corner iPhone Pro LiDAR (:8788) auto-snap & geometry skew verification
  *   - High-mix small-batch CNC tending & no-CAD foundry gate/riser/flash grinding recipes
  *   - Sequential slot job queue routed through propose_motion (never bypasses robot-gate)
  *
- * Boundary (0 PL/SIL): Integrator catalog, CSV/JSON imports, LiDAR snap calibration,
- * tray/part recipes, and batch queues are operational metadata and software sensing only.
- * They never widen signed ROBOT.md / Envelope 0.2 bounds, override DENY, or replace
- * hardwired ISO 13850 emergency stops, ISO 13849-1 safety relays, and physical guarding.
+ * Boundary (0 PL/SIL): Integrator catalog, datacenter Scope URI topology, CSV/JSON imports,
+ * LiDAR snap calibration, tray/part recipes, and batch queues are operational metadata and
+ * software sensing only. They never widen signed ROBOT.md / Envelope 0.2 bounds, override DENY,
+ * or replace hardwired ISO 13850 emergency stops, ISO 13849-1 safety relays, and physical guarding.
  */
 
 import crypto from "node:crypto";
@@ -155,6 +157,58 @@ export const INTEGRATOR_CSV_COLUMNS = Object.freeze([
   "pitch_y_mm",
   "approach_mm",
   "material",
+  "domain",
+  "scope_uri",
+  "gate_url",
+  "robot_role",
+  "crossbar_cm",
+  "aisle_width_cm",
+  "grate_type",
+  "camera_policy",
+  "elevation_range_u",
+  "cmdb_asset_id",
+]);
+
+export const ALLOWED_DOMAINS = Object.freeze(["factory", "datacenter"]);
+export const ALLOWED_GRATE_TYPES = Object.freeze([
+  "solid_slab",
+  "solid_hot_aisle",
+  "perforated_cold_aisle",
+  "raised_tile_lip",
+  "subfloor_plenum",
+  "factory_concrete",
+  "unknown",
+]);
+export const ALLOWED_CAMERA_POLICIES = Object.freeze([
+  "allowed",
+  "roi_masked",
+  "local_only",
+  "camera_banned",
+  "ir_tof_only",
+]);
+export const ALLOWED_ROBOT_ROLES = Object.freeze([
+  "cnc-tender",
+  "material-handler",
+  "qc-inspector",
+  "safety-gate",
+  "profit-optimizer",
+  "micro_inspector",
+  "heavy_manipulator",
+  "quadruped_patrol",
+  "human_remote_hands",
+  "noc_supervisor",
+]);
+export const DATACENTER_TOPOLOGY_LEVELS = Object.freeze([
+  "tenant",
+  "campus",
+  "hall",
+  "pod",
+  "row",
+  "aisle",
+  "rack",
+  "bay",
+  "subfloor",
+  "cell",
 ]);
 
 const ALLOWED_PROCESS_TYPES = new Set([
@@ -164,10 +218,17 @@ const ALLOWED_PROCESS_TYPES = new Set([
   "palletizing",
   "assembly",
   "inspection",
+  "datacenter_ops",
+  "rack_inspection",
+  "hot_aisle_inspection",
+  "subfloor_inspection",
+  "cable_verification",
   "custom",
 ]);
 
 const PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
+const SCOPE_SEGMENT_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const MAX_SCOPE_SEGMENTS = 12;
 
 function slugId(prefix, raw) {
   const base = String(raw || "")
@@ -180,8 +241,223 @@ function slugId(prefix, raw) {
   return `${prefix}-${crypto.randomBytes(4).toString("hex")}`;
 }
 
+function slugScopeSegment(raw) {
+  return String(raw ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[-._]+|[-._]+$/g, "")
+    .slice(0, 64);
+}
+
 function cleanStr(v, max = 120) {
   return String(v ?? "").trim().replace(/\s+/g, " ").slice(0, max);
+}
+
+function normalizeDomain(raw, fallback = "factory") {
+  const val = String(raw ?? "").trim().toLowerCase();
+  if (val === "datacenter" || val === "dc") return "datacenter";
+  if (val === "factory" || val === "industrial") return "factory";
+  return fallback;
+}
+
+export function normalizeGateUrl(rawUrl) {
+  const s = cleanStr(rawUrl, 256);
+  if (!s) return { ok: true, url: null };
+  if (PRIVATE_KEY_RE.test(s)) return { ok: false, url: null, error: "gateUrl contains private key material" };
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch {
+    return { ok: false, url: null, error: `Invalid gateUrl '${s}'` };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, url: null, error: `gateUrl must use http:// or https:// (got '${parsed.protocol}')` };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, url: null, error: "gateUrl must not embed credentials" };
+  }
+  return { ok: true, url: parsed.toString().replace(/\/+$/, "") };
+}
+
+export function parseElevationRangeU(raw) {
+  if (raw === null || raw === undefined || raw === "") return null;
+  let minU = null;
+  let maxU = null;
+  if (typeof raw === "string") {
+    const m = raw.trim().match(/^u?(\d{1,2})\s*(?:-|to|\.\.)\s*u?(\d{1,2})$/i);
+    if (m) {
+      minU = Number(m[1]);
+      maxU = Number(m[2]);
+    } else {
+      const single = raw.trim().match(/^u?(\d{1,2})$/i);
+      if (single) {
+        minU = Number(single[1]);
+        maxU = minU;
+      }
+    }
+  } else if (Array.isArray(raw) && raw.length >= 2) {
+    minU = Number(raw[0]);
+    maxU = Number(raw[1]);
+  } else if (typeof raw === "object") {
+    minU = Number(raw.minU ?? raw.min_u ?? raw.min ?? raw.start);
+    maxU = Number(raw.maxU ?? raw.max_u ?? raw.max ?? raw.end ?? minU);
+  }
+  if (!Number.isInteger(minU) || !Number.isInteger(maxU)) return null;
+  if (minU < 1 || maxU < minU || maxU > 60) return null;
+  return { minU, maxU, label: `U${minU}-U${maxU}` };
+}
+
+export function normalizeClearanceMetadata(input = {}) {
+  const src = input && typeof input === "object" ? input : {};
+  const rawCrossbar = src.crossbarCm ?? src.crossbar_cm;
+  const rawAisle = src.aisleWidthCm ?? src.aisle_width_cm;
+  const crossbarNum = rawCrossbar !== undefined && rawCrossbar !== null && rawCrossbar !== "" ? Number(rawCrossbar) : null;
+  const aisleNum = rawAisle !== undefined && rawAisle !== null && rawAisle !== "" ? Number(rawAisle) : null;
+  const crossbarCm = Number.isFinite(crossbarNum) && crossbarNum > 0 && crossbarNum <= 1000 ? Number(crossbarNum.toFixed(1)) : null;
+  const aisleWidthCm = Number.isFinite(aisleNum) && aisleNum > 0 && aisleNum <= 2000 ? Number(aisleNum.toFixed(1)) : null;
+
+  const rawGrate = cleanStr(src.grateType ?? src.grate_type ?? "", 40).toLowerCase();
+  const grateType = rawGrate
+    ? (ALLOWED_GRATE_TYPES.includes(rawGrate) ? rawGrate : "unknown")
+    : null;
+
+  const rawCam = cleanStr(src.cameraPolicy ?? src.camera_policy ?? "", 40).toLowerCase();
+  const cameraPolicy = rawCam
+    ? (ALLOWED_CAMERA_POLICIES.includes(rawCam) ? rawCam : "camera_banned")
+    : null;
+
+  const elevationRangeU = parseElevationRangeU(src.elevationRangeU ?? src.elevation_range_u);
+
+  return {
+    crossbarCm,
+    aisleWidthCm,
+    grateType,
+    cameraPolicy,
+    elevationRangeU,
+  };
+}
+
+function hasAnyClearanceValue(c) {
+  return Boolean(
+    c &&
+    (c.crossbarCm !== null || c.aisleWidthCm !== null || c.grateType !== null || c.cameraPolicy !== null || c.elevationRangeU !== null),
+  );
+}
+
+/**
+ * Parse and validate a hierarchical Scope URI (`scope://tenant/campus/hall/pod/row/aisle/...`).
+ * Fails closed (`ok: false`) on empty, non-`scope://`, traversal (`..`), or malformed segments.
+ */
+export function parseScopeUri(uri) {
+  const raw = typeof uri === "string" ? uri.trim() : "";
+  if (!raw) {
+    return { ok: false, raw: String(uri ?? ""), uri: null, segments: [], depth: 0, error: "scopeUri is required" };
+  }
+  if (PRIVATE_KEY_RE.test(raw)) {
+    return { ok: false, raw, uri: null, segments: [], depth: 0, error: "Refused scopeUri: private key material detected" };
+  }
+  if (!/^scope:\/\//i.test(raw)) {
+    return { ok: false, raw, uri: null, segments: [], depth: 0, error: `scopeUri must start with 'scope://' (got '${raw.slice(0, 48)}')` };
+  }
+  if (/[?#\s\\]/.test(raw)) {
+    return { ok: false, raw, uri: null, segments: [], depth: 0, error: "scopeUri must not contain whitespace, query, fragment, or backslash characters" };
+  }
+  const rest = raw.slice("scope://".length).replace(/\/$/, "");
+  if (!rest) {
+    return { ok: false, raw, uri: null, segments: [], depth: 0, error: "scopeUri must contain at least one hierarchy segment after 'scope://'" };
+  }
+  const rawParts = rest.split("/");
+  if (rawParts.length > MAX_SCOPE_SEGMENTS) {
+    return { ok: false, raw, uri: null, segments: [], depth: 0, error: `scopeUri exceeds maximum depth of ${MAX_SCOPE_SEGMENTS} segments` };
+  }
+  const segments = [];
+  for (const part of rawParts) {
+    const seg = part.toLowerCase();
+    if (!seg || seg === "." || seg === ".." || seg.includes("..") || !SCOPE_SEGMENT_RE.test(seg)) {
+      return { ok: false, raw, uri: null, segments: [], depth: 0, error: `Invalid scopeUri segment '${part}'` };
+    }
+    segments.push(seg);
+  }
+  const canonical = `scope://${segments.join("/")}`;
+  return {
+    ok: true,
+    raw,
+    uri: canonical,
+    segments,
+    depth: segments.length,
+    root: segments[0],
+    leaf: segments[segments.length - 1],
+    parentUri: segments.length > 1 ? `scope://${segments.slice(0, -1).join("/")}` : null,
+    datacenterLevels: {
+      tenant: segments[0] || null,
+      campus: segments[1] || null,
+      hall: segments[2] || null,
+      pod: segments[3] || null,
+      row: segments[4] || null,
+      aisle: segments[5] || null,
+      rack: segments[6] || null,
+      bay: segments[7] || null,
+      cell: segments[8] || null,
+    },
+    factoryLevels: {
+      client: segments[0] || null,
+      factory: segments[1] || null,
+      line: segments[2] || null,
+      cell: segments[3] || null,
+    },
+  };
+}
+
+/**
+ * Construct a canonical Scope URI from either an array of segments or a topology object.
+ */
+export function buildScopeUri(input = {}) {
+  let rawSegs = [];
+  if (Array.isArray(input)) {
+    rawSegs = input;
+  } else if (input && typeof input === "object") {
+    const domain = normalizeDomain(input.domain, input.hall || input.pod || input.row || input.aisle || input.rack || input.campus || input.tenant ? "datacenter" : "factory");
+    if (domain === "datacenter") {
+      rawSegs = [
+        input.tenant ?? input.tenantName,
+        input.campus ?? input.campusName,
+        input.hall ?? input.hallName,
+        input.pod ?? input.podName,
+        input.row ?? input.rowName,
+        input.aisle ?? input.aisleName,
+        input.rack ?? input.rackName,
+        input.bay ?? input.bayName ?? input.subfloor ?? input.subfloorName,
+        input.cell ?? input.cellName,
+      ];
+    } else {
+      rawSegs = [
+        input.client ?? input.clientName,
+        input.factory ?? input.factoryName,
+        input.line ?? input.lineName,
+        input.cell ?? input.cellName,
+      ];
+    }
+  }
+  const segments = rawSegs.map(slugScopeSegment).filter(Boolean);
+  if (!segments.length) return { ok: false, uri: null, error: "at least one topology segment is required to build a scopeUri" };
+  return parseScopeUri(`scope://${segments.join("/")}`);
+}
+
+/**
+ * Segment-prefix hierarchical scope matcher (strictly fail-closed on invalid URIs).
+ * Whole-hall `scope://dc-ia/hall-2` matches `scope://dc-ia/hall-2/pod-a/row-3`,
+ * while `scope://dc-ia/hall-2/pod-a/row-3` isolates Row 3 (does NOT match `row-4` or `row-30`).
+ */
+export function matchesScope(cellScopeUri, targetScopeUri) {
+  const cell = parseScopeUri(cellScopeUri);
+  const target = parseScopeUri(targetScopeUri);
+  if (!cell.ok || !target.ok) return false;
+  if (cell.segments.length < target.segments.length) return false;
+  for (let i = 0; i < target.segments.length; i++) {
+    if (cell.segments[i] !== target.segments[i]) return false;
+  }
+  return true;
 }
 
 export function catalogPathFor(workspaceDir) {
@@ -358,8 +634,19 @@ export function upsertCatalogCell(workspaceDir, input = {}) {
   if (!cellName) return { ok: false, error: "cellName is required" };
   const doc = readIntegratorCatalog(workspaceDir);
   const now = new Date().toISOString();
+  const domain = normalizeDomain(input.domain, "factory");
 
-  // Auto-ensure Client -> Factory -> Line when provided by name (fast 1-step onboarding)
+  const gateCheck = normalizeGateUrl(input.gateUrl ?? input.gate_url ?? input.endpointUrl ?? "");
+  if (!gateCheck.ok) return { ok: false, error: gateCheck.error };
+
+  let explicitScopeUri = null;
+  if (input.scopeUri !== undefined && input.scopeUri !== null && String(input.scopeUri).trim() !== "") {
+    const parsedScope = parseScopeUri(String(input.scopeUri));
+    if (!parsedScope.ok) return { ok: false, error: parsedScope.error };
+    explicitScopeUri = parsedScope.uri;
+  }
+
+  // Auto-ensure Client/Tenant -> Factory/Campus -> Line/Row when provided by name (fast 1-step onboarding)
   let clientId = cleanStr(input.clientId, 64);
   if (!clientId && cleanStr(input.clientName, 96)) {
     const cname = cleanStr(input.clientName, 96);
@@ -367,7 +654,7 @@ export function upsertCatalogCell(workspaceDir, input = {}) {
     if (existing) clientId = existing.id;
     else {
       const created = upsertById(doc.clients, {
-        id: slugId("cli", cname), name: cname, contactEmail: "", region: "", notes: "", createdAt: now, updatedAt: now,
+        id: slugId("cli", cname), name: cname, domain, contactEmail: "", region: "", notes: "", createdAt: now, updatedAt: now,
       });
       clientId = created.id;
     }
@@ -381,7 +668,7 @@ export function upsertCatalogCell(workspaceDir, input = {}) {
     else {
       const created = upsertById(doc.factories, {
         id: slugId("fac", `${clientId.replace(/^cli-/, "")}-${fname}`),
-        clientId, name: fname, siteCode: "", city: "", safetyContact: "", estopChecklistVerified: false, notes: "", createdAt: now, updatedAt: now,
+        clientId, name: fname, domain, siteCode: "", city: "", safetyContact: "", estopChecklistVerified: false, notes: "", createdAt: now, updatedAt: now,
       });
       factoryId = created.id;
     }
@@ -395,10 +682,10 @@ export function upsertCatalogCell(workspaceDir, input = {}) {
     else {
       const pType = ALLOWED_PROCESS_TYPES.has(String(input.processType || "").trim())
         ? String(input.processType).trim()
-        : "cnc_tending";
+        : (domain === "datacenter" ? "datacenter_ops" : "cnc_tending");
       const created = upsertById(doc.lines, {
         id: slugId("line", `${factoryId.replace(/^fac-/, "")}-${lname}`),
-        factoryId, clientId, name: lname, lineCode: "", processType: pType, targetCycleSec: 45, notes: "", createdAt: now, updatedAt: now,
+        factoryId, clientId, name: lname, domain, lineCode: "", processType: pType, targetCycleSec: 45, notes: "", createdAt: now, updatedAt: now,
       });
       lineId = created.id;
     }
@@ -412,23 +699,192 @@ export function upsertCatalogCell(workspaceDir, input = {}) {
     }
   }
 
+  const clientObj = clientId ? doc.clients.find((c) => c.id === clientId) : null;
+  const factoryObj = factoryId ? doc.factories.find((f) => f.id === factoryId) : null;
+  const lineObj = lineId ? doc.lines.find((l) => l.id === lineId) : null;
+
+  let derivedScopeUri = explicitScopeUri;
+  if (!derivedScopeUri) {
+    const built = buildScopeUri({
+      domain,
+      client: clientObj?.name || input.clientName || "",
+      factory: factoryObj?.name || input.factoryName || "",
+      line: lineObj?.name || input.lineName || "",
+      cell: cellName,
+    });
+    derivedScopeUri = built.ok ? built.uri : null;
+  }
+
+  const clearanceSrc = {
+    ...(input.clearance && typeof input.clearance === "object" ? input.clearance : {}),
+    ...(input.crossbarCm !== undefined || input.crossbar_cm !== undefined ? { crossbarCm: input.crossbarCm ?? input.crossbar_cm } : {}),
+    ...(input.aisleWidthCm !== undefined || input.aisle_width_cm !== undefined ? { aisleWidthCm: input.aisleWidthCm ?? input.aisle_width_cm } : {}),
+    ...(input.grateType !== undefined || input.grate_type !== undefined ? { grateType: input.grateType ?? input.grate_type } : {}),
+    ...(input.cameraPolicy !== undefined || input.camera_policy !== undefined ? { cameraPolicy: input.cameraPolicy ?? input.camera_policy } : {}),
+    ...(input.elevationRangeU !== undefined || input.elevation_range_u !== undefined ? { elevationRangeU: input.elevationRangeU ?? input.elevation_range_u } : {}),
+  };
+  const clearance = normalizeClearanceMetadata(clearanceSrc);
+  const rawRole = cleanStr(input.robotRole ?? input.robot_role ?? "", 48).toLowerCase();
+  const robotRole = rawRole && ALLOWED_ROBOT_ROLES.includes(rawRole) ? rawRole : (rawRole || null);
+  const topology = input.topology && typeof input.topology === "object" ? { ...input.topology } : null;
+
   const id = cleanStr(input.id, 64) || slugId("cell", `${lineId ? lineId.replace(/^line-/, "") + "-" : ""}${cellName}`);
   const cell = upsertById(doc.cells, {
     id,
     cellName,
+    domain,
+    scopeUri: derivedScopeUri,
     workspaceDir: path.resolve(input.cellWorkspaceDir || input.workspaceDir || workspaceDir || process.cwd()),
-    preset: cleanStr(input.preset || "demo-arm", 48),
+    preset: cleanStr(input.preset || (domain === "datacenter" ? "microduck" : "demo-arm"), 48),
     cncTendingTemplate: cleanStr(input.cncTendingTemplate || "none", 48),
     clientId: clientId || null,
     factoryId: factoryId || null,
     lineId: lineId || null,
     activeTrayRecipeId: cleanStr(input.activeTrayRecipeId || input.trayRecipeId || "", 64) || null,
+    ...(topology ? { topology } : {}),
+    ...(domain === "datacenter" || hasAnyClearanceValue(clearance) ? { clearance } : {}),
+    ...(gateCheck.url ? { gateUrl: gateCheck.url } : {}),
+    ...(robotRole ? { robotRole } : {}),
+    ...(cleanStr(input.cmdbAssetId ?? input.cmdb_asset_id ?? "", 96) ? { cmdbAssetId: cleanStr(input.cmdbAssetId ?? input.cmdb_asset_id ?? "", 96) } : {}),
     notes: cleanStr(input.notes, 320),
     createdAt: now,
     updatedAt: now,
   });
 
   return { ok: true, cell, catalog: writeIntegratorCatalog(workspaceDir, doc) };
+}
+
+/**
+ * Register a datacenter robot cell under the dual-domain Scope URI topology:
+ *   Tenant -> Campus -> Hall -> Pod -> Row -> Aisle -> Rack/Bay/Subfloor -> Cell
+ * Carries physical clearance metadata (crossbarCm, aisleWidthCm, grateType, cameraPolicy, elevationRangeU)
+ * and optional single-bus-owner `robot-gate` endpoint `gateUrl` for scoped segment HOLD propagation.
+ * Boundary: 0 PL/SIL operational metadata only; never widens signed ROBOT.md bounds.
+ */
+export function registerDatacenterCell(workspaceDir, input = {}) {
+  const cellName = cleanStr(input.cellName || input.cell_name || input.name, 96);
+  if (!cellName) return { ok: false, error: "cellName is required" };
+
+  const topology = {
+    tenant: cleanStr(input.tenant ?? input.tenantName ?? input.clientName ?? "", 64) || null,
+    campus: cleanStr(input.campus ?? input.campusName ?? "", 64) || null,
+    hall: cleanStr(input.hall ?? input.hallName ?? "", 64) || null,
+    pod: cleanStr(input.pod ?? input.podName ?? "", 64) || null,
+    row: cleanStr(input.row ?? input.rowName ?? "", 64) || null,
+    aisle: cleanStr(input.aisle ?? input.aisleName ?? "", 64) || null,
+    rack: cleanStr(input.rack ?? input.rackName ?? "", 64) || null,
+    bay: cleanStr(input.bay ?? input.bayName ?? "", 64) || null,
+    subfloor: cleanStr(input.subfloor ?? input.subfloorName ?? "", 64) || null,
+  };
+
+  let parsedScope;
+  if (input.scopeUri !== undefined && input.scopeUri !== null && String(input.scopeUri).trim() !== "") {
+    parsedScope = parseScopeUri(String(input.scopeUri));
+    if (!parsedScope.ok) return { ok: false, error: parsedScope.error };
+  } else {
+    const hasTopologyField = Object.values(topology).some(Boolean);
+    if (!hasTopologyField) {
+      return { ok: false, error: "scopeUri or at least one datacenter topology field (tenant, campus, hall, pod, row, aisle, rack, bay, subfloor) is required" };
+    }
+    parsedScope = buildScopeUri({ domain: "datacenter", ...topology });
+    if (!parsedScope.ok) return { ok: false, error: parsedScope.error };
+  }
+
+  const clearance = normalizeClearanceMetadata({
+    ...(input.clearance && typeof input.clearance === "object" ? input.clearance : {}),
+    ...(input.crossbarCm !== undefined || input.crossbar_cm !== undefined ? { crossbarCm: input.crossbarCm ?? input.crossbar_cm } : {}),
+    ...(input.aisleWidthCm !== undefined || input.aisle_width_cm !== undefined ? { aisleWidthCm: input.aisleWidthCm ?? input.aisle_width_cm } : {}),
+    ...(input.grateType !== undefined || input.grate_type !== undefined ? { grateType: input.grateType ?? input.grate_type } : {}),
+    ...(input.cameraPolicy !== undefined || input.camera_policy !== undefined ? { cameraPolicy: input.cameraPolicy ?? input.camera_policy } : {}),
+    ...(input.elevationRangeU !== undefined || input.elevation_range_u !== undefined ? { elevationRangeU: input.elevationRangeU ?? input.elevation_range_u } : {}),
+  });
+
+  const clientName = topology.tenant || parsedScope.segments[0] || "Datacenter Tenant";
+  const factoryName = [topology.campus, topology.hall].filter(Boolean).join(" / ") || parsedScope.segments[1] || "Data Hall";
+  const lineName = [topology.pod, topology.row, topology.aisle].filter(Boolean).join(" / ") || parsedScope.segments[2] || "Aisle Segment";
+
+  const res = upsertCatalogCell(workspaceDir, {
+    id: input.id,
+    cellName,
+    domain: "datacenter",
+    scopeUri: parsedScope.uri,
+    clientId: input.clientId,
+    factoryId: input.factoryId,
+    lineId: input.lineId,
+    clientName,
+    factoryName,
+    lineName,
+    processType: input.processType || "datacenter_ops",
+    preset: input.preset || "microduck",
+    cncTendingTemplate: "none",
+    cellWorkspaceDir: input.cellWorkspaceDir || input.workspaceDir || workspaceDir,
+    topology,
+    clearance,
+    gateUrl: input.gateUrl ?? input.gate_url ?? input.endpointUrl ?? "",
+    robotRole: input.robotRole ?? input.robot_role ?? "micro_inspector",
+    cmdbAssetId: input.cmdbAssetId ?? input.cmdb_asset_id ?? "",
+    notes: input.notes || "",
+  });
+
+  if (!res.ok) return res;
+  return {
+    ok: true,
+    cell: res.cell,
+    scopeUri: parsedScope.uri,
+    parsedScope,
+    clearance: res.cell.clearance || clearance,
+    catalog: res.catalog,
+    safetyCredit: "0 PL/SIL",
+    notice: INTEGRATOR_BOUNDARY_NOTICE,
+  };
+}
+
+/**
+ * List catalog cells matching a hierarchical `scopeUri` (or all cells if `scopeUri` is omitted).
+ * Fails closed (`ok: false`) if a non-empty `scopeUri` is malformed.
+ */
+export function listCellsByScope(workspaceDir, scopeUri = "", { domain = null } = {}) {
+  const doc = readIntegratorCatalog(workspaceDir);
+  const rawScope = typeof scopeUri === "string" ? scopeUri.trim() : "";
+  const domainFilter = domain ? normalizeDomain(domain, "") : null;
+
+  let parsedScope = null;
+  if (rawScope) {
+    parsedScope = parseScopeUri(rawScope);
+    if (!parsedScope.ok) {
+      return {
+        ok: false,
+        error: parsedScope.error,
+        scopeUri: rawScope,
+        domain: domainFilter || "all",
+        count: 0,
+        cells: [],
+        scopes: [],
+        safetyCredit: "0 PL/SIL",
+        notice: INTEGRATOR_BOUNDARY_NOTICE,
+      };
+    }
+  }
+
+  const matched = doc.cells.filter((cell) => {
+    const cellDomain = normalizeDomain(cell.domain, "factory");
+    if (domainFilter && cellDomain !== domainFilter) return false;
+    if (!parsedScope) return true;
+    return matchesScope(cell.scopeUri || "", parsedScope.uri);
+  });
+
+  const scopes = [...new Set(matched.map((c) => c.scopeUri).filter(Boolean))].sort();
+  return {
+    ok: true,
+    scopeUri: parsedScope ? parsedScope.uri : null,
+    parsedScope,
+    domain: domainFilter || "all",
+    count: matched.length,
+    cells: matched,
+    scopes,
+    safetyCredit: "0 PL/SIL",
+    notice: INTEGRATOR_BOUNDARY_NOTICE,
+  };
 }
 
 export function upsertTrayRecipe(workspaceDir, input = {}) {
@@ -595,12 +1051,13 @@ export function exportCatalogCsv(workspaceDir) {
     const factory = byFactory.get(cell.factoryId);
     const line = byLine.get(cell.lineId);
     const recipe = byRecipe.get(cell.activeTrayRecipeId);
+    const cl = cell.clearance || {};
     lines.push([
       "cell",
       client?.name || "",
       factory?.name || "",
       line?.name || "",
-      line?.processType || "cnc_tending",
+      line?.processType || (cell.domain === "datacenter" ? "datacenter_ops" : "cnc_tending"),
       cell.cellName,
       cell.preset || "demo-arm",
       cell.cncTendingTemplate || "none",
@@ -615,6 +1072,16 @@ export function exportCatalogCsv(workspaceDir) {
       recipe?.pitchMm?.[1] ?? "",
       recipe?.approachMm ?? "",
       recipe?.material || "",
+      cell.domain || "factory",
+      cell.scopeUri || "",
+      cell.gateUrl || "",
+      cell.robotRole || "",
+      cl.crossbarCm ?? "",
+      cl.aisleWidthCm ?? "",
+      cl.grateType || "",
+      cl.cameraPolicy || "",
+      cl.elevationRangeU?.label || "",
+      cell.cmdbAssetId || "",
     ].map(csvCell).join(","));
   }
 
@@ -639,6 +1106,16 @@ export function exportCatalogCsv(workspaceDir) {
       recipe.pitchMm?.[1] ?? 80,
       recipe.approachMm ?? 60,
       recipe.material || "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
     ].map(csvCell).join(","));
   }
 
@@ -698,11 +1175,21 @@ export function importCatalogCsv(workspaceDir, csvText, { mode = "merge" } = {})
         clientName: r.client_name || "",
         factoryName: r.factory_name || "",
         lineName: r.line_name || "",
-        processType: r.process_type || "cnc_tending",
-        preset: r.preset || "doosan-m1013",
+        processType: r.process_type || (r.domain === "datacenter" ? "datacenter_ops" : "cnc_tending"),
+        preset: r.preset || (r.domain === "datacenter" ? "microduck" : "doosan-m1013"),
         cncTendingTemplate: r.cnc_template || "none",
         cellWorkspaceDir: r.workspace_dir || workspaceDir,
         trayRecipeId: r.recipe_id || "",
+        domain: r.domain || "factory",
+        scopeUri: r.scope_uri || undefined,
+        gateUrl: r.gate_url || "",
+        robotRole: r.robot_role || "",
+        crossbarCm: r.crossbar_cm || undefined,
+        aisleWidthCm: r.aisle_width_cm || undefined,
+        grateType: r.grate_type || undefined,
+        cameraPolicy: r.camera_policy || undefined,
+        elevationRangeU: r.elevation_range_u || undefined,
+        cmdbAssetId: r.cmdb_asset_id || "",
       });
       if (cRes.ok) importedCells++;
       else warnings.push(`row ${idx + 2}: ${cRes.error}`);
@@ -791,11 +1278,18 @@ export function importCatalogJson(workspaceDir, jsonOrObj, { mode = "merge" } = 
               clientName: cli.name || "",
               factoryName: fac.name || "",
               lineName: line.name || "",
-              processType: line.process_type || "cnc_tending",
-              preset: cell.preset || "doosan-m1013",
+              processType: line.process_type || (cell.domain === "datacenter" ? "datacenter_ops" : "cnc_tending"),
+              preset: cell.preset || (cell.domain === "datacenter" ? "microduck" : "doosan-m1013"),
               cncTendingTemplate: line.cnc_template || cell.cncTendingTemplate || "none",
               cellWorkspaceDir: cell.workspace_dir || cell.workspaceDir || workspaceDir,
               trayRecipeId: cell.default_tray_recipe || cell.activeTrayRecipeId || "",
+              domain: cell.domain || cli.domain || "factory",
+              scopeUri: cell.scopeUri || cell.scope_uri || undefined,
+              gateUrl: cell.gateUrl || cell.gate_url || "",
+              robotRole: cell.robotRole || cell.robot_role || "",
+              clearance: cell.clearance || undefined,
+              topology: cell.topology || undefined,
+              cmdbAssetId: cell.cmdbAssetId || cell.cmdb_asset_id || "",
             });
             if (res.ok) importedCells++;
           }
@@ -1032,6 +1526,24 @@ export function buildIntegratorSummary(workspaceDir) {
       }
     : null;
 
+  const scopeCounts = new Map();
+  let datacenterCells = 0;
+  let factoryCells = 0;
+  for (const cell of doc.cells) {
+    const dom = normalizeDomain(cell.domain, "factory");
+    if (dom === "datacenter") datacenterCells++;
+    else factoryCells++;
+    if (cell.scopeUri) {
+      const prev = scopeCounts.get(cell.scopeUri) || { scopeUri: cell.scopeUri, count: 0, domains: new Set() };
+      prev.count++;
+      prev.domains.add(dom);
+      scopeCounts.set(cell.scopeUri, prev);
+    }
+  }
+  const scopes = [...scopeCounts.values()]
+    .map((s) => ({ scopeUri: s.scopeUri, count: s.count, domains: [...s.domains].sort() }))
+    .sort((a, b) => a.scopeUri.localeCompare(b.scopeUri));
+
   return {
     schema: doc.schema,
     updatedAt: doc.updatedAt,
@@ -1040,8 +1552,12 @@ export function buildIntegratorSummary(workspaceDir) {
       factories: doc.factories.length,
       lines: doc.lines.length,
       cells: doc.cells.length,
+      factoryCells,
+      datacenterCells,
+      scopes: scopes.length,
       trayRecipes: doc.trayRecipes.length,
     },
+    scopes,
     clients: doc.clients,
     factories: doc.factories,
     lines: doc.lines,

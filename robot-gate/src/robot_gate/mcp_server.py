@@ -1674,6 +1674,107 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "swarm_board_status",
+        "description": (
+            "Read-only snapshot of ShopSwarmBoard agents, tasks, active segment HOLDs, and "
+            "RFC 8785 JCS SHA-256 hash-chained entries (0 PL/SIL). Optional hierarchical scope_uri filter."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scope_uri": {
+                    "type": "string",
+                    "description": "Optional hierarchical scope URI filter (e.g. scope://campus/hall/pod/row).",
+                },
+                "limit": {"type": "integer", "default": 50},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "swarm_create_task",
+        "description": (
+            "Create a scoped factory or datacenter task on ShopSwarmBoard (0 PL/SIL) for one of the "
+            "supported roles (cnc-tender, material-handler, qc-inspector, safety-gate, profit-optimizer, "
+            "micro_inspector, heavy_manipulator, quadruped_patrol, human_remote_hands, noc_supervisor)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "Short task title."},
+                "summary": {"type": "string", "description": "Optional detailed summary (defaults to title)."},
+                "role": {"type": "string", "description": "Target swarm role."},
+                "scope_uri": {"type": "string", "description": "Optional scope://campus/hall/pod/row URI."},
+                "priority": {
+                    "type": "string",
+                    "enum": ["critical", "high", "normal", "low"],
+                    "default": "normal",
+                },
+                "payload": {"type": "object", "description": "Optional structured metadata."},
+                "created_by": {"type": "string", "default": "mcp_agent"},
+                "task_id": {"type": "string", "description": "Optional explicit task_id."},
+            },
+            "required": ["title", "role"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "swarm_claim_task",
+        "description": (
+            "Claim an OPEN task on ShopSwarmBoard (0 PL/SIL). Strictly fails closed if an active "
+            "segment HOLD covers the task scope."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "agent_id": {"type": "string"},
+                "role": {"type": "string"},
+            },
+            "required": ["task_id", "agent_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "swarm_complete_task",
+        "description": (
+            "Complete a CLAIMED task on ShopSwarmBoard with structured verification evidence (0 PL/SIL). "
+            "Fails closed if a segment HOLD blocks normal completion."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "agent_id": {"type": "string"},
+                "outcome": {"type": "string", "default": "completed"},
+                "evidence": {"type": "object"},
+                "note": {"type": "string"},
+            },
+            "required": ["task_id", "agent_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "swarm_segment_hold",
+        "description": (
+            "Engage a fail-closed scoped segment HOLD on ShopSwarmBoard (0 PL/SIL; never replaces "
+            "hardwired ISO 13850 E-stops). Omitted or malformed scope_uri escalates fail-closed to global HOLD."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scope_uri": {
+                    "type": "string",
+                    "description": "Optional scope://campus/hall/pod/row URI (omit or '*' for global HOLD).",
+                },
+                "reason": {"type": "string", "default": "mcp_swarm_segment_hold"},
+                "source": {"type": "string", "default": "mcp_agent"},
+                "latch_local_cell": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -1717,6 +1818,11 @@ TOOL_ANNOTATIONS: dict[str, dict[str, Any]] = {
     "cell_memory_adapters": {"title": "Manage pinned model adapters", **_WRITE},
     "cell_memory_export": {"title": "Export memory consolidation dataset", **_WRITE},
     "robot_handover": {"title": "Build offline cell handover bundle", **_WRITE},
+    "swarm_board_status": {"title": "Read ShopSwarmBoard status", **_RO},
+    "swarm_create_task": {"title": "Create scoped swarm task", **_WRITE},
+    "swarm_claim_task": {"title": "Claim scoped swarm task", **_WRITE},
+    "swarm_complete_task": {"title": "Complete scoped swarm task", **_WRITE},
+    "swarm_segment_hold": {"title": "Engage scoped segment hold", **_HOLD, "openWorldHint": True},
 }
 
 _tool_names = {tool["name"] for tool in TOOL_DEFINITIONS}
@@ -3137,6 +3243,34 @@ class RobotGateMCPServer:
                 **h_res.to_dict(),
                 "summary": format_handover_summary(h_res),
             }
+
+        if name == "swarm_board_status":
+            scope_uri = args.get("scope_uri")
+            limit = int(args.get("limit", 50))
+            return self.runtime.swarm_board_snapshot(scope_uri=scope_uri, limit=limit)
+
+        if name == "swarm_create_task":
+            _code, body = self.runtime.swarm_create_task(args)
+            return body
+
+        if name == "swarm_claim_task":
+            task_id = str(args.get("task_id") or "").strip()
+            _code, body = self.runtime.swarm_claim_task(task_id, args)
+            return body
+
+        if name == "swarm_complete_task":
+            task_id = str(args.get("task_id") or "").strip()
+            _code, body = self.runtime.swarm_complete_task(task_id, args)
+            return body
+
+        if name == "swarm_segment_hold":
+            payload = {
+                "scope_uri": args.get("scope_uri"),
+                "reason": str(args.get("reason") or "mcp_swarm_segment_hold"),
+                "source": str(args.get("source") or "mcp_agent"),
+                "latch_local_cell": bool(args.get("latch_local_cell", False)),
+            }
+            return self.runtime.swarm_engage_hold(payload)
 
         raise KeyError(f"Unknown MCP tool '{name}'")
 

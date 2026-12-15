@@ -80,15 +80,24 @@ from .device_auth import (
     DEVICE_BEARERS_REL,
     DEVICE_REPLY_TYPE_REFUSED,
     DEVICE_REPLY_TYPE_REFUSED_WORDS,
+    ERR_REMOTE_ACTUATION_DENIED,
     PHONE_LINK_CERT_NAME,
     PHONE_LINK_DIR_REL,
     PHONE_LINK_KEY_NAME,
+    REMOTE_NOC_ACTUATION_AND_ESCALATION_ROUTES,
+    SCOPE_HOLD,
+    SESSION_MODE_HEADER,
+    SESSION_MODE_LOCAL_LAN,
+    SESSION_MODE_REMOTE_NOC_OBSERVE,
+    SESSION_PROOF_HEADER,
     TLS_CERT_NAME,
     TLS_KEY_NAME,
     DeviceBearerStore,
     device_reply_type_allowed,
     ensure_self_signed_cert,
+    normalize_session_mode,
     required_scope,
+    sign_session_mode_proof,
     verify_device_bearer_file,
 )
 
@@ -310,6 +319,30 @@ def scrub_reply_for_phone(data: bytes | None, ctype: str | None) -> bytes | None
 
 
 ALLOWED_ROUTES = STOP_ROUTES | BEARER_ROUTES | frozenset({PAIR_COMPLETE, HELLO})
+
+#: Remote-NOC L0_OBSERVE allowlists (used ONLY when Config.session_mode == "remote_noc_observe").
+#: Kept strictly separate from local LAN ALLOWED_ROUTES / BEARER_ROUTES so existing LAN rules
+#: and HearAura route-contract fixtures stay 100% intact.
+REMOTE_NOC_READ_ROUTES = frozenset(
+    {
+        ("GET", "/v1/ready"),
+        ("GET", "/v1/status"),
+        ("GET", "/v1/health"),
+        ("GET", "/v1/pending"),
+        ("GET", "/v1/activity"),
+        ("GET", "/v1/bob/status"),
+        ("GET", "/v1/audit/verify"),
+        ("GET", "/v1/autonomy/full-auto"),
+        ("GET", "/v1/sensors/fabric"),
+        ("GET", "/v1/interop/status"),
+        ("GET", "/v1/swarm/board"),
+        CAMERA,
+    }
+)
+REMOTE_NOC_SWARM_HOLD = ("POST", "/v1/swarm/hold")
+REMOTE_NOC_HOLD_ROUTES = STOP_ROUTES | frozenset({REMOTE_NOC_SWARM_HOLD})
+REMOTE_NOC_ALLOWED_ROUTES = REMOTE_NOC_READ_ROUTES | REMOTE_NOC_HOLD_ROUTES | frozenset({HELLO})
+SWARM_BOARD_PATH = "/v1/swarm/board"
 
 #: Safety-direction routes: their own two in-flight slots, so a busy link never blocks them.
 SAFETY_ROUTES = frozenset({("POST", "/v1/trust/demote"), ("POST", "/v1/autonomy/full-auto/end")})
@@ -603,6 +636,33 @@ def lan_address_problem(address: str, interface: str | None) -> str | None:
         return f"{address} is in {TAILNET_RANGE}, the range tailnets and other overlay networks use"
     if interface and interface.lower().startswith(NOT_LAN_INTERFACE_PREFIXES):
         return f"{address} belongs to {interface}, a VPN, tunnel or container interface"
+    return None
+
+
+def bind_address_problem(
+    address: str,
+    interface: str | None,
+    *,
+    session_mode: str = SESSION_MODE_LOCAL_LAN,
+) -> str | None:
+    """Session-mode-aware bind check.
+
+    - In ``local_lan`` mode: identical to :func:`lan_address_problem` (blocks VPN/tailnet).
+    - In ``remote_noc_observe`` mode: permits explicit non-LAN / ZTNA / tailnet interfaces
+      (``100.64.0.0/10``, ``wg*``, ``tun*``, ``tailscale*``) for read-only L0_OBSERVE + HOLD,
+      while still rejecting invalid IPs, wildcard ``0.0.0.0``/``::``, and loopback.
+    """
+    mode = normalize_session_mode(session_mode)
+    if mode == SESSION_MODE_LOCAL_LAN:
+        return lan_address_problem(address, interface)
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError:
+        return f"{address!r} is not an IP address"
+    if parsed.is_unspecified:
+        return "it is every interface (0.0.0.0 or ::); bind to an explicit ZTNA or tunnel IP instead"
+    if parsed.is_loopback:
+        return "it is loopback, which a remote NOC operator cannot reach"
     return None
 
 
@@ -943,6 +1003,8 @@ class BearerDevice:
     provisional: bool
     #: The scopes the gate's bearer file gives the device (robot_gate.device_auth).
     scopes: tuple[str, ...] = ()
+    #: Cryptographically bound session mode (`local_lan` or `remote_noc_observe`).
+    session_mode: str = SESSION_MODE_LOCAL_LAN
 
 
 class _ParsedBearerStore(DeviceBearerStore):
@@ -1104,7 +1166,15 @@ class BearerFile:
                 return None
             flag = getattr(rec, "provisional", None)
             provisional = bool(flag) if isinstance(flag, bool) else snap.provisional.get(rec.device_id, False)
-            return BearerDevice(rec.device_id, provisional, tuple(getattr(rec, "scopes", ()) or ()))
+            smode = getattr(rec, "session_mode", SESSION_MODE_LOCAL_LAN)
+            if smode != SESSION_MODE_LOCAL_LAN:
+                smode = SESSION_MODE_REMOTE_NOC_OBSERVE
+            return BearerDevice(
+                rec.device_id,
+                provisional,
+                tuple(getattr(rec, "scopes", ()) or ()),
+                session_mode=smode,
+            )
         except Exception:  # noqa: BLE001
             return None
 
@@ -1180,9 +1250,16 @@ def advertised_address_problem(address: str | None, bound: str) -> str | None:
     return None
 
 
-def resolve_bind_address(bind: str, lan_ip: str | None, lan_problem: str | None = None) -> str:
+def resolve_bind_address(
+    bind: str,
+    lan_ip: str | None,
+    lan_problem: str | None = None,
+    *,
+    session_mode: str = SESSION_MODE_LOCAL_LAN,
+) -> str:
     """The address the link listens on: the LAN address of the default route for ``"lan"``, or
     the address ``--bind`` names. Never every interface (0.0.0.0 or ::). Raises LinkSetupError."""
+    mode = normalize_session_mode(session_mode)
     if bind != "lan":
         host = (bind or "").strip()
         try:
@@ -1193,6 +1270,11 @@ def resolve_bind_address(bind: str, lan_ip: str | None, lan_problem: str | None 
             raise LinkSetupError("the phone link never listens on every interface (0.0.0.0 or ::), which includes "
                                  "VPNs and tailnets; pass --bind with this computer's address on the robot's network")
         return str(parsed)
+    if mode == SESSION_MODE_REMOTE_NOC_OBSERVE and not lan_ip:
+        # In remote_noc_observe mode, a default-route address on a ZTNA/tailnet interface is allowed.
+        raw_addr = _lan_address_from_route_lookup()
+        if raw_addr and bind_address_problem(raw_addr, interface_of(raw_addr), session_mode=mode) is None:
+            return raw_addr
     if not lan_ip:
         why = lan_problem or "could not find this computer's LAN address"
         raise LinkSetupError(f"{why}; pass --bind with this computer's address on the robot's network")
@@ -1291,6 +1373,11 @@ class Config:
     extra_names: list[str] = field(default_factory=list)  # more certificate names (first run only)
     lan_ip: str | None = None
     detect_lan: bool = True
+    #: Explicit session mode: ``local_lan`` (default physical-presence LAN rules) or
+    #: ``remote_noc_observe`` (read-only supervision + immediate HOLD over non-LAN / ZTNA links).
+    session_mode: str = SESSION_MODE_LOCAL_LAN
+    #: Optional HMAC key used to cryptographically sign X-Graft-Session-Proof headers upstream.
+    session_secret: bytes | None = None
 
 
 class _Reply(Exception):
@@ -1333,6 +1420,8 @@ class _Request:
     leftover: bytes
     #: CAMERA only: the source the phone named in the query, or None for the gate's default.
     camera_source: str | None = None
+    #: Remote-NOC GET /v1/swarm/board only: validated query string (e.g. ``scope_uri=...``).
+    upstream_query: str | None = None
 
 
 @dataclass
@@ -1528,6 +1617,7 @@ class PhoneLink:
         check_host_arg(cfg.host_name)
         check_ip_arg(cfg.ip)
         self.cfg = cfg
+        self.session_mode = normalize_session_mode(cfg.session_mode)
         self.cell_dir = Path(cfg.cell_dir)
         self.phone_dir = Path(cfg.state_dir) if cfg.state_dir is not None else phone_dir(self.cell_dir)
         self.bearer_store = Path(cfg.bearers_file) if cfg.bearers_file is not None else self.cell_dir / DEVICE_BEARERS_REL
@@ -1543,6 +1633,11 @@ class PhoneLink:
         names = [mdns_name(), *(n for n in (cfg.advertise, cfg.host_name, cfg.ip, self.lan_ip) if n),
                  *cfg.extra_names]
         self.cert, self.key, self.pin, self.cert_created = ensure_link_cert(self.phone_dir, names=names)
+        self._session_proof_key: bytes = (
+            bytes(cfg.session_secret)
+            if cfg.session_secret
+            else hashlib.sha256(f"graft.phone_link.session:{self.pin}".encode("ascii")).digest()
+        )
         self.ctx = server_tls_context(self.cert, self.key)
         self.person_surfaces = tuple(s for s in cfg.person_surfaces if _SURFACE.fullmatch(s))
         self.model_surfaces = tuple(s for s in cfg.model_surfaces if _SURFACE.fullmatch(s))
@@ -1603,7 +1698,43 @@ class PhoneLink:
     # -- lifecycle --
 
     def _resolve_bind(self) -> str:
-        return resolve_bind_address(self.cfg.bind, self.lan_ip, self.lan_problem)
+        return resolve_bind_address(
+            self.cfg.bind,
+            self.lan_ip,
+            self.lan_problem,
+            session_mode=self.session_mode,
+        )
+
+    def _session_mode_headers(self, mode: str, device_id: str | None) -> list[tuple[str, str]]:
+        if mode != SESSION_MODE_REMOTE_NOC_OBSERVE:
+            return []
+        proof = sign_session_mode_proof(
+            self._session_proof_key,
+            session_mode=mode,
+            device_id=device_id,
+        )
+        return [
+            (SESSION_MODE_HEADER, mode),
+            (SESSION_PROOF_HEADER, proof),
+        ]
+
+    @staticmethod
+    def _swarm_board_query(query: str) -> str | None:
+        """Validate an optional ``scope_uri=...`` query string for Remote-NOC GET /v1/swarm/board."""
+        if not query:
+            return None
+        parsed = urllib.parse.parse_qs(query, keep_blank_values=True, strict_parsing=True)
+        if set(parsed.keys()) != {"scope_uri"} or len(parsed["scope_uri"]) != 1:
+            return None
+        from .shop_swarm import normalize_scope_uri
+
+        try:
+            norm = normalize_scope_uri(parsed["scope_uri"][0])
+        except ValueError:
+            return None
+        if not norm:
+            return None
+        return urllib.parse.urlencode({"scope_uri": norm})
 
     def bind(self) -> int:
         host = self._resolve_bind()
@@ -1644,6 +1775,11 @@ class PhoneLink:
             "version": __version__,
             "camera": bool(self.cfg.camera),
             "started_at_utc": _utc_now(),
+            **(
+                {"session_mode": self.session_mode}
+                if self.session_mode != SESSION_MODE_LOCAL_LAN
+                else {}
+            ),
         }
         tmp = d / f".{LISTEN_NAME}.tmp-{os.getpid()}"
         try:
@@ -2005,7 +2141,7 @@ class PhoneLink:
             self._log(ip, port, "-", "-", 400, t0, "bad request line")
             return
         method, target = parsed
-        route_target, camera_source = target, None
+        route_target, camera_source, upstream_query = target, None, None
         if method == "GET" and target.startswith(CAMERA_PATH + "?"):
             # The one route with a query: exactly source=<name>, nothing normalised, the name one
             # the cell's gate.yaml offers now (wrist, oakd and its cameras). The words list no
@@ -2017,12 +2153,51 @@ class PhoneLink:
                 self._log(ip, port, method, target, 400, t0, "camera-source")
                 return
             route_target = CAMERA_PATH
-        if (method, route_target) not in ALLOWED_ROUTES:
+        elif (
+            self.session_mode == SESSION_MODE_REMOTE_NOC_OBSERVE
+            and method == "GET"
+            and target.startswith(SWARM_BOARD_PATH + "?")
+        ):
+            try:
+                upstream_query = self._swarm_board_query(target[len(SWARM_BOARD_PATH) + 1 :])
+            except ValueError:
+                upstream_query = None
+            if upstream_query is None:
+                self._send(conn, 400, deny("LINK_BAD_REQUEST", "invalid scope_uri query parameter"))
+                self._log(ip, port, method, target, 400, t0, "swarm-scope-query")
+                return
+            route_target = SWARM_BOARD_PATH
+
+        if self.session_mode == SESSION_MODE_REMOTE_NOC_OBSERVE:
+            if method == "POST" and (
+                route_target in REMOTE_NOC_ACTUATION_AND_ESCALATION_ROUTES
+                or (method, route_target) == PAIR_COMPLETE
+            ):
+                self._send(
+                    conn,
+                    403,
+                    deny(
+                        ERR_REMOTE_ACTUATION_DENIED,
+                        "Remote-NOC L0_OBSERVE sessions permit read-only inspection and immediate HOLD only; "
+                        "live actuation, L1+ promotion, and remote pairing are denied without local physical-presence "
+                        "E-stop or hardware-interlock attestation",
+                        session_mode=self.session_mode,
+                        software_pl_sil_credit=0,
+                        is_hardware_estop=False,
+                    ),
+                )
+                self._log(ip, port, method, target, 403, t0, "remote-noc-denied")
+                return
+            allowed_set = REMOTE_NOC_ALLOWED_ROUTES
+        else:
+            allowed_set = ALLOWED_ROUTES
+
+        if (method, route_target) not in allowed_set:
             self._send(conn, 404, None)  # no detail
             self._log(ip, port, method, target, 404, t0)
             return
         headers, herr = self._parse_headers(rest.split(b"\r\n") if rest else [])
-        req = _Request(method, route_target, headers, herr, leftover, camera_source)
+        req = _Request(method, route_target, headers, herr, leftover, camera_source, upstream_query)
         note = ""
         try:
             status, note = self._route(conn, ip, req)
@@ -2317,8 +2492,10 @@ class PhoneLink:
             self._log(ip, port, req.method, req.target, 502, t0, logged + " gate-listener-other", stop=True)
             return
         try:
+            stop_headers = [("Content-Type", "application/json"), ("Accept", "application/json")]
+            stop_headers.extend(self._session_mode_headers(self.session_mode, device))
             status, _ctype, data = self._upstream(
-                "POST", req.target, [("Content-Type", "application/json"), ("Accept", "application/json")],
+                "POST", req.target, stop_headers,
                 body, self.cfg.stop_upstream_timeout)
         except (OSError, http.client.HTTPException):
             self._send(conn, 502, deny("LINK_GATE_UNREACHABLE", "the gate did not answer; use the red E-stop",
@@ -2761,12 +2938,42 @@ class PhoneLink:
         fwd: list[tuple[str, str]] = []
         device_id = None
         window = None
-        if route in BEARER_ROUTES:
+        effective_mode = self.session_mode
+        bearer_routes = (
+            (REMOTE_NOC_READ_ROUTES | frozenset({REMOTE_NOC_SWARM_HOLD}))
+            if self.session_mode == SESSION_MODE_REMOTE_NOC_OBSERVE
+            else BEARER_ROUTES
+        )
+        if route in bearer_routes:
             bearer, dev = self._check_bearer_device(h, route)
             device_id = dev.device_id
+            if dev.session_mode == SESSION_MODE_REMOTE_NOC_OBSERVE:
+                effective_mode = SESSION_MODE_REMOTE_NOC_OBSERVE
+            if effective_mode == SESSION_MODE_REMOTE_NOC_OBSERVE and (
+                req.method == "POST" and req.target in REMOTE_NOC_ACTUATION_AND_ESCALATION_ROUTES
+            ):
+                raise _Reply(
+                    403,
+                    deny(
+                        ERR_REMOTE_ACTUATION_DENIED,
+                        "Remote-NOC L0_OBSERVE bearer may observe and HOLD only; live actuation and "
+                        "L1+ trust escalation are denied",
+                        session_mode=effective_mode,
+                        software_pl_sil_credit=0,
+                        is_hardware_estop=False,
+                    ),
+                    f"device={device_id} remote-noc-denied",
+                )
+            if route == REMOTE_NOC_SWARM_HOLD and SCOPE_HOLD not in dev.scopes:
+                raise _Reply(
+                    403,
+                    deny("LINK_SCOPE_DENIED", "this device bearer lacks 'hold' scope for /v1/swarm/hold"),
+                    f"device={device_id} swarm-hold-scope",
+                )
             if route == CAMERA:
                 self._check_camera(dev)
             fwd.append(("Authorization", f"Bearer {bearer}"))
+            fwd.extend(self._session_mode_headers(effective_mode, device_id))
             if route in COSTLY_ROUTES and not self.route_rate.allow(f"{device_id} {req.target}"):
                 raise _Reply(429, deny("LINK_ROUTE_RATE_LIMITED", "this route is limited per device; "
                                        "stops are never limited"), f"device={device_id} route-rate")
@@ -2799,6 +3006,23 @@ class PhoneLink:
                 raise _Reply(400, deny("LINK_BAD_REQUEST", "the body did not match Content-Length"), "short-body")
             if route == CHECK:
                 body = CHECK_BODY  # whatever the phone sent: the live check reads the gate's own bus
+            elif route == REMOTE_NOC_SWARM_HOLD:
+                raw_obj = self._parse_json_object(got) if n else {}
+                allowed_keys = {"scope_uri", "reason", "source", "latch_local_cell"}
+                for k in raw_obj:
+                    if k not in allowed_keys:
+                        raise self._refuse_member(req.target, k)
+                clean_hold = {
+                    **({"scope_uri": raw_obj["scope_uri"]} if "scope_uri" in raw_obj else {}),
+                    **({"reason": str(raw_obj["reason"])[:120]} if "reason" in raw_obj else {}),
+                    "source": f"remote_noc:{device_id or 'unknown'}",
+                    **(
+                        {"latch_local_cell": bool(raw_obj["latch_local_cell"])}
+                        if "latch_local_cell" in raw_obj
+                        else {}
+                    ),
+                }
+                body = json.dumps(clean_hold, separators=(",", ":")).encode("utf-8")
             else:
                 obj = self._parse_json_object(got) if n else {}
                 obj, changed = self._check_body(req.target, obj, device_id)
@@ -2825,7 +3049,8 @@ class PhoneLink:
                 if not self._set_phase("busy", timeout + self.cfg.write_timeout + 5.0):
                     raise _Evicted()
                 try:
-                    status, ctype, data = self._upstream(req.method, req.target, fwd, body, timeout)
+                    upstream_path = f"{req.target}?{req.upstream_query}" if req.upstream_query else req.target
+                    status, ctype, data = self._upstream(req.method, upstream_path, fwd, body, timeout)
                 except (socket.timeout, TimeoutError):
                     if route == CHECK:
                         # The gate may still be running it, so this keeps the turn.
@@ -2925,8 +3150,14 @@ class PhoneLink:
         return self._open_window() is not None
 
     def hello(self) -> dict[str, Any]:
-        """GET /v1/phone/hello: no bearer; exactly these two members (no version: it would tell
-        anyone on the network which release runs here)."""
+        """GET /v1/phone/hello: no bearer; exactly these two members in local_lan mode (no version:
+        it would tell anyone on the network which release runs here)."""
+        if self.session_mode == SESSION_MODE_REMOTE_NOC_OBSERVE:
+            return {
+                "schema": HELLO_SCHEMA,
+                "pairing_open": False,
+                "session_mode": self.session_mode,
+            }
         return {"schema": HELLO_SCHEMA, "pairing_open": self.pairing_open()}
 
     def _take_check_turn(self, device_id: str | None) -> tuple[str, float]:

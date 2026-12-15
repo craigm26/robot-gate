@@ -54,6 +54,87 @@ DEVICE_BEARERS_REL = ".robot-gate/device_bearers.json"
 DEVICE_BEARERS_SCHEMA = "robot-gate.device_bearers/1"
 TOKEN_PREFIX = "rgd_"
 
+# --- Session Modes (Local Physical-Presence LAN vs. Remote-NOC L0_OBSERVE) ---
+SESSION_MODE_LOCAL_LAN = "local_lan"
+SESSION_MODE_REMOTE_NOC_OBSERVE = "remote_noc_observe"
+VALID_SESSION_MODES: frozenset[str] = frozenset(
+    {SESSION_MODE_LOCAL_LAN, SESSION_MODE_REMOTE_NOC_OBSERVE}
+)
+ERR_REMOTE_ACTUATION_DENIED = "ERR_REMOTE_ACTUATION_DENIED"
+SESSION_MODE_HEADER = "X-Graft-Session-Mode"
+SESSION_PROOF_HEADER = "X-Graft-Session-Proof"
+
+#: Routes strictly denied with 403 ERR_REMOTE_ACTUATION_DENIED in Remote-NOC L0_OBSERVE
+#: mode unless the cell holds a verified local physical-presence E-stop attestation or
+#: verified hardware-interlock attestation. Remote E-stop self-attestation is ALWAYS denied.
+REMOTE_NOC_ACTUATION_AND_ESCALATION_ROUTES: frozenset[str] = frozenset(
+    {
+        "/v1/plan/dry-run",
+        "/v1/plan/execute",
+        "/v1/bob/move",
+        "/v1/gripper/command",
+        "/v1/invoke",
+        "/v1/chat/command",
+        "/v1/autonomy/runner",
+        "/v1/interop/propose",
+        "/v1/arm",
+        "/v1/trust/promote",
+        "/v1/trust/request-promotion",
+        "/v1/autonomy/full-auto/request",
+        "/v1/autonomy/full-auto/activate",
+        "/v1/autonomy/full-auto/heartbeat",
+        "/v1/skills/freeze",
+        "/v1/skills/freeze/request",
+        "/v1/hitl/estop-attest/request",
+        "/v1/hitl/estop-attest",
+    }
+)
+#: Remote sessions may NEVER self-attest physical E-stop reach, even when interlocked.
+REMOTE_NOC_NEVER_ALLOWED_ROUTES: frozenset[str] = frozenset(
+    {
+        "/v1/hitl/estop-attest/request",
+        "/v1/hitl/estop-attest",
+    }
+)
+
+
+def normalize_session_mode(mode: str | None) -> str:
+    """Validate and return a canonical session_mode (`local_lan` or `remote_noc_observe`)."""
+    if mode is None:
+        return SESSION_MODE_LOCAL_LAN
+    clean = str(mode).strip().lower()
+    if clean not in VALID_SESSION_MODES:
+        raise ValueError(
+            f"INVALID_SESSION_MODE: expected one of {sorted(VALID_SESSION_MODES)}, got {mode!r}"
+        )
+    return clean
+
+
+def sign_session_mode_proof(
+    secret: bytes,
+    *,
+    session_mode: str,
+    device_id: str | None = None,
+) -> str:
+    """Compute an HMAC-SHA256 cryptographic session-mode proof tag."""
+    norm = normalize_session_mode(session_mode)
+    msg = f"graft.session_mode.v1:{norm}:{device_id or '-'}".encode("utf-8")
+    return hmac.new(secret, msg, hashlib.sha256).hexdigest()
+
+
+def verify_session_mode_proof(
+    secret: bytes,
+    proof: str | None,
+    *,
+    session_mode: str,
+    device_id: str | None = None,
+) -> bool:
+    """Verify a cryptographic session-mode proof tag in constant time."""
+    if not isinstance(proof, str) or not proof:
+        return False
+    expected = sign_session_mode_proof(secret, session_mode=session_mode, device_id=device_id)
+    return hmac.compare_digest(proof.strip().lower(), expected)
+
 # --- Scopes ------------------------------------------------------------------
 #: GET routes. (Today GETs need no bearer on loopback; the scope is recorded for
 #: non-loopback deployments and future use.)
@@ -92,6 +173,8 @@ DEVICE_KIND_SCOPES: dict[str, tuple[str, ...]] = {
     "glasses": (SCOPE_READ, SCOPE_HOLD),
     "watch": (SCOPE_READ, SCOPE_HOLD),
     "agent": (SCOPE_READ, SCOPE_PROPOSE, SCOPE_HOLD),
+    # Remote-NOC L0_OBSERVE: read-only supervision + immediate HOLD over non-LAN/ZTNA links.
+    "remote_noc": (SCOPE_READ, SCOPE_HOLD),
 }
 
 #: Routes a device bearer may never call, whatever its scopes: they need the
@@ -139,6 +222,8 @@ ROUTE_SCOPES: dict[str, str] = {
     "/v1/autonomy/full-auto/heartbeat": SCOPE_HEARTBEAT,
     # The live check is a request to read the gate's own hardware, never an approval.
     "/v1/check": SCOPE_PROPOSE,
+    # Scoped segment HOLD on ShopSwarmBoard (0 PL/SIL, always safety-direction).
+    "/v1/swarm/hold": SCOPE_HOLD,
 }
 
 #: The reply types a device bearer (a paired phone, straight or through the phone link) may get:
@@ -226,6 +311,8 @@ class DeviceRecord:
     #: The fingerprint of the approver key the gate pinned (or found pinned) for this device
     #: when a person confirmed it at the robot. None until then, and for older records.
     approver_fingerprint: str | None = None
+    #: Cryptographically bound session mode (`local_lan` or `remote_noc_observe`).
+    session_mode: str = SESSION_MODE_LOCAL_LAN
 
     def public_view(self) -> dict[str, Any]:
         """Everything except the token hash."""
@@ -243,6 +330,7 @@ class DeviceRecord:
             "pairing_id": self.pairing_id,
             "provisional": self.provisional,
             "approver_fingerprint": self.approver_fingerprint,
+            "session_mode": self.session_mode,
         }
 
 
@@ -354,6 +442,19 @@ class DeviceBearerStore:
                     approver_fingerprint=(
                         raw.get("approver_fingerprint") if isinstance(raw.get("approver_fingerprint"), str) else None
                     ),
+                    session_mode=(
+                        SESSION_MODE_REMOTE_NOC_OBSERVE
+                        if kind == "remote_noc"
+                        else (
+                            SESSION_MODE_LOCAL_LAN
+                            if raw.get("session_mode") is None
+                            or (
+                                isinstance(raw.get("session_mode"), str)
+                                and raw.get("session_mode").strip().lower() == SESSION_MODE_LOCAL_LAN
+                            )
+                            else SESSION_MODE_REMOTE_NOC_OBSERVE
+                        )
+                    ),
                 )
             except (KeyError, TypeError, AttributeError, ValueError):
                 continue
@@ -385,6 +486,8 @@ class DeviceBearerStore:
                 mine.approver_fingerprint = frec.approver_fingerprint
             if mine.pairing_id is None and frec.pairing_id is not None:
                 mine.pairing_id = frec.pairing_id
+            if frec.session_mode != SESSION_MODE_LOCAL_LAN:
+                mine.session_mode = SESSION_MODE_REMOTE_NOC_OBSERVE
         self._file_key = key
 
     @contextlib.contextmanager
@@ -445,6 +548,7 @@ class DeviceBearerStore:
         principal_id: str | None = None,
         pairing_id: str | None = None,
         provisional: bool = False,
+        session_mode: str | None = None,
     ) -> tuple[DeviceRecord, str]:
         """Issue a new bearer. Returns (record, token); the token is not stored and not shown again.
 
@@ -452,6 +556,16 @@ class DeviceBearerStore:
         until :meth:`confirm` makes it full."""
         if kind not in DEVICE_KIND_SCOPES:
             raise ValueError(f"unknown device kind {kind!r} (expected one of {sorted(DEVICE_KIND_SCOPES)})")
+        if session_mode is None:
+            resolved_mode = (
+                SESSION_MODE_REMOTE_NOC_OBSERVE if kind == "remote_noc" else SESSION_MODE_LOCAL_LAN
+            )
+        else:
+            resolved_mode = normalize_session_mode(session_mode)
+            if kind == "remote_noc" and resolved_mode != SESSION_MODE_REMOTE_NOC_OBSERVE:
+                raise ValueError(
+                    "remote_noc devices must use session_mode='remote_noc_observe' (fail-closed)"
+                )
         allowed = DEVICE_KIND_SCOPES[kind]
         chosen = tuple(scopes) if scopes is not None else allowed
         bad = [s for s in chosen if s not in allowed]
@@ -471,6 +585,7 @@ class DeviceBearerStore:
             principal_id=principal_id,
             pairing_id=pairing_id,
             provisional=bool(provisional),
+            session_mode=resolved_mode,
         )
         with self._changing():
             self._devices[rec.device_id] = rec

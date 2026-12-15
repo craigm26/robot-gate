@@ -17,6 +17,7 @@ import contextlib
 import logging
 import functools
 from urllib.parse import urlparse
+import hashlib
 import hmac
 import io
 import json
@@ -41,7 +42,7 @@ try:  # POSIX: the check lock taken while the motors are armed
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX
     fcntl = None  # type: ignore[assignment]
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 from typing import Any
 
@@ -68,11 +69,18 @@ from .audit import append_audit_record as _append_audit_record
 from .autonomy_runner import LocalAutonomyRunner
 from .device_auth import (
     DEVICE_BEARERS_REL,
+    ERR_REMOTE_ACTUATION_DENIED,
     PAIRING_COMPLETE_ROUTE,
+    REMOTE_NOC_ACTUATION_AND_ESCALATION_ROUTES,
+    REMOTE_NOC_NEVER_ALLOWED_ROUTES,
     SCOPE_AUTHORIZE,
+    SESSION_MODE_HEADER,
+    SESSION_MODE_LOCAL_LAN,
+    SESSION_MODE_REMOTE_NOC_OBSERVE,
     STOP_ROUTES,
     DeviceBearerStore,
     HoldRateLimiter,
+    normalize_session_mode,
     provisional_allows,
     required_scope,
 )
@@ -147,6 +155,7 @@ from .gate import (
     acquire_serve_lock,
     atomic_write_text,
     check_single_flight,
+    evaluate_fabric_and_zone_gates,
     run_gate_check,
     serving_gate_info,
     verify_receipt_signature,
@@ -194,6 +203,13 @@ from .sensor_fabric import (
     ISO_13850_SAFETY_BOUNDARY as SENSOR_FABRIC_ISO_13850_BOUNDARY,
     SensorFabric,
     propose_robot_md_stanza,
+)
+from .shop_swarm import (
+    GLOBAL_HOLD_SCOPE,
+    ISO_13850_SAFETY_BOUNDARY as SWARM_ISO_13850_BOUNDARY,
+    ShopSwarmBoard,
+    normalize_scope_uri,
+    scope_matches,
 )
 from .sts3215 import (
     BOB_JOINT_LIMITS_DEG,
@@ -2130,6 +2146,46 @@ class WatchdogHeartbeatPusher:
         self.stop()
 
 
+@dataclass(frozen=True)
+class HardwareInterlockAttestation:
+    """Cryptographically verified ISO 13849-1 safety-PLC / caged-aisle interlock attestation.
+
+    Bound to cell_id + current ROBOT.md SHA-256 with monotonic TTL and automatically voided
+    on software HOLD/E-stop. Carries 0 PL/SIL software credit itself; it attests to an external
+    ISO 13849-1 hardware interlock.
+    """
+
+    interlock_id: str
+    safety_plc_id: str
+    cell_id: str
+    robot_md_sha256: str
+    issued_at_utc: str
+    expires_monotonic_s: float
+    signature_sha256: str
+    standard: str = "ISO 13849-1"
+
+    def is_valid(self, now_monotonic: float, *, cell_id: str, robot_md_sha256: str) -> bool:
+        return (
+            now_monotonic < self.expires_monotonic_s
+            and self.cell_id == cell_id
+            and self.robot_md_sha256 == robot_md_sha256
+        )
+
+    def public_view(self) -> dict[str, Any]:
+        remaining_s = max(0.0, round(self.expires_monotonic_s - time.monotonic(), 2))
+        return {
+            "interlock_id": self.interlock_id,
+            "safety_plc_id": self.safety_plc_id,
+            "cell_id": self.cell_id,
+            "robot_md_sha256": self.robot_md_sha256,
+            "issued_at_utc": self.issued_at_utc,
+            "remaining_s": remaining_s,
+            "signature_sha256": self.signature_sha256,
+            "standard": self.standard,
+            "software_pl_sil_credit": 0,
+        }
+
+
 class RobotGateRuntime:
     """Stateful, thread-safe deterministic runtime backing the HTTP/MCP harness & Cell Console."""
 
@@ -2142,6 +2198,8 @@ class RobotGateRuntime:
         enable_watchdog_pusher: bool = False,
         watchdog_heartbeat_interval_s: float = 0.1,
         serving: bool = False,
+        cell_scope_uri: str | None = None,
+        session_mode: str = SESSION_MODE_LOCAL_LAN,
     ) -> None:
         """``serving=True`` only for the gate that ``robot-gate serve`` runs (``create_app``).
         Only that runtime does start-of-gate work: it writes the clear token file, revokes
@@ -2299,6 +2357,10 @@ class RobotGateRuntime:
         # Envelope 0.3 Universal Dual-Projection Sensor Fabric & Multi-Robot Interop Gate
         self.sensor_fabric = SensorFabric()
         self.zone_lease_manager = ZoneLeaseManager(audit_chain=self.root / self.config.audit_path)
+        self.cell_scope_uri: str | None = normalize_scope_uri(cell_scope_uri)
+        self.session_mode: str = normalize_session_mode(session_mode)
+        self._hardware_interlock_attestation: HardwareInterlockAttestation | None = None
+        self.swarm_board = ShopSwarmBoard(board_id=f"{self._active_robot_id()}-swarm")
         self.delegation_gate = self._init_delegation_gate()
         self.autonomy_runner = LocalAutonomyRunner(self)
         # Full auto: the existing autonomy lease, issued only on a fresh signed AUTHORIZE and kept
@@ -2635,6 +2697,29 @@ class RobotGateRuntime:
             }
         )
 
+    def evaluate_local_fabric_and_zone_gates(
+        self,
+        *,
+        actor_id: str | None = None,
+        zone_id: str | None = None,
+    ) -> tuple[bool, str, str, dict[str, Any]]:
+        """Fail-closed local evaluation of SensorFabric hard gates and ZoneLease keep-outs.
+
+        100% backward-compatible with single-robot cells where no hard-gate sensor violation
+        and no conflicting/requested zone lease keep-out applies.
+        """
+        effective_actor = (
+            str(actor_id).strip()
+            if isinstance(actor_id, str) and actor_id.strip()
+            else self._active_robot_id()
+        )
+        return evaluate_fabric_and_zone_gates(
+            sensor_fabric=self.sensor_fabric,
+            zone_lease_manager=self.zone_lease_manager,
+            actor_id=effective_actor,
+            zone_id=zone_id,
+        )
+
     def _evaluate_delegation_local(self, proposal: IntentProposal) -> tuple[bool, str, str]:
         if self.estop_latched:
             return (
@@ -2913,6 +2998,394 @@ class RobotGateRuntime:
             "ai_context": ai_context,
             "iso_13850_safety_boundary": SENSOR_FABRIC_ISO_13850_BOUNDARY,
         }
+
+    def swarm_board_snapshot(
+        self,
+        *,
+        scope_uri: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        return self.swarm_board.board_snapshot(scope_uri=scope_uri, limit=limit)
+
+    def swarm_create_task(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        audit_path = self.root / self.config.audit_path
+        if not isinstance(payload, dict):
+            return 422, {
+                "ok": False,
+                "decision": "DENY",
+                "allowed": False,
+                "code": "INVALID_TASK",
+                "reason": "request body must be a JSON object",
+                "software_pl_sil_credit": 0,
+                "iso_13850_safety_boundary": dict(SWARM_ISO_13850_BOUNDARY),
+            }
+        raw_title = payload.get("title") if payload.get("title") is not None else payload.get("summary")
+        try:
+            task, entry, scope_held = self.swarm_board.create_task(
+                title=str(raw_title or ""),
+                summary=str(payload["summary"]) if payload.get("summary") is not None else None,
+                role=str(payload.get("role") or ""),
+                scope_uri=payload.get("scope_uri"),
+                priority=str(payload.get("priority") or "normal"),
+                payload=payload.get("payload"),
+                created_by=str(payload.get("created_by") or "operator"),
+                task_id=payload.get("task_id"),
+            )
+        except ValueError as exc:
+            err_code = str(exc).split(":", 1)[0].strip() or "INVALID_TASK"
+            append_audit_record(
+                audit_path,
+                event="swarm.task.create",
+                decision="DENY",
+                details={"code": err_code, "reason": str(exc)[:240]},
+            )
+            return 422, {
+                "ok": False,
+                "decision": "DENY",
+                "allowed": False,
+                "code": err_code,
+                "reason": str(exc),
+                "software_pl_sil_credit": 0,
+                "iso_13850_safety_boundary": dict(SWARM_ISO_13850_BOUNDARY),
+            }
+        append_audit_record(
+            audit_path,
+            event="swarm.task.create",
+            decision="ALLOW",
+            details={
+                "task_id": task.task_id,
+                "role": task.role,
+                "scope_uri": task.scope_uri,
+                "priority": task.priority,
+                "scope_held": scope_held,
+            },
+        )
+        return 200, {
+            "ok": True,
+            "task": task.to_dict(),
+            "entry": entry.to_dict(),
+            "scope_held": scope_held,
+            "software_pl_sil_credit": 0,
+            "iso_13850_safety_boundary": dict(SWARM_ISO_13850_BOUNDARY),
+        }
+
+    def swarm_claim_task(self, task_id: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        audit_path = self.root / self.config.audit_path
+        if not isinstance(payload, dict):
+            payload = {}
+        agent_id = str(payload.get("agent_id") or payload.get("claimer") or "").strip()
+        role = payload.get("role")
+        ok, code, reason, task, entry = self.swarm_board.claim_task(
+            task_id,
+            agent_id=agent_id,
+            role=str(role).strip() if isinstance(role, str) and role.strip() else None,
+        )
+        append_audit_record(
+            audit_path,
+            event="swarm.task.claim",
+            decision="ALLOW" if ok else "DENY",
+            details={
+                "task_id": task_id,
+                "agent_id": agent_id,
+                "code": code,
+                "reason": reason[:240],
+            },
+        )
+        if not ok:
+            status_map = {
+                "ERR_TASK_NOT_FOUND": 404,
+                "ERR_SEGMENT_HOLD_ACTIVE": 409,
+                "ERR_TASK_NOT_CLAIMABLE": 409,
+                "ERR_ROLE_MISMATCH": 422,
+                "INVALID_AGENT_ID": 422,
+            }
+            return status_map.get(code, 400), {
+                "ok": False,
+                "decision": "DENY",
+                "allowed": False,
+                "code": code,
+                "reason": reason,
+                "task": task.to_dict() if task is not None else None,
+                "entry": entry.to_dict() if entry is not None else None,
+                "software_pl_sil_credit": 0,
+                "iso_13850_safety_boundary": dict(SWARM_ISO_13850_BOUNDARY),
+            }
+        assert task is not None and entry is not None
+        return 200, {
+            "ok": True,
+            "task": task.to_dict(),
+            "entry": entry.to_dict(),
+            "software_pl_sil_credit": 0,
+            "iso_13850_safety_boundary": dict(SWARM_ISO_13850_BOUNDARY),
+        }
+
+    def swarm_complete_task(self, task_id: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        audit_path = self.root / self.config.audit_path
+        if not isinstance(payload, dict):
+            payload = {}
+        agent_id = str(payload.get("agent_id") or payload.get("claimer") or "").strip()
+        outcome = str(payload.get("outcome") or payload.get("verdict") or "completed").strip()
+        evidence = payload.get("evidence")
+        note = str(payload.get("note") or "")
+        ok, code, reason, task, entry = self.swarm_board.complete_task(
+            task_id,
+            agent_id=agent_id,
+            outcome=outcome,
+            evidence=evidence,
+            note=note,
+        )
+        append_audit_record(
+            audit_path,
+            event="swarm.task.complete",
+            decision="ALLOW" if ok else "DENY",
+            details={
+                "task_id": task_id,
+                "agent_id": agent_id,
+                "outcome": outcome,
+                "code": code,
+                "reason": reason[:240],
+            },
+        )
+        if not ok:
+            status_map = {
+                "ERR_TASK_NOT_FOUND": 404,
+                "ERR_TASK_NOT_OWNER": 403,
+                "ERR_TASK_NOT_CLAIMED": 409,
+                "ERR_SEGMENT_HOLD_ACTIVE": 409,
+                "INVALID_AGENT_ID": 422,
+                "INVALID_OUTCOME": 422,
+                "INVALID_EVIDENCE": 422,
+            }
+            return status_map.get(code, 400), {
+                "ok": False,
+                "decision": "DENY",
+                "allowed": False,
+                "code": code,
+                "reason": reason,
+                "task": task.to_dict() if task is not None else None,
+                "entry": entry.to_dict() if entry is not None else None,
+                "software_pl_sil_credit": 0,
+                "iso_13850_safety_boundary": dict(SWARM_ISO_13850_BOUNDARY),
+            }
+        assert task is not None and entry is not None
+        return 200, {
+            "ok": True,
+            "task": task.to_dict(),
+            "entry": entry.to_dict(),
+            "software_pl_sil_credit": 0,
+            "iso_13850_safety_boundary": dict(SWARM_ISO_13850_BOUNDARY),
+        }
+
+    def swarm_engage_hold(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Engage a fail-closed scoped segment HOLD on ShopSwarmBoard (+ matching ZoneLeases / local cell)."""
+        body = payload if isinstance(payload, dict) else {}
+        scope_uri = body.get("scope_uri")
+        reason = str(body.get("reason") or "swarm_segment_hold")
+        source = str(body.get("source") or "operator")
+        res = self.swarm_board.engage_segment_hold(
+            scope_uri=scope_uri,
+            reason=reason,
+            source=source,
+        )
+        hold_scope = res["scope_uri"]
+
+        # Revoke active ZoneLeases covered by this segment HOLD (or all active leases on global '*')
+        revoked_zone_leases: list[str] = []
+        lease_snap = self.zone_lease_manager.snapshot()
+        zones = lease_snap.get("zones") if isinstance(lease_snap, dict) else {}
+        if isinstance(zones, dict):
+            holders_to_revoke: set[str] = set()
+            for zid, zinfo in zones.items():
+                if not isinstance(zinfo, dict) or zinfo.get("status") != "HELD":
+                    continue
+                holder = zinfo.get("holder_robot_id")
+                meta = zinfo.get("metadata") if isinstance(zinfo.get("metadata"), dict) else {}
+                z_scope = meta.get("scope_uri") if isinstance(meta.get("scope_uri"), str) else None
+                matches_zone = (
+                    hold_scope == GLOBAL_HOLD_SCOPE
+                    or (z_scope is not None and scope_matches(z_scope, hold_scope))
+                    or (isinstance(zid, str) and zid.startswith("scope://") and scope_matches(zid, hold_scope))
+                )
+                if matches_zone and isinstance(holder, str) and holder:
+                    holders_to_revoke.add(holder)
+            for holder in sorted(holders_to_revoke):
+                for rev in self.zone_lease_manager.revoke_holder(
+                    holder,
+                    reason=f"swarm_segment_hold:{hold_scope}:{res['reason']}",
+                ):
+                    revoked_zone_leases.append(rev.lease_id)
+
+        should_latch_local = (
+            hold_scope == GLOBAL_HOLD_SCOPE
+            or body.get("latch_local_cell") is True
+            or (self.cell_scope_uri is not None and scope_matches(self.cell_scope_uri, hold_scope))
+        )
+        local_cell_latched = False
+        if should_latch_local:
+            self.engage_hold(reason=f"swarm_segment_hold:{hold_scope}:{res['reason']}")
+            local_cell_latched = True
+
+        append_audit_record(
+            self.root / self.config.audit_path,
+            event="swarm.hold",
+            decision="HOLD",
+            details={
+                "scope_uri": hold_scope,
+                "reason": res["reason"][:200],
+                "source": res["source"],
+                "local_cell_latched": local_cell_latched,
+                "affected_task_count": len(res["affected_task_ids"]),
+                "revoked_zone_leases": revoked_zone_leases,
+                "software_pl_sil_credit": 0,
+            },
+        )
+        return {
+            **res,
+            "local_cell_latched": local_cell_latched,
+            "revoked_zone_leases": revoked_zone_leases,
+        }
+
+    def hardware_interlock_attestation_payload(
+        self,
+        *,
+        interlock_id: str,
+        safety_plc_id: str,
+        ttl_s: float = 300.0,
+    ) -> dict[str, Any]:
+        """Build the canonical dict that a safety-PLC / hardware-interlock signer signs."""
+        md_sha, _ = self.hitl.manifest_hashes()
+        return {
+            "schema": "graft.hardware_interlock_attestation/1",
+            "interlock_id": str(interlock_id).strip(),
+            "safety_plc_id": str(safety_plc_id).strip(),
+            "cell_id": self.hitl.cell_id(),
+            "robot_md_sha256": md_sha,
+            "ttl_s": round(float(ttl_s), 3),
+        }
+
+    def register_hardware_interlock_attestation(
+        self,
+        *,
+        interlock_id: str,
+        safety_plc_id: str,
+        signature_b64: str,
+        ttl_s: float = 300.0,
+        public_key_pem: str | bytes | None = None,
+        standard: str = "ISO 13849-1",
+    ) -> HardwareInterlockAttestation:
+        """Verify and install a short-lived signed hardware-interlock attestation (fail-closed)."""
+        import base64
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+        iid = str(interlock_id or "").strip()
+        plc = str(safety_plc_id or "").strip()
+        if not iid or not plc:
+            raise ValueError("interlock_id and safety_plc_id must be non-empty strings")
+        if isinstance(ttl_s, bool) or not isinstance(ttl_s, (int, float)) or not math.isfinite(float(ttl_s)):
+            raise ValueError("ttl_s must be a finite number")
+        ttl_f = float(ttl_s)
+        if ttl_f < 1.0 or ttl_f > 1800.0:
+            raise ValueError("ttl_s must be in [1.0, 1800.0] seconds")
+        if not isinstance(signature_b64, str) or not signature_b64.strip():
+            raise ValueError("signature_b64 is required")
+
+        try:
+            sig_bytes = base64.b64decode(signature_b64.strip(), validate=True)
+        except Exception as exc:
+            raise ValueError(f"invalid base64 signature: {exc}") from exc
+
+        if public_key_pem is not None:
+            pem_bytes = public_key_pem.encode("utf-8") if isinstance(public_key_pem, str) else bytes(public_key_pem)
+            pub_obj = serialization.load_pem_public_key(pem_bytes)
+        else:
+            pub_path = _rkf(self.root / self.config.public_key_path) if self.config.public_key_path else None
+            if pub_path is None or not pub_path.exists():
+                raise ValueError("no public key available to verify hardware interlock attestation")
+            from . import pqsig as _pqsig
+
+            keys = _pqsig.load_public_keys(pub_path)
+            pub_obj = keys.ed25519
+        if not isinstance(pub_obj, Ed25519PublicKey):
+            raise ValueError("hardware interlock verification requires an Ed25519 public key")
+
+        canonical_doc = self.hardware_interlock_attestation_payload(
+            interlock_id=iid,
+            safety_plc_id=plc,
+            ttl_s=ttl_f,
+        )
+        msg_bytes = json.dumps(canonical_doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        try:
+            pub_obj.verify(sig_bytes, msg_bytes)
+        except Exception as exc:
+            append_audit_record(
+                self.root / self.config.audit_path,
+                event="interlock.attestation",
+                decision="DENY",
+                details={"interlock_id": iid, "safety_plc_id": plc, "reason": "INVALID_SIGNATURE"},
+            )
+            raise ValueError("hardware interlock attestation signature verification failed") from exc
+
+        att = HardwareInterlockAttestation(
+            interlock_id=iid,
+            safety_plc_id=plc,
+            cell_id=canonical_doc["cell_id"],
+            robot_md_sha256=canonical_doc["robot_md_sha256"],
+            issued_at_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            expires_monotonic_s=time.monotonic() + ttl_f,
+            signature_sha256=hashlib.sha256(sig_bytes).hexdigest(),
+            standard=str(standard or "ISO 13849-1"),
+        )
+        with self._lock:
+            self._hardware_interlock_attestation = att
+        append_audit_record(
+            self.root / self.config.audit_path,
+            event="interlock.attestation",
+            decision="ALLOW",
+            details={
+                "interlock_id": iid,
+                "safety_plc_id": plc,
+                "ttl_s": round(ttl_f, 3),
+                "signature_sha256": att.signature_sha256[:16],
+                "software_pl_sil_credit": 0,
+            },
+        )
+        return att
+
+    def void_hardware_interlock_attestation(self, reason: str = "hold") -> None:
+        with self._lock:
+            had = self._hardware_interlock_attestation is not None
+            self._hardware_interlock_attestation = None
+        if had:
+            append_audit_record(
+                self.root / self.config.audit_path,
+                event="interlock.attestation.void",
+                decision="DENY",
+                details={"reason": str(reason)[:200]},
+            )
+
+    def current_hardware_interlock_attestation(self) -> HardwareInterlockAttestation | None:
+        with self._lock:
+            att = self._hardware_interlock_attestation
+        if att is None or self.estop_latched:
+            return None
+        try:
+            md_sha, _ = self.hitl.manifest_hashes()
+            cid = self.hitl.cell_id()
+        except Exception:
+            return None
+        if not att.is_valid(time.monotonic(), cell_id=cid, robot_md_sha256=md_sha):
+            return None
+        return att
+
+    def has_verified_local_or_interlock_attestation(self) -> tuple[bool, str | None]:
+        """Return (True, kind) iff this cell holds a current verified local physical-presence
+        E-stop attestation or verified ISO 13849-1 hardware-interlock attestation."""
+        if self.hitl.current_attestation() is not None:
+            return True, "local_physical_presence_estop"
+        if self.current_hardware_interlock_attestation() is not None:
+            return True, "hardware_interlock_iso13849"
+        return False, None
 
     def _active_robot_id(self) -> str:
         if self.config.embodiment:
@@ -4599,6 +5072,7 @@ class RobotGateRuntime:
 
             # Records, after every side effect above.
             step("estop_statement_void", lambda: self.hitl.void_attestation(f"hold:{reason}"))
+            step("interlock_attestation_void", lambda: self.void_hardware_interlock_attestation(f"hold:{reason}"))
             stop_rec = step("gate_decision_stop", lambda: self.hitl.record_stop(reason))
             if stop_rec is None and not any(e.startswith("gate_decision_stop") for e in step_errors):
                 step_errors.append("gate_decision_stop: the STOP record could not be written")
@@ -4713,6 +5187,8 @@ class RobotGateRuntime:
         target_xyz_m: tuple[float, float, float],
         force_n: float = 0.0,
         velocity_mps: float = 0.0,
+        zone_id: str | None = None,
+        actor_id: str | None = None,
     ) -> dict[str, Any]:
         """Default-deny bounded action evaluation with record-before-dispatch audit logging."""
         with self._lock:
@@ -4740,6 +5216,27 @@ class RobotGateRuntime:
                     details={"tool": tool, "reason": reason},
                 )
                 return {"decision": "DENY", "mode": self.mode, "reason": reason, "audit_hash": rec["hash"]}
+
+            fg_ok, fg_code, fg_reason, _ = self.evaluate_local_fabric_and_zone_gates(
+                actor_id=actor_id,
+                zone_id=zone_id,
+            )
+            if not fg_ok:
+                reason = f"{fg_code}: {fg_reason}"
+                rec = append_audit_record(
+                    audit_path,
+                    event="harness.invoke",
+                    decision="DENY",
+                    details={"tool": tool, "code": fg_code, "reason": reason[:240]},
+                )
+                return {
+                    "decision": "DENY",
+                    "allowed": False,
+                    "code": fg_code,
+                    "mode": self.mode,
+                    "reason": reason,
+                    "audit_hash": rec["hash"],
+                }
 
             # If armed, re-verify the live fingerprint on EVERY action (0 wrong moves!)
             if self.mode == "armed":
@@ -4820,6 +5317,7 @@ class RobotGateRuntime:
                 "audit_checked_at": chk.checked_at_utc,
                 "watchdog": self._watchdog_status(),
                 "last_hold": dict(self.last_hold) if self.last_hold is not None else None,
+                "session_mode": self.session_mode,
                 "safety_boundary": SAFETY_BOUNDARY_STATEMENT,
             }
 
@@ -6962,6 +7460,8 @@ class RobotGateRuntime:
         authorization: Any = None,
         preview_only: bool = False,
         _sequence: dict[str, Any] | None = None,
+        zone_id: str | None = None,
+        actor_id: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """Safe bounded Bob (SO-ARM101) arm execution with Envelope 0.2, 6/6 servo pre-flight, and L1/L2/L3 caps.
 
@@ -7286,6 +7786,25 @@ class RobotGateRuntime:
                 resolved_xyz=resolved_xyz_list,
                 margin_m=0.0,
                 auto_dem=auto_dem,
+            )
+
+        # 3b) Envelope 0.3 SensorFabric hard-gate & ZoneLease keep-out enforcement (fail-closed)
+        fg_ok, fg_code, fg_reason, _ = self.evaluate_local_fabric_and_zone_gates(
+            actor_id=actor_id or emb.name,
+            zone_id=zone_id,
+        )
+        if not fg_ok:
+            auto_dem = self._autodemote_if_l3(emb.name, reason=f"local_gate_denied:{fg_code}")
+            return _err_resp(
+                200,
+                reason=f"{fg_code}: {fg_reason}",
+                hint="Resolve active SensorFabric hard-gate violations or acquire the required ZoneLease before commanding Bob.",
+                resolved_pose=resolved_pose,
+                resolved_joints=resolved_joints,
+                resolved_xyz=resolved_xyz_list,
+                margin_m=0.0,
+                auto_dem=auto_dem,
+                code=fg_code,
             )
 
         if target_mismatch is not None:
@@ -7864,6 +8383,8 @@ class RobotGateRuntime:
         authorization: Any = None,
         preview_only: bool = False,
         skill_hash: str | None = None,
+        zone_id: str | None = None,
+        actor_id: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """Safe, bounded manual gripper control with fail-closed validation, Hand HAL, and L1 guard.
 
@@ -8074,6 +8595,26 @@ class RobotGateRuntime:
                 reason=reason,
                 hint="Restore supervisor heartbeat and clear graft-watchdog (`POST /clear` / `POST /v1/release`) before commanding gripper.",
                 audit_details={"action": act, "position_pct": pct, "reason": reason},
+            )
+
+        # 1b) Envelope 0.3 SensorFabric hard-gate & ZoneLease keep-out enforcement (fail-closed)
+        fg_ok, fg_code, fg_reason, _ = self.evaluate_local_fabric_and_zone_gates(
+            actor_id=actor_id or emb.name,
+            zone_id=zone_id,
+        )
+        if not fg_ok:
+            reason = f"{fg_code}: {fg_reason}"
+            return _grip_resp(
+                200,
+                act_val=act,
+                req_pct=pct,
+                t_steps=target_steps,
+                j_width=jaw_width_mm,
+                trust_rec_override=trust_rec,
+                reason=reason,
+                hint="Resolve active SensorFabric hard-gate violations or acquire the required ZoneLease before commanding gripper.",
+                audit_details={"action": act, "position_pct": pct, "reason": reason},
+                code=fg_code,
             )
 
         # 2) Evaluate mechanics.py parallel_2f Universal Hand HAL
@@ -9469,6 +10010,8 @@ def create_app(
     tls_sha256: str | None = None,
     full_auto_watchdog_interval_s: float | None = None,
     serving: bool = True,
+    session_mode: str = SESSION_MODE_LOCAL_LAN,
+    cell_scope_uri: str | None = None,
 ):
     """Build the FastAPI app for `robot-gate serve` (API + Offline Graft Cell Console UI).
 
@@ -9497,6 +10040,8 @@ def create_app(
         enable_watchdog_pusher=enable_watchdog_pusher,
         watchdog_heartbeat_interval_s=watchdog_heartbeat_interval_s,
         serving=serving,
+        cell_scope_uri=cell_scope_uri,
+        session_mode=session_mode,
     )
     if api_token is not None and api_token.strip():
         runtime._configured_api_token = api_token.strip()
@@ -9808,6 +10353,68 @@ def create_app(
             runtime.expire_pairing_enrollments()
         device = runtime.device_bearers.verify(presented) if presented.startswith("rgd_") else None
         bearer_checked = False
+
+        # Monotonic fail-closed Remote-NOC L0_OBSERVE session mode (header can only downgrade, never elevate;
+        # any unknown non-empty header value or non-local_lan mode fails closed to remote_noc_observe).
+        hdr_session_mode = (request.headers.get(SESSION_MODE_HEADER) or "").strip().lower()
+        effective_session_mode = (
+            SESSION_MODE_REMOTE_NOC_OBSERVE
+            if (
+                runtime.session_mode != SESSION_MODE_LOCAL_LAN
+                or (
+                    device is not None
+                    and getattr(device, "session_mode", SESSION_MODE_LOCAL_LAN) != SESSION_MODE_LOCAL_LAN
+                )
+                or (bool(hdr_session_mode) and hdr_session_mode != SESSION_MODE_LOCAL_LAN)
+            )
+            else SESSION_MODE_LOCAL_LAN
+        )
+        request.state.session_mode = effective_session_mode
+
+        if (
+            effective_session_mode == SESSION_MODE_REMOTE_NOC_OBSERVE
+            and mutating
+            and path in REMOTE_NOC_ACTUATION_AND_ESCALATION_ROUTES
+            and not (presented.startswith("rgd_") and device is None)
+        ):
+            never_allowed = path in REMOTE_NOC_NEVER_ALLOWED_ROUTES
+            has_attest, _attest_kind = (
+                (False, None)
+                if never_allowed
+                else runtime.has_verified_local_or_interlock_attestation()
+            )
+            if not has_attest:
+                reason_msg = (
+                    "Remote-NOC L0_OBSERVE sessions may never self-attest local physical E-stop reach"
+                    if never_allowed
+                    else (
+                        "Remote-NOC L0_OBSERVE mode denies live actuation and L1+ trust escalation "
+                        "unless the cell holds a verified local physical-presence E-stop attestation "
+                        "or verified ISO 13849-1 hardware-interlock attestation"
+                    )
+                )
+                append_audit_record(
+                    workspace_root / config.audit_path,
+                    event="remote_noc.actuation.denied",
+                    decision="DENY",
+                    details={
+                        "endpoint": path,
+                        "code": ERR_REMOTE_ACTUATION_DENIED,
+                        "session_mode": effective_session_mode,
+                        "device_id": device.device_id if device else None,
+                        "software_pl_sil_credit": 0,
+                    },
+                )
+                return JSONResponse(
+                    status_code=403,
+                    content=deny_body(
+                        ERR_REMOTE_ACTUATION_DENIED,
+                        reason_msg,
+                        session_mode=effective_session_mode,
+                        software_pl_sil_credit=0,
+                        is_hardware_estop=False,
+                    ),
+                )
 
         if mutating and (path in STOP_ROUTES or path == PAIRING_COMPLETE_ROUTE):
             # A stop never needs a bearer (rate-limited and audited in the route). Pairing
@@ -10495,6 +11102,40 @@ def create_app(
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    # --- Multi-Robot Shop / Datacenter Swarm Board (`ShopSwarmBoard`, 0 PL/SIL) ---
+    @app.get("/v1/swarm/board")
+    def get_swarm_board(scope_uri: str | None = None, limit: int = 50) -> dict[str, Any]:
+        try:
+            return runtime.swarm_board_snapshot(scope_uri=scope_uri, limit=int(limit))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/v1/swarm/tasks")
+    def post_swarm_tasks(payload: dict[str, Any] = Body(...)) -> JSONResponse:
+        status_code, body = runtime.swarm_create_task(payload)
+        return JSONResponse(status_code=status_code, content=body)
+
+    @app.post("/v1/swarm/tasks/{task_id}/claim")
+    def post_swarm_task_claim(
+        task_id: str,
+        payload: dict[str, Any] = Body(default_factory=dict),
+    ) -> JSONResponse:
+        status_code, body = runtime.swarm_claim_task(task_id, payload)
+        return JSONResponse(status_code=status_code, content=body)
+
+    @app.post("/v1/swarm/tasks/{task_id}/complete")
+    def post_swarm_task_complete(
+        task_id: str,
+        payload: dict[str, Any] = Body(default_factory=dict),
+    ) -> JSONResponse:
+        status_code, body = runtime.swarm_complete_task(task_id, payload)
+        return JSONResponse(status_code=status_code, content=body)
+
+    @app.post("/v1/swarm/hold")
+    def post_swarm_hold(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        """Engage fail-closed scoped segment HOLD on ShopSwarmBoard (0 PL/SIL; never replaces ISO 13850 E-stop)."""
+        return runtime.swarm_engage_hold(payload)
+
     @app.get("/v1/workspace")
     def get_workspace() -> dict[str, Any]:
         manifest = load_manifest(workspace_root / config.manifest_path)
@@ -10657,6 +11298,8 @@ def create_app(
             skill_hash=payload.get("skill_hash"),
             port=payload.get("port"),
             authorization=payload.get("authorization"),
+            zone_id=payload.get("zone_id") or payload.get("require_zone_lease"),
+            actor_id=payload.get("actor_id") or payload.get("robot_id"),
         )
         return JSONResponse(status_code=status_code, content=body)
 
@@ -11090,6 +11733,8 @@ def create_app(
             port=payload.get("port"),
             authorization=payload.get("authorization"),
             skill_hash=payload.get("skill_hash"),
+            zone_id=payload.get("zone_id") or payload.get("require_zone_lease"),
+            actor_id=payload.get("actor_id") or payload.get("robot_id"),
         )
         return JSONResponse(status_code=status_code, content=body)
 
@@ -11266,6 +11911,8 @@ def create_app(
             target_xyz_m=(nums[0], nums[1], nums[2]),
             force_n=nums[3],
             velocity_mps=nums[4],
+            zone_id=payload.get("zone_id") or payload.get("require_zone_lease"),
+            actor_id=payload.get("actor_id") or payload.get("robot_id"),
         )
 
     @app.get("/v1/audit/tail")
@@ -11301,6 +11948,7 @@ def create_app(
     )
 
     approved_dry_runs: dict[str, DryRunResult] = {}
+    approved_dry_run_zones: dict[str, tuple[str | None, str | None]] = {}
     last_verified_state: dict[str, Any] = {}
 
     def _hold_for_approval(
@@ -11451,6 +12099,18 @@ def create_app(
             args = dict(payload.get("args")) if isinstance(payload.get("args"), dict) else {}
             if "xyz_m" not in args and "target_xyz_m" in args:
                 args["xyz_m"] = args["target_xyz_m"]
+            req_zone_id = (
+                payload.get("zone_id")
+                or payload.get("require_zone_lease")
+                or args.get("zone_id")
+                or args.get("require_zone_lease")
+            )
+            req_actor_id = (
+                payload.get("actor_id")
+                or payload.get("robot_id")
+                or args.get("actor_id")
+                or args.get("robot_id")
+            )
             # No approval card is ever drawn against a ROBOT.md or envelope that no longer verifies.
             prov_ok, prov_msg = runtime._verify_manifest_and_envelope_provenance()
             if not prov_ok:
@@ -11462,25 +12122,39 @@ def create_app(
             try:
                 if kind == PLAN_KIND_BOB_MOVE:
                     plan_doc = canonical_bob_move(**{k: args.get(k) for k in _BOB_MOVE_ARG_KEYS if k in args})
-                    code, verdict = runtime.move_bob(**bob_move_kwargs(plan_doc), preview_only=True)
+                    code, verdict = runtime.move_bob(
+                        **bob_move_kwargs(plan_doc),
+                        preview_only=True,
+                        zone_id=req_zone_id,
+                        actor_id=req_actor_id,
+                    )
                 else:
                     plan_doc = canonical_gripper_command(**{k: args.get(k) for k in _GRIPPER_ARG_KEYS if k in args})
-                    code, verdict = runtime.command_gripper(**gripper_kwargs(plan_doc), preview_only=True)
+                    code, verdict = runtime.command_gripper(
+                        **gripper_kwargs(plan_doc),
+                        preview_only=True,
+                        zone_id=req_zone_id,
+                        actor_id=req_actor_id,
+                    )
                 plan_bytes = canonical_bytes(plan_doc)
             except (TypeError, ValueError) as exc:
                 return JSONResponse(status_code=422, content=deny_body("PLAN_INVALID", str(exc), approved=False))
             approved = code == 200 and verdict.get("decision") == "ALLOW"
             runtime.hitl.record_outcome(proposer, denied=not approved)
+            p_hash = plan_hash_of(plan_bytes)
             body: dict[str, Any] = {
                 "approved": approved,
                 "decision": "ALLOW" if approved else "DENY",
+                **({"code": verdict.get("code")} if (not approved and verdict.get("code")) else {}),
                 "plan_kind": kind,
-                "plan_hash": plan_hash_of(plan_bytes),
+                "plan_hash": p_hash,
                 "verdict": verdict,
                 "failures": [] if approved else [str(verdict.get("reason") or "denied")],
             }
             if approved:
-                runtime.record_gate_run("dry_run", {"plan_kind": kind, "plan_hash": plan_hash_of(plan_bytes)})
+                if req_zone_id is not None or req_actor_id is not None:
+                    approved_dry_run_zones[p_hash] = (req_zone_id, req_actor_id)
+                runtime.record_gate_run("dry_run", {"plan_kind": kind, "plan_hash": p_hash})
                 body.update(
                     _hold_for_approval(
                         request,
@@ -11539,9 +12213,41 @@ def create_app(
             plan = IntentPlan.from_dict(payload)
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        req_zone_id = payload.get("zone_id") or payload.get("require_zone_lease")
+        req_actor_id = payload.get("actor_id") or payload.get("robot_id")
         res = dry_run_plan(workspace_root, config, plan)
+        fg_ok, fg_code, fg_reason, _ = runtime.evaluate_local_fabric_and_zone_gates(
+            actor_id=req_actor_id,
+            zone_id=req_zone_id,
+        )
+        if not fg_ok:
+            runtime.hitl.record_outcome(proposer, denied=True)
+            append_audit_record(
+                workspace_root / config.audit_path,
+                event="intent.dry_run",
+                decision="DENY",
+                details={
+                    "goal": plan.goal,
+                    "plan_hash": res.plan_hash[:16],
+                    "code": fg_code,
+                    "reason": fg_reason[:240],
+                },
+            )
+            denied_out = {
+                **res.to_dict(),
+                "approved": False,
+                "allowed": False,
+                "decision": "DENY",
+                "code": fg_code,
+                "reason": f"{fg_code}: {fg_reason}",
+                "failures": [*res.failures, f"{fg_code}: {fg_reason}"],
+                "plan_kind": PLAN_KIND_INTENT,
+            }
+            return JSONResponse(status_code=200, content=denied_out)
         runtime.hitl.record_outcome(proposer, denied=not res.approved)
         out: dict[str, Any] = {**res.to_dict(), "decision": "ALLOW" if res.approved else "DENY", "plan_kind": PLAN_KIND_INTENT}
+        if res.approved and (req_zone_id is not None or req_actor_id is not None):
+            approved_dry_run_zones[res.plan_hash] = (req_zone_id, req_actor_id)
         if res.approved and guarded:
             with runtime._lock:
                 problem = runtime.dry_run_state_problem(expect_tier=expect_tier, expect_no_card=bool(expect_no_card))
@@ -11605,6 +12311,8 @@ def create_app(
         """Run a dry-run-approved plan. `{plan_hash, authorization}` runs the pending item; a full
         intent plan body still works in simulation. Live runs always need `authorization`."""
         authorization = payload.get("authorization")
+        req_zone_id = payload.get("zone_id") or payload.get("require_zone_lease")
+        req_actor_id = payload.get("actor_id") or payload.get("robot_id")
         if "steps" not in payload and payload.get("plan_hash"):
             item = runtime.hitl.current_pending()
             if item is None or item.plan_hash != str(payload.get("plan_hash")) or item.plan is None:
@@ -11614,14 +12322,46 @@ def create_app(
                         "HITL_NO_PENDING_ITEM", "no pending plan with that plan_hash (dry-run it first)", succeeded=False
                     ),
                 )
+            saved_zone, saved_actor = approved_dry_run_zones.get(item.plan_hash, (None, None))
+            eff_zone_id = req_zone_id if req_zone_id is not None else saved_zone
+            eff_actor_id = req_actor_id if req_actor_id is not None else saved_actor
+            fg_ok, fg_code, fg_reason, _ = runtime.evaluate_local_fabric_and_zone_gates(
+                actor_id=eff_actor_id,
+                zone_id=eff_zone_id,
+            )
+            if not fg_ok:
+                append_audit_record(
+                    workspace_root / config.audit_path,
+                    event="intent.execute",
+                    decision="DENY",
+                    details={"plan_hash": item.plan_hash[:16], "code": fg_code, "reason": fg_reason[:240]},
+                )
+                return JSONResponse(
+                    status_code=200,
+                    content=deny_body(
+                        fg_code,
+                        fg_reason,
+                        succeeded=False,
+                        plan_hash=item.plan_hash,
+                        error=f"{fg_code}: {fg_reason}",
+                    ),
+                )
             if item.plan_kind == PLAN_KIND_BOB_MOVE:
                 code, body = runtime.move_bob(
-                    **bob_move_kwargs(item.plan), live_hardware=True, authorization=authorization
+                    **bob_move_kwargs(item.plan),
+                    live_hardware=True,
+                    authorization=authorization,
+                    zone_id=eff_zone_id,
+                    actor_id=eff_actor_id,
                 )
                 return JSONResponse(status_code=code, content={**body, "plan_hash": item.plan_hash})
             if item.plan_kind == PLAN_KIND_GRIPPER:
                 code, body = runtime.command_gripper(
-                    **gripper_kwargs(item.plan), live_hardware=True, authorization=authorization
+                    **gripper_kwargs(item.plan),
+                    live_hardware=True,
+                    authorization=authorization,
+                    zone_id=eff_zone_id,
+                    actor_id=eff_actor_id,
                 )
                 return JSONResponse(status_code=code, content={**body, "plan_hash": item.plan_hash})
             if item.plan_kind == bob_sequence.PLAN_KIND_SEQUENCE:
@@ -11632,7 +12372,35 @@ def create_app(
             plan = IntentPlan.from_dict(payload)
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        dry = approved_dry_runs.get(plan.plan_hash())
+        p_hash = plan.plan_hash()
+        saved_zone, saved_actor = approved_dry_run_zones.get(p_hash, (None, None))
+        eff_zone_id = req_zone_id if req_zone_id is not None else saved_zone
+        eff_actor_id = req_actor_id if req_actor_id is not None else saved_actor
+        fg_ok, fg_code, fg_reason, _ = runtime.evaluate_local_fabric_and_zone_gates(
+            actor_id=eff_actor_id,
+            zone_id=eff_zone_id,
+        )
+        if not fg_ok:
+            append_audit_record(
+                workspace_root / config.audit_path,
+                event="intent.execute",
+                decision="DENY",
+                details={"goal": plan.goal, "plan_hash": p_hash[:16], "code": fg_code, "reason": fg_reason[:240]},
+            )
+            return JSONResponse(
+                status_code=200,
+                content=deny_body(
+                    fg_code,
+                    fg_reason,
+                    succeeded=False,
+                    plan_hash=p_hash,
+                    goal=plan.goal,
+                    completed_steps=0,
+                    total_steps=len(plan.steps),
+                    error=f"{fg_code}: {fg_reason}",
+                ),
+            )
+        dry = approved_dry_runs.get(p_hash)
         if dry is None:
             dry = DryRunResult(
                 approved=False,
@@ -11642,7 +12410,14 @@ def create_app(
                 swept_samples_checked=0,
                 failures=["plan has not been dry-run approved"],
             )
-        res = execute_verified_plan(runtime, plan, dry_run=dry, authorization=authorization)
+        res = execute_verified_plan(
+            runtime,
+            plan,
+            dry_run=dry,
+            authorization=authorization,
+            zone_id=eff_zone_id,
+            actor_id=eff_actor_id,
+        )
         if res.succeeded:
             last_verified_state["plan"] = plan
             last_verified_state["exec"] = res

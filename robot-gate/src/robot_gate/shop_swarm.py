@@ -42,6 +42,9 @@ Safety & Financial Framing:
 from __future__ import annotations
 
 import math
+import re
+import secrets
+import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -68,7 +71,7 @@ from .semantic_guard import (
 
 GENESIS_HASH: str = "sha256:" + ("0" * 64)
 
-SUPPORTED_AGENT_ROLES: frozenset[str] = frozenset(
+FACTORY_AGENT_ROLES: frozenset[str] = frozenset(
     {
         "cnc-tender",
         "material-handler",
@@ -77,6 +80,23 @@ SUPPORTED_AGENT_ROLES: frozenset[str] = frozenset(
         "profit-optimizer",
     }
 )
+
+DATACENTER_AGENT_ROLES: frozenset[str] = frozenset(
+    {
+        "micro_inspector",
+        "heavy_manipulator",
+        "quadruped_patrol",
+        "human_remote_hands",
+        "noc_supervisor",
+    }
+)
+
+SUPPORTED_AGENT_ROLES: frozenset[str] = FACTORY_AGENT_ROLES | DATACENTER_AGENT_ROLES
+
+SWARM_TASK_PRIORITIES: frozenset[str] = frozenset({"critical", "high", "normal", "low"})
+GLOBAL_HOLD_SCOPE: str = "*"
+_SCOPE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,96}$")
 
 SHOP_CATALOG_CATEGORIES: tuple[str, ...] = (
     "robots",
@@ -87,6 +107,7 @@ SHOP_CATALOG_CATEGORIES: tuple[str, ...] = (
 
 ISO_13850_SAFETY_BOUNDARY: dict[str, Any] = {
     "software_pre_flight_gate": True,
+    "software_pl_sil_credit": 0,
     "replaces_iso_13850_estop": False,
     "replaces_iso_13849_safety_relays": False,
     "hash_standard": "RFC 8785 JCS + SHA-256",
@@ -183,6 +204,58 @@ def _normalize_violator_name(violator: str | None) -> str | None:
     return violator
 
 
+def normalize_scope_uri(scope_uri: str | None) -> str | None:
+    """Validate and normalize a hierarchical scope URI (`scope://campus/hall/pod/row`).
+
+    Returns None when `scope_uri` is None or empty/whitespace. Raises ValueError on
+    malformed schemes, traversal segments (`.` / `..`), empty segments, or unsafe characters.
+    """
+    if scope_uri is None:
+        return None
+    if not isinstance(scope_uri, str):
+        raise ValueError(f"INVALID_SCOPE_URI: expected string, got {type(scope_uri).__name__}")
+    raw = scope_uri.strip()
+    if not raw:
+        return None
+    if len(raw) > 256:
+        raise ValueError("INVALID_SCOPE_URI: scope_uri exceeds 256 characters")
+    if not raw.startswith("scope://"):
+        raise ValueError(f"INVALID_SCOPE_URI: scope_uri must start with 'scope://', got {raw!r}")
+    rest = raw[len("scope://") :].rstrip("/")
+    if not rest:
+        raise ValueError("INVALID_SCOPE_URI: scope_uri must contain at least one path segment after 'scope://'")
+    segments = rest.split("/")
+    if len(segments) > 16:
+        raise ValueError("INVALID_SCOPE_URI: scope_uri exceeds maximum depth of 16 segments")
+    for seg in segments:
+        if not seg or seg in (".", "..") or not _SCOPE_SEGMENT_RE.fullmatch(seg):
+            raise ValueError(f"INVALID_SCOPE_URI: invalid scope segment {seg!r} in {raw!r}")
+    return "scope://" + "/".join(segments)
+
+
+def scope_matches(candidate_scope: str | None, target_scope: str | None) -> bool:
+    """Hierarchical prefix match for `scope://...` URIs (fail-closed on missing candidate).
+
+    - `target_scope` of None or `"*"` matches everything.
+    - Otherwise, `candidate_scope` must equal `target_scope` or be a strict descendant
+      (`candidate_scope.startswith(target_scope + "/")`).
+    """
+    if target_scope is None or target_scope in (GLOBAL_HOLD_SCOPE, "scope://*"):
+        return True
+    norm_target = normalize_scope_uri(target_scope)
+    if norm_target is None:
+        return True
+    if candidate_scope is None:
+        return False
+    try:
+        norm_cand = normalize_scope_uri(candidate_scope)
+    except ValueError:
+        return False
+    if norm_cand is None:
+        return False
+    return norm_cand == norm_target or norm_cand.startswith(norm_target + "/")
+
+
 def _utc_now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -230,7 +303,7 @@ class KeepOutZone:
 
 @dataclass
 class ShopAgentProfile:
-    """Registered shop swarm member with Envelope 0.2 geometry & Hand HAL config."""
+    """Registered shop or datacenter swarm member with Envelope 0.2 geometry & Hand HAL config."""
 
     agent_id: str
     role: str
@@ -240,6 +313,7 @@ class ShopAgentProfile:
     end_effector: EndEffectorConfig | None = None
     current_xyz: tuple[float, float, float] | None = None
     max_tcp_velocity_mps: float = 0.5
+    scope_uri: str | None = None
 
     @property
     def is_actuated(self) -> bool:
@@ -261,6 +335,7 @@ class ShopAgentProfile:
         return {
             "agent_id": self.agent_id,
             "role": self.role,
+            "scope_uri": self.scope_uri,
             "is_actuated": self.is_actuated,
             "workspace_min_m": list(self.workspace_min) if self.workspace_min is not None else None,
             "workspace_max_m": list(self.workspace_max) if self.workspace_max is not None else None,
@@ -268,6 +343,50 @@ class ShopAgentProfile:
             "end_effector": self.end_effector.to_dict() if self.end_effector is not None else None,
             "current_xyz_m": list(self.current_xyz) if self.current_xyz is not None else None,
             "max_tcp_velocity_mps": self.max_tcp_velocity_mps,
+        }
+
+
+@dataclass
+class SwarmTask:
+    """Scoped task item on `ShopSwarmBoard` (0 PL/SIL orchestration state)."""
+
+    task_id: str
+    title: str
+    summary: str
+    role: str
+    scope_uri: str | None = None
+    priority: str = "normal"
+    status: str = "OPEN"  # OPEN | CLAIMED | COMPLETED | FAILED | HELD
+    created_by: str = "operator"
+    created_at_utc: str = ""
+    claimed_by: str | None = None
+    claimer_role: str | None = None
+    claimed_at_utc: str | None = None
+    completed_at_utc: str | None = None
+    outcome: str | None = None
+    evidence: dict[str, Any] = field(default_factory=dict)
+    payload: dict[str, Any] = field(default_factory=dict)
+    hold_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "task_id": self.task_id,
+            "title": self.title,
+            "summary": self.summary,
+            "role": self.role,
+            "scope_uri": self.scope_uri,
+            "priority": self.priority,
+            "status": self.status,
+            "created_by": self.created_by,
+            "created_at_utc": self.created_at_utc,
+            "claimed_by": self.claimed_by,
+            "claimer_role": self.claimer_role,
+            "claimed_at_utc": self.claimed_at_utc,
+            "completed_at_utc": self.completed_at_utc,
+            "outcome": self.outcome,
+            "evidence": dict(self.evidence),
+            "payload": dict(self.payload),
+            "hold_reason": self.hold_reason,
         }
 
 
@@ -422,22 +541,38 @@ class ShopSwarmBoard:
             raise ValueError("board_id must be a non-empty string")
         self.board_id = board_id.strip()
         self._clock = clock or _utc_now
+        self._lock = threading.RLock()
         self._agents: dict[str, ShopAgentProfile] = {}
         self._entries: list[SwarmBoardEntry] = []
         self._head_hash: str = GENESIS_HASH
         self._dynamic_keep_outs: dict[str, tuple[KeepOutZone, frozenset[str] | None]] = {}
+        self._tasks: dict[str, SwarmTask] = {}
+        self._segment_holds: dict[str, dict[str, Any]] = {}
 
     @property
     def agents(self) -> dict[str, ShopAgentProfile]:
-        return dict(self._agents)
+        with self._lock:
+            return dict(self._agents)
+
+    @property
+    def tasks(self) -> dict[str, SwarmTask]:
+        with self._lock:
+            return dict(self._tasks)
+
+    @property
+    def active_holds(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return {k: dict(v) for k, v in self._segment_holds.items()}
 
     @property
     def entries(self) -> tuple[SwarmBoardEntry, ...]:
-        return tuple(self._entries)
+        with self._lock:
+            return tuple(self._entries)
 
     @property
     def head_hash(self) -> str:
-        return self._head_hash
+        with self._lock:
+            return self._head_hash
 
     def _append_entry(
         self,
@@ -493,14 +628,16 @@ class ShopSwarmBoard:
         end_effector: EndEffectorConfig | None = None,
         current_xyz: Sequence[float] | None = None,
         max_tcp_velocity_mps: float = 0.5,
+        scope_uri: str | None = None,
     ) -> ShopAgentProfile:
-        """Register a heterogeneous shop agent with Envelope 0.2 bounds and `EndEffectorConfig`."""
+        """Register a heterogeneous shop or datacenter agent with Envelope 0.2 bounds and optional scope URI."""
         if not isinstance(agent_id, str) or not agent_id.strip():
             raise ValueError("agent_id must be a non-empty string")
         aid = agent_id.strip()
         resolved_role = (role or aid).strip()
         if not resolved_role:
             raise ValueError("role must be a non-empty string")
+        norm_scope = normalize_scope_uri(scope_uri)
 
         vel = _require_finite_float(
             max_tcp_velocity_mps,
@@ -559,23 +696,26 @@ class ShopSwarmBoard:
             end_effector=end_effector,
             current_xyz=cur,
             max_tcp_velocity_mps=vel,
+            scope_uri=norm_scope,
         )
-        self._agents[aid] = profile
-        self._append_entry(
-            sender=aid,
-            recipient="all",
-            kind="REGISTER",
-            status="INFO",
-            summary=(
-                f"Registered @{aid} ({resolved_role})"
-                + (
-                    f" | EE={end_effector.family}"
-                    if end_effector is not None
-                    else " | software-coordinator"
-                )
-            ),
-            payload=profile.to_dict(),
-        )
+        with self._lock:
+            self._agents[aid] = profile
+            self._append_entry(
+                sender=aid,
+                recipient="all",
+                kind="REGISTER",
+                status="INFO",
+                summary=(
+                    f"Registered @{aid} ({resolved_role})"
+                    + (f" [{norm_scope}]" if norm_scope else "")
+                    + (
+                        f" | EE={end_effector.family}"
+                        if end_effector is not None
+                        else " | software-coordinator"
+                    )
+                ),
+                payload=profile.to_dict(),
+            )
         return profile
 
     def add_dynamic_keep_out(
@@ -742,6 +882,19 @@ class ShopSwarmBoard:
         if recipient_agent is None:
             reasons.append(f"UNREGISTERED_RECIPIENT: agent '{recipient}' is not registered on ShopSwarmBoard")
 
+        # 1b. Fail-closed active segment HOLD check across global hold or sender/recipient scopes
+        for label, prof in (("sender", sender_agent), ("recipient", recipient_agent)):
+            if prof is not None:
+                held, hold_info = self.is_scope_held(prof.scope_uri)
+                if held:
+                    is_hold_only = True
+                    hscope = (hold_info or {}).get("scope_uri", GLOBAL_HOLD_SCOPE)
+                    hreason = (hold_info or {}).get("reason", "segment_hold")
+                    reasons.append(
+                        f"SEGMENT_HOLD_ACTIVE: {label} '{prof.agent_id}' is blocked by active hold on '{hscope}' ({hreason})"
+                    )
+                    break
+
         # 2. Rust `graft-core` swept-path geometry verification
         if not parse_errors and parsed_target is not None and sender_agent is not None:
             if not sender_agent.is_actuated:
@@ -893,7 +1046,11 @@ class ShopSwarmBoard:
 
         # 5. Final verdict + board publication sealed into RFC 8785 SHA-256 chain
         hard_reasons = [
-            r for r in reasons if not r.startswith("DYNAMIC_OBSTACLE_HOLD") and not r.startswith("UNKNOWN_SEMANTIC_PROVENANCE")
+            r
+            for r in reasons
+            if not r.startswith("DYNAMIC_OBSTACLE_HOLD")
+            and not r.startswith("SEGMENT_HOLD_ACTIVE")
+            and not r.startswith("UNKNOWN_SEMANTIC_PROVENANCE")
         ]
         if not reasons:
             allowed = True
@@ -962,9 +1119,408 @@ class ShopSwarmBoard:
             verdict_entry=verdict_entry,
         )
 
+    def is_scope_held(self, scope_uri: str | None) -> tuple[bool, dict[str, Any] | None]:
+        """Return (True, hold_record) if global hold (`*`) or any covering segment hold matches `scope_uri`."""
+        with self._lock:
+            if GLOBAL_HOLD_SCOPE in self._segment_holds:
+                return True, dict(self._segment_holds[GLOBAL_HOLD_SCOPE])
+            if scope_uri is None:
+                return False, None
+            for hold_scope, info in self._segment_holds.items():
+                if scope_matches(scope_uri, hold_scope):
+                    return True, dict(info)
+            return False, None
+
+    def create_task(
+        self,
+        *,
+        title: str,
+        role: str,
+        scope_uri: str | None = None,
+        priority: str = "normal",
+        summary: str | None = None,
+        payload: Mapping[str, Any] | None = None,
+        created_by: str = "operator",
+        task_id: str | None = None,
+    ) -> tuple[SwarmTask, SwarmBoardEntry, bool]:
+        """Create a scoped task on `ShopSwarmBoard` for a factory or datacenter role (0 PL/SIL)."""
+        clean_title = str(title or "").strip()
+        if not clean_title:
+            raise ValueError("INVALID_TASK: title (or summary) must be a non-empty string")
+        clean_summary = str(summary if summary is not None else clean_title).strip() or clean_title
+        clean_role = str(role or "").strip()
+        if clean_role not in SUPPORTED_AGENT_ROLES:
+            raise ValueError(
+                f"UNSUPPORTED_ROLE: role {clean_role!r} must be one of {sorted(SUPPORTED_AGENT_ROLES)}"
+            )
+        clean_priority = str(priority or "normal").strip().lower()
+        if clean_priority not in SWARM_TASK_PRIORITIES:
+            raise ValueError(
+                f"INVALID_PRIORITY: priority {clean_priority!r} must be one of {sorted(SWARM_TASK_PRIORITIES)}"
+            )
+        norm_scope = normalize_scope_uri(scope_uri)
+        clean_creator = str(created_by or "operator").strip()[:96] or "operator"
+        if payload is not None and not isinstance(payload, Mapping):
+            raise ValueError("INVALID_PAYLOAD: payload must be a JSON object")
+        clean_payload = dict(payload or {})
+
+        with self._lock:
+            if task_id is not None and str(task_id).strip():
+                tid = str(task_id).strip()
+                if not _SAFE_ID_RE.fullmatch(tid):
+                    raise ValueError(f"INVALID_TASK_ID: {tid!r} contains disallowed characters")
+                if tid in self._tasks:
+                    raise ValueError(f"DUPLICATE_TASK_ID: task '{tid}' already exists")
+            else:
+                tid = f"task-{secrets.token_hex(6)}"
+
+            held, hold_info = self.is_scope_held(norm_scope)
+            task = SwarmTask(
+                task_id=tid,
+                title=clean_title[:200],
+                summary=clean_summary[:500],
+                role=clean_role,
+                scope_uri=norm_scope,
+                priority=clean_priority,
+                status="HELD" if held else "OPEN",
+                created_by=clean_creator,
+                created_at_utc=self._clock(),
+                payload=clean_payload,
+                hold_reason=(hold_info or {}).get("reason") if held else None,
+            )
+            self._tasks[tid] = task
+            entry = self._append_entry(
+                sender=clean_creator,
+                recipient=clean_role,
+                kind="TASK_CREATED",
+                status="HOLD" if held else "OPEN",
+                summary=f"Task {tid} [{clean_role}] ({clean_priority}): {task.title}",
+                payload={
+                    "task": task.to_dict(),
+                    "scope_uri": norm_scope,
+                    "scope_held": held,
+                    "software_pl_sil_credit": 0,
+                },
+            )
+            return task, entry, held
+
+    def claim_task(
+        self,
+        task_id: str,
+        *,
+        agent_id: str,
+        role: str | None = None,
+    ) -> tuple[bool, str, str, SwarmTask | None, SwarmBoardEntry | None]:
+        """Claim an OPEN task. Strictly fails closed if task scope or board is under HOLD."""
+        tid = str(task_id or "").strip()
+        aid = str(agent_id or "").strip()
+        if not aid or not _SAFE_ID_RE.fullmatch(aid):
+            return False, "INVALID_AGENT_ID", "agent_id must be a non-empty safe identifier", None, None
+
+        with self._lock:
+            task = self._tasks.get(tid)
+            if task is None:
+                return False, "ERR_TASK_NOT_FOUND", f"task '{tid}' not found", None, None
+
+            held, hold_info = self.is_scope_held(task.scope_uri)
+            if held:
+                hscope = (hold_info or {}).get("scope_uri", GLOBAL_HOLD_SCOPE)
+                hreason = (hold_info or {}).get("reason", "segment_hold")
+                detail = f"segment HOLD active on '{hscope}' ({hreason}); cannot claim task '{tid}'"
+                entry = self._append_entry(
+                    sender="safety-gate",
+                    recipient=aid,
+                    kind="TASK_CLAIM_DENIED",
+                    status="HOLD",
+                    summary=f"HOLD claim {tid} by @{aid}: {detail}",
+                    payload={
+                        "task_id": tid,
+                        "agent_id": aid,
+                        "scope_uri": task.scope_uri,
+                        "hold": hold_info,
+                        "code": "ERR_SEGMENT_HOLD_ACTIVE",
+                        "software_pl_sil_credit": 0,
+                    },
+                )
+                return False, "ERR_SEGMENT_HOLD_ACTIVE", detail, task, entry
+
+            if task.status != "OPEN":
+                return (
+                    False,
+                    "ERR_TASK_NOT_CLAIMABLE",
+                    f"task '{tid}' is in state '{task.status}' and cannot be claimed",
+                    task,
+                    None,
+                )
+
+            resolved_role = str(role).strip() if role is not None and str(role).strip() else None
+            if resolved_role is None and aid in self._agents:
+                resolved_role = self._agents[aid].role
+            if resolved_role is not None and resolved_role != task.role:
+                return (
+                    False,
+                    "ERR_ROLE_MISMATCH",
+                    f"task '{tid}' requires role '{task.role}', got '{resolved_role}'",
+                    task,
+                    None,
+                )
+
+            task.status = "CLAIMED"
+            task.claimed_by = aid
+            task.claimer_role = resolved_role or task.role
+            task.claimed_at_utc = self._clock()
+            entry = self._append_entry(
+                sender=aid,
+                recipient="all",
+                kind="TASK_CLAIMED",
+                status="CLAIMED",
+                summary=f"@{aid} claimed task {tid} ({task.role})",
+                payload={
+                    "task": task.to_dict(),
+                    "scope_uri": task.scope_uri,
+                    "software_pl_sil_credit": 0,
+                },
+            )
+            return True, "OK", f"task '{tid}' claimed by '{aid}'", task, entry
+
+    def complete_task(
+        self,
+        task_id: str,
+        *,
+        agent_id: str,
+        outcome: str = "completed",
+        evidence: Mapping[str, Any] | None = None,
+        note: str = "",
+    ) -> tuple[bool, str, str, SwarmTask | None, SwarmBoardEntry | None]:
+        """Complete a CLAIMED task with structured evidence. Fails closed if segment HOLD blocks completion."""
+        tid = str(task_id or "").strip()
+        aid = str(agent_id or "").strip()
+        if not aid:
+            return False, "INVALID_AGENT_ID", "agent_id is required", None, None
+        clean_outcome = str(outcome or "completed").strip().lower()
+        if not clean_outcome or len(clean_outcome) > 64:
+            return False, "INVALID_OUTCOME", "outcome must be a short non-empty string", None, None
+        if evidence is not None and not isinstance(evidence, Mapping):
+            return False, "INVALID_EVIDENCE", "evidence must be a JSON object", None, None
+
+        with self._lock:
+            task = self._tasks.get(tid)
+            if task is None:
+                return False, "ERR_TASK_NOT_FOUND", f"task '{tid}' not found", None, None
+
+            held, hold_info = self.is_scope_held(task.scope_uri)
+            safe_abort_outcomes = {"held", "aborted", "to_person", "cannot_tell", "escalated"}
+            if held and clean_outcome not in safe_abort_outcomes:
+                hscope = (hold_info or {}).get("scope_uri", GLOBAL_HOLD_SCOPE)
+                hreason = (hold_info or {}).get("reason", "segment_hold")
+                detail = f"segment HOLD active on '{hscope}' ({hreason}); cannot complete task '{tid}' as '{clean_outcome}'"
+                entry = self._append_entry(
+                    sender="safety-gate",
+                    recipient=aid,
+                    kind="TASK_COMPLETE_DENIED",
+                    status="HOLD",
+                    summary=f"HOLD complete {tid} by @{aid}: {detail}",
+                    payload={
+                        "task_id": tid,
+                        "agent_id": aid,
+                        "outcome": clean_outcome,
+                        "scope_uri": task.scope_uri,
+                        "code": "ERR_SEGMENT_HOLD_ACTIVE",
+                        "software_pl_sil_credit": 0,
+                    },
+                )
+                return False, "ERR_SEGMENT_HOLD_ACTIVE", detail, task, entry
+
+            if task.status not in ("CLAIMED", "HELD"):
+                return (
+                    False,
+                    "ERR_TASK_NOT_CLAIMED",
+                    f"task '{tid}' is in state '{task.status}' and must be CLAIMED to complete",
+                    task,
+                    None,
+                )
+            if task.claimed_by != aid:
+                return (
+                    False,
+                    "ERR_TASK_NOT_OWNER",
+                    f"task '{tid}' is owned by '{task.claimed_by}', not '{aid}'",
+                    task,
+                    None,
+                )
+
+            task.outcome = clean_outcome
+            task.evidence = dict(evidence or {})
+            task.completed_at_utc = self._clock()
+            if clean_outcome in ("failed", "error"):
+                task.status = "FAILED"
+            elif clean_outcome == "held":
+                task.status = "HELD"
+            else:
+                task.status = "COMPLETED"
+
+            entry = self._append_entry(
+                sender=aid,
+                recipient="all",
+                kind="TASK_COMPLETED",
+                status=task.status,
+                summary=f"@{aid} completed task {tid} -> {clean_outcome}" + (f" ({note})" if note else ""),
+                payload={
+                    "task": task.to_dict(),
+                    "outcome": clean_outcome,
+                    "evidence": dict(task.evidence),
+                    "note": str(note or "")[:240],
+                    "scope_uri": task.scope_uri,
+                    "software_pl_sil_credit": 0,
+                },
+            )
+            return True, "OK", f"task '{tid}' marked {task.status} ({clean_outcome})", task, entry
+
+    def engage_segment_hold(
+        self,
+        *,
+        scope_uri: str | None = None,
+        reason: str = "swarm_segment_hold",
+        source: str = "operator",
+    ) -> dict[str, Any]:
+        """Engage a fail-closed scoped segment HOLD on `ShopSwarmBoard` (0 PL/SIL).
+
+        - Valid `scope://...` latches that hierarchical prefix (affecting all descendant tasks/agents).
+        - Omitted, empty, or `"*"` latches global `"*"` hold across the whole board.
+        - Malformed `scope_uri` FAILS CLOSED by escalating to global `"*"` hold (never silently ignored!).
+        """
+        clean_reason = str(reason or "swarm_segment_hold").strip()[:240] or "swarm_segment_hold"
+        clean_source = str(source or "operator").strip()[:120] or "operator"
+        scope_fallback: str | None = None
+
+        raw_scope = scope_uri.strip() if isinstance(scope_uri, str) else scope_uri
+        if raw_scope is None or raw_scope == "" or raw_scope in (GLOBAL_HOLD_SCOPE, "scope://*"):
+            hold_scope = GLOBAL_HOLD_SCOPE
+        else:
+            try:
+                hold_scope = normalize_scope_uri(raw_scope) or GLOBAL_HOLD_SCOPE
+            except ValueError as exc:
+                hold_scope = GLOBAL_HOLD_SCOPE
+                scope_fallback = f"global_fail_closed:{exc}"
+
+        with self._lock:
+            ts = self._clock()
+            hold_rec: dict[str, Any] = {
+                "scope_uri": hold_scope,
+                "reason": clean_reason,
+                "source": clean_source,
+                "engaged_at_utc": ts,
+                "software_pl_sil_credit": 0,
+                "is_hardware_estop": False,
+                **({"scope_fallback": scope_fallback} if scope_fallback else {}),
+            }
+            self._segment_holds[hold_scope] = hold_rec
+
+            affected_task_ids: list[str] = []
+            for tid, task in self._tasks.items():
+                if task.status in ("OPEN", "CLAIMED") and scope_matches(task.scope_uri, hold_scope):
+                    task.status = "HELD"
+                    task.hold_reason = clean_reason
+                    affected_task_ids.append(tid)
+
+            entry = self._append_entry(
+                sender="safety-gate",
+                recipient="all",
+                kind="SEGMENT_HOLD",
+                status="HOLD",
+                summary=f"Segment HOLD latched on '{hold_scope}' by {clean_source}: {clean_reason}",
+                payload={
+                    **hold_rec,
+                    "affected_task_ids": sorted(affected_task_ids),
+                    "scope_uri": hold_scope,
+                },
+            )
+            return {
+                "ok": True,
+                "decision": "HOLD",
+                "hold_latched": True,
+                "scope_uri": hold_scope,
+                "reason": clean_reason,
+                "source": clean_source,
+                "engaged_at_utc": ts,
+                "affected_task_ids": sorted(affected_task_ids),
+                "entry": entry.to_dict(),
+                "software_pl_sil_credit": 0,
+                "is_hardware_estop": False,
+                **({"scope_fallback": scope_fallback} if scope_fallback else {}),
+                "iso_13850_safety_boundary": dict(ISO_13850_SAFETY_BOUNDARY),
+            }
+
+    def board_snapshot(
+        self,
+        *,
+        scope_uri: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Return JSON-serializable snapshot of agents, tasks, active holds, and hash-chained entries."""
+        raw_filter = scope_uri.strip() if isinstance(scope_uri, str) else scope_uri
+        norm_filter = (
+            None
+            if raw_filter in (None, "", GLOBAL_HOLD_SCOPE, "scope://*")
+            else normalize_scope_uri(raw_filter)
+        )
+        safe_limit = max(1, min(int(limit), 500))
+        with self._lock:
+            chain = self.verify_chain()
+            agents_out = {
+                aid: prof.to_dict()
+                for aid, prof in self._agents.items()
+                if scope_matches(prof.scope_uri, norm_filter)
+            }
+            tasks_out = [
+                task.to_dict()
+                for task in self._tasks.values()
+                if scope_matches(task.scope_uri, norm_filter)
+            ]
+            holds_out: dict[str, dict[str, Any]] = {}
+            for hscope, hrec in self._segment_holds.items():
+                if (
+                    norm_filter is None
+                    or hscope == GLOBAL_HOLD_SCOPE
+                    or scope_matches(hscope, norm_filter)
+                    or scope_matches(norm_filter, hscope)
+                ):
+                    holds_out[hscope] = dict(hrec)
+
+            if norm_filter is None:
+                filtered_entries = list(self._entries)
+            else:
+                filtered_entries = []
+                for e in self._entries:
+                    p_scope = e.payload.get("scope_uri") if isinstance(e.payload, dict) else None
+                    if (
+                        p_scope == GLOBAL_HOLD_SCOPE
+                        or scope_matches(p_scope, norm_filter)
+                        or (isinstance(p_scope, str) and scope_matches(norm_filter, p_scope))
+                    ):
+                        filtered_entries.append(e)
+
+            return {
+                "ok": True,
+                "board_id": self.board_id,
+                "scope_filter": norm_filter,
+                "supported_roles": sorted(SUPPORTED_AGENT_ROLES),
+                "factory_roles": sorted(FACTORY_AGENT_ROLES),
+                "datacenter_roles": sorted(DATACENTER_AGENT_ROLES),
+                "agents": agents_out,
+                "tasks": tasks_out,
+                "active_holds": holds_out,
+                "entries": [e.to_dict() for e in filtered_entries[-safe_limit:]],
+                "entry_count": len(self._entries),
+                "head_hash": self._head_hash,
+                "chain_integrity": chain.to_dict(),
+                "software_pl_sil_credit": 0,
+                "iso_13850_safety_boundary": dict(ISO_13850_SAFETY_BOUNDARY),
+            }
+
     def verify_chain(self) -> ChainVerificationResult:
         """Verify RFC 8785 JCS SHA-256 chain integrity across all board entries."""
-        return verify_transcript_chain(self._entries)
+        with self._lock:
+            return verify_transcript_chain(self._entries)
 
     def export_shift_transcript(self) -> dict[str, Any]:
         """Export complete tamper-evident shift transcript, chain audit, and ISO 13850 boundary."""
@@ -1918,7 +2474,10 @@ class ShopProfitabilityPlanner:
 __all__ = [
     "AcquisitionRecommendation",
     "ChainVerificationResult",
+    "DATACENTER_AGENT_ROLES",
+    "FACTORY_AGENT_ROLES",
     "GENESIS_HASH",
+    "GLOBAL_HOLD_SCOPE",
     "HAND_ITEM_IDS",
     "HandoffOutcome",
     "ISO_13850_SAFETY_BOUNDARY",
@@ -1929,6 +2488,7 @@ __all__ = [
     "SHOP_CATALOG",
     "SHOP_CATALOG_CATEGORIES",
     "SUPPORTED_AGENT_ROLES",
+    "SWARM_TASK_PRIORITIES",
     "ShopAgentProfile",
     "ShopCatalogItem",
     "ShopEvaluation",
@@ -1936,9 +2496,12 @@ __all__ = [
     "ShopProfitabilityPlanner",
     "ShopSwarmBoard",
     "SwarmBoardEntry",
+    "SwarmTask",
     "SweptPathCheck",
     "TENDING_ROBOT_IDS",
     "WEEKS_PER_MONTH",
     "create_default_shop_swarm",
+    "normalize_scope_uri",
+    "scope_matches",
     "verify_transcript_chain",
 ]

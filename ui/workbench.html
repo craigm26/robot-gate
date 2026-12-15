@@ -2165,7 +2165,7 @@
             <div class="fleet-panel operator-plus" id="fleetCatalogPanel" role="region" aria-label="Integrator Fleet and Tray Recipes">
               <div class="fleet-head">
                 <div class="fleet-title-wrap">
-                  <span class="fleet-title">Integrator Platform · Clients, Factories, Lines &amp; Recipes</span>
+                  <span class="fleet-title">Integrator &amp; Datacenter Topology · Scopes, Lines &amp; Recipes</span>
                   <span class="badge l0" id="fleetCountsBadge">0 clients · 4 recipes</span>
                 </div>
                 <div style="display:flex;gap:6px;flex-wrap:wrap">
@@ -2185,6 +2185,12 @@
                   </div>
                 </div>
                 <textarea id="fleetPortabilityText" rows="4" class="fleet-input mono" style="width:100%;font-size:10.5px;resize:vertical" placeholder="Paste RFC-4180 CSV or integrator_catalog.json here..."></textarea>
+              </div>
+              <div class="fleet-form-row" style="margin-bottom:8px;align-items:center">
+                <input class="fleet-input mono" id="fleetScopeFilterInput" placeholder="Scope URI (e.g. scope://dc-ia/hall-2/pod-a/row-3)" aria-label="Scope URI filter or Segment HOLD target"/>
+                <button type="button" class="btn btn-sm" id="btnFleetScopeFilter" title="Filter catalog cells by hierarchical Scope URI (0 PL/SIL)">Filter Scope</button>
+                <button type="button" class="btn btn-sm btn-danger" id="btnFleetSegmentHold" title="Propagate software HOLD (0 PL/SIL) to all cells matching this Scope URI. Never replaces a hardwired ISO 13850 E-stop.">Segment HOLD (0 PL/SIL)</button>
+                <span class="mono" id="fleetScopeStatus" style="font-size:10.5px;color:var(--text-secondary)">All scopes · 0 PL/SIL</span>
               </div>
               <div class="fleet-grid">
                 <div class="fleet-box">
@@ -9001,20 +9007,33 @@ claude mcp add graft-robotics -- node scripts/workbench-mcp.mjs</pre>
     const badge = $("fleetCountsBadge"), hList = $("fleetHierarchyList"), rList = $("fleetRecipesList");
     if (!cat || !hList || !rList) return;
     const c = cat.counts || {};
-    if (badge) badge.textContent = (c.clients || 0) + " clients · " + (c.factories || 0) + " factories · " + (c.lines || 0) + " lines · " + (c.trayRecipes || 0) + " recipes";
+    if (badge) badge.textContent = (c.clients || 0) + " sites/tenants · " + (c.cells || 0) + " cells (" + (c.datacenterCells || 0) + " DC) · " + (c.trayRecipes || 0) + " recipes";
     const clients = Array.isArray(cat.clients) ? cat.clients : [];
     const factories = Array.isArray(cat.factories) ? cat.factories : [];
     const lines = Array.isArray(cat.lines) ? cat.lines : [];
-    const cells = Array.isArray(cat.cells) ? cat.cells : [];
+    const allCells = Array.isArray(cat.cells) ? cat.cells : [];
+    const cells = Array.isArray(state.scopedFleetCells) ? state.scopedFleetCells : allCells;
     if (!cells.length && !clients.length) {
-      hList.innerHTML = '<div class="fleet-row"><div class="fleet-row-main"><span class="fleet-row-title">No client lines linked yet</span><span class="fleet-row-sub">Enter Client / Factory / Line below to organize this cell.</span></div></div>';
+      hList.innerHTML = '<div class="fleet-row"><div class="fleet-row-main"><span class="fleet-row-title">No factory or datacenter cells linked yet</span><span class="fleet-row-sub">Enter Client / Factory / Line below or register a Scope URI cell.</span></div></div>';
+    } else if (!cells.length) {
+      hList.innerHTML = '<div class="fleet-row"><div class="fleet-row-main"><span class="fleet-row-title">No cells match active Scope URI filter</span><span class="fleet-row-sub">Clear Scope URI and click Filter Scope to show all ' + allCells.length + ' cell(s).</span></div></div>';
     } else {
       hList.innerHTML = cells.map((cell) => {
         const cli = clients.find((x) => x.id === cell.clientId);
         const fac = factories.find((x) => x.id === cell.factoryId);
         const ln = lines.find((x) => x.id === cell.lineId);
         const crumb = [cli?.name, fac?.name, ln?.name].filter(Boolean).join(" / ") || "Unassigned line";
-        return '<div class="fleet-row"><div class="fleet-row-main"><span class="fleet-row-title">' + escapeHtml(cell.cellName) + ' (' + escapeHtml(cell.preset) + ')</span><span class="fleet-row-sub">' + escapeHtml(crumb) + (cell.cncTendingTemplate && cell.cncTendingTemplate !== "none" ? ' · ' + escapeHtml(cell.cncTendingTemplate) : '') + '</span></div>' +
+        const domTag = cell.domain === "datacenter" ? "DC" : "Factory";
+        const cl = cell.clearance || null;
+        const clBits = cl ? [
+          cl.aisleWidthCm ? ("aisle " + cl.aisleWidthCm + "cm") : "",
+          cl.crossbarCm ? ("bar " + cl.crossbarCm + "cm") : "",
+          cl.grateType ? cl.grateType : "",
+          cl.cameraPolicy ? ("cam:" + cl.cameraPolicy) : "",
+          cl.elevationRangeU?.label ? cl.elevationRangeU.label : "",
+        ].filter(Boolean).join(" · ") : "";
+        return '<div class="fleet-row"><div class="fleet-row-main"><span class="fleet-row-title">[' + domTag + '] ' + escapeHtml(cell.cellName) + ' (' + escapeHtml(cell.preset) + ')</span>' +
+          '<span class="fleet-row-sub">' + escapeHtml(crumb) + (cell.scopeUri ? ' · ' + escapeHtml(cell.scopeUri) : '') + (clBits ? ' · ' + escapeHtml(clBits) : '') + (cell.cncTendingTemplate && cell.cncTendingTemplate !== "none" ? ' · ' + escapeHtml(cell.cncTendingTemplate) : '') + '</span></div>' +
           '<button type="button" class="btn btn-sm" data-fleet-del-cell="' + escapeHtml(cell.id) + '">Remove</button></div>';
       }).join("");
     }
@@ -11843,8 +11862,53 @@ claude mcp add graft-robotics -- node scripts/workbench-mcp.mjs</pre>
     const btnFleetRefresh = $("btnFleetRefresh");
     if (btnFleetRefresh) {
       btnFleetRefresh.addEventListener("click", async () => {
+        state.scopedFleetCells = null;
+        const scopeStatus = $("fleetScopeStatus");
+        if (scopeStatus) scopeStatus.textContent = "All scopes · 0 PL/SIL";
         const res = await bridge.callTool("app_scene_marks", { action: "integrator_get" });
         if (res?.catalog) { state.integratorCatalog = res.catalog; renderFleetCatalog(); showToast("Refreshed integrator fleet catalog"); }
+      });
+    }
+    const btnFleetScopeFilter = $("btnFleetScopeFilter");
+    if (btnFleetScopeFilter) {
+      btnFleetScopeFilter.addEventListener("click", async () => {
+        const scopeUri = ($("fleetScopeFilterInput")?.value || "").trim();
+        const scopeStatus = $("fleetScopeStatus");
+        if (!scopeUri) {
+          state.scopedFleetCells = null;
+          if (scopeStatus) scopeStatus.textContent = "All scopes · 0 PL/SIL";
+          renderFleetCatalog();
+          return;
+        }
+        const res = await bridge.callTool("app_scene_marks", { action: "integrator_list_scope", scopeUri });
+        if (res?.ok) {
+          if (res.catalog) state.integratorCatalog = res.catalog;
+          state.scopedFleetCells = Array.isArray(res.cells) ? res.cells : [];
+          if (scopeStatus) scopeStatus.textContent = (res.scopeUri || scopeUri) + ": " + state.scopedFleetCells.length + " cell(s) · 0 PL/SIL";
+          renderFleetCatalog();
+          showToast("Filtered scope " + (res.scopeUri || scopeUri) + ": " + state.scopedFleetCells.length + " cell(s)");
+        } else {
+          if (scopeStatus) scopeStatus.textContent = "Invalid scope URI · 0 PL/SIL";
+          showToast(res?.error || "Invalid Scope URI");
+        }
+      });
+    }
+    const btnFleetSegmentHold = $("btnFleetSegmentHold");
+    if (btnFleetSegmentHold) {
+      btnFleetSegmentHold.addEventListener("click", async () => {
+        const scopeUri = ($("fleetScopeFilterInput")?.value || "").trim();
+        const scopeStatus = $("fleetScopeStatus");
+        const args = scopeUri
+          ? { scopeUri, reason: "Operator Workbench Segment HOLD (" + scopeUri + ") [0 PL/SIL]" }
+          : { reason: "Operator Workbench Software HOLD [0 PL/SIL]" };
+        const res = await bridge.callTool("app_software_hold", args);
+        const rec = res?.segmentHoldReceipt;
+        if (rec) {
+          if (scopeStatus) scopeStatus.textContent = "HOLD " + rec.scopeUri + ": " + rec.httpForwardedCount + " HTTP / " + rec.latchedCount + " local (" + rec.failedCount + " fail) · 0 PL/SIL";
+          showToast("Segment HOLD (0 PL/SIL) on " + rec.scopeUri + ": matched " + rec.matchedCount + " cell(s)");
+        } else {
+          showToast("Software HOLD latched (0 PL/SIL; use red ISO 13850 E-stop for emergencies)");
+        }
       });
     }
     const btnFleetAddCellLink = $("btnFleetAddCellLink");

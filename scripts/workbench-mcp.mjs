@@ -58,6 +58,11 @@ import {
   getTrayRecipe,
   importCatalogCsv,
   importCatalogJson,
+  listCellsByScope,
+  matchesScope,
+  normalizeGateUrl,
+  parseScopeUri,
+  registerDatacenterCell,
   startRecipeQueue,
   updateRecipeQueue,
   upsertCatalogCell,
@@ -119,10 +124,12 @@ import {
   DEFAULT_LIDAR_URL,
   LIDAR_PARTICIPANT_SAFETY_NOTICE,
   SERVO_LOAD_SAFETY_NOTICE,
+  SWARM_BRIDGE_SAFETY_NOTICE,
   createDepthClient,
   createLidarSensorClient,
   createLiveBridge,
   normalizeIphoneParticipant,
+  postHoldToGate,
   summarizeServoTelemetry,
 } from "./live-bridge.mjs";
 
@@ -3166,6 +3173,20 @@ const TOOL_DEFINITIONS = [
         factoryName: { type: "string", description: "Optional factory/site name under clientName." },
         lineName: { type: "string", description: "Optional production line name under factoryName." },
         trayRecipeId: { type: "string", description: "Optional default reusable tray recipe id (e.g. billet-3x3-6061) to link to this cell." },
+        domain: { type: "string", enum: ["factory", "datacenter"], description: "Optional site domain ('factory' or 'datacenter')." },
+        scopeUri: { type: "string", description: "Optional hierarchical Scope URI (e.g. scope://tenant/campus/hall/pod/row/aisle)." },
+        tenant: { type: "string" },
+        campus: { type: "string" },
+        hall: { type: "string" },
+        pod: { type: "string" },
+        row: { type: "string" },
+        aisle: { type: "string" },
+        rack: { type: "string" },
+        bay: { type: "string" },
+        subfloor: { type: "string" },
+        clearance: { type: "object", description: "Optional physical clearance metadata (crossbarCm, aisleWidthCm, grateType, cameraPolicy, elevationRangeU)." },
+        gateUrl: { type: "string", description: "Optional single-bus-owner robot-gate HTTP(S) URL for this cell." },
+        robotRole: { type: "string", description: "Optional swarm role (e.g. micro_inspector, heavy_manipulator, quadruped_patrol, cnc-tender)." },
         optIn: { type: "object", description: "Optional opt-in extras (robotMdGateway, robotMd, rcan, rrf, rrfUrl, castorHal, cellMemory, localVlm, microHead; all false by default)." },
         enableCellMemory: { type: "boolean", description: "Optional opt-in: enable Tier-1 Cell Swap Memory (default false)." },
         enableLocalVlm: { type: "boolean", description: "Optional opt-in: enable Tier-2 loopback local VLM (default false)." },
@@ -3181,19 +3202,31 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "software_hold",
-    description: "Latch the software HOLD gate to block software motion dispatch and append an audit entry. 0 PL/SIL; never replaces a hardwired ISO 13850 E-stop.",
+    description: "Latch the software HOLD gate (active cell or all cells matching an optional hierarchical scopeUri) to block software motion dispatch and append an audit entry. 0 PL/SIL; never replaces a hardwired ISO 13850 E-stop.",
     inputSchema: {
       type: "object",
-      properties: { reason: { type: "string" }, workspaceDir: WS_PROP },
+      properties: {
+        reason: { type: "string" },
+        scopeUri: { type: "string", description: "Optional hierarchical Scope URI (e.g. scope://dc-ia/hall-2/pod-a/row-3) to propagate POST /v1/hold across all matching cells with a 0 PL/SIL receipt." },
+        includeSwarmHold: { type: "boolean", description: "Also forward POST /v1/swarm/hold to the live robot-gate swarm board when reachable (default true when scopeUri is provided)." },
+        gateUrl: { type: "string", description: "Optional override robot-gate URL for ShopSwarmBoard /v1/swarm/hold forwarding." },
+        workspaceDir: WS_PROP,
+      },
       additionalProperties: true,
     },
   },
   {
     name: "get_cell_status",
-    description: "Read full CellState: bounds, keep-outs, trust tier, charter verification and profile (pqc-hybrid-v1 or ed25519 classical only), audit chain, TCP/joints, STS3215 servo load/contact-resistance telemetry, live iPhone LiDAR participant (:8788), local devices, bridge status, and receipts.",
+    description: "Read full CellState: bounds, keep-outs, trust tier, charter verification and profile (pqc-hybrid-v1 or ed25519 classical only), audit chain, TCP/joints, STS3215 servo load/contact-resistance telemetry, live iPhone LiDAR participant (:8788), local devices, bridge status, receipts, plus optional scoped segment topology (`scopeUri`) and live ShopSwarmBoard (`includeSwarmBoard`).",
     inputSchema: {
       type: "object",
-      properties: { workspaceDir: WS_PROP },
+      properties: {
+        scopeUri: { type: "string", description: "Optional Scope URI filter (e.g. scope://dc-ia/hall-2) to include matching factory/datacenter cells from the local catalog." },
+        domain: { type: "string", enum: ["factory", "datacenter"], description: "Optional domain filter when listing cells by scope." },
+        includeSwarmBoard: { type: "boolean", description: "Optional: include live ShopSwarmBoard state from GET /v1/swarm/board (0 PL/SIL)." },
+        gateUrl: { type: "string", description: "Optional override robot-gate URL for read-only ShopSwarmBoard inspection." },
+        workspaceDir: WS_PROP,
+      },
       additionalProperties: true,
     },
   },
@@ -3668,8 +3701,18 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_software_hold",
-    description: "App-only: engage software HOLD latch (0 PL/SIL).",
-    inputSchema: { type: "object", properties: { workspaceDir: { type: "string" }, reason: { type: "string" } }, additionalProperties: true },
+    description: "App-only: engage software HOLD latch for active cell or scoped segment via scopeUri (0 PL/SIL).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceDir: { type: "string" },
+        reason: { type: "string" },
+        scopeUri: { type: "string" },
+        includeSwarmHold: { type: "boolean" },
+        gateUrl: { type: "string" },
+      },
+      additionalProperties: true,
+    },
     _meta: APP_ONLY_META,
   },
   {
@@ -3791,7 +3834,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_scene_marks",
-    description: "App-only: list, save, delete, clear, pin OAK-D snapshot, measure_side_gap on iPhone LiDAR side frames, or manage local integrator Clients -> Factories -> Lines -> Cells -> Tray Recipes. 0 PL/SIL information only.",
+    description: "App-only: list, save, delete, clear, pin OAK-D snapshot, measure_side_gap on iPhone LiDAR side frames, manage dual-domain Factory & Datacenter Scope URI topology/recipes, propagate scoped segment HOLD, or proxy ShopSwarmBoard (/v1/swarm/*). 0 PL/SIL.",
     inputSchema: {
       type: "object",
       properties: {
@@ -3805,6 +3848,8 @@ const TOOL_DEFINITIONS = [
             "integrator_export_csv", "integrator_import_csv",
             "integrator_export_json", "integrator_import_json",
             "integrator_lidar_snap_tray", "integrator_queue_action",
+            "integrator_register_datacenter_cell", "integrator_list_scope", "integrator_segment_hold",
+            "swarm_board_get", "swarm_task_create", "swarm_task_claim", "swarm_task_complete", "swarm_segment_hold",
           ],
         },
         snapshot: { type: "string" },
@@ -3828,6 +3873,12 @@ const TOOL_DEFINITIONS = [
         op: { type: "string", enum: ["start", "mark_previewed", "mark_done", "complete", "skip", "reset"] },
         slotId: { type: "string" },
         planHash: { type: "string" },
+        scopeUri: { type: "string" },
+        domain: { type: "string", enum: ["factory", "datacenter"] },
+        reason: { type: "string" },
+        taskId: { type: "string" },
+        gateUrl: { type: "string" },
+        limit: { type: "number" },
         workspaceDir: WS_PROP,
       },
       additionalProperties: false,
@@ -4944,7 +4995,329 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
   };
 }
 
-async function engageSoftwareHold(workspaceDir, reason) {
+function resolveSwarmBridge(workspaceDir, stateLike = null, gateUrlOverride = null) {
+  const rawOverride = typeof gateUrlOverride === "string" ? gateUrlOverride.trim() : "";
+  if (rawOverride) {
+    const chk = normalizeGateUrl(rawOverride);
+    if (!chk.ok) return { ok: false, error: chk.error, bridge: null };
+    return {
+      ok: true,
+      bridge: createLiveBridge({
+        cellUrl: chk.url,
+        gatewayUrl: stateLike?.gatewayUrl || process.env.GRAFT_GATEWAY_URL || "http://127.0.0.1:8080",
+        bearerToken: readGatewayBearerToken(workspaceDir),
+      }),
+    };
+  }
+  return { ok: true, bridge: createBridgeForState(workspaceDir, stateLike) };
+}
+
+function latchWorkspaceRuntimeHold(targetWs, holdReason, { auditEvent = "SOFTWARE_HOLD_ENGAGED", auditDetails = {} } = {}) {
+  try {
+    if (!targetWs || !fs.existsSync(targetWs)) return { latched: false, auditLogged: false, error: "workspace directory does not exist" };
+    const st = loadCellState(targetWs, STATE_DIR);
+    const rt = readRuntimeState(targetWs, STATE_DIR);
+    const wasL3 = st.trust?.level === "L3_FROZEN";
+    revokeAutonomyLease(targetWs, `software_hold:${holdReason}`);
+    patchRuntimeState(targetWs, STATE_DIR, {
+      armed: false,
+      ...(wasL3 ? { trust: { ...(rt.trust || {}), level: "L0_OBSERVE", leaseExpiresAt: null } } : {}),
+      estop: { ...(rt.estop || {}), hardwareStatus: st.estop?.hardwareStatus || "unknown", softwareHold: true, holdReason },
+    });
+    if (wasL3 && st.initialized) {
+      setTrustTierOnDisk({ workspaceDir: targetWs, level: "L0_OBSERVE", reason: `software_hold_demote:${holdReason}`, leaseExpiresAt: null });
+    }
+    let auditLogged = false;
+    if (st.initialized) {
+      appendAuditEntry(
+        targetWs,
+        auditEvent,
+        { reason: holdReason, safety_credit: "0 PL/SIL", is_hardware_estop: false, ...auditDetails },
+        "graft-workbench",
+      );
+      auditLogged = true;
+    }
+    return { latched: true, auditLogged, error: null };
+  } catch (err) {
+    return { latched: false, auditLogged: false, error: err?.message || String(err) };
+  }
+}
+
+async function engageScopedSegmentHold(
+  workspaceDir,
+  { scopeUri, reason, source = "software_hold", includeSwarmHold = true, gateUrl = null } = {},
+) {
+  const holdReason = (reason && String(reason).trim()) || "Operator segment software HOLD engaged";
+  const now = new Date().toISOString();
+  const receiptId = `seg-hold-${crypto.randomBytes(6).toString("hex")}`;
+  const parsed = parseScopeUri(String(scopeUri || ""));
+  const state = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: false });
+
+  // Fail-closed: a malformed scopeUri on an emergency software HOLD MUST still latch the local cell
+  // and forward global "*" to the swarm board rather than silently doing nothing.
+  if (!parsed.ok) {
+    const failReason = `${holdReason} [fail-closed malformed scopeUri: ${parsed.error}]`;
+    const localRes = latchWorkspaceRuntimeHold(workspaceDir, failReason, {
+      auditEvent: "SEGMENT_SOFTWARE_HOLD_FAIL_CLOSED",
+      auditDetails: { receipt_id: receiptId, raw_scope_uri: String(scopeUri || ""), scope_error: parsed.error, source },
+    });
+    const resolvedBridge = resolveSwarmBridge(workspaceDir, state, gateUrl);
+    let bridgeForwarded = false;
+    let bridgeResponse = null;
+    let swarmHoldForwarded = false;
+    let swarmHoldResponse = null;
+    if (resolvedBridge.ok && resolvedBridge.bridge) {
+      if (gateUrl || isBridgeBoundToWorkspace(workspaceDir, state)) {
+        bridgeResponse = await resolvedBridge.bridge.engageHold(failReason, { source });
+        bridgeForwarded = Boolean(bridgeResponse.ok);
+      }
+      if (includeSwarmHold && (gateUrl || state.bridge?.reachable)) {
+        swarmHoldResponse = await resolvedBridge.bridge.engageSwarmHold({
+          scopeUri: "*",
+          reason: failReason,
+          source,
+          latchLocalCell: true,
+        });
+        swarmHoldForwarded = Boolean(swarmHoldResponse.ok);
+      }
+    }
+    const nextState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+    const segmentHoldReceipt = {
+      receiptId,
+      schema: "graft.segment_hold_receipt/0.1",
+      scopeUri: "*",
+      requestedScopeUri: String(scopeUri || ""),
+      escalatedFailClosed: true,
+      scopeError: parsed.error,
+      reason: failReason,
+      source,
+      safetyCredit: "0 PL/SIL",
+      isHardwareEstop: false,
+      estopRequired: true,
+      notice: "Software Segment HOLD (0 PL/SIL) failed closed due to malformed scopeUri: latched local cell and requested global swarm hold. Never replaces a hardwired ISO 13850 E-stop.",
+      timestamp: now,
+      matchedCount: 0,
+      latchedCount: localRes.latched ? 1 : 0,
+      httpForwardedCount: bridgeForwarded ? 1 : 0,
+      failedCount: 0,
+      allDelivered: Boolean(localRes.latched),
+      cells: [],
+      swarmHoldForwarded,
+      ...(swarmHoldResponse ? { swarmHoldResponse } : {}),
+      auditLogged: localRes.auditLogged,
+    };
+    return {
+      content: [{
+        type: "text",
+        text: `SOFTWARE SEGMENT HOLD (FAIL-CLOSED): invalid scopeUri (${parsed.error}); latched active cell HOLD.\n0 PL/SIL: never replaces a physical ISO 13850 E-stop.`,
+      }],
+      structuredContent: {
+        ...nextState,
+        holdAction: {
+          ok: true,
+          softwareHold: true,
+          reason: failReason,
+          scopeUri: "*",
+          escalatedFailClosed: true,
+          bridgeForwarded,
+          ...(bridgeResponse ? { bridgeResponse } : {}),
+          safetyCredit: "0 PL/SIL",
+          isHardwareEstop: false,
+        },
+        segmentHoldReceipt,
+      },
+    };
+  }
+
+  const scopeListing = listCellsByScope(workspaceDir, parsed.uri);
+  const matchedCells = scopeListing.ok ? scopeListing.cells : [];
+  const absControlWs = path.resolve(workspaceDir);
+  const localCellMatchesScope = matchedCells.some((c) => c.workspaceDir && path.resolve(c.workspaceDir) === absControlWs);
+
+  const cellReceipts = await Promise.all(
+    matchedCells.map(async (cell) => {
+      const cellWs = cell.workspaceDir ? path.resolve(cell.workspaceDir) : null;
+      const cellHasLocalDir = Boolean(
+        cellWs &&
+        fs.existsSync(cellWs) &&
+        (cellWs === absControlWs || fs.existsSync(path.join(cellWs, ".robot-gate")) || fs.existsSync(path.join(cellWs, "ROBOT.md"))),
+      );
+
+      let localLatched = false;
+      let cellAuditLogged = false;
+      let localErr = null;
+      if (cellHasLocalDir) {
+        const lr = latchWorkspaceRuntimeHold(cellWs, holdReason, {
+          auditEvent: "SEGMENT_SOFTWARE_HOLD_ENGAGED",
+          auditDetails: {
+            receipt_id: receiptId,
+            scope_uri: parsed.uri,
+            cell_id: cell.id,
+            cell_name: cell.cellName,
+            cell_scope_uri: cell.scopeUri || null,
+            source,
+          },
+        });
+        localLatched = lr.latched;
+        cellAuditLogged = lr.auditLogged;
+        localErr = lr.error;
+      }
+
+      let httpForwarded = false;
+      let httpStatus = null;
+      let httpLatencyMs = null;
+      let httpError = null;
+      let httpData = null;
+      let targetGateUrl = cell.gateUrl || null;
+
+      if (targetGateUrl) {
+        const res = await postHoldToGate(targetGateUrl, { reason: holdReason, scopeUri: parsed.uri, source });
+        httpForwarded = Boolean(res.ok);
+        httpStatus = res.status;
+        httpLatencyMs = res.latencyMs;
+        httpError = res.ok ? null : (res.error || `HTTP ${res.status}`);
+        httpData = res.data;
+      } else if (cellWs === absControlWs && isBridgeBoundToWorkspace(workspaceDir, state)) {
+        const boundBridge = createBridgeForState(workspaceDir, state);
+        targetGateUrl = boundBridge.cellUrl;
+        const res = await boundBridge.engageHold(holdReason, { scopeUri: parsed.uri, source });
+        httpForwarded = Boolean(res.ok);
+        httpStatus = res.status;
+        httpLatencyMs = res.latencyMs;
+        httpError = res.ok ? null : (res.error || `HTTP ${res.status}`);
+        httpData = res.data;
+      }
+
+      const ok = targetGateUrl ? httpForwarded : localLatched;
+      return {
+        cellId: cell.id,
+        cellName: cell.cellName,
+        domain: cell.domain || "factory",
+        scopeUri: cell.scopeUri || null,
+        gateUrl: targetGateUrl,
+        localLatched,
+        auditLogged: cellAuditLogged,
+        httpForwarded,
+        httpStatus,
+        httpLatencyMs,
+        ok,
+        error: ok ? null : (httpError || localErr || "HOLD delivery failed"),
+        ...(httpData ? { response: httpData } : {}),
+        safetyCredit: "0 PL/SIL",
+        isHardwareEstop: false,
+        timestamp: now,
+      };
+    }),
+  );
+
+  let auditLogged = cellReceipts.some((r) => r.auditLogged);
+  if (state.initialized) {
+    try {
+      appendAuditEntry(
+        workspaceDir,
+        "SEGMENT_SOFTWARE_HOLD_ENGAGED",
+        {
+          receipt_id: receiptId,
+          scope_uri: parsed.uri,
+          reason: holdReason,
+          source,
+          matched_cell_ids: matchedCells.map((c) => c.id),
+          latched_count: cellReceipts.filter((r) => r.localLatched).length,
+          http_forwarded_count: cellReceipts.filter((r) => r.httpForwarded).length,
+          failed_count: cellReceipts.filter((r) => !r.ok).length,
+          safety_credit: "0 PL/SIL",
+          is_hardware_estop: false,
+        },
+        "graft-workbench",
+      );
+      auditLogged = true;
+    } catch {
+      // non-fatal
+    }
+  }
+
+  let swarmHoldForwarded = false;
+  let swarmHoldResponse = null;
+  if (includeSwarmHold) {
+    const resolvedBridge = resolveSwarmBridge(workspaceDir, state, gateUrl);
+    if (resolvedBridge.ok && resolvedBridge.bridge && (gateUrl || state.bridge?.reachable)) {
+      swarmHoldResponse = await resolvedBridge.bridge.engageSwarmHold({
+        scopeUri: parsed.uri,
+        reason: holdReason,
+        source,
+        latchLocalCell: localCellMatchesScope,
+      });
+      swarmHoldForwarded = Boolean(swarmHoldResponse.ok);
+    }
+  }
+
+  const latchedCount = cellReceipts.filter((r) => r.localLatched).length;
+  const httpForwardedCount = cellReceipts.filter((r) => r.httpForwarded).length;
+  const failedCount = cellReceipts.filter((r) => !r.ok).length;
+  const allDelivered = matchedCells.length > 0 && failedCount === 0;
+
+  const segmentHoldReceipt = {
+    receiptId,
+    schema: "graft.segment_hold_receipt/0.1",
+    scopeUri: parsed.uri,
+    reason: holdReason,
+    source,
+    safetyCredit: "0 PL/SIL",
+    isHardwareEstop: false,
+    estopRequired: true,
+    notice: "Software Segment HOLD (0 PL/SIL). Propagates POST /v1/hold to cells matching scopeUri only; never replaces hardwired ISO 13850 E-stops or ISO 13849-1 safety relays.",
+    timestamp: now,
+    matchedCount: matchedCells.length,
+    latchedCount,
+    httpForwardedCount,
+    failedCount,
+    allDelivered,
+    cells: cellReceipts,
+    swarmHoldForwarded,
+    ...(swarmHoldResponse ? { swarmHoldResponse } : {}),
+    auditLogged,
+  };
+
+  const nextState = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+  const warnText = failedCount > 0
+    ? `\nWARNING: ${failedCount}/${matchedCells.length} matched cell(s) failed HOLD delivery - engage hardwired ISO 13850 E-stop immediately!`
+    : "";
+  return {
+    content: [{
+      type: "text",
+      text: `SOFTWARE SEGMENT HOLD [${parsed.uri}]: matched=${matchedCells.length}, httpForwarded=${httpForwardedCount}, localLatched=${latchedCount}, failed=${failedCount}${swarmHoldForwarded ? " (swarm /v1/swarm/hold latched)" : ""}.${warnText}\n0 PL/SIL: never replaces a physical ISO 13850 E-stop.`,
+    }],
+    structuredContent: {
+      ...nextState,
+      holdAction: {
+        ok: failedCount === 0,
+        softwareHold: localCellMatchesScope ? true : Boolean(nextState.estop?.softwareHold),
+        reason: holdReason,
+        scopeUri: parsed.uri,
+        matchedCount: matchedCells.length,
+        httpForwardedCount,
+        failedCount,
+        bridgeForwarded: httpForwardedCount > 0 || swarmHoldForwarded,
+        safetyCredit: "0 PL/SIL",
+        isHardwareEstop: false,
+      },
+      segmentHoldReceipt,
+    },
+  };
+}
+
+async function engageSoftwareHold(workspaceDir, reason, opts = {}) {
+  const scopeUri = opts?.scopeUri ?? opts?.scope_uri;
+  if (scopeUri !== undefined && scopeUri !== null && String(scopeUri).trim() !== "") {
+    return await engageScopedSegmentHold(workspaceDir, {
+      scopeUri: String(scopeUri),
+      reason,
+      source: opts.source || "software_hold",
+      includeSwarmHold: opts.includeSwarmHold !== false,
+      gateUrl: opts.gateUrl || opts.gate_url || null,
+    });
+  }
+
   const holdReason = (reason && String(reason).trim()) || "Operator software HOLD engaged";
   const state = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: false });
   const rt = readRuntimeState(workspaceDir, STATE_DIR);
@@ -4958,7 +5331,7 @@ async function engageSoftwareHold(workspaceDir, reason) {
   if (wasL3 && state.initialized) {
     setTrustTierOnDisk({ workspaceDir, level: "L0_OBSERVE", reason: `software_hold_demote:${holdReason}`, leaseExpiresAt: null });
   }
-  if (state.initialized) appendAuditEntry(workspaceDir, "SOFTWARE_HOLD_ENGAGED", { reason: holdReason }, "graft-workbench");
+  if (state.initialized) appendAuditEntry(workspaceDir, "SOFTWARE_HOLD_ENGAGED", { reason: holdReason, safety_credit: "0 PL/SIL" }, "graft-workbench");
 
   const bridge = createBridgeForState(workspaceDir, state);
   let bridgeForwarded = false;
@@ -4979,7 +5352,15 @@ async function engageSoftwareHold(workspaceDir, reason) {
     }],
     structuredContent: {
       ...nextState,
-      holdAction: { ok: true, softwareHold: true, reason: holdReason, bridgeForwarded, ...(bridgeResponse ? { bridgeResponse } : {}) },
+      holdAction: {
+        ok: true,
+        softwareHold: true,
+        reason: holdReason,
+        bridgeForwarded,
+        safetyCredit: "0 PL/SIL",
+        isHardwareEstop: false,
+        ...(bridgeResponse ? { bridgeResponse } : {}),
+      },
     },
   };
 }
@@ -5046,7 +5427,35 @@ function writeScaffoldedCellAndReset(workspaceDir, args) {
   const lineName = String(args.lineName || args.line_name || "").trim();
   const trayRecipeId = String(args.trayRecipeId || args.tray_recipe_id || "").trim();
   const cncTpl = String(args.cncTendingTemplate || args.cnc_tending_template || "none").trim().toLowerCase();
-  if (clientName || factoryName || lineName || trayRecipeId || (cncTpl && cncTpl !== "none")) {
+  const domainArg = String(args.domain || "").trim().toLowerCase();
+  const hasDcArgs = Boolean(
+    domainArg === "datacenter" ||
+    args.tenant || args.campus || args.hall || args.pod || args.row || args.aisle || args.rack || args.bay || args.subfloor,
+  );
+  if (hasDcArgs) {
+    try {
+      registerDatacenterCell(workspaceDir, {
+        cellName: result.cellName,
+        cellWorkspaceDir: result.workspaceDir,
+        preset: presetId,
+        tenant: args.tenant || clientName || organization,
+        campus: args.campus,
+        hall: args.hall,
+        pod: args.pod,
+        row: args.row,
+        aisle: args.aisle,
+        rack: args.rack,
+        bay: args.bay,
+        subfloor: args.subfloor,
+        scopeUri: args.scopeUri || args.scope_uri,
+        clearance: args.clearance,
+        gateUrl: args.gateUrl || args.gate_url,
+        robotRole: args.robotRole || args.robot_role,
+      });
+    } catch {
+      // non-fatal
+    }
+  } else if (clientName || factoryName || lineName || trayRecipeId || args.scopeUri || (cncTpl && cncTpl !== "none")) {
     try {
       upsertCatalogCell(workspaceDir, {
         cellName: result.cellName,
@@ -5057,6 +5466,10 @@ function writeScaffoldedCellAndReset(workspaceDir, args) {
         factoryName: factoryName || "Primary Shop",
         lineName: lineName || "Line 1",
         activeTrayRecipeId: trayRecipeId || null,
+        scopeUri: args.scopeUri || args.scope_uri,
+        clearance: args.clearance,
+        gateUrl: args.gateUrl || args.gate_url,
+        robotRole: args.robotRole || args.robot_role,
       });
     } catch {
       // non-fatal
@@ -5314,12 +5727,54 @@ async function handleToolCall(name, rawArgs) {
         }),
         probeLocalDriverMatches(),
       ]);
+      const scopeFilter = typeof (args.scopeUri ?? args.scope_uri) === "string" ? String(args.scopeUri ?? args.scope_uri).trim() : "";
+      const domainFilter = typeof args.domain === "string" && args.domain.trim() ? args.domain.trim() : null;
+      const segmentScope = (scopeFilter || domainFilter)
+        ? listCellsByScope(workspaceDir, scopeFilter, { domain: domainFilter })
+        : null;
+      if (segmentScope && !segmentScope.ok) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: `get_cell_status: invalid scopeUri (${segmentScope.error}).` }],
+          structuredContent: { ok: false, error: segmentScope.error, segmentScope },
+        };
+      }
+      let swarmBoard = null;
+      if (Boolean(args.includeSwarmBoard ?? args.include_swarm_board)) {
+        const resolved = resolveSwarmBridge(workspaceDir, state, args.gateUrl || args.gate_url || null);
+        if (!resolved.ok) {
+          swarmBoard = { ok: false, reachable: false, error: resolved.error, safetyCredit: "0 PL/SIL", notice: SWARM_BRIDGE_SAFETY_NOTICE };
+        } else {
+          const res = await resolved.bridge.getSwarmBoard({ scopeUri: scopeFilter || undefined });
+          swarmBoard = {
+            ok: Boolean(res.ok && res.data?.ok !== false),
+            reachable: Boolean(res.reachable),
+            status: res.status,
+            latencyMs: res.latencyMs,
+            ...(res.data && typeof res.data === "object" ? { board: res.data } : {}),
+            ...(res.ok ? {} : { error: res.error || "ShopSwarmBoard unreachable" }),
+            safetyCredit: "0 PL/SIL",
+            notice: SWARM_BRIDGE_SAFETY_NOTICE,
+          };
+        }
+      }
       const driverSummary = driverScan.recommendedDrivers.length
         ? `\nDrivers: ${driverScan.recommendedDrivers.map((d) => `${d.label} [${d.packages[0]}${d.installed === true ? " OK" : d.installed === false ? " MISSING" : ""}]`).join(" · ")}`
         : "";
+      const scopeSummary = segmentScope
+        ? `\nSegment Scope (${segmentScope.scopeUri || "all"} · ${segmentScope.domain}): ${segmentScope.count} cell(s) [0 PL/SIL]`
+        : "";
+      const swarmSummary = swarmBoard
+        ? `\nShopSwarmBoard: ${swarmBoard.ok ? `${swarmBoard.board?.tasks?.length ?? 0} task(s), ${swarmBoard.board?.active_holds?.length ?? 0} active hold(s)` : `offline (${swarmBoard.error || "unreachable"})`} [0 PL/SIL]`
+        : "";
       return {
-        content: [{ type: "text", text: formatStateSummary(state) + driverSummary }],
-        structuredContent: { ...state, recommendedDrivers: driverScan.recommendedDrivers },
+        content: [{ type: "text", text: formatStateSummary(state) + driverSummary + scopeSummary + swarmSummary }],
+        structuredContent: {
+          ...state,
+          recommendedDrivers: driverScan.recommendedDrivers,
+          ...(segmentScope ? { segmentScope } : {}),
+          ...(swarmBoard ? { swarmBoard } : {}),
+        },
       };
     }
 
@@ -5369,7 +5824,12 @@ async function handleToolCall(name, rawArgs) {
     }
 
     case "software_hold":
-      return await engageSoftwareHold(workspaceDir, args.reason);
+      return await engageSoftwareHold(workspaceDir, args.reason, {
+        scopeUri: args.scopeUri ?? args.scope_uri,
+        includeSwarmHold: args.includeSwarmHold ?? args.include_swarm_hold,
+        gateUrl: args.gateUrl ?? args.gate_url,
+        source: "software_hold",
+      });
 
     /* -------------------- App-Only Tools -------------------- */
     case "app_get_state": {
@@ -6029,7 +6489,12 @@ async function handleToolCall(name, rawArgs) {
     }
 
     case "app_software_hold":
-      return await engageSoftwareHold(workspaceDir, args.reason);
+      return await engageSoftwareHold(workspaceDir, args.reason, {
+        scopeUri: args.scopeUri ?? args.scope_uri,
+        includeSwarmHold: args.includeSwarmHold ?? args.include_swarm_hold,
+        gateUrl: args.gateUrl ?? args.gate_url,
+        source: "app_software_hold",
+      });
 
     case "app_clear_software_hold": {
       const stateBefore = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: false });
@@ -7788,6 +8253,168 @@ async function handleToolCall(name, rawArgs) {
         });
         if (!res.ok) return { isError: true, content: [{ type: "text", text: res.error }], structuredContent: res };
         return { content: [{ type: "text", text: `Updated operator batch queue (${op}).` }], structuredContent: res };
+      }
+
+      if (action === "integrator_register_datacenter_cell") {
+        const res = registerDatacenterCell(workspaceDir, {
+          ...(args.payload && typeof args.payload === "object" ? args.payload : {}),
+          ...(args.scopeUri ? { scopeUri: args.scopeUri } : {}),
+          ...(args.gateUrl ? { gateUrl: args.gateUrl } : {}),
+        });
+        if (!res.ok) return { isError: true, content: [{ type: "text", text: res.error }], structuredContent: res };
+        return {
+          content: [{ type: "text", text: `Registered datacenter cell '${res.cell.cellName}' at ${res.scopeUri} (0 PL/SIL).` }],
+          structuredContent: {
+            ok: true,
+            cell: res.cell,
+            scopeUri: res.scopeUri,
+            clearance: res.clearance,
+            safetyCredit: "0 PL/SIL",
+            catalog: buildIntegratorSummary(workspaceDir),
+          },
+        };
+      }
+
+      if (action === "integrator_list_scope") {
+        const scopeUri = String(args.scopeUri ?? args.payload?.scopeUri ?? "").trim();
+        const domain = args.domain || args.payload?.domain || null;
+        const res = listCellsByScope(workspaceDir, scopeUri, { domain });
+        if (!res.ok) return { isError: true, content: [{ type: "text", text: res.error }], structuredContent: res };
+        return {
+          content: [{ type: "text", text: `Segment scope '${res.scopeUri || "all"}' (${res.domain}): ${res.count} cell(s) [0 PL/SIL].` }],
+          structuredContent: { ...res, catalog: buildIntegratorSummary(workspaceDir) },
+        };
+      }
+
+      if (action === "integrator_segment_hold") {
+        const scopeUri = String(args.scopeUri ?? args.payload?.scopeUri ?? "").trim();
+        const reason = String(args.reason ?? args.payload?.reason ?? "Operator segment software HOLD engaged");
+        const gateUrl = args.gateUrl ?? args.payload?.gateUrl ?? null;
+        return await engageSoftwareHold(workspaceDir, reason, {
+          scopeUri: scopeUri || undefined,
+          gateUrl,
+          source: "app_segment_hold",
+          includeSwarmHold: true,
+        });
+      }
+
+      if (action === "swarm_board_get") {
+        const state = loadCellState(workspaceDir, STATE_DIR);
+        const resolved = resolveSwarmBridge(workspaceDir, state, args.gateUrl || args.payload?.gateUrl || null);
+        if (!resolved.ok) return { isError: true, content: [{ type: "text", text: resolved.error }], structuredContent: { ok: false, error: resolved.error, safetyCredit: "0 PL/SIL" } };
+        const scopeUri = String(args.scopeUri ?? args.payload?.scopeUri ?? "").trim() || undefined;
+        const limit = args.limit ?? args.payload?.limit;
+        const res = await resolved.bridge.getSwarmBoard({ scopeUri, limit });
+        if (!res.ok) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `ShopSwarmBoard GET /v1/swarm/board failed: ${res.error || `HTTP ${res.status}`} (0 PL/SIL).` }],
+            structuredContent: { ok: false, reachable: res.reachable, status: res.status, error: res.error, data: res.data, safetyCredit: "0 PL/SIL", notice: SWARM_BRIDGE_SAFETY_NOTICE },
+          };
+        }
+        return {
+          content: [{ type: "text", text: `ShopSwarmBoard (${res.data?.board_id || "board"}): ${res.data?.tasks?.length ?? 0} task(s), ${res.data?.active_holds?.length ?? 0} active hold(s) [0 PL/SIL].` }],
+          structuredContent: { ok: true, reachable: true, status: res.status, latencyMs: res.latencyMs, board: res.data, safetyCredit: "0 PL/SIL", notice: SWARM_BRIDGE_SAFETY_NOTICE },
+        };
+      }
+
+      if (action === "swarm_task_create") {
+        const state = loadCellState(workspaceDir, STATE_DIR);
+        const resolved = resolveSwarmBridge(workspaceDir, state, args.gateUrl || args.payload?.gateUrl || null);
+        if (!resolved.ok) return { isError: true, content: [{ type: "text", text: resolved.error }], structuredContent: { ok: false, error: resolved.error, safetyCredit: "0 PL/SIL" } };
+        const p = args.payload && typeof args.payload === "object" ? args.payload : {};
+        const res = await resolved.bridge.createSwarmTask({ ...p, ...(args.scopeUri ? { scope_uri: args.scopeUri } : {}) });
+        if (!res.ok) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `ShopSwarmBoard POST /v1/swarm/tasks refused: ${res.error || `HTTP ${res.status}`} (0 PL/SIL).` }],
+            structuredContent: { ok: false, reachable: res.reachable, status: res.status, error: res.error, data: res.data, safetyCredit: "0 PL/SIL", notice: SWARM_BRIDGE_SAFETY_NOTICE },
+          };
+        }
+        return {
+          content: [{ type: "text", text: `Created swarm task '${res.data?.task?.task_id || "task"}' (role=${res.data?.task?.role || p.role || "unknown"}) [0 PL/SIL].` }],
+          structuredContent: { ok: true, reachable: true, status: res.status, latencyMs: res.latencyMs, data: res.data, task: res.data?.task || null, safetyCredit: "0 PL/SIL", notice: SWARM_BRIDGE_SAFETY_NOTICE },
+        };
+      }
+
+      if (action === "swarm_task_claim") {
+        const state = loadCellState(workspaceDir, STATE_DIR);
+        const resolved = resolveSwarmBridge(workspaceDir, state, args.gateUrl || args.payload?.gateUrl || null);
+        if (!resolved.ok) return { isError: true, content: [{ type: "text", text: resolved.error }], structuredContent: { ok: false, error: resolved.error, safetyCredit: "0 PL/SIL" } };
+        const p = args.payload && typeof args.payload === "object" ? args.payload : {};
+        const tid = String(args.taskId || args.id || p.taskId || p.task_id || "").trim();
+        const res = await resolved.bridge.claimSwarmTask(tid, p);
+        if (!res.ok) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `ShopSwarmBoard claim '${tid}' refused: ${res.error || `HTTP ${res.status}`} (0 PL/SIL).` }],
+            structuredContent: { ok: false, reachable: res.reachable, status: res.status, error: res.error, data: res.data, safetyCredit: "0 PL/SIL", notice: SWARM_BRIDGE_SAFETY_NOTICE },
+          };
+        }
+        return {
+          content: [{ type: "text", text: `Claimed swarm task '${tid}' [0 PL/SIL].` }],
+          structuredContent: { ok: true, reachable: true, status: res.status, latencyMs: res.latencyMs, data: res.data, task: res.data?.task || null, safetyCredit: "0 PL/SIL", notice: SWARM_BRIDGE_SAFETY_NOTICE },
+        };
+      }
+
+      if (action === "swarm_task_complete") {
+        const state = loadCellState(workspaceDir, STATE_DIR);
+        const resolved = resolveSwarmBridge(workspaceDir, state, args.gateUrl || args.payload?.gateUrl || null);
+        if (!resolved.ok) return { isError: true, content: [{ type: "text", text: resolved.error }], structuredContent: { ok: false, error: resolved.error, safetyCredit: "0 PL/SIL" } };
+        const p = args.payload && typeof args.payload === "object" ? args.payload : {};
+        const tid = String(args.taskId || args.id || p.taskId || p.task_id || "").trim();
+        const res = await resolved.bridge.completeSwarmTask(tid, p);
+        if (!res.ok) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `ShopSwarmBoard complete '${tid}' refused: ${res.error || `HTTP ${res.status}`} (0 PL/SIL).` }],
+            structuredContent: { ok: false, reachable: res.reachable, status: res.status, error: res.error, data: res.data, safetyCredit: "0 PL/SIL", notice: SWARM_BRIDGE_SAFETY_NOTICE },
+          };
+        }
+        return {
+          content: [{ type: "text", text: `Completed swarm task '${tid}' [0 PL/SIL].` }],
+          structuredContent: { ok: true, reachable: true, status: res.status, latencyMs: res.latencyMs, data: res.data, task: res.data?.task || null, safetyCredit: "0 PL/SIL", notice: SWARM_BRIDGE_SAFETY_NOTICE },
+        };
+      }
+
+      if (action === "swarm_segment_hold") {
+        const scopeUri = String(args.scopeUri ?? args.payload?.scopeUri ?? args.payload?.scope_uri ?? "").trim();
+        const reason = String(args.reason ?? args.payload?.reason ?? "Operator swarm segment software HOLD engaged");
+        const gateUrl = args.gateUrl ?? args.payload?.gateUrl ?? null;
+        if (scopeUri && scopeUri !== "*") {
+          return await engageSoftwareHold(workspaceDir, reason, {
+            scopeUri,
+            gateUrl,
+            source: "swarm_segment_hold",
+            includeSwarmHold: true,
+          });
+        }
+        const state = loadCellState(workspaceDir, STATE_DIR);
+        const resolved = resolveSwarmBridge(workspaceDir, state, gateUrl);
+        if (!resolved.ok) return { isError: true, content: [{ type: "text", text: resolved.error }], structuredContent: { ok: false, error: resolved.error, safetyCredit: "0 PL/SIL" } };
+        const res = await resolved.bridge.engageSwarmHold({
+          scopeUri: scopeUri || "*",
+          reason,
+          source: "swarm_segment_hold",
+          latchLocalCell: true,
+        });
+        const localRes = latchWorkspaceRuntimeHold(workspaceDir, reason, {
+          auditEvent: "SEGMENT_SOFTWARE_HOLD_ENGAGED",
+          auditDetails: { scope_uri: scopeUri || "*", source: "swarm_segment_hold" },
+        });
+        return {
+          content: [{ type: "text", text: `SWARM SEGMENT HOLD (${scopeUri || "*"}): ${res.ok ? "latched on robot-gate" : `bridge offline (${res.error})`} + local hold=${localRes.latched}. 0 PL/SIL; never replaces a physical ISO 13850 E-stop.` }],
+          structuredContent: {
+            ok: Boolean(res.ok || localRes.latched),
+            reachable: res.reachable,
+            status: res.status,
+            data: res.data,
+            localLatched: localRes.latched,
+            safetyCredit: "0 PL/SIL",
+            isHardwareEstop: false,
+            notice: SWARM_BRIDGE_SAFETY_NOTICE,
+          },
+        };
       }
 
       return { isError: true, content: [{ type: "text", text: `app_scene_marks: unknown action '${action}'.` }] };
