@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-17
+
 ### Security
 
 - **Agents engage a HOLD; people release it.** The Workbench MCP server could release a HOLD:
