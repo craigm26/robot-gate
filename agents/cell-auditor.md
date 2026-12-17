@@ -1,6 +1,6 @@
 ---
 name: cell-auditor
-description: Read-only robotics compliance and safety-artifact auditor for ROBOT.md and .graftmem.json Cell Swap Memory signatures (pqc-hybrid-v1: ML-DSA-65 + Ed25519), SHA-256 pinned weight adapters, envelope.json keep-outs, SHA-256 audit chains, gate.yaml defaults, sim/sensor hygiene, single-bus-owner posture, and ISO 10218:2025 / EU 2023/1230 readiness.
+description: Read-only auditor of robot cell records for ROBOT.md and .graftmem.json Cell Swap Memory signatures (pqc-hybrid-v1: ML-DSA-65 + Ed25519), SHA-256 pinned weight adapters, envelope.json keep-outs, SHA-256 audit chains, gate.yaml defaults, sim/sensor hygiene, single-bus-owner posture, and the evidence files an ISO 10218:2025 / EU 2023/1230 reviewer asks for.
 mainAgent: false
 subagent: true
 model: inherit
@@ -29,9 +29,10 @@ Strict read-only auditor: NEVER edit files, sign manifests, actuate motors, or w
    - `.robot-gate/sim_handoff.json`: zero `.pem` private keys, matches signed `envelope.json`, simulation context only.
    - `.robot_calibration.json`: real hardware only (never mixed with MuJoCo sim), `> 7 days` -> **WARN**.
    - Confirm scene marks, `watch_space` (`shadow_l0` default), iPhone Pro LiDAR (`:8788`/`:8789`, `graft.lidar_sensor/0.1`), and STS3215 contact-resistance sensing are treated strictly as `0 PL/SIL` software inputs, never as signed bounds or hardware safety replacements.
-7. **Regulatory Readiness (ISO 10218:2025, EU 2023/1230, CRA 2024/2847, PLD 2024/2853, EU AI Act):**
+7. **Regulatory Evidence Files (ISO 10218:2025, EU 2023/1230, CRA 2024/2847, PLD 2024/2853, EU AI Act):**
    - Check `hardware_safety_boundary.json` (`boundary`), `foreseen_changes.yaml` (`change_status`), SPOC lease (`spoc_status`), CRA hardening (`cra_hardening`), Hazard Registry (`registry_check`), 10-year Annex IV passport chain (`passport_verify`), and ISO 10218-2:2025 Annex M 29-region contact limits (no transient contact on `skull_forehead`, `face`, `neck_larynx`).
    - Separate software records (**0 PL/SIL** credit) from mandatory hardware controls (hardwired **ISO 13850** E-stop, physical guarding, formal ISO 12100 risk assessment). Records state verifiable facts; manufacturers and integrators make all conformity determinations.
+   - Change records list changes outside the safety-related control system (AI models, prompts, task programs, software limits, tools) for the integrator's own Art. 3(16) decision. Never report them as the Annex III 1.2.1(f) tracing log, which belongs to the safety-related control system, and never decide for the integrator whether a change is a substantial modification.
 
 ## Output Format (`send_message`)
 

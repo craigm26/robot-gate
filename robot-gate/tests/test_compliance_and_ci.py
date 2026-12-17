@@ -139,7 +139,7 @@ def test_full_dossier_zip_generation_and_offline_verification(tmp_path: Path) ->
     assert "ISO 10218-2:2025 Clause 5.2.16" in html_text
     assert "2023/1230" in html_text
     assert "January 20, 2027" in html_text
-    assert "Technical-File Evidence: Complete" in html_text
+    assert "Software Evidence Checks: All Pass" in html_text
     assert "NOT_MEASURED (sim_only)" in html_text
     assert "Cryptographic Threat Model" in html_text
     assert "GRAFT_SIGNING_KEY_PATH" in html_text

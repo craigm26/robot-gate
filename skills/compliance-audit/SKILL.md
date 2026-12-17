@@ -11,6 +11,7 @@ Run offline-verifiable compliance checks and export signed technical documentati
 
 - Every check and bundle produced by `robot-gate` and Graft Workbench provides **0 PL/SIL** functional-safety credit and never replaces a hardwired **ISO 13850 E-stop**, safety PLC/relays, physical guarding, or an ISO 12100 risk assessment.
 - Records state verifiable facts only; manufacturers, integrators, or their consultants make all conformity, functional-safety, and modification determinations.
+- Change records list changes outside the safety-related control system (AI models, prompts, task programs, software limits, tools) to support the integrator's own Art. 3(16) decision. They are not the Annex III 1.2.1(f) tracing log, which belongs to the safety-related control system, and they never decide whether a change is a substantial modification.
 
 ## Workflow
 

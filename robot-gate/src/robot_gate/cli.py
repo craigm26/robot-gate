@@ -129,6 +129,7 @@ from .compliance_pack import (
     DEFAULT_ZIP_FILENAME,
     explain_incomplete_controls,
     generate_compliance_pack,
+    overall_status_label,
     verify_compliance_pack,
 )
 from .device_discovery import discover_environment_devices
@@ -2219,8 +2220,8 @@ def _run_ros2_zero_install_demo(args: argparse.Namespace) -> int:
         )
         ev_label = str(pack.manifest.get("evidence_status_label", pack.overall_status))
         print(
-            f"  [4/4] ISO 10218:2025 / EU 2023/1230 Compliance Pack  : "
-            f"{'VERIFIED' if verify_res.valid else 'FAILED'} ({ev_label} · {pack.overall_status} · {pack.readiness_score_pct}%, "
+            f"  [4/4] ISO 10218:2025 / EU 2023/1230 Evidence Pack    : "
+            f"{'VERIFIED' if verify_res.valid else 'FAILED'} ({ev_label} · {overall_status_label(pack.overall_status)}, "
             f"{verify_res.files_verified} files verified, 0 private keys)"
         )
         incomplete = explain_incomplete_controls(pack.manifest)
@@ -2830,8 +2831,8 @@ def _cmd_compliance_pack(args: argparse.Namespace) -> int:
     else:
         ev_label = str(pack.manifest.get("evidence_status_label", pack.overall_status))
         print(
-            f"Generated ISO 10218:2025 & EU 2023/1230 compliance pack "
-            f"[{ev_label} · {pack.overall_status} · {pack.readiness_score_pct}%]"
+            f"Generated evidence pack for an ISO 10218:2025 & EU 2023/1230 review "
+            f"[{ev_label} · {overall_status_label(pack.overall_status)}]"
         )
         incomplete = explain_incomplete_controls(pack.manifest)
         if incomplete:
@@ -3674,7 +3675,7 @@ def _render_first_prompt(
         "1. Read ROBOT.md and confirm the signed workspace bounds, exclusion keep-outs, velocity/force limits, and ISO 13850 hardwired E-stop requirement.\n"
         "2. Check available read-only sensors / environment devices without commanding motion.\n"
         "3. Run a zero-motion L0 swept-path simulation check for one nominal target inside bounds and one deliberately out-of-bounds keep-out target, confirming ALLOW vs DENY.\n"
-        "4. Verify gate_receipt.json and check ISO 10218:2025 / EU 2023/1230 compliance pack readiness.\n"
+        "4. Verify gate_receipt.json and check the ISO 10218:2025 / EU 2023/1230 evidence pack.\n"
         "5. Wait for my explicit physical E-stop verification before proposing any L1_ATOMIC promotion.\n"
         "```\n"
     )

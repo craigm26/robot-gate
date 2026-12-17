@@ -11,6 +11,7 @@ robot-gate is an open-source command-line tool that checks a robot cell before m
 
 - It is a software check and an audit trail. It claims no Performance Level (ISO 13849-1) or SIL. It never replaces a hardwired ISO 13850 emergency stop, safety relays, interlocks, or the cell's risk assessment (ISO 12100, ISO 10218-2). Say this whenever you report a result that someone might read as "safe to run".
 - A passing check means the cell matches what was declared and signed. Whether the declared limits are adequate is the integrator's decision.
+- Change records list changes outside the safety-related control system (AI models, prompts, task programs, software limits, tools) to support the integrator's own Art. 3(16) decision. They are not the Annex III 1.2.1(f) tracing log, which belongs to the safety-related control system, and they never decide whether a change is a substantial modification.
 - A `--sim-only` check validates the baseline and simulation; it says nothing about the live arm.
 
 ## Installing

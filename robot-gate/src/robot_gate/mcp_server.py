@@ -1159,9 +1159,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "compliance_pack",
         "description": (
-            "Generate and offline-verify a tamper-evident ISO 10218:2025 & EU (2023/1230) compliance "
-            "dossier ZIP (graft-compliance-pack.zip) for this workspace. Fail-closed; strictly excludes "
-            "all private keys and .pem files."
+            "Generate and offline-verify a tamper-evident evidence dossier ZIP (graft-compliance-pack.zip) "
+            "for an ISO 10218:2025 & EU (2023/1230) review of this workspace. It is evidence for the "
+            "integrator, not a conformity assessment. Fail-closed; strictly excludes all private keys and .pem files."
         ),
         "inputSchema": {
             "type": "object",

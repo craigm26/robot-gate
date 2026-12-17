@@ -1,6 +1,6 @@
 ---
 name: operate-robot
-description: Execute plain-English robot goals (look, nudge, pick, place, Watch Space standing orders, or MuJoCo sim rehearsal) safely from beginner through multi-robot workflows by composing Graft Robotics signed gates, active iPhone Pro LiDAR and STS3215 load sensing, and opt-in Google robotics skills.
+description: Execute plain-English robot goals (look, nudge, pick, place, Watch Space standing orders, or MuJoCo sim rehearsal) inside signed software limits (0 PL/SIL) from beginner through multi-robot workflows by composing Graft Robotics signed gates, active iPhone Pro LiDAR and STS3215 load sensing, and opt-in Google robotics skills.
 ---
 
 # Operate Robot: Zero-IK, Watch Space & Real-to-Sim-to-Real Loop

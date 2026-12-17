@@ -937,13 +937,13 @@ MISSION_CONTROL_HTML = r"""<!DOCTYPE html>
       </div>
     </section>
 
-    <!-- Local Visual Policy Diff & EU 2023/1230 Art. 3(16) Substantial Modification Alert -->
-    <section class="policy-diff-card" id="policyDiffCard" role="alert" aria-label="EU 2023/1230 Art. 3(16) Policy Drift and Substantial Modification Alert">
+    <!-- Local Visual Policy Diff & EU 2023/1230 Art. 3(16) Review Alert -->
+    <section class="policy-diff-card" id="policyDiffCard" role="alert" aria-label="Policy Drift Alert (EU 2023/1230 Art. 3(16) review)">
       <div class="policy-diff-head">
         <div style="display:flex;flex-direction:column;gap:5px;min-width:0;flex:1 1 360px">
           <div class="policy-diff-title-row">
             <span class="policy-diff-tag">EU 2023/1230 Art. 3(16)</span>
-            <h2 id="policyDiffTitle">Policy Drift / Substantial Modification Detected</h2>
+            <h2 id="policyDiffTitle">Policy Drift Detected: Review Needed</h2>
             <button type="button" class="help-btn warn-help" data-help="policy_diff" aria-label="Explain EU 2023/1230 Art. 3(16) Policy Drift Alert" aria-haspopup="dialog" aria-expanded="false">?</button>
           </div>
           <div id="policyDiffReason" class="muted" style="color:var(--text);font-size:12.6px">
@@ -1845,8 +1845,8 @@ const HELP_COPY = {
   policy_diff: {
     cat: 'EU 2023/1230 ART. 3(16)',
     safety: true,
-    title: 'Visual Policy Drift & Substantial Modification Alert',
-    body: 'Under EU Machinery Regulation (EU) 2023/1230 Art. 3(16), changing ROBOT.md, envelope.json, gate.yaml, or frozen skills/*.yaml invalidates the Hard Receipt Latch until a fresh 4-stage check re-verifies bounds and signs a new gate_receipt.json.',
+    title: 'Visual Policy Drift Alert',
+    body: 'Changing ROBOT.md, envelope.json, gate.yaml, or frozen skills/*.yaml invalidates the Hard Receipt Latch until a fresh 4-stage check re-verifies bounds and signs a new gate_receipt.json. Whether a change is a substantial modification under EU Machinery Regulation (EU) 2023/1230 Art. 3(16) is decided by the manufacturer or integrator, not by this software.',
     tip: '<strong>0 PL/SIL Boundary:</strong> Re-verifying the software pre-flight latch never replaces hardwired ISO 13850 E-stops or ISO 13849-1 safety relays.'
   },
   interop_leases: {
@@ -2616,7 +2616,7 @@ function renderPolicyDiffCard(st) {
 
   if (titleEl) {
     titleEl.textContent = latchInvalid
-      ? 'Policy Drift / Substantial Modification Alert - Hard Receipt Latch Invalid'
+      ? 'Policy Drift Alert - Hard Receipt Latch Invalid'
       : 'Recent Policy Modification Logged - EU 2023/1230 Art. 3(16) Review';
   }
   if (reasonEl) {

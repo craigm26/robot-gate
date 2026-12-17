@@ -113,7 +113,7 @@ Serves 3 strict-CSP interactive HTML apps (`text/html;profile=mcp-app`, zero ext
 
 Starter prompts (zero hardware required, read-only `L0_OBSERVE`):
 1. `Open the Graft Robotics Workbench and scan for connected arms, cameras, or iPhone LiDAR.`
-2. `Preview a safe move to the Ready pose and check for obstacle collisions.`
+2. `Preview a move to the Ready pose and check for obstacle collisions.`
 3. `Run a compliance summary check on my robot cell.`
 
 ## 5. Bridging to Live Hardware & Sensors
