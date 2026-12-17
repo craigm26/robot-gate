@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`hold_motion_on_open_changes` in gate.yaml (default off).** With `true`, `robot-gate serve`
+  refuses every request that would move the hardware while `robot-gate change status` is not
+  OK (an unrecorded change, a record waiting for a person, a blocked or rejected record, or no
+  records). New deny code `CELL_CHANGE_HOLD`, with the reason from `change status`. It is
+  checked when an approval is verified (moves, gripper, plans, sequences, arming, promotion,
+  full auto), before an approval card is drawn, in the arming preconditions, before a MicroDuck
+  command that is not a stop, and again in every dispatch right before the servo bus is written
+  (approved moves, sequence steps and full-auto lease moves). A running sequence stops at its
+  next step. HOLD, E-stop, `software_hold`, disarm, simulation moves, dry runs and status reads
+  are never held.
+- `GET /v1/status` and `GET /v1/ready` add a `change_hold` object (`enabled`, `held`, `ok`,
+  `code`, `reason`, `next_step`, ...). `/v1/ready` sets `blocked_by: change_hold` when nothing
+  else blocks; `next` keeps its meaning. No existing field changed.
+- `robot-gate go-live --check` shows a change-records line when the setting is on, and does not
+  say the robot is ready while the hold is on.
+
 ## [0.10.0] - 2026-12-12
 
 ### Changed

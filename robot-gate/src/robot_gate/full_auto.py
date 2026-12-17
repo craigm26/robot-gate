@@ -396,6 +396,10 @@ class FullAutoController:
             out.append("a Watch Space watchdog is active")
         if self.session is not None:
             out.append("full auto is already on")
+        change_problem = getattr(rt, "change_hold_problem", None)
+        problem = change_problem(max_age_s=2.0) if change_problem is not None else None
+        if isinstance(problem, str):
+            out.append(f"the cell changed and the change is not cleared ({problem})")
         return out
 
     # --- request -----------------------------------------------------------
@@ -521,6 +525,8 @@ class FullAutoController:
         rt = self.runtime
         with self._lock:
             try:
+                # A cell whose change is not recorded (or waits for a person) is never promoted.
+                hitl.refuse_if_cell_changed("full_auto_activate")
                 hitl._precheck(authorization)
                 item = hitl.current_pending()
                 if item is None:

@@ -424,6 +424,26 @@ def serial_fix_lines(sc: SerialCheck, cell: Path, gate_unit: str | None) -> list
     return lines
 
 
+def change_hold_row(ready: dict[str, Any]) -> Row | None:
+    """The change-records row, only when gate.yaml has ``hold_motion_on_open_changes: true``:
+    done when `robot-gate change status` is OK, else a step for a person at the robot."""
+    ch = ready.get("change_hold") if isinstance(ready.get("change_hold"), dict) else {}
+    if ch.get("enabled") is not True:
+        return None
+    if ch.get("held") is not True:
+        return Row("change_hold", OK, "Every change to the cell is recorded and cleared (robot-gate change status)")
+    reason = safe_text(ch.get("reason"), 200)
+    return Row("change_hold", TODO,
+               "The cell changed and the change is not recorded or is waiting for a person, so nothing "
+               "moves: run robot-gate change, and robot-gate change confirm N --by NAME if it asks for a "
+               "person" + (f" (now: {reason})" if reason else ""), "robot")
+
+
+def change_hold_blocks(ready: dict[str, Any]) -> bool:
+    ch = ready.get("change_hold") if isinstance(ready.get("change_hold"), dict) else {}
+    return ch.get("enabled") is True and ch.get("held") is True
+
+
 def checklist(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list[Any],
               serial: SerialCheck, link_problem: str | None = None, cell: Path | None = None,
               link_no_gate: str | None = None) -> list[Row]:
@@ -546,12 +566,15 @@ def checklist(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
         else:
             rows.append(Row(sid, OK if done else TODO, sid,
                             None if done else ("robot" if where == "robot" else where)))
+    ch_row = change_hold_row(ready)
+    if ch_row is not None:
+        rows.append(ch_row)
     card = ready.get("card") if isinstance(ready.get("card"), dict) else {}
     if card.get("waiting") is True:
         kind = safe_text(card.get("kind"), 40) or "a card"
         who = safe_text(card.get("proposer_id"), 64)
         rows.append(Row("card", NOTE, f"A card is waiting on the phone: {kind}" + (f" from {who}" if who else "")))
-    if ready.get("next") == "ready":
+    if ready.get("next") == "ready" and not change_hold_blocks(ready):
         rows.append(Row("ready", OK, ALL_DONE.rstrip(".")))
     return rows
 
@@ -577,6 +600,9 @@ def next_line(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
         return pc.MANIFEST_INVALID_SENTENCE.format(dir=shlex.quote(str(cell)) if cell is not None else "<cell folder>")
     if nxt == "watchdog":
         return "start the watchdog the gate is set to use, then robot-gate go-live"
+    if change_hold_blocks(ready):
+        return ("robot-gate change status, then robot-gate change (and robot-gate change confirm N --by NAME "
+                "if a person must review it), then robot-gate go-live")
     if l3_not_offered(ready) and nxt in L3_FIRST:
         return L3_NEXT
     if nxt in ("pair", "enroll"):
@@ -1324,7 +1350,7 @@ class _GoLive:
 
     def read_only(self, ready: dict[str, Any], *, as_json: bool, why: str | None) -> int:
         serial = self.serial(ready)
-        is_ready = ready.get("next") == "ready" and not self.loose
+        is_ready = ready.get("next") == "ready" and not self.loose and not change_hold_blocks(ready)
         nxt = next_line(ready, link=self.link, loose=self.loose, serial=serial, link_problem=self.link_problem,
                         cell=self.cell, link_no_gate=self.link_no_gate)
         if as_json:
