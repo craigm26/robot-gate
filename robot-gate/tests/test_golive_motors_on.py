@@ -22,6 +22,7 @@ pytest.importorskip("rcan.hitl")
 from hitl_support import gate_clean_dry_run  # noqa: E402
 from test_golive import (  # noqa: E402,F401 - the fixtures are used by name
     _md,
+    own,
     _safe_process,
     baseline_recorded,
     go,
@@ -94,9 +95,9 @@ def test_armed_with_a_live_check_that_ran_out(rig, sent, disarm_after) -> None:
     out = term.text()
     assert rc == 1, out
     assert f"[!!] {row}." in out.splitlines()
-    assert out.rstrip().splitlines()[-1] == f"Next: {golive.MOTORS_ON_NEXT}"
+    assert own(out).rstrip().splitlines()[-1] == f"Next: {golive.MOTORS_ON_NEXT}"
     assert not any(w in out for w in HANDS_ON), out
-    assert out.count("while the motors are on") == 1
+    assert own(out).count("while the motors are on") == 1
     assert rig.requests and _gate_methods(rig) == {"GET"}, rig.requests
 
     rig.requests.clear()
@@ -142,8 +143,8 @@ def test_armed_with_a_rest_pose_that_no_longer_counts(rig, sent, disarm_after) -
 
     rc, term = go(rig, check=True)
     out = term.text()
-    assert rc == 1 and out.rstrip().splitlines()[-1] == f"Next: {golive.MOTORS_ON_NEXT}"
-    assert out.count("while the motors are on") == 1 and not any(w in out for w in HANDS_ON), out
+    assert rc == 1 and own(out).rstrip().splitlines()[-1] == f"Next: {golive.MOTORS_ON_NEXT}"
+    assert own(out).count("while the motors are on") == 1 and not any(w in out for w in HANDS_ON), out
 
 
 def _ready_doc(**kw: Any) -> dict[str, Any]:
@@ -178,7 +179,7 @@ def test_every_status_with_the_motors_on(status: str, words: str, motion: str) -
     assert golive.next_line(doc, link=None, loose=[], serial=serial) == golive.MOTORS_ON_NEXT
     # A latched HOLD is still said first.
     held = dict(doc, hold_latched=True, next="hold_latched")
-    assert golive.next_line(held, link=None, loose=[], serial=serial).startswith("clear the HOLD")
+    assert golive.next_line(held, link=None, loose=[], serial=serial).startswith("robot-gate hold release")
     # With the motors off the rest-pose row is the step, as before.
     off = dict(doc, mode="sim", full_auto=False)
     assert not [r for r in golive.checklist(off, link=None, loose=[], serial=serial) if r.id == "motors_on"]
@@ -238,7 +239,7 @@ def test_the_link_stopping_during_a_prompt_is_said_at_the_end(rig, sent, monkeyp
     rc, term = go(rig, ["", "", ""], on_prompt=on_prompt)
     out = term.text()
     assert rc == 1, out
-    lines = out.rstrip().splitlines()
+    lines = own(out).rstrip().splitlines()
     assert lines[-1] == "Next: robot-gate phone on"
     assert f"[!!] {golive.LINK_GONE_SENTENCE}" in lines
     assert "Next: on the phone (HearAura: Robot, Go live)" not in out

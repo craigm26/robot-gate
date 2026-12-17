@@ -1,4 +1,4 @@
-"""`robot-gate go-live` and `robot-gate estop add` (SPEC-PAIRING v2 section 4.1).
+"""`robot-gate go-live`, `robot-gate estop add` and `robot-gate hold release` (SPEC-PAIRING v2 section 4.1).
 
 go-live prints the checklist the gate reports at ``GET /v1/ready`` and, for a person at a
 terminal, does what a command can do, in order, stopping at the first thing only a person can
@@ -14,15 +14,23 @@ do somewhere else:
    card), then checks that no card waits;
 8. ends with what is left on the phone and the HOLD sentence.
 
+Every run (acting, ``--check``, and a run that stops) then prints the one bring-up list
+(``robot_gate.bringup``, the same list ``GET /v1/ready`` serves as ``checklist`` and the Cell
+Console shows), with the step to do now marked "→ NOW" and its place first, and ends with one
+line saying what to do next and where ("Now pick up the phone: ...").
+
 Without a terminal, inside an AI agent session, or with ``--check`` or ``--json`` it only reads
 (GET requests, no file written), so an agent may run it to tell a person the next step.
 
 Every request goes to the gate on ``127.0.0.1`` only, and a POST is sent only after this user is
-seen holding that port. The gate's clear token is never read or sent by these commands.
+seen holding that port. go-live and estop add never read or send the gate's clear token. The
+third command here, ``robot-gate hold release``, reads it the way ``robot-gate phone pair`` does
+(for a person at a terminal only) and never shows it.
 ``GRAFT_API_TOKEN`` from the environment is sent on the POSTs when it is set.
 
 go-live never arms, never promotes, never records the E-stop statement and never clears a
-HOLD: those stay signed acts of a person on the phone, or at the robot's own console.
+HOLD: those stay signed acts of a person on the phone, or at the robot (``robot-gate hold
+release``, or the gate's console page).
 
 Software only (0 PL/SIL). A software HOLD is not an emergency stop: the hardwired ISO 13850
 E-stop stays within reach.
@@ -45,6 +53,7 @@ from pathlib import Path
 from typing import Any, Callable, TextIO
 
 from . import __version__
+from . import bringup
 from . import phone_cli as pc
 from . import phone_link as pl
 
@@ -67,7 +76,8 @@ CHECK_PASSED = "Live check passed. Good until {until}."
 DRIFT_NEXT = "The arm is not in its rest pose."
 POWER_NEXT = "Check that the arm's power is on (the servo supply, not only USB)."
 CHECK_RUN_DONE = "Recorded a check run at the gate. Nothing moved."
-HOLD_LATCHED = "HOLD is latched. Clear it at the robot: on the gate's console page, with the clear token."
+HOLD_LATCHED = ("HOLD is latched. Release it at the robot, with the red E-stop within reach: run robot-gate hold "
+                "release (or use the gate's console page).")
 ALL_DONE = "Ready for a real move."
 #: GET /v1/ready's ``blocked_by: "l3_not_offered"``: the cell is at L3 with the motors off. The
 #: gate draws no card to arm at L3 and offers full auto only from L2 with the motors on, so
@@ -593,7 +603,7 @@ def next_line(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
     if approvals_problem(ready) is not None:
         return APPROVALS_NEXT[approvals_problem(ready) or "not_installed"]
     if nxt == "hold_latched":
-        return "clear the HOLD at the robot: on the gate's console page, with the clear token"
+        return "robot-gate hold release (a person at the robot, with the red E-stop within reach)"
     if motors_on_problem(ready):
         return MOTORS_ON_NEXT
     if pc.manifest_invalid(ready):
@@ -1264,6 +1274,7 @@ class _GoLive:
         self.link_no_gate: str | None = None
         self.loose: list[Any] = []
         self.json_out: Any = term
+        self.last_ready: dict[str, Any] | None = None
 
     def mark(self, sign: str, text: str) -> None:
         self.term.line(f"{sign} {text}")
@@ -1282,6 +1293,7 @@ class _GoLive:
             raise self.fail(f"{exc}. Nothing more was done.", 1) from None
         if doc is None:
             raise self.fail("The gate did not answer GET /v1/ready with its checklist. Nothing more was done.", 1)
+        self.last_ready = doc
         return doc
 
     def serial(self, ready: dict[str, Any]) -> SerialCheck:
@@ -1331,7 +1343,52 @@ class _GoLive:
         self.link = chk.link
         self.link_problem = chk.problem if chk.state == "not_itself" else None
         self.link_no_gate = chk.problem if chk.state == "no_gate" else None
+        self.last_ready = r.doc
         return r.doc
+
+    # -- the one bring-up list --
+
+    def local_blockers(self, ready: dict[str, Any]) -> list[dict[str, Any]]:
+        """Steps only go-live can see (the gate does not know them): the cell's secret folders,
+        the phone link and the serial port. They come before the gate's regular steps."""
+        out: list[dict[str, Any]] = []
+        if self.loose:
+            line = self.loose[0].chmod_line()
+            out.append(bringup._step("folders", "terminal", f"close the cell's secret folders. Run: {line}", line))
+        if self.link_problem or self.link_no_gate:
+            out.append(bringup._step("phone_link", "terminal", "the phone link is not answering as itself. Check "
+                                     "it: robot-gate phone status", "robot-gate phone status"))
+        elif self.link is None:
+            out.append(bringup._step("phone_link", "terminal", "turn the phone link on, so the phone can reach "
+                                     f"this robot. Run: {GO_LIVE}", GO_LIVE))
+        serial = self.serial(ready)
+        if serial.problem and (step_done(ready, "baseline") is False or step_done(ready, "live_check") is False):
+            out.append(bringup._step("serial_port", "terminal", "set serial_port in gate.yaml and restart the gate "
+                                     f"(robot-gate go-live shows the line). Then run {GO_LIVE}"))
+        return out
+
+    def steps(self, ready: dict[str, Any]) -> list[dict[str, Any]]:
+        return bringup.checklist(ready, cell=self.cell, extra_blockers=self.local_blockers(ready))
+
+    def print_bringup(self) -> None:
+        """The one list and the closing line. Reads nothing new: the last /v1/ready go-live read."""
+        if self.last_ready is None:
+            self.term.line("Now, on the Pi: fix the problem above, then run robot-gate go-live.")
+            return
+        try:
+            steps = self.steps(self.last_ready)
+        except Exception:  # noqa: BLE001 - the list is a summary; it never hides the lines above
+            self.term.line("Now, on the Pi: run robot-gate go-live --check to see the list.")
+            return
+        self.term.line("")
+        for ln in bringup.terminal_lines(steps):
+            self.term.line(ln)
+        st = bringup.now_step(steps)
+        if st is not None and st["id"] == "estop_wire":
+            # The wiring is at the arm, and the statement after it is on the phone: say both.
+            self.term.line(bringup.handover_line(st) + " Then pick up the phone: " + bringup.ESTOP_STATEMENT_ACTION)
+            return
+        self.term.line(bringup.handover_line(st))
 
     def header(self) -> list[str]:
         assert self.gate is not None
@@ -1361,6 +1418,8 @@ class _GoLive:
                 "gate": self.gate.url if self.gate else None, "cell": str(self.cell),
                 "next": safe_text(ready.get("next"), 40), "next_step": nxt,
                 "rows": [r.as_json() for r in rows],
+                "checklist": self.steps(ready),
+                "now": (bringup.now_step(self.steps(ready)) or {}).get("id"),
                 "phone_link": ({"on": True, "address": self.link.get("address"), "port": self.link.get("port")}
                                if self.link else {"on": False, "problem": self.link_problem or (
                                    f"{pc.NO_GATE_SENTENCE}: {self.link_no_gate}" if self.link_no_gate else None)}),
@@ -1376,6 +1435,7 @@ class _GoLive:
             self.mark(NOTE, why)
         if nxt:
             self.term.line(f"Next: {nxt}")
+        self.print_bringup()
         return 0 if is_ready else 1
 
     # -- acting --
@@ -1393,7 +1453,8 @@ class _GoLive:
         if no_approvals is not None:
             raise self.fail(no_approvals, 2)
         if ready.get("hold_latched") is True:
-            raise self.fail(HOLD_LATCHED, 1, ["Next: robot-gate go-live, after the HOLD is cleared"])
+            raise self.fail(HOLD_LATCHED, 1, [f"Next: robot-gate hold release --dir {shlex.quote(str(self.cell))}, "
+                                              "then robot-gate go-live"])
         if pc.manifest_invalid(ready):
             raise self.fail(pc.MANIFEST_INVALID_SENTENCE.format(dir=shlex.quote(str(self.cell))), 1,
                             ["   Nothing was done."])
@@ -1480,6 +1541,8 @@ class _GoLive:
         nxt = ready.get("next")
         if nxt not in ("ready", None) and nxt in ("estop_statement", "arm"):
             t.line("Next: on the phone (HearAura: Robot, Go live)")
+        self.last_ready = ready
+        self.print_bringup()
         return 0
 
     def stop_if_motors_on(self, ready: dict[str, Any]) -> None:
@@ -1494,6 +1557,9 @@ class _GoLive:
         chk = pc.check_link(self.pdir, gate_port=self.gate.port if self.gate is not None else None)
         if chk.on:
             return
+        self.link = None
+        self.link_problem = chk.problem if chk.state == "not_itself" else None
+        self.link_no_gate = chk.problem if chk.state == "no_gate" else None
         if chk.state == "off":
             raise self.fail(LINK_GONE_SENTENCE, 1, ["Next: robot-gate phone on"])
         if chk.state == "no_gate":
@@ -1749,8 +1815,149 @@ def cmd_go_live(args: Any, out: TextIO | None = None, *, stdin: Any = None, stdo
             term.write(json.dumps({"ok": False, "ready": False, "read_only": True,
                                    "error": said[-1] if said else "go-live stopped", "lines": said},
                                   indent=2, sort_keys=True) + "\n")
+        else:
+            run.print_bringup()
         return exc.code
     except KeyboardInterrupt:
         term.line("")
         term.line(f"{NOTE} Stopped. Nothing more was changed. Run robot-gate go-live again when ready.")
+        run.print_bringup()
         return 1
+
+
+# --- robot-gate hold release ------------------------------------------------------------------
+
+HOLD_RELEASE = "robot-gate hold release"
+REACH_QUESTION = ("Is the red E-stop within your reach, and is the arm clear of people and things? "
+                  "Type yes to release the HOLD: ")
+OPERATOR_QUESTION = "Your name, for the audit log [{default}]: "
+RELEASED_LINE = ("The HOLD is released. The motors stay off: nothing moves until someone turns them on from the "
+                 "phone.")
+
+
+def _operator_default(env: dict[str, str]) -> str:
+    for key in ("LOGNAME", "USER"):
+        v = safe_text(env.get(key), 64)
+        if v:
+            return v
+    return "operator"
+
+
+def cmd_hold_release(args: Any, out: TextIO | None = None, *, stdin: Any = None, stdout: Any = None,
+                     env: dict[str, str] | None = None, term: Any = None) -> int:
+    """`robot-gate hold release`: release a latched software HOLD, for a person at the robot.
+
+    It refuses without a terminal and inside an AI agent session (the check of go-live and
+    ``phone pair``). It reads ``GET /v1/ready`` first and does nothing when no HOLD is on. It
+    asks the person to confirm that the red E-stop is within reach, finds the gate's clear
+    token the way ``phone pair`` does (every file the gate may have written, newest first,
+    proved with ``GET /v1/console/tls``), and sends the existing ``POST /v1/release`` with
+    ``tier: commission``, the person's name and ``physical_estop_verified: true``: the same
+    request the console page's release button sends, checked by the gate the same way. The
+    token is never printed, logged, saved, put in argv or in the environment."""
+    env = dict(os.environ) if env is None else env
+    if term is None:
+        term = pc.PairTerminal(stdin if stdin is not None else sys.stdin,
+                               stdout if stdout is not None else (out if out is not None else sys.stdout), env)
+    refusal = pc.person_only(HOLD_RELEASE, stdin=term.inp, stdout=term.out, env=env)
+    if refusal:
+        term.line(refusal)
+        return 2
+    globals()["_limit_core_dumps"]()
+    token = pc.ClearToken("", "none")
+    run = _GoLive(args, term, acting=False, env=env)
+    try:
+        port = getattr(args, "gate_port", None)
+        try:
+            gate = Gate(pc.DEFAULT_GATE_PORT if port is None else port, env)
+            probe = pc.probe_gate(gate.port)
+        except pl.LinkSetupError as exc:
+            term.line(f"{BAD} {exc}")
+            return 2
+        run.gate = gate
+        if probe.listener == "other":
+            term.line(f"{BAD} 127.0.0.1:{gate.port} is held by another user, not this one. Nothing was done.")
+            return 2
+        if probe.health is None:
+            term.line(f"{BAD} The gate is not running, so there is no HOLD to release. Nothing was done.")
+            return 2
+        arg_dir = getattr(args, "dir", None)
+        cell = pc.resolve_cell_dir(arg_dir, probe.trusted_health)
+        run.cell = cell
+        ws = (probe.trusted_health or {}).get("workspace")
+        if isinstance(ws, str) and ws and not pc._same_dir(ws, cell):
+            term.line(f"{BAD} The gate on {gate.url} serves {safe_text(ws, 200)}, not {cell}. Run this again with "
+                      f"--dir {shlex.quote(ws)}.")
+            return 2
+        run.link = {}  # the phone link is not this command's business: no phone link row
+        try:
+            ready = gate.ready()
+        except GateUnreachable as exc:
+            term.line(f"{BAD} {exc}. Nothing was done.")
+            return 1
+        if ready is None:
+            term.line(f"{BAD} The gate did not answer GET /v1/ready. Nothing was done.")
+            return 1
+        run.last_ready = ready
+        if ready.get("hold_latched") is not True:
+            term.line(f"{OK} No HOLD is on. Nothing was changed.")
+            run.print_bringup()
+            return 0
+        plain = ready.get("plain") if isinstance(ready.get("plain"), dict) else {}
+        said = safe_text(plain.get("hold"), 400).split(" To release it", 1)[0]
+        term.line(f"{NOTE} {said or 'HOLD is on.'}")
+        term.line(f"{NOTE} Releasing the HOLD does not turn the motors on. Software HOLD is not an emergency stop "
+                  "(0 PL/SIL): the red E-stop is.")
+        operator = safe_text(getattr(args, "by", None), 64)
+        if not operator:
+            default = _operator_default(env)
+            operator = safe_text(term.ask(OPERATOR_QUESTION.format(default=default)), 64) or default
+        answer = term.ask(REACH_QUESTION).strip().lower()
+        if answer not in ("y", "yes"):
+            term.line(f"{NOTE} The HOLD stays on. Nothing was changed.")
+            run.print_bringup()
+            return 1
+        value, status, why = pc.find_clear_token(lambda tok: pc.prove_clear_token(gate.port, tok))
+        if not value:
+            if status is not None:
+                term.line(f"{BAD} The gate did not answer the token check (HTTP {status}). The HOLD stays on.")
+                return 1
+            term.line(f"{BAD} Could not use the gate's clear token file: {safe_text(why, 400)}. The HOLD stays on.")
+            for ln in pc.TOKEN_RESTART_LINES[:2]:
+                term.line(ln)
+            term.line("   Or release it on the gate's console page, with the clear token.")
+            return 2
+        token.replace(value, "file")
+        value = ""
+        body = json.dumps({"tier": "commission", "operator": operator, "physical_estop_verified": True},
+                          separators=(",", ":")).encode("utf-8")
+        try:
+            pl.check_gate_listener(gate.port, None)
+            code, doc = pl.post_with_clear_token("/v1/release", body, token.get(), gate.port, timeout=10.0)
+        except (pl.ConsoleRequestFailed, pl.LinkSetupError) as exc:
+            term.line(f"{BAD} {safe_text(exc, 240)}. The HOLD may still be on: run robot-gate go-live --check.")
+            return 1
+        finally:
+            token.clear()
+        if code != 200 or (isinstance(doc, dict) and doc.get("hold_latched") is True):
+            detail = safe_text((doc or {}).get("detail") or (doc or {}).get("message"), 240) if isinstance(doc, dict) else ""
+            term.line(f"{BAD} The gate did not release the HOLD (HTTP {code}){': ' + detail if detail else ''}.")
+            return 1
+        term.line(f"{OK} {RELEASED_LINE}")
+        try:
+            again = gate.ready()
+        except GateUnreachable:
+            again = None
+        if again is not None:
+            run.last_ready = again
+        run.print_bringup()
+        return 0
+    except KeyboardInterrupt:
+        term.line("")
+        term.line(f"{NOTE} Stopped. The HOLD stays on. Nothing was changed.")
+        return 1
+    except (pl.ConsoleRequestFailed, pl.LinkSetupError) as exc:
+        term.line(f"{BAD} {safe_text(exc, 240)}. The HOLD stays on.")
+        return 1
+    finally:
+        token.clear()

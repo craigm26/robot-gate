@@ -1,5 +1,38 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **One bring-up checklist.** `GET /v1/ready` adds `checklist` (the ordered steps, each with a
+  stable `id`, a `status` of `done`, `now`, `later` or `blocked`, a `place` of `robot`,
+  `terminal`, `phone` or `console`, a plain `instruction` that starts with the place, the same
+  words without the place in `action`, and the exact `command` where a command does it), `now`
+  (the id of the one step to do now) and `plain` (plain sentences for the HOLD, the live check
+  and the step to do now). A new step says to wire the red E-stop so it cuts servo power and
+  test it, before the E-stop statement; the gate cannot see wiring, so it counts as done once
+  the statement is signed. A latched HOLD makes releasing it the step to do now. No existing
+  field changed; the provisional phone view is unchanged.
+- `GET /v1/status` adds `plain`: one sentence each for the live check (`latch_status`),
+  Stage 2 (`stage2_status`), the watchdog, the HOLD and who caused the last one ("A phone that
+  is not paired (192.168.68.60) pressed HOLD on Dec 13 at 7:01 pm.").
+- `robot-gate go-live` (also `--check` and a run that stops early) prints the same list, the
+  step to do now marked "→ NOW", and always ends with one line saying what to do next and
+  where ("Now pick up the phone: ..."). `--json` adds `checklist` and `now`.
+- `robot-gate hold release`: release a latched HOLD from the Pi, for a person at the robot. It
+  refuses without a terminal and in an AI agent session, asks to confirm the red E-stop is
+  within reach, finds the clear token the way `phone pair` does, never shows it, and sends the
+  same `POST /v1/release` the console page sends.
+- The Cell Console shows a "Next step" card at the top (the step to do now, large, its place,
+  and the full list folded below) and, while a HOLD is on, the `robot-gate hold release`
+  command.
+
+### Changed
+
+- go-live's HOLD sentence and next step name `robot-gate hold release`.
+
+What the gate allows or refuses did not change.
+
 ## [0.11.0] - 2026-12-17
 
 ### Added

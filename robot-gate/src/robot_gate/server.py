@@ -113,6 +113,7 @@ from .bounded_bridge import (
 )
 from .fingerprint import compute_fingerprint
 from . import sequence as bob_sequence
+from . import bringup as _bringup
 from .cameras import camera_on_in_gate_yaml
 from .gate_decisions import ALLOW as _GD_ALLOW
 from .hitl import (
@@ -5523,9 +5524,24 @@ class RobotGateRuntime:
                 "frame_sizes": self.cameras.frame_sizes(),
             },
         }
+        # Added (one checklist): the ordered bring-up steps with a status, a place, a plain
+        # instruction and a command each, the one step to do now, and plain sentences. New
+        # fields only: every field above keeps its meaning (robot_gate.bringup).
+        doc["checklist"] = _bringup.checklist(doc)
+        now_st = _bringup.now_step(doc["checklist"])
+        doc["now"] = now_st["id"] if now_st else None
+        doc["plain"] = _bringup.ready_plain(doc, last_hold=self.last_hold, labels=self._device_labels())
         if device is not None:
             doc = self._ready_for_device(doc)
         return doc
+
+    def _device_labels(self) -> dict[str, str]:
+        """device id -> its name, for the plain HOLD sentence. Never fails a read."""
+        try:
+            return {str(d.get("device_id")): str(d.get("label"))
+                    for d in self.device_bearers.devices() if d.get("device_id") and d.get("label")}
+        except Exception:  # noqa: BLE001 - a missing name only makes the sentence shorter
+            return {}
 
     @staticmethod
     def _ready_for_device(doc: dict[str, Any]) -> dict[str, Any]:
@@ -6229,7 +6245,7 @@ class RobotGateRuntime:
         with self._lock:
             latch_ok, latch_msg, receipt = self.validate_latch()
             sim_latch_ok, _, _ = self.validate_latch(allow_sim_only=True)
-            return {
+            doc = {
                 "version": __version__,
                 "mode": self.mode,
                 "estop_latched": self.estop_latched,
@@ -6252,6 +6268,9 @@ class RobotGateRuntime:
                 "change_hold": change_hold,
                 "safety_boundary": SAFETY_BOUNDARY_STATEMENT,
             }
+        # Added: one plain sentence for each jargon field above (the fields stay as they are).
+        doc["plain"] = _bringup.status_plain(doc, labels=self._device_labels())
+        return doc
 
     def _audit_note(self, audit_res: Any) -> str | None:
         """Plain words for a person when the audit log has a damaged line (None when it has not)."""
