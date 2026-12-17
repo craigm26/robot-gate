@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+### Security
+
+- **Agents engage a HOLD; people release it.** The Workbench MCP server could release a HOLD:
+  `app_clear_software_hold` took `humanConfirmed`/`estopVerified` booleans the caller set and
+  the live bridge then read the gate's clear token by itself (`graft-clear.token`,
+  `GRAFT_CLEAR_TOKEN`, `GRAFT_API_TOKEN`) and sent `POST /v1/release`. Any agent driving the
+  Workbench could clear a HOLD. Now:
+  - The live bridge has no release call and never reads the clear token (file or environment).
+    It only reads, with no token, whether the gate holds (`GET /v1/ready`) and its newest
+    release receipt (`GET /v1/audit/receipts`, `harness.estop_clear` ALLOW).
+  - `app_clear_software_hold` never releases a HOLD. It refuses and says what the person does:
+    at the robot run `robot-gate hold release --dir <cell>`, or use Release in the Cell
+    Console with the clear token. The Workbench's own latch clears only when the gate serving
+    the cell says no HOLD is on and has recorded a release newer than that latch. When the
+    gate has no HOLD and no such release (it was down when the Workbench latched), the HOLD is
+    put on the gate as well, so the person's release at the robot is what ends it.
+  - A move, a pose move or arming no longer writes `softwareHold: false` to the Workbench
+    state; only the follow step above clears it. Each Workbench latch records `heldAt`.
+  - Engaging a HOLD (`software_hold`, `app_software_hold`, `robot_estop`,
+    `swarm_segment_hold`) is unchanged: always allowed and immediate.
+  - The person paths are unchanged: `robot-gate hold release` (terminal, refuses in an AI
+    agent session, never prints the token) and the Cell Console (clear token typed).
+
 ## [0.13.0] - 2026-12-17
 
 ### Added

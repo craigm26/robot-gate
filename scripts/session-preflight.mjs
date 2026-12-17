@@ -156,7 +156,7 @@ function inspectWorkspace(wsDir) {
     wsDir,
     summary: `${path.basename(wsDir)} [${wsDir}]: ${parts.join(", ")}`,
     faultAlert: fault.present
-      ? `ALERT: Active fault at ${faultPath} (${fault.summary}). Stay in L0_OBSERVE, call software_hold, and verify physical ISO 13850 E-stop before clearing.`
+      ? `ALERT: Active fault at ${faultPath} (${fault.summary}). Stay in L0_OBSERVE, call software_hold. A person at the robot releases the HOLD (robot-gate hold release); agents never do.`
       : null,
   };
 }

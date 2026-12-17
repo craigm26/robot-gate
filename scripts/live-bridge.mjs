@@ -3,17 +3,13 @@
  *
  * Connects the Workbench MCP server to:
  * - `robot-gate serve` (:8785) for live Bob / SO-ARM101 health, STS3215 servo telemetry,
- *   V4L2 camera JPEG frames, named poses, gripper control, arm/disarm, hold/release, trust ladder, and plans.
+ *   V4L2 camera JPEG frames, named poses, gripper control, arm/disarm, HOLD (engage only: a person releases it at the robot), trust ladder, and plans.
  * - Optional opt-in `robot-md-gateway` (:8080) via passive read-only probes (never blocks when offline).
  * - OAK-D Lite depth sidecar (:8787) and iPhone Pro LiDAR side sensor (:8788/:8789).
  *
  * Hardware Safety Boundary: 0 PL/SIL software pre-flight bridge only.
  * Never replaces hardwired ISO 13850 emergency stops or ISO 13849-1 safety relays.
  */
-
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 
 export const DEFAULT_CELL_URL = "http://127.0.0.1:8785";
 export const DEFAULT_GATEWAY_URL = "http://127.0.0.1:8080";
@@ -113,29 +109,6 @@ function isLoopbackUrl(rawUrl) {
   } catch {
     return false;
   }
-}
-
-function readLocalClearToken(cellUrl) {
-  const envTok = (process.env.GRAFT_CLEAR_TOKEN || process.env.GRAFT_API_TOKEN || "").trim();
-  if (envTok) return envTok;
-  if (!isLoopbackUrl(cellUrl)) return null;
-
-  const candidates = [];
-  const xdg = (process.env.XDG_RUNTIME_DIR || "").trim();
-  if (xdg) candidates.push(path.join(xdg, "graft-clear.token"));
-  const uid = typeof process.getuid === "function" ? String(process.getuid()) : String(process.pid);
-  candidates.push(path.join(os.tmpdir(), `graft-clear-${uid}.token`));
-  if (uid && !xdg) candidates.push(`/run/user/${uid}/graft-clear.token`);
-
-  for (const tokenPath of candidates) {
-    try {
-      const val = fs.readFileSync(tokenPath, "utf8").trim();
-      if (val) return val;
-    } catch {
-      // try next candidate
-    }
-  }
-  return null;
 }
 
 async function fetchJsonResilient(
@@ -815,22 +788,34 @@ export function createLiveBridge({
       }),
     );
 
-  // The person confirms the cell's declared stop means. A hardwired E-stop sends
-  // physical_estop_verified as before; any other kind (power_switch, battery_or_unplug, none)
-  // sends stop_means_confirmed instead, because the gate refuses an E-stop claim on a robot
-  // that has none.
-  const releaseHold = async ({ operator = "graft-workbench", physical_estop_verified = false, stop_means_confirmed = undefined, tier = "commission", clearToken = null } = {}) => {
-    const token = (typeof clearToken === "string" && clearToken.trim()) || readLocalClearToken(resolvedCellUrl);
-    let kind = typeof stop_means_confirmed === "string" && stop_means_confirmed ? stop_means_confirmed : null;
-    if (!kind) {
-      const ready = await requestJson(resolvedCellUrl, "/v1/ready", { method: "GET" });
-      const sm = ready?.data?.stop_means;
-      kind = (sm && typeof sm.kind === "string" && sm.kind) || "hardwired_estop";
+  // The bridge never releases a HOLD and never reads the gate's clear token (no file, no
+  // environment variable). A person releases a HOLD at the robot: `robot-gate hold release` in a
+  // terminal there, or Release in the Cell Console with the clear token they type. This only
+  // reads, without any token, whether the gate still holds and when it last recorded a release
+  // (the gate writes `harness.estop_clear` ALLOW only after a release with the clear token).
+  const readHoldStatus = async () => {
+    const ready = await requestJson(resolvedCellUrl, "/v1/ready", { method: "GET" });
+    const latched = ready?.data?.hold_latched;
+    const holdLatched = typeof latched === "boolean" ? latched : null;
+    let lastReleaseAt = null;
+    if (ready.ok && holdLatched === false) {
+      const rec = await requestJson(
+        resolvedCellUrl,
+        "/v1/audit/receipts?event_prefix=harness.estop_clear&decision=ALLOW&limit=1",
+        { method: "GET" },
+      );
+      const rows = Array.isArray(rec?.data?.receipts) ? rec.data.receipts : [];
+      const ts = rows.length > 0 ? rows[rows.length - 1]?.ts : null;
+      if (typeof ts === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(ts)) lastReleaseAt = ts;
     }
-    const body = { tier: String(tier || "commission"), operator: String(operator || "graft-workbench") };
-    if (kind === "hardwired_estop") body.physical_estop_verified = Boolean(physical_estop_verified);
-    else { body.physical_estop_verified = false; body.stop_means_confirmed = kind; }
-    return postCell("/v1/release", body, callTimeoutMs, token ? { "X-Graft-Clear-Token": token } : {});
+    return {
+      ok: Boolean(ready.ok) && holdLatched !== null,
+      reachable: Boolean(ready.reachable),
+      status: ready.status,
+      holdLatched,
+      lastReleaseAt,
+      error: ready.ok ? (holdLatched === null ? "the gate did not say whether a HOLD is on" : null) : ready.error || "the gate did not answer GET /v1/ready",
+    };
   };
 
   async function executePlan(plan) {
@@ -883,7 +868,7 @@ export function createLiveBridge({
     arm,
     disarm,
     engageHold,
-    releaseHold,
+    readHoldStatus,
     executePlan,
     dispatchGateway,
     getSwarmBoard,
