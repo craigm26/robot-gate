@@ -97,11 +97,27 @@ The checklist before a real move, the same one the phone shows (`GET /v1/ready`)
 7. It checks the phone link again. When the link is off it says that phones cannot reach the robot, including their HOLD button, ends with `Next: robot-gate phone on` and exits 1. It never turns the link on again by itself in the middle of a run.
 8. It ends with what is left on the phone (the E-stop statement, turning on the motors) and the HOLD sentence.
 
+Every run, also `--check` and a run that stops early, then prints the one bring-up list: the same steps `GET /v1/ready` serves as `checklist` and the Cell Console shows in its "Next step" card. Each step starts with where it happens (at the arm, on the Pi, on the phone, on the console page), and the step to do now is marked `→ NOW`. The last line always says what to do next and where, for example:
+
+```text
+→ NOW     5. On the Pi: run the live check with the arm at rest and servo power on. Run: robot-gate go-live --dir /home/me/bob
+  later   6. At the arm: wire the red E-stop so it cuts servo power, then test it.
+  later   7. On the phone: HearAura, Robot tab, Go live, then test the red E-stop and sign the E-stop statement. Sign it only for an E-stop that is wired and tested.
+...
+Now, on the Pi: run the live check with the arm at rest and servo power on. Run: robot-gate go-live --dir /home/me/bob
+```
+
+When a HOLD is latched, releasing it comes first: `robot-gate hold release`. The gate cannot see wiring, so the wiring step counts as done once the E-stop statement is signed.
+
 While the robot is armed or in full auto it never asks you to put the arm in its rest pose. When the live check or the rest pose no longer counts with the motors on, it says why and stops: "On the phone: Drop to L0 and disarm, or press HOLD. Then run robot-gate go-live." It never sends a demote or a HOLD itself.
 
 At L3 with the motors off the gate offers no way to turn them on, so go-live says to lower the level first: on the phone, Drop to L0 and disarm, or on the gate's console page, Demote -1 (to L2). When the gate cannot accept an approval (approvals not installed, the cell's signing key not usable, or its spent approvals not rebuilt from the audit log), go-live says which and what to do, and stops.
 
-It never arms, never promotes, never records the E-stop statement and never clears a HOLD: those are signed acts on the phone, or done at the robot on the gate's console page. When ROBOT.md does not verify, at the start or after any question, it stops with "ROBOT.md does not verify. Someone changed it after it was signed. Check it, then sign it yourself: robot-gate sign --dir <dir>". It never reads or sends the clear token. When the gate needs `GRAFT_API_TOKEN` it sends the one in its environment. Without a terminal, inside an AI agent session, or with `--check` or `--json`, it only reads (GET requests, no file written), so an agent can tell a person the next step. Exit 0 ready (or, when acting, nothing left at the robot), 1 not ready, 2 setup problem.
+It never arms, never promotes, never records the E-stop statement and never clears a HOLD: those are signed acts on the phone, or done at the robot (`robot-gate hold release`, or the gate's console page). When ROBOT.md does not verify, at the start or after any question, it stops with "ROBOT.md does not verify. Someone changed it after it was signed. Check it, then sign it yourself: robot-gate sign --dir <dir>". It never reads or sends the clear token. When the gate needs `GRAFT_API_TOKEN` it sends the one in its environment. Without a terminal, inside an AI agent session, or with `--check` or `--json`, it only reads (GET requests, no file written), so an agent can tell a person the next step. Exit 0 ready (or, when acting, nothing left at the robot), 1 not ready, 2 setup problem.
+
+### Releasing a HOLD (`robot-gate hold release`)
+
+A step for a person at the robot. It refuses without a terminal and when an AI agent session marker is set, like `go-live` and `phone pair`. It reads `GET /v1/ready` first and changes nothing when no HOLD is on. It says who caused the HOLD in plain words ("A phone that is not paired (192.168.68.60) pressed HOLD on Dec 13 at 7:01 pm."), asks your name for the audit log (or `--by NAME`) and asks you to confirm that the red E-stop is within your reach. Only after a yes it finds the gate's clear token the way `phone pair` does (every token file the gate may have written, newest first) and sends the same release the console page sends (`POST /v1/release` with `tier: commission` and `physical_estop_verified: true`). The token is never shown, saved or put in argv. Releasing the HOLD does not turn the motors on. It ends with the bring-up list and the next step.
 
 ### Declaring the red E-stop (`robot-gate estop add`)
 

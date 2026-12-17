@@ -32,7 +32,7 @@ pytest.importorskip("rcan.hitl")
 from fastapi.testclient import TestClient  # noqa: E402
 from hitl_support import Phone  # noqa: E402
 from phone_link_support import RealGateRig  # noqa: E402
-from test_golive import _md, _no_estop, _sig_ok, estop_add, go  # noqa: E402
+from test_golive import _md, _no_estop, _sig_ok, estop_add, go, own  # noqa: E402
 from test_pairing_v2 import LOOPBACK, _enroll  # noqa: E402
 from test_ready import pair_phone  # noqa: E402
 
@@ -429,7 +429,7 @@ def test_a_080_cell_works_with_every_command_and_makes_files_only_when_needed(
     rc, term = go(rig, ["", ""])
     out_text = term.text()
     assert rc != 0 and "Traceback" not in out_text, out_text
-    assert out_text.rstrip().splitlines()[-1] == "Run: robot-gate phone pair", out_text
+    assert own(out_text).rstrip().splitlines()[-1] == "Run: robot-gate phone pair", out_text
     assert _present(rig.root) == set()
 
     # phone pair with a simulated phone: enrolled, ROBOT.md re-signed under the new manifest lock.
@@ -461,7 +461,7 @@ def test_go_live_check_on_a_080_cell_before_anything_else(rig: RealGateRig, tmp_
     before = _tree(rig.root)
     rc, term = go(rig, check=True)
     out = term.text()
-    assert out.rstrip().splitlines()[-1].startswith("Next: ")
+    assert own(out).rstrip().splitlines()[-1].startswith("Next: ")
     assert golive.L3_NEXT not in out and "manifest" not in out.lower().split("next:")[-1]
     changed = [k for k, v in _tree(rig.root).items() if before.get(k) != v and not k.endswith(".jsonl")]
     assert changed == [], changed

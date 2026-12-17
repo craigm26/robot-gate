@@ -848,6 +848,25 @@ MISSION_CONTROL_HTML = r"""<!DOCTYPE html>
     .actions { width: 100%; }
     button.hold-btn { flex: 1 1 200px; }
   }
+  /* The one bring-up list (GET /v1/ready checklist): the step to do now, large. */
+  .next-step-card { border: 2px solid var(--blue); background: var(--panel); border-radius: 14px; padding: 18px 20px; margin-bottom: 16px; }
+  .next-step-card.hold { border-color: var(--red-solid); background: var(--red-dim); }
+  .next-step-card.done { border-color: var(--green); }
+  .next-step-label { font-size: 13px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+  .next-step-place { display: inline-block; margin-top: 6px; padding: 3px 10px; border-radius: 999px; font-weight: 800; font-size: 15px; background: var(--blue-dim); color: var(--blue); }
+  .next-step-card.hold .next-step-place { background: var(--panel); color: var(--red); }
+  .next-step-text { font-size: 24px; line-height: 1.3; font-weight: 700; margin-top: 8px; color: var(--text); }
+  .next-step-cmd { display: block; margin-top: 10px; font-family: var(--mono); font-size: 17px; padding: 8px 12px; border-radius: 8px; background: var(--panel-2); color: var(--text); user-select: all; }
+  .next-step-why { margin-top: 8px; font-size: 15px; color: var(--muted); }
+  .next-step-card details { margin-top: 12px; }
+  .next-step-card summary { cursor: pointer; font-weight: 700; color: var(--muted); }
+  .next-step-card ol { margin: 8px 0 0 0; padding-left: 22px; }
+  .next-step-card li { margin: 4px 0; font-size: 15px; }
+  .next-step-card li.st-done { color: var(--muted); text-decoration: line-through; }
+  .next-step-card li.st-now { font-weight: 800; color: var(--blue); }
+  .next-step-card li.st-blocked { color: var(--muted); }
+  .hold-release-hint { display: none; margin-top: 6px; font-weight: 700; }
+  .hold-release-hint.show { display: block; }
 </style>
 </head>
 <body>
@@ -897,9 +916,22 @@ MISSION_CONTROL_HTML = r"""<!DOCTYPE html>
       <span class="pill green" id="posturePill"><span class="dot"></span>OFFLINE / ITAR-SAFE (0 PHONE-HOME)</span>
       <span class="mono-tag" id="holdKindBadge">SOFTWARE BOUNDARY LATCH · NOT HARDWARE E-STOP</span>
     </div>
+    <div class="hold-release-hint" id="holdReleaseHint">HOLD is on. To release it, stand at the robot with the red E-stop within reach and run <code>robot-gate hold release</code> on the Pi (it finds the clear token itself), or press RELEASE SOFTWARE HOLD here with the clear token.</div>
   </div>
 
   <div class="wrap">
+    <!-- Next step: the one bring-up list of GET /v1/ready (the same list go-live prints and the phone shows) -->
+    <section class="next-step-card" id="nextStepCard" aria-label="Next step" aria-live="polite">
+      <div class="next-step-label">Next step</div>
+      <div class="next-step-place" id="nextStepPlace">Reading the checklist...</div>
+      <div class="next-step-text" id="nextStepText"></div>
+      <code class="next-step-cmd" id="nextStepCmd" hidden></code>
+      <div class="next-step-why" id="nextStepWhy"></div>
+      <details id="nextStepDetails">
+        <summary>All bring-up steps</summary>
+        <ol id="nextStepList"></ol>
+      </details>
+    </section>
     <!-- 4-KPI Summary Strip (Row 0 for ALL embodiments) -->
     <section class="kpi-grid" id="kpiStrip" aria-label="Cell Key Safety Indicators">
       <div class="kpi-card">
@@ -4293,7 +4325,64 @@ async function refreshEnvelope03Panels() {
   }
 }
 
+const PLACE_WORDS = { robot: 'At the arm', terminal: 'On the Pi', phone: 'On the phone', console: 'On the console page' };
+
+function renderNextStep(ready) {
+  const card = document.getElementById('nextStepCard');
+  if (!card) return;
+  const steps = (ready && Array.isArray(ready.checklist)) ? ready.checklist : null;
+  const placeEl = document.getElementById('nextStepPlace');
+  const textEl = document.getElementById('nextStepText');
+  const cmdEl = document.getElementById('nextStepCmd');
+  const whyEl = document.getElementById('nextStepWhy');
+  const listEl = document.getElementById('nextStepList');
+  const hint = document.getElementById('holdReleaseHint');
+  if (hint) hint.classList.toggle('show', Boolean(ready && ready.hold_latched));
+  if (!steps) {
+    placeEl.textContent = 'On the Pi';
+    textEl.textContent = 'This gate does not serve the bring-up list. Run robot-gate go-live --check on the Pi.';
+    cmdEl.hidden = true;
+    whyEl.textContent = '';
+    listEl.textContent = '';
+    return;
+  }
+  const now = steps.find(s => s.status === 'now') || null;
+  card.classList.toggle('hold', Boolean(now && now.id === 'hold_release'));
+  card.classList.toggle('done', Boolean(now && now.id === 'ready'));
+  placeEl.textContent = now ? (PLACE_WORDS[now.place] || now.place) : 'On the Pi';
+  textEl.textContent = now ? String(now.action || now.instruction || '') : 'Nothing is waiting.';
+  if (now && now.command) {
+    cmdEl.textContent = now.command;
+    cmdEl.hidden = false;
+  } else {
+    cmdEl.hidden = true;
+  }
+  const plain = (ready && ready.plain) || {};
+  const why = [];
+  if (ready.hold_latched && plain.hold) why.push(String(plain.hold));
+  if (plain.live_check && !(ready.live_check && ready.live_check.valid)) why.push(String(plain.live_check));
+  whyEl.textContent = why.join(' ');
+  listEl.textContent = '';
+  const marks = { done: 'done', now: 'NOW', later: 'later', blocked: 'blocked' };
+  steps.forEach(s => {
+    const li = document.createElement('li');
+    li.className = 'st-' + String(s.status || '');
+    li.textContent = (marks[s.status] || '') + ': ' + String(s.instruction || '');
+    listEl.appendChild(li);
+  });
+}
+
+async function refreshNextStep() {
+  try {
+    const r = await api('/v1/ready');
+    renderNextStep(r.ok ? r.data : null);
+  } catch (_) {
+    renderNextStep(null);
+  }
+}
+
 async function refreshAll() {
+  refreshNextStep();
   const r = await api('/v1/console/state');
   if (r.ok) {
     STATE = r.data;

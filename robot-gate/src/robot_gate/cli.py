@@ -2892,6 +2892,12 @@ def _cmd_phone_pair(args: argparse.Namespace) -> int:
     return cmd_pair(args)
 
 
+def _cmd_hold_release(args: argparse.Namespace) -> int:
+    from .golive import cmd_hold_release
+
+    return cmd_hold_release(args)
+
+
 def _cmd_go_live(args: argparse.Namespace) -> int:
     from .golive import cmd_go_live
 
@@ -6210,6 +6216,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Only print the checklist; change nothing (exit 0 when ready, 1 when not)",
     )
     p_glv.set_defaults(func=_cmd_go_live)
+
+    p_hold = sub.add_parser("hold", help="The software HOLD (0 PL/SIL; the red E-stop is the emergency stop)")
+    hold_sub = p_hold.add_subparsers(dest="hold_cmd", required=True)
+    p_hrl = hold_sub.add_parser(
+        "release",
+        help="Release a latched HOLD (a person at the robot, with the red E-stop within reach). Finds the "
+        "gate's clear token itself and never shows it. The motors stay off",
+    )
+    _phone_common(p_hrl, json_flag=False, state=False)
+    p_hrl.add_argument("--by", default=None, metavar="NAME", help="Your name, for the audit log (asked when not given)")
+    p_hrl.set_defaults(func=_cmd_hold_release)
 
     p_est = sub.add_parser("estop", help="The red hardwired E-stop that ROBOT.md declares")
     est_sub = p_est.add_subparsers(dest="estop_cmd", required=True)
