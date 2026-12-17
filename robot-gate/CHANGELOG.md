@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-17
+
 ### Added
 
 - **One bring-up checklist.** `GET /v1/ready` adds `checklist` (the ordered steps, each with a
