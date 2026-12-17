@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.11.0] - 2026-12-17
 
 ### Added
 
@@ -19,6 +19,14 @@
   else blocks; `next` keeps its meaning. No existing field changed.
 - `robot-gate go-live --check` shows a change-records line when the setting is on, and does not
   say the robot is ready while the hold is on.
+
+### Changed
+
+- Wording only, no schema or field changes: the compliance pack, the console, the README and the
+  plugin skills no longer show a readiness percentage or call a cell compliant or ready. They
+  say plainly that change records are kept outside the safety-related control system (0 PL/SIL),
+  are not the Annex III 1.2.1(f) tracing log, and list facts for the integrator's own Art. 3(16)
+  decision.
 
 ## [0.10.0] - 2026-12-12
 
