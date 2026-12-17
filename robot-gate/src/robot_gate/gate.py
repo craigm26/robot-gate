@@ -421,6 +421,12 @@ class GateConfig:
     # Unset: left out of a saved gate.yaml. Older gates ignore both keys.
     phone_link: dict[str, Any] | None = None
     cameras: dict[str, Any] | None = None
+    # 0.10.x: when true, `robot-gate serve` refuses every request that would move real hardware
+    # (live moves, live gripper commands, live plans and sequences, arming, trust promotion,
+    # full auto) while `robot-gate change status` is not OK: an unrecorded change, a record
+    # waiting for a person, or a blocked record. Stops are never held. Default off; left out of
+    # a saved gate.yaml while off. Read once, when the gate starts.
+    hold_motion_on_open_changes: bool = False
 
     @classmethod
     def load(cls, path: Path) -> GateConfig:
@@ -440,6 +446,13 @@ class GateConfig:
         for key in ("phone_link", "cameras"):
             if key in filtered and not isinstance(filtered[key], dict):
                 filtered[key] = None  # anything but a mapping leaves the feature off
+        if "hold_motion_on_open_changes" in filtered:
+            # true or false only: a quoted "true" or a number is refused, never guessed at.
+            value = filtered["hold_motion_on_open_changes"]
+            if value is None:
+                filtered["hold_motion_on_open_changes"] = False
+            elif not isinstance(value, bool):
+                raise ValueError(f"{path}: hold_motion_on_open_changes must be true or false, not {value!r}")
         if "serial_port" in filtered:
             # A number, true, a list or a relative path is refused, never opened relative to
             # the gate's working folder.
@@ -458,6 +471,8 @@ class GateConfig:
             if data.get(key) is None:
                 # Unset keys stay out of gate.yaml, so a saved file is the same as before the key existed.
                 data.pop(key, None)
+        if not data.get("hold_motion_on_open_changes"):
+            data.pop("hold_motion_on_open_changes", None)
         path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
 
 

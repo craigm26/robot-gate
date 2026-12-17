@@ -89,6 +89,10 @@ CODE_SKILL_FREEZE_REQUIRED = "SKILL_FREEZE_APPROVAL_REQUIRED"
 CODE_SKILL_FREEZE_MISMATCH = "SKILL_FREEZE_MISMATCH"
 #: An evidence dry run asked for no card to be waiting, and one was (nothing was drawn).
 CODE_DRY_RUN_STATE_CHANGED = "DRY_RUN_STATE_CHANGED"
+#: gate.yaml ``hold_motion_on_open_changes: true`` and ``robot-gate change status`` is not OK:
+#: the cell changed and the change is not recorded, or its record waits for a person, or it is
+#: blocked. Nothing moves until it is. Stops are never held.
+CODE_CELL_CHANGE_HOLD = "CELL_CHANGE_HOLD"
 
 # --- Plan kinds the gate can hold for approval --------------------------------
 PLAN_KIND_INTENT = "intent.plan"
@@ -1053,6 +1057,8 @@ class HitlGate:
         :class:`HitlDenied` ``DRY_RUN_STATE_CHANGED`` instead (checked under the card lock)."""
         if _rh is None:
             raise HitlDenied(CODE_UNAVAILABLE, "rcan>=3.11 (rcan.hitl) is not installed")
+        # No card for a move the execute step would refuse (spares the person a Face ID).
+        self.refuse_if_cell_changed("propose_plan")
         p_hash = plan_hash_of(plan_bytes)
         tool_args = self.plan_tool_args_now(p_hash, attest_id=self.current_attestation_id())
         return self._issue(
@@ -1194,6 +1200,18 @@ class HitlGate:
         )
 
     # --- verification ----------------------------------------------------
+    def refuse_if_cell_changed(self, where: str, *, max_age_s: float = 0.0) -> None:
+        """Raise :class:`HitlDenied` ``CELL_CHANGE_HOLD`` when the cell's change hold is on and
+        ``robot-gate change status`` is not OK (gate.yaml ``hold_motion_on_open_changes``).
+        ``max_age_s`` 0 (every approval and dispatch) reads the change records now; a status
+        read may reuse a read that young."""
+        problem_of = getattr(self.runtime, "change_hold_problem", None)
+        if problem_of is None:
+            return
+        problem = problem_of(max_age_s=max_age_s)
+        if isinstance(problem, str):
+            raise HitlDenied(CODE_CELL_CHANGE_HOLD, problem)
+
     @staticmethod
     def _code_for(reason: str) -> str:
         low = reason.lower()
@@ -1235,6 +1253,8 @@ class HitlGate:
         """Verify an AUTHORIZE for a real move of ``plan_bytes``. Does not spend it.
         Raises :class:`HitlDenied` (and audits the refusal)."""
         try:
+            # Before the approval is looked at, so a held cell never uses one up.
+            self.refuse_if_cell_changed("check_plan")
             self._precheck(authorization)
             item = self.current_pending()
             if item is None:
@@ -1268,6 +1288,7 @@ class HitlGate:
         from .trust import TrustLevel
 
         try:
+            self.refuse_if_cell_changed("check_promotion")
             self._precheck(authorization)
             item = self.current_pending()
             if item is None or item.tool_name != TOOL_TRUST_PROMOTE:
@@ -1446,6 +1467,14 @@ class HitlGate:
         if problem is not None:
             self._audit("hitl.dispatch", "DENY", {"where": where, "code": CODE_HOLD_DURING_DISPATCH, "reason": problem})
             raise HitlDenied(CODE_HOLD_DURING_DISPATCH, f"{problem}; nothing was written to the bus")
+        # The cell's change hold, last before any write is let through (every approved move,
+        # every sequence step, every full-auto lease move). Read now, never from a cache: it
+        # costs about 15 ms on a Raspberry Pi 5 for a small cell, once per move.
+        try:
+            self.refuse_if_cell_changed(where)
+        except HitlDenied as exc:
+            self._audit("hitl.dispatch", "DENY", {"where": where, "code": exc.code, "reason": exc.reason[:240]})
+            raise HitlDenied(exc.code, f"{exc.reason}; nothing was written to the bus") from None
 
     @contextlib.contextmanager
     def dispatch(self, approval: Approval) -> Iterator[None]:

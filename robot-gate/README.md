@@ -218,6 +218,26 @@ sources:
 ROBOT_MD_MOTION_PRECHECK="robot-gate change status --dir /opt/robot-gate/cell --json" robot-md-gateway serve ...
 ```
 
+`robot-gate serve` (the gate a phone pairs with) can do the same. Add one line to the cell's `gate.yaml` and restart the gate:
+
+```yaml
+hold_motion_on_open_changes: true
+```
+
+With it on, the gate refuses everything that would move the hardware while `robot-gate change status` is not OK: live moves, live gripper commands, live plans and sequences, arming the motors, trust promotion and full auto. It also draws no approval card on the phone for them. The refusal has the code `CELL_CHANGE_HOLD`: the cell changed and the change is not recorded or is waiting for a person. Run `robot-gate change status`. The reason from `change status` comes with it. The check runs at every approval and again right before anything is written to the servo bus, so a change made after a person approved a move still stops it. A sequence that is running stops at its next step.
+
+These are never held: HOLD, E-stop, `software_hold`, disarming, simulation moves, dry runs and status reads.
+
+`GET /v1/status` and `GET /v1/ready` have a `change_hold` object (`enabled`, `held`, `ok`, `reason`, `next_step`) so the phone can show why the arm will not move, and `robot-gate go-live --check` shows a line for it. Status reads reuse a result for up to 2 seconds; moves read the change records each time (about 15 ms on a Raspberry Pi 5 for a small cell).
+
+To turn it on for a cell:
+
+1. Run `robot-gate change --dir ./my-cell` so the cell has a record to compare with (with no records the gate holds motion).
+2. Add `hold_motion_on_open_changes: true` to `gate.yaml`. That edits a watched file, so run `robot-gate change` again (and `change confirm N --by NAME` if it asks for a person) and re-run the live check.
+3. Restart the gate. It reads the setting only when it starts, so editing `gate.yaml` while it runs does not turn the hold off.
+
+The default is off, and a cell without the line behaves as before. Only `true` or `false` is accepted; any other value stops the gate from loading `gate.yaml`. Some things the gate does itself also change the cell, for example pinning a new approver in ROBOT.md or recording a new rest pose in `hardware_profile.json`. With the hold on, record those with `robot-gate change` too before the arm moves again.
+
 ### Cell passports, the public log, signer keys, the known-failure list and shared zones (0.2.4 to 0.2.7)
 
 A cell passport (`GRAFT_CELL_PASSPORT.json`) is one signed file per robot cell: who commissioned it,

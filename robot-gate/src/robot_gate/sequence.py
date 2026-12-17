@@ -283,6 +283,10 @@ _WORDS = {
     "SEQUENCE_NOT_ARRIVED": "Bob did not reach a step's position in time",
     "WATCHDOG_TRIPPED": "The watchdog stopped the motors",
     "WATCHDOG_UNREACHABLE": "The watchdog did not answer, so the motors were stopped",
+    "CELL_CHANGE_HOLD": (
+        "The cell changed and the change is not recorded or is waiting for a person. "
+        "Run `robot-gate change status`."
+    ),
 }
 
 #: Step codes that say something stopped the chain (a HOLD, a disarm or demotion, the guard, or a
@@ -292,7 +296,7 @@ _WORDS = {
 STOP_CODES = frozenset({
     "SOFTWARE_HOLD_LATCHED", "HITL_HOLD_DURING_DISPATCH", "BUS_GUARD_REFUSED", "HITL_BUS_GUARD",
     "HARD_RECEIPT_LATCH_DISARMED", "MANIFEST_CHANGED", "ESTOP_STATEMENT_EXPIRED", "SEQUENCE_TIMEOUT",
-    "SEQUENCE_DISARMED", "SEQUENCE_DEMOTED", "SEQUENCE_NOT_ARRIVED",
+    "SEQUENCE_DISARMED", "SEQUENCE_DEMOTED", "SEQUENCE_NOT_ARRIVED", "CELL_CHANGE_HOLD",
     # move_bob reads the trust tier before the armed check: an owner's demotion to L0 inside a
     # step's window comes back as this code, and it is the owner's stop, not a fault.
     "L0_OBSERVE_LIVE_REFUSED",

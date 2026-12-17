@@ -116,6 +116,7 @@ from . import sequence as bob_sequence
 from .cameras import camera_on_in_gate_yaml
 from .gate_decisions import ALLOW as _GD_ALLOW
 from .hitl import (
+    CODE_CELL_CHANGE_HOLD,
     CODE_PLAN_MISMATCH,
     CODE_REQUIRED,
     CODE_SKILL_FREEZE_MISMATCH,
@@ -2330,6 +2331,10 @@ class RobotGateRuntime:
         # Human approvals (RCAN AUTHORIZE) checked at the bus choke point. The bus write
         # methods are wrapped so they refuse unless an accepted approval is being dispatched.
         self.hitl = HitlGate(self)
+        # The change hold (gate.yaml hold_motion_on_open_changes): the last read of
+        # `robot-gate change status`, as (time.monotonic() of the read, state).
+        self._change_hold_lock = threading.Lock()
+        self._change_hold_cache: tuple[float, dict[str, Any]] | None = None
         # One servo port, chosen here at start: gate.yaml serial_port, then BOB_SERIAL_PORT, then
         # the only /dev/serial/by-id device, then /dev/ttyACM0 (by-id name preferred).
         self.servo_port_choice = choose_servo_port(getattr(self.config, "serial_port", None))
@@ -3812,6 +3817,26 @@ class RobotGateRuntime:
                     **base,
                 }
 
+            # 1b. The change hold: a cell whose change is not recorded (or waits for a person)
+            # does not move. A stop is never held (this block is skipped for "stop").
+            change_problem = self.change_hold_problem()
+            if change_problem is not None:
+                append_audit_record(
+                    audit_path,
+                    event="microduck.execute",
+                    decision="DENY",
+                    details={"proposal_id": proposal_id, "code": CODE_CELL_CHANGE_HOLD, "reason": change_problem[:240]},
+                )
+                return 409, {
+                    "ok": False,
+                    "decision": "DENY",
+                    "executed": False,
+                    "proposal_id": proposal_id,
+                    "code": CODE_CELL_CHANGE_HOLD,
+                    "reason": f"{CODE_CELL_CHANGE_HOLD}: {change_problem}",
+                    **base,
+                }
+
             # 2. Enforce L0_OBSERVE read-only default (live actuation requires L1+)
             if trust_rec.level == TrustLevel.L0_OBSERVE:
                 msg = (
@@ -4521,6 +4546,93 @@ class RobotGateRuntime:
             return True, "latch_sim_only_verified", receipt, "not_measured"
         return True, "latch_verified", receipt, "ok"
 
+    # --- the change hold (gate.yaml hold_motion_on_open_changes) -------------------------
+
+    def change_hold_enabled(self) -> bool:
+        return bool(getattr(self.config, "hold_motion_on_open_changes", False))
+
+    def change_hold_state(self, *, max_age_s: float = 0.0) -> dict[str, Any]:
+        """``robot-gate change status`` as the gate reads it, for the change hold.
+
+        Off (the default): ``{"enabled": false, "held": false, ...}`` and the change records are
+        not read. On: ``held`` is true while the cell may not run as it is now (an unrecorded
+        change, a record waiting for a person, a blocked or rejected record, no records yet, or
+        records that cannot be read). A read younger than ``max_age_s`` is reused; 0 reads now.
+        Takes no lock a HOLD takes and writes nothing."""
+        if not self.change_hold_enabled():
+            return {
+                "enabled": False,
+                "held": False,
+                "ok": None,
+                "code": None,
+                "reason": None,
+                "latest_seq": None,
+                "latest_verdict": None,
+                "unrecorded_changes": 0,
+                "unrecorded_kinds": [],
+                "checked_at_ms": None,
+                "next_step": None,
+            }
+        now = time.monotonic()
+        if max_age_s > 0:
+            with self._change_hold_lock:
+                cached = self._change_hold_cache
+            if cached is not None and now - cached[0] <= max_age_s:
+                return dict(cached[1])
+        from .changes import status as _change_status
+
+        try:
+            st = _change_status(self.root, self.config)
+            ok = bool(st.get("ok_to_run"))
+            reason = str(st.get("reason") or "")
+            pending = [c for c in st.get("unrecorded_changes") or [] if isinstance(c, dict)]
+            latest_seq = st.get("latest_seq")
+            latest_verdict = st.get("latest_verdict")
+        except Exception as exc:  # noqa: BLE001 - records that cannot be read hold motion
+            ok = False
+            reason = f"the change records could not be read ({type(exc).__name__})"
+            pending, latest_seq, latest_verdict = [], None, None
+        if ok:
+            next_step = None
+        elif latest_verdict == "review" and not pending:
+            next_step = (
+                f"A named person reviews the change, then runs `robot-gate change confirm {latest_seq} --by NAME` "
+                "(or `change reject`)."
+            )
+        else:
+            next_step = (
+                "Run `robot-gate change status` at the robot, then `robot-gate change` to record the change "
+                "(and `robot-gate change confirm N --by NAME` if a person must review it)."
+            )
+        state = {
+            "enabled": True,
+            "held": not ok,
+            "ok": ok,
+            "code": None if ok else CODE_CELL_CHANGE_HOLD,
+            "reason": reason,
+            "latest_seq": latest_seq,
+            "latest_verdict": latest_verdict,
+            "unrecorded_changes": len(pending),
+            "unrecorded_kinds": sorted({str(c.get("kind")) for c in pending if c.get("kind")}),
+            "checked_at_ms": int(time.time() * 1000),
+            "next_step": next_step,
+        }
+        with self._change_hold_lock:
+            self._change_hold_cache = (now, state)
+        return dict(state)
+
+    def change_hold_problem(self, *, max_age_s: float = 0.0) -> str | None:
+        """Why the change hold refuses motion now (None: it does not, or it is off)."""
+        if not self.change_hold_enabled():
+            return None
+        st = self.change_hold_state(max_age_s=max_age_s)
+        if not st["held"]:
+            return None
+        return (
+            "the cell changed and the change is not recorded or is waiting for a person "
+            f"({st['reason']}). Run `robot-gate change status` at the robot"
+        )
+
     def _hold_refusal_message(self, what: str) -> str:
         return (
             f"{CODE_SOFTWARE_HOLD_LATCHED}: a software HOLD latched while this {what} was being checked "
@@ -4534,6 +4646,7 @@ class RobotGateRuntime:
 
     def _arm_preconditions_coded(self) -> tuple[bool, str, GateReceipt | None, str | None]:
         """:meth:`_arm_preconditions` plus the refusal code: ``SOFTWARE_HOLD_LATCHED``,
+        ``CHECK_NOT_NOW``, ``CELL_CHANGE_HOLD`` (gate.yaml hold_motion_on_open_changes),
         ``WATCHDOG_BLOCKED`` or ``LIVE_CHECK_INVALID`` (None when it passed)."""
         if self.estop_latched:
             return (
@@ -4545,6 +4658,9 @@ class RobotGateRuntime:
         running = self.check_running_reason()
         if running is not None:
             return False, running, None, CODE_CHECK_NOT_NOW
+        change_problem = self.change_hold_problem()
+        if change_problem is not None:
+            return False, f"cannot arm: {change_problem}", None, CODE_CELL_CHANGE_HOLD
         wd_blocked, wd_reason, _ = self._watchdog_blocks_motion()
         if wd_blocked:
             self._disarm_for_fault(bob_sequence.code_of(wd_reason))
@@ -5327,6 +5443,12 @@ class RobotGateRuntime:
                 blocked_by = "l3_not_offered"
                 if nxt == "arm":
                     nxt = "l3_not_offered"
+        change_hold = self.change_hold_state(max_age_s=READY_CACHE_MAX_AGE_S)
+        if change_hold["held"] and blocked_by is None:
+            # ``next`` keeps its meaning (the first step not done); ``blocked_by`` and
+            # ``change_hold`` say that no move, arming or promotion is accepted until the change
+            # is recorded and, where needed, confirmed by a person.
+            blocked_by = "change_hold"
         if device is not None and provisional:
             # A phone that is paired but not confirmed reads only the steps, its own state and
             # the robot's name (judged on the one read above, so the reply agrees with itself).
@@ -5387,6 +5509,10 @@ class RobotGateRuntime:
             "steps": steps,
             "blocked_by": blocked_by,
             "next": nxt,
+            # Added: gate.yaml hold_motion_on_open_changes and `robot-gate change status`.
+            "change_hold": {k: change_hold[k] for k in ("enabled", "held", "ok", "code", "reason",
+                                                        "latest_seq", "latest_verdict",
+                                                        "unrecorded_changes", "next_step")},
             # 0.9.1, added: whether the phone may view the robot's camera (the current gate.yaml
             # phone_link.camera, default off) and the named sources the gate serves.
             "camera": {
@@ -5445,7 +5571,7 @@ class RobotGateRuntime:
     def promotion_request_refusal(self, *, arm: bool, to_level: int | None) -> tuple[str, str] | None:
         """What the approval step would refuse for this request, decided now, before a card is
         drawn: ``(code, reason)`` with code ``SOFTWARE_HOLD_LATCHED``, ``APPROVALS_UNAVAILABLE``,
-        ``CHECK_NOT_NOW`` or ``WATCHDOG_BLOCKED`` (arming only), ``LIVE_CHECK_INVALID`` or
+        ``CELL_CHANGE_HOLD``, ``CHECK_NOT_NOW`` or ``WATCHDOG_BLOCKED`` (arming only), ``LIVE_CHECK_INVALID`` or
         ``EVIDENCE_INCOMPLETE``, else None. The reason is fixed words (no paths, no exception
         text); the full detail is the result's ``detail``, for the audit row. Takes no runtime
         lock and writes nothing. The approval step keeps every one of its own checks; this only
@@ -5464,6 +5590,14 @@ class RobotGateRuntime:
         approvals = self.approvals_request_refusal()
         if approvals is not None:
             return approvals
+        change_problem = self.change_hold_problem()
+        if change_problem is not None:
+            return _RequestRefusal(
+                CODE_CELL_CHANGE_HOLD,
+                "the cell changed and the change is not recorded or is waiting for a person. "
+                "Run robot-gate change status at the robot.",
+                detail=change_problem,
+            )
         if arm:
             running = self.check_running_reason()
             if running is not None:
@@ -6089,6 +6223,9 @@ class RobotGateRuntime:
             self.refusal_rows.flush()
         except Exception:  # noqa: BLE001 - a status read never fails on a held-back count
             pass
+        # Read before the runtime lock (it may hash the cell's files) and reused for up to 2 s, so
+        # a status poll does not read the change records each time. A move reads them fresh.
+        change_hold = self.change_hold_state(max_age_s=READY_CACHE_MAX_AGE_S)
         with self._lock:
             latch_ok, latch_msg, receipt = self.validate_latch()
             sim_latch_ok, _, _ = self.validate_latch(allow_sim_only=True)
@@ -6110,6 +6247,9 @@ class RobotGateRuntime:
                 "watchdog": self._watchdog_status(),
                 "last_hold": dict(self.last_hold) if self.last_hold is not None else None,
                 "session_mode": self.session_mode,
+                # Added: why the arm will not move when gate.yaml hold_motion_on_open_changes is
+                # on and `robot-gate change status` is not OK (enabled false: the setting is off).
+                "change_hold": change_hold,
                 "safety_boundary": SAFETY_BOUNDARY_STATEMENT,
             }
 
@@ -6490,6 +6630,8 @@ class RobotGateRuntime:
             md_sha, env_sha = "", ""
         if (md_sha, env_sha) != (run.md_sha, run.env_sha):
             return "MANIFEST_CHANGED", "ROBOT.md or the envelope changed", True
+        if self.change_hold_problem(max_age_s=1.0) is not None:
+            return CODE_CELL_CHANGE_HOLD, bob_sequence.words_for(CODE_CELL_CHANGE_HOLD), True
         if not self.hitl.attestation_is_current(getattr(run, "attest_id", None), md_sha):
             return (
                 "ESTOP_STATEMENT_EXPIRED",
