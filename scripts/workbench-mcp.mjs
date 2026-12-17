@@ -6534,7 +6534,7 @@ async function handleToolCall(name, rawArgs) {
       if (!humanConfirmed || !estopVerified) {
         return {
           isError: true,
-          content: [{ type: "text", text: "DENY: Clearing software HOLD requires humanConfirmed=true AND estopVerified=true (ISO 13850 E-stop)." }],
+          content: [{ type: "text", text: "DENY: Clearing software HOLD requires humanConfirmed=true AND estopVerified=true (the person confirms the cell's declared stop means, a hardwired ISO 13850 E-stop where one is declared)." }],
           structuredContent: { ...stateBefore, holdAction: { ok: false, softwareHold: stateBefore.estop.softwareHold, error: "Requires humanConfirmed=true and estopVerified=true" } },
         };
       }

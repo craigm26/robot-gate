@@ -815,14 +815,22 @@ export function createLiveBridge({
       }),
     );
 
-  const releaseHold = ({ operator = "graft-workbench", physical_estop_verified = false, tier = "commission", clearToken = null } = {}) => {
+  // The person confirms the cell's declared stop means. A hardwired E-stop sends
+  // physical_estop_verified as before; any other kind (power_switch, battery_or_unplug, none)
+  // sends stop_means_confirmed instead, because the gate refuses an E-stop claim on a robot
+  // that has none.
+  const releaseHold = async ({ operator = "graft-workbench", physical_estop_verified = false, stop_means_confirmed = undefined, tier = "commission", clearToken = null } = {}) => {
     const token = (typeof clearToken === "string" && clearToken.trim()) || readLocalClearToken(resolvedCellUrl);
-    return postCell(
-      "/v1/release",
-      { tier: String(tier || "commission"), operator: String(operator || "graft-workbench"), physical_estop_verified: Boolean(physical_estop_verified) },
-      callTimeoutMs,
-      token ? { "X-Graft-Clear-Token": token } : {},
-    );
+    let kind = typeof stop_means_confirmed === "string" && stop_means_confirmed ? stop_means_confirmed : null;
+    if (!kind) {
+      const ready = await requestJson(resolvedCellUrl, "/v1/ready", { method: "GET" });
+      const sm = ready?.data?.stop_means;
+      kind = (sm && typeof sm.kind === "string" && sm.kind) || "hardwired_estop";
+    }
+    const body = { tier: String(tier || "commission"), operator: String(operator || "graft-workbench") };
+    if (kind === "hardwired_estop") body.physical_estop_verified = Boolean(physical_estop_verified);
+    else { body.physical_estop_verified = false; body.stop_means_confirmed = kind; }
+    return postCell("/v1/release", body, callTimeoutMs, token ? { "X-Graft-Clear-Token": token } : {});
   };
 
   async function executePlan(plan) {
