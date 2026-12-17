@@ -114,6 +114,7 @@ from .bounded_bridge import (
 from .fingerprint import compute_fingerprint
 from . import sequence as bob_sequence
 from . import bringup as _bringup
+from . import stop_means as _stop_means
 from .cameras import camera_on_in_gate_yaml
 from .gate_decisions import ALLOW as _GD_ALLOW
 from .hitl import (
@@ -5222,7 +5223,8 @@ class RobotGateRuntime:
         return bool(self._ready_cache.get("manifest_sig", _StatKeyedCache.stat_key(self._present([md, pub])), compute))
 
     def _ready_cell_facts(self) -> dict[str, Any]:
-        """RURI, cell id and E-stop devices from ROBOT.md (a YAML parse), cached on its stat."""
+        """RURI, cell id, E-stop devices and the declared stop means from ROBOT.md (a YAML
+        parse), cached on its stat."""
         md = self.root / self.config.manifest_path
 
         def compute() -> dict[str, Any]:
@@ -5230,9 +5232,47 @@ class RobotGateRuntime:
                 "ruri": self.hitl.ruri(),
                 "cell_id": self.hitl.cell_id(),
                 "estop_ids": self.hitl.estop_device_ids(),
+                "stop_means": self.hitl.stop_means(),
             }
 
         return self._ready_cache.get("cell", _StatKeyedCache.stat_key([md]), compute)
+
+    def stop_means_now(self) -> _stop_means.StopMeans:
+        """The stop means ROBOT.md declares (cached on its stat; missing = hardwired E-stop)."""
+        try:
+            sm = self._ready_cell_facts().get("stop_means")
+        except Exception:  # noqa: BLE001 - a read never fails on this
+            sm = None
+        return sm if isinstance(sm, _stop_means.StopMeans) else self.hitl.stop_means()
+
+    def stop_means_view(self, facts: dict[str, Any] | None = None) -> dict[str, Any]:
+        """``stop_means`` for GET /v1/ready and /v1/status: the kind, the reason and who
+        decided, one plain sentence, the exact statement words the phone shows and signs, and
+        the question a HOLD release asks. States what a person declared; judges nothing."""
+        facts = facts if facts is not None else self._ready_cell_facts()
+        sm = facts.get("stop_means") if isinstance(facts.get("stop_means"), _stop_means.StopMeans) else \
+            _stop_means.StopMeans()
+        ids = list(facts.get("estop_ids") or [])
+        out = sm.to_dict(ids if sm.hardwired else None)
+        text: str | None
+        if sm.hardwired:
+            version = "1"
+            text = None
+            if ids:
+                try:
+                    from rcan import hitl as _rh_text
+
+                    text = _rh_text.estop_statement(ids[0], "1")
+                except Exception:  # noqa: BLE001 - rcan missing: the phone has its own copy of these words
+                    text = None
+        else:
+            version = _stop_means.STATEMENT_VERSION if sm.usable else None
+            text = _stop_means.statement_text(sm)
+        out["statement_version"] = version
+        out["statement_text"] = text
+        out["release_question"] = _stop_means.release_question(sm)
+        out["software_hold_is_a_stop_means"] = False
+        return out
 
     def _ready_approvals_problem(self) -> str | None:
         """None, or one fixed word: ``missing`` (rcan.hitl or the cell key) or ``failed``
@@ -5418,7 +5458,10 @@ class RobotGateRuntime:
         done = {
             "pair": (device.kind == "phone") if device is not None else any_phone,
             "enroll": bool(phone and phone["approver"]) if device is not None else approvers["count"] > 0,
-            "estop_declare": bool(facts["estop_ids"]),
+            # The stop means ROBOT.md declares: a hardwired E-stop needs a device (as before);
+            # any other kind counts once its declaration is usable (robot_gate.stop_means).
+            "estop_declare": (bool(facts["estop_ids"]) if facts["stop_means"].hardwired
+                              else facts["stop_means"].usable),
             "baseline": bool(baseline["recorded"]),
             "live_check": bool(latch_ok),
             "estop_statement": att is not None,
@@ -5490,6 +5533,9 @@ class RobotGateRuntime:
                     "expires_at_ms": int(att.expires_at_ms) if att is not None else None,
                 },
             },
+            # Added: the stop means ROBOT.md declares (safety.stop_means; missing = hardwired
+            # E-stop). The phone shows ``statement_text`` for the statement step.
+            "stop_means": self.stop_means_view(facts),
             "baseline": {"recorded": bool(baseline["recorded"]), "source": baseline["source"]},
             "live_check": {
                 "valid": bool(latch_ok),
@@ -6057,7 +6103,12 @@ class RobotGateRuntime:
         *,
         operator: str = "",
         physical_estop_verified: bool = False,
+        stop_means_confirmed: str | None = None,
     ) -> tuple[bool, str]:
+        """Release the software HOLD. The person confirms the stop means ROBOT.md declares:
+        ``physical_estop_verified`` for a hardwired E-stop (as before), ``stop_means_confirmed``
+        (the declared kind) for any other (robot_gate.stop_means)."""
+        sm = self.stop_means_now()
         with self._lock:
             audit_path = self.root / self.config.audit_path
             if tier != "commission":
@@ -6079,7 +6130,7 @@ class RobotGateRuntime:
                     details={"reason": msg, "tier": tier},
                 )
                 return False, msg
-            if physical_estop_verified is not True:
+            if sm.hardwired and physical_estop_verified is not True:
                 msg = "PHYSICAL_ESTOP_UNVERIFIED: estop clear requires physical_estop_verified=true commissioning attestation"
                 append_audit_record(
                     audit_path,
@@ -6088,6 +6139,17 @@ class RobotGateRuntime:
                     details={"reason": msg, "tier": tier, "operator": op},
                 )
                 return False, msg
+            problem = _stop_means.release_confirmation_problem(
+                sm, {"physical_estop_verified": physical_estop_verified is True,
+                     "stop_means_confirmed": stop_means_confirmed})
+            if problem is not None:
+                append_audit_record(
+                    audit_path,
+                    event="estop.clear.denied",
+                    decision="DENY",
+                    details={"reason": problem, "tier": tier, "operator": op, "stop_means_kind": sm.kind},
+                )
+                return False, problem
             # The HOLD file goes first: when it cannot be removed the HOLD stays, here and at
             # the next start.
             try:
@@ -6110,6 +6172,15 @@ class RobotGateRuntime:
             self.estop_reason = None
             if self.watchdog_pusher is not None:
                 self.watchdog_pusher.notify_hold_cleared()
+            # What the person confirmed, as it was: a hardwired E-stop within reach, or the
+            # declared stop means (never a claim of an E-stop the robot does not have).
+            confirmed: dict[str, Any] = {"physical_estop_verified": True} if sm.hardwired else {
+                "physical_estop_verified": False,
+                "stop_means_kind": sm.kind,
+                "stop_means_confirmed": sm.kind,
+                "confirmed_question": _stop_means.release_question(sm),
+                "stop_means": _stop_means.record_sentence(sm),
+            }
             append_audit_record(
                 audit_path,
                 event="harness.estop_clear",
@@ -6117,7 +6188,7 @@ class RobotGateRuntime:
                 details={
                     "tier": tier,
                     "operator": op,
-                    "physical_estop_verified": True,
+                    **confirmed,
                 },
             )
             return True, "cleared (mode remains sim until explicitly armed)"
@@ -6268,6 +6339,8 @@ class RobotGateRuntime:
                 "change_hold": change_hold,
                 "safety_boundary": SAFETY_BOUNDARY_STATEMENT,
             }
+        # Added: the stop means ROBOT.md declares, in fields and one plain sentence.
+        doc["stop_means"] = self.stop_means_view()
         # Added: one plain sentence for each jargon field above (the fields stay as they are).
         doc["plain"] = _bringup.status_plain(doc, labels=self._device_labels())
         return doc
@@ -6397,6 +6470,7 @@ class RobotGateRuntime:
         *,
         operator: str = "",
         physical_estop_verified: bool = False,
+        stop_means_confirmed: str | None = None,
     ) -> tuple[bool, dict[str, Any]]:
         """Release deterministic software HOLD latch (requires explicit 'commission' tier + attestation; stays in sim mode)."""
         with self._lock:
@@ -6404,6 +6478,7 @@ class RobotGateRuntime:
                 tier=tier,
                 operator=operator,
                 physical_estop_verified=physical_estop_verified,
+                stop_means_confirmed=stop_means_confirmed,
             )
             watchdog_cleared = self._notify_watchdog_clear() if ok else False
             if ok and self.estop_latched:
@@ -11203,9 +11278,12 @@ def create_app(
     def _verify_clear_auth_and_attestation(
         request: Request,
         payload: dict[str, Any],
-    ) -> tuple[str, str, bool]:
+    ) -> tuple[str, str, bool, str | None]:
         """Enforce loopback caller + always-on clear token (constant-time) + commissioning
-        attestation on clear/release."""
+        attestation on clear/release. The attestation follows the stop means ROBOT.md declares:
+        ``physical_estop_verified: true`` for a hardwired E-stop (as before), and
+        ``stop_means_confirmed: <kind>`` for any other kind. Returns (tier, operator,
+        physical_estop_verified, stop_means_confirmed)."""
         path = _routed_path(request)
         _require_loopback_caller(request, action_label="clear software E-stop/hold latch")
         _verify_admin_clear_token(request, action_label="clear software E-stop/hold latch")
@@ -11224,15 +11302,15 @@ def create_app(
             _audit_clear_denial(path, msg, {"tier": tier})
             raise HTTPException(status_code=400, detail=msg)
 
-        if payload.get("physical_estop_verified") is not True:
-            msg = (
-                "PHYSICAL_ESTOP_UNVERIFIED: commissioning attestation requires "
-                "`physical_estop_verified: true`."
-            )
-            _audit_clear_denial(path, msg, {"tier": tier, "operator": operator})
-            raise HTTPException(status_code=400, detail=msg)
+        sm = runtime.stop_means_now()
+        problem = _stop_means.release_confirmation_problem(sm, payload)
+        if problem is not None:
+            _audit_clear_denial(path, problem, {"tier": tier, "operator": operator, "stop_means_kind": sm.kind})
+            raise HTTPException(status_code=400, detail=problem)
 
-        return tier, operator, True
+        if sm.hardwired:
+            return tier, operator, True, None
+        return tier, operator, False, sm.kind
 
     def _remote_caller_has_credential(request: Request) -> bool:
         """True when a caller from another machine presents GRAFT_API_TOKEN or a device bearer
@@ -11863,11 +11941,12 @@ def create_app(
         request: Request,
         payload: dict[str, Any] = Body(default_factory=dict),
     ) -> dict[str, Any]:
-        tier, operator, phys_ok = _verify_clear_auth_and_attestation(request, payload)
+        tier, operator, phys_ok, sm_ok = _verify_clear_auth_and_attestation(request, payload)
         ok, res = runtime.release_hold(
             tier,
             operator=operator,
             physical_estop_verified=phys_ok,
+            stop_means_confirmed=sm_ok,
         )
         if not ok:
             raise HTTPException(status_code=403, detail=res["message"])
@@ -12909,15 +12988,19 @@ def create_app(
         request: Request,
         payload: dict[str, Any] = Body(default_factory=dict),
     ) -> dict[str, Any]:
-        tier, operator, phys_ok = _verify_clear_auth_and_attestation(request, payload)
+        tier, operator, phys_ok, sm_ok = _verify_clear_auth_and_attestation(request, payload)
         ok, msg = runtime.clear_estop(
             tier,
             operator=operator,
             physical_estop_verified=phys_ok,
+            stop_means_confirmed=sm_ok,
         )
         if not ok:
             raise HTTPException(status_code=403, detail=msg)
-        return {"estop_latched": False, "message": msg, "operator": operator, "physical_estop_verified": True}
+        out = {"estop_latched": False, "message": msg, "operator": operator, "physical_estop_verified": phys_ok}
+        if sm_ok is not None:
+            out["stop_means_confirmed"] = sm_ok
+        return out
 
     @app.post("/v1/invoke")
     def post_invoke(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:

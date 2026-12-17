@@ -2196,7 +2196,16 @@ function getSessionClearToken(forcePrompt = false) {
   return token;
 }
 
-function collectCommissioningAttestation() {
+function collectCommissioningAttestation(stopMeans) {
+  // The stop means ROBOT.md declares (GET /v1/ready stop_means; missing = hardwired E-stop).
+  // physical_estop_verified is sent only for a hardwired E-stop: for any other kind the person
+  // confirms that kind, and the body says so (stop_means_confirmed).
+  const sm = (stopMeans && typeof stopMeans === 'object') ? stopMeans : null;
+  if (sm && sm.usable === false) {
+    toast('Release refused: the stop means in ROBOT.md cannot be used (' + String(sm.problem || '') + '). At the robot, run robot-gate stop-means set.', 6000);
+    return null;
+  }
+  const smKind = (sm && sm.kind) ? String(sm.kind) : 'hardwired_estop';
   const opEl = document.getElementById('operatorInput');
   let operator = opEl ? (opEl.value || '').trim() : '';
   if (!operator) {
@@ -2207,6 +2216,18 @@ function collectCommissioningAttestation() {
     }
     operator = enteredOp.trim();
     if (opEl) opEl.value = operator;
+  }
+  if (smKind !== 'hardwired_estop') {
+    const question = String(sm.release_question || 'Are you at the robot, and is the arm clear of people and things?');
+    const ok = window.confirm(
+      'Release the software HOLD (0 PL/SIL; the motors stay off).\n\n' +
+      String(sm.sentence || '') + '\n\n' + question
+    );
+    if (!ok) {
+      toast('Release cancelled: the person at the robot did not confirm.', 4200);
+      return null;
+    }
+    return { tier: 'commission', operator, stop_means_confirmed: smKind };
   }
   const checkboxConfirmed = typeof isKillSwitchConfirmed === 'function' && isKillSwitchConfirmed();
   const physicalVerified = checkboxConfirmed
@@ -2223,7 +2244,12 @@ function collectCommissioningAttestation() {
 }
 
 async function releaseHold(opts = {}) {
-  const attestation = collectCommissioningAttestation();
+  let stopMeans = null;
+  try {
+    const rd = await api('/v1/ready');
+    if (rd.ok && rd.data) stopMeans = rd.data.stop_means || null;
+  } catch (_) {}
+  const attestation = collectCommissioningAttestation(stopMeans);
   if (!attestation) return { ok: false, status: 0, data: { detail: 'commissioning attestation cancelled' } };
   const token = getSessionClearToken(Boolean(opts.forcePrompt));
   if (!token) {
@@ -4337,7 +4363,18 @@ function renderNextStep(ready) {
   const whyEl = document.getElementById('nextStepWhy');
   const listEl = document.getElementById('nextStepList');
   const hint = document.getElementById('holdReleaseHint');
-  if (hint) hint.classList.toggle('show', Boolean(ready && ready.hold_latched));
+  if (hint) {
+    hint.classList.toggle('show', Boolean(ready && ready.hold_latched));
+    const smr = ready && ready.stop_means;
+    if (smr && smr.kind && smr.kind !== 'hardwired_estop' && smr.usable !== false) {
+      const where = smr.kind === 'none' ? 'stand at the robot'
+        : (smr.kind === 'power_switch' ? 'stand at the robot with the power switch within reach'
+          : 'stand at the robot with the plug or battery within reach');
+      hint.textContent = 'HOLD is on. To release it, ' + where + ' and run robot-gate hold release on the Pi '
+        + '(it finds the clear token itself), or press RELEASE SOFTWARE HOLD here with the clear token. '
+        + String(smr.sentence || '');
+    }
+  }
   if (!steps) {
     placeEl.textContent = 'On the Pi';
     textEl.textContent = 'This gate does not serve the bring-up list. Run robot-gate go-live --check on the Pi.';

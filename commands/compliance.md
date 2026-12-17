@@ -7,7 +7,7 @@ argument-hint: "[summary | annex-m <region> <force_n> | export <bundle> | check 
 
 Arguments: `$ARGUMENTS`
 
-- **Boundary (`0 PL/SIL`):** Every check and exported bundle provides **0 PL/SIL** credit and never replaces a hardwired **ISO 13850** E-stop, hardware safety controller, or ISO 12100 risk assessment. Records state verifiable facts; manufacturers and integrators make all conformity determinations.
+- **Boundary (`0 PL/SIL`):** Every check and exported bundle provides **0 PL/SIL** credit and never replaces the stop means declared in `ROBOT.md` (a hardwired **ISO 13850** E-stop where the risk assessment calls for one), a hardware safety controller, or an ISO 12100 risk assessment. Exported bundles state the declared stop means, and for `none` the reason and who decided. Records state verifiable facts; manufacturers and integrators make all conformity determinations.
 - **Change records:** They list changes outside the safety-related control system (AI models, prompts, task programs, software limits, tools) to support the integrator's own Art. 3(16) decision. They are not the Annex III 1.2.1(f) tracing log, which belongs to the safety-related control system, and they never decide whether a change is a substantial modification.
 - **1. Inspect cell:** Call `get_cell_status` to confirm cell path, `ROBOT.md` signature (`pqc-hybrid-v1`: ML-DSA-65 + Ed25519), SHA-256 audit chain, Stage 1-4 latch, and SPOC state.
 - **2. Dispatch check or export:**

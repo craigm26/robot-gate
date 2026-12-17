@@ -56,9 +56,11 @@ from . import __version__
 from . import bringup
 from . import phone_cli as pc
 from . import phone_link as pl
+from . import stop_means as sm_mod
 
 GO_LIVE = "robot-gate go-live"
 ESTOP_ADD = "robot-gate estop add"
+STOP_MEANS_SET = "robot-gate stop-means set"
 PROPOSER = "robot-gate:go-live"
 CHECK_GOAL = "Readiness check (nothing moves)"
 CHECK_STEP_NAME = "readiness_check"
@@ -78,6 +80,28 @@ POWER_NEXT = "Check that the arm's power is on (the servo supply, not only USB).
 CHECK_RUN_DONE = "Recorded a check run at the gate. Nothing moved."
 HOLD_LATCHED = ("HOLD is latched. Release it at the robot, with the red E-stop within reach: run robot-gate hold "
                 "release (or use the gate's console page).")
+
+
+def hold_latched_sentence(ready: dict[str, Any] | None) -> str:
+    """HOLD_LATCHED, with the words of the stop means ROBOT.md declares."""
+    sm = bringup.stop_means_of(ready or {})
+    if sm.hardwired or not sm.usable:
+        return HOLD_LATCHED
+    where = "Release it at the robot" if sm.kind == sm_mod.NONE else f"Release it at the robot, {sm_mod.reach_words(sm)}"
+    return f"HOLD is latched. {where}: run robot-gate hold release (or use the gate's console page)."
+
+
+def hold_line(ready: dict[str, Any] | None) -> str:
+    """HOLD_LINE, with the words of the stop means ROBOT.md declares. A software HOLD is never a
+    stop means."""
+    sm = bringup.stop_means_of(ready or {})
+    if sm.hardwired or not sm.usable:
+        return HOLD_LINE
+    if sm.kind == sm_mod.POWER_SWITCH:
+        return "Software HOLD (0 PL/SIL). Use the robot's power switch for emergencies."
+    if sm.kind == sm_mod.BATTERY_OR_UNPLUG:
+        return "Software HOLD (0 PL/SIL). Unplug the robot or take out its battery for emergencies."
+    return "Software HOLD (0 PL/SIL). ROBOT.md records that this robot has no stop device."
 ALL_DONE = "Ready for a real move."
 #: GET /v1/ready's ``blocked_by: "l3_not_offered"``: the cell is at L3 with the motors off. The
 #: gate draws no card to arm at L3 and offers full auto only from L2 with the motors on, so
@@ -479,7 +503,7 @@ def checklist(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
         rows.append(Row("phone_link", NOTE, "The phone link is off. Phones cannot reach this robot, including "
                                             "their HOLD button"))
     if ready.get("hold_latched") is True:
-        rows.append(Row("hold_latched", BAD, HOLD_LATCHED.rstrip(".")))
+        rows.append(Row("hold_latched", BAD, hold_latched_sentence(ready).rstrip(".")))
     if pc.manifest_invalid(ready):
         rows.append(Row("manifest_invalid", BAD, "ROBOT.md does not verify. Someone changed it after it was signed"))
     if ready.get("blocked_by") == "watchdog":
@@ -493,6 +517,7 @@ def checklist(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
     approvers = ready.get("approvers") if isinstance(ready.get("approvers"), dict) else {}
     estop = ready.get("estop") if isinstance(ready.get("estop"), dict) else {}
     statement = estop.get("statement") if isinstance(estop.get("statement"), dict) else {}
+    sm = bringup.stop_means_of(ready)
     lc = ready.get("live_check") if isinstance(ready.get("live_check"), dict) else {}
     ev = ready.get("evidence") if isinstance(ready.get("evidence"), dict) else {}
     tier = safe_text(ready.get("tier"), 32)
@@ -524,9 +549,15 @@ def checklist(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
                 else:
                     rows.append(Row(sid, TODO, STEP_TODO[sid] + ": robot-gate phone pair", where))
         elif sid == "estop_declare":
-            ids = [safe_text(i, 40) for i in estop.get("device_ids") or [] if isinstance(i, str)]
-            rows.append(Row(sid, OK, f"E-stop declared: {', '.join(ids)}") if done
-                        else Row(sid, TODO, STEP_TODO[sid], where))
+            if sm.hardwired:
+                ids = [safe_text(i, 40) for i in estop.get("device_ids") or [] if isinstance(i, str)]
+                rows.append(Row(sid, OK, f"E-stop declared: {', '.join(ids)}") if done
+                            else Row(sid, TODO, STEP_TODO[sid], where))
+            elif done:
+                rows.append(Row(sid, OK, safe_text(sm_mod.record_sentence(sm), 400).rstrip(".")))
+            else:
+                rows.append(Row(sid, BAD, f"The stop means in ROBOT.md cannot be used ({safe_text(sm.problem, 160)}). "
+                                          f"Run: {STOP_MEANS_SET}", where))
         elif sid == "baseline":
             if done:
                 rows.append(Row(sid, OK, "Rest pose recorded"))
@@ -552,11 +583,12 @@ def checklist(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
                 status = safe_text(lc.get("status"), 24)
                 rows.append(Row(sid, TODO, STEP_TODO[sid] + (f" (now: {status})" if status else ""), where))
         elif sid == "estop_statement":
+            signed = "E-stop statement signed" if sm.hardwired or not sm.usable else "Stop statement signed"
             if done:
                 until = until_text(ts, statement.get("expires_at_ms"))
-                rows.append(Row(sid, OK, "E-stop statement signed" + (f", good until {until}" if until else "")))
+                rows.append(Row(sid, OK, signed + (f", good until {until}" if until else "")))
             else:
-                rows.append(Row(sid, TODO, STEP_TODO[sid], where))
+                rows.append(Row(sid, TODO, statement_todo(sm), where))
         elif sid == "evidence":
             if done:
                 rows.append(Row(sid, OK, "Check run recorded" if tier == "L0_OBSERVE"
@@ -603,7 +635,10 @@ def next_line(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
     if approvals_problem(ready) is not None:
         return APPROVALS_NEXT[approvals_problem(ready) or "not_installed"]
     if nxt == "hold_latched":
-        return "robot-gate hold release (a person at the robot, with the red E-stop within reach)"
+        sm = bringup.stop_means_of(ready)
+        if sm.hardwired or not sm.usable:
+            return "robot-gate hold release (a person at the robot, with the red E-stop within reach)"
+        return f"robot-gate hold release (a person at the robot{'' if sm.kind == sm_mod.NONE else ', ' + sm_mod.reach_words(sm)})"
     if motors_on_problem(ready):
         return MOTORS_ON_NEXT
     if pc.manifest_invalid(ready):
@@ -624,13 +659,30 @@ def next_line(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
     if nxt == "live_check":
         return "robot-gate go-live (a person at the robot), or Run the live check on the phone"
     if nxt == "estop_statement":
-        return "on the phone, test the red E-stop, then sign the statement"
+        sm = bringup.stop_means_of(ready)
+        if sm.hardwired or not sm.usable:
+            return "on the phone, test the red E-stop, then sign the statement"
+        if sm.kind == sm_mod.NONE:
+            return "on the phone, confirm the recorded decision (no stop device) and sign the statement"
+        return "at the arm, test the stop means; then on the phone, sign the statement"
     if nxt == "arm":
         return "on the phone, turn on the motors"
     if nxt == "ready":
         return None if link else "robot-gate phone on, so the phone can reach this robot"
     where = next((s["where"] for s in _steps(ready) if s["id"] == nxt), "robot")
     return "robot-gate go-live (a person at the robot)" if where == "robot" else "on the phone (HearAura: Robot, Go live)"
+
+
+def statement_todo(sm: sm_mod.StopMeans) -> str:
+    """The statement step's words, for the stop means ROBOT.md declares."""
+    if sm.hardwired or not sm.usable:
+        return STEP_TODO["estop_statement"]
+    if sm.kind == sm_mod.NONE:
+        reason = safe_text(sm.reason, 200).rstrip(".")
+        return f"Confirm the recorded decision: no stop device (reason: {reason}), then sign the statement"
+    if sm.kind == sm_mod.POWER_SWITCH:
+        return "Test the power switch (the servos go limp), then sign the statement"
+    return "Test unplugging the robot (the servos go limp), then sign the statement"
 
 
 def approvals_problem(ready: dict[str, Any]) -> str | None:
@@ -685,7 +737,7 @@ def phone_lines(ready: dict[str, Any]) -> list[str]:
         return []  # at L3 the phone can only lower the level (L3_SENTENCE says so)
     todo = []
     if step_done(ready, "estop_statement") is False:
-        todo.append(STEP_TODO["estop_statement"] + ".")
+        todo.append(statement_todo(bringup.stop_means_of(ready)) + ".")
     if step_done(ready, "arm") is False:
         tier = safe_text(ready.get("tier"), 32)
         at = "L1 · ATOMIC ASSIST" if tier in ("", "L0_OBSERVE") else tier
@@ -1000,6 +1052,133 @@ def estop_counts(device: dict[str, Any]) -> bool:
     return isinstance(did, str) and bool(did) and not _is_placeholder(device.get("location"))
 
 
+@dataclass
+class _ManifestEdit:
+    """One read of ROBOT.md, verified, for a person's edit that is re-signed (``estop add``,
+    ``stop-means set``)."""
+
+    cell: Path
+    cfg: Any
+    md: Path
+    key_path: Path
+    pub: Any
+    first: bytes
+    text: str
+    command: str
+    gate: Gate | None
+
+    @property
+    def word(self) -> str:
+        return self.command.removeprefix("robot-gate ")
+
+    def busy(self) -> EstopRefused:
+        return EstopRefused("Another program is changing ROBOT.md now (it holds the manifest lock). Nothing was "
+                            f"changed. Run {self.command} again.", 1)
+
+
+def _refuse_if_moving(gate: Gate | None) -> None:
+    if gate is None:
+        return
+    armed, full_auto, answers = gate_motion_now(gate)
+    if armed or full_auto:
+        raise EstopRefused(ARMED_SENTENCE, 1)
+    if not answers and pl.gate_listener_state(gate.port, os.getuid()) != "none":
+        raise EstopRefused("The gate did not say whether the robot is armed, so ROBOT.md was not changed.", 1)
+
+
+def _begin_manifest_edit(cell: Path, *, gate: Gate | None, command: str) -> _ManifestEdit:
+    """Refuse while armed or in full auto; find the cell's key files; read ROBOT.md once,
+    under the manifest lock, and check that this same text carries a footer that verifies with
+    the cell's public key. Raises :class:`EstopRefused` with a plain sentence."""
+    from . import pqsig
+    from .gate import GateConfig, _resolve_signing_key_path, resolve_key_file
+    from .manifest import SIG_RE, verify_manifest_text
+
+    _refuse_if_moving(gate)
+    cell = Path(cell)
+    shown = shlex.quote(str(cell))
+    try:
+        cfg = GateConfig.load(cell / "gate.yaml")
+    except (OSError, ValueError) as exc:
+        raise EstopRefused(f"{cell} is not a robot-gate cell ({type(exc).__name__}). "
+                           f"Run: robot-gate init --dir {shown}", 2) from None
+    md = cell / cfg.manifest_path
+    key_path, _src = _resolve_signing_key_path(cell, cfg.private_key_path)
+    if key_path is None or not Path(key_path).exists():
+        raise EstopRefused("The cell has no signing key, so ROBOT.md cannot be re-signed. "
+                           "Run: robot-gate init --sign", 2)
+    pub_path = resolve_key_file(cell / cfg.public_key_path) if cfg.public_key_path else None
+    pub, pub_problem = pqsig.try_load_public_keys(pub_path)
+    if pub is None:
+        raise EstopRefused(f"The cell's public key cannot be read ({safe_text(pub_problem, 120)}), so ROBOT.md's "
+                           "signature cannot be checked. Nothing was changed.", 2)
+    ctx = _ManifestEdit(cell, cfg, md, Path(key_path), pub, b"", "", command, gate)
+    try:
+        with manifest_lock(cell):
+            first = md.read_bytes()
+    except ManifestBusy:
+        raise ctx.busy() from None
+    except ManifestLockLink:
+        raise EstopRefused(f"{LOCK_LINK_SENTENCE} Nothing was changed.", 2) from None
+    except OSError as exc:
+        raise EstopRefused(f"Could not read {md} ({type(exc).__name__}). Nothing was changed.", 2) from None
+    try:
+        text = first.decode("utf-8")
+    except UnicodeDecodeError:
+        raise EstopRefused("ROBOT.md is not UTF-8 text. Nothing was changed.", 2) from None
+    if not SIG_RE.search(text):
+        raise EstopRefused(f"ROBOT.md is not signed, so {ctx.word} will not sign it: that would sign text nobody "
+                           f"checked. Check it, then sign it yourself: robot-gate sign --dir {shown}", 1)
+    before = verify_manifest_text(text, pub, expected_kid=cfg.signing_kid)
+    if not before.valid:
+        raise EstopRefused(
+            f"ROBOT.md's signature does not verify now, so {ctx.word} did not re-sign it: that would sign a "
+            f"change nobody checked. Check it, then sign it yourself: robot-gate sign --dir {shown}", 1)
+    ctx.first, ctx.text = first, text
+    return ctx
+
+
+def _finish_manifest_edit(ctx: _ManifestEdit, new_text: str, accept: Callable[[str], str | None]) -> bool:
+    """Sign ``new_text`` in memory, verify it, check it with ``accept`` (a refusal sentence or
+    None), and replace ROBOT.md in one atomic step, all under the manifest lock and only while
+    the file still holds the exact bytes read first. Returns whether the written file verifies.
+    Any failure leaves the file as it was and raises :class:`EstopRefused`."""
+    from .gate import atomic_write_text
+    from .manifest import verify_manifest_text
+
+    _refuse_if_moving(ctx.gate)  # once more, right before the write
+    changed = (CHANGED_WHILE_TYPING if ctx.command == ESTOP_ADD else
+               f"ROBOT.md changed while you were typing. Nothing was changed. Run {ctx.command} again.")
+    with pc._signals_ignored():  # Ctrl-C cannot cut the replace short
+        try:
+            with manifest_lock(ctx.cell):
+                if ctx.md.read_bytes() != ctx.first:
+                    raise EstopRefused(changed, 1)
+                signed = sign_manifest_text(new_text, ctx.key_path, ctx.cfg.signing_kid)
+                check = verify_manifest_text(signed, ctx.pub, expected_kid=ctx.cfg.signing_kid)
+                if not check.valid:
+                    raise EstopRefused("The new signature does not verify with the cell's public key, so ROBOT.md "
+                                       "was not changed. Check the cell's key files.", 1)
+                refusal = accept(signed)
+                if refusal:
+                    raise EstopRefused(refusal, 1)
+                atomic_write_text(ctx.md, signed)
+        except EstopRefused:
+            raise
+        except ManifestBusy:
+            raise ctx.busy() from None
+        except ManifestLockLink:
+            raise EstopRefused(f"{LOCK_LINK_SENTENCE} Nothing was changed.", 2) from None
+        except Exception as exc:  # noqa: BLE001 - the replace is the last step: before it nothing changed
+            raise EstopRefused(f"ROBOT.md was not changed: signing or writing it failed ({type(exc).__name__}).",
+                               1) from None
+    try:
+        return verify_manifest_text(ctx.md.read_text(encoding="utf-8"), ctx.pub,
+                                    expected_kid=ctx.cfg.signing_kid).valid
+    except (OSError, ValueError):
+        return False
+
+
 def add_estop(cell: Path, term: Any, *, gate: Gate | None, label: str | None = None,
               location: str | None = None) -> EstopResult:
     """Declare the red E-stop in ROBOT.md and re-sign it, as GC-A1 section 4 says: the device
@@ -1021,65 +1200,12 @@ def add_estop(cell: Path, term: Any, *, gate: Gate | None, label: str | None = N
       gate counts.
 
     Refused while the gate reports armed or full auto, or does not answer while something
-    holds its port. Raises :class:`EstopRefused`."""
-    from . import pqsig
-    from .gate import GateConfig, _resolve_signing_key_path, atomic_write_text, resolve_key_file
-    from .manifest import SIG_RE, verify_manifest_text
+    holds its port. Raises :class:`EstopRefused`. The read and the write are shared with
+    ``robot-gate stop-means set`` (:func:`_begin_manifest_edit`, :func:`_finish_manifest_edit`)."""
     from .pairing import add_estop_device_to_manifest_text
 
-    def refuse_if_moving() -> None:
-        if gate is None:
-            return
-        armed, full_auto, answers = gate_motion_now(gate)
-        if armed or full_auto:
-            raise EstopRefused(ARMED_SENTENCE, 1)
-        if not answers and pl.gate_listener_state(gate.port, os.getuid()) != "none":
-            raise EstopRefused("The gate did not say whether the robot is armed, so ROBOT.md was not changed.", 1)
-
-    refuse_if_moving()
-    cell = Path(cell)
-    shown = shlex.quote(str(cell))
-    try:
-        cfg = GateConfig.load(cell / "gate.yaml")
-    except (OSError, ValueError) as exc:
-        raise EstopRefused(f"{cell} is not a robot-gate cell ({type(exc).__name__}). "
-                           f"Run: robot-gate init --dir {shown}", 2) from None
-    md = cell / cfg.manifest_path
-    key_path, _src = _resolve_signing_key_path(cell, cfg.private_key_path)
-    if key_path is None or not Path(key_path).exists():
-        raise EstopRefused("The cell has no signing key, so ROBOT.md cannot be re-signed. "
-                           "Run: robot-gate init --sign", 2)
-    pub_path = resolve_key_file(cell / cfg.public_key_path) if cfg.public_key_path else None
-    pub, pub_problem = pqsig.try_load_public_keys(pub_path)
-    if pub is None:
-        raise EstopRefused(f"The cell's public key cannot be read ({safe_text(pub_problem, 120)}), so ROBOT.md's "
-                           "signature cannot be checked. Nothing was changed.", 2)
-
-    def read_locked() -> bytes:
-        try:
-            with manifest_lock(cell):
-                return md.read_bytes()
-        except ManifestBusy:
-            raise EstopRefused("Another program is changing ROBOT.md now (it holds the manifest lock). Nothing was "
-                               "changed. Run robot-gate estop add again.", 1) from None
-        except ManifestLockLink:
-            raise EstopRefused(f"{LOCK_LINK_SENTENCE} Nothing was changed.", 2) from None
-        except OSError as exc:
-            raise EstopRefused(f"Could not read {md} ({type(exc).__name__}). Nothing was changed.", 2) from None
-
-    first = read_locked()
-    try:
-        text = first.decode("utf-8")
-    except UnicodeDecodeError:
-        raise EstopRefused("ROBOT.md is not UTF-8 text. Nothing was changed.", 2) from None
-    if not SIG_RE.search(text):
-        raise EstopRefused("ROBOT.md is not signed, so estop add will not sign it: that would sign text nobody "
-                           f"checked. Check it, then sign it yourself: robot-gate sign --dir {shown}", 1)
-    before = verify_manifest_text(text, pub, expected_kid=cfg.signing_kid)
-    if not before.valid:
-        raise EstopRefused(
-            "ROBOT.md's signature does not verify now, so estop add did not re-sign it: that would sign a "
-            f"change nobody checked. Check it, then sign it yourself: robot-gate sign --dir {shown}", 1)
+    ctx = _begin_manifest_edit(cell, gate=gate, command=ESTOP_ADD)
+    text = ctx.text
     try:
         devices = estop_devices_in(text)
     except Exception as exc:  # noqa: BLE001 - a manifest that does not parse is refused in one line
@@ -1106,36 +1232,14 @@ def add_estop(cell: Path, term: Any, *, gate: Gate | None, label: str | None = N
             new_text, dev_id = add_estop_device_to_manifest_text(text, label=label, location=location)
     except ValueError as exc:
         raise EstopRefused(f"ROBOT.md was not changed: {safe_text(exc, 200)}.", 2) from None
-    refuse_if_moving()  # once more, right before the write
-    with pc._signals_ignored():  # Ctrl-C cannot cut the replace short
-        try:
-            with manifest_lock(cell):
-                if md.read_bytes() != first:
-                    raise EstopRefused(CHANGED_WHILE_TYPING, 1)
-                signed = sign_manifest_text(new_text, Path(key_path), cfg.signing_kid)
-                check = verify_manifest_text(signed, pub, expected_kid=cfg.signing_kid)
-                if not check.valid:
-                    raise EstopRefused("The new signature does not verify with the cell's public key, so ROBOT.md "
-                                       "was not changed. Check the cell's key files.", 1)
-                written = [d for d in estop_devices_in(signed) if str(d.get("id")) == dev_id]
-                if not (written and estop_counts(written[0])):
-                    raise EstopRefused("The new entry would not count as a declared E-stop, so ROBOT.md was not "
-                                       "changed.", 1)
-                atomic_write_text(md, signed)
-        except EstopRefused:
-            raise
-        except ManifestBusy:
-            raise EstopRefused("Another program is changing ROBOT.md now (it holds the manifest lock). Nothing was "
-                               "changed. Run robot-gate estop add again.", 1) from None
-        except ManifestLockLink:
-            raise EstopRefused(f"{LOCK_LINK_SENTENCE} Nothing was changed.", 2) from None
-        except Exception as exc:  # noqa: BLE001 - the replace is the last step: before it nothing changed
-            raise EstopRefused(f"ROBOT.md was not changed: signing or writing it failed ({type(exc).__name__}).",
-                               1) from None
-    try:
-        after_ok = verify_manifest_text(md.read_text(encoding="utf-8"), pub, expected_kid=cfg.signing_kid).valid
-    except (OSError, ValueError):
-        after_ok = False
+
+    def accept(signed: str) -> str | None:
+        written = [d for d in estop_devices_in(signed) if str(d.get("id")) == dev_id]
+        if not (written and estop_counts(written[0])):
+            return "The new entry would not count as a declared E-stop, so ROBOT.md was not changed."
+        return None
+
+    after_ok = _finish_manifest_edit(ctx, new_text, accept)
     return EstopResult(dev_id, label, location, bool(placeholder), bool(after_ok))
 
 
@@ -1171,38 +1275,10 @@ def cmd_estop_add(args: Any, out: TextIO | None = None, *, stdin: Any = None, st
         return 2
     globals()["_limit_core_dumps"]()
     try:
-        try:
-            gate, probe = _resolve(args, term)
-        except pl.LinkSetupError as exc:
-            term.line(f"{BAD} {exc}")
-            return 2
-        if probe.listener == "other":
-            term.line(f"{BAD} 127.0.0.1:{gate.port} is held by another user. Nothing was changed.")
-            term.line(pc.SEPARATE_USER_LINE)
-            return 2
-        g: Gate | None = gate
-        if probe.health is None:
-            g = None if probe.listener == "none" else gate
-            if g is None:
-                term.line(f"{NOTE} The gate is not running. It reads ROBOT.md again when it starts.")
-        else:
-            problem = pc.version_problem(probe.trusted_health)
-            if problem:
-                term.line(f"{BAD} {problem}")
-                return 2
-        arg_dir = getattr(args, "dir", None)
-        cell = pc.resolve_cell_dir(arg_dir, probe.trusted_health)
-        ws = (probe.trusted_health or {}).get("workspace")
-        if isinstance(ws, str) and ws and not pc._same_dir(ws, cell):
-            term.line(f"{BAD} The gate on {gate.url} serves {safe_text(ws, 200)}, not {cell}. "
-                      f"Run this again with --dir {shlex.quote(ws)}.")
-            return 2
-        if not (cell / "gate.yaml").is_file():
-            term.line(f"{BAD} {cell} is not a robot-gate cell (no gate.yaml). "
-                      f"Run: robot-gate init --dir {shlex.quote(str(cell))}")
-            return 2
-        if not pc.close_loose_secrets(cell, ESTOP_ADD, term, stdin=term.inp, stdout=term.out, ask=term.ask):
-            return 2
+        found = _person_cell(args, term, ESTOP_ADD)
+        if isinstance(found, int):
+            return found
+        cell, g = found
         res = add_estop(cell, term, gate=g, label=getattr(args, "label", None),
                         location=getattr(args, "location", None))
     except EstopRefused as exc:
@@ -1220,6 +1296,271 @@ def cmd_estop_add(args: Any, out: TextIO | None = None, *, stdin: Any = None, st
     for ln in _estop_lines(res):
         term.line(ln)
     term.line(HOLD_LINE)
+    term.line("Next: robot-gate go-live")
+    return 0 if res.signature_ok else 1
+
+
+# --- robot-gate stop-means set ----------------------------------------------------------------
+
+#: The menu of ``robot-gate stop-means set``, in order.
+STOP_MEANS_MENU = [
+    (sm_mod.HARDWIRED, "a hardwired E-stop (a red button that cuts servo power)"),
+    (sm_mod.POWER_SWITCH, "the robot's power switch"),
+    (sm_mod.BATTERY_OR_UNPLUG, "unplugging the robot or taking out its battery"),
+    (sm_mod.NONE, "no stop device (the risk assessment decided the robot does not need one)"),
+]
+STOP_MEANS_KIND_QUESTION = "Type 1-4 (or the kind's name): "
+STOP_MEANS_REASON_NONE = ("Why does this robot need no stop device? Type the decision from your risk assessment "
+                          "(required): ")
+STOP_MEANS_REASON_OTHER = "Reason or note (optional, press Enter to skip): "
+STOP_MEANS_BY_QUESTION = "Your name (who decided) [{default}]: "
+STOP_MEANS_CONFIRM = "Type yes to write this into ROBOT.md and re-sign it: "
+STOP_MEANS_VOIDS = "This voids the live check and the stop statement."
+
+
+@dataclass
+class StopMeansResult:
+    stop_means: sm_mod.StopMeans
+    changed: bool
+    signature_ok: bool
+
+
+def _today() -> str:
+    return time.strftime("%Y-%m-%d", time.localtime(now()))
+
+
+def _pick_kind(term: Any, given: str | None) -> str:
+    def match(got: str) -> str | None:
+        got = got.strip().lower()
+        for i, (kind, _words) in enumerate(STOP_MEANS_MENU, 1):
+            if got in (str(i), kind):
+                return kind
+        return None
+
+    if given is not None:
+        kind = match(given)
+        if kind is None:
+            raise EstopRefused(f"--kind must be one of {', '.join(sm_mod.KINDS)}. Nothing was changed.", 2)
+        return kind
+    term.line("How does a person stop this robot?")
+    for i, (kind, words) in enumerate(STOP_MEANS_MENU, 1):
+        term.line(f"  {i}. {kind}: {words}")
+    term.line("  A software HOLD is not a stop means and is not offered here.")
+    for _ in range(3):
+        kind = match(term.ask(STOP_MEANS_KIND_QUESTION))
+        if kind is not None:
+            return kind
+        term.line(f"{BAD} Type a number from 1 to 4, or one of: {', '.join(sm_mod.KINDS)}.")
+    raise EstopRefused("No stop means was chosen. Nothing was changed.", 2)
+
+
+def _clean_reason(kind: str, value: str) -> str | None:
+    text = value.strip()
+    if len(text) > sm_mod.TEXT_MAX:
+        raise ValueError(f"the reason is longer than {sm_mod.TEXT_MAX} characters")
+    if text and not text.isprintable():
+        raise ValueError("the reason has a character that is not printable")
+    problem = sm_mod.check_reason(kind, text or None)
+    if problem:
+        raise ValueError(problem)
+    return text or None
+
+
+def _pick_reason(term: Any, kind: str, given: str | None) -> str | None:
+    if given is not None:
+        try:
+            return _clean_reason(kind, given)
+        except ValueError as exc:
+            raise EstopRefused(f"{str(exc)[0].upper()}{str(exc)[1:]}. Nothing was changed.", 2) from None
+    question = STOP_MEANS_REASON_NONE if kind == sm_mod.NONE else STOP_MEANS_REASON_OTHER
+    for _ in range(3):
+        try:
+            return _clean_reason(kind, term.ask(question))
+        except ValueError as exc:
+            term.line(f"{BAD} {str(exc)[0].upper()}{str(exc)[1:]}. Type it again.")
+    raise EstopRefused("No usable reason was typed. Nothing was changed.", 2)
+
+
+def _pick_name(term: Any, given: str | None, env: dict[str, str]) -> str:
+    def clean(value: str) -> str:
+        text = value.strip()
+        if not text or len(text) > sm_mod.NAME_MAX or not text.isprintable():
+            raise ValueError(f"a name of 1 to {sm_mod.NAME_MAX} printable characters is needed")
+        return text
+
+    if given is not None:
+        try:
+            return clean(given)
+        except ValueError as exc:
+            raise EstopRefused(f"--by: {exc}. Nothing was changed.", 2) from None
+    default = _operator_default(env)
+    for _ in range(3):
+        got = term.ask(STOP_MEANS_BY_QUESTION.format(default=default))
+        try:
+            return clean(got or default)
+        except ValueError as exc:
+            term.line(f"{BAD} {str(exc)[0].upper()}{str(exc)[1:]}. Type it again.")
+    raise EstopRefused("No usable name was typed. Nothing was changed.", 2)
+
+
+def stop_means_text(md_text: str, *, kind: str, reason: str | None, decided_by: str, decided_at: str) -> str:
+    """``md_text`` with ``safety.stop_means`` set (every other key kept); signature footer
+    dropped (the caller re-signs). Through the same writer as enrollment and ``estop add``.
+    Raises ``ValueError``."""
+    from .pairing import _quoted, edit_manifest_safety_text
+
+    if kind not in sm_mod.KINDS:
+        raise ValueError(f"the kind must be one of {', '.join(sm_mod.KINDS)}")
+    problem = sm_mod.check_reason(kind, reason)
+    if problem:
+        raise ValueError(problem)
+
+    def edit(safety: Any) -> None:
+        entry: dict[str, Any] = {"kind": kind}
+        if reason:
+            entry["reason"] = _quoted(reason)
+        entry["decided_by"] = _quoted(decided_by)
+        entry["decided_at"] = _quoted(decided_at)
+        safety["stop_means"] = entry
+
+    return edit_manifest_safety_text(md_text, edit)
+
+
+def set_stop_means(cell: Path, term: Any, *, gate: Gate | None, kind: str | None = None,
+                   reason: str | None = None, by: str | None = None,
+                   env: dict[str, str] | None = None) -> StopMeansResult:
+    """Record the robot's stop means in ROBOT.md (``safety.stop_means``) and re-sign it, with
+    the same guarantees as ``estop add`` (one verified read under the manifest lock, the same
+    bytes again before the write, sign in memory, verify, one atomic replace). The person picks
+    the kind, types the reason (required for ``none``) and their name, sees the sentence that
+    will be recorded, and types yes. Refused while armed or in full auto. Raises
+    :class:`EstopRefused`."""
+    env = dict(os.environ) if env is None else env
+    ctx = _begin_manifest_edit(cell, gate=gate, command=STOP_MEANS_SET)
+    try:
+        current = sm_mod.from_manifest_text(ctx.text)
+        ids = [str(d.get("id")) for d in estop_devices_in(ctx.text) if estop_counts(d)]
+    except Exception as exc:  # noqa: BLE001 - a manifest that does not parse is refused in one line
+        raise EstopRefused(f"ROBOT.md does not parse ({type(exc).__name__}). Nothing was changed.", 2) from None
+    now_words = sm_mod.record_sentence(current, ids if current.hardwired else None)
+    term.line(f"{NOTE} ROBOT.md now: {safe_text(now_words, 400)}"
+              + ("" if current.present else " (no stop_means entry: a hardwired E-stop is assumed)"))
+    chosen = _pick_kind(term, kind)
+    why = _pick_reason(term, chosen, reason)
+    name = _pick_name(term, by, env)
+    date = _today()
+    planned = sm_mod.StopMeans(kind=chosen, reason=why, decided_by=name, decided_at=date, present=True)
+    term.line(f"{NOTE} This will be recorded: {safe_text(sm_mod.record_sentence(planned, ids or None), 400)}")
+    if chosen == sm_mod.HARDWIRED and not ids:
+        term.line(f"{NOTE} No E-stop is declared yet. After this, declare it: {ESTOP_ADD}")
+    if chosen != sm_mod.HARDWIRED and ids:
+        term.line(f"{NOTE} The E-stop entries in safety.estop.devices stay in ROBOT.md; they are not used while the "
+                  "stop means is not a hardwired E-stop.")
+    term.line(f"{NOTE} {STOP_MEANS_VOIDS} The gate records what you declare; the decision and the risk assessment "
+              "are yours.")
+    if term.ask(STOP_MEANS_CONFIRM).strip().lower() not in ("y", "yes"):
+        raise EstopRefused("Not confirmed. Nothing was changed.", 1)
+    try:
+        new_text = stop_means_text(ctx.text, kind=chosen, reason=why, decided_by=name, decided_at=date)
+    except ValueError as exc:
+        raise EstopRefused(f"ROBOT.md was not changed: {safe_text(exc, 200)}.", 2) from None
+    from .manifest import _strip_sig_footer
+
+    if _strip_sig_footer(new_text)[0].rstrip("\n") == _strip_sig_footer(ctx.text)[0].rstrip("\n"):
+        return StopMeansResult(planned, False, True)
+
+    def accept(signed: str) -> str | None:
+        got = sm_mod.from_manifest_text(signed)
+        if not got.usable or (got.kind, got.reason, got.decided_by) != (chosen, why, name):
+            return "The new entry would not read back as typed, so ROBOT.md was not changed."
+        return None
+
+    ok = _finish_manifest_edit(ctx, new_text, accept)
+    return StopMeansResult(planned, True, bool(ok))
+
+
+def _person_cell(args: Any, term: Any, command: str) -> tuple[Path, Gate | None] | int:
+    """The cell folder and the gate (None when it is not running) for a person's ROBOT.md edit,
+    or an exit code after a refusal line. Shared by ``estop add`` and ``stop-means set``."""
+    try:
+        gate, probe = _resolve(args, term)
+    except pl.LinkSetupError as exc:
+        term.line(f"{BAD} {exc}")
+        return 2
+    if probe.listener == "other":
+        term.line(f"{BAD} 127.0.0.1:{gate.port} is held by another user. Nothing was changed.")
+        term.line(pc.SEPARATE_USER_LINE)
+        return 2
+    g: Gate | None = gate
+    if probe.health is None:
+        g = None if probe.listener == "none" else gate
+        if g is None:
+            term.line(f"{NOTE} The gate is not running. It reads ROBOT.md again when it starts.")
+    else:
+        problem = pc.version_problem(probe.trusted_health)
+        if problem:
+            term.line(f"{BAD} {problem}")
+            return 2
+    arg_dir = getattr(args, "dir", None)
+    cell = pc.resolve_cell_dir(arg_dir, probe.trusted_health)
+    ws = (probe.trusted_health or {}).get("workspace")
+    if isinstance(ws, str) and ws and not pc._same_dir(ws, cell):
+        term.line(f"{BAD} The gate on {gate.url} serves {safe_text(ws, 200)}, not {cell}. "
+                  f"Run this again with --dir {shlex.quote(ws)}.")
+        return 2
+    if not (cell / "gate.yaml").is_file():
+        term.line(f"{BAD} {cell} is not a robot-gate cell (no gate.yaml). "
+                  f"Run: robot-gate init --dir {shlex.quote(str(cell))}")
+        return 2
+    if not pc.close_loose_secrets(cell, command, term, stdin=term.inp, stdout=term.out, ask=term.ask):
+        return 2
+    return cell, g
+
+
+def cmd_stop_means_set(args: Any, out: TextIO | None = None, *, stdin: Any = None, stdout: Any = None,
+                       env: dict[str, str] | None = None, term: Any = None) -> int:
+    """`robot-gate stop-means set`: record how a person stops this robot (``safety.stop_means``
+    in ROBOT.md) and re-sign it. For a person at the robot only: refused without a terminal, in
+    an AI agent session, while armed or in full auto. No HTTP route, MCP tool or agent path
+    changes the stop means. Exit 0 done, 1 refused, 2 setup or usage problem."""
+    env = dict(os.environ) if env is None else env
+    if term is None:
+        term = pc.PairTerminal(stdin if stdin is not None else sys.stdin,
+                               stdout if stdout is not None else (out if out is not None else sys.stdout), env)
+    refusal = pc.person_only(STOP_MEANS_SET, stdin=term.inp, stdout=term.out, env=env)
+    if refusal:
+        term.line(refusal)
+        return 2
+    globals()["_limit_core_dumps"]()
+    try:
+        found = _person_cell(args, term, STOP_MEANS_SET)
+        if isinstance(found, int):
+            return found
+        cell, g = found
+        res = set_stop_means(cell, term, gate=g, kind=getattr(args, "kind", None),
+                             reason=getattr(args, "reason", None), by=getattr(args, "by", None), env=env)
+    except EstopRefused as exc:
+        term.line(f"{BAD} {exc}")
+        if str(exc) == ARMED_SENTENCE:
+            term.line(f"Next: {STOP_MEANS_SET} (once the robot is disarmed)")
+        return exc.code
+    except KeyboardInterrupt:
+        term.line("")
+        term.line(f"{NOTE} Stopped. ROBOT.md was not changed.")
+        return 1
+    except Exception as exc:  # noqa: BLE001 - set_stop_means changes ROBOT.md only in its last, guarded step
+        term.line(f"{BAD} {STOP_MEANS_SET} stopped on an unexpected error ({type(exc).__name__}). "
+                  "ROBOT.md was not changed.")
+        return 1
+    if not res.changed:
+        term.line(f"{OK} ROBOT.md already records this stop means. Nothing was changed.")
+        return 0
+    term.line(f"{OK} Recorded in ROBOT.md: {safe_text(sm_mod.record_sentence(res.stop_means), 400)}")
+    if res.signature_ok:
+        term.line(f"{OK} ROBOT.md was re-signed with the cell key, and its signature verifies.")
+    else:
+        term.line(f"{BAD} ROBOT.md was re-signed, but its signature does not verify with the cell's public key.")
+    term.line(STOP_MEANS_VOIDS + " Run robot-gate go-live, then sign the stop statement on the phone.")
     term.line("Next: robot-gate go-live")
     return 0 if res.signature_ok else 1
 
@@ -1385,8 +1726,11 @@ class _GoLive:
             self.term.line(ln)
         st = bringup.now_step(steps)
         if st is not None and st["id"] == "estop_wire":
-            # The wiring is at the arm, and the statement after it is on the phone: say both.
-            self.term.line(bringup.handover_line(st) + " Then pick up the phone: " + bringup.ESTOP_STATEMENT_ACTION)
+            # The wiring (or the power test) is at the arm, and the statement after it is on the
+            # phone: say both.
+            nxt_st = next((x for x in steps if x.get("id") == "estop_statement"), None)
+            phone = nxt_st["action"] if nxt_st else bringup.ESTOP_STATEMENT_ACTION
+            self.term.line(bringup.handover_line(st) + " Then pick up the phone: " + phone)
             return
         self.term.line(bringup.handover_line(st))
 
@@ -1453,8 +1797,9 @@ class _GoLive:
         if no_approvals is not None:
             raise self.fail(no_approvals, 2)
         if ready.get("hold_latched") is True:
-            raise self.fail(HOLD_LATCHED, 1, [f"Next: robot-gate hold release --dir {shlex.quote(str(self.cell))}, "
-                                              "then robot-gate go-live"])
+            raise self.fail(hold_latched_sentence(ready), 1,
+                            [f"Next: robot-gate hold release --dir {shlex.quote(str(self.cell))}, "
+                             "then robot-gate go-live"])
         if pc.manifest_invalid(ready):
             raise self.fail(pc.MANIFEST_INVALID_SENTENCE.format(dir=shlex.quote(str(self.cell))), 1,
                             ["   Nothing was done."])
@@ -1488,6 +1833,12 @@ class _GoLive:
             t.line(RUN_PAIR)
             raise Stop(1)
 
+        # The stop means: a usable declaration of another kind counts as declared (the gate says
+        # so); one that cannot be used is fixed by a person with robot-gate stop-means set.
+        sm = bringup.stop_means_of(ready)
+        if step_done(ready, "estop_declare") is False and not sm.hardwired:
+            raise self.fail(f"The stop means in ROBOT.md cannot be used ({safe_text(sm.problem, 200)}).", 1,
+                            [f"Next: {STOP_MEANS_SET} --dir {shlex.quote(str(self.cell))}, then robot-gate go-live"])
         # The red E-stop.
         if step_done(ready, "estop_declare") is False:
             self.mark(NOTE, "The red E-stop is not declared in ROBOT.md yet. Declare it now.")
@@ -1537,7 +1888,7 @@ class _GoLive:
         # What is left on the phone.
         for ln in phone_lines(ready):
             t.line(ln)
-        t.line(HOLD_LINE)
+        t.line(hold_line(ready))
         nxt = ready.get("next")
         if nxt not in ("ready", None) and nxt in ("estop_statement", "arm"):
             t.line("Next: on the phone (HearAura: Robot, Go live)")
@@ -1610,7 +1961,7 @@ class _GoLive:
         now = self.ready()
         why = None
         if now.get("hold_latched") is True:
-            why = HOLD_LATCHED
+            why = hold_latched_sentence(now)
         elif pc.manifest_invalid(now):
             raise self.fail(pc.MANIFEST_INVALID_SENTENCE.format(dir=shlex.quote(str(self.cell))), 1,
                             [f"   {doing}"])
@@ -1830,6 +2181,24 @@ def cmd_go_live(args: Any, out: TextIO | None = None, *, stdin: Any = None, stdo
 HOLD_RELEASE = "robot-gate hold release"
 REACH_QUESTION = ("Is the red E-stop within your reach, and is the arm clear of people and things? "
                   "Type yes to release the HOLD: ")
+
+
+def reach_question(sm: sm_mod.StopMeans) -> str:
+    """REACH_QUESTION for the stop means ROBOT.md declares (word for word for a hardwired E-stop)."""
+    if sm.hardwired or not sm.usable:
+        return REACH_QUESTION
+    return f"{sm_mod.release_question(sm)} Type yes to release the HOLD: "
+
+
+def release_body(sm: sm_mod.StopMeans, operator: str) -> dict[str, Any]:
+    """The POST /v1/release body: what the person confirmed. ``physical_estop_verified: true``
+    only for a hardwired E-stop; for any other kind, the kind they confirmed."""
+    body: dict[str, Any] = {"tier": "commission", "operator": operator}
+    if sm.hardwired or not sm.usable:
+        body["physical_estop_verified"] = True
+    else:
+        body["stop_means_confirmed"] = sm.kind
+    return body
 OPERATOR_QUESTION = "Your name, for the audit log [{default}]: "
 RELEASED_LINE = ("The HOLD is released. The motors stay off: nothing moves until someone turns them on from the "
                  "phone.")
@@ -1849,11 +2218,14 @@ def cmd_hold_release(args: Any, out: TextIO | None = None, *, stdin: Any = None,
 
     It refuses without a terminal and inside an AI agent session (the check of go-live and
     ``phone pair``). It reads ``GET /v1/ready`` first and does nothing when no HOLD is on. It
-    asks the person to confirm that the red E-stop is within reach, finds the gate's clear
-    token the way ``phone pair`` does (every file the gate may have written, newest first,
-    proved with ``GET /v1/console/tls``), and sends the existing ``POST /v1/release`` with
-    ``tier: commission``, the person's name and ``physical_estop_verified: true``: the same
-    request the console page's release button sends, checked by the gate the same way. The
+    asks the person to confirm the stop means ROBOT.md declares (the red E-stop within reach;
+    or the power switch, the plug or battery, or, with no stop device, that they are at the
+    robot), finds the gate's clear token the way ``phone pair`` does (every file the gate may
+    have written, newest first, proved with ``GET /v1/console/tls``), and sends the existing
+    ``POST /v1/release`` with ``tier: commission``, the person's name and what they confirmed
+    (``physical_estop_verified: true`` for a hardwired E-stop only, else
+    ``stop_means_confirmed: <kind>``): the same request the console page's release button
+    sends, checked by the gate the same way. The
     token is never printed, logged, saved, put in argv or in the environment."""
     env = dict(os.environ) if env is None else env
     if term is None:
@@ -1906,13 +2278,17 @@ def cmd_hold_release(args: Any, out: TextIO | None = None, *, stdin: Any = None,
         plain = ready.get("plain") if isinstance(ready.get("plain"), dict) else {}
         said = safe_text(plain.get("hold"), 400).split(" To release it", 1)[0]
         term.line(f"{NOTE} {said or 'HOLD is on.'}")
-        term.line(f"{NOTE} Releasing the HOLD does not turn the motors on. Software HOLD is not an emergency stop "
-                  "(0 PL/SIL): the red E-stop is.")
+        sm = bringup.stop_means_of(ready)
+        if not sm.usable:
+            term.line(f"{BAD} The stop means in ROBOT.md cannot be used ({safe_text(sm.problem, 200)}). "
+                      f"Set it first: {STOP_MEANS_SET}. The HOLD stays on.")
+            return 2
+        term.line(f"{NOTE} Releasing the HOLD does not turn the motors on. {sm_mod.hold_note(sm)}")
         operator = safe_text(getattr(args, "by", None), 64)
         if not operator:
             default = _operator_default(env)
             operator = safe_text(term.ask(OPERATOR_QUESTION.format(default=default)), 64) or default
-        answer = term.ask(REACH_QUESTION).strip().lower()
+        answer = term.ask(reach_question(sm)).strip().lower()
         if answer not in ("y", "yes"):
             term.line(f"{NOTE} The HOLD stays on. Nothing was changed.")
             run.print_bringup()
@@ -1929,8 +2305,7 @@ def cmd_hold_release(args: Any, out: TextIO | None = None, *, stdin: Any = None,
             return 2
         token.replace(value, "file")
         value = ""
-        body = json.dumps({"tier": "commission", "operator": operator, "physical_estop_verified": True},
-                          separators=(",", ":")).encode("utf-8")
+        body = json.dumps(release_body(sm, operator), separators=(",", ":")).encode("utf-8")
         try:
             pl.check_gate_listener(gate.port, None)
             code, doc = pl.post_with_clear_token("/v1/release", body, token.get(), gate.port, timeout=10.0)

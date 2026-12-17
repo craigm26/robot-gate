@@ -854,6 +854,18 @@ def _render_compliance_dossier_html(manifest: dict[str, Any]) -> str:
             "<code>.robot-gate/changes/</code>. Run <code>robot-gate change</code> to record a baseline.</p>"
         )
 
+    # The stop means ROBOT.md declares (safety.stop_means), in the words the gate records.
+    sm_doc = manifest.get("stop_means") or {}
+    sm_html = ""
+    if isinstance(sm_doc, dict) and sm_doc.get("sentence"):
+        sm_html = (
+            "<h3>Stop Means Declared in ROBOT.md</h3>"
+            f"<p><strong>{e(str(sm_doc.get('sentence')))}</strong></p>"
+            f"<p class='muted'>Kind: <code>{e(str(sm_doc.get('kind')))}</code>. Recorded as a person declared it "
+            "(robot-gate stop-means set). Whether it is enough is the manufacturer's or integrator's decision in the "
+            "risk assessment; robot-gate does not judge it.</p>"
+        )
+
     # Build Hardware Safety Boundary detail block if present
     hb_doc = manifest.get("hardware_safety_boundary") or {}
     hb_html = ""
@@ -1285,6 +1297,7 @@ def _render_compliance_dossier_html(manifest: dict[str, Any]) -> str:
     </h2>
     <p>{e(str(hw['attestation']))}</p>
     <p class="muted"><strong>Software PL / SIL Credit Claimed:</strong> <code>{e(str(hw['pl_sil_credit_claimed']))}</code> (deterministic software boundary &amp; audit layer only).</p>
+    {sm_html}
     {hb_html}
     <h3>Mandatory Integrator &amp; EHS Verification Checklist</h3>
     <ul class="checklist">{checklist_li}</ul>
@@ -1695,6 +1708,30 @@ def generate_compliance_pack(
             "category": cat,
         }
 
+    # The stop means ROBOT.md declares (missing = hardwired E-stop), stated in plain words.
+    from . import stop_means as _sm
+
+    stop_means_now = _sm.from_manifest_data(loaded_manifest_data) if isinstance(loaded_manifest_data, dict) \
+        else _sm.StopMeans()
+    _sm_ids: list[str] = []
+    if isinstance(loaded_manifest_data, dict):
+        _saf = loaded_manifest_data.get("safety") if isinstance(loaded_manifest_data.get("safety"), dict) else {}
+        _est = _saf.get("estop") if isinstance(_saf.get("estop"), dict) else {}
+        _sm_ids = [str(d.get("id")) for d in (_est.get("devices") or [])
+                   if isinstance(d, dict) and isinstance(d.get("id"), str) and d.get("id")
+                   and not str(d.get("location") or "").lstrip().startswith("TODO")]
+    stop_means_doc = stop_means_now.to_dict(_sm_ids if stop_means_now.hardwired else None)
+    if stop_means_now.hardwired:
+        integrator_first_check = (
+            "Verify hardwired ISO 13850 E-stop removes actuator power independently of host OS and robot-gate."
+        )
+    else:
+        integrator_first_check = (
+            f"ROBOT.md declares: {stop_means_doc['sentence']} Check that this matches the cell's risk assessment "
+            "(an emergency stop is not required where it would not lessen the risk, EU 2023/1230 Annex III "
+            "1.2.4.3). A software HOLD is not a stop means."
+        )
+
     # 10. Assemble manifest body (before compliance_dossier.html hash & manifest_sha256)
     generated_at_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     manifest_body: dict[str, Any] = {
@@ -1827,8 +1864,9 @@ def generate_compliance_pack(
                 "status": "ATTESTED",
                 "pl_sil_credit_claimed": 0,
                 "attestation": ISO_13850_HARDWARE_BOUNDARY_ATTESTATION,
+                "declared_stop_means": stop_means_doc["sentence"],
                 "checklist_for_integrator": [
-                    "Verify hardwired ISO 13850 E-stop removes actuator power independently of host OS and robot-gate.",
+                    integrator_first_check,
                     "Verify ISO 13849-1:2023 safety relays / safety PLC wiring and Performance Level (PLd/PLe) calculations.",
                     "Complete application-specific ANSI/A3 R15.06-2025 / ISO 12100 hazard & risk assessment for the physical cell.",
                     "Confirm notified body / EU 2023/1230 Annex I conformity assessment obligations if AI/self-evolving software alters safety functions.",
@@ -2012,6 +2050,7 @@ def generate_compliance_pack(
     )
     manifest_body["profile"] = normalized_profile or "standard"
     manifest_body["lang"] = normalized_lang
+    manifest_body["stop_means"] = stop_means_doc
     manifest_body["change_history"] = change_history
     manifest_body["privacy_audit"] = scan_workspace_privacy(root, evidence_items, change_history)
     manifest_body["clauses"]["eu_2023_1230_machinery_regulation"]["controls"][
@@ -2211,6 +2250,7 @@ def generate_compliance_pack(
             envelope_sha256=env_sha_for_di,
             hardware_boundary=effective_hb_for_eu,
             generated_at_utc=generated_at_utc,
+            stop_means=stop_means_now,
         )
         _stage_generated(
             f"annex_iv/DIGITAL_INSTRUCTIONS_{normalized_lang.upper()}.md",

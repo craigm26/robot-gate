@@ -2,6 +2,54 @@
 
 ## [Unreleased]
 
+### Added
+
+- **The robot's stop means.** `ROBOT.md` can declare `safety.stop_means.kind`:
+  `hardwired_estop`, `power_switch`, `battery_or_unplug` or `none`, with `reason` (required,
+  not empty and not TODO, for `none`), `decided_by` and `decided_at`. Under EU 2023/1230
+  Annex III 1.2.4.3 an emergency stop is not required where it would not lessen the risk; the
+  manufacturer or integrator decides that in the risk assessment, and the gate records the
+  decision. A missing `stop_means` is `hardwired_estop`: every existing cell keeps exactly
+  today's behaviour (`safety.estop.devices`, `robot-gate estop add`, the E-stop statement).
+- `robot-gate stop-means set --dir <cell>` (`--kind`, `--reason`, `--by`): a person at the
+  robot picks the kind, types the reason for `none` and their name, sees the sentence that
+  will be recorded and types yes; `ROBOT.md` is written and re-signed with the same code as
+  `estop add` (manifest lock, verified first read, same bytes before the write, sign in memory,
+  atomic replace). Refused without a terminal, in an AI agent session, while armed and in full
+  auto. It voids the live check and the stop statement. No HTTP route, MCP tool or agent path
+  changes the stop means.
+- `GET /v1/ready` and `GET /v1/status` add `stop_means` (`kind`, `reason`, `decided_by`,
+  `decided_at`, `usable`, `problem`, `sentence`, `statement_version`, `statement_text`,
+  `release_question`); `plain` adds `stop_means`.
+- The checklist and go-live follow the kind. Hardwired: unchanged. `power_switch` and
+  `battery_or_unplug`: "At the arm: switch off / unplug the robot's power while it holds still
+  and check the servos go limp, then restore it." and a statement that this stop means was
+  tested. `none`: no wiring or test step; the statement step becomes "On the phone: ..., then
+  confirm the recorded decision: no stop device (reason: ...). Sign it." Step ids are the same
+  for every kind, and the statement step is never dropped.
+- A stop statement for any kind other than the hardwired E-stop: statement version
+  `stop-means-1`, `tool_args` with `stop_means_kind` and `statement_sha256` (the SHA-256 of the
+  exact words in `parameters.statement`), rebuilt from the signed `ROBOT.md` when the signature
+  arrives. A statement for one kind or reason never counts for another. Arming and promotion
+  still need a current statement for every kind.
+- The signed statement record (`hitl.estop_attest`, the gate-decision record), the compliance
+  bundle (manifest `stop_means`, the dossier, the ISO 13850 clause's `declared_stop_means` and
+  first integrator check) and the digital instructions (EN, DE, FR) state the kind, and for
+  `none` the reason and who decided: "No stop device. Owner's decision: <reason> (Craig,
+  2026-12-17)." For a robot with no hardwired E-stop the digital instructions replace the
+  E-stop steps with the declared stop means.
+
+### Changed
+
+- `robot-gate hold release` and the console's release ask about the declared stop means ("Is
+  the power switch within your reach, ...?"; for `none`: "Are you at the robot, ...?") and send
+  what was confirmed: `physical_estop_verified: true` for a hardwired E-stop only, else
+  `stop_means_confirmed: "<kind>"`. The gate checks the body against the declared kind; for a
+  robot with no hardwired E-stop it refuses `physical_estop_verified: true`, and it keeps the
+  HOLD while the stop means cannot be used. Hardwired cells: unchanged.
+- What the gate allows or refuses for moves is unchanged. A software HOLD is never a stop
+  means. Software only (0 PL/SIL).
+
 ## [0.12.0] - 2026-12-17
 
 ### Added

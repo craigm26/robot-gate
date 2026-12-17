@@ -26,8 +26,10 @@ same thread.
 A software HOLD (``/v1/hold``, ``/v1/estop``) never needs any approval.
 
 Every check here is software with no safety rating (0 PL/SIL). None of it
-replaces the hardwired ISO 13850 emergency stop. The E-stop attestation is a
-signed human statement, not machine verification of the stop.
+replaces the stop means ROBOT.md declares (a hardwired ISO 13850 E-stop where the
+risk assessment calls for one; see ``robot_gate.stop_means``). The E-stop
+attestation (the stop statement) is a signed human statement, not machine
+verification of the stop.
 """
 
 from __future__ import annotations
@@ -44,6 +46,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping
 
+from . import stop_means as _sm
 from .audit import append_audit_record, scan_audit_lines
 from .gate_decisions import (
     ALLOW as _GD_ALLOW,
@@ -308,17 +311,28 @@ class Attestation:
     robot_md_sha256: str
     accepted_at_ms: int
     voided_reason: str | None = None
+    #: The stop means ROBOT.md declared when the statement was signed (robot_gate.stop_means).
+    stop_means_kind: str = _sm.HARDWIRED
+    #: The stop means in one plain sentence (with the reason and who decided, for ``none``).
+    stop_means_sentence: str | None = None
+    #: The exact words signed, for a stop means other than a hardwired E-stop.
+    statement: str | None = None
 
     def public_view(self) -> dict[str, Any]:
-        return {
+        out = {
             "estop_attest_id": self.attest_id,
             "principal_id": self.principal_id,
             "stop_device_id": self.stop_device_id,
             "statement_version": self.statement_version,
             "expires_at_ms": self.expires_at_ms,
             "kind": "signed_human_statement",
+            "stop_means_kind": self.stop_means_kind,
+            "stop_means": self.stop_means_sentence,
             "note": "A signed statement by a person, not machine verification of the stop.",
         }
+        if self.statement is not None:
+            out["statement"] = self.statement
+        return out
 
 
 @dataclass
@@ -632,6 +646,15 @@ class HitlGate:
         entries = [dict(e) for e in raw if isinstance(e, dict)] if isinstance(raw, list) else []
         return tuple(approvers), entries, None, "approvers_verified"
 
+    def stop_means(self) -> _sm.StopMeans:
+        """``safety.stop_means`` from ROBOT.md. A missing entry (or a ROBOT.md that cannot be
+        read) is the hardwired E-stop, as before this field existed."""
+        try:
+            data = self._manifest_data()
+        except Exception:
+            return _sm.StopMeans()
+        return _sm.from_manifest_data(data)
+
     def estop_devices(self) -> list[dict[str, str]]:
         """``safety.estop.devices`` entries that carry an id: ``{"id", "label", "location"}``."""
         try:
@@ -816,9 +839,21 @@ class HitlGate:
     def request_estop_attestation(
         self, *, stop_device_id: str | None, auth_qr_session_id: str | None
     ) -> PendingItem:
-        """Issue the gate's PENDING_AUTH asking a person to attest the hardwired E-stop."""
+        """Issue the gate's PENDING_AUTH asking a person to sign the stop statement for the stop
+        means ROBOT.md declares: the hardwired E-stop (rcan.hitl's statement version "1", as
+        before), or the words of ``robot_gate.stop_means`` for any other kind. The kind comes
+        from the signed ROBOT.md only; nothing in the request can choose it."""
         if _rh is None:
             raise HitlDenied(CODE_UNAVAILABLE, "rcan>=3.11 (rcan.hitl) is not installed")
+        sm = self.stop_means()
+        if not sm.usable:
+            raise HitlDenied(
+                CODE_ESTOP_ATTESTATION_REQUIRED,
+                f"the stop means in ROBOT.md cannot be used ({sm.problem}); at the robot, run "
+                "robot-gate stop-means set",
+            )
+        if not sm.hardwired:
+            return self._request_stop_means_statement(sm, auth_qr_session_id=auth_qr_session_id)
         ids = self.estop_device_ids()
         placeholders = self.estop_placeholder_ids()
         if stop_device_id and stop_device_id in placeholders:
@@ -867,8 +902,65 @@ class HitlGate:
         )
         return item
 
+    def _request_stop_means_statement(self, sm: _sm.StopMeans, *, auth_qr_session_id: str | None) -> PendingItem:
+        """The PENDING_AUTH for a stop means other than a hardwired E-stop. Its ``tool_args``
+        (bound by the approval) name the kind and the SHA-256 of the exact words shown."""
+        key = self.cell_key()
+        args = _sm.tool_args(sm, auth_qr_session_id=auth_qr_session_id)
+        msg = _rh.build_pending_auth(
+            ruri=self.ruri(),
+            tool_name=TOOL_ESTOP_ATTEST,
+            tool_args=args,
+            proposer_id="gate:robot-gate",
+            model_id="none",
+            confidence=1.0,
+            session_token=self._session_token(),
+            display={"statement": _sm.statement_text(sm), "stop_means": _sm.record_sentence(sm)},
+            timestamp_ms=self.now_ms(),
+        )
+        signed = key.sign(msg)
+        item = PendingItem(
+            message=signed,
+            tool_name=TOOL_ESTOP_ATTEST,
+            tool_args=dict(args),
+            proposer_id="gate:robot-gate",
+            model_id="none",
+        )
+        with self._lock:
+            self._estop_request[self.cell_id()] = item
+        self._audit(
+            "hitl.estop_attest.request",
+            "PENDING",
+            {"message_id": item.message_id, "stop_means_kind": sm.kind, "thought_id": signed["thought_id"]},
+        )
+        return item
+
+    def _verify_stop_means_statement(self, authorization: Any, item: PendingItem, approvers: Any,
+                                     now: int) -> tuple[Any, _sm.StopMeans, str]:
+        """Check a signed stop statement for a stop means other than a hardwired E-stop: the
+        stop means ROBOT.md declares now must still give the exact ``tool_args`` the person
+        signed (same kind, same words). Returns (result, stop means, statement text)."""
+        sm = self.stop_means()
+        if not sm.usable or sm.hardwired:
+            raise HitlDenied(CODE_INVALID, "the stop means in ROBOT.md changed after the statement was asked for")
+        now_args = _sm.tool_args(sm, auth_qr_session_id=item.tool_args.get("auth_qr_session_id"))
+        if now_args != item.tool_args:
+            raise HitlDenied(CODE_INVALID, "the stop means in ROBOT.md changed after the statement was asked for")
+        res = _rh.verify_against_pending(
+            authorization,
+            pending=item.message,
+            approvers=approvers,
+            now_ms=now,
+            current_tool_args=now_args,
+            tool_name=TOOL_ESTOP_ATTEST,
+        )
+        if not res.accepted:
+            raise HitlDenied(self._code_for(res.reason), res.reason)
+        return res, sm, str(_sm.statement_text(sm))
+
     def submit_estop_attestation(self, authorization: Any) -> Attestation:
-        """Check and record a signed E-stop attestation. Raises :class:`HitlDenied`."""
+        """Check and record a signed stop statement (the E-stop attestation, or the statement
+        for the declared stop means). Raises :class:`HitlDenied`."""
         cell = self.cell_id()
         try:
             self._precheck(authorization)
@@ -877,6 +969,35 @@ class HitlGate:
             if item is None:
                 raise HitlDenied(CODE_NO_PENDING, "no E-stop attestation request is outstanding")
             approvers = self.approvers()
+            if item.tool_args.get("statement_version") == _sm.STATEMENT_VERSION:
+                now = self.now_ms()
+                res, sm, text = self._verify_stop_means_statement(authorization, item, approvers, now)
+                assert res.timestamp_ms is not None
+                expires = int(res.timestamp_ms + _rh.ESTOP_ATTEST_VALID_S * 1000)
+                if now > expires:
+                    raise HitlDenied(CODE_INVALID, "the stop statement has expired")
+                self._consume(res)
+                att_cmd = {"tool_name": TOOL_ESTOP_ATTEST, "pending_message_id": item.message_id,
+                           "tool_args": item.tool_args}
+                self.record_decision(
+                    principal=str(res.principal_id),
+                    authority=str(res.message_id),
+                    cmd=att_cmd,
+                    decision=_GD_ALLOW,
+                    applied={**att_cmd, "record": "self-attested", "stop_means": _sm.record_sentence(sm),
+                             "statement": text},
+                    strict=True,
+                )
+                return self._accept_attestation(
+                    cell, item,
+                    attest_id=str(res.message_id), principal_id=str(res.principal_id),
+                    stop_device_id=str(item.tool_args.get("stop_device_id")),
+                    statement_version=_sm.STATEMENT_VERSION, expires_at_ms=expires, now=now,
+                    sm=sm, statement=text,
+                )
+            sm = self.stop_means()
+            if not sm.hardwired:
+                raise HitlDenied(CODE_INVALID, "the stop means in ROBOT.md changed after the statement was asked for")
             ids = self.estop_device_ids()
             device = str(item.tool_args.get("stop_device_id") or "")
             if device not in ids:
@@ -900,15 +1021,29 @@ class HitlGate:
         except HitlDenied as exc:
             self._audit_deny("safety.estop_attest", exc, authorization)
             raise
+        return self._accept_attestation(
+            cell, item,
+            attest_id=str(res.message_id), principal_id=str(res.principal_id),
+            stop_device_id=str(res.stop_device_id), statement_version=str(res.statement_version),
+            expires_at_ms=int(res.expires_at_ms or 0), now=now, sm=sm, statement=None,
+        )
+
+    def _accept_attestation(self, cell: str, item: PendingItem, *, attest_id: str, principal_id: str,
+                            stop_device_id: str, statement_version: str, expires_at_ms: int, now: int,
+                            sm: _sm.StopMeans, statement: str | None) -> Attestation:
         md_sha, _ = self.manifest_hashes()
+        device_ids = [stop_device_id] if sm.hardwired else None
         att = Attestation(
-            attest_id=str(res.message_id),
-            principal_id=str(res.principal_id),
-            stop_device_id=str(res.stop_device_id),
-            statement_version=str(res.statement_version),
-            expires_at_ms=int(res.expires_at_ms or 0),
+            attest_id=attest_id,
+            principal_id=principal_id,
+            stop_device_id=stop_device_id,
+            statement_version=statement_version,
+            expires_at_ms=expires_at_ms,
             robot_md_sha256=md_sha,
             accepted_at_ms=now,
+            stop_means_kind=sm.kind,
+            stop_means_sentence=_sm.record_sentence(sm, device_ids),
+            statement=statement,
         )
         with self._lock:
             self._attestation[cell] = att

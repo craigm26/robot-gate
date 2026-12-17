@@ -9,7 +9,7 @@ Follow these mandatory invariants on every robotics task (`scripts/workbench-mcp
 
 2. **Read-Only `L0_OBSERVE` Default:**
    - Every session and newly scaffolded cell starts in `L0_OBSERVE` (motors locked). Explain `L0_OBSERVE` plainly to newcomers.
-   - Never energize motors, escalate trust tiers (`L1_ATOMIC+`), or execute motion without explicit human confirmation, clear workspace line-of-sight, and verified hardwired **ISO 13850 E-stop** reach via `open_workbench(tab="cell")`.
+   - Never energize motors, escalate trust tiers (`L1_ATOMIC+`), or execute motion without explicit human confirmation, clear workspace line-of-sight, and the stop means declared in `ROBOT.md` and confirmed by a person (a hardwired **ISO 13850** E-stop where the risk assessment calls for one), checked via `open_workbench(tab="cell")`. Only a person at the robot sets the stop means (`robot-gate stop-means set`).
 
 3. **Mandatory Two-Step Zero-IK Motion Protocol:**
    - Never ask beginners for IK or raw joint/XYZ coordinates. Call `propose_motion` first (`target_mark` + `action`, `relative_m`, `pose`, `joints_deg`/`joint_deltas_deg`/`gripper_pct`, `target_m`, `steps`, or `demoMove`) for 5-stage Envelope 0.2 and physical joint-stop checks before `execute_verified_motion(planHash, humanConfirmed: true, estopVerified: true)`.
