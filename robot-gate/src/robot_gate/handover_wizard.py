@@ -264,6 +264,14 @@ def _prepare_output_dir(workspace_dir: Path, out_dir: Path, *, force: bool) -> N
             "Output directory must not be the workspace root directory; choose a subfolder such as ./handover-bundle.",
             exit_code=2,
         )
+    # The cell's own state folder (HOLD file, audit log, keys) is never an output folder: with
+    # --force the folder below is emptied, which would drop a latched HOLD at the next start.
+    state_dir = workspace_dir / ".robot-gate"
+    if out_dir == state_dir or state_dir in out_dir.parents:
+        raise HandoverError(
+            "Output directory must not be inside the cell's .robot-gate folder; choose a subfolder such as ./handover-bundle.",
+            exit_code=2,
+        )
     try:
         workspace_dir.relative_to(out_dir)
         raise HandoverError(

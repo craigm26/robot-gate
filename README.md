@@ -30,6 +30,8 @@ robot-gate go-live           # checklist; does what it can, says what is left
 
 The phone link is robot-gate's own HTTPS listener for paired phones on this network (port 8795). It forwards an exact list of routes to the gate on `127.0.0.1` and nothing else. A software HOLD from a phone always goes through. Software HOLD (0 PL/SIL). Use the red E-stop for emergencies. Full guide: [robot-gate/README.md](robot-gate/README.md#phone-link).
 
+Agents engage a HOLD; people release it. Any agent, MCP tool or phone can put a HOLD on at once. Only a person at the robot releases it: `robot-gate hold release --dir <cell>` in a terminal there (it refuses in an AI agent session and never prints the clear token), or Release in the Cell Console with the clear token they type. No Workbench or Python MCP tool releases a HOLD or reads the clear token. The Workbench's HOLD button only checks whether the gate has recorded that person's release, and follows it.
+
 ## Workbench MCP Apps (v0.6.1+)
 
 `scripts/workbench-mcp.mjs` exposes **38 MCP tools** (**16 model + 22 app-only**, including `open_demo_stage`, `app_demo_stage_action`, `cell_memory`, `watch_space`, `workbench_memory_state`, and `workbench_memory_action`) and 4 strict-CSP interactive HTML views (`io.modelcontextprotocol/ui` + `openai/outputTemplate`) over **stdio** or opt-in **Streamable HTTP (`--http :8790`)**:

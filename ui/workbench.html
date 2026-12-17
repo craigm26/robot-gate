@@ -1786,7 +1786,7 @@
     </div>
     <button type="button" class="btn btn-sm hold-btn btn-release-hold" id="btnReleaseSwHold">
       <span class="hold-fill" id="releaseHoldFill"></span>
-      <span class="hold-label" id="releaseHoldLabel">Hold 0.6s to Release SW HOLD</span>
+      <span class="hold-label" id="releaseHoldLabel">Released at the robot? Hold 0.6s to check</span>
     </button>
   </div>
   <div class="workspace-shell" id="workspaceShell">
@@ -4215,7 +4215,7 @@ claude mcp add graft-robotics -- node scripts/workbench-mcp.mjs</pre>
       return "Hardware drift check has not passed yet on the live arm. Click 'Run Live Check (L0)' below to measure servos in L0_OBSERVE, or accept the current physical pose as baseline if you intentionally moved the arm.";
     }
     if (/SOFTWARE_ESTOP|HOLD/i.test(s)) {
-      return "Software HOLD (0 PL/SIL) is latched. Verify workspace clearance and physical ISO 13850 E-stop, release SW HOLD, then retry.";
+      return "Software HOLD (0 PL/SIL) is latched. A person at the robot releases it (robot-gate hold release, or the Cell Console with the clear token), then retry.";
     }
     if (/SIGNATURE|ROBOT\.md/i.test(s)) {
       return "Charter signature verification failed. Re-sign ROBOT.md in the Charter/Bounds tab before promoting above L0.";
@@ -5309,7 +5309,7 @@ claude mcp add graft-robotics -- node scripts/workbench-mcp.mjs</pre>
     }
     if (state.swHold) {
       bar.classList.add("is-deny"); pillEl.textContent = "BLOCKED · SW HOLD";
-      detEl.textContent = "Software HOLD is latched. Release SW HOLD above after verifying physical clearance and ISO 13850 E-stop.";
+      detEl.textContent = "Software HOLD is latched. A person at the robot releases it (robot-gate hold release, or the Cell Console with the clear token).";
     } else if (getTrustLevelNumber() < 1) {
       bar.classList.add("is-sim"); pillEl.textContent = "SIM · L0_OBSERVE";
       detEl.textContent = isLiveConnected
@@ -11345,16 +11345,16 @@ claude mcp add graft-robotics -- node scripts/workbench-mcp.mjs</pre>
       if (wrap && !wrap.contains(e.target)) { closeBenchLivePopover(); }
     });
     async function releaseSwHold(reason) {
-      const res = await bridge.callTool("app_clear_software_hold", withWorkspace({
-        humanConfirmed: true,
-        estopVerified: true,
-        reason: reason || "Operator released SW HOLD in Workbench"
-      })); const failed = !res || res.isError || res.holdAction?.ok === false || Boolean(res.estop?.softwareHold);
+      // The Workbench never releases a HOLD. A person releases it at the robot
+      // (`robot-gate hold release --dir <cell>`) or in the Cell Console with the clear token;
+      // this only asks the gate whether that happened, and the Workbench follows it.
+      const res = await bridge.callTool("app_clear_software_hold", withWorkspace({})); const failed = !res || res.isError || res.holdAction?.ok === false || Boolean(res.estop?.softwareHold);
       if (failed) {
-        state.swHold = true; const msg = res?.holdAction?.error || res?.error || "Live bridge refused SW HOLD release";
-        showToast("Could not release SW HOLD: " + msg); setCommandStatus("is-deny", "SW HOLD STILL LATCHED", msg);
+        state.swHold = true; const detail = res?.holdAction?.detail ? " (" + res.holdAction.detail + ")" : "";
+        const msg = "A person at the robot releases the HOLD: robot-gate hold release --dir <cell>, or Release in the Cell Console with the clear token." + detail;
+        showToast("SW HOLD stays on. " + msg); setCommandStatus("is-deny", "SW HOLD STILL LATCHED", msg);
       } else {
-        state.swHold = false; state.camera.lastCmdStatus = null; showToast("SW HOLD released");
+        state.swHold = false; state.camera.lastCmdStatus = null; showToast(res?.holdAction?.followedGateRelease ? "The HOLD was released at the robot; the Workbench follows it" : "No SW HOLD is on");
         if (typeof applyCellState === "function" && res && res.trust) { applyCellState(res); }
       }
       renderTopBar(); renderCommandStatus(); renderTelemetry(); return !failed;
@@ -11370,14 +11370,14 @@ claude mcp add graft-robotics -- node scripts/workbench-mcp.mjs</pre>
       const cancelReleaseHold = () => {
         if (releaseTimer) { cancelAnimationFrame(releaseTimer); releaseTimer = null; }
         if (releaseHoldFill) releaseHoldFill.style.width = "0%";
-        if (releaseHoldLabel) releaseHoldLabel.textContent = "Hold 0.6s to Release SW HOLD";
+        if (releaseHoldLabel) releaseHoldLabel.textContent = "Released at the robot? Hold 0.6s to check";
       };
       const tickReleaseHold = async (ts) => {
         const pct = Math.min(100, ((ts - releaseStart) / RELEASE_HOLD_MS) * 100);
         if (releaseHoldFill) releaseHoldFill.style.width = pct.toFixed(1) + "%";
         if (pct >= 100) {
           releaseTimer = null;
-          if (releaseHoldLabel) releaseHoldLabel.textContent = "Releasing...";
+          if (releaseHoldLabel) releaseHoldLabel.textContent = "Checking the gate...";
           await releaseSwHold("Operator held 0.6s banner button to release SW HOLD"); cancelReleaseHold(); return;
         }
         releaseTimer = requestAnimationFrame(tickReleaseHold);

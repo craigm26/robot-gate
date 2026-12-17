@@ -3745,10 +3745,10 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "app_clear_software_hold",
-    description: "App-only: clear software HOLD latch (requires humanConfirmed + estopVerified).",
+    description: "App-only: never releases a HOLD. A person releases it at the robot (`robot-gate hold release --dir <cell>`) or in the Cell Console with the clear token. This only updates the Workbench after the gate has recorded that person's release; otherwise it refuses and says what the person does.",
     inputSchema: {
       type: "object",
-      properties: { workspaceDir: { type: "string" }, humanConfirmed: { type: "boolean" }, estopVerified: { type: "boolean" }, reason: { type: "string" } },
+      properties: { workspaceDir: { type: "string" } },
       additionalProperties: true,
     },
     _meta: APP_ONLY_META,
@@ -4093,7 +4093,7 @@ const TOOL_ANNOTATIONS = Object.freeze({
   app_update_bounds: { title: "Change workspace bounds", ...LIMITS },
   app_set_trust_tier: { title: "Change trust tier", ...LIMITS_BRIDGE },
   app_software_hold: { title: "Engage software hold", ...HOLD },
-  app_clear_software_hold: { title: "Clear software hold", ...LIMITS_BRIDGE },
+  app_clear_software_hold: { title: "Follow a person's HOLD release", ...LIMITS_BRIDGE },
   app_get_camera_frame: { title: "Read a camera frame", ...RO_BRIDGE },
   app_bob_move_pose: { title: "Move the arm to a named pose", ...MOTION },
   app_command_gripper: { title: "Command the gripper", ...MOTION },
@@ -4965,7 +4965,7 @@ async function runExecuteInternal(workspaceDir, args, allowUiDryRun = false) {
     gripperPct: nextGripperPct,
     poseJointsDeg: proposal.targetJointsDeg || null,
     ...(liveServos?.ok && liveServos.joints.length > 0 ? { liveJoints: liveServos.joints } : {}),
-    estop: { ...(rt.estop || {}), hardwareStatus: estopVerified ? "VERIFIED_OPERATOR" : state.estop.hardwareStatus, softwareHold: false },
+    estop: { ...(rt.estop || {}), hardwareStatus: estopVerified ? "VERIFIED_OPERATOR" : state.estop.hardwareStatus },
     trust: { ...(rt.trust || {}), level: state.trust.level, cleanRuns: (state.trust.cleanRuns || 0) + (dryRunRequested ? 0 : 1) },
   });
   if (state.initialized && !dryRunRequested) incrementCleanRunsOnDisk(workspaceDir);
@@ -5050,7 +5050,7 @@ function latchWorkspaceRuntimeHold(targetWs, holdReason, { auditEvent = "SOFTWAR
     patchRuntimeState(targetWs, STATE_DIR, {
       armed: false,
       ...(wasL3 ? { trust: { ...(rt.trust || {}), level: "L0_OBSERVE", leaseExpiresAt: null } } : {}),
-      estop: { ...(rt.estop || {}), hardwareStatus: st.estop?.hardwareStatus || "unknown", softwareHold: true, holdReason },
+      estop: { ...(rt.estop || {}), hardwareStatus: st.estop?.hardwareStatus || "unknown", softwareHold: true, holdReason, heldAt: new Date().toISOString() },
     });
     if (wasL3 && st.initialized) {
       setTrustTierOnDisk({ workspaceDir: targetWs, level: "L0_OBSERVE", reason: `software_hold_demote:${holdReason}`, leaseExpiresAt: null });
@@ -5334,6 +5334,89 @@ async function engageScopedSegmentHold(
   };
 }
 
+// Agents engage a HOLD; people release it. No tool here (model or app-only: a server cannot tell
+// a model's call from a click) releases a HOLD on the gate, and none clears the Workbench's own
+// latch on its say-so. The Workbench latch follows the gate: it clears only when the gate serving
+// this cell says no HOLD is on AND its audit holds a release (`harness.estop_clear` ALLOW, which
+// the gate writes only after a release with the clear token) newer than this latch.
+function holdReleaseRefusalText(workspaceDir) {
+  const cell = JSON.stringify(String(workspaceDir || "<cell>"));
+  return (
+    "REFUSED: an AI agent cannot release a HOLD. A person at the robot releases it: " +
+    `run \`robot-gate hold release --dir ${cell}\` in a terminal there, or use Release in the Cell Console with the clear token. ` +
+    "After that release the Workbench follows the gate. Engaging a HOLD is always allowed."
+  );
+}
+
+function toAuditSecond(iso) {
+  const t = Date.parse(String(iso || ""));
+  if (!Number.isFinite(t)) return null;
+  return new Date(Math.floor(t / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+async function followPersonHoldRelease(workspaceDir) {
+  const stateBefore = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: false });
+  const refuse = (why, extra = {}) => ({
+    isError: true,
+    content: [{ type: "text", text: `${holdReleaseRefusalText(workspaceDir)}${why ? ` (${why})` : ""}` }],
+    structuredContent: {
+      ...stateBefore,
+      holdAction: {
+        ok: false,
+        softwareHold: Boolean(stateBefore.estop?.softwareHold),
+        error: "HOLD_RELEASE_PERSON_ONLY",
+        personSteps: [`robot-gate hold release --dir ${String(workspaceDir)}`, "Cell Console: Release with the clear token"],
+        ...(why ? { detail: why } : {}),
+        ...extra,
+      },
+    },
+  });
+  if (!stateBefore.estop?.softwareHold) {
+    return {
+      content: [{ type: "text", text: "No Workbench HOLD is on. Nothing was changed." }],
+      structuredContent: { ...stateBefore, holdAction: { ok: true, softwareHold: false, changed: false } },
+    };
+  }
+  if (!isBridgeBoundToWorkspace(workspaceDir, stateBefore)) {
+    return refuse("no robot-gate serves this cell right now; start it with `robot-gate serve`, then release at the robot");
+  }
+  const bridge = createBridgeForState(workspaceDir, stateBefore);
+  const status = await bridge.readHoldStatus();
+  if (!status.ok) return refuse(status.error || "the gate did not say whether a HOLD is on");
+  if (status.holdLatched) return refuse("the gate still holds");
+
+  const rt = readRuntimeState(workspaceDir, STATE_DIR);
+  const heldAtSecond = toAuditSecond(rt.estop?.heldAt);
+  const releasedAfterLatch = Boolean(heldAtSecond && status.lastReleaseAt && status.lastReleaseAt > heldAtSecond);
+  if (!releasedAfterLatch) {
+    // The gate is not holding, but no person released anything after this Workbench HOLD (the gate
+    // was down when it latched, or the latch predates this rule). Put the HOLD on the gate too
+    // (engaging is always allowed), so the person's release at the robot is what ends it.
+    const reason = String(rt.estop?.holdReason || "Workbench HOLD forwarded to the gate");
+    const fwd = await bridge.engageHold(reason, { source: "graft-workbench" });
+    patchRuntimeState(workspaceDir, STATE_DIR, {
+      estop: { ...(rt.estop || {}), softwareHold: true, heldAt: rt.estop?.heldAt || new Date().toISOString() },
+    });
+    if (stateBefore.initialized) appendAuditEntry(workspaceDir, "SOFTWARE_HOLD_FORWARDED_FOR_PERSON_RELEASE", { reason, gateHoldForwarded: Boolean(fwd?.ok) }, "graft-workbench");
+    return refuse(
+      fwd?.ok
+        ? "the gate had no HOLD and no release after this Workbench HOLD, so the HOLD was put on the gate"
+        : `the gate had no release after this Workbench HOLD, and putting the HOLD on the gate failed (${fwd?.error || "refused"})`,
+      { gateHoldForwarded: Boolean(fwd?.ok) },
+    );
+  }
+
+  patchRuntimeState(workspaceDir, STATE_DIR, { estop: { ...(rt.estop || {}), softwareHold: false, holdReason: null, heldAt: null } });
+  if (stateBefore.initialized) {
+    appendAuditEntry(workspaceDir, "SOFTWARE_HOLD_FOLLOWED_GATE_RELEASE", { gateReleaseAt: status.lastReleaseAt, heldAt: rt.estop?.heldAt || null }, "graft-workbench");
+  }
+  const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
+  return {
+    content: [{ type: "text", text: `A person released the HOLD at the robot (gate release ${status.lastReleaseAt}). The Workbench HOLD now follows it. Active trust: ${state.trust.level}.` }],
+    structuredContent: { ...state, holdAction: { ok: true, softwareHold: false, followedGateRelease: true, gateReleaseAt: status.lastReleaseAt } },
+  };
+}
+
 async function engageSoftwareHold(workspaceDir, reason, opts = {}) {
   const scopeUri = opts?.scopeUri ?? opts?.scope_uri;
   if (scopeUri !== undefined && scopeUri !== null && String(scopeUri).trim() !== "") {
@@ -5354,7 +5437,7 @@ async function engageSoftwareHold(workspaceDir, reason, opts = {}) {
   patchRuntimeState(workspaceDir, STATE_DIR, {
     armed: false,
     ...(wasL3 ? { trust: { ...(rt.trust || {}), level: "L0_OBSERVE", leaseExpiresAt: null } } : {}),
-    estop: { ...(rt.estop || {}), hardwareStatus: state.estop.hardwareStatus, softwareHold: true, holdReason },
+    estop: { ...(rt.estop || {}), hardwareStatus: state.estop.hardwareStatus, softwareHold: true, holdReason, heldAt: new Date().toISOString() },
   });
   if (wasL3 && state.initialized) {
     setTrustTierOnDisk({ workspaceDir, level: "L0_OBSERVE", reason: `software_hold_demote:${holdReason}`, leaseExpiresAt: null });
@@ -6524,45 +6607,8 @@ async function handleToolCall(name, rawArgs) {
         source: "app_software_hold",
       });
 
-    case "app_clear_software_hold": {
-      const stateBefore = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: false });
-      const humanConfirmed = Boolean(args.humanConfirmed ?? args.human_confirmed);
-      const estopVerified = Boolean(args.estopVerified ?? args.estop_verified);
-      const reason = String(args.reason || "Operator cleared software HOLD after physical check");
-      const operator = String(args.operator || "graft-workbench");
-
-      if (!humanConfirmed || !estopVerified) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: "DENY: Clearing software HOLD requires humanConfirmed=true AND estopVerified=true (the person confirms the cell's declared stop means, a hardwired ISO 13850 E-stop where one is declared)." }],
-          structuredContent: { ...stateBefore, holdAction: { ok: false, softwareHold: stateBefore.estop.softwareHold, error: "Requires humanConfirmed=true and estopVerified=true" } },
-        };
-      }
-
-      let bridgeForwarded = false;
-      let bridgeResponse = null;
-      if (isBridgeBoundToWorkspace(workspaceDir, stateBefore)) {
-        const bridge = createBridgeForState(workspaceDir, stateBefore);
-        bridgeResponse = await bridge.releaseHold({ operator, physical_estop_verified: true });
-        if (!bridgeResponse.ok || bridgeResponse.data?.ok === false) {
-          return {
-            isError: true,
-            content: [{ type: "text", text: `DENY BY LIVE BRIDGE: Could not release software HOLD (${bridgeResponse.error || "refused"}).` }],
-            structuredContent: { ...stateBefore, holdAction: { ok: false, softwareHold: stateBefore.estop.softwareHold, error: bridgeResponse.error || "Live bridge refused hold release", bridgeForwarded: false, bridgeResponse } },
-          };
-        }
-        bridgeForwarded = true;
-      }
-
-      const rt = readRuntimeState(workspaceDir, STATE_DIR);
-      patchRuntimeState(workspaceDir, STATE_DIR, { estop: { ...(rt.estop || {}), hardwareStatus: "VERIFIED_OPERATOR", softwareHold: false, holdReason: null } });
-      if (stateBefore.initialized) appendAuditEntry(workspaceDir, "SOFTWARE_HOLD_CLEARED", { reason, humanConfirmed, estopVerified, bridgeForwarded }, "graft-workbench");
-      const state = enrichCellState(workspaceDir, loadCellState(workspaceDir, STATE_DIR));
-      return {
-        content: [{ type: "text", text: `Software HOLD cleared (${reason})${bridgeForwarded ? " · Released on :8785" : ""}. Active trust: ${state.trust.level}.` }],
-        structuredContent: { ...state, holdAction: { ok: true, softwareHold: false, reason, bridgeForwarded, ...(bridgeResponse ? { bridgeResponse } : {}) } },
-      };
-    }
+    case "app_clear_software_hold":
+      return await followPersonHoldRelease(workspaceDir);
 
     case "app_get_camera_frame": {
       const rawSrc = String(args.source || "").trim().toLowerCase();
@@ -6891,7 +6937,7 @@ async function handleToolCall(name, rawArgs) {
         gripperPct: targetGripperPct,
         lastProposal: proposal,
         ...(liveServos?.ok && liveServos.joints.length > 0 ? { liveJoints: liveServos.joints } : {}),
-        ...(liveHardware && estopVerified ? { estop: { ...(rt.estop || {}), hardwareStatus: "VERIFIED_OPERATOR", softwareHold: false } } : {}),
+        ...(liveHardware && estopVerified ? { estop: { ...(rt.estop || {}), hardwareStatus: "VERIFIED_OPERATOR" } } : {}),
       });
       if (stateBefore.initialized && liveDispatched) incrementCleanRunsOnDisk(workspaceDir);
 
@@ -7058,7 +7104,7 @@ async function handleToolCall(name, rawArgs) {
           const rtBeforePromo = readRuntimeState(effectiveDir, STATE_DIR);
           patchRuntimeState(effectiveDir, STATE_DIR, {
             trust: { ...(rtBeforePromo.trust || {}), level: "L1_ATOMIC", leaseExpiresAt, cleanRuns: stateBefore.trust.cleanRuns },
-            estop: { ...(rtBeforePromo.estop || {}), hardwareStatus: "VERIFIED_OPERATOR", softwareHold: false },
+            estop: { ...(rtBeforePromo.estop || {}), hardwareStatus: "VERIFIED_OPERATOR" },
           });
           if (stateBefore.initialized) setTrustTierOnDisk({ workspaceDir: effectiveDir, level: "L1_ATOMIC", reason: promoReason, leaseExpiresAt });
           promotedToL1 = true;
@@ -7096,7 +7142,7 @@ async function handleToolCall(name, rawArgs) {
       const rt = readRuntimeState(effectiveDir, STATE_DIR);
       patchRuntimeState(effectiveDir, STATE_DIR, {
         armed: targetArmed,
-        ...(targetArmed && estopVerified ? { estop: { ...(rt.estop || {}), hardwareStatus: "VERIFIED_OPERATOR", softwareHold: false } } : {}),
+        ...(targetArmed && estopVerified ? { estop: { ...(rt.estop || {}), hardwareStatus: "VERIFIED_OPERATOR" } } : {}),
       });
       if (stateBefore.initialized) {
         appendAuditEntry(effectiveDir, targetArmed ? "HARDWARE_ARMED" : "HARDWARE_DISARMED", { armed: targetArmed, estopVerified, liveDispatched, promotedToL1, autoCheck }, "graft-workbench");

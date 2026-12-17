@@ -27,6 +27,7 @@ import {
   sha256Hex,
   solveArmIK3D,
 } from "./geometry-kernel.mjs";
+import { patchRuntimeState, readRuntimeState } from "./cell-scaffolder.mjs";
 import { ml_dsa65 } from "./vendor/noble-ml-dsa65.mjs";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -1317,12 +1318,21 @@ async function main() {
     });
 
     await check("e2e", "Beginner propose_motion modes (target_mark, relative_m, joints_deg, joint_deltas_deg, gripper_pct) & joint stop fail-closed", async () => {
+      // Agents engage a HOLD; people release it. The tool refuses even with the old flags set.
       const clearRes = await mcp.callTool("app_clear_software_hold", {
         workspaceDir: tmpWorkspace,
         humanConfirmed: true,
         estopVerified: true,
       });
-      assert(!clearRes.isError, "app_clear_software_hold with humanConfirmed+estopVerified failed");
+      assert(clearRes.isError, "app_clear_software_hold must refuse: no tool releases a HOLD");
+      assert(/robot-gate hold release --dir/.test(clearRes.content?.[0]?.text || ""), "refusal must name robot-gate hold release");
+      // This sim workspace has no gate. The harness stands in for the person and clears the
+      // Workbench's own latch file directly, so the motion checks below can run.
+      {
+        const stateDir = path.join(tmpDataDir, "graft-robotics-state");
+        const rt = readRuntimeState(tmpWorkspace, stateDir);
+        patchRuntimeState(tmpWorkspace, stateDir, { estop: { ...(rt.estop || {}), softwareHold: false, holdReason: null, heldAt: null } });
+      }
 
       // Seed a scene mark via annotate_scene
       const markRes = await mcp.callTool("annotate_scene", {

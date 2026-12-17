@@ -1723,7 +1723,7 @@
       const isHoldDeny = Boolean(model.softwareHold || rec?.code === "SOFTWARE_ESTOP_LATCHED");
       const isArmDeny = Boolean(rec && (rec.code === "HARD_RECEIPT_LATCH_DISARMED" || rec.code === "L0_OBSERVE_SHADOW_DENY"));
       if (isHoldDeny || isArmDeny) {
-        left.appendChild(mkBtn("btn-accent", isHoldDeny ? "Open Workbench to Release SW HOLD" : (rec?.primaryAction?.label || "Open Cell & Go-Live Controls"), async (b) => {
+        left.appendChild(mkBtn("btn-accent", isHoldDeny ? "Open Workbench (a person releases the HOLD at the robot)" : (rec?.primaryAction?.label || "Open Cell & Go-Live Controls"), async (b) => {
           b.disabled = true; await bridge.callTool("open_workbench", { tab: "cell" }); b.disabled = false;
         }));
       } else {
