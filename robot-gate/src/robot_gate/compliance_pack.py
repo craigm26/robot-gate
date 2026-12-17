@@ -572,6 +572,18 @@ def _read_recent_audit_events(audit_path: Path, limit: int = 12) -> list[dict[st
     return records[-limit:]
 
 
+_OVERALL_STATUS_LABELS = {
+    "READY": "ALL SOFTWARE CHECKS PASS",
+    "NEEDS_ATTENTION": "NEEDS ATTENTION",
+    "NON_COMPLIANT": "SOFTWARE CHECKS FAILING",
+}
+
+
+def overall_status_label(status: str) -> str:
+    """Words shown to people for `overall_status`; the JSON value is unchanged."""
+    return _OVERALL_STATUS_LABELS.get(str(status), str(status))
+
+
 def _badge_class(status: str) -> str:
     s = status.upper()
     if s in {"PASS", "READY", "VALID", "ATTESTED", "VERIFIED", "INTACT", "INSIDE", "CONFIRMED", "BASELINE"}:
@@ -667,7 +679,7 @@ def explain_incomplete_controls(manifest: dict[str, Any]) -> list[tuple[str, str
         _add(
             "annex_iii_software_traceability",
             annex,
-            f"Missing Annex III traceability artifact(s): {', '.join(missing_parts) or 'incomplete workspace'}",
+            f"Missing software traceability file(s): {', '.join(missing_parts) or 'incomplete workspace'}",
         )
 
     ai_b = eu_ctrl.get("ai_self_evolving_behavior_bounding") or {}
@@ -886,10 +898,9 @@ def _render_compliance_dossier_html(manifest: dict[str, Any]) -> str:
     evidence_status_label = str(
         manifest.get(
             "evidence_status_label",
-            "Technical-File Evidence: Complete" if overall_status == "READY" else "Technical-File Evidence: Incomplete",
+            "Software Evidence Checks: All Pass" if overall_status == "READY" else "Software Evidence Checks: Incomplete",
         )
     )
-    score_pct = int(manifest["readiness_score_pct"])
     hw_drift_status = str(latch.get("hardware_drift_status") or "UNKNOWN").upper()
     latch_mode_note = (
         " · Stage 2 hardware_drift: NOT_MEASURED (sim_only: run robot-gate check --live before arming)"
@@ -908,8 +919,8 @@ def _render_compliance_dossier_html(manifest: dict[str, Any]) -> str:
         html_lang = "en"
     _hero_copy = {
         "en": (
-            "GRAFT ROBOTICS · OFFLINE-VERIFIABLE COMPLIANCE DOSSIER",
-            "ISO 10218:2025 &amp; EU (2023/1230) Technical Readiness Report",
+            "GRAFT ROBOTICS · OFFLINE-VERIFIABLE EVIDENCE DOSSIER",
+            "ISO 10218:2025 &amp; EU (2023/1230) Technical Evidence Report",
             "MANDATORY HARDWARE SAFETY BOUNDARY (ZERO PL/SIL CREDIT CLAIMED):",
         ),
         "de": (
@@ -919,7 +930,7 @@ def _render_compliance_dossier_html(manifest: dict[str, Any]) -> str:
         ),
         "fr": (
             "GRAFT ROBOTICS · DOSSIER DE PREUVES VERIFIABLE HORS LIGNE (FR)",
-            "ISO 10218:2025 &amp; Reglement Machines (UE) 2023/1230: Rapport de preparation technique",
+            "ISO 10218:2025 &amp; Reglement Machines (UE) 2023/1230: Rapport de preuves techniques",
             "FRONTIERE DE SECURITE MATERIELLE OBLIGATOIRE (CREDIT 0 PL/SIL POUR LE LOGICIEL):",
         ),
     }
@@ -1142,8 +1153,7 @@ def _render_compliance_dossier_html(manifest: dict[str, Any]) -> str:
     </div>
     <div class="scorebox">
       <div class="eyebrow" style="margin:0;">{e(evidence_status_label)}</div>
-      <div class="score-num">{score_pct}%</div>
-      <span class="badge {_badge_class(overall_status)}">{e(overall_status)}</span>
+      <span class="badge {_badge_class(overall_status)}" data-status="{e(overall_status)}">{e(overall_status_label(overall_status))}</span>
       <div class="muted" style="font-size:11px;margin-top:6px;">FP: <code>{e(str(ws['fingerprint'])[:16])}…</code></div>
     </div>
   </header>
@@ -1200,12 +1210,12 @@ def _render_compliance_dossier_html(manifest: dict[str, Any]) -> str:
 
   <section class="card">
     <h2>
-      <span>2. {e(str(eu['standard']))}: Annex III &amp; AI Behavior Bounding</span>
+      <span>2. {e(str(eu['standard']))}: Software Records Relevant to Annex III &amp; Art. 3(16) (integrator decides)</span>
       <span class="badge {_badge_class(str(eu['status']))}">{e(str(eu['status']))}</span>
     </h2>
     <div class="meta-grid">
       <div class="kv">
-        <div class="k">Annex III Software Traceability</div>
+        <div class="k">Software Traceability Files (0 PL/SIL; not the Annex III 1.2.1(f) log)</div>
         <div class="v"><span class="badge {_badge_class(str(annex['status']))}">{e(str(annex['status']))}</span></div>
         <div class="muted" style="font-size:12px;margin-top:4px;">Manifest={e(str(annex['manifest_present']))}, Envelope={e(str(annex['envelope_present']))}, Profile={e(str(annex['hardware_profile_present']))}, Receipt={e(str(annex['receipt_present']))}</div>
       </div>
@@ -1215,7 +1225,7 @@ def _render_compliance_dossier_html(manifest: dict[str, Any]) -> str:
         <div class="muted" style="font-size:12px;margin-top:4px;">Trust chain valid: <strong>{e(str(ai_b.get('trust_chain_valid')))}</strong> · Max vel={e(str(ai_b.get('bounds_summary', {}).get('max_tcp_velocity_mps', 'n/a')))} m/s, Max force={e(str(ai_b.get('bounds_summary', {}).get('max_contact_force_n', 'n/a')))} N</div>
       </div>
       <div class="kv">
-        <div class="k">Substantial Modification Control</div>
+        <div class="k">Change Facts for the Art. 3(16) Review</div>
         <div class="v"><span class="badge {_badge_class(str(mod['status']))}">{e(str(mod['status']))}</span></div>
         <div class="muted" style="font-size:12px;margin-top:4px;">Diff: {e(diff_summary)} · Re-verification required: <strong>{e('YES' if mod.get('requires_re_verification') else 'NO')}</strong></div>
       </div>
@@ -1253,11 +1263,13 @@ def _render_compliance_dossier_html(manifest: dict[str, Any]) -> str:
     <p class="muted" style="margin:8px 0 0;font-size:12px;">
       Each record states factual alignment against the signed foreseen changes declaration and pre-flight check result.
       Humans, integrators, or safety consultants decide whether a change is a substantial modification under Article 3(16).
+      These records are kept by software outside the safety-related control system (0 PL/SIL). They are not the
+      Annex III 1.2.1(f) tracing log, which belongs to the safety-related control system.
     </p>
     {ch_history_block}
     {eu_art_html}
 
-    <h3>Substantial Modification &amp; Gate Change-Control Audit Log</h3>
+    <h3>Gate Change-Control Audit Log (facts for the Art. 3(16) decision)</h3>
     <div class="table-wrap">
       <table>
         <thead><tr><th>UTC Timestamp</th><th>Event</th><th>Decision</th><th>Record SHA-256</th></tr></thead>
@@ -1625,9 +1637,9 @@ def generate_compliance_pack(
     else:
         overall_status = "NEEDS_ATTENTION"
     evidence_status_label = (
-        "Technical-File Evidence: Complete"
+        "Software Evidence Checks: All Pass"
         if overall_status == "READY"
-        else "Technical-File Evidence: Incomplete"
+        else "Software Evidence Checks: Incomplete"
     )
 
     # 9. Stage evidence snapshots into output_dir/evidence/ and compute hashes
@@ -1774,7 +1786,7 @@ def generate_compliance_pack(
             },
             "eu_2023_1230_machinery_regulation": {
                 "standard": "EU Machinery Regulation (EU) 2023/1230 (effective January 20, 2027)",
-                "title": "Annex III Software Safety Component Traceability, AI Behavior Bounding & Substantial Modification Control",
+                "title": "Software records relevant to Annex III and Art. 3(16): traceability files, AI behaviour bounds and change facts (0 PL/SIL; the integrator decides)",
                 "effective_date": "2027-01-20",
                 "status": eu_status,
                 "controls": {

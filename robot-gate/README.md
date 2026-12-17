@@ -1,6 +1,6 @@
 # `robot-gate`: Graft Robotics (`graftrobotics.ai`)
 
-**Deterministic on-robot deployment harness, ROS 2 pre-flight boundary interceptor, Rust safety kernel, 6-family Hand HAL, ISO 10218:2025 & EU 2023/1230 compliance pack generator, and offline Graft Cell Console.**
+**Deterministic on-robot deployment harness, ROS 2 pre-flight boundary interceptor, Rust collision-check kernel, 6-family Hand HAL, evidence pack generator for ISO 10218:2025 & EU 2023/1230 reviews, and offline Graft Cell Console.**
 
 Every time anything on a robot changes (`ROBOT.md` bounds, a skill/policy, an end-effector swap, or an arm moved onto a new desk or CNC cell), `robot-gate` runs a fast, offline 4-stage verification gate and emits a cryptographically signed `gate_receipt.json`. The on-robot runtime (`robot-gate serve`) and ROS 2 interceptor (`robot-gate ros2-bridge`) enforce a **hard receipt latch**: if a single byte changes or calibration drifts, the robot **refuses to arm or republish commands** until `robot-gate check` passes again.
 
@@ -24,7 +24,7 @@ The run folder holds `bench-record.json`: every move and verdict, every camera r
 
 ## `<10s` Zero-ROS-Install Demo (`robot-gate demo --ros2`)
 
-Run the full ROS 2 & compliance pre-flight verification in one command, **zero ROS 2 or robot hardware required**:
+Run the scripted ROS 2 pre-flight and evidence pack demo in one command, **zero ROS 2 or robot hardware required**:
 
 ```bash
 robot-gate demo --ros2
@@ -37,7 +37,7 @@ In under 10 seconds, `robot-gate demo --ros2`:
 2. Passes the 4-stage deterministic `robot-gate check --sim-only` gate and latches `gate_receipt.json`.
 3. Feeds a 5-command ROS 2 mock stream (`L0_OBSERVE` shadow block, nominal `PoseStamped`, spindle keep-out violation, `NaN` coordinate injection, and overspeed `Twist`) through `ROS2BoundaryGate`.
 4. Verifies the RFC 8785 / SHA-256 hash-chained `audit_log.jsonl`.
-5. Generates and offline-verifies `graft-compliance-pack.zip` (ISO 10218:2025 & EU 2023/1230).
+5. Generates and offline-verifies `graft-compliance-pack.zip` (evidence for an ISO 10218:2025 & EU 2023/1230 review, not a conformity assessment).
 
 ---
 
@@ -57,11 +57,11 @@ Older Ed25519-only records still verify and are reported as "classical signature
 ## Architecture Highlights
 
 - **ROS 2 Pre-Flight Boundary Interceptor (`robot-gate ros2-bridge`):** Drops cleanly between AI/VLA planners (MoveIt 2, OpenVLA, Isaac ROS, custom policies) and `ros2_control` / UR RTDE / Fairino FR5 / xArm6 without replacing ROS 2. Enforces signed `ROBOT.md` + Hard Receipt Latch + Trust Ladder speed clamping (`L0_OBSERVE` = 0% shadow deny, `L1` = 30%, `L2` = 60%, `L3` = 100%) and generates drop-in `graft_ros2_gate.launch.py` & `graft_ros2_params.yaml` bundles.
-- **1-Click ISO 10218:2025 & EU 2023/1230 Compliance Pack (`robot-gate compliance-pack`):** Produces a tamper-evident `graft-compliance-pack.zip` (`compliance_manifest.json` + Warm Workshop printable `compliance_dossier.html` + SHA-256 SBOM, strictly excluding all private keys) with fail-closed offline `--verify`.
-- **Opt-In Hosted Fleet Receipt Vault (`robot-gate vault push` / `status`):** Zero phone-home when `GRAFT_VAULT_API_KEY` is unset (100% air-gap / ITAR-EAR safe). When opted in, pushes signed receipt hashes, verdicts, and drift telemetry to the Cloudflare D1 Fleet Vault (`POST /api/vault/receipts`) with 5-year active retention (+ 10-year offline-verifiable compliance archive export for EU 2023/1230 Annex IV).
+- **Evidence Pack for ISO 10218:2025 & EU 2023/1230 Reviews (`robot-gate compliance-pack`):** Produces a tamper-evident `graft-compliance-pack.zip` (`compliance_manifest.json` + Warm Workshop printable `compliance_dossier.html` + SHA-256 SBOM, strictly excluding all private keys) with fail-closed offline `--verify`. The pack is evidence for the integrator's review; the integrator decides conformity.
+- **Opt-In Hosted Fleet Receipt Vault (`robot-gate vault push` / `status`):** Zero phone-home when `GRAFT_VAULT_API_KEY` is unset (works on air-gapped and ITAR/EAR cells). When opted in, pushes signed receipt hashes, verdicts, and drift telemetry to the Cloudflare D1 Fleet Vault (`POST /api/vault/receipts`) with 5-year active retention (+ a 10-year offline-verifiable archive export the integrator can keep with the EU 2023/1230 Annex IV technical file).
 - **Rust `graft-core 0.1.0` + `graft-watchdog`:** Microsecond-scale PyO3 Rust spatial kernel (`box_signed_distance`, `check_swept_path_fast` at `1.96 µs/check`, and `316 Hz` / `3.16 ms p50` LAN 3D LiDAR point-cloud voxel-to-OBJ meshing with pure-Python fallback) paired with `bounded-embodiment` RFC 8785 JCS SHA-256 canonical hashing / Envelope 0.2 signing (ML-DSA-65 + Ed25519) and an independent OS-level `graft-watchdog` heartbeat supervisor (`0.22 ms p50` `/stop`).
 - **6-Family Hand HAL (`mechanics.py`):** Deterministic grasp physics and interlock enforcement across `parallel_2f`, `concentric_3f`, `dexterous_5f`, `vacuum_suction`, `magnetic_atc`, and `bimanual_coordinated`.
-- **Semantic-to-Deterministic Ratchet (`semantic_guard.py`):** Monotonic 4-tier trust ladder (`L0_OBSERVE` → `L1_ATOMIC_ASSIST` → `L2_SUPERVISED_CHAIN` → `L3_AUTONOMOUS_FROZEN`) freezing 100%-verified skills into zero-LLM-jitter `skills/<name>.yaml`.
+- **Semantic-to-Deterministic Ratchet (`semantic_guard.py`):** Monotonic 4-tier trust ladder (`L0_OBSERVE` → `L1_ATOMIC_ASSIST` → `L2_SUPERVISED_CHAIN` → `L3_AUTONOMOUS_FROZEN`) freezing skills that passed every check into zero-LLM-jitter `skills/<name>.yaml`.
 - **Graft Cell Console (`robot-gate serve --dir ... --port 8785`):** Local-first, zero-cloud FastAPI harness + operator UI with hard receipt latch, live actuator telemetry, trust-ladder controls, software hold/release, and EV-03 offline JSON audit export.
 - **Guided Onboarding (`6 personas`), Portable SET Kit & Shop CapEx Planner:** `robot-gate onboard` (`cnc`, `lab`, `oem`, `benchtop`, `ehs`, `ros2`), `robot-gate set` RoboCurve Six Easy Tasks rehearsal, and `robot-gate plan` 20-asset Shop Swarm ROI optimizer.
 
@@ -167,7 +167,7 @@ robot-gate check --dir ./my-cell --sim-only
 robot-gate ros2-bridge --dir ./my-cell --generate-bundle ./my-cell/ros2 --stack ur
 robot-gate ros2-bridge --dir ./my-cell --mode shadow
 
-# Generate & offline-verify ISO 10218:2025 & EU 2023/1230 compliance pack
+# Generate & offline-verify the evidence pack (for an ISO 10218:2025 & EU 2023/1230 review)
 robot-gate compliance-pack --dir ./my-cell --out ./my-cell/.robot-gate/compliance/graft-compliance-pack.zip
 robot-gate compliance-pack --verify ./my-cell/.robot-gate/compliance/graft-compliance-pack.zip
 
@@ -191,7 +191,7 @@ robot-gate change log --dir ./my-cell        # newest first
 robot-gate change verify --dir ./my-cell     # check every signature and the chain
 ```
 
-A record lists facts. It does not decide whether a change is a substantial modification under EU 2023/1230 Art. 3(16); the manufacturer, integrator or their consultant decides that.
+A record lists facts. It does not decide whether a change is a substantial modification under EU 2023/1230 Art. 3(16); the manufacturer, integrator or their consultant decides that. Change records are kept by software outside the safety-related control system (0 PL/SIL) and cover changes such as AI models, prompts, task programs, software limits and tools. They are not the tracing log that Annex III 1.2.1(f) requires; that log belongs to the safety-related control system.
 
 **Foreseen changes.** Art. 3(16) only counts changes the manufacturer did not foresee. Whoever writes the cell's risk assessment can declare, in a signed `foreseen_changes.yaml`, which changes it covers: tighter limits, a list of tools with their payloads, re-measuring the same hardware, task files under given paths, added test cases, minor software updates. A change that matches gets the verdict `inside`; anything else is `review`, and a named person confirms or rejects it. Changing the file itself always needs a person. The file can be signed with the integrator's own key (set `foreseen_public_key_path` in gate.yaml).
 
@@ -212,7 +212,7 @@ sources:
   - {name: planner, kind: model, id: claude-opus-5-5}
 ```
 
-**Holding motion until the records allow it.** robot-md-gateway can run a command before every request that moves and refuse the motion unless it exits 0. Point it at the change records and a robot will not move while a change is unrecorded, waiting for a person, or blocked. Stops are never held.
+**Holding motion until the records allow it.** robot-md-gateway can run a command before every request that moves and refuse the motion unless it exits 0. Point it at the change records and the gateway refuses motion requests while a change is unrecorded, waiting for a person, or blocked. Stops are never held. This is a software check (0 PL/SIL), not a safety function.
 
 ```bash
 ROBOT_MD_MOTION_PRECHECK="robot-gate change status --dir /opt/robot-gate/cell --json" robot-md-gateway serve ...
@@ -270,14 +270,14 @@ robot-gate install-systemd --user-unit --dir ./my-cell --now
 # Or generate a system unit file for another service user (zero hardcoded user paths)
 robot-gate install-systemd --dir /opt/graft-cell --port 8785 --user robot --out /tmp/robot-gate.service
 
-# Start the offline on-robot Graft Cell Console UI (boots safely in L0_OBSERVE)
+# Start the offline on-robot Graft Cell Console UI (starts in L0_OBSERVE, motors locked)
 robot-gate serve --dir ./my-cell --host 127.0.0.1 --port 8785
 ```
 
 ### Portable RoboCurve SET Verification (`robot-gate set`) & CapEx Planner (`robot-gate plan`)
 
 ```bash
-# Safe L0_OBSERVE rehearsal for all 6 SET tasks on SO-ARM101 (zero physical motion)
+# Simulated L0_OBSERVE rehearsal for all 6 SET tasks on SO-ARM101 (zero physical motion)
 robot-gate set --arm so_arm101_home --task all --json
 
 # Evaluate a Haas VF-2 shop and recommend highest-ROI upgrades under $25,000
@@ -293,7 +293,7 @@ robot-gate plan --acquired haas_vf2 --budget 25000 --hourly-rate 110 --shifts 2.
   robot-gate mcp-config --dir ./my-cell
   robot-gate mcp --dir ./my-cell
   ```
-- **Full `graft-robotics` Plugin (`v0.5.0`, Antigravity / Claude Code / Codex / Gemini CLI / Apple MLX / Gemma 4):** Exposes **19 tools**, **7 operational playbooks** (including `/ros2-compliance-audit`), **5 resources**, and **4 fail-closed form elicitations** covering ROS 2 boundary verification, ISO 10218:2025 / EU 2023/1230 compliance packs, the 6-family Hand HAL, Semantic-to-Deterministic Ratchet, opt-in Cloudflare D1 Fleet Vault status, and 3-click `/connect/` agent kits.
+- **Full `graft-robotics` Plugin (`v0.5.0`, Antigravity / Claude Code / Codex / Gemini CLI / Apple MLX / Gemma 4):** Exposes **19 tools**, **7 operational playbooks** (including `/ros2-compliance-audit`), **5 resources**, and **4 fail-closed form elicitations** covering ROS 2 boundary verification, ISO 10218:2025 / EU 2023/1230 evidence packs, the 6-family Hand HAL, Semantic-to-Deterministic Ratchet, opt-in Cloudflare D1 Fleet Vault status, and 3-click `/connect/` agent kits.
 
 ---
 
@@ -311,11 +311,11 @@ Build release wheels for both `graft-core` (Rust PyO3 via `maturin build --relea
 
 ---
 
-## Verification & Test Suite (`216/216` Pytest + `13/13` Rust `graft-core` + `18/18` Cloudflare Edge = `247/247`)
+## Verification & Test Suite
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 uv run --no-sync pytest -q
-# Rust hot-path spatial kernel + monotonic watchdog unit tests (13/13):
+# Rust hot-path spatial kernel + monotonic watchdog unit tests:
 cargo test --manifest-path ../graft-core/Cargo.toml
 ```
 

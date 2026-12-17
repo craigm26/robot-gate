@@ -4,7 +4,7 @@ Open-source pre-flight boundaries, cryptographic receipts, and visual workbench 
 
 | Folder | Role | Install / Entry |
 | --- | --- | --- |
-| [`robot-gate/`](robot-gate/) | Deterministic pre-flight gate, FastAPI cell bridge (`:8785`), signed Cell Swap Memory (`graft.cell_memory/0.1`), Graft Bench recorder, and compliance pack generator. | `uvx robot-gate bench --open` |
+| [`robot-gate/`](robot-gate/) | Deterministic pre-flight gate, FastAPI cell bridge (`:8785`), signed Cell Swap Memory (`graft.cell_memory/0.1`), Graft Bench recorder, and evidence pack generator (`compliance-pack`). | `uvx robot-gate bench --open` |
 | [`graft-core/`](graft-core/) | Optional Rust PyO3 swept-path collision kernel and record verifier (pure-Python parity fallback when absent). | `uvx --with graft-core robot-gate ...` |
 | [`graft-verify/`](graft-verify/) | Offline Rust verifier for cell passports, `graft.cell_memory/0.1` packs (`graft-verify memory`), SHA-256 audit chains, and optional RCAN signer keys. | Rust crate |
 | [`trainer/`](trainer/) | Opt-in sleep-time consolidation pipeline (T1 `<5 MB` int8/ONNX micro-head, T2 VLM LoRA, Phase-2 SmolVLA, fail-closed eval gate, Google Colab CLI `colab_consolidate.sh`, Pi 5 cascade benchmark). | `./trainer/colab_consolidate.sh --dry-run` |

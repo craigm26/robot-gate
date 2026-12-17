@@ -431,7 +431,7 @@ def build_annex_iv_index(
             "graft_evidence": _ev(foreseen_path, foreseen_sha) + change_record_files,
             "manufacturer_must_supply": [
                 "Signed risk-assessment review deciding whether any change outside declared foreseen rules is a substantial modification",
-                "Legal determination with safety consultant on Annex III 1.2.1(f) retention scope (change records are supporting change evidence only)",
+                "Legal determination with safety consultant on Annex III 1.2.1(f) retention scope (robot-gate change records sit outside the safety-related control system and are not the 1.2.1(f) tracing log)",
             ],
         },
     ]
@@ -530,7 +530,7 @@ def render_annex_iv_checklist_md(annex_iv_index: dict[str, Any]) -> str:
             f"- Foreseen changes SHA-256: `{ch.get('foreseen_changes_sha256') or 'none'}`",
             f"- Declared by: `{ch.get('foreseen_declared_by') or 'not declared'}` (ref: `{ch.get('foreseen_risk_assessment_ref') or 'none'}`)",
             "",
-            "Note: Change records state factual alignment with the signed `foreseen_changes.yaml` file and pre-flight check outcomes. Humans and safety consultants decide whether a change is a substantial modification under Article 3(16) and determine Annex III 1.2.1(f) retention obligations.",
+            "Note: Change records state factual alignment with the signed `foreseen_changes.yaml` file and pre-flight check outcomes. Humans and safety consultants decide whether a change is a substantial modification under Article 3(16) and determine Annex III 1.2.1(f) retention obligations. These change records are not the Annex III 1.2.1(f) tracing log, which belongs to the safety-related control system.",
             "",
         ]
     )

@@ -703,7 +703,7 @@ def test_cli_why_docs_urls_incomplete_controls_rust_tip_and_neutral_help(
 
     assert main(["compliance-pack", "--dir", str(no_skills_ws)]) == 0
     cp_out = capsys.readouterr().out
-    assert "Technical-File Evidence: Incomplete" in cp_out
+    assert "Software Evidence Checks: Incomplete" in cp_out
     assert "ai_self_evolving_behavior_bounding" in cp_out
     assert "skills/" in cp_out
 
