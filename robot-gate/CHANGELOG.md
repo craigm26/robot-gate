@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-17
+
 ### Added
 
 - **The robot's stop means.** `ROBOT.md` can declare `safety.stop_means.kind`:
