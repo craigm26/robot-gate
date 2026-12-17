@@ -21,4 +21,4 @@ Initialize a new signed robot workspace (zero-hardware `demo-arm` or physical be
 4. **Open Workbench, Audit & Safety Handoff:**
    - Open `open_workbench(tab="cell")` (Guided mode for beginners, Operator/Engineer for 2D Ortho, 3D World Mesh, Watch Space, and bounds/telemetry).
    - For independent verification, invoke `cell-auditor` or run `uvx --from "robot-gate>=0.5.3" robot-gate verify` (re-sign CLI edits via `robot-gate sign`).
-   - Summarize in 2-4 plain-English lines confirming `L0_OBSERVE` (motors locked), **0 PL/SIL** software credit, and mandatory hardwired **ISO 13850 E-stop** before promoting above `L0_OBSERVE`.
+   - Summarize in 2-4 plain-English lines confirming `L0_OBSERVE` (motors locked), **0 PL/SIL** software credit, and the stop means declared in `ROBOT.md` and confirmed by a person (a hardwired **ISO 13850** E-stop where the risk assessment calls for one) before promoting above `L0_OBSERVE`.

@@ -23,9 +23,17 @@ statement) and ``ready`` (the last step, ``now`` once everything else is done).
 The gate cannot see wiring, so ``estop_wire`` counts as done when the E-stop statement is
 signed: signing it is the person's word that the E-stop was wired and tested.
 
+The words follow the stop means ROBOT.md declares (``safety.stop_means``, see
+``robot_gate.stop_means``; ``GET /v1/ready`` carries it as ``stop_means``). A hardwired
+E-stop (and a cell that declares none) keeps the steps above, word for word. For
+``power_switch`` and ``battery_or_unplug`` the ``estop_wire`` step becomes the power test at
+the arm and the statement says that stop means was tested. For ``none`` there is no wiring or
+test step; the statement step stays, and the person confirms the recorded decision. The step
+ids stay the same for every kind, so the phone and the console keep working.
+
 This module reads dictionaries only. It sends nothing, writes nothing and changes no rule:
 what the gate allows or refuses is decided elsewhere, exactly as before. Software only
-(0 PL/SIL). A software HOLD is not an emergency stop: the red hardwired E-stop stays within reach.
+(0 PL/SIL). A software HOLD is not an emergency stop and never counts as a stop means.
 """
 
 from __future__ import annotations
@@ -36,6 +44,8 @@ import shlex
 import time
 from pathlib import Path
 from typing import Any
+
+from . import stop_means as _sm
 
 PLACES = ("robot", "terminal", "phone", "console")
 PLACE_WORDS = {
@@ -60,6 +70,7 @@ HOLD_RELEASE = "robot-gate hold release"
 GO_LIVE = "robot-gate go-live"
 PHONE_PAIR = "robot-gate phone pair"
 ESTOP_ADD = "robot-gate estop add"
+STOP_MEANS_SET = "robot-gate stop-means set"
 
 ESTOP_WIRE_ACTION = "wire the red E-stop so it cuts servo power, then test it."
 ESTOP_STATEMENT_ACTION = (f"{PHONE_SCREEN}, then test the red E-stop and sign the E-stop statement. Sign it only "
@@ -68,6 +79,26 @@ ESTOP_STATEMENT_ACTION = (f"{PHONE_SCREEN}, then test the red E-stop and sign th
 
 def _d(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
+
+
+def stop_means_of(doc: dict[str, Any]) -> _sm.StopMeans:
+    """The stop means a ``/v1/ready`` or ``/v1/status`` document carries (``stop_means``);
+    the hardwired E-stop when it carries none (an older gate, or a cell that declares none)."""
+    raw = _d(doc.get("stop_means"))
+    kind = raw.get("kind")
+    if not raw or kind not in _sm.KINDS:
+        if raw and raw.get("usable") is False:
+            return _sm.StopMeans(kind="unknown", present=True, problem=str(raw.get("problem") or "not usable"))
+        return _sm.StopMeans()
+
+    def text(key: str) -> str | None:
+        v = raw.get(key)
+        return v if isinstance(v, str) and v.strip() else None
+
+    problem = None if raw.get("usable", True) is not False else str(raw.get("problem") or "not usable")
+    return _sm.StopMeans(kind=kind, reason=text("reason"), decided_by=text("decided_by"),
+                         decided_at=text("decided_at"), present=bool(raw.get("declared_in_robot_md")),
+                         problem=problem)
 
 
 def _cmd(base: str, cell: str | Path | None) -> str:
@@ -109,7 +140,7 @@ def blockers(ready: dict[str, Any], *, cell: str | Path | None = None) -> list[d
     gate = _d(ready.get("gate"))
     if ready.get("hold_latched") is True or ready.get("next") == "hold_latched":
         out.append(_step("hold_release", "terminal",
-                         "release the HOLD with the red E-stop within reach. Run: "
+                         f"release the HOLD {_sm.reach_words(stop_means_of(ready))}. Run: "
                          f"{_cmd(HOLD_RELEASE, cell)}", _cmd(HOLD_RELEASE, cell)))
     if "gate" in ready and (gate.get("approvals_available") is not True
                             or gate.get("approvals_problem") in ("missing", "failed")):
@@ -169,18 +200,39 @@ def regular_steps(ready: dict[str, Any], *, cell: str | Path | None = None) -> l
                           f"put the arm in its rest pose with servo power on, then on the Pi run: {go}", go)
         check_step = _step("live_check", "terminal",
                            f"run the live check with the arm at rest and servo power on. Run: {go}", go)
+    sm = stop_means_of(ready)
+    if sm.hardwired:
+        declare_step = _step("estop_declare", "terminal", "declare the red E-stop (its name and where it is). Run: "
+                             f"{_cmd(ESTOP_ADD, cell)}", _cmd(ESTOP_ADD, cell))
+        wire_step: dict[str, Any] | None = _step("estop_wire", "robot", ESTOP_WIRE_ACTION)
+        statement_step = _step("estop_statement", "phone", ESTOP_STATEMENT_ACTION)
+    elif not sm.usable:
+        declare_step = _step("estop_declare", "terminal",
+                             f"the stop means in ROBOT.md cannot be used ({sm.problem}). Set it again. Run: "
+                             f"{_cmd(STOP_MEANS_SET, cell)}", _cmd(STOP_MEANS_SET, cell))
+        wire_step = None
+        statement_step = _step("estop_statement", "phone", f"{PHONE_SCREEN}, then sign the stop statement.")
+    else:
+        declare_step = _step("estop_declare", "terminal", f"declare the stop means. Run: {_cmd(STOP_MEANS_SET, cell)}",
+                             _cmd(STOP_MEANS_SET, cell))
+        # ``none``: no wiring or test step. The statement step stays: the person confirms the
+        # recorded decision on the phone.
+        wire_step = None if sm.kind == _sm.NONE else _step("estop_wire", "robot", _sm.TEST_ACTION)
+        statement_step = _step("estop_statement", "phone", _sm.statement_action(sm, PHONE_SCREEN))
     rows = [
         (_step("pair", "terminal", f"pair a phone. Run: {PHONE_PAIR}, then scan the code with the phone.",
                PHONE_PAIR), done.get("pair")),
         (_step("enroll", "terminal", f"type the match code the phone shows. Run: {PHONE_PAIR}", PHONE_PAIR),
          done.get("enroll")),
-        (_step("estop_declare", "terminal", "declare the red E-stop (its name and where it is). Run: "
-               f"{_cmd(ESTOP_ADD, cell)}", _cmd(ESTOP_ADD, cell)), done.get("estop_declare")),
+        (declare_step, done.get("estop_declare")),
         (base_step, done.get("baseline")),
         (check_step, done.get("live_check")),
+    ]
+    if wire_step is not None:
         # The gate cannot see wiring: signing the statement is the person's word that it was done.
-        (_step("estop_wire", "robot", ESTOP_WIRE_ACTION), done.get("estop_statement")),
-        (_step("estop_statement", "phone", ESTOP_STATEMENT_ACTION), done.get("estop_statement")),
+        rows.append((wire_step, done.get("estop_statement")))
+    rows += [
+        (statement_step, done.get("estop_statement")),
         (_step("evidence", "terminal", f"record one check run (nothing moves). Run: {go}", go),
          done.get("evidence")),
         (_step("arm", "phone", f"{PHONE_SCREEN}, then turn on the motors ({at}). It is a card: hold it, then "
@@ -340,14 +392,15 @@ def hold_reason_plain(reason: Any, at_utc: Any = None, *, labels: dict[str, str]
 
 
 def hold_plain(latched: bool, last_hold: Any, *, labels: dict[str, str] | None = None,
-               cell: str | Path | None = None) -> str:
+               cell: str | Path | None = None, stop_means: _sm.StopMeans | None = None) -> str:
     """The HOLD in plain words: who caused it and how to release it."""
     if not latched:
         return "No HOLD is on."
     last = _d(last_hold)
     who = hold_reason_plain(last.get("reason"), last.get("at"), labels=labels)
-    release = (f"To release it, stand at the robot with the red E-stop within reach and run "
-               f"{_cmd(HOLD_RELEASE, cell)} on the Pi.")
+    sm = stop_means or _sm.StopMeans()
+    stand = "stand at the robot" + ("" if sm.kind == _sm.NONE else f" {_sm.reach_words(sm)}")
+    release = f"To release it, {stand} and run {_cmd(HOLD_RELEASE, cell)} on the Pi."
     return f"HOLD is on. {who + ' ' if who else ''}{release}"
 
 
@@ -355,17 +408,20 @@ def ready_plain(ready: dict[str, Any], *, last_hold: Any = None, labels: dict[st
     """``plain`` for GET /v1/ready: one sentence per state."""
     lc = _d(ready.get("live_check"))
     out: dict[str, Any] = {
-        "hold": hold_plain(ready.get("hold_latched") is True, last_hold, labels=labels),
+        "hold": hold_plain(ready.get("hold_latched") is True, last_hold, labels=labels,
+                           stop_means=stop_means_of(ready)),
         "live_check": "A live check is running now." if lc.get("running") is True else latch_plain(lc.get("status")),
     }
     steps = checklist(ready)
     st = now_step(steps)
     out["now"] = st["instruction"] if st else None
+    out["stop_means"] = _sm.record_sentence(stop_means_of(ready), _d(ready.get("estop")).get("device_ids"))
     return out
 
 
 def status_plain(status: dict[str, Any], *, labels: dict[str, str] | None = None) -> dict[str, Any]:
     """``plain`` for GET /v1/status: one sentence for each jargon field."""
+    sm = stop_means_of(status)
     latched = status.get("estop_latched") is True
     if status.get("latch_valid") is True:
         latch = LATCH_PLAIN["ok"]
@@ -381,8 +437,9 @@ def status_plain(status: dict[str, Any], *, labels: dict[str, str] | None = None
         "latch": latch,
         "stage2": stage2_plain(status.get("stage2_status")),
         "watchdog": watchdog_plain(status.get("watchdog")),
-        "hold": hold_plain(latched, last, labels=labels),
+        "hold": hold_plain(latched, last, labels=labels, stop_means=stop_means_of(status)),
         "last_hold": hold_reason_plain(_d(last).get("reason"), _d(last).get("at"), labels=labels) if last else None,
         "mode": {"armed": "The motors are on.", "sim": "The motors are off (nothing can move)."}.get(
             str(status.get("mode")), None),
+        "stop_means": _sm.record_sentence(sm),
     }

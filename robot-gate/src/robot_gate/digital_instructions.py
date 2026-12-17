@@ -10,6 +10,10 @@ Includes:
   - 1-month (30-day) free paper-copy fulfillment block for the manufacturer/integrator
   - Explicit hardwired ISO 13850 E-stop & ISO 13849-1 hardware boundary (0 PL/SIL software credit)
   - Localized EN / DE / FR shift-start pre-flight and E-stop recovery checklists
+  - The stop means ROBOT.md declares (``safety.stop_means``): for a robot with no hardwired
+    E-stop the E-stop steps are replaced by the declared stop means (power switch, unplugging,
+    or the recorded decision that there is no stop device), so nobody is told to press an
+    E-stop that is not there
 
 Guardrails (CHARTER.md):
   - Entity: Craig Merry, sole proprietor, Carmichael, California. Product: Graft Robotics.
@@ -25,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from . import stop_means as _sm
 from .eu_compliance import (
     DRAFT_BANNER,
     GRAFT_VENDOR_STATEMENT,
@@ -154,6 +159,110 @@ def _copy_for_lang(lang: str) -> dict[str, Any]:
     }
 
 
+def _stop_means_copy(lang: str, sm: _sm.StopMeans) -> dict[str, Any] | None:
+    """For a stop means other than a hardwired E-stop: the first pre-flight step, and the stop
+    section (heading and steps) in place of the E-stop recovery section. None for a hardwired
+    E-stop (the copy above stays as it is)."""
+    if sm.hardwired:
+        return None
+    decision = _sm.decision_words(sm)
+    if lang == "de":
+        if not sm.usable:
+            return {
+                "preflight_first": "Das Stoppmittel in ROBOT.md ist nicht verwendbar. Vor jeder Bewegung `robot-gate stop-means set` ausfuehren.",
+                "heading": "Stoppmittel (laut ROBOT.md)",
+                "steps": [f"ROBOT.md: {sm.problem}.", "Vor jeder Bewegung das Stoppmittel erneut festlegen: `robot-gate stop-means set`."],
+            }
+        if sm.kind == _sm.POWER_SWITCH:
+            return {
+                "preflight_first": "Pruefen, dass der Netzschalter des Roboters erreichbar ist und wirkt (Strom aus bei Stillstand: die Servos werden kraftlos).",
+                "heading": "Stoppmittel: Netzschalter des Roboters (kein hartverdrahteter Not-Halt)",
+                "steps": ["Zum Anhalten den Strom am Netzschalter des Roboters ausschalten.",
+                          "Ursache finden und beseitigen, bevor der Strom wieder eingeschaltet wird.",
+                          "Nach mechanischem Eingriff oder Teiletausch `robot-gate change` und `robot-gate check --live` ausfuehren.",
+                          "Erst weiterarbeiten, wenn die Pruefung bestanden und die Stopp-Erklaerung neu unterschrieben ist."] + ([decision] if decision else []),
+            }
+        if sm.kind == _sm.BATTERY_OR_UNPLUG:
+            return {
+                "preflight_first": "Pruefen, dass Stecker oder Akku erreichbar sind und entfernt werden koennen.",
+                "heading": "Stoppmittel: Stecker ziehen oder Akku entnehmen (kein hartverdrahteter Not-Halt)",
+                "steps": ["Zum Anhalten den Stecker ziehen oder den Akku entnehmen.",
+                          "Ursache finden und beseitigen, bevor der Strom wieder angeschlossen wird.",
+                          "Nach mechanischem Eingriff oder Teiletausch `robot-gate change` und `robot-gate check --live` ausfuehren.",
+                          "Erst weiterarbeiten, wenn die Pruefung bestanden und die Stopp-Erklaerung neu unterschrieben ist."] + ([decision] if decision else []),
+            }
+        return {
+            "preflight_first": "ROBOT.md vermerkt fuer diesen Roboter kein Stoppgeraet (Entscheidung unten). Pruefen, dass sich an der Zelle nichts geaendert hat, das eines erfordern wuerde.",
+            "heading": "Stoppmittel: kein Stoppgeraet (Entscheidung laut ROBOT.md)",
+            "steps": [f"Kein Stoppgeraet. {decision}".strip(),
+                      "Ein Software-HOLD (Telefon, Konsole) ist kein Not-Halt (0 PL/SIL).",
+                      "Wenn sich die Zelle aendert (groesserer Arm, neues Werkzeug, Personen in Reichweite), die Risikobeurteilung pruefen und das Stoppmittel neu festlegen: `robot-gate stop-means set`."],
+        }
+    if lang == "fr":
+        if not sm.usable:
+            return {
+                "preflight_first": "Le moyen d'arret declare dans ROBOT.md n'est pas utilisable. Avant tout mouvement, executer `robot-gate stop-means set`.",
+                "heading": "Moyen d'arret (selon ROBOT.md)",
+                "steps": [f"ROBOT.md: {sm.problem}.", "Avant tout mouvement, declarer de nouveau le moyen d'arret: `robot-gate stop-means set`."],
+            }
+        if sm.kind == _sm.POWER_SWITCH:
+            return {
+                "preflight_first": "Verifier que l'interrupteur d'alimentation du robot est accessible et fonctionne (coupure a l'arret: les servos se relachent).",
+                "heading": "Moyen d'arret: interrupteur d'alimentation du robot (pas d'arret d'urgence cable)",
+                "steps": ["Pour arreter le robot, couper l'alimentation a son interrupteur.",
+                          "Trouver et eliminer la cause avant de remettre l'alimentation.",
+                          "Apres toute intervention mecanique ou changement d'outil, executer `robot-gate change` puis `robot-gate check --live`.",
+                          "Reprendre uniquement apres la verification prealable et une nouvelle declaration d'arret signee."] + ([decision] if decision else []),
+            }
+        if sm.kind == _sm.BATTERY_OR_UNPLUG:
+            return {
+                "preflight_first": "Verifier que la prise ou la batterie est accessible et peut etre retiree.",
+                "heading": "Moyen d'arret: debrancher le robot ou retirer sa batterie (pas d'arret d'urgence cable)",
+                "steps": ["Pour arreter le robot, le debrancher ou retirer sa batterie.",
+                          "Trouver et eliminer la cause avant de rebrancher.",
+                          "Apres toute intervention mecanique ou changement d'outil, executer `robot-gate change` puis `robot-gate check --live`.",
+                          "Reprendre uniquement apres la verification prealable et une nouvelle declaration d'arret signee."] + ([decision] if decision else []),
+            }
+        return {
+            "preflight_first": "ROBOT.md indique qu'il n'y a aucun dispositif d'arret pour ce robot (decision ci-dessous). Verifier que rien dans la cellule n'a change qui en demanderait un.",
+            "heading": "Moyen d'arret: aucun dispositif d'arret (decision inscrite dans ROBOT.md)",
+            "steps": [f"Aucun dispositif d'arret. {decision}".strip(),
+                      "Un HOLD logiciel (telephone, console) n'est pas un arret d'urgence (0 PL/SIL).",
+                      "Si la cellule change (bras plus grand, nouvel outil, personnes a portee), revoir l'appreciation du risque et declarer de nouveau le moyen d'arret: `robot-gate stop-means set`."],
+        }
+    if not sm.usable:
+        return {
+            "preflight_first": "The stop means in ROBOT.md cannot be used. Before any motion, run `robot-gate stop-means set`.",
+            "heading": "Stop Means (as declared in ROBOT.md)",
+            "steps": [f"ROBOT.md: {sm.problem}.", "Before any motion, record the stop means again: `robot-gate stop-means set`."],
+        }
+    if sm.kind == _sm.POWER_SWITCH:
+        return {
+            "preflight_first": "Check that the robot's power switch is within reach and works (switch it off while the robot holds still: the servos go limp).",
+            "heading": "Stop Means: the Robot's Power Switch (no hardwired E-stop)",
+            "steps": ["To stop the robot, switch off its power at the power switch.",
+                      "Find and clear the cause before switching the power back on.",
+                      "After any mechanical adjustment or tool swap, run `robot-gate change` and `robot-gate check --live`.",
+                      "Resume only after the pre-flight check passes and the stop statement is signed again."] + ([decision] if decision else []),
+        }
+    if sm.kind == _sm.BATTERY_OR_UNPLUG:
+        return {
+            "preflight_first": "Check that the plug or battery is within reach and can be removed.",
+            "heading": "Stop Means: Unplug the Robot or Take Out its Battery (no hardwired E-stop)",
+            "steps": ["To stop the robot, unplug it or take out its battery.",
+                      "Find and clear the cause before restoring power.",
+                      "After any mechanical adjustment or tool swap, run `robot-gate change` and `robot-gate check --live`.",
+                      "Resume only after the pre-flight check passes and the stop statement is signed again."] + ([decision] if decision else []),
+        }
+    return {
+        "preflight_first": "ROBOT.md records that this robot has no stop device (the decision below). Check that nothing about the cell has changed that would call for one.",
+        "heading": "Stop Means: No Stop Device (decision recorded in ROBOT.md)",
+        "steps": [f"No stop device. {decision}".strip(),
+                  "A software HOLD (phone, console) is not an emergency stop (0 PL/SIL).",
+                  "If the cell changes (a bigger arm, a new tool, people within reach), review the risk assessment and record the stop means again: `robot-gate stop-means set`."],
+    }
+
+
 def render_digital_instructions(
     *,
     lang: str,
@@ -165,8 +274,12 @@ def render_digital_instructions(
     envelope_sha256: str | None = None,
     hardware_boundary: dict[str, Any] | None = None,
     generated_at_utc: str | None = None,
+    stop_means: _sm.StopMeans | None = None,
 ) -> tuple[str, str, dict[str, Any]]:
-    """Render `(markdown_text, html_text, metadata_dict)` for EU MR Art. 10(7) digital instructions."""
+    """Render `(markdown_text, html_text, metadata_dict)` for EU MR Art. 10(7) digital instructions.
+
+    ``stop_means`` is ROBOT.md's ``safety.stop_means`` (None or missing: a hardwired E-stop, and
+    the text is as before). For any other kind the E-stop steps are replaced by that stop means."""
     code = str(lang or "en").strip().lower()
     if code not in SUPPORTED_PACK_LANGUAGES:
         raise ValueError(f"Unsupported language '{lang}'. Supported: {list(SUPPORTED_PACK_LANGUAGES)}")
@@ -181,6 +294,15 @@ def render_digital_instructions(
     estop = hb.get("estop_circuit") if isinstance(hb.get("estop_circuit"), dict) else {}
     plc_label = f"{plc.get('manufacturer', '[MANUFACTURER TO COMPLETE]')} {plc.get('model', '')}".strip()
     estop_id = str(estop.get("circuit_id") or "[MANUFACTURER TO COMPLETE]")
+    sm = stop_means or _sm.StopMeans()
+    sm_copy = _stop_means_copy(code, sm)
+    if sm_copy is not None:
+        copy = dict(copy)
+        copy["preflight_steps"] = [sm_copy["preflight_first"], *copy["preflight_steps"][1:]]
+        copy["estop_heading"] = sm_copy["heading"]
+        copy["estop_steps"] = list(sm_copy["steps"])
+    stop_label = "ISO 13850 E-Stop Circuit" if sm_copy is None else "Stop Means"
+    stop_value = estop_id if sm_copy is None else _sm.record_sentence(sm)
 
     meta: dict[str, Any] = {
         "schema_version": DIGITAL_INSTRUCTIONS_SCHEMA_VERSION,
@@ -201,7 +323,8 @@ def render_digital_instructions(
         "software_pl_sil_credit": 0,
         "zero_pl_sil_credit": True,
         "safety_plc": plc_label,
-        "estop_circuit_id": estop_id,
+        "estop_circuit_id": estop_id if sm_copy is None else None,
+        "stop_means": sm.to_dict(),
     }
 
     md_lines = [
@@ -216,7 +339,7 @@ def render_digital_instructions(
         f"- **Workspace Fingerprint SHA-256:** `{workspace_fingerprint}`",
         f"- **ROBOT.md SHA-256:** `{robot_md_sha256 or 'not present'}`",
         f"- **Envelope SHA-256:** `{envelope_sha256 or 'not present'}`",
-        f"- **Safety PLC:** `{plc_label}` | **ISO 13850 E-Stop Circuit:** `{estop_id}`",
+        f"- **Safety PLC:** `{plc_label}` | **{stop_label}:** `{stop_value}`",
         "",
         f"## {copy['boundary_heading']}",
         "",
@@ -278,7 +401,7 @@ def render_digital_instructions(
   <div class="banner">
     <strong>{e(copy['boundary_heading'])}:</strong>
     <p style="margin:6px 0 0;">{e(copy['boundary_body'])}</p>
-    <p style="margin:6px 0 0;font-size:12px;">Safety PLC: <code>{e(plc_label)}</code> | ISO 13850 E-Stop Circuit: <code>{e(estop_id)}</code> | Software PL/SIL Credit: <code>0</code></p>
+    <p style="margin:6px 0 0;font-size:12px;">Safety PLC: <code>{e(plc_label)}</code> | {e(stop_label)}: <code>{e(stop_value)}</code> | Software PL/SIL Credit: <code>0</code></p>
   </div>
   <div class="card">
     <h2>{e(copy['art10_heading'])}</h2>
@@ -339,6 +462,12 @@ def generate_digital_instructions(
     env_sha = sha256_file(env_path) if env_path is not None else None
     fp = compute_fingerprint(root, [Path(p) for p in cfg.watched_paths])
     hb_doc, _hb_p, _hb_errs = load_hardware_safety_boundary(root)
+    sm = _sm.StopMeans()
+    if manifest_path.is_file():
+        try:
+            sm = _sm.from_manifest_data(load_manifest(manifest_path).data)
+        except Exception:
+            sm = _sm.StopMeans()
 
     md_text, html_text, meta = render_digital_instructions(
         lang=code,
@@ -349,6 +478,7 @@ def generate_digital_instructions(
         robot_md_sha256=robot_md_sha,
         envelope_sha256=env_sha,
         hardware_boundary=hb_doc,
+        stop_means=sm,
     )
 
     md_path = out_dir / f"DIGITAL_INSTRUCTIONS_{code.upper()}.md"

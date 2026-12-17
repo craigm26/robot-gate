@@ -2910,6 +2910,12 @@ def _cmd_estop_add(args: argparse.Namespace) -> int:
     return cmd_estop_add(args)
 
 
+def _cmd_stop_means_set(args: argparse.Namespace) -> int:
+    from .golive import cmd_stop_means_set
+
+    return cmd_stop_means_set(args)
+
+
 def _cmd_vault_push(args: argparse.Namespace) -> int:
     root = Path(args.dir).resolve()
     res = push_receipt_to_vault(
@@ -6217,12 +6223,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_glv.set_defaults(func=_cmd_go_live)
 
-    p_hold = sub.add_parser("hold", help="The software HOLD (0 PL/SIL; the red E-stop is the emergency stop)")
+    p_hold = sub.add_parser("hold", help="The software HOLD (0 PL/SIL; never a stop means: use the stop means "
+                            "ROBOT.md declares)")
     hold_sub = p_hold.add_subparsers(dest="hold_cmd", required=True)
     p_hrl = hold_sub.add_parser(
         "release",
-        help="Release a latched HOLD (a person at the robot, with the red E-stop within reach). Finds the "
-        "gate's clear token itself and never shows it. The motors stay off",
+        help="Release a latched HOLD (a person at the robot, with the stop means ROBOT.md declares within "
+        "reach). Finds the gate's clear token itself and never shows it. The motors stay off",
     )
     _phone_common(p_hrl, json_flag=False, state=False)
     p_hrl.add_argument("--by", default=None, metavar="NAME", help="Your name, for the audit log (asked when not given)")
@@ -6239,6 +6246,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_esa.add_argument("--label", default=None, help="Its name, for example: Red E-stop on the bench")
     p_esa.add_argument("--location", default=None, help="Where it is, for example: bench edge, left of the arm")
     p_esa.set_defaults(func=_cmd_estop_add)
+
+    p_stm = sub.add_parser(
+        "stop-means",
+        help="How a person stops this robot (ROBOT.md safety.stop_means): a hardwired E-stop, the power "
+        "switch, unplugging it, or no stop device as the risk assessment decided",
+    )
+    stm_sub = p_stm.add_subparsers(dest="stop_means_cmd", required=True)
+    p_sms = stm_sub.add_parser(
+        "set",
+        help="Record the stop means in ROBOT.md and re-sign it. Voids the live check and the stop statement "
+        "(a person at the robot only; refused in an AI agent session and while armed)",
+    )
+    _phone_common(p_sms, json_flag=False, state=False)
+    p_sms.add_argument("--kind", default=None,
+                       help="hardwired_estop, power_switch, battery_or_unplug or none (asked when not given)")
+    p_sms.add_argument("--reason", default=None,
+                       help="The decision from the risk assessment (required for none; asked when not given)")
+    p_sms.add_argument("--by", default=None, metavar="NAME", help="Who decided (asked when not given)")
+    p_sms.set_defaults(func=_cmd_stop_means_set)
 
     p_bnd = sub.add_parser(
         "boundary",

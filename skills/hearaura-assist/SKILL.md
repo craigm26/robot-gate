@@ -10,7 +10,7 @@ Use this skill when connecting HearAura (`https://hearaura.app/graft`, `https://
 ## Mandatory Safety Boundary (`0 PL/SIL`)
 
 - Every non-invasive intent sensor (captions, OpenGlasses IMU, webcam head pose, TrueDepth face gestures, Vision Pro gaze), every 5-stage Envelope 0.2 swept-path check, `ShopSwarmBoard`, and cell/segment `software_hold` provides **0 PL/SIL** functional-safety credit.
-- Every cell starts in read-only **`L0_OBSERVE`** (motors locked; restart is never resume). Never energize motors or escalate trust tiers without explicit human confirmation, cryptographic RCAN `AUTHORIZE` (`HoldToApproveButton >= 500 ms`), and either local line-of-sight access to a hardwired **ISO 13850** emergency stop or a verified hardwired **ISO 13849-1** safety-PLC interlock / badged on-site safety attendant.
+- Every cell starts in read-only **`L0_OBSERVE`** (motors locked; restart is never resume). Never energize motors or escalate trust tiers without explicit human confirmation, cryptographic RCAN `AUTHORIZE` (`HoldToApproveButton >= 500 ms`), and the stop means declared in `ROBOT.md` and confirmed by a person (a hardwired **ISO 13850** E-stop where the risk assessment calls for one), or a verified hardwired **ISO 13849-1** safety-PLC interlock / badged on-site safety attendant.
 - `robot-gate` (`:8785`) remains the sole owner of physical servo/actuator buses. Never bypass `robot-gate` via raw serial writes, TCP `:7788`, `ros2 topic pub`, or direct `DeviceLayer` calls.
 
 ## Local-LAN Physical-Presence Pairing Workflow
