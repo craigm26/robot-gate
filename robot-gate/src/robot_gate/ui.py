@@ -856,7 +856,11 @@ MISSION_CONTROL_HTML = r"""<!DOCTYPE html>
   .next-step-place { display: inline-block; margin-top: 6px; padding: 3px 10px; border-radius: 999px; font-weight: 800; font-size: 15px; background: var(--blue-dim); color: var(--blue); }
   .next-step-card.hold .next-step-place { background: var(--panel); color: var(--red); }
   .next-step-text { font-size: 24px; line-height: 1.3; font-weight: 700; margin-top: 8px; color: var(--text); }
-  .next-step-cmd { display: block; margin-top: 10px; font-family: var(--mono); font-size: 17px; padding: 8px 12px; border-radius: 8px; background: var(--panel-2); color: var(--text); user-select: all; }
+  .next-step-cmd-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+  .next-step-cmd-row[hidden] { display: none; }
+  .next-step-cmd { flex: 1 1 auto; display: block; font-family: var(--mono); font-size: 16px; padding: 8px 12px; border-radius: 8px; background: var(--panel-2); color: var(--text); user-select: all; overflow-x: auto; }
+  .next-step-copy { flex: 0 0 auto; padding: 8px 12px; font-size: 13px; font-weight: 700; white-space: nowrap; }
+  .next-step-meta { margin-top: 8px; font-size: 13px; color: var(--muted); }
   .next-step-why { margin-top: 8px; font-size: 15px; color: var(--muted); }
   .next-step-card details { margin-top: 12px; }
   .next-step-card summary { cursor: pointer; font-weight: 700; color: var(--muted); }
@@ -925,8 +929,12 @@ MISSION_CONTROL_HTML = r"""<!DOCTYPE html>
       <div class="next-step-label">Next step</div>
       <div class="next-step-place" id="nextStepPlace">Reading the checklist...</div>
       <div class="next-step-text" id="nextStepText"></div>
-      <code class="next-step-cmd" id="nextStepCmd" hidden></code>
+      <div class="next-step-cmd-row" id="nextStepCmdRow" hidden>
+        <code class="next-step-cmd" id="nextStepCmd" hidden></code>
+        <button type="button" class="subtle next-step-copy" id="nextStepCopyBtn" onclick="copyNextStepCmd()" aria-label="Copy next command">Copy</button>
+      </div>
       <div class="next-step-why" id="nextStepWhy"></div>
+      <div class="next-step-meta" id="nextStepMeta" hidden></div>
       <details id="nextStepDetails">
         <summary>All bring-up steps</summary>
         <ol id="nextStepList"></ol>
@@ -4353,14 +4361,42 @@ async function refreshEnvelope03Panels() {
 
 const PLACE_WORDS = { robot: 'At the arm', terminal: 'On the Pi', phone: 'On the phone', console: 'On the console page' };
 
+async function copyNextStepCmd() {
+  const cmdEl = document.getElementById('nextStepCmd');
+  const btn = document.getElementById('nextStepCopyBtn');
+  const txt = cmdEl ? String(cmdEl.textContent || '').trim() : '';
+  if (!txt || !btn) return;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(txt);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = txt;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    }
+    btn.textContent = 'Copied';
+    setTimeout(() => { btn.textContent = 'Copy'; }, 1600);
+  } catch (_) {
+    btn.textContent = 'Select above';
+    setTimeout(() => { btn.textContent = 'Copy'; }, 1600);
+  }
+}
+
 function renderNextStep(ready) {
   const card = document.getElementById('nextStepCard');
   if (!card) return;
   const steps = (ready && Array.isArray(ready.checklist)) ? ready.checklist : null;
   const placeEl = document.getElementById('nextStepPlace');
   const textEl = document.getElementById('nextStepText');
+  const cmdRowEl = document.getElementById('nextStepCmdRow');
   const cmdEl = document.getElementById('nextStepCmd');
   const whyEl = document.getElementById('nextStepWhy');
+  const metaEl = document.getElementById('nextStepMeta');
   const listEl = document.getElementById('nextStepList');
   const hint = document.getElementById('holdReleaseHint');
   if (hint) {
@@ -4377,9 +4413,11 @@ function renderNextStep(ready) {
   }
   if (!steps) {
     placeEl.textContent = 'On the Pi';
-    textEl.textContent = 'This gate does not serve the bring-up list. Run robot-gate go-live --check on the Pi.';
+    textEl.textContent = 'This gate does not serve the bring-up list. Run robot-gate status on the Pi.';
     cmdEl.hidden = true;
+    if (cmdRowEl) cmdRowEl.hidden = true;
     whyEl.textContent = '';
+    if (metaEl) { metaEl.textContent = ''; metaEl.hidden = true; }
     listEl.textContent = '';
     return;
   }
@@ -4391,14 +4429,28 @@ function renderNextStep(ready) {
   if (now && now.command) {
     cmdEl.textContent = now.command;
     cmdEl.hidden = false;
+    if (cmdRowEl) cmdRowEl.hidden = false;
   } else {
     cmdEl.hidden = true;
+    if (cmdRowEl) cmdRowEl.hidden = true;
   }
   const plain = (ready && ready.plain) || {};
   const why = [];
   if (ready.hold_latched && plain.hold) why.push(String(plain.hold));
   if (plain.live_check && !(ready.live_check && ready.live_check.valid)) why.push(String(plain.live_check));
   whyEl.textContent = why.join(' ');
+  if (metaEl) {
+    const metaParts = [];
+    if (ready.stop_means && ready.stop_means.sentence) {
+      metaParts.push('Stop means: ' + String(ready.stop_means.sentence));
+    }
+    if (ready.change_hold && ready.change_hold.enabled) {
+      metaParts.push(ready.change_hold.blocked ? 'Change Check: open change waiting (run robot-gate change)' : 'Change Check: ok');
+    }
+    metaParts.push('Terminal: robot-gate status');
+    metaEl.textContent = metaParts.join(' | ');
+    metaEl.hidden = metaParts.length === 0;
+  }
   listEl.textContent = '';
   const marks = { done: 'done', now: 'NOW', later: 'later', blocked: 'blocked' };
   steps.forEach(s => {

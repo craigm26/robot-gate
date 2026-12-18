@@ -2916,6 +2916,24 @@ def _cmd_stop_means_set(args: argparse.Namespace) -> int:
     return cmd_stop_means_set(args)
 
 
+def _cmd_status(args: argparse.Namespace) -> int:
+    from .maintain import cmd_status
+
+    return cmd_status(args)
+
+
+def _cmd_setup(args: argparse.Namespace) -> int:
+    from .maintain import cmd_setup
+
+    return cmd_setup(args)
+
+
+def _cmd_upgrade(args: argparse.Namespace) -> int:
+    from .maintain import cmd_upgrade
+
+    return cmd_upgrade(args)
+
+
 def _cmd_vault_push(args: argparse.Namespace) -> int:
     root = Path(args.dir).resolve()
     res = push_receipt_to_vault(
@@ -5259,23 +5277,27 @@ def _cmd_registry_export_anon(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     epilog = (
         "Command Groups (Non-Breaking Subcommands):\n"
-        "  Core Cell            : init, check, why, serve, demo, snapshot, onboard, install-hook, install-systemd\n"
-        "  Evidence & Compliance: compliance-pack, passport, registry, verify-audit, verify-report, vault\n"
-        "  Integrations         : connect, mcp, mcp-config, ros2-bridge, devices, interop, sensors\n"
+        "  Core Cell            : setup, status, go-live, phone, hold, stop-means, estop, upgrade, init, check, why, serve, demo, snapshot, onboard, install-hook, install-systemd\n"
+        "  Change & Signing     : change, foreseen, sign, keys, bench, audit\n"
+        "  Evidence & Compliance: handover, compliance-pack, passport, boundary, cra, evidence-export, spoc, registry, verify, verify-audit, verify-report, vault\n"
+        "  Integrations         : connect, mcp, mcp-config, ros2-bridge, devices, interop, sensors, microduck, memory, model, stack\n"
         "  Labs                 : packs, set, plan\n"
         "\n"
         "Workflow Tracks (Offline by Default · 0 Phone-Home):\n"
         "  1. Quickstart & Local Cell Console\n"
-        "       robot-gate demo --ros2                        <10s zero-ROS UR5e boundary + compliance demo\n"
-        "       robot-gate init --preset ur5e --sign          Scaffold signed ROBOT.md & gate.yaml (ML-DSA-65 + Ed25519)\n"
+        "       robot-gate setup --dir ~/cell                 Guided 6-stage cell setup (signed init, stop means, baseline, service)\n"
+        "       robot-gate status --dir ~/cell                One-screen status: gate, service, signature, changes, phone, next step\n"
+        "       robot-gate go-live --dir ~/cell               Bring-up checklist before a real move\n"
+        "       robot-gate upgrade --dir ~/cell               Repeatable in-place upgrade (detects service, refuses while armed)\n"
         f"       robot-gate serve --dir . --port {DEFAULT_CONSOLE_PORT} --open   Launch local Graft Cell Console in browser\n"
         "\n"
         "  2. AI / MCP & ROS 2 Runtime Integration\n"
         "       robot-gate connect --client claude --robot ur5e --env industrial\n"
-        "       robot-gate mcp --dir .                        Start stdio MCP safety server for AI clients\n"
+        "       robot-gate mcp --dir .                        Start stdio MCP gate server for AI clients\n"
         "       robot-gate ros2-bridge --dir . --mode shadow  ROS 2 / MoveIt 2 pre-flight boundary node\n"
         "\n"
         "  3. Audit, Compliance & Opt-In Fleet Vault (Passports & Hazard Registry)\n"
+        "       robot-gate change --dir .                     Record what changed, re-run checks, sign change record\n"
         "       robot-gate check --dir . --sim-only           Run 4-stage deterministic pre-flight gate\n"
         "       robot-gate compliance-pack --dir .            Generate ISO 10218:2025 / EU 2023/1230 ZIP\n"
         "       robot-gate passport verify-chain --dir .      Offline-verify 10-year Annex IV passport chain\n"
@@ -5791,7 +5813,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_set = sub.add_parser(
         "set",
-        help="Safe L0_OBSERVE rehearsal & Rust graft-core + Hand HAL verification for RoboCurve SET tasks",
+        help="L0_OBSERVE rehearsal (motors locked) & Rust graft-core + Hand HAL verification for RoboCurve SET tasks",
     )
     p_set.add_argument(
         "--arm",
@@ -6209,6 +6231,51 @@ def build_parser() -> argparse.ArgumentParser:
         "says phone_link: camera: true; this flag alone turns nothing on",
     )
     p_psv.set_defaults(func=_cmd_phone_serve)
+
+    p_status = sub.add_parser(
+        "status",
+        help="One-screen read-only cell status: gate, service, signature, audit, stop means, changes, hardware, phone link, and next step",
+    )
+    _phone_common(p_status)
+    p_status.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit 1 unless the gate is also running and ready for bounded moves",
+    )
+    p_status.set_defaults(func=_cmd_status)
+
+    p_setup = sub.add_parser(
+        "setup",
+        help="Idempotent 6-stage cell setup: signed init, serial port pin, stop means, baseline change record, service, and go-live handoff",
+    )
+    p_setup.add_argument("--dir", default=".", help="Target cell folder (default: .)")
+    p_setup.add_argument("--preset", choices=sorted(PRESET_EMBODIMENTS), default="so-arm101", help="Robot preset when initializing a new cell")
+    p_setup.add_argument("--org", default="Graft Robotics", help="Organization name for ROBOT.md")
+    p_setup.add_argument("--kid", default="local-dev-1", help="Signing key id when creating a new cell")
+    p_setup.add_argument("--gate-port", type=int, default=DEFAULT_CONSOLE_PORT, metavar="N", help=f"Gate loopback port (default: {DEFAULT_CONSOLE_PORT})")
+    p_setup.add_argument("--stop-means", default=None, help="hardwired_estop, power_switch, battery_or_unplug, or none")
+    p_setup.add_argument("--stop-reason", default=None, help="Reason from the risk assessment for --stop-means")
+    p_setup.add_argument("--by", default=None, metavar="NAME", help="Person recording the stop means")
+    p_setup.add_argument("--no-service", action="store_true", help="Do not install or start a systemd user service")
+    p_setup.add_argument("--no-change-baseline", action="store_true", help="Skip recording the initial Change Check baseline (#1)")
+    p_setup.add_argument("--no-pin-serial", action="store_true", help="Do not pin a detected /dev/serial/by-id USB adapter in gate.yaml")
+    p_setup.add_argument("--check", action="store_true", help="Read-only setup checklist; change nothing (works in AI agent sessions)")
+    p_setup.add_argument("--yes", action="store_true", help="Accept default [Y/n] prompts during setup")
+    p_setup.add_argument("--json", action="store_true", help="Output structured JSON (read-only)")
+    p_setup.set_defaults(func=_cmd_setup)
+
+    p_upg = sub.add_parser(
+        "upgrade",
+        help="Repeatable in-place upgrade: detects the cell service, refuses while armed, runs uv tool install, tightens secrets, restarts, and verifies health",
+    )
+    _phone_common(p_upg)
+    p_upg.add_argument("--version", default=None, metavar="VER", help="Pin a specific robot-gate version (default: latest)")
+    p_upg.add_argument("--from-path", default=None, metavar="DIR", help="Install from a local robot-gate checkout directory instead of PyPI")
+    p_upg.add_argument("--extras", default="robot", help="Package extras to install (default: robot; pass 'none' for bare package)")
+    p_upg.add_argument("--service", default=None, metavar="UNIT", help="Override detected systemd user service unit name")
+    p_upg.add_argument("--check", action="store_true", help="Read-only dry run showing detected service, HOLD state, and exact commands")
+    p_upg.add_argument("--yes", action="store_true", help="Skip the [y/N] confirmation prompt (still requires a person at the robot terminal)")
+    p_upg.set_defaults(func=_cmd_upgrade)
 
     p_glv = sub.add_parser(
         "go-live",

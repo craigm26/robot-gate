@@ -12,15 +12,24 @@ Open-source pre-flight boundaries, cryptographic receipts, and visual workbench 
 
 SO-ARM101 bring-up guide: <https://graftrobotics.ai/start/>. Interactive agent setup: <https://graftrobotics.ai/connect/>.
 
-## Quick start: a robot and a phone
+## Quick start: set up, check, maintain
 
 ```bash
 uv tool install "robot-gate[robot]"
-robot-gate init --dir ~/cell
-robot-gate install-systemd --user-unit --dir ~/cell --now     # starts the gate as a service
-robot-gate phone pair        # scan the QR, type the 6 digits the phone shows
-robot-gate go-live           # checklist; does what it can, says what is left
+robot-gate setup --dir ~/cell     # guided 6-stage setup: signed ROBOT.md, serial pin, stop means, baseline, service
+robot-gate phone pair             # scan the QR, type the 6 digits the phone shows
+robot-gate go-live                # checklist; does what it can, says what is left
 ```
+
+Day-to-day maintenance:
+
+```bash
+robot-gate status --dir ~/cell    # one-screen read-only status (gate, service, signature, changes, phone, next step)
+robot-gate change --dir ~/cell    # record what changed after an edit or part swap
+robot-gate upgrade --dir ~/cell   # repeatable in-place upgrade (detects service, refuses while armed, checks health)
+```
+
+`setup` is idempotent and walks through what is missing (or runs read-only with `--check` / `--json`). You can still run `robot-gate init --dir ~/cell` and `robot-gate install-systemd --user-unit --dir ~/cell --now` individually whenever you want direct control.
 
 `init` makes a signed cell in L0 (motors locked) and prints the next line. `install-systemd --user-unit --now` writes `~/.config/systemd/user/robot-gate.service`, which runs the gate as you on `127.0.0.1:8785`, and starts it.
 

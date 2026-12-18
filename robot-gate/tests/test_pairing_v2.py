@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib.util
 import json
 import re
 import sys
@@ -32,6 +33,10 @@ from robot_gate.trust import TrustLevel  # noqa: E402
 from test_hitl_authorize import _go_live, make_cell  # noqa: E402
 
 FIXTURES = Path(__file__).parent / "fixtures" / "pairing"
+_HAS_RUAMEL = (
+    importlib.util.find_spec("ruamel") is not None
+    and importlib.util.find_spec("ruamel.yaml") is not None
+)
 LINK_VEC = json.loads((FIXTURES / "link-v2-vectors.json").read_text(encoding="utf-8"))
 MATCH_VEC = json.loads((FIXTURES / "match-code-vectors.json").read_text(encoding="utf-8"))
 EXAMPLE_BODY = (FIXTURES / "pair-complete-request.json").read_bytes().rstrip(b"\n")
@@ -652,8 +657,11 @@ def test_enroll_on_both_manifest_shapes_with_and_without_robot_md(
 ) -> None:
     if robot_md == "installed":
         pytest.importorskip("robot_md.approval")
+    elif robot_md == "absent":
+        pytest.importorskip("ruamel.yaml")
+        _block_robot_md(monkeypatch, ruamel_too=False)
     else:
-        _block_robot_md(monkeypatch, ruamel_too=robot_md == "absent-no-ruamel")
+        _block_robot_md(monkeypatch, ruamel_too=True)
     _add_comment(cell)
     if shape == "frontmatter":
         _to_frontmatter(cell)
@@ -684,8 +692,11 @@ def test_estop_device_writer_on_both_shapes(
 ) -> None:
     if robot_md == "installed":
         pytest.importorskip("robot_md.approval")
+    elif robot_md == "absent":
+        pytest.importorskip("ruamel.yaml")
+        _block_robot_md(monkeypatch, ruamel_too=False)
     else:
-        _block_robot_md(monkeypatch, ruamel_too=robot_md == "absent-no-ruamel")
+        _block_robot_md(monkeypatch, ruamel_too=True)
     _add_comment(cell)
     if shape == "frontmatter":
         _to_frontmatter(cell)
@@ -711,7 +722,9 @@ def test_estop_device_writer_on_both_shapes(
 def test_estop_device_writer_ids_and_refusals() -> None:
     plain = "robot_name: r\nsafety:\n  estop:\n    software: true  # note\n    devices:\n    - id: estop-1\n      label: a\n      location: b\n    - id: estop-3\n      label: c\n      location: d\n"
     text, new_id = pairing.add_estop_device_to_manifest_text(plain, label="e", location="f")
-    assert new_id == "estop-2" and "software: true  # note" in text
+    assert new_id == "estop-2" and "software: true" in text
+    if _HAS_RUAMEL:
+        assert "software: true  # note" in text
     with pytest.raises(ValueError, match="already declared"):
         pairing.add_estop_device_to_manifest_text(plain, label="x", location="y", device_id="estop-3")
     _, given = pairing.add_estop_device_to_manifest_text(plain, label="x", location="y", device_id="estop-9")

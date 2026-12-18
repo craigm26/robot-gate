@@ -59,7 +59,7 @@ Older Ed25519-only records still verify and are reported as "classical signature
 - **ROS 2 Pre-Flight Boundary Interceptor (`robot-gate ros2-bridge`):** Drops cleanly between AI/VLA planners (MoveIt 2, OpenVLA, Isaac ROS, custom policies) and `ros2_control` / UR RTDE / Fairino FR5 / xArm6 without replacing ROS 2. Enforces signed `ROBOT.md` + Hard Receipt Latch + Trust Ladder speed clamping (`L0_OBSERVE` = 0% shadow deny, `L1` = 30%, `L2` = 60%, `L3` = 100%) and generates drop-in `graft_ros2_gate.launch.py` & `graft_ros2_params.yaml` bundles.
 - **Evidence Pack for ISO 10218:2025 & EU 2023/1230 Reviews (`robot-gate compliance-pack`):** Produces a tamper-evident `graft-compliance-pack.zip` (`compliance_manifest.json` + Warm Workshop printable `compliance_dossier.html` + SHA-256 SBOM, strictly excluding all private keys) with fail-closed offline `--verify`. The pack is evidence for the integrator's review; the integrator decides conformity.
 - **Opt-In Hosted Fleet Receipt Vault (`robot-gate vault push` / `status`):** Zero phone-home when `GRAFT_VAULT_API_KEY` is unset (works on air-gapped and ITAR/EAR cells). When opted in, pushes signed receipt hashes, verdicts, and drift telemetry to the Cloudflare D1 Fleet Vault (`POST /api/vault/receipts`) with 5-year active retention (+ a 10-year offline-verifiable archive export the integrator can keep with the EU 2023/1230 Annex IV technical file).
-- **Rust `graft-core 0.1.0` + `graft-watchdog`:** Microsecond-scale PyO3 Rust spatial kernel (`box_signed_distance`, `check_swept_path_fast` at `1.96 µs/check`, and `316 Hz` / `3.16 ms p50` LAN 3D LiDAR point-cloud voxel-to-OBJ meshing with pure-Python fallback) paired with `bounded-embodiment` RFC 8785 JCS SHA-256 canonical hashing / Envelope 0.2 signing (ML-DSA-65 + Ed25519) and an independent OS-level `graft-watchdog` heartbeat supervisor (`0.22 ms p50` `/stop`).
+- **Rust `graft-core 0.3.0` + `graft-watchdog`:** Microsecond-scale PyO3 Rust spatial kernel (`box_signed_distance`, `check_swept_path_fast` at `1.96 µs/check`, and `316 Hz` / `3.16 ms p50` LAN 3D LiDAR point-cloud voxel-to-OBJ meshing with pure-Python fallback) paired with `bounded-embodiment` RFC 8785 JCS SHA-256 canonical hashing / Envelope 0.2 signing (ML-DSA-65 + Ed25519) and an independent OS-level `graft-watchdog` heartbeat supervisor (`0.22 ms p50` `/stop`).
 - **6-Family Hand HAL (`mechanics.py`):** Deterministic grasp physics and interlock enforcement across `parallel_2f`, `concentric_3f`, `dexterous_5f`, `vacuum_suction`, `magnetic_atc`, and `bimanual_coordinated`.
 - **Semantic-to-Deterministic Ratchet (`semantic_guard.py`):** Monotonic 4-tier trust ladder (`L0_OBSERVE` → `L1_ATOMIC_ASSIST` → `L2_SUPERVISED_CHAIN` → `L3_AUTONOMOUS_FROZEN`) freezing skills that passed every check into zero-LLM-jitter `skills/<name>.yaml`.
 - **Graft Cell Console (`robot-gate serve --dir ... --port 8785`):** Local-first, zero-cloud FastAPI harness + operator UI with hard receipt latch, live actuator telemetry, trust-ladder controls, software hold/release, and EV-03 offline JSON audit export.
@@ -67,16 +67,26 @@ Older Ed25519-only records still verify and are reported as "classical signature
 
 ---
 
-## Quick start: a robot and a phone
+## Quick start: set up, check, maintain
 
 ```bash
 uv tool install "robot-gate[robot]"
-robot-gate init --dir ~/cell
-robot-gate install-systemd --user-unit --dir ~/cell --now     # starts the gate as a service
-robot-gate phone pair        # scan the QR, type the 6 digits the phone shows
-robot-gate go-live           # checklist; does what it can, says what is left
+robot-gate setup --dir ~/cell     # guided 6-stage setup: signed ROBOT.md, serial pin, stop means, baseline, service
+robot-gate phone pair             # scan the QR, type the 6 digits the phone shows
+robot-gate go-live                # checklist; does what it can, says what is left
 ```
 
+Day-to-day maintenance:
+
+```bash
+robot-gate status --dir ~/cell    # one-screen read-only status (gate, service, signature, changes, phone, next step)
+robot-gate change --dir ~/cell    # record what changed after an edit or part swap
+robot-gate upgrade --dir ~/cell   # repeatable in-place upgrade (detects service, refuses while armed, checks health)
+```
+
+- `robot-gate setup` is idempotent: it checks what is already done and runs only the missing steps (signed `init`, pinning a unique `/dev/serial/by-id` adapter in `gate.yaml`, declaring the stop means in `ROBOT.md`, recording baseline Change Check record `#1`, and installing the systemd user service). Pass `--check` or `--json` for a read-only preview (works in AI agent sessions).
+- `robot-gate status` gives one read-only screen covering the running gate, systemd unit, `ROBOT.md` signature, audit chain, secret permissions, stop means, Change Check state, serial port, cameras, phone link, and the single next command.
+- `robot-gate upgrade` replaces ad-hoc shell upgrade scripts: it auto-detects the cell's systemd user unit (including custom names such as `bob-robot-gate-serve.service`), refuses while the robot is armed, flags a latched HOLD up front with `robot-gate hold release`, stops the unit, runs `uv tool install`, tightens `.robot-gate` permissions, restarts the unit, waits for `/v1/health`, and verifies the phone link. Pass `--check` for a dry run.
 - `robot-gate init` makes a cell: `ROBOT.md` signed with a new key (ML-DSA-65 + Ed25519), `gate.yaml` and a placeholder baseline. The cell starts in L0 with motors locked. `--no-sign` makes an unsigned cell for trying things out; it cannot pair a phone.
 - `robot-gate install-systemd --user-unit --dir ~/cell --now` writes `~/.config/systemd/user/robot-gate.service` (the absolute path of the `robot-gate` you ran it with, no `User=`, no pre-start check), reloads your user manager, then enables and starts it. The gate listens on `127.0.0.1:8785` only: any other `--host` is refused, because go-live and the phone link reach the gate on 127.0.0.1. It does not start a second gate when a gate of 0.9.0 or later already serves the cell (it tries that gate's `serve.lock`) or when the port is taken. A gate older than 0.9.0 takes no serve lock: stop it first. When the new unit differs and the old one is not stopped (running, starting, restarting, stopping or failed), it asks before it replaces the file; without a terminal it refuses. It never restarts a running gate. If linger is off it says so: the gate then stops when you log out. Without `--now` it writes the unit and prints the line that starts it. `--user NAME` still prints a system unit for `/etc/systemd/system`. A cell path with a backslash or a control character is refused: a unit file cannot carry it safely.
 

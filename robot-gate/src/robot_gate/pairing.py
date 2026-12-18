@@ -223,9 +223,10 @@ def _entry_from_enrollment_payload(payload: dict[str, Any]) -> tuple[dict[str, s
     fingerprint = approver_fingerprint(ed, pq_hash)
     if payload["fingerprint"].lower() != fingerprint:
         raise ValueError("enrollment payload: fingerprint does not match its keys; nothing written")
-    principal = payload.get("principal_id") or ed25519_jwk_thumbprint(ed)
+    raw_principal = payload.get("principal_id")
+    principal = ed25519_jwk_thumbprint(ed) if raw_principal is None else raw_principal
     entry = {
-        "principal_id": str(principal),
+        "principal_id": principal,
         "ed25519_pub": base64.b64encode(ed).decode(),
         "pq_pub_sha256": pq_hash,
         "purpose": APPROVER_PURPOSE,
