@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-18
+
+### Added
+
+- **Unified cell setup, one-screen status, and repeatable upgrades (`maintain.py`):**
+  - `robot-gate status` prints one read-only screen (works offline, online, and in AI agent sessions) covering the running gate, auto-discovered systemd user unit (including custom names such as `bob-robot-gate-serve.service` with `%h` expansion), CLI/gate version mismatch, `ROBOT.md` signature, audit chain, loose secret permissions, declared `stop_means`, Change Check status, serial port, cameras, phone link, and the single next command.
+  - `robot-gate setup` provides an idempotent 6-stage setup flow (signed `init`, comment-preserving `serial_port:` pin for a unique `/dev/serial/by-id` adapter, `stop_means` declaration, baseline Change Check `#1`, systemd user service install, and `go-live` handoff). `--check` and `--json` are read-only; mutating runs require a person at the robot terminal.
+  - `robot-gate upgrade` replaces ad-hoc shell upgrade scripts: auto-detects the cell's systemd user unit, refuses while armed or in full auto, flags a latched software HOLD up front (and after restart) with `robot-gate hold release`, stops the unit, runs `uv tool install`, tightens `.robot-gate` permissions, restarts the unit (with rollback restart if install fails), waits for `/v1/health`, and refreshes an active phone link. Uses its own strict `check_upgrade_argv` allowlist without weakening `phone_cli.check_service_argv`.
+- **Comment-preserving `serial_port:` writer (`gate_yaml_edit.py`):** `serial_port_value`, `set_serial_port_text`, and `write_serial_port` with atomic replace and parse-and-diff verification.
+- **Cell Console UX (`ui.py`):** added a one-click Copy button (`#nextStepCopyBtn`) beside the Next step command and a compact metadata line (`#nextStepMeta`) for declared stop means, Change Check status, and `robot-gate status`.
+
+### Fixed
+
+- **Empty `principal_id` validation (`pairing.py`):** `_entry_from_enrollment_payload` now preserves an explicitly passed empty string `principal_id: ""` so `check_principal_id` rejects it instead of falling back to the JWK thumbprint when `robot_md` is absent.
+- **Pairing tests without optional `ruamel.yaml` (`test_pairing_v2.py`):** skip the `ruamel.yaml`-only comment-preservation cases cleanly when `ruamel.yaml` is not installed while keeping the PyYAML fallback and signature checks active.
+
 ## [0.13.1] - 2026-12-17
 
 ### Security
