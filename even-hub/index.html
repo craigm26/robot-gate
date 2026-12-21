@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <title>Graft Assist</title>
+    <link rel="stylesheet" href="./src/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="shell">
+      <header class="topbar">
+        <div>
+          <h1 class="brand">Graft Assist</h1>
+          <p class="subtitle">HearAura x Graft Robotics G2 HUD (0 PL/SIL)</p>
+        </div>
+        <span id="bridge-pill" class="pill" aria-live="polite">Initializing</span>
+      </header>
+
+      <section class="hold-banner" aria-label="Software hold control">
+        <button id="btn-hold" type="button" class="hold-button">
+          Software HOLD (0 PL/SIL). Use the red E-stop for emergencies.
+        </button>
+        <p id="hold-status" class="hold-status" aria-live="assertive"></p>
+      </section>
+
+      <section class="lens-card" aria-label="G2 glasses display mirror">
+        <div class="lens-meta">
+          <span>G2 Lens Preview (576 x 288 monochrome)</span>
+          <span id="device-meta">Practice L0_OBSERVE</span>
+        </div>
+        <div class="lens-screen" role="region" aria-label="Rendered glasses text">
+          <div id="lens-header" class="lens-header"></div>
+          <pre id="lens-body" class="lens-body"></pre>
+          <div id="lens-footer" class="lens-footer"></div>
+        </div>
+        <div class="lens-controls" aria-label="Simulate glasses gestures">
+          <button id="sim-tap" type="button" class="btn-secondary">Tap / Next</button>
+          <button id="sim-prev" type="button" class="btn-secondary">Scroll Back</button>
+          <button id="sim-clear-practice" type="button" class="btn-secondary">Reset Practice</button>
+          <button id="sim-exit" type="button" class="btn-secondary">Exit Dialog</button>
+        </div>
+      </section>
+
+      <nav class="tabs" role="tablist" aria-label="Graft Assist modes">
+        <button type="button" role="tab" data-mode="practice" class="tab active" aria-selected="true">
+          Practice (L0)
+        </button>
+        <button type="button" role="tab" data-mode="live" class="tab" aria-selected="false">
+          Live Gate
+        </button>
+        <button type="button" role="tab" data-mode="hearaura" class="tab" aria-selected="false">
+          HearAura
+        </button>
+        <button type="button" role="tab" data-mode="safety" class="tab" aria-selected="false">
+          Safety
+        </button>
+      </nav>
+
+      <main class="panels">
+        <section id="panel-practice" class="panel" role="tabpanel">
+          <h2>Offline Practice Cell (L0_OBSERVE)</h2>
+          <p class="hint">
+            Runs locally on your phone and glasses with no robot hardware. Cycle through
+            Envelope 0.2 swept-path checks and zero-pixel JEPA/thermal alerts.
+          </p>
+          <div id="practice-list" class="card-grid"></div>
+        </section>
+
+        <section id="panel-live" class="panel hidden" role="tabpanel">
+          <h2>Local robot-gate Monitor</h2>
+          <p class="hint">
+            Read-only status plus Software HOLD (0 PL/SIL) on your own local network.
+            Live move approvals, arming, and promotions stay on the HearAura phone Face ID card.
+          </p>
+          <form id="gate-form" class="form-stack">
+            <label for="gate-url">Local robot-gate URL (for example http://192.168.1.50:8785)</label>
+            <input
+              id="gate-url"
+              type="url"
+              inputmode="url"
+              autocomplete="off"
+              placeholder="http://192.168.1.50:8785"
+            />
+            <div class="row-actions">
+              <button type="submit" class="btn-primary">Save &amp; Check Health</button>
+              <button id="btn-toggle-poll" type="button" class="btn-secondary">
+                Start Live Poll (5s)
+              </button>
+            </div>
+          </form>
+          <div id="live-details" class="details-box" aria-live="polite"></div>
+        </section>
+
+        <section id="panel-hearaura" class="panel hidden" role="tabpanel">
+          <h2>HearAura Companion (Zero Cloud Audio)</h2>
+          <p class="hint">
+            Large high-contrast cards you can show someone, mirrored onto your G2 lenses.
+            Speech captions in HearAura stay 100% on your phone and never use cloud ASR.
+          </p>
+          <div id="hearaura-card-stage" class="large-card" aria-live="polite"></div>
+          <div id="hearaura-card-buttons" class="card-grid"></div>
+
+          <form id="caption-form" class="form-stack top-gap">
+            <label for="caption-url">Optional local LAN caption JSON URL (zero cloud)</label>
+            <input
+              id="caption-url"
+              type="url"
+              inputmode="url"
+              autocomplete="off"
+              placeholder="http://127.0.0.1:8773/captions"
+            />
+            <div class="row-actions">
+              <button type="submit" class="btn-primary">Save &amp; Fetch Once</button>
+              <button id="btn-clear-caption" type="button" class="btn-secondary">
+                Clear Caption URL
+              </button>
+            </div>
+          </form>
+          <p id="caption-status" class="hint" aria-live="polite"></p>
+        </section>
+
+        <section id="panel-safety" class="panel hidden" role="tabpanel">
+          <h2>Safety and Privacy Boundary</h2>
+          <ul class="facts-list">
+            <li>
+              <strong>0 PL/SIL software HUD:</strong> This plugin, its Practice Cell, JEPA/thermal
+              summaries, and Software HOLD provide 0 PL/SIL safety credit. They never replace a
+              dedicated hardware safety controller, physical guarding, or a hardwired ISO 13850
+              emergency stop.
+            </li>
+            <li>
+              <strong>Phone Face ID for live moves:</strong> The glasses plugin never calls
+              robot execution, arming, promotion, authorization, or HOLD-release routes.
+            </li>
+            <li>
+              <strong>Zero raw pixels and zero cloud audio:</strong> Camera frames never cross
+              the JEPA boundary (&lt;= 4096 B structured facts only). HearAura never sends captions
+              or audio to the internet.
+            </li>
+            <li>
+              <strong>Glasses gestures:</strong> Tap or scroll to cycle items. Long-press or open
+              the G2 menu to latch Software HOLD (0 PL/SIL). Double-tap on the main screen to open
+              the Even OS exit dialog.
+            </li>
+          </ul>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="./src/main.ts"></script>
+  </body>
+</html>
