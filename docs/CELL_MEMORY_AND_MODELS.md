@@ -120,7 +120,7 @@ All memory packs and adapter metadata stay strictly local inside the robot cell 
   All three verifiers enforce strict no-downgrade and `--require-pq`, and also accept array-form `signature` lists if encountered.
 - **Required top-level fields:** `schema` (`"graft.cell_memory/0.1"`), `pack_id`, `cell_id`, `preset_id`, `robot_md_sha256`, `updated_at`, `safety_notice` (must state `0 PL/SIL` and `ISO 13850`), `embedding_spec`, `entries`, `adapters`, `cascade_policy`, `cascade_stats`, `pack_sha256`, `signature`.
 - **Entry fields (`entries[]`):** `id`, `label`, `role`, `policy` (`allow` | `escalate_l1` | `veto_hazard`), `hazard_tags`, `size_mm`, `xyz_m`, `visual_embedding`, `grasp_prior` (`dx_m`, `dy_m`, `dz_m`, `yaw_deg`, `gripper_pct`, `expected_load_pct`, `success_count`, `failure_count`), `provenance` (`source_tier`, `ratcheted_at`, `confidence`, `receipt_sha256`).
-- **Adapter fields (`adapters[]`):** `id`, `kind` (`lora_vlm` | `onnx_grasp_head` | `onnx_embedder` | `micro_vla`), `base_model`, `backend` (`ollama` | `vllm` | `llama_cpp` | `onnxruntime`), `path_or_ref`, `sha256` (64-hex pinned digest), `size_mb`, `eval_metrics`, `active`, `safety_credit: "0_PL_SIL"`.
+- **Adapter fields (`adapters[]`):** `id`, `kind` (`lora_vlm` | `onnx_grasp_head` | `onnx_embedder` | `micro_vla` | `jepa_world_model` | `jepa_360_encoder`), `base_model`, `backend` (`ollama` | `vllm` | `llama_cpp` | `onnxruntime` | `jepa_sidecar`), `path_or_ref`, `sha256` (64-hex pinned digest), `size_mb`, `eval_metrics`, `active`, `safety_credit: "0_PL_SIL"`.
 
 ### Swappable `.graftmem.json` Pack Workflow
 
@@ -167,6 +167,7 @@ All local model endpoints are strictly **loopback-only (`127.0.0.1` / `localhost
 | **vLLM multi-LoRA** | `http://127.0.0.1:8000` (`/v1/chat/completions`) | T2 Local VLM serving base model + hot-swappable PEFT LoRA adapters by adapter name | `robot-gate model pull-spec --backend vllm --model google/gemma-4-E2B-it --adapter cell-lora-v1` |
 | **llama.cpp** | `http://127.0.0.1:8081` (`/v1/chat/completions`) | Lightweight C++ loopback `llama-server` with GGUF base + `--lora` adapter | `robot-gate model pull-spec --backend llama_cpp --model gemma-4-e2b.gguf --adapter cell-lora.gguf` |
 | **ONNX Runtime / int8 JSON** | In-process CPU | T1 Grasp/Contact/Residual Micro-Head (`<5 MB`; `17.6 KB` int8 JSON) or ONNX embedder | `robot-gate model pull-spec --backend onnxruntime` |
+| **JEPA Sidecar (`jepa_sidecar`)** | `http://127.0.0.1:8791` (loopback only) | Opt-in T1/T2 latent world model (`jepa_world_model`) or spherical 360-degree encoder (`jepa_360_encoder`); emits zero-pixel structured facts (`<= 4096 B`) upstream of decision layers (`0 PL/SIL`) | See [JEPA_WORLD_MODEL_PRINCIPLE.md](JEPA_WORLD_MODEL_PRINCIPLE.md) |
 
 ### Pinning, Activating & Verifying Adapters
 
@@ -292,3 +293,4 @@ Also exposed via WASM op 14 (`verify_cell_memory_json`) for browser-side offline
 - **Change Detection (`change_status`):** `robot-gate` `changes.status()` and `run_compliance_check(check="change_status")` track `memory_pack_sha256` and `adapter_sha256` alongside `ROBOT.md` and `envelope.json` hashes so pack swaps and weight updates appear cleanly in factual change records.
 - **Provenance on Motion Approval Cards:** When a proposed move originates from Watch Space or the Latency Cascade, `ui/motion-approval.html` displays a compact provenance pill (`Source: T1 Swap Memory (0.6 ms)` or `T2 Local VLM + LoRA`, short `pack_sha256` / `adapter_sha256`, and `Gated by graft-core Envelope 0.2 · 0 PL/SIL`).
 - **Factual Records Only:** Signed `.graftmem.json` packs, eval reports, and audit logs state verifiable technical facts. Manufacturers and integrators make all conformity, functional-safety, and modification determinations and must maintain hardwired **ISO 13850** E-stops, physical safeguarding, and formal ISO 12100 risk assessments.
+- **JEPA & Latent World-Model Principle:** Latent perception encoders (`jepa_360_encoder`) and short-horizon world models (`jepa_world_model`) follow the same zero-pixel boundary, SHA-256 pinning, loopback confinement, and monotonic `0 PL/SIL` rules. Full principle: [JEPA_WORLD_MODEL_PRINCIPLE.md](JEPA_WORLD_MODEL_PRINCIPLE.md).
