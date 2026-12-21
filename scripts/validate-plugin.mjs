@@ -77,6 +77,7 @@ const EXPECTED_SKILLS = [
   "bench-record",
   "cell-memory",
   "compliance-audit",
+  "google-robotics-on-gated-cell",
   "hearaura-assist",
   "operate-robot",
   "preflight-move",
