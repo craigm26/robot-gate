@@ -14,7 +14,7 @@
       <header class="topbar">
         <div>
           <h1 class="brand">Graft Assist</h1>
-          <p class="subtitle">HearAura x Graft Robotics G2 HUD (0 PL/SIL)</p>
+          <p class="subtitle">Microduck + HearAura + Graft Robotics G2 HUD (0 PL/SIL)</p>
         </div>
         <span id="bridge-pill" class="pill" aria-live="polite">Initializing</span>
       </header>
@@ -29,7 +29,7 @@
       <section class="lens-card" aria-label="G2 glasses display mirror">
         <div class="lens-meta">
           <span>G2 Lens Preview (576 x 288 monochrome)</span>
-          <span id="device-meta">Practice L0_OBSERVE</span>
+          <span id="device-meta">Microduck Practice L0</span>
         </div>
         <div class="lens-screen" role="region" aria-label="Rendered glasses text">
           <div id="lens-header" class="lens-header"></div>
@@ -45,8 +45,14 @@
       </section>
 
       <nav class="tabs" role="tablist" aria-label="Graft Assist modes">
-        <button type="button" role="tab" data-mode="practice" class="tab active" aria-selected="true">
-          Practice (L0)
+        <button type="button" role="tab" data-mode="microduck" class="tab active" aria-selected="true">
+          Microduck
+        </button>
+        <button type="button" role="tab" data-mode="duck_moves" class="tab" aria-selected="false">
+          Duck Moves
+        </button>
+        <button type="button" role="tab" data-mode="practice" class="tab" aria-selected="false">
+          Arm L0
         </button>
         <button type="button" role="tab" data-mode="live" class="tab" aria-selected="false">
           Live Gate
@@ -60,8 +66,43 @@
       </nav>
 
       <main class="panels">
-        <section id="panel-practice" class="panel" role="tabpanel">
-          <h2>Offline Practice Cell (L0_OBSERVE)</h2>
+        <section id="panel-microduck" class="panel" role="tabpanel">
+          <h2>Pollen Microduck Thermal Radar &amp; Health (0 PL/SIL)</h2>
+          <p class="hint">
+            Zero-pixel Qwiic MLX90640 (0x33, 110 deg FOV) azimuth radar, 8x8 ToF distance fusion,
+            servo-rail voltage guard (7.0 V gate floor before 6.6 V robotd sit-down), and fail-closed
+            sensor checks. Works offline in Practice mode or live via your local robot-gate.
+          </p>
+          <div class="row-actions bottom-gap">
+            <button id="btn-duck-source" type="button" class="btn-primary">
+              Source: Practice Microduck (Switch to Live)
+            </button>
+            <button id="btn-duck-refresh" type="button" class="btn-secondary">
+              Refresh Microduck
+            </button>
+          </div>
+          <div id="microduck-details" class="details-box bottom-gap" aria-live="polite"></div>
+          <div id="microduck-scenario-list" class="card-grid"></div>
+        </section>
+
+        <section id="panel-duck_moves" class="panel hidden" role="tabpanel">
+          <h2>Microduck Dry-Run Proposals (Zero Actuation)</h2>
+          <p class="hint">
+            Preview conservative walking and roller-skate twist envelopes (0.20 m/s forward,
+            0.10 m/s lateral, 1.0 rad/s yaw, max 5.0 s) against POST /v1/microduck/propose or
+            offline Practice mode. Glasses never call /v1/microduck/execute or cut torque on a standing duck.
+          </p>
+          <div id="duck-moves-list" class="card-grid bottom-gap"></div>
+          <div class="row-actions bottom-gap">
+            <button id="btn-duck-propose" type="button" class="btn-primary">
+              Dry-Run Selected Preset
+            </button>
+          </div>
+          <div id="duck-proposal-box" class="details-box" aria-live="polite"></div>
+        </section>
+
+        <section id="panel-practice" class="panel hidden" role="tabpanel">
+          <h2>Arm &amp; Fleet Practice Cell (L0_OBSERVE)</h2>
           <p class="hint">
             Runs locally on your phone and glasses with no robot hardware. Cycle through
             Envelope 0.2 swept-path checks and zero-pixel JEPA/thermal alerts.
@@ -70,10 +111,10 @@
         </section>
 
         <section id="panel-live" class="panel hidden" role="tabpanel">
-          <h2>Local robot-gate Monitor</h2>
+          <h2>Local robot-gate Bridge (Arm + Microduck)</h2>
           <p class="hint">
-            Read-only status plus Software HOLD (0 PL/SIL) on your own local network.
-            Live move approvals, arming, and promotions stay on the HearAura phone Face ID card.
+            Read-only status, Microduck telemetry, dry-run proposals, and Software HOLD (0 PL/SIL)
+            on your own local network. Live move approvals stay on the HearAura phone Face ID card.
           </p>
           <form id="gate-form" class="form-stack">
             <label for="gate-url">Local robot-gate URL (for example http://192.168.1.50:8785)</label>
@@ -126,19 +167,27 @@
           <h2>Safety and Privacy Boundary</h2>
           <ul class="facts-list">
             <li>
-              <strong>0 PL/SIL software HUD:</strong> This plugin, its Practice Cell, JEPA/thermal
-              summaries, and Software HOLD provide 0 PL/SIL safety credit. They never replace a
-              dedicated hardware safety controller, physical guarding, or a hardwired ISO 13850
-              emergency stop.
+              <strong>0 PL/SIL software HUD:</strong> This plugin, its Microduck thermal radar,
+              Practice Cell, dry-run proposer, and Software HOLD provide 0 PL/SIL safety credit.
+              They never replace a hardware safety controller, physical guarding, or a hardwired
+              ISO 13850 emergency stop.
             </li>
             <li>
-              <strong>Phone Face ID for live moves:</strong> The glasses plugin never calls
-              robot execution, arming, promotion, authorization, or HOLD-release routes.
+              <strong>Microduck hardware honesty:</strong> Pollen Microduck has no hardware E-stop.
+              Holding Select on the gamepad cuts torque and powers off; pulling the battery pack is
+              the last resort. Software HOLD sends zeroed move plus robot.stop (keeps the duck
+              standing; never cuts torque on a standing duck). Battery percent comes from the servo
+              rail and sags under load.
             </li>
             <li>
-              <strong>Zero raw pixels and zero cloud audio:</strong> Camera frames never cross
-              the JEPA boundary (&lt;= 4096 B structured facts only). HearAura never sends captions
-              or audio to the internet.
+              <strong>Phone Face ID / operator for live moves:</strong> The glasses plugin never
+              calls /v1/plan/execute, /v1/microduck/execute, /v1/arm, /v1/authorize, or
+              /v1/hold/release.
+            </li>
+            <li>
+              <strong>Zero raw pixels and zero cloud audio:</strong> Camera frames and 2D thermal
+              matrices never cross the JEPA boundary (include_grid=false, &lt;= 4096 B facts only).
+              HearAura never sends captions or audio to the internet.
             </li>
             <li>
               <strong>Glasses gestures:</strong> Tap or scroll to cycle items. Long-press or open

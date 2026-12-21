@@ -1,10 +1,19 @@
 /**
- * Read-only local robot-gate bridge client + Software HOLD (0 PL/SIL).
+ * Read-only local robot-gate & Microduck bridge client + dry-run proposer +
+ * Software HOLD (0 PL/SIL).
  *
  * Talks only to the user's own local robot-gate or local HearAura caption host.
- * Never invokes actuation, arming, promotion, authorization, or HOLD release.
+ * Never invokes live actuation, arming, promotion, authorization, or HOLD release.
  */
 
+import {
+  clampMicroduckTwist,
+  MICRODUCK_LIMITS,
+  type MicroduckMovePreset,
+  type MicroduckProposalResult,
+  type MicroduckTelemetrySnapshot,
+  type MicroduckThermalSummary,
+} from "./microduck.ts";
 import {
   assertAllowedGateRequest,
   normalizeLocalEndpointUrl,
@@ -101,6 +110,60 @@ function readNumberField(
   return undefined;
 }
 
+function emptyThermal(reason: string): MicroduckThermalSummary {
+  return {
+    sensor: "mlx90640_qwiic_110deg",
+    i2cAddr: "0x33",
+    status: "unavailable",
+    trustworthy: false,
+    stale: true,
+    validFraction: 0,
+    unusableReason: reason,
+    maxTempC: null,
+    minTempC: null,
+    meanTempC: null,
+    hotspotAzDeg: null,
+    hotspotElDeg: null,
+    fusedHotspotDistM: null,
+    hotSpotDetected: false,
+    coldLeakDetected: false,
+    humanPresenceDetected: false,
+  };
+}
+
+function parseThermalSummary(raw: unknown): MicroduckThermalSummary {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return emptyThermal("No thermal frame received");
+  }
+  const zCheck = validateZeroPixelPayload(raw);
+  if (!zCheck.ok) {
+    return emptyThermal(zCheck.reason ?? "Rejected unsafe thermal payload");
+  }
+  const t = raw as Record<string, unknown>;
+  const status = readStringField(t, "status") ?? "unavailable";
+  const stale = readBoolField(t, "stale") ?? false;
+  const trustworthy =
+    (readBoolField(t, "trustworthy") ?? false) && !stale && status === "ok";
+  return {
+    sensor: readStringField(t, "sensor") ?? "mlx90640_qwiic_110deg",
+    i2cAddr: readStringField(t, "i2c_addr") ?? "0x33",
+    status,
+    trustworthy,
+    stale,
+    validFraction: readNumberField(t, "valid_fraction") ?? null,
+    unusableReason: readStringField(t, "unusable_reason") ?? null,
+    maxTempC: readNumberField(t, "max_temp_c", "max_c", "peak_c") ?? null,
+    minTempC: readNumberField(t, "min_temp_c", "min_c") ?? null,
+    meanTempC: readNumberField(t, "mean_temp_c", "mean_c") ?? null,
+    hotspotAzDeg: readNumberField(t, "hotspot_az_deg") ?? null,
+    hotspotElDeg: readNumberField(t, "hotspot_el_deg") ?? null,
+    fusedHotspotDistM: readNumberField(t, "fused_hotspot_dist_m") ?? null,
+    hotSpotDetected: readBoolField(t, "hot_spot_detected") ?? false,
+    coldLeakDetected: readBoolField(t, "cold_leak_detected") ?? false,
+    humanPresenceDetected: readBoolField(t, "human_presence_detected") ?? false,
+  };
+}
+
 export async function pollLocalRobotGate(
   rawBaseUrl: string
 ): Promise<LiveGateSnapshot> {
@@ -181,7 +244,7 @@ export async function pollLocalRobotGate(
     let thermalTrustworthy: boolean | null = null;
     try {
       const thermRes = await fetchJsonWithTimeout(
-        `${baseUrl}/v1/microduck/thermal`,
+        `${baseUrl}/v1/microduck/thermal?include_grid=false`,
         {
           method: "GET",
           headers: { Accept: "application/json" },
@@ -196,7 +259,7 @@ export async function pollLocalRobotGate(
         const zCheck = validateZeroPixelPayload(thermRes.data);
         if (zCheck.ok) {
           const tObj = thermRes.data as Record<string, unknown>;
-          const peak = readNumberField(tObj, "max_c", "peak_c", "max_temp_c");
+          const peak = readNumberField(tObj, "max_temp_c", "max_c", "peak_c");
           const trust = readBoolField(tObj, "trustworthy");
           thermalPeakC = peak ?? null;
           thermalTrustworthy = trust ?? null;
@@ -276,7 +339,265 @@ export async function pollLocalRobotGate(
 }
 
 /**
+ * Poll dedicated read-only Microduck telemetry from robot-gate:
+ *   GET /v1/microduck/status
+ *   GET /v1/microduck/thermal?include_grid=false (strictly zero-pixel summary)
+ *   GET /v1/microduck/thermal/history?limit=6
+ */
+export async function pollMicroduckTelemetry(
+  rawBaseUrl: string
+): Promise<MicroduckTelemetrySnapshot> {
+  const baseUrl = normalizeLocalEndpointUrl(rawBaseUrl);
+  if (!baseUrl) {
+    return {
+      source: "live",
+      reachable: false,
+      connected: false,
+      state: "disconnected",
+      held: false,
+      trustLevel: "L0_OBSERVE",
+      batteryV: null,
+      batteryBelowFloor: false,
+      hardGatesPassed: false,
+      hardGateViolations: [],
+      thermal: emptyThermal("No local robot-gate URL configured"),
+      thermalHistoryPeakC: [],
+      scenarioLabel: "Live Microduck (Unconfigured)",
+      note: "Set your local robot-gate URL on Live Gate tab to inspect a real Microduck.",
+      error: "No local robot-gate URL configured.",
+    };
+  }
+
+  assertAllowedGateRequest("GET", "/v1/microduck/status");
+  assertAllowedGateRequest("GET", "/v1/microduck/thermal");
+  assertAllowedGateRequest("GET", "/v1/microduck/thermal/history");
+
+  try {
+    const stRes = await fetchJsonWithTimeout(`${baseUrl}/v1/microduck/status`, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+    });
+    if (stRes.status < 200 || stRes.status >= 300) {
+      throw new Error(`HTTP ${stRes.status} from /v1/microduck/status`);
+    }
+    const zStatus = validateZeroPixelPayload(stRes.data);
+    if (!zStatus.ok) {
+      throw new Error(zStatus.reason ?? "Rejected unsafe Microduck status payload.");
+    }
+    const statusDoc = stRes.data as Record<string, unknown>;
+    const healthObj =
+      statusDoc.health && typeof statusDoc.health === "object"
+        ? (statusDoc.health as Record<string, unknown>)
+        : {};
+    const hardGatesObj =
+      statusDoc.hard_gates && typeof statusDoc.hard_gates === "object"
+        ? (statusDoc.hard_gates as Record<string, unknown>)
+        : {};
+
+    const batteryV =
+      readNumberField(healthObj, "battery_v", "voltage_v", "servo_rail_v") ??
+      null;
+    const batteryBelowFloor =
+      batteryV !== null && batteryV < MICRODUCK_LIMITS.batteryFloorV;
+    const violations = Array.isArray(hardGatesObj.violations)
+      ? hardGatesObj.violations.filter((x): x is string => typeof x === "string")
+      : [];
+
+    let thermal = parseThermalSummary(statusDoc.thermal);
+    try {
+      const thRes = await fetchJsonWithTimeout(
+        `${baseUrl}/v1/microduck/thermal?include_grid=false`,
+        { method: "GET", headers: { Accept: "application/json" } }
+      );
+      if (thRes.status >= 200 && thRes.status < 300) {
+        thermal = parseThermalSummary(thRes.data);
+      }
+    } catch {
+      // Keep statusDoc.thermal fallback.
+    }
+
+    let historyPeaks: number[] = [];
+    try {
+      const hRes = await fetchJsonWithTimeout(
+        `${baseUrl}/v1/microduck/thermal/history?limit=6`,
+        { method: "GET", headers: { Accept: "application/json" } }
+      );
+      if (
+        hRes.status >= 200 &&
+        hRes.status < 300 &&
+        hRes.data &&
+        typeof hRes.data === "object"
+      ) {
+        const zHist = validateZeroPixelPayload(hRes.data);
+        if (zHist.ok) {
+          const hDoc = hRes.data as Record<string, unknown>;
+          const frames = Array.isArray(hDoc.frames)
+            ? hDoc.frames
+            : Array.isArray(hDoc.history)
+              ? hDoc.history
+              : [];
+          historyPeaks = frames
+            .map((f) =>
+              f && typeof f === "object"
+                ? readNumberField(f as Record<string, unknown>, "max_temp_c", "max_c")
+                : undefined
+            )
+            .filter((v): v is number => typeof v === "number");
+        }
+      }
+    } catch {
+      // Optional history endpoint.
+    }
+
+    const connected = readBoolField(statusDoc, "connected") ?? false;
+    const held = readBoolField(statusDoc, "held") ?? false;
+    const state = readStringField(statusDoc, "state") ?? "disconnected";
+    const trustLevel = readStringField(statusDoc, "trust_level") ?? "L0_OBSERVE";
+    const bridgeError = readStringField(statusDoc, "bridge_error");
+
+    return {
+      source: "live",
+      reachable: true,
+      connected,
+      state,
+      held,
+      trustLevel,
+      batteryV,
+      batteryBelowFloor,
+      hardGatesPassed: readBoolField(hardGatesObj, "passed") ?? true,
+      hardGateViolations: violations,
+      thermal,
+      thermalHistoryPeakC: historyPeaks,
+      scenarioLabel: connected ? "Live Microduck (robotd)" : "Live Gate (Duck Offline)",
+      note:
+        bridgeError ??
+        "No hardware E-stop on duck. Hold Select on gamepad to cut torque.",
+      error: bridgeError,
+    };
+  } catch (err) {
+    const msg =
+      err instanceof Error ? err.message : "Could not read /v1/microduck/status.";
+    return {
+      source: "live",
+      reachable: false,
+      connected: false,
+      state: "disconnected",
+      held: false,
+      trustLevel: "L0_OBSERVE",
+      batteryV: null,
+      batteryBelowFloor: false,
+      hardGatesPassed: false,
+      hardGateViolations: [],
+      thermal: emptyThermal(msg),
+      thermalHistoryPeakC: [],
+      scenarioLabel: "Live Microduck (Unreachable)",
+      note: "Check robot-gate on your local network or switch to Practice Microduck.",
+      error: msg,
+    };
+  }
+}
+
+/**
+ * Dry-run a Microduck proposal against POST /v1/microduck/propose.
+ * Zero actuation: robot-gate clamps and validates without moving hardware.
+ * Never invokes live actuation endpoints.
+ */
+export async function proposeMicroduckMove(
+  rawBaseUrl: string,
+  preset: MicroduckMovePreset
+): Promise<MicroduckProposalResult> {
+  const clamped = clampMicroduckTwist(preset.twist);
+  const baseUrl = normalizeLocalEndpointUrl(rawBaseUrl);
+  if (!baseUrl) {
+    return {
+      source: "live",
+      ok: false,
+      decision: "DENY",
+      proposalId: null,
+      code: "NO_BRIDGE_URL",
+      reason: "Configure local robot-gate URL first (or preview in Practice mode).",
+      presetLabel: preset.label,
+      action: preset.action,
+      clamped,
+    };
+  }
+  assertAllowedGateRequest("POST", "/v1/microduck/propose");
+
+  try {
+    const body =
+      preset.action === "stop"
+        ? { action: "stop", source: "even_hub_g2" }
+        : {
+            action: "move",
+            vx: clamped.vx,
+            vy: clamped.vy,
+            vyaw: clamped.vyaw,
+            duration_s: clamped.duration_s,
+            source: "even_hub_g2",
+          };
+    const res = await fetchJsonWithTimeout(
+      `${baseUrl}/v1/microduck/propose`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify(body),
+      },
+      3000
+    );
+    const data =
+      res.data && typeof res.data === "object"
+        ? (res.data as Record<string, unknown>)
+        : {};
+    const decision =
+      readStringField(data, "decision") === "ALLOW" ? "ALLOW" : "DENY";
+    const proposalId = readStringField(data, "proposal_id") ?? null;
+    const code =
+      readStringField(data, "code") ??
+      (decision === "ALLOW" ? "MICRODUCK_PROPOSED" : `HTTP_${res.status}`);
+    const reason =
+      readStringField(data, "reason") ??
+      (decision === "ALLOW"
+        ? "Dry-run passed. Execute only from HearAura phone / operator terminal."
+        : "Proposal denied by robot-gate.");
+    const serverClamped =
+      data.clamped && typeof data.clamped === "object"
+        ? clampMicroduckTwist(data.clamped as Record<string, unknown>)
+        : clamped;
+
+    return {
+      source: "live",
+      ok: res.status >= 200 && res.status < 300 && decision === "ALLOW",
+      decision,
+      proposalId,
+      code,
+      reason,
+      presetLabel: preset.label,
+      action: preset.action,
+      clamped: serverClamped,
+    };
+  } catch (err) {
+    return {
+      source: "live",
+      ok: false,
+      decision: "DENY",
+      proposalId: null,
+      code: "BRIDGE_ERROR",
+      reason:
+        err instanceof Error ? err.message : "Could not reach /v1/microduck/propose.",
+      presetLabel: preset.label,
+      action: preset.action,
+      clamped,
+    };
+  }
+}
+
+/**
  * Send a 0 PL/SIL software HOLD request to POST /v1/hold.
+ * On Microduck cells, robot-gate issues zeroed robot.move + robot.stop (keeps
+ * the duck standing; never cuts torque on a standing duck).
  * Fails loud when unreachable so the operator immediately sees HOLD FAILED.
  */
 export async function sendSoftwareHoldToGate(

@@ -1,5 +1,7 @@
 /**
- * Pure 576x288 monochrome G2 container layout builder for Graft Assist.
+ * Pure 576x288 monochrome G2 container layout builder for Graft Assist,
+ * featuring dedicated Pollen Microduck thermal azimuth radar, dry-run proposal
+ * preview, Practice Cell (L0), Live robot-gate monitor, and HearAura cards.
  *
  * Uses exact @evenrealities/even_hub_sdk 0.0.16 models and passes
  * validateEvenHubPageContainer() on every view mode.
@@ -15,18 +17,34 @@ import {
 } from "@evenrealities/even_hub_sdk";
 import type { LiveGateSnapshot } from "./gate-client.ts";
 import {
+  formatThermalHistoryTrend,
+  MICRODUCK_MOVE_PRESETS,
+  MICRODUCK_PRACTICE_SCENARIOS,
+  renderAzimuthRadarBar,
+  type MicroduckProposalResult,
+  type MicroduckTelemetrySnapshot,
+} from "./microduck.ts";
+import {
   HEARAURA_QUICK_CARDS,
   PRACTICE_SCENARIOS,
 } from "./practice-cell.ts";
 
-export type HudMode = "practice" | "live" | "hearaura" | "safety";
+export type HudMode =
+  | "microduck"
+  | "duck_moves"
+  | "practice"
+  | "live"
+  | "hearaura"
+  | "safety";
 
 export const MENU_IDS = {
   HOLD: 1,
-  PRACTICE: 2,
-  LIVE: 3,
-  HEARAURA: 4,
-  SAFETY: 5,
+  MICRODUCK: 2,
+  DUCK_MOVES: 3,
+  PRACTICE: 4,
+  LIVE: 5,
+  HEARAURA: 6,
+  SAFETY: 7,
 } as const;
 
 export const CONTAINER_IDS = {
@@ -37,6 +55,11 @@ export const CONTAINER_IDS = {
 
 export interface HudState {
   mode: HudMode;
+  microduckIndex: number;
+  microduckUseLive: boolean;
+  microduckLive: MicroduckTelemetrySnapshot;
+  duckMoveIndex: number;
+  lastDuckProposal: MicroduckProposalResult | null;
   practiceIndex: number;
   practiceHoldLatched: boolean;
   cardIndex: number;
@@ -57,12 +80,26 @@ export function buildG2ContextualMenu(): MenuContainerProperty {
   return new MenuContainerProperty({
     menuItems: [
       new MenuItemProperty({ itemID: MENU_IDS.HOLD, itemName: "Software HOLD (0 PL/SIL)" }),
+      new MenuItemProperty({ itemID: MENU_IDS.MICRODUCK, itemName: "Microduck Thermal HUD" }),
+      new MenuItemProperty({ itemID: MENU_IDS.DUCK_MOVES, itemName: "Microduck Dry-Run Moves" }),
       new MenuItemProperty({ itemID: MENU_IDS.PRACTICE, itemName: "Practice Cell (L0)" }),
       new MenuItemProperty({ itemID: MENU_IDS.LIVE, itemName: "Live robot-gate" }),
       new MenuItemProperty({ itemID: MENU_IDS.HEARAURA, itemName: "HearAura Cards" }),
       new MenuItemProperty({ itemID: MENU_IDS.SAFETY, itemName: "Safety & Boundary" }),
     ],
   });
+}
+
+export function activeMicroduckSnapshot(
+  state: HudState
+): MicroduckTelemetrySnapshot {
+  if (state.microduckUseLive) {
+    return state.microduckLive;
+  }
+  const len = MICRODUCK_PRACTICE_SCENARIOS.length;
+  return MICRODUCK_PRACTICE_SCENARIOS[
+    ((state.microduckIndex % len) + len) % len
+  ];
 }
 
 export function formatHudText(state: HudState): RenderedHudText {
@@ -72,8 +109,67 @@ export function formatHudText(state: HudState): RenderedHudText {
   if (state.holdBanner) {
     return {
       header: `GRAFT ASSIST | HOLD (0 PL/SIL)${bat}`,
-      body: `${state.holdBanner}\nUse the red E-stop for emergencies.\nLive HOLD releases only at the robot.`,
-      footer: "Tap: cycle view  |  Menu: switch  |  2x tap: exit",
+      body: `${state.holdBanner}\nUse the red E-stop (or gamepad Select on Microduck).\nLive HOLD releases only at the robot.`,
+      footer: "Tap: dismiss banner | Menu: switch | 2x tap: exit",
+    };
+  }
+
+  if (state.mode === "microduck") {
+    const snap = activeMicroduckSnapshot(state);
+    const th = snap.thermal;
+    const modeTag = snap.source === "live" ? "LIVE" : `SIM ${state.microduckIndex + 1}/${MICRODUCK_PRACTICE_SCENARIOS.length}`;
+    const battStr =
+      snap.batteryV !== null
+        ? `${snap.batteryV.toFixed(1)}V${snap.batteryBelowFloor ? " LOW" : ""}`
+        : "n/a";
+    const tempStr =
+      th.trustworthy && th.maxTempC !== null
+        ? `Peak ${th.maxTempC.toFixed(1)}C | Mean ${th.meanTempC !== null ? th.meanTempC.toFixed(1) : "?"}C`
+        : `Status: ${th.status.toUpperCase()} (UNTRUSTED)`;
+    const locStr =
+      th.trustworthy && th.hotspotAzDeg !== null
+        ? `AZ ${th.hotspotAzDeg >= 0 ? "+" : ""}${Math.round(th.hotspotAzDeg)}deg | ToF ${th.fusedHotspotDistM !== null ? `${th.fusedHotspotDistM.toFixed(2)}m` : "n/a"}`
+        : th.unusableReason ?? "No trusted bearing";
+    const alertFlags = [
+      th.hotSpotDetected ? "HOTSPOT" : "",
+      th.coldLeakDetected ? "COLD_LEAK" : "",
+      th.humanPresenceDetected ? "HUMAN" : "",
+      snap.held || state.practiceHoldLatched ? "HELD(standing)" : "",
+      snap.hardGateViolations.length > 0 ? snap.hardGateViolations[0] : "",
+    ]
+      .filter(Boolean)
+      .join(" | ");
+
+    return {
+      header: `MICRODUCK | ${modeTag} | Rail ${battStr}${bat}`,
+      body: [
+        `${snap.scenarioLabel} | ${tempStr}`,
+        `${renderAzimuthRadarBar(th)}  ${locStr}`,
+        `${formatThermalHistoryTrend(snap.thermalHistoryPeakC)} | 0 px`,
+        alertFlags ? `ALERT: ${alertFlags}` : snap.note,
+      ].join("\n"),
+      footer: "Tap: next/refresh | Long press: standing HOLD | 2x tap: exit",
+    };
+  }
+
+  if (state.mode === "duck_moves") {
+    const len = MICRODUCK_MOVE_PRESETS.length;
+    const idx = ((state.duckMoveIndex % len) + len) % len;
+    const preset = MICRODUCK_MOVE_PRESETS[idx];
+    const prop = state.lastDuckProposal;
+    const propLine = prop
+      ? `${prop.decision} [${prop.code}] id=${prop.proposalId ?? "none"}`
+      : "Dry-run preview ready (zero motor actuation)";
+    const twistLine = `vx=${preset.twist.vx.toFixed(2)} vy=${preset.twist.vy.toFixed(2)} yaw=${preset.twist.vyaw.toFixed(2)} t=${preset.twist.duration_s.toFixed(1)}s`;
+    return {
+      header: `MICRODUCK DRY-RUN [${idx + 1}/${len}]${bat}`,
+      body: [
+        `Preset: ${preset.label}`,
+        `Clamped: ${twistLine}`,
+        propLine,
+        "APPROVE/EXECUTE AT PHONE OR OPERATOR TERMINAL ONLY.",
+      ].join("\n"),
+      footer: "Tap: next preset | Long press: standing HOLD | 2x tap: exit",
     };
   }
 
@@ -150,11 +246,11 @@ export function formatHudText(state: HudState): RenderedHudText {
     header: `GRAFT ASSIST | 0 PL/SIL BOUNDARY${bat}`,
     body: [
       "Software HOLD (0 PL/SIL). Use the red E-stop for emergencies.",
-      "Glasses never arm, promote, or approve live robot moves.",
-      "Live moves require HearAura phone hold + Face ID.",
-      "Zero raw pixels cross JEPA boundary (<= 4096 B). Zero cloud ASR.",
+      "Microduck: no HW E-stop. Select cuts power. HOLD keeps duck standing.",
+      "Glasses never execute or arm live moves (phone Face ID / operator only).",
+      "Zero raw pixels (<= 4096 B). Zero cloud ASR.",
     ].join("\n"),
-    footer: "Tap: Practice Cell | Long press: SW HOLD | 2x tap: exit",
+    footer: "Tap: Microduck HUD | Long press: SW HOLD | 2x tap: exit",
   };
 }
 

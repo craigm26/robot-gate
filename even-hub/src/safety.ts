@@ -1,10 +1,11 @@
 /**
  * Hard safety and privacy invariants for the Graft Assist Even Hub plugin.
  *
- * Software checks, HUD readouts, JEPA/thermal summaries, and software HOLD
- * carry 0 PL/SIL credit. Only a signed Face ID card on the HearAura phone app
- * approves live robot motion; the glasses plugin never calls execution,
- * arming, promotion, authorization, or HOLD-release endpoints.
+ * Software checks, HUD readouts, JEPA/thermal summaries, Microduck dry-run
+ * proposals, and software HOLD carry 0 PL/SIL credit. Only a signed Face ID
+ * card on the HearAura phone app (or the local robot operator) executes live
+ * robot motion; the glasses plugin never calls execution, arming, promotion,
+ * authorization, HOLD-release, or standing torque-cut endpoints.
  */
 
 export const SOFTWARE_HOLD_LABEL =
@@ -26,19 +27,25 @@ export const FORBIDDEN_PIXEL_KEYS = new Set([
 ]);
 
 /**
- * Only read-only observation routes plus POST /v1/hold are permitted from the
- * glasses plugin. Actuation, arming, authorization, and HOLD release are
- * permanently blocked here.
+ * Only read-only observation routes plus POST /v1/hold and dry-run
+ * POST /v1/microduck/propose are permitted from the glasses plugin.
+ * Live actuation, arming, authorization, and HOLD release are permanently
+ * blocked here.
  */
 export const ALLOWED_GATE_GET_PATHS = new Set([
   "/v1/health",
   "/v1/status",
   "/v1/ready",
   "/v1/activity",
+  "/v1/microduck/status",
   "/v1/microduck/thermal",
+  "/v1/microduck/thermal/history",
 ]);
 
-export const ALLOWED_GATE_POST_PATHS = new Set(["/v1/hold"]);
+export const ALLOWED_GATE_POST_PATHS = new Set([
+  "/v1/hold",
+  "/v1/microduck/propose",
+]);
 
 export function assertAllowedGateRequest(
   method: "GET" | "POST",
@@ -52,7 +59,7 @@ export function assertAllowedGateRequest(
     return;
   }
   throw new Error(
-    `Blocked robot-gate route ${method} ${cleanPath}: glasses plugin allows read-only telemetry and POST /v1/hold (0 PL/SIL) only.`
+    `Blocked robot-gate route ${method} ${cleanPath}: glasses plugin allows read-only telemetry, dry-run proposals, and POST /v1/hold (0 PL/SIL) only.`
   );
 }
 

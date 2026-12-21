@@ -162,7 +162,7 @@ input:focus-visible {
 
 .tabs {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
 }
 
@@ -251,6 +251,10 @@ input:focus-visible {
   margin-top: 14px;
 }
 
+.bottom-gap {
+  margin-bottom: 12px;
+}
+
 label {
   font-size: 0.84rem;
   color: var(--muted);
@@ -295,7 +299,7 @@ input[type="url"] {
 }
 
 .details-box {
-  margin-top: 12px;
+  margin-top: 8px;
   padding: 10px 12px;
   border-radius: 8px;
   background: var(--bg);

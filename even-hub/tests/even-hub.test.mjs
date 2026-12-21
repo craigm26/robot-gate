@@ -6,9 +6,7 @@ import test from "node:test";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-import {
-  validateEvenHubPageContainer,
-} from "@evenrealities/even_hub_sdk";
+import { validateEvenHubPageContainer } from "@evenrealities/even_hub_sdk";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -50,7 +48,7 @@ function decodePngRgba(pngBuffer) {
   return { width, height, pixels };
 }
 
-test("app.json satisfies Even Hub manifest and review constraints", () => {
+test("app.json and store-description.txt satisfy Even Hub manifest and review constraints", () => {
   const manifest = JSON.parse(
     fs.readFileSync(path.join(ROOT, "app.json"), "utf8")
   );
@@ -68,6 +66,8 @@ test("app.json satisfies Even Hub manifest and review constraints", () => {
       assert.equal(Array.isArray(perm.whitelist), true);
     }
   }
+  const desc = fs.readFileSync(path.join(ROOT, "store-description.txt"), "utf8");
+  assert.ok(desc.length >= 100 && desc.length <= 2000, `Description length ${desc.length}`);
 });
 
 test("assets/icon-24x24.png satisfies Even Hub CLI 4-rule pixel validator", () => {
@@ -93,7 +93,6 @@ test("assets/icon-24x24.png satisfies Even Hub CLI 4-rule pixel validator", () =
     return true;
   };
 
-  // Rule 3: color check across whole image first
   let litCount = 0;
   for (let y = 0; y < height; y += 1) {
     for (let x = 0; x < width; x += 1) {
@@ -102,7 +101,6 @@ test("assets/icon-24x24.png satisfies Even Hub CLI 4-rule pixel validator", () =
   }
   assert.ok(litCount > 0, "Icon must contain lit pixels");
 
-  // Rule 4: raster-aligned 2x2 blocks
   const consumed = new Uint8Array(width * height);
   for (let y = 0; y < height; y += 1) {
     for (let x = 0; x < width; x += 1) {
@@ -126,7 +124,7 @@ test("assets/icon-24x24.png satisfies Even Hub CLI 4-rule pixel validator", () =
   }
 });
 
-test("safety module enforces read-only + POST /v1/hold and zero-pixel JEPA boundary", async () => {
+test("safety module enforces read-only + dry-run propose + POST /v1/hold and blocks live execution", async () => {
   const safety = await import("../src/safety.ts");
   assert.equal(
     safety.SOFTWARE_HOLD_LABEL,
@@ -137,13 +135,16 @@ test("safety module enforces read-only + POST /v1/hold and zero-pixel JEPA bound
   safety.assertAllowedGateRequest("GET", "/v1/health");
   safety.assertAllowedGateRequest("GET", "/v1/status");
   safety.assertAllowedGateRequest("GET", "/v1/activity");
+  safety.assertAllowedGateRequest("GET", "/v1/microduck/status");
   safety.assertAllowedGateRequest("GET", "/v1/microduck/thermal");
+  safety.assertAllowedGateRequest("GET", "/v1/microduck/thermal/history");
   safety.assertAllowedGateRequest("POST", "/v1/hold");
+  safety.assertAllowedGateRequest("POST", "/v1/microduck/propose");
 
   // Forbidden actuation / approval / arming / release routes
   for (const [method, route] of [
     ["POST", "/v1/plan/execute"],
-    ["POST", "/v1/plan/dry-run"],
+    ["POST", "/v1/microduck/execute"],
     ["POST", "/v1/arm"],
     ["POST", "/v1/authorize"],
     ["POST", "/v1/hold/release"],
@@ -157,34 +158,57 @@ test("safety module enforces read-only + POST /v1/hold and zero-pixel JEPA bound
     safety.validateZeroPixelPayload({
       schema: "graft.jepa_observation/0.1",
       pixels_included: false,
-      max_c: 68.4,
+      max_temp_c: 68.4,
       trustworthy: true,
     }).ok,
     true
   );
   assert.equal(
-    safety.validateZeroPixelPayload({
-      pixels_included: true,
-      max_c: 30,
-    }).ok,
+    safety.validateZeroPixelPayload({ pixels_included: true, max_temp_c: 30 }).ok,
     false
   );
   assert.equal(
-    safety.validateZeroPixelPayload({
-      image_base64: "AAAA",
-    }).ok,
+    safety.validateZeroPixelPayload({ image_base64: "AAAA" }).ok,
     false
   );
   assert.equal(
-    safety.validateZeroPixelPayload({
-      blob: "x".repeat(4200),
-    }).ok,
+    safety.validateZeroPixelPayload({ blob: "x".repeat(4200) }).ok,
     false
   );
 });
 
-test("G2 HUD startup and rebuild layouts pass SDK validateEvenHubPageContainer across all modes", async () => {
+test("microduck module clamps twists to microduck_facts limits and fails closed on untrusted thermal", async () => {
+  const md = await import("../src/microduck.ts");
+
+  const clamped = md.clampMicroduckTwist({
+    vx: 1.5,
+    vy: -0.9,
+    vyaw: 4.0,
+    duration_s: 30.0,
+  });
+  assert.deepEqual(clamped, { vx: 0.2, vy: -0.1, vyaw: 1.0, duration_s: 5.0 });
+
+  // Trusted hotspot radar bar shows '#' marker
+  const hotBar = md.renderAzimuthRadarBar(md.MICRODUCK_PRACTICE_SCENARIOS[0].thermal);
+  assert.match(hotBar, /^L\[.*#.*\]R$/);
+
+  // Untrusted I2C error radar bar fails closed
+  const faultBar = md.renderAzimuthRadarBar(md.MICRODUCK_PRACTICE_SCENARIOS[4].thermal);
+  assert.match(faultBar, /UNTRUSTED THERMAL/);
+
+  // Practice proposal denied when HOLD latched for move, allowed for stop
+  const moveDenied = md.simulatePracticeProposal(md.MICRODUCK_MOVE_PRESETS[0], true);
+  assert.equal(moveDenied.decision, "DENY");
+  assert.equal(moveDenied.code, "HOLD_ACTIVE");
+
+  const stopAllowed = md.simulatePracticeProposal(md.MICRODUCK_MOVE_PRESETS[5], true);
+  assert.equal(stopAllowed.decision, "ALLOW");
+  assert.equal(stopAllowed.action, "stop");
+});
+
+test("G2 HUD startup and rebuild layouts pass SDK validateEvenHubPageContainer across all 6 modes", async () => {
   const hud = await import("../src/hud-layout.ts");
+  const md = await import("../src/microduck.ts");
   const baseLive = {
     reachable: true,
     baseUrl: "http://192.168.1.50:8785",
@@ -199,9 +223,21 @@ test("G2 HUD startup and rebuild layouts pass SDK validateEvenHubPageContainer a
     thermalTrustworthy: true,
   };
 
-  for (const mode of ["practice", "live", "hearaura", "safety"]) {
+  for (const mode of [
+    "microduck",
+    "duck_moves",
+    "practice",
+    "live",
+    "hearaura",
+    "safety",
+  ]) {
     const state = {
       mode,
+      microduckIndex: 0,
+      microduckUseLive: false,
+      microduckLive: md.MICRODUCK_PRACTICE_SCENARIOS[0],
+      duckMoveIndex: 0,
+      lastDuckProposal: md.simulatePracticeProposal(md.MICRODUCK_MOVE_PRESETS[0], false),
       practiceIndex: 0,
       practiceHoldLatched: false,
       cardIndex: 0,
@@ -231,7 +267,9 @@ test("source scan: zero forbidden live-actuation endpoints and zero em/en dashes
     "index.html",
     "README.md",
     "STORE_LISTING.md",
+    "store-description.txt",
     "src/safety.ts",
+    "src/microduck.ts",
     "src/practice-cell.ts",
     "src/gate-client.ts",
     "src/hud-layout.ts",
@@ -244,9 +282,11 @@ test("source scan: zero forbidden live-actuation endpoints and zero em/en dashes
     if (rel.startsWith("src/")) {
       for (const banned of [
         "/v1/plan/execute",
+        "/v1/microduck/execute",
         "/v1/arm",
         "/v1/authorize",
         "/v1/hold/release",
+        "robot.relax",
         "safety-rated",
         "certified",
       ]) {
@@ -260,11 +300,14 @@ test("source scan: zero forbidden live-actuation endpoints and zero em/en dashes
   }
 });
 
-test("gate-client polls local robot-gate, rejects pixel leaks, and fails loud on HOLD error", async () => {
+test("gate-client polls live Microduck status, zero-pixel thermal history, dry-run propose, and fail-loud HOLD", async () => {
   const client = await import("../src/gate-client.ts");
+  const md = await import("../src/microduck.ts");
   let holdFail = false;
   let leakPixels = false;
   let receivedHoldBody = null;
+  let receivedProposeBody = null;
+  let sawIncludeGridFalse = false;
 
   const server = http.createServer((req, res) => {
     const chunks = [];
@@ -285,12 +328,80 @@ test("gate-client polls local robot-gate, rejects pixel leaks, and fails loud on
         );
       } else if (req.method === "GET" && req.url === "/v1/activity") {
         res.end(JSON.stringify({ state: "idle", summary: "Waiting for phone approval", pending_approval: true }));
-      } else if (req.method === "GET" && req.url === "/v1/microduck/thermal") {
-        if (leakPixels) {
-          res.end(JSON.stringify({ max_c: 71.2, trustworthy: true, image_base64: "LEAK" }));
-        } else {
-          res.end(JSON.stringify({ max_c: 68.4, trustworthy: true, pixels_included: false }));
+      } else if (req.method === "GET" && req.url === "/v1/microduck/status") {
+        res.end(
+          JSON.stringify({
+            ok: true,
+            connected: true,
+            state: "idle",
+            held: false,
+            trust_level: "L0_OBSERVE",
+            health: { ok: true, battery_v: 7.5 },
+            hard_gates: { passed: true, violations: [] },
+            thermal: {
+              sensor: "mlx90640_qwiic_110deg",
+              i2c_addr: "0x33",
+              status: "ok",
+              trustworthy: true,
+              stale: false,
+              max_temp_c: 68.4,
+              mean_temp_c: 29.1,
+              hotspot_az_deg: 18,
+              hotspot_el_deg: -4,
+              fused_hotspot_dist_m: 0.62,
+              hot_spot_detected: true,
+            },
+          })
+        );
+      } else if (req.method === "GET" && req.url?.startsWith("/v1/microduck/thermal?")) {
+        if (req.url.includes("include_grid=false")) {
+          sawIncludeGridFalse = true;
         }
+        if (leakPixels) {
+          res.end(JSON.stringify({ max_temp_c: 71.2, trustworthy: true, image_base64: "LEAK" }));
+        } else {
+          res.end(
+            JSON.stringify({
+              sensor: "mlx90640_qwiic_110deg",
+              i2c_addr: "0x33",
+              status: "ok",
+              trustworthy: true,
+              stale: false,
+              max_temp_c: 68.4,
+              min_temp_c: 23.0,
+              mean_temp_c: 29.1,
+              hotspot_az_deg: 18,
+              hotspot_el_deg: -4,
+              fused_hotspot_dist_m: 0.62,
+              hot_spot_detected: true,
+              cold_leak_detected: false,
+              human_presence_detected: false,
+              pixels_included: false,
+            })
+          );
+        }
+      } else if (req.method === "GET" && req.url?.startsWith("/v1/microduck/thermal/history")) {
+        res.end(
+          JSON.stringify({
+            frames: [
+              { max_temp_c: 29.4 },
+              { max_temp_c: 44.2 },
+              { max_temp_c: 68.4 },
+            ],
+          })
+        );
+      } else if (req.method === "POST" && req.url === "/v1/microduck/propose") {
+        receivedProposeBody = JSON.parse(bodyStr || "{}");
+        res.end(
+          JSON.stringify({
+            ok: true,
+            decision: "ALLOW",
+            proposal_id: "prop-duck-001",
+            code: "MICRODUCK_ENVELOPE_OK",
+            reason: "Dry-run checked; approve at operator terminal",
+            clamped: { vx: 0.12, vy: 0.0, vyaw: 0.0, duration_s: 2.0 },
+          })
+        );
       } else if (req.method === "POST" && req.url === "/v1/hold") {
         receivedHoldBody = JSON.parse(bodyStr || "{}");
         if (holdFail) {
@@ -313,21 +424,32 @@ test("gate-client polls local robot-gate, rejects pixel leaks, and fails loud on
   const baseUrl = `http://127.0.0.1:${addr.port}`;
 
   try {
-    const snap = await client.pollLocalRobotGate(baseUrl);
-    assert.equal(snap.reachable, true);
-    assert.equal(snap.cellName, "bob-bench");
-    assert.equal(snap.trustTier, "L0_OBSERVE");
-    assert.equal(snap.stopMeans, "iso13850_estop");
-    assert.equal(snap.pendingPhoneApproval, true);
-    assert.equal(snap.thermalPeakC, 68.4);
-    assert.equal(snap.thermalTrustworthy, true);
+    const duckSnap = await client.pollMicroduckTelemetry(baseUrl);
+    assert.equal(duckSnap.reachable, true);
+    assert.equal(duckSnap.connected, true);
+    assert.equal(duckSnap.batteryV, 7.5);
+    assert.equal(duckSnap.batteryBelowFloor, false);
+    assert.equal(duckSnap.thermal.maxTempC, 68.4);
+    assert.equal(duckSnap.thermal.hotspotAzDeg, 18);
+    assert.equal(duckSnap.thermal.fusedHotspotDistM, 0.62);
+    assert.equal(duckSnap.thermal.hotSpotDetected, true);
+    assert.deepEqual(duckSnap.thermalHistoryPeakC, [29.4, 44.2, 68.4]);
+    assert.equal(sawIncludeGridFalse, true, "Must request include_grid=false");
 
-    // Zero-pixel guard must drop thermal payloads carrying forbidden pixel keys
+    // Zero-pixel guard must mark thermal untrustworthy on pixel leak
     leakPixels = true;
-    const leakedSnap = await client.pollLocalRobotGate(baseUrl);
-    assert.equal(leakedSnap.thermalPeakC, null);
-    assert.equal(leakedSnap.thermalTrustworthy, null);
+    const leakedDuck = await client.pollMicroduckTelemetry(baseUrl);
+    assert.equal(leakedDuck.thermal.trustworthy, false);
+    assert.equal(leakedDuck.thermal.maxTempC, null);
     leakPixels = false;
+
+    // Dry-run Microduck proposal
+    const prop = await client.proposeMicroduckMove(baseUrl, md.MICRODUCK_MOVE_PRESETS[0]);
+    assert.equal(prop.ok, true);
+    assert.equal(prop.decision, "ALLOW");
+    assert.equal(prop.proposalId, "prop-duck-001");
+    assert.equal(receivedProposeBody.action, "move");
+    assert.equal(receivedProposeBody.vx, 0.12);
 
     // Software HOLD succeeds and records source
     const holdOk = await client.sendSoftwareHoldToGate(baseUrl, "even_g2_test");

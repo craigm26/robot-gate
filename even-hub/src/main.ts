@@ -9,10 +9,13 @@ import {
 import {
   pollLocalCaptionFeed,
   pollLocalRobotGate,
+  pollMicroduckTelemetry,
+  proposeMicroduckMove,
   sendSoftwareHoldToGate,
   type LiveGateSnapshot,
 } from "./gate-client.ts";
 import {
+  activeMicroduckSnapshot,
   buildRebuildPage,
   buildStartupPage,
   formatHudText,
@@ -20,6 +23,14 @@ import {
   type HudMode,
   type HudState,
 } from "./hud-layout.ts";
+import {
+  formatThermalHistoryTrend,
+  MICRODUCK_MOVE_PRESETS,
+  MICRODUCK_PRACTICE_SCENARIOS,
+  renderAzimuthRadarBar,
+  simulatePracticeProposal,
+  type MicroduckTelemetrySnapshot,
+} from "./microduck.ts";
 import {
   HEARAURA_QUICK_CARDS,
   PRACTICE_SCENARIOS,
@@ -39,15 +50,56 @@ function createInitialLiveGate(): LiveGateSnapshot {
     trustTier: "L0_OBSERVE",
     softwareHold: false,
     stopMeans: "Not checked",
-    activitySummary: "Enter your local robot-gate URL on the phone view.",
+    activitySummary: "Enter your local robot-gate URL on the Live Gate tab.",
     pendingPhoneApproval: false,
     thermalPeakC: null,
     thermalTrustworthy: null,
   };
 }
 
+function createInitialLiveMicroduck(): MicroduckTelemetrySnapshot {
+  return {
+    source: "live",
+    reachable: false,
+    connected: false,
+    state: "disconnected",
+    held: false,
+    trustLevel: "L0_OBSERVE",
+    batteryV: null,
+    batteryBelowFloor: false,
+    hardGatesPassed: false,
+    hardGateViolations: [],
+    thermal: {
+      sensor: "mlx90640_qwiic_110deg",
+      i2cAddr: "0x33",
+      status: "unavailable",
+      trustworthy: false,
+      stale: true,
+      validFraction: 0,
+      unusableReason: "No local robot-gate URL configured",
+      maxTempC: null,
+      minTempC: null,
+      meanTempC: null,
+      hotspotAzDeg: null,
+      hotspotElDeg: null,
+      fusedHotspotDistM: null,
+      hotSpotDetected: false,
+      coldLeakDetected: false,
+      humanPresenceDetected: false,
+    },
+    thermalHistoryPeakC: [],
+    scenarioLabel: "Live Microduck (Unconfigured)",
+    note: "Configure local robot-gate URL on Live Gate tab, or stay in Practice Microduck.",
+  };
+}
+
 const state: HudState = {
-  mode: "practice",
+  mode: "microduck",
+  microduckIndex: 0,
+  microduckUseLive: false,
+  microduckLive: createInitialLiveMicroduck(),
+  duckMoveIndex: 0,
+  lastDuckProposal: null,
   practiceIndex: 0,
   practiceHoldLatched: false,
   cardIndex: 0,
@@ -70,7 +122,10 @@ function hasFlutterBridge(): boolean {
   const w = window as unknown as {
     flutter_inappwebview?: { callHandler?: unknown };
   };
-  return Boolean(w.flutter_inappwebview && typeof w.flutter_inappwebview.callHandler === "function");
+  return Boolean(
+    w.flutter_inappwebview &&
+      typeof w.flutter_inappwebview.callHandler === "function"
+  );
 }
 
 async function readStored(key: string): Promise<string> {
@@ -105,7 +160,7 @@ async function writeStored(key: string, value: string): Promise<void> {
     try {
       await bridge.setLocalStorage(key, value);
     } catch {
-      // Ignore host storage write error when running outside Even App.
+      // Ignore host storage write error outside Even App.
     }
   }
 }
@@ -150,9 +205,13 @@ function renderPhoneUi(): void {
 
   const deviceMeta = state.glassesConnected
     ? `G2 Connected${state.batteryLevel !== null ? ` (${state.batteryLevel}%)` : ""}`
-    : state.mode === "live"
-      ? `Live bridge: ${state.liveGate.reachable ? "Reachable" : "Offline"}`
-      : "Practice L0_OBSERVE";
+    : state.mode === "microduck"
+      ? state.microduckUseLive
+        ? `Microduck Live (${state.microduckLive.connected ? "Connected" : "Offline"})`
+        : "Microduck Practice L0"
+      : state.mode === "live"
+        ? `Live bridge: ${state.liveGate.reachable ? "Reachable" : "Offline"}`
+        : "Practice L0_OBSERVE";
   el<HTMLSpanElement>("device-meta").textContent = deviceMeta;
 
   // Update active tabs and panels
@@ -163,12 +222,105 @@ function renderPhoneUi(): void {
     tab.setAttribute("aria-selected", active ? "true" : "false");
   });
 
-  const allModes: HudMode[] = ["practice", "live", "hearaura", "safety"];
+  const allModes: HudMode[] = [
+    "microduck",
+    "duck_moves",
+    "practice",
+    "live",
+    "hearaura",
+    "safety",
+  ];
   for (const m of allModes) {
     el<HTMLElement>(`panel-${m}`).classList.toggle("hidden", m !== state.mode);
   }
 
-  // Practice list
+  // Microduck panel
+  const duckSnap = activeMicroduckSnapshot(state);
+  const th = duckSnap.thermal;
+  el<HTMLButtonElement>("btn-duck-source").textContent = state.microduckUseLive
+    ? "Source: Live Microduck (Switch to Practice)"
+    : "Source: Practice Microduck (Switch to Live)";
+
+  const duckDetails = [
+    `Scenario:   ${duckSnap.scenarioLabel} (${duckSnap.source})`,
+    `Bridge:     ${duckSnap.connected ? "connected" : "disconnected"} | state=${duckSnap.state} | tier=${duckSnap.trustLevel}`,
+    `SW HOLD:    ${duckSnap.held || state.practiceHoldLatched ? "LATCHED (standing robot.stop)" : "clear"}`,
+    `Servo Rail: ${duckSnap.batteryV !== null ? `${duckSnap.batteryV.toFixed(1)} V (7.0 V floor, sags under load)` : "n/a"}`,
+    `Thermal:    ${th.sensor} (${th.i2cAddr}) status=${th.status} trustworthy=${th.trustworthy}`,
+    `Temps:      peak=${th.maxTempC !== null ? `${th.maxTempC.toFixed(1)} C` : "n/a"} mean=${th.meanTempC !== null ? `${th.meanTempC.toFixed(1)} C` : "n/a"} min=${th.minTempC !== null ? `${th.minTempC.toFixed(1)} C` : "n/a"}`,
+    `Radar:      ${renderAzimuthRadarBar(th)}`,
+    `Bearing:    az=${th.hotspotAzDeg !== null ? `${th.hotspotAzDeg} deg` : "n/a"} el=${th.hotspotElDeg !== null ? `${th.hotspotElDeg} deg` : "n/a"} ToF=${th.fusedHotspotDistM !== null ? `${th.fusedHotspotDistM.toFixed(2)} m` : "n/a"}`,
+    `Flags:      hotspot=${th.hotSpotDetected} cold_leak=${th.coldLeakDetected} human=${th.humanPresenceDetected}`,
+    `${formatThermalHistoryTrend(duckSnap.thermalHistoryPeakC)} | hard_gates=${duckSnap.hardGatesPassed ? "PASS" : duckSnap.hardGateViolations.join(",")}`,
+    `Note:       ${duckSnap.note}`,
+  ];
+  el<HTMLDivElement>("microduck-details").textContent = duckDetails.join("\n");
+
+  const duckList = el<HTMLDivElement>("microduck-scenario-list");
+  duckList.replaceChildren();
+  MICRODUCK_PRACTICE_SCENARIOS.forEach((sc, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `item-btn${!state.microduckUseLive && idx === state.microduckIndex ? " selected" : ""}`;
+    const title = document.createElement("span");
+    title.className = "item-title";
+    title.textContent = sc.scenarioLabel;
+    const sub = document.createElement("span");
+    sub.className = "item-sub";
+    sub.textContent = `${renderAzimuthRadarBar(sc.thermal)} | ${sc.note}`;
+    btn.append(title, sub);
+    btn.addEventListener("click", () => {
+      state.mode = "microduck";
+      state.microduckUseLive = false;
+      state.microduckIndex = idx;
+      state.holdBanner = "";
+      scheduleRender();
+    });
+    duckList.append(btn);
+  });
+
+  // Duck Moves panel (Dry-run proposals only)
+  const duckMovesList = el<HTMLDivElement>("duck-moves-list");
+  duckMovesList.replaceChildren();
+  MICRODUCK_MOVE_PRESETS.forEach((preset, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `item-btn${idx === state.duckMoveIndex ? " selected" : ""}`;
+    const title = document.createElement("span");
+    title.className = "item-title";
+    title.textContent = preset.label;
+    const sub = document.createElement("span");
+    sub.className = "item-sub";
+    sub.textContent = `vx=${preset.twist.vx} vy=${preset.twist.vy} yaw=${preset.twist.vyaw} t=${preset.twist.duration_s}s | ${preset.note}`;
+    btn.append(title, sub);
+    btn.addEventListener("click", () => {
+      state.mode = "duck_moves";
+      state.duckMoveIndex = idx;
+      state.holdBanner = "";
+      scheduleRender();
+    });
+    duckMovesList.append(btn);
+  });
+
+  const prop = state.lastDuckProposal;
+  const propLines = prop
+    ? [
+        `Mode:        ${prop.source} dry-run (0 motor actuation, 0 PL/SIL)`,
+        `Preset:      ${prop.presetLabel}`,
+        `Decision:    ${prop.decision} (${prop.code})`,
+        `Proposal ID: ${prop.proposalId ?? "none"}`,
+        `Clamped:     vx=${prop.clamped.vx} m/s, vy=${prop.clamped.vy} m/s, vyaw=${prop.clamped.vyaw} rad/s, t=${prop.clamped.duration_s} s`,
+        `Reason:      ${prop.reason}`,
+        `Execution:   Glasses NEVER execute. Approve on HearAura phone or operator terminal.`,
+      ]
+    : [
+        "Select a Microduck preset above and tap Dry-Run Selected Preset.",
+        "If a local robot-gate URL is set, this calls POST /v1/microduck/propose (dry-run only).",
+        "Without a URL, it evaluates locally against microduck_facts limits.",
+      ];
+  el<HTMLDivElement>("duck-proposal-box").textContent = propLines.join("\n");
+
+  // Arm & Fleet Practice list
   const practiceList = el<HTMLDivElement>("practice-list");
   practiceList.replaceChildren();
   PRACTICE_SCENARIOS.forEach((sc, idx) => {
@@ -191,7 +343,7 @@ function renderPhoneUi(): void {
     practiceList.append(btn);
   });
 
-  // Live details box
+  // Live Gate details box
   const g = state.liveGate;
   const liveLines = [
     `Bridge URL: ${g.baseUrl || "(not set)"}`,
@@ -255,6 +407,7 @@ async function triggerSoftwareHold(source: string): Promise<void> {
     setHoldStatus(res.message);
     if (res.confirmedByGate) {
       state.liveGate = { ...state.liveGate, softwareHold: true };
+      state.microduckLive = { ...state.microduckLive, held: true, state: "held" };
     }
     scheduleRender();
     return;
@@ -268,10 +421,29 @@ async function triggerSoftwareHold(source: string): Promise<void> {
 async function refreshLiveGate(): Promise<void> {
   if (!gateUrl) {
     state.liveGate = createInitialLiveGate();
+    state.microduckLive = createInitialLiveMicroduck();
     scheduleRender();
     return;
   }
-  state.liveGate = await pollLocalRobotGate(gateUrl);
+  const [gateSnap, duckSnap] = await Promise.all([
+    pollLocalRobotGate(gateUrl),
+    pollMicroduckTelemetry(gateUrl),
+  ]);
+  state.liveGate = gateSnap;
+  state.microduckLive = duckSnap;
+  scheduleRender();
+}
+
+async function runSelectedDuckProposal(): Promise<void> {
+  const preset = MICRODUCK_MOVE_PRESETS[state.duckMoveIndex];
+  if (gateUrl && state.microduckUseLive) {
+    state.lastDuckProposal = await proposeMicroduckMove(gateUrl, preset);
+  } else {
+    state.lastDuckProposal = simulatePracticeProposal(
+      preset,
+      state.practiceHoldLatched
+    );
+  }
   scheduleRender();
 }
 
@@ -303,7 +475,19 @@ function stepForward(): void {
     scheduleRender();
     return;
   }
-  if (state.mode === "practice") {
+  if (state.mode === "microduck") {
+    if (state.microduckUseLive) {
+      void refreshLiveGate();
+    } else {
+      state.microduckIndex =
+        (state.microduckIndex + 1) % MICRODUCK_PRACTICE_SCENARIOS.length;
+      scheduleRender();
+    }
+  } else if (state.mode === "duck_moves") {
+    state.duckMoveIndex =
+      (state.duckMoveIndex + 1) % MICRODUCK_MOVE_PRESETS.length;
+    void runSelectedDuckProposal();
+  } else if (state.mode === "practice") {
     state.practiceIndex = (state.practiceIndex + 1) % PRACTICE_SCENARIOS.length;
     scheduleRender();
   } else if (state.mode === "hearaura") {
@@ -312,7 +496,7 @@ function stepForward(): void {
   } else if (state.mode === "live") {
     void refreshLiveGate();
   } else {
-    state.mode = "practice";
+    state.mode = "microduck";
     scheduleRender();
   }
 }
@@ -323,7 +507,19 @@ function stepBackward(): void {
     scheduleRender();
     return;
   }
-  if (state.mode === "practice") {
+  if (state.mode === "microduck") {
+    if (!state.microduckUseLive) {
+      state.microduckIndex =
+        (state.microduckIndex - 1 + MICRODUCK_PRACTICE_SCENARIOS.length) %
+        MICRODUCK_PRACTICE_SCENARIOS.length;
+      scheduleRender();
+    }
+  } else if (state.mode === "duck_moves") {
+    state.duckMoveIndex =
+      (state.duckMoveIndex - 1 + MICRODUCK_MOVE_PRESETS.length) %
+      MICRODUCK_MOVE_PRESETS.length;
+    void runSelectedDuckProposal();
+  } else if (state.mode === "practice") {
     state.practiceIndex =
       (state.practiceIndex - 1 + PRACTICE_SCENARIOS.length) %
       PRACTICE_SCENARIOS.length;
@@ -334,7 +530,7 @@ function stepBackward(): void {
       HEARAURA_QUICK_CARDS.length;
     scheduleRender();
   } else {
-    state.mode = "practice";
+    state.mode = "microduck";
     scheduleRender();
   }
 }
@@ -348,14 +544,16 @@ async function requestExitDialog(): Promise<void> {
       // Ignore outside Even App WebView.
     }
   }
-  setHoldStatus("Exit dialog requested (on G2 glasses this opens the Even OS exit prompt).");
+  setHoldStatus(
+    "Exit dialog requested (on G2 glasses this opens the Even OS exit prompt)."
+  );
 }
 
 function switchMode(next: HudMode): void {
   state.mode = next;
   state.holdBanner = "";
   void writeStored(STORAGE_MODE, next);
-  if (next === "live" && gateUrl) {
+  if ((next === "live" || (next === "microduck" && state.microduckUseLive)) && gateUrl) {
     void refreshLiveGate();
   } else {
     scheduleRender();
@@ -367,6 +565,10 @@ function handleEvenHubEvent(event: EvenHubEvent): void {
     const id = event.menuItemClickEvent.itemID;
     if (id === MENU_IDS.HOLD) {
       void triggerSoftwareHold("g2_menu");
+    } else if (id === MENU_IDS.MICRODUCK) {
+      switchMode("microduck");
+    } else if (id === MENU_IDS.DUCK_MOVES) {
+      switchMode("duck_moves");
     } else if (id === MENU_IDS.PRACTICE) {
       switchMode("practice");
     } else if (id === MENU_IDS.LIVE) {
@@ -414,7 +616,7 @@ function toggleLivePolling(): void {
   }
   void refreshLiveGate();
   pollTimer = window.setInterval(() => {
-    if (state.mode === "live" && gateUrl) {
+    if ((state.mode === "live" || state.mode === "microduck") && gateUrl) {
       void refreshLiveGate();
     }
     if (state.mode === "hearaura" && captionUrl) {
@@ -433,21 +635,46 @@ function wirePhoneEvents(): void {
   el<HTMLButtonElement>("sim-clear-practice").addEventListener("click", () => {
     state.practiceHoldLatched = false;
     state.holdBanner = "";
-    setHoldStatus("Practice simulation reset (live robot HOLD can only be released at the robot).");
+    setHoldStatus(
+      "Practice simulation reset (live robot HOLD can only be released at the robot)."
+    );
     scheduleRender();
   });
   el<HTMLButtonElement>("sim-exit").addEventListener("click", () => {
     void requestExitDialog();
   });
 
-  document.querySelectorAll<HTMLButtonElement>(".tab[data-mode]").forEach((tab) => {
-    tab.addEventListener("click", () => {
-      const mode = tab.dataset.mode as HudMode | undefined;
-      if (mode) {
-        switchMode(mode);
-      }
-    });
+  el<HTMLButtonElement>("btn-duck-source").addEventListener("click", () => {
+    state.microduckUseLive = !state.microduckUseLive;
+    if (state.microduckUseLive && gateUrl) {
+      void refreshLiveGate();
+    } else {
+      scheduleRender();
+    }
   });
+  el<HTMLButtonElement>("btn-duck-refresh").addEventListener("click", () => {
+    if (state.microduckUseLive) {
+      void refreshLiveGate();
+    } else {
+      state.microduckIndex =
+        (state.microduckIndex + 1) % MICRODUCK_PRACTICE_SCENARIOS.length;
+      scheduleRender();
+    }
+  });
+  el<HTMLButtonElement>("btn-duck-propose").addEventListener("click", () => {
+    void runSelectedDuckProposal();
+  });
+
+  document
+    .querySelectorAll<HTMLButtonElement>(".tab[data-mode]")
+    .forEach((tab) => {
+      tab.addEventListener("click", () => {
+        const mode = tab.dataset.mode as HudMode | undefined;
+        if (mode) {
+          switchMode(mode);
+        }
+      });
+    });
 
   el<HTMLFormElement>("gate-form").addEventListener("submit", (evt) => {
     evt.preventDefault();
@@ -506,11 +733,12 @@ async function boot(): Promise<void> {
     bridgeHostActive = false;
   }
 
-  // Restore saved user settings
   gateUrl = await readStored(STORAGE_GATE_URL);
   captionUrl = await readStored(STORAGE_CAPTION_URL);
   const savedMode = await readStored(STORAGE_MODE);
   if (
+    savedMode === "microduck" ||
+    savedMode === "duck_moves" ||
     savedMode === "practice" ||
     savedMode === "live" ||
     savedMode === "hearaura" ||
@@ -548,7 +776,7 @@ async function boot(): Promise<void> {
     setBridgePill("Browser Preview");
   }
 
-  if (state.mode === "live" && gateUrl) {
+  if ((state.mode === "live" || state.microduckUseLive) && gateUrl) {
     await refreshLiveGate();
   } else {
     scheduleRender();
