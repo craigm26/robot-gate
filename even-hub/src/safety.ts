@@ -1,17 +1,31 @@
 /**
- * Hard safety and privacy invariants for the Graft Assist Even Hub plugin.
+ * Hard safety and privacy invariants for the Graft Assist v0.2.0 standalone
+ * Even Realities G2 + R1 Ring + Voice Fleet Controller.
  *
- * Software checks, HUD readouts, JEPA/thermal summaries, Microduck dry-run
- * proposals, and software HOLD carry 0 PL/SIL credit. Only a signed Face ID
- * card on the HearAura phone app (or the local robot operator) executes live
- * robot motion; the glasses plugin never calls execution, arming, promotion,
- * authorization, HOLD-release, or standing torque-cut endpoints.
+ * Software checks, HUD readouts, voice intent parsing, IMU nod detection,
+ * Watch Space autonomy heartbeats, and Software HOLD carry 0 PL/SIL credit.
+ *
+ * Binding boundaries enforced locally before any HTTP request leaves the app:
+ *  - Default mode is L0_OBSERVE / dry-run (zero motor actuation).
+ *  - Two-step execution (/v1/microduck/execute, /v1/plan/execute) requires:
+ *      1) Explicit operator Live Dispatch toggle ON
+ *      2) Explicit confirmation of the robot's declared physical stop means
+ *      3) Valid single-use proposal_id / plan_hash from Step 1 dry-run
+ *      4) Physical confirmation via >= 1000 ms R1 Ring / temple hold, verified
+ *         IMU head nod, or phone Hold-to-Confirm button
+ *  - HOLD release (/v1/release, /v1/hold/release) and trust promotion
+ *    (/v1/trust/promote) are permanently blocked here: people release a HOLD
+ *    at the robot terminal only.
+ *  - Standing torque cuts are never issued: aborting Microduck always sends
+ *    robot.stop via robot-gate so the duck stays standing.
+ *  - Zero raw camera pixels or 2D thermal matrices cross the boundary (<= 4096 B).
  */
 
 export const SOFTWARE_HOLD_LABEL =
   "Software HOLD (0 PL/SIL). Use the red E-stop for emergencies.";
 
 export const MAX_JEPA_OBSERVATION_BYTES = 4096;
+export const MIN_HOLD_CONFIRM_MS = 1000;
 
 export const FORBIDDEN_PIXEL_KEYS = new Set([
   "image",
@@ -26,25 +40,48 @@ export const FORBIDDEN_PIXEL_KEYS = new Set([
   "frame_b64",
 ]);
 
-/**
- * Only read-only observation routes plus POST /v1/hold and dry-run
- * POST /v1/microduck/propose are permitted from the glasses plugin.
- * Live actuation, arming, authorization, and HOLD release are permanently
- * blocked here.
- */
 export const ALLOWED_GATE_GET_PATHS = new Set([
   "/v1/health",
   "/v1/status",
   "/v1/ready",
   "/v1/activity",
+  "/v1/pending",
+  "/v1/interop/status",
+  "/v1/sensors/fabric",
+  "/v1/swarm/board",
+  "/v1/autonomy/runner",
+  "/v1/autonomy/full-auto",
   "/v1/microduck/status",
   "/v1/microduck/thermal",
   "/v1/microduck/thermal/history",
+  "/v1/gripper/status",
 ]);
 
 export const ALLOWED_GATE_POST_PATHS = new Set([
   "/v1/hold",
+  "/v1/swarm/hold",
+  "/v1/swarm/tasks",
+  "/v1/autonomy/runner",
+  "/v1/autonomy/full-auto/heartbeat",
+  "/v1/autonomy/full-auto/end",
   "/v1/microduck/propose",
+  "/v1/microduck/execute",
+  "/v1/plan/dry-run",
+  "/v1/plan/execute",
+  "/v1/chat/command",
+  "/v1/pending/reject",
+]);
+
+/**
+ * Permanently forbidden routes from the glasses controller:
+ *   - HOLD release (only a person at the robot releases a HOLD)
+ *   - Trust tier escalation / hardware arming bypasses
+ */
+export const FORBIDDEN_GATE_PATHS = new Set([
+  "/v1/release",
+  "/v1/hold/release",
+  "/v1/trust/promote",
+  "/v1/arm",
 ]);
 
 export function assertAllowedGateRequest(
@@ -52,6 +89,11 @@ export function assertAllowedGateRequest(
   path: string
 ): void {
   const cleanPath = path.split("?")[0];
+  if (FORBIDDEN_GATE_PATHS.has(cleanPath)) {
+    throw new Error(
+      `Blocked route ${method} ${cleanPath}: HOLD release and trust promotion stay at the robot terminal.`
+    );
+  }
   if (method === "GET" && ALLOWED_GATE_GET_PATHS.has(cleanPath)) {
     return;
   }
@@ -59,8 +101,44 @@ export function assertAllowedGateRequest(
     return;
   }
   throw new Error(
-    `Blocked robot-gate route ${method} ${cleanPath}: glasses plugin allows read-only telemetry, dry-run proposals, and POST /v1/hold (0 PL/SIL) only.`
+    `Blocked robot-gate route ${method} ${cleanPath}: not in Graft Assist v0.2.0 allowlist.`
   );
+}
+
+export interface LiveExecutionGuardInput {
+  liveDispatchArmed: boolean;
+  stopMeansConfirmed: boolean;
+  softwareHoldLatched: boolean;
+  proposalIdOrHash: string | null;
+  confirmationMethod: "ring_hold" | "head_nod" | "phone_hold";
+  holdDurationMs?: number;
+}
+
+export function assertLiveExecutionPreconditions(
+  input: LiveExecutionGuardInput
+): void {
+  if (input.softwareHoldLatched) {
+    throw new Error("Software HOLD is latched. Release HOLD at the robot first.");
+  }
+  if (!input.liveDispatchArmed) {
+    throw new Error("Live Dispatch is OFF (L0_OBSERVE dry-run mode). Enable Live Dispatch first.");
+  }
+  if (!input.stopMeansConfirmed) {
+    throw new Error("Confirm the robot's physical stop means before dispatching live motion.");
+  }
+  if (!input.proposalIdOrHash || !input.proposalIdOrHash.trim()) {
+    throw new Error("Two-step rule: run a dry-run proposal first before executing.");
+  }
+  if (
+    (input.confirmationMethod === "ring_hold" ||
+      input.confirmationMethod === "phone_hold") &&
+    (typeof input.holdDurationMs !== "number" ||
+      input.holdDurationMs < MIN_HOLD_CONFIRM_MS)
+  ) {
+    throw new Error(
+      `Sustained hold of at least ${MIN_HOLD_CONFIRM_MS} ms is required to confirm live motion.`
+    );
+  }
 }
 
 /**

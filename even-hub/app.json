@@ -2,14 +2,24 @@
   "package_id": "ai.graftrobotics.graftassist",
   "edition": "202601",
   "name": "Graft Assist",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "min_app_version": "2.2.10",
   "min_sdk_version": "0.0.16",
   "entrypoint": "index.html",
   "permissions": [
     {
       "name": "network",
-      "desc": "Optional local network polling of your own robot-gate status bridge, Software HOLD endpoint, or local LAN caption feed. Zero cloud audio or video is transmitted.",
+      "desc": "Connect directly to your own local robot-gate fleet bridges, Microduck thermal/autonomy endpoints, or optional local LAN caption and Whisper hosts. No cloud servers are contacted.",
+      "whitelist": []
+    },
+    {
+      "name": "g2-microphone",
+      "desc": "Stream on-device G2 glasses microphone audio for voice commands, voice-activity metering, and optional local-LAN speech recognition. Zero cloud audio.",
+      "whitelist": []
+    },
+    {
+      "name": "phone-microphone",
+      "desc": "Optional phone microphone input for on-device voice commands when controlling Microduck, robot arms, or fleet missions from Even G2.",
       "whitelist": []
     }
   ],

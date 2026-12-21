@@ -1,15 +1,18 @@
-Graft Assist brings Pollen Robotics Microduck, HearAura, and Graft Robotics to Even Realities G2 smart glasses as a calm, monochrome heads-up display.
+Graft Assist turns Even Realities G2 smart glasses and the R1 Ring into a standalone, hands-free robot, Microduck, and multi-robot fleet controller (0 PL/SIL), with HearAura accessibility built in.
 
-Extensive Microduck support (works offline right away and live on your LAN):
-- Thermal Azimuth Radar (0 px): renders a monochrome 110-degree bearing bar, peak/mean temperature, history trend, and 8x8 ToF distance fusion for Microduck's Qwiic MLX90640 (0x33) or AMG8833 thermal array, failing closed when the sensor reports i2c_error or stale frames.
-- Battery Rail & Hard-Gate Monitor: tracks servo-rail voltage against the 7.0 V floor before robotd's 6.6 V sit-down point, plus 360-JEPA human intrusion and hard-gate violations.
-- Dry-Run Move Proposals: previews walking, under-rack crawl, aisle pivot, roller-skate envelope checks (monotonically clamped to conservative robotd limits), and safe standing stop against POST /v1/microduck/propose with zero hardware actuation.
+R1 Ring, Voice, and Head-Nod Control (Zero Extra Hardware Required):
+- Native G2 Home List: flick the R1 Ring to jump between Voice, Fleet Autonomy, Microduck Radar, Microduck Drive, Arm Control, HearAura Captions, and Software HOLD.
+- Voice Command Console: uses G2 glasses mic and phone mic locally for voice activity metering, speaker role, on-device speech commands ("duck crawl", "start autonomy", "dispatch rack 12", "stop"), and one-tap phrases. Priority-0 STOP/HOLD always wins.
+- Two-Step Ring Hold & Optional Head-Nod Confirm: click to dry-run propose; hold the R1 Ring >= 1.0 s (or nod with G2 IMU) to confirm armed moves. Left temple hold always latches Software HOLD.
 
-Arm Practice Cell & HearAura Companion:
-- Offline Practice Cell (L0_OBSERVE) for SO-ARM101 swept-path and keep-out checks with zero hardware required.
-- HearAura high-contrast hard-of-hearing quick cards mirrored to the glasses, native on-device caption notification setup, and an optional local-LAN caption feed.
+Multi-Robot Fleet & Autonomous Go:
+- Supervise Microduck, robot arm, and carrier peers on ShopSwarm, dispatch missions (POST /v1/swarm/tasks), trigger Scoped Segment HOLDs, and start/step/stop robot-gate's Watch Space Autonomy Runner.
+- Wearing-Aware Deadman Heartbeat: autonomy heartbeats pause immediately if you take off your Even G2 glasses (isWearing=false), so robot-gate fails closed.
 
-Safety and privacy boundary:
-- Software checks, HUD readouts, thermal radar, and Software HOLD carry 0 PL/SIL credit. They are not an emergency stop and never replace a hardwired ISO 13850 E-stop. Microduck has no hardware E-stop; holding Select on the gamepad cuts torque and powers off.
-- Software HOLD keeps a standing Microduck upright via robot.stop (never cuts torque mid-stand). The glasses plugin never executes or arms live robot moves; live approvals stay on HearAura's phone Face ID card or local operator terminal.
-- Zero cloud speech recognition, zero analytics, zero accounts, and zero raw camera pixels crossing the decision boundary (include_grid=false, <= 4096 B).
+Extensive Microduck & HearAura Support:
+- Qwiic MLX90640 110-deg monochrome thermal azimuth radar, 8x8 ToF distance fusion, 7.0 V servo-rail guard, fail-closed I2C status, and standing robot.stop HOLD.
+- Built-in offline 4-robot fleet simulator and HearAura hard-of-hearing quick cards + optional local-LAN caption feed.
+
+Safety & Privacy (0 PL/SIL):
+- Software checks, autonomy heartbeats, and Software HOLD carry 0 PL/SIL credit and never replace a hardwired ISO 13850 E-stop (or gamepad Select / battery pull on Microduck).
+- Default is L0_OBSERVE dry-run; HOLD release stays at the robot terminal. Zero cloud audio, zero analytics, zero raw pixels (<= 4096 B).

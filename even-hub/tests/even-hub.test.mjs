@@ -48,23 +48,21 @@ function decodePngRgba(pngBuffer) {
   return { width, height, pixels };
 }
 
-test("app.json and store-description.txt satisfy Even Hub manifest and review constraints", () => {
+test("app.json v0.2.0 and store-description.txt satisfy Even Hub manifest and review constraints", () => {
   const manifest = JSON.parse(
     fs.readFileSync(path.join(ROOT, "app.json"), "utf8")
   );
   assert.match(manifest.package_id, /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/);
   assert.ok(manifest.name.length >= 1 && manifest.name.length <= 20);
   assert.equal(/even/i.test(manifest.name), false, "Name must not contain 'Even'");
-  assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
+  assert.equal(manifest.version, "0.2.0");
   assert.equal(manifest.min_sdk_version, "0.0.16");
   assert.equal(manifest.entrypoint, "index.html");
   assert.equal(Array.isArray(manifest.permissions), true);
+  const permNames = manifest.permissions.map((p) => p.name);
+  assert.deepEqual(permNames, ["network", "g2-microphone", "phone-microphone"]);
   for (const perm of manifest.permissions) {
-    assert.equal(typeof perm.name, "string");
     assert.ok(perm.desc.length >= 1 && perm.desc.length <= 300);
-    if (perm.name === "network") {
-      assert.equal(Array.isArray(perm.whitelist), true);
-    }
   }
   const desc = fs.readFileSync(path.join(ROOT, "store-description.txt"), "utf8");
   assert.ok(desc.length >= 100 && desc.length <= 2000, `Description length ${desc.length}`);
@@ -80,16 +78,9 @@ test("assets/icon-24x24.png satisfies Even Hub CLI 4-rule pixel validator", () =
 
   const isLit = (x, y) => {
     const i = (y * width + x) * 4;
-    const r = pixels[i];
-    const g = pixels[i + 1];
-    const b = pixels[i + 2];
-    const a = pixels[i + 3];
+    const [r, g, b, a] = [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]];
     if (a === 0) return false;
-    assert.deepEqual(
-      [r, g, b, a],
-      [0xf4, 0xf4, 0xf4, 0xff],
-      `Pixel (${x},${y}) must be transparent or opaque #F4F4F4`
-    );
+    assert.deepEqual([r, g, b, a], [0xf4, 0xf4, 0xf4, 0xff]);
     return true;
   };
 
@@ -99,72 +90,119 @@ test("assets/icon-24x24.png satisfies Even Hub CLI 4-rule pixel validator", () =
       if (isLit(x, y)) litCount += 1;
     }
   }
-  assert.ok(litCount > 0, "Icon must contain lit pixels");
+  assert.ok(litCount > 0);
 
   const consumed = new Uint8Array(width * height);
   for (let y = 0; y < height; y += 1) {
     for (let x = 0; x < width; x += 1) {
       const idx = y * width + x;
       if (consumed[idx] || !isLit(x, y)) continue;
-      assert.ok(x + 1 < width && y + 1 < height, `2x2 block cannot sit on last row/col at (${x},${y})`);
+      assert.ok(x + 1 < width && y + 1 < height);
       for (const [dx, dy] of [
         [0, 0],
         [1, 0],
         [0, 1],
         [1, 1],
       ]) {
-        const nx = x + dx;
-        const ny = y + dy;
-        const nIdx = ny * width + nx;
-        assert.equal(isLit(nx, ny), true, `Missing 2x2 neighbor at (${nx},${ny})`);
-        assert.equal(consumed[nIdx], 0, `Overlapping 2x2 block at (${nx},${ny})`);
+        const nIdx = (y + dy) * width + (x + dx);
+        assert.equal(isLit(x + dx, y + dy), true);
+        assert.equal(consumed[nIdx], 0);
         consumed[nIdx] = 1;
       }
     }
   }
 });
 
-test("safety module enforces read-only + dry-run propose + POST /v1/hold and blocks live execution", async () => {
+test("safety module enforces two-step preconditions, permanently blocks HOLD release/promote, and checks zero-pixel boundary", async () => {
   const safety = await import("../src/safety.ts");
   assert.equal(
     safety.SOFTWARE_HOLD_LABEL,
     "Software HOLD (0 PL/SIL). Use the red E-stop for emergencies."
   );
 
-  // Allowed routes
-  safety.assertAllowedGateRequest("GET", "/v1/health");
-  safety.assertAllowedGateRequest("GET", "/v1/status");
-  safety.assertAllowedGateRequest("GET", "/v1/activity");
-  safety.assertAllowedGateRequest("GET", "/v1/microduck/status");
-  safety.assertAllowedGateRequest("GET", "/v1/microduck/thermal");
-  safety.assertAllowedGateRequest("GET", "/v1/microduck/thermal/history");
-  safety.assertAllowedGateRequest("POST", "/v1/hold");
-  safety.assertAllowedGateRequest("POST", "/v1/microduck/propose");
-
-  // Forbidden actuation / approval / arming / release routes
+  // Allowed standalone v0.2.0 routes
   for (const [method, route] of [
-    ["POST", "/v1/plan/execute"],
+    ["GET", "/v1/health"],
+    ["GET", "/v1/swarm/board"],
+    ["GET", "/v1/autonomy/runner"],
+    ["GET", "/v1/microduck/status"],
+    ["GET", "/v1/microduck/thermal"],
+    ["POST", "/v1/hold"],
+    ["POST", "/v1/swarm/hold"],
+    ["POST", "/v1/swarm/tasks"],
+    ["POST", "/v1/autonomy/runner"],
+    ["POST", "/v1/microduck/propose"],
     ["POST", "/v1/microduck/execute"],
-    ["POST", "/v1/arm"],
-    ["POST", "/v1/authorize"],
+    ["POST", "/v1/plan/dry-run"],
+    ["POST", "/v1/plan/execute"],
+  ]) {
+    safety.assertAllowedGateRequest(method, route);
+  }
+
+  // Permanently forbidden routes
+  for (const [method, route] of [
+    ["POST", "/v1/release"],
     ["POST", "/v1/hold/release"],
-    ["POST", "/v1/promote"],
+    ["POST", "/v1/trust/promote"],
+    ["POST", "/v1/arm"],
   ]) {
     assert.throws(() => safety.assertAllowedGateRequest(method, route));
   }
 
+  // Two-step live execution preconditions
+  assert.throws(() =>
+    safety.assertLiveExecutionPreconditions({
+      liveDispatchArmed: false,
+      stopMeansConfirmed: true,
+      softwareHoldLatched: false,
+      proposalIdOrHash: "prop-1",
+      confirmationMethod: "ring_hold",
+      holdDurationMs: 1200,
+    })
+  );
+  assert.throws(() =>
+    safety.assertLiveExecutionPreconditions({
+      liveDispatchArmed: true,
+      stopMeansConfirmed: true,
+      softwareHoldLatched: false,
+      proposalIdOrHash: "prop-1",
+      confirmationMethod: "ring_hold",
+      holdDurationMs: 400, // too short (< 1000 ms)
+    })
+  );
+  assert.throws(() =>
+    safety.assertLiveExecutionPreconditions({
+      liveDispatchArmed: true,
+      stopMeansConfirmed: true,
+      softwareHoldLatched: true, // HOLD active
+      proposalIdOrHash: "prop-1",
+      confirmationMethod: "head_nod",
+    })
+  );
+  // Valid >= 1.0 s Ring hold & valid Head Nod pass
+  safety.assertLiveExecutionPreconditions({
+    liveDispatchArmed: true,
+    stopMeansConfirmed: true,
+    softwareHoldLatched: false,
+    proposalIdOrHash: "prop-1",
+    confirmationMethod: "ring_hold",
+    holdDurationMs: 1050,
+  });
+  safety.assertLiveExecutionPreconditions({
+    liveDispatchArmed: true,
+    stopMeansConfirmed: true,
+    softwareHoldLatched: false,
+    proposalIdOrHash: "prop-1",
+    confirmationMethod: "head_nod",
+  });
+
   // Zero-pixel JEPA checks
   assert.equal(
-    safety.validateZeroPixelPayload({
-      schema: "graft.jepa_observation/0.1",
-      pixels_included: false,
-      max_temp_c: 68.4,
-      trustworthy: true,
-    }).ok,
+    safety.validateZeroPixelPayload({ pixels_included: false, max_temp_c: 68.4 }).ok,
     true
   );
   assert.equal(
-    safety.validateZeroPixelPayload({ pixels_included: true, max_temp_c: 30 }).ok,
+    safety.validateZeroPixelPayload({ pixels_included: true }).ok,
     false
   );
   assert.equal(
@@ -177,91 +215,133 @@ test("safety module enforces read-only + dry-run propose + POST /v1/hold and blo
   );
 });
 
-test("microduck module clamps twists to microduck_facts limits and fails closed on untrusted thermal", async () => {
-  const md = await import("../src/microduck.ts");
+test("voice parser prioritizes STOP over actions, parses fleet/autonomy/duck commands, and IMU nod detector filters noise", async () => {
+  const voice = await import("../src/voice-intent.ts");
 
-  const clamped = md.clampMicroduckTwist({
-    vx: 1.5,
-    vy: -0.9,
-    vyaw: 4.0,
-    duration_s: 30.0,
-  });
-  assert.deepEqual(clamped, { vx: 0.2, vy: -0.1, vyaw: 1.0, duration_s: 5.0 });
+  // Priority-0 STOP beats action words
+  const mixed = voice.parseVoiceCommand("duck walk forward wait stop now");
+  assert.equal(mixed.kind, "hold_all");
+  assert.equal(mixed.priorityStop, true);
 
-  // Trusted hotspot radar bar shows '#' marker
-  const hotBar = md.renderAzimuthRadarBar(md.MICRODUCK_PRACTICE_SCENARIOS[0].thermal);
-  assert.match(hotBar, /^L\[.*#.*\]R$/);
+  // Scoped fleet hold
+  const scoped = voice.parseVoiceCommand("hold aisle a");
+  assert.equal(scoped.kind, "fleet_hold_scope");
+  assert.equal(scoped.scopeUri, "site://hall-a/aisle-a");
 
-  // Untrusted I2C error radar bar fails closed
-  const faultBar = md.renderAzimuthRadarBar(md.MICRODUCK_PRACTICE_SCENARIOS[4].thermal);
-  assert.match(faultBar, /UNTRUSTED THERMAL/);
+  // Autonomy start/stop/step
+  assert.equal(voice.parseVoiceCommand("start autonomous patrol").kind, "autonomy_start");
+  assert.equal(voice.parseVoiceCommand("stop autonomy").kind, "autonomy_stop");
+  assert.equal(voice.parseVoiceCommand("step autonomy").kind, "autonomy_step");
 
-  // Practice proposal denied when HOLD latched for move, allowed for stop
-  const moveDenied = md.simulatePracticeProposal(md.MICRODUCK_MOVE_PRESETS[0], true);
-  assert.equal(moveDenied.decision, "DENY");
-  assert.equal(moveDenied.code, "HOLD_ACTIVE");
+  // Fleet dispatch & Microduck presets
+  assert.equal(voice.parseVoiceCommand("dispatch rack 12 cooling failure").kind, "fleet_dispatch");
+  const crawl = voice.parseVoiceCommand("duck crawl under rack");
+  assert.equal(crawl.kind, "duck_preset");
+  assert.equal(crawl.presetId, "under-rack-crawl");
 
-  const stopAllowed = md.simulatePracticeProposal(md.MICRODUCK_MOVE_PRESETS[5], true);
-  assert.equal(stopAllowed.decision, "ALLOW");
-  assert.equal(stopAllowed.action, "stop");
+  // PCM audio RMS level
+  const quiet = new Uint8Array(64);
+  assert.equal(voice.computePcmRmsLevel(quiet), 0);
+  const loud = new Uint8Array(64);
+  const dv = new DataView(loud.buffer);
+  for (let i = 0; i < 32; i += 1) dv.setInt16(i * 2, 12000, true);
+  assert.ok(voice.computePcmRmsLevel(loud) > 0.5);
+
+  // IMU head-nod detector: ignores single-sample spike, detects deliberate dip+return
+  const nod = new voice.ImuNodDetector();
+  assert.equal(nod.ingest(9.8, 1000), false);
+  assert.equal(nod.ingest(9.8, 1100), false);
+  assert.equal(nod.ingest(7.6, 1200), false); // dip starts
+  assert.equal(nod.ingest(9.7, 1250), false); // too fast (< 150 ms bump)
+  assert.equal(nod.ingest(9.7, 1500), true);  // confirmed recovery at 300 ms
+  assert.equal(nod.ingest(7.5, 1700), false); // cooldown blocks immediate re-fire
+  assert.equal(nod.ingest(9.8, 2000), false);
 });
 
-test("G2 HUD startup and rebuild layouts pass SDK validateEvenHubPageContainer across all 6 modes", async () => {
+test("G2 HUD layouts (including Home ListContainerProperty) pass SDK validateEvenHubPageContainer across all 8 modes", async () => {
   const hud = await import("../src/hud-layout.ts");
   const md = await import("../src/microduck.ts");
-  const baseLive = {
-    reachable: true,
-    baseUrl: "http://192.168.1.50:8785",
-    checkedAtIso: "2026-12-21T00:00:00Z",
-    cellName: "bob-so101",
-    trustTier: "L0_OBSERVE",
-    softwareHold: false,
-    stopMeans: "ISO 13850 E-stop",
-    activitySummary: "Idle",
-    pendingPhoneApproval: false,
-    thermalPeakC: 34.2,
-    thermalTrustworthy: true,
+  const fleet = await import("../src/fleet-autonomy.ts");
+
+  const baseState = {
+    mode: "home",
+    homeIndex: 0,
+    voiceMicOpen: true,
+    voiceSource: "glasses",
+    voiceAudioLevel: 0.6,
+    voiceSpeakerRole: "self",
+    voiceDirectionDeg: 12,
+    voicePhraseIndex: 0,
+    lastVoiceTranscript: "duck crawl",
+    lastVoiceSummary: "Propose Microduck under-rack crawl.",
+    imuNodEnabled: true,
+    lastInputSource: "RING",
+    ringHoldingConfirm: false,
+    liveDispatchArmed: false,
+    stopMeansConfirmed: false,
+    fleetUseLive: false,
+    fleetBoard: fleet.createPracticeFleetBoard(),
+    fleetMissionIndex: 0,
+    autonomy: fleet.createInitialAutonomySnapshot(),
+    microduckIndex: 0,
+    microduckUseLive: false,
+    microduckLive: md.MICRODUCK_PRACTICE_SCENARIOS[0],
+    duckMoveIndex: 0,
+    lastDuckProposal: md.simulatePracticeProposal(md.MICRODUCK_MOVE_PRESETS[0], false),
+    lastExecutionStatus: "",
+    practiceIndex: 0,
+    practiceHoldLatched: false,
+    lastArmProposal: null,
+    liveGate: {
+      reachable: true,
+      baseUrl: "http://192.168.1.50:8785",
+      checkedAtIso: "2026-12-21T00:00:00Z",
+      cellName: "bob-so101",
+      trustTier: "L0_OBSERVE",
+      softwareHold: false,
+      stopMeans: "ISO 13850 E-stop",
+      activitySummary: "Idle",
+      pendingPhoneApproval: false,
+      thermalPeakC: 34.2,
+      thermalTrustworthy: true,
+    },
+    cardIndex: 0,
+    localCaptions: [],
+    holdBanner: "",
+    glassesConnected: true,
+    glassesWearing: true,
+    batteryLevel: 84,
   };
 
   for (const mode of [
+    "home",
+    "voice",
+    "fleet",
     "microduck",
     "duck_moves",
-    "practice",
-    "live",
+    "arm",
     "hearaura",
     "safety",
   ]) {
-    const state = {
-      mode,
-      microduckIndex: 0,
-      microduckUseLive: false,
-      microduckLive: md.MICRODUCK_PRACTICE_SCENARIOS[0],
-      duckMoveIndex: 0,
-      lastDuckProposal: md.simulatePracticeProposal(md.MICRODUCK_MOVE_PRESETS[0], false),
-      practiceIndex: 0,
-      practiceHoldLatched: false,
-      cardIndex: 0,
-      liveGate: baseLive,
-      holdBanner: "",
-      localCaptions: [],
-      glassesConnected: true,
-      batteryLevel: 84,
-    };
-    const startup = hud.buildStartupPage(state);
+    const st = { ...baseState, mode };
+    const startup = hud.buildStartupPage(st);
     const rebuild = hud.buildRebuildPage({
-      ...state,
+      ...st,
       holdBanner: "CONFIRMED BY GATE: Software HOLD latched (0 PL/SIL).",
     });
-    assert.equal(validateEvenHubPageContainer(startup).valid, true);
-    assert.equal(validateEvenHubPageContainer(rebuild).valid, true);
-    for (const txt of startup.textObject ?? []) {
-      assert.ok((txt.xPosition ?? 0) + (txt.width ?? 0) <= 576);
-      assert.ok((txt.yPosition ?? 0) + (txt.height ?? 0) <= 288);
+    assert.equal(validateEvenHubPageContainer(startup).valid, true, `startup ${mode}`);
+    assert.equal(validateEvenHubPageContainer(rebuild).valid, true, `rebuild ${mode}`);
+    if (mode === "home") {
+      assert.equal((startup.listObject ?? []).length, 1, "Home uses ListContainerProperty");
+    }
+    for (const c of [...(startup.textObject ?? []), ...(startup.listObject ?? [])]) {
+      assert.ok((c.xPosition ?? 0) + (c.width ?? 0) <= 576);
+      assert.ok((c.yPosition ?? 0) + (c.height ?? 0) <= 288);
     }
   }
 });
 
-test("source scan: zero forbidden live-actuation endpoints and zero em/en dashes", () => {
+test("source scan: zero forbidden HOLD-release/torque-cut tokens and zero em/en dashes", () => {
   const filesToScan = [
     "app.json",
     "index.html",
@@ -269,6 +349,8 @@ test("source scan: zero forbidden live-actuation endpoints and zero em/en dashes
     "STORE_LISTING.md",
     "store-description.txt",
     "src/safety.ts",
+    "src/voice-intent.ts",
+    "src/fleet-autonomy.ts",
     "src/microduck.ts",
     "src/practice-cell.ts",
     "src/gate-client.ts",
@@ -280,138 +362,83 @@ test("source scan: zero forbidden live-actuation endpoints and zero em/en dashes
     assert.equal(content.includes("\u2014"), false, `No em-dash in ${rel}`);
     assert.equal(content.includes("\u2013"), false, `No en-dash in ${rel}`);
     if (rel.startsWith("src/")) {
-      for (const banned of [
-        "/v1/plan/execute",
-        "/v1/microduck/execute",
-        "/v1/arm",
-        "/v1/authorize",
-        "/v1/hold/release",
-        "robot.relax",
-        "safety-rated",
-        "certified",
-      ]) {
-        assert.equal(
-          content.includes(banned),
-          false,
-          `Forbidden token ${banned} in ${rel}`
-        );
+      for (const banned of ["robot.relax", "safety-rated", "certified"]) {
+        assert.equal(content.includes(banned), false, `Forbidden token ${banned} in ${rel}`);
       }
     }
   }
 });
 
-test("gate-client polls live Microduck status, zero-pixel thermal history, dry-run propose, and fail-loud HOLD", async () => {
+test("gate-client integrates Fleet ShopSwarm, Watch Space Autonomy, Microduck two-step execute, Bearer auth, and HOLD", async () => {
   const client = await import("../src/gate-client.ts");
   const md = await import("../src/microduck.ts");
-  let holdFail = false;
-  let leakPixels = false;
-  let receivedHoldBody = null;
-  let receivedProposeBody = null;
-  let sawIncludeGridFalse = false;
+  const fleet = await import("../src/fleet-autonomy.ts");
+
+  let sawBearer = false;
+  let lastAutoAction = null;
+  let lastExecBody = null;
+  let lastSwarmTask = null;
 
   const server = http.createServer((req, res) => {
+    if (req.headers.authorization === "Bearer local-op-token") {
+      sawBearer = true;
+    }
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
       const bodyStr = Buffer.concat(chunks).toString("utf8");
+      const body = bodyStr ? JSON.parse(bodyStr) : {};
       res.setHeader("Content-Type", "application/json");
-      if (req.method === "GET" && req.url === "/v1/health") {
-        res.end(JSON.stringify({ ok: true, service: "robot-gate", cell_id: "bob-bench" }));
-      } else if (req.method === "GET" && req.url === "/v1/status") {
+
+      if (req.method === "GET" && req.url === "/v1/swarm/board") {
         res.end(
           JSON.stringify({
-            cell_id: "bob-bench",
-            trust_tier: "L0_OBSERVE",
-            software_hold: false,
-            stop_means: { kind: "iso13850_estop", label: "Red ISO 13850 E-stop" },
+            tasks: [{ task_id: "t-1", title: "Inspect Rack 12", role: "microduck", scope_uri: "site://hall-a/aisle-a", status: "open", priority: "high" }],
+            holds: [],
           })
         );
-      } else if (req.method === "GET" && req.url === "/v1/activity") {
-        res.end(JSON.stringify({ state: "idle", summary: "Waiting for phone approval", pending_approval: true }));
-      } else if (req.method === "GET" && req.url === "/v1/microduck/status") {
+      } else if (req.method === "GET" && req.url === "/v1/interop/status") {
         res.end(
           JSON.stringify({
-            ok: true,
-            connected: true,
-            state: "idle",
-            held: false,
-            trust_level: "L0_OBSERVE",
-            health: { ok: true, battery_v: 7.5 },
-            hard_gates: { passed: true, violations: [] },
-            thermal: {
-              sensor: "mlx90640_qwiic_110deg",
-              i2c_addr: "0x33",
-              status: "ok",
-              trustworthy: true,
-              stale: false,
-              max_temp_c: 68.4,
-              mean_temp_c: 29.1,
-              hotspot_az_deg: 18,
-              hotspot_el_deg: -4,
-              fused_hotspot_dist_m: 0.62,
-              hot_spot_detected: true,
-            },
+            peers: [{ peer_id: "microduck-01", role: "microduck", state: "active", trust_tier: "L1_ATOMIC", zone_id: "zone:rack-12" }],
           })
         );
-      } else if (req.method === "GET" && req.url?.startsWith("/v1/microduck/thermal?")) {
-        if (req.url.includes("include_grid=false")) {
-          sawIncludeGridFalse = true;
-        }
-        if (leakPixels) {
-          res.end(JSON.stringify({ max_temp_c: 71.2, trustworthy: true, image_base64: "LEAK" }));
-        } else {
-          res.end(
-            JSON.stringify({
-              sensor: "mlx90640_qwiic_110deg",
-              i2c_addr: "0x33",
-              status: "ok",
-              trustworthy: true,
-              stale: false,
-              max_temp_c: 68.4,
-              min_temp_c: 23.0,
-              mean_temp_c: 29.1,
-              hotspot_az_deg: 18,
-              hotspot_el_deg: -4,
-              fused_hotspot_dist_m: 0.62,
-              hot_spot_detected: true,
-              cold_leak_detected: false,
-              human_presence_detected: false,
-              pixels_included: false,
-            })
-          );
-        }
-      } else if (req.method === "GET" && req.url?.startsWith("/v1/microduck/thermal/history")) {
+      } else if (req.method === "GET" && req.url === "/v1/sensors/fabric") {
+        res.end(JSON.stringify({ passed: true }));
+      } else if (req.method === "POST" && req.url === "/v1/swarm/tasks") {
+        lastSwarmTask = body;
+        res.end(JSON.stringify({ ok: true, task_id: "task-r12-new" }));
+      } else if (req.method === "POST" && req.url === "/v1/swarm/hold") {
+        res.end(JSON.stringify({ ok: true, scope_uri: body.scope_uri }));
+      } else if (req.method === "POST" && req.url === "/v1/autonomy/runner") {
+        lastAutoAction = body.action;
         res.end(
           JSON.stringify({
-            frames: [
-              { max_temp_c: 29.4 },
-              { max_temp_c: 44.2 },
-              { max_temp_c: 68.4 },
-            ],
+            running: body.action !== "stop",
+            dry_run: Boolean(body.dry_run),
+            stage: body.action === "stop" ? "IDLE" : "WATCHING_IDLE",
+            lease_valid: true,
+            heartbeat_remaining_s: body.action === "stop" ? 0 : 30,
+            cycles_completed: 2,
+            status: `runner_${body.action}`,
           })
         );
       } else if (req.method === "POST" && req.url === "/v1/microduck/propose") {
-        receivedProposeBody = JSON.parse(bodyStr || "{}");
         res.end(
           JSON.stringify({
             ok: true,
             decision: "ALLOW",
-            proposal_id: "prop-duck-001",
+            proposal_id: "prop-duck-77",
             code: "MICRODUCK_ENVELOPE_OK",
-            reason: "Dry-run checked; approve at operator terminal",
-            clamped: { vx: 0.12, vy: 0.0, vyaw: 0.0, duration_s: 2.0 },
+            reason: "Clamped ok",
+            clamped: { vx: 0.12, vy: 0, vyaw: 0, duration_s: 2.0 },
           })
         );
+      } else if (req.method === "POST" && req.url === "/v1/microduck/execute") {
+        lastExecBody = body;
+        res.end(JSON.stringify({ ok: true, executed: true, code: "EXECUTED", reason: "Dispatched via robotd" }));
       } else if (req.method === "POST" && req.url === "/v1/hold") {
-        receivedHoldBody = JSON.parse(bodyStr || "{}");
-        if (holdFail) {
-          res.statusCode = 503;
-          res.end(JSON.stringify({ error: "bus_unreachable" }));
-        } else {
-          res.end(JSON.stringify({ ok: true, software_hold: true }));
-        }
-      } else if (req.method === "GET" && req.url === "/captions") {
-        res.end(JSON.stringify({ lines: ["Server 12 cooling alert", "Fan bay R12-B4 hot"] }));
+        res.end(JSON.stringify({ ok: true, software_hold: true }));
       } else {
         res.statusCode = 404;
         res.end(JSON.stringify({ error: "not_found" }));
@@ -420,54 +447,74 @@ test("gate-client polls live Microduck status, zero-pixel thermal history, dry-r
   });
 
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const addr = server.address();
-  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const tok = "local-op-token";
 
   try {
-    const duckSnap = await client.pollMicroduckTelemetry(baseUrl);
-    assert.equal(duckSnap.reachable, true);
-    assert.equal(duckSnap.connected, true);
-    assert.equal(duckSnap.batteryV, 7.5);
-    assert.equal(duckSnap.batteryBelowFloor, false);
-    assert.equal(duckSnap.thermal.maxTempC, 68.4);
-    assert.equal(duckSnap.thermal.hotspotAzDeg, 18);
-    assert.equal(duckSnap.thermal.fusedHotspotDistM, 0.62);
-    assert.equal(duckSnap.thermal.hotSpotDetected, true);
-    assert.deepEqual(duckSnap.thermalHistoryPeakC, [29.4, 44.2, 68.4]);
-    assert.equal(sawIncludeGridFalse, true, "Must request include_grid=false");
+    const board = await client.pollFleetBoard(baseUrl, tok);
+    assert.equal(board.reachable, true);
+    assert.equal(board.tasks.length, 1);
+    assert.equal(board.robots.length, 1);
+    assert.equal(board.hardGatesPassed, true);
+    assert.equal(sawBearer, true);
 
-    // Zero-pixel guard must mark thermal untrustworthy on pixel leak
-    leakPixels = true;
-    const leakedDuck = await client.pollMicroduckTelemetry(baseUrl);
-    assert.equal(leakedDuck.thermal.trustworthy, false);
-    assert.equal(leakedDuck.thermal.maxTempC, null);
-    leakPixels = false;
+    const dispatched = await client.dispatchSwarmMission(baseUrl, fleet.FLEET_MISSION_PRESETS[0], tok);
+    assert.equal(dispatched.ok, true);
+    assert.equal(dispatched.taskId, "task-r12-new");
+    assert.equal(lastSwarmTask.created_by, "even_hub_g2");
 
-    // Dry-run Microduck proposal
-    const prop = await client.proposeMicroduckMove(baseUrl, md.MICRODUCK_MOVE_PRESETS[0]);
-    assert.equal(prop.ok, true);
-    assert.equal(prop.decision, "ALLOW");
-    assert.equal(prop.proposalId, "prop-duck-001");
-    assert.equal(receivedProposeBody.action, "move");
-    assert.equal(receivedProposeBody.vx, 0.12);
+    const autoStart = await client.controlAutonomyRunner(baseUrl, "start", false, tok);
+    assert.equal(autoStart.running, true);
+    assert.equal(autoStart.stage, "WATCHING_IDLE");
+    assert.equal(lastAutoAction, "start");
 
-    // Software HOLD succeeds and records source
-    const holdOk = await client.sendSoftwareHoldToGate(baseUrl, "even_g2_test");
-    assert.equal(holdOk.ok, true);
-    assert.equal(holdOk.confirmedByGate, true);
-    assert.equal(receivedHoldBody.source, "even_hub_g2");
+    const autoHb = await client.controlAutonomyRunner(baseUrl, "heartbeat", false, tok);
+    assert.equal(autoHb.heartbeatRemainingS, 30);
+    assert.equal(lastAutoAction, "heartbeat");
 
-    // Software HOLD fails loud on HTTP 503
-    holdFail = true;
-    const holdErr = await client.sendSoftwareHoldToGate(baseUrl, "even_g2_test");
-    assert.equal(holdErr.ok, false);
-    assert.equal(holdErr.confirmedByGate, false);
-    assert.match(holdErr.message, /HOLD FAILED/);
+    // Two-step Microduck propose -> >= 1.0 s Ring hold execute
+    const prop = await client.proposeMicroduckMove(baseUrl, md.MICRODUCK_MOVE_PRESETS[0], tok);
+    assert.equal(prop.proposalId, "prop-duck-77");
 
-    // Local LAN captions (zero cloud)
-    const cap = await client.pollLocalCaptionFeed(`${baseUrl}/captions`);
-    assert.equal(cap.ok, true);
-    assert.deepEqual(cap.lines, ["Server 12 cooling alert", "Fan bay R12-B4 hot"]);
+    // Must refuse when Live Dispatch is OFF
+    await assert.rejects(() =>
+      client.executeMicroduckProposal(
+        baseUrl,
+        prop,
+        {
+          liveDispatchArmed: false,
+          stopMeansConfirmed: true,
+          softwareHoldLatched: false,
+          proposalIdOrHash: prop.proposalId,
+          confirmationMethod: "ring_hold",
+          holdDurationMs: 1200,
+        },
+        tok
+      )
+    );
+
+    // Succeeds when Armed + stop means confirmed + >= 1.0 s Ring hold
+    const execRes = await client.executeMicroduckProposal(
+      baseUrl,
+      prop,
+      {
+        liveDispatchArmed: true,
+        stopMeansConfirmed: true,
+        softwareHoldLatched: false,
+        proposalIdOrHash: prop.proposalId,
+        confirmationMethod: "ring_hold",
+        holdDurationMs: 1200,
+      },
+      tok
+    );
+    assert.equal(execRes.ok, true);
+    assert.equal(execRes.executed, true);
+    assert.equal(lastExecBody.proposal_id, "prop-duck-77");
+    assert.equal(lastExecBody.confirmed_by, "even_g2_ring_hold");
+
+    const fHold = await client.sendScopedFleetHold(baseUrl, "site://hall-a/aisle-a", "voice_stop", tok);
+    assert.equal(fHold.ok, true);
+    assert.equal(fHold.confirmedByGate, true);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

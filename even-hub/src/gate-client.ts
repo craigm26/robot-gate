@@ -1,11 +1,22 @@
 /**
- * Read-only local robot-gate & Microduck bridge client + dry-run proposer +
- * Software HOLD (0 PL/SIL).
+ * Local robot-gate, Microduck, Fleet/ShopSwarm, and Watch Space Autonomy client
+ * for Graft Assist v0.2.0 (standalone Even Realities G2 + R1 Ring controller).
  *
- * Talks only to the user's own local robot-gate or local HearAura caption host.
- * Never invokes live actuation, arming, promotion, authorization, or HOLD release.
+ * Talks ONLY to the user's own local robot-gate or local LAN hosts.
+ * Live execution endpoints (/v1/microduck/execute, /v1/plan/execute) are gated
+ * by assertLiveExecutionPreconditions() (Live Dispatch armed + stop means
+ * confirmed + valid Step-1 proposal + >= 1.0 s R1 Ring hold or verified nod).
+ * HOLD release (/v1/release, /v1/hold/release) and trust promotion remain
+ * permanently blocked here (people release a HOLD at the robot terminal only).
  */
 
+import type {
+  AutonomyRunnerSnapshot,
+  FleetBoardSnapshot,
+  FleetMissionPreset,
+  FleetRobotNode,
+  SwarmTaskItem,
+} from "./fleet-autonomy.ts";
 import {
   clampMicroduckTwist,
   MICRODUCK_LIMITS,
@@ -16,8 +27,10 @@ import {
 } from "./microduck.ts";
 import {
   assertAllowedGateRequest,
+  assertLiveExecutionPreconditions,
   normalizeLocalEndpointUrl,
   validateZeroPixelPayload,
+  type LiveExecutionGuardInput,
 } from "./safety.ts";
 
 export interface LiveGateSnapshot {
@@ -45,6 +58,33 @@ export interface LocalCaptionSnapshot {
   ok: boolean;
   lines: string[];
   error?: string;
+}
+
+export interface ExecutionResponse {
+  ok: boolean;
+  executed: boolean;
+  code: string;
+  message: string;
+}
+
+export interface ArmProposalResult {
+  ok: boolean;
+  decision: "ALLOW" | "DENY";
+  planHash: string | null;
+  pose: string;
+  summary: string;
+}
+
+function authHeaders(bearerToken?: string, withJson = false): Record<string, string> {
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (withJson) {
+    headers["Content-Type"] = "application/json";
+  }
+  const clean = (bearerToken ?? "").trim();
+  if (clean) {
+    headers.Authorization = `Bearer ${clean}`;
+  }
+  return headers;
 }
 
 async function fetchJsonWithTimeout(
@@ -165,7 +205,8 @@ function parseThermalSummary(raw: unknown): MicroduckThermalSummary {
 }
 
 export async function pollLocalRobotGate(
-  rawBaseUrl: string
+  rawBaseUrl: string,
+  bearerToken?: string
 ): Promise<LiveGateSnapshot> {
   const checkedAtIso = new Date().toISOString();
   const baseUrl = normalizeLocalEndpointUrl(rawBaseUrl);
@@ -178,7 +219,7 @@ export async function pollLocalRobotGate(
       trustTier: "L0_OBSERVE",
       softwareHold: false,
       stopMeans: "Not checked",
-      activitySummary: "Enter your local robot-gate URL on the phone view.",
+      activitySummary: "Enter your local robot-gate URL on Live Gate tab.",
       pendingPhoneApproval: false,
       thermalPeakC: null,
       thermalTrustworthy: null,
@@ -191,10 +232,11 @@ export async function pollLocalRobotGate(
   assertAllowedGateRequest("GET", "/v1/activity");
   assertAllowedGateRequest("GET", "/v1/microduck/thermal");
 
+  const headers = authHeaders(bearerToken);
   try {
     const healthRes = await fetchJsonWithTimeout(`${baseUrl}/v1/health`, {
       method: "GET",
-      headers: { Accept: "application/json" },
+      headers,
     });
     if (healthRes.status < 200 || healthRes.status >= 300) {
       throw new Error(`HTTP ${healthRes.status} from /v1/health`);
@@ -208,7 +250,7 @@ export async function pollLocalRobotGate(
     try {
       const statusRes = await fetchJsonWithTimeout(`${baseUrl}/v1/status`, {
         method: "GET",
-        headers: { Accept: "application/json" },
+        headers,
       });
       if (
         statusRes.status >= 200 &&
@@ -219,14 +261,14 @@ export async function pollLocalRobotGate(
         statusObj = statusRes.data as Record<string, unknown>;
       }
     } catch {
-      // /v1/status may require bearer auth on hardened cells; /v1/health remains available.
+      // Optional when unauthenticated.
     }
 
     let activityObj: Record<string, unknown> = {};
     try {
       const actRes = await fetchJsonWithTimeout(`${baseUrl}/v1/activity`, {
         method: "GET",
-        headers: { Accept: "application/json" },
+        headers,
       });
       if (
         actRes.status >= 200 &&
@@ -245,10 +287,7 @@ export async function pollLocalRobotGate(
     try {
       const thermRes = await fetchJsonWithTimeout(
         `${baseUrl}/v1/microduck/thermal?include_grid=false`,
-        {
-          method: "GET",
-          headers: { Accept: "application/json" },
-        }
+        { method: "GET", headers }
       );
       if (
         thermRes.status >= 200 &&
@@ -259,10 +298,8 @@ export async function pollLocalRobotGate(
         const zCheck = validateZeroPixelPayload(thermRes.data);
         if (zCheck.ok) {
           const tObj = thermRes.data as Record<string, unknown>;
-          const peak = readNumberField(tObj, "max_temp_c", "max_c", "peak_c");
-          const trust = readBoolField(tObj, "trustworthy");
-          thermalPeakC = peak ?? null;
-          thermalTrustworthy = trust ?? null;
+          thermalPeakC = readNumberField(tObj, "max_temp_c", "max_c", "peak_c") ?? null;
+          thermalTrustworthy = readBoolField(tObj, "trustworthy") ?? null;
         }
       }
     } catch {
@@ -293,17 +330,13 @@ export async function pollLocalRobotGate(
     }
 
     const pendingPhoneApproval =
-      readBoolField(
-        activityObj,
-        "pending_approval",
-        "awaiting_phone",
-        "card_waiting"
-      ) ?? false;
+      readBoolField(activityObj, "pending_approval", "awaiting_phone", "card_waiting") ??
+      false;
     const activitySummary =
       readStringField(activityObj, "summary", "state", "status") ??
       (softwareHold
         ? "Software HOLD latched. Release at robot."
-        : "Idle. Approvals stay on phone Face ID.");
+        : "Ready. Use R1 Ring or Voice to propose.");
 
     return {
       reachable: true,
@@ -319,8 +352,6 @@ export async function pollLocalRobotGate(
       thermalTrustworthy,
     };
   } catch (err) {
-    const message =
-      err instanceof Error ? err.message : "Could not reach local robot-gate.";
     return {
       reachable: false,
       baseUrl,
@@ -333,19 +364,14 @@ export async function pollLocalRobotGate(
       pendingPhoneApproval: false,
       thermalPeakC: null,
       thermalTrustworthy: null,
-      error: message,
+      error: err instanceof Error ? err.message : "Could not reach local robot-gate.",
     };
   }
 }
 
-/**
- * Poll dedicated read-only Microduck telemetry from robot-gate:
- *   GET /v1/microduck/status
- *   GET /v1/microduck/thermal?include_grid=false (strictly zero-pixel summary)
- *   GET /v1/microduck/thermal/history?limit=6
- */
 export async function pollMicroduckTelemetry(
-  rawBaseUrl: string
+  rawBaseUrl: string,
+  bearerToken?: string
 ): Promise<MicroduckTelemetrySnapshot> {
   const baseUrl = normalizeLocalEndpointUrl(rawBaseUrl);
   if (!baseUrl) {
@@ -363,7 +389,7 @@ export async function pollMicroduckTelemetry(
       thermal: emptyThermal("No local robot-gate URL configured"),
       thermalHistoryPeakC: [],
       scenarioLabel: "Live Microduck (Unconfigured)",
-      note: "Set your local robot-gate URL on Live Gate tab to inspect a real Microduck.",
+      note: "Set your local robot-gate URL on Live Gate tab to control a live Microduck.",
       error: "No local robot-gate URL configured.",
     };
   }
@@ -371,11 +397,12 @@ export async function pollMicroduckTelemetry(
   assertAllowedGateRequest("GET", "/v1/microduck/status");
   assertAllowedGateRequest("GET", "/v1/microduck/thermal");
   assertAllowedGateRequest("GET", "/v1/microduck/thermal/history");
+  const headers = authHeaders(bearerToken);
 
   try {
     const stRes = await fetchJsonWithTimeout(`${baseUrl}/v1/microduck/status`, {
       method: "GET",
-      headers: { Accept: "application/json" },
+      headers,
     });
     if (stRes.status < 200 || stRes.status >= 300) {
       throw new Error(`HTTP ${stRes.status} from /v1/microduck/status`);
@@ -395,8 +422,7 @@ export async function pollMicroduckTelemetry(
         : {};
 
     const batteryV =
-      readNumberField(healthObj, "battery_v", "voltage_v", "servo_rail_v") ??
-      null;
+      readNumberField(healthObj, "battery_v", "voltage_v", "servo_rail_v") ?? null;
     const batteryBelowFloor =
       batteryV !== null && batteryV < MICRODUCK_LIMITS.batteryFloorV;
     const violations = Array.isArray(hardGatesObj.violations)
@@ -407,7 +433,7 @@ export async function pollMicroduckTelemetry(
     try {
       const thRes = await fetchJsonWithTimeout(
         `${baseUrl}/v1/microduck/thermal?include_grid=false`,
-        { method: "GET", headers: { Accept: "application/json" } }
+        { method: "GET", headers }
       );
       if (thRes.status >= 200 && thRes.status < 300) {
         thermal = parseThermalSummary(thRes.data);
@@ -420,7 +446,7 @@ export async function pollMicroduckTelemetry(
     try {
       const hRes = await fetchJsonWithTimeout(
         `${baseUrl}/v1/microduck/thermal/history?limit=6`,
-        { method: "GET", headers: { Accept: "application/json" } }
+        { method: "GET", headers }
       );
       if (
         hRes.status >= 200 &&
@@ -491,20 +517,16 @@ export async function pollMicroduckTelemetry(
       thermal: emptyThermal(msg),
       thermalHistoryPeakC: [],
       scenarioLabel: "Live Microduck (Unreachable)",
-      note: "Check robot-gate on your local network or switch to Practice Microduck.",
+      note: "Check robot-gate on your local network or stay in Practice mode.",
       error: msg,
     };
   }
 }
 
-/**
- * Dry-run a Microduck proposal against POST /v1/microduck/propose.
- * Zero actuation: robot-gate clamps and validates without moving hardware.
- * Never invokes live actuation endpoints.
- */
 export async function proposeMicroduckMove(
   rawBaseUrl: string,
-  preset: MicroduckMovePreset
+  preset: MicroduckMovePreset,
+  bearerToken?: string
 ): Promise<MicroduckProposalResult> {
   const clamped = clampMicroduckTwist(preset.twist);
   const baseUrl = normalizeLocalEndpointUrl(rawBaseUrl);
@@ -539,10 +561,7 @@ export async function proposeMicroduckMove(
       `${baseUrl}/v1/microduck/propose`,
       {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-        },
+        headers: authHeaders(bearerToken, true),
         body: JSON.stringify(body),
       },
       3000
@@ -560,7 +579,7 @@ export async function proposeMicroduckMove(
     const reason =
       readStringField(data, "reason") ??
       (decision === "ALLOW"
-        ? "Dry-run passed. Execute only from HearAura phone / operator terminal."
+        ? "Dry-run passed. Hold R1 Ring >=1s or nod to dispatch."
         : "Proposal denied by robot-gate.");
     const serverClamped =
       data.clamped && typeof data.clamped === "object"
@@ -595,14 +614,568 @@ export async function proposeMicroduckMove(
 }
 
 /**
- * Send a 0 PL/SIL software HOLD request to POST /v1/hold.
- * On Microduck cells, robot-gate issues zeroed robot.move + robot.stop (keeps
- * the duck standing; never cuts torque on a standing duck).
- * Fails loud when unreachable so the operator immediately sees HOLD FAILED.
+ * Step-2 Microduck execute after physical R1 Ring hold (>= 1.0 s) or verified
+ * head nod. Server still enforces L1+, unheld, single-use proposal_id, and
+ * monotonic bounds.
  */
+export async function executeMicroduckProposal(
+  rawBaseUrl: string,
+  proposal: MicroduckProposalResult,
+  guard: LiveExecutionGuardInput,
+  bearerToken?: string
+): Promise<ExecutionResponse> {
+  assertLiveExecutionPreconditions({
+    ...guard,
+    proposalIdOrHash: proposal.proposalId,
+  });
+  const baseUrl = normalizeLocalEndpointUrl(rawBaseUrl);
+  if (!baseUrl) {
+    return {
+      ok: false,
+      executed: false,
+      code: "NO_BRIDGE_URL",
+      message: "Configure local robot-gate URL before live execution.",
+    };
+  }
+  assertAllowedGateRequest("POST", "/v1/microduck/execute");
+
+  try {
+    const res = await fetchJsonWithTimeout(
+      `${baseUrl}/v1/microduck/execute`,
+      {
+        method: "POST",
+        headers: authHeaders(bearerToken, true),
+        body: JSON.stringify({
+          proposal_id: proposal.proposalId,
+          action: proposal.action,
+          confirmed_by: `even_g2_${guard.confirmationMethod}`,
+        }),
+      },
+      3500
+    );
+    const data =
+      res.data && typeof res.data === "object"
+        ? (res.data as Record<string, unknown>)
+        : {};
+    const executed = readBoolField(data, "executed") ?? (res.status >= 200 && res.status < 300);
+    const code = readStringField(data, "code") ?? `HTTP_${res.status}`;
+    const reason =
+      readStringField(data, "reason") ??
+      (executed ? "Microduck move dispatched via robot-gate (0 PL/SIL)." : "Gate refused execution.");
+    return {
+      ok: res.status >= 200 && res.status < 300 && executed,
+      executed,
+      code,
+      message: `${executed ? "EXECUTED" : "REFUSED"} [${code}]: ${reason}`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      executed: false,
+      code: "BRIDGE_ERROR",
+      message: err instanceof Error ? err.message : "Execution request failed.",
+    };
+  }
+}
+
+export async function pollFleetBoard(
+  rawBaseUrl: string,
+  bearerToken?: string
+): Promise<FleetBoardSnapshot> {
+  const baseUrl = normalizeLocalEndpointUrl(rawBaseUrl);
+  if (!baseUrl) {
+    return {
+      source: "live",
+      reachable: false,
+      scopeHeldUris: [],
+      robots: [],
+      tasks: [],
+      hardGatesPassed: false,
+      note: "Configure local robot-gate URL on Live Gate tab for live ShopSwarm.",
+      error: "No local robot-gate URL configured.",
+    };
+  }
+  assertAllowedGateRequest("GET", "/v1/swarm/board");
+  assertAllowedGateRequest("GET", "/v1/interop/status");
+  assertAllowedGateRequest("GET", "/v1/sensors/fabric");
+  const headers = authHeaders(bearerToken);
+
+  try {
+    const boardRes = await fetchJsonWithTimeout(`${baseUrl}/v1/swarm/board`, {
+      method: "GET",
+      headers,
+    });
+    if (boardRes.status < 200 || boardRes.status >= 300) {
+      throw new Error(`HTTP ${boardRes.status} from /v1/swarm/board`);
+    }
+    const board =
+      boardRes.data && typeof boardRes.data === "object"
+        ? (boardRes.data as Record<string, unknown>)
+        : {};
+    const rawTasks = Array.isArray(board.tasks) ? board.tasks : [];
+    const tasks: SwarmTaskItem[] = rawTasks.slice(0, 10).map((t, i) => {
+      const rec = t && typeof t === "object" ? (t as Record<string, unknown>) : {};
+      return {
+        id: readStringField(rec, "task_id", "id") ?? `task-${i + 1}`,
+        title: readStringField(rec, "title", "summary") ?? "Fleet task",
+        role: readStringField(rec, "role") ?? "any",
+        scopeUri: readStringField(rec, "scope_uri") ?? "site://hall-a/all",
+        status: readStringField(rec, "status") ?? "open",
+        priority: readStringField(rec, "priority") ?? "normal",
+      };
+    });
+    const rawHolds = Array.isArray(board.holds) ? board.holds : [];
+    const scopeHeldUris = rawHolds
+      .map((h) =>
+        typeof h === "string"
+          ? h
+          : h && typeof h === "object"
+            ? readStringField(h as Record<string, unknown>, "scope_uri")
+            : undefined
+      )
+      .filter((s): s is string => Boolean(s));
+
+    const robots: FleetRobotNode[] = [];
+    try {
+      const interopRes = await fetchJsonWithTimeout(`${baseUrl}/v1/interop/status`, {
+        method: "GET",
+        headers,
+      });
+      if (
+        interopRes.status >= 200 &&
+        interopRes.status < 300 &&
+        interopRes.data &&
+        typeof interopRes.data === "object"
+      ) {
+        const io = interopRes.data as Record<string, unknown>;
+        const peers = Array.isArray(io.peers) ? io.peers : [];
+        peers.slice(0, 8).forEach((p, idx) => {
+          const rec = p && typeof p === "object" ? (p as Record<string, unknown>) : {};
+          robots.push({
+            id: readStringField(rec, "peer_id", "robot_id", "id") ?? `peer-${idx + 1}`,
+            label: readStringField(rec, "name", "peer_id", "robot_id") ?? `Peer ${idx + 1}`,
+            role: (readStringField(rec, "role") as FleetRobotNode["role"]) ?? "microduck",
+            scopeUri: readStringField(rec, "scope_uri") ?? "site://hall-a/aisle-a",
+            state: (readStringField(rec, "state") as FleetRobotNode["state"]) ?? "idle",
+            trustTier: readStringField(rec, "trust_tier") ?? "L0_OBSERVE",
+            zoneLease: readStringField(rec, "zone_id", "zone_lease") ?? "none",
+            detail: readStringField(rec, "summary", "url") ?? "Connected peer",
+          });
+        });
+      }
+    } catch {
+      // Interop peers optional.
+    }
+
+    let hardGatesPassed = true;
+    try {
+      const fabRes = await fetchJsonWithTimeout(`${baseUrl}/v1/sensors/fabric`, {
+        method: "GET",
+        headers,
+      });
+      if (
+        fabRes.status >= 200 &&
+        fabRes.status < 300 &&
+        fabRes.data &&
+        typeof fabRes.data === "object"
+      ) {
+        const fab = fabRes.data as Record<string, unknown>;
+        hardGatesPassed = readBoolField(fab, "passed", "ok") ?? true;
+      }
+    } catch {
+      // Optional SensorFabric check.
+    }
+
+    return {
+      source: "live",
+      reachable: true,
+      scopeHeldUris,
+      robots,
+      tasks,
+      hardGatesPassed,
+      note: `Live ShopSwarm: ${tasks.length} task(s), ${robots.length} peer(s), ${scopeHeldUris.length} scoped HOLD(s).`,
+    };
+  } catch (err) {
+    return {
+      source: "live",
+      reachable: false,
+      scopeHeldUris: [],
+      robots: [],
+      tasks: [],
+      hardGatesPassed: false,
+      note: "Could not reach /v1/swarm/board.",
+      error: err instanceof Error ? err.message : "Swarm board unreachable.",
+    };
+  }
+}
+
+export async function dispatchSwarmMission(
+  rawBaseUrl: string,
+  mission: FleetMissionPreset,
+  bearerToken?: string
+): Promise<{ ok: boolean; taskId: string | null; message: string }> {
+  const baseUrl = normalizeLocalEndpointUrl(rawBaseUrl);
+  if (!baseUrl) {
+    return {
+      ok: false,
+      taskId: null,
+      message: "No local robot-gate URL set. Added to Practice fleet board.",
+    };
+  }
+  assertAllowedGateRequest("POST", "/v1/swarm/tasks");
+  try {
+    const res = await fetchJsonWithTimeout(`${baseUrl}/v1/swarm/tasks`, {
+      method: "POST",
+      headers: authHeaders(bearerToken, true),
+      body: JSON.stringify({
+        title: mission.title,
+        role: mission.role,
+        scope_uri: mission.scopeUri,
+        priority: mission.priority,
+        created_by: "even_hub_g2",
+      }),
+    });
+    const data =
+      res.data && typeof res.data === "object"
+        ? (res.data as Record<string, unknown>)
+        : {};
+    const taskId = readStringField(data, "task_id", "id") ?? null;
+    if (res.status >= 200 && res.status < 300) {
+      return {
+        ok: true,
+        taskId,
+        message: `Mission queued on ShopSwarm (${taskId ?? "ok"}).`,
+      };
+    }
+    return {
+      ok: false,
+      taskId: null,
+      message: `Swarm dispatch refused (HTTP ${res.status}): ${readStringField(data, "reason") ?? "check scope HOLD"}`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      taskId: null,
+      message: err instanceof Error ? err.message : "Swarm dispatch failed.",
+    };
+  }
+}
+
+export async function sendScopedFleetHold(
+  rawBaseUrl: string,
+  scopeUri: string,
+  reason: string,
+  bearerToken?: string
+): Promise<HoldResponse> {
+  const baseUrl = normalizeLocalEndpointUrl(rawBaseUrl);
+  if (!baseUrl) {
+    return {
+      ok: false,
+      confirmedByGate: false,
+      message: `Practice Fleet HOLD latched on ${scopeUri} (0 PL/SIL).`,
+    };
+  }
+  assertAllowedGateRequest("POST", "/v1/swarm/hold");
+  try {
+    const res = await fetchJsonWithTimeout(`${baseUrl}/v1/swarm/hold`, {
+      method: "POST",
+      headers: authHeaders(bearerToken, true),
+      body: JSON.stringify({
+        scope_uri: scopeUri,
+        reason,
+        source: "even_hub_g2",
+      }),
+    });
+    if (res.status >= 200 && res.status < 300) {
+      return {
+        ok: true,
+        confirmedByGate: true,
+        message: `FLEET HOLD CONFIRMED on ${scopeUri} (0 PL/SIL). Release at robot.`,
+      };
+    }
+    return {
+      ok: false,
+      confirmedByGate: false,
+      message: `FLEET HOLD FAILED (HTTP ${res.status}). Use hardwired E-stops.`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      confirmedByGate: false,
+      message: `FLEET HOLD FAILED (${err instanceof Error ? err.message : "error"}). Use hardwired E-stops.`,
+    };
+  }
+}
+
+export async function pollAutonomyRunner(
+  rawBaseUrl: string,
+  bearerToken?: string
+): Promise<AutonomyRunnerSnapshot> {
+  const baseUrl = normalizeLocalEndpointUrl(rawBaseUrl);
+  if (!baseUrl) {
+    return {
+      source: "live",
+      running: false,
+      dryRun: true,
+      stage: "IDLE",
+      leaseValid: false,
+      heartbeatRemainingS: 0,
+      cyclesCompleted: 0,
+      wearingPaused: false,
+      lastEvent: "No local robot-gate URL set.",
+    };
+  }
+  assertAllowedGateRequest("GET", "/v1/autonomy/runner");
+  try {
+    const res = await fetchJsonWithTimeout(`${baseUrl}/v1/autonomy/runner`, {
+      method: "GET",
+      headers: authHeaders(bearerToken),
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`HTTP ${res.status} from /v1/autonomy/runner`);
+    }
+    const d =
+      res.data && typeof res.data === "object"
+        ? (res.data as Record<string, unknown>)
+        : {};
+    return {
+      source: "live",
+      running: readBoolField(d, "running", "active") ?? false,
+      dryRun: readBoolField(d, "dry_run") ?? true,
+      stage: readStringField(d, "stage", "state") ?? "IDLE",
+      leaseValid: readBoolField(d, "lease_valid") ?? false,
+      heartbeatRemainingS: Math.round(
+        readNumberField(d, "heartbeat_remaining_s", "heartbeat_ttl_s") ?? 0
+      ),
+      cyclesCompleted: Math.round(readNumberField(d, "cycles_completed", "cycles") ?? 0),
+      wearingPaused: false,
+      lastEvent: readStringField(d, "last_event", "reason", "status") ?? "Runner synced.",
+    };
+  } catch (err) {
+    return {
+      source: "live",
+      running: false,
+      dryRun: true,
+      stage: "IDLE",
+      leaseValid: false,
+      heartbeatRemainingS: 0,
+      cyclesCompleted: 0,
+      wearingPaused: false,
+      lastEvent: "Could not read /v1/autonomy/runner.",
+      error: err instanceof Error ? err.message : "Runner unreachable.",
+    };
+  }
+}
+
+export async function controlAutonomyRunner(
+  rawBaseUrl: string,
+  action: "start" | "step" | "stop" | "heartbeat",
+  dryRun: boolean,
+  bearerToken?: string
+): Promise<AutonomyRunnerSnapshot> {
+  const baseUrl = normalizeLocalEndpointUrl(rawBaseUrl);
+  if (!baseUrl) {
+    return {
+      source: "live",
+      running: false,
+      dryRun: true,
+      stage: "IDLE",
+      leaseValid: false,
+      heartbeatRemainingS: 0,
+      cyclesCompleted: 0,
+      wearingPaused: false,
+      lastEvent: "No local robot-gate URL set.",
+    };
+  }
+  assertAllowedGateRequest("POST", "/v1/autonomy/runner");
+  try {
+    const res = await fetchJsonWithTimeout(`${baseUrl}/v1/autonomy/runner`, {
+      method: "POST",
+      headers: authHeaders(bearerToken, true),
+      body: JSON.stringify({
+        action,
+        dry_run: dryRun,
+        source: "even_hub_g2",
+      }),
+    });
+    const d =
+      res.data && typeof res.data === "object"
+        ? (res.data as Record<string, unknown>)
+        : {};
+    return {
+      source: "live",
+      running: readBoolField(d, "running", "active") ?? action === "start",
+      dryRun: readBoolField(d, "dry_run") ?? dryRun,
+      stage: readStringField(d, "stage", "state") ?? (action === "stop" ? "IDLE" : "WATCHING_IDLE"),
+      leaseValid: readBoolField(d, "lease_valid") ?? res.status < 300,
+      heartbeatRemainingS: Math.round(
+        readNumberField(d, "heartbeat_remaining_s", "heartbeat_ttl_s") ??
+          (action === "stop" ? 0 : 30)
+      ),
+      cyclesCompleted: Math.round(readNumberField(d, "cycles_completed", "cycles") ?? 0),
+      wearingPaused: false,
+      lastEvent:
+        readStringField(d, "reason", "last_event", "status") ??
+        `Runner ${action} (HTTP ${res.status}).`,
+      error: res.status >= 300 ? `HTTP ${res.status}` : undefined,
+    };
+  } catch (err) {
+    return {
+      source: "live",
+      running: false,
+      dryRun: true,
+      stage: "HOLD_WATCHDOG",
+      leaseValid: false,
+      heartbeatRemainingS: 0,
+      cyclesCompleted: 0,
+      wearingPaused: false,
+      lastEvent: `Runner ${action} failed (fail-closed).`,
+      error: err instanceof Error ? err.message : "Runner error.",
+    };
+  }
+}
+
+export async function proposeArmPose(
+  rawBaseUrl: string,
+  pose: string,
+  bearerToken?: string
+): Promise<ArmProposalResult> {
+  const baseUrl = normalizeLocalEndpointUrl(rawBaseUrl);
+  if (!baseUrl) {
+    return {
+      ok: true,
+      decision: "ALLOW",
+      planHash: `sim-arm-${pose}`,
+      pose,
+      summary: `Practice dry-run ALLOW for arm pose "${pose}" (0 PL/SIL).`,
+    };
+  }
+  assertAllowedGateRequest("POST", "/v1/plan/dry-run");
+  try {
+    const res = await fetchJsonWithTimeout(`${baseUrl}/v1/plan/dry-run`, {
+      method: "POST",
+      headers: authHeaders(bearerToken, true),
+      body: JSON.stringify({ kind: "bob.move", pose, source: "even_hub_g2" }),
+    });
+    const d =
+      res.data && typeof res.data === "object"
+        ? (res.data as Record<string, unknown>)
+        : {};
+    const decision =
+      readStringField(d, "decision", "verdict") === "ALLOW" ? "ALLOW" : "DENY";
+    const planHash = readStringField(d, "plan_hash", "planHash") ?? null;
+    return {
+      ok: res.status >= 200 && res.status < 300 && decision === "ALLOW",
+      decision,
+      planHash,
+      pose,
+      summary:
+        readStringField(d, "reason", "summary") ??
+        `${decision} for pose "${pose}" (hash=${planHash ?? "none"}).`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      decision: "DENY",
+      planHash: null,
+      pose,
+      summary: err instanceof Error ? err.message : "Arm dry-run failed.",
+    };
+  }
+}
+
+export async function executeArmPlan(
+  rawBaseUrl: string,
+  planHash: string | null,
+  guard: LiveExecutionGuardInput,
+  bearerToken?: string
+): Promise<ExecutionResponse> {
+  assertLiveExecutionPreconditions({
+    ...guard,
+    proposalIdOrHash: planHash,
+  });
+  const baseUrl = normalizeLocalEndpointUrl(rawBaseUrl);
+  if (!baseUrl) {
+    return {
+      ok: false,
+      executed: false,
+      code: "NO_BRIDGE_URL",
+      message: "Configure local robot-gate URL before live execution.",
+    };
+  }
+  assertAllowedGateRequest("POST", "/v1/plan/execute");
+  try {
+    const res = await fetchJsonWithTimeout(`${baseUrl}/v1/plan/execute`, {
+      method: "POST",
+      headers: authHeaders(bearerToken, true),
+      body: JSON.stringify({
+        plan_hash: planHash,
+        human_confirmed: true,
+        estop_verified: true,
+        source: `even_g2_${guard.confirmationMethod}`,
+      }),
+    });
+    const d =
+      res.data && typeof res.data === "object"
+        ? (res.data as Record<string, unknown>)
+        : {};
+    const executed = readBoolField(d, "executed", "ok") ?? (res.status >= 200 && res.status < 300);
+    const code = readStringField(d, "code") ?? `HTTP_${res.status}`;
+    return {
+      ok: res.status >= 200 && res.status < 300 && executed,
+      executed,
+      code,
+      message: `${executed ? "EXECUTED" : "REFUSED"} [${code}]: ${readStringField(d, "reason", "summary") ?? "done"}`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      executed: false,
+      code: "BRIDGE_ERROR",
+      message: err instanceof Error ? err.message : "Arm execute failed.",
+    };
+  }
+}
+
+export async function sendNaturalLanguageCommand(
+  rawBaseUrl: string,
+  message: string,
+  bearerToken?: string
+): Promise<{ ok: boolean; reply: string }> {
+  const baseUrl = normalizeLocalEndpointUrl(rawBaseUrl);
+  if (!baseUrl) {
+    return {
+      ok: true,
+      reply: `Offline planner noted: "${message}". Connect robot-gate for live chat planning.`,
+    };
+  }
+  assertAllowedGateRequest("POST", "/v1/chat/command");
+  try {
+    const res = await fetchJsonWithTimeout(`${baseUrl}/v1/chat/command`, {
+      method: "POST",
+      headers: authHeaders(bearerToken, true),
+      body: JSON.stringify({ message, source: "even_hub_g2" }),
+    });
+    const d =
+      res.data && typeof res.data === "object"
+        ? (res.data as Record<string, unknown>)
+        : {};
+    const reply =
+      readStringField(d, "reply", "summary", "reason", "decision") ??
+      `Gate responded HTTP ${res.status}.`;
+    return { ok: res.status >= 200 && res.status < 300, reply };
+  } catch (err) {
+    return {
+      ok: false,
+      reply: err instanceof Error ? err.message : "Chat planner unreachable.",
+    };
+  }
+}
+
 export async function sendSoftwareHoldToGate(
   rawBaseUrl: string,
-  reason = "even_g2_glasses_hold"
+  reason = "even_g2_glasses_hold",
+  bearerToken?: string
 ): Promise<HoldResponse> {
   const baseUrl = normalizeLocalEndpointUrl(rawBaseUrl);
   if (!baseUrl) {
@@ -619,10 +1192,7 @@ export async function sendSoftwareHoldToGate(
       `${baseUrl}/v1/hold`,
       {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-        },
+        headers: authHeaders(bearerToken, true),
         body: JSON.stringify({
           reason,
           source: "even_hub_g2",
@@ -652,10 +1222,6 @@ export async function sendSoftwareHoldToGate(
   }
 }
 
-/**
- * Optional local-LAN caption feed reader (zero cloud servers).
- * Expects JSON like { "lines": ["..."] } or { "text": "..." } under 4 KB.
- */
 export async function pollLocalCaptionFeed(
   rawCaptionUrl: string
 ): Promise<LocalCaptionSnapshot> {

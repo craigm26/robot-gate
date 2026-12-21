@@ -14,7 +14,7 @@
       <header class="topbar">
         <div>
           <h1 class="brand">Graft Assist</h1>
-          <p class="subtitle">Microduck + HearAura + Graft Robotics G2 HUD (0 PL/SIL)</p>
+          <p class="subtitle">Standalone G2 + R1 Ring + Voice Fleet &amp; Microduck Hub (0 PL/SIL)</p>
         </div>
         <span id="bridge-pill" class="pill" aria-live="polite">Initializing</span>
       </header>
@@ -28,50 +28,109 @@
 
       <section class="lens-card" aria-label="G2 glasses display mirror">
         <div class="lens-meta">
-          <span>G2 Lens Preview (576 x 288 monochrome)</span>
-          <span id="device-meta">Microduck Practice L0</span>
+          <span>G2 Lens Mirror (576 x 288 monochrome)</span>
+          <span id="device-meta">Home Hub (SIM-L0)</span>
         </div>
         <div class="lens-screen" role="region" aria-label="Rendered glasses text">
           <div id="lens-header" class="lens-header"></div>
           <pre id="lens-body" class="lens-body"></pre>
           <div id="lens-footer" class="lens-footer"></div>
         </div>
-        <div class="lens-controls" aria-label="Simulate glasses gestures">
-          <button id="sim-tap" type="button" class="btn-secondary">Tap / Next</button>
-          <button id="sim-prev" type="button" class="btn-secondary">Scroll Back</button>
-          <button id="sim-clear-practice" type="button" class="btn-secondary">Reset Practice</button>
-          <button id="sim-exit" type="button" class="btn-secondary">Exit Dialog</button>
+        <div class="lens-controls" aria-label="R1 Ring and gesture simulator">
+          <button id="sim-up" type="button" class="btn-secondary">Ring Up</button>
+          <button id="sim-down" type="button" class="btn-secondary">Ring Down</button>
+          <button id="sim-click" type="button" class="btn-primary">Ring Click</button>
+          <button id="sim-hold-confirm" type="button" class="btn-secondary">Ring Hold (1.2s)</button>
+          <button id="sim-nod" type="button" class="btn-secondary">Head Nod</button>
+          <button id="sim-exit" type="button" class="btn-secondary">2x Back / Exit</button>
         </div>
       </section>
 
-      <nav class="tabs" role="tablist" aria-label="Graft Assist modes">
-        <button type="button" role="tab" data-mode="microduck" class="tab active" aria-selected="true">
-          Microduck
-        </button>
-        <button type="button" role="tab" data-mode="duck_moves" class="tab" aria-selected="false">
-          Duck Moves
-        </button>
-        <button type="button" role="tab" data-mode="practice" class="tab" aria-selected="false">
-          Arm L0
-        </button>
-        <button type="button" role="tab" data-mode="live" class="tab" aria-selected="false">
-          Live Gate
-        </button>
-        <button type="button" role="tab" data-mode="hearaura" class="tab" aria-selected="false">
-          HearAura
-        </button>
-        <button type="button" role="tab" data-mode="safety" class="tab" aria-selected="false">
-          Safety
-        </button>
+      <nav class="tabs" role="tablist" aria-label="Graft Assist surfaces">
+        <button type="button" role="tab" data-mode="home" class="tab active" aria-selected="true">Home</button>
+        <button type="button" role="tab" data-mode="voice" class="tab" aria-selected="false">Voice</button>
+        <button type="button" role="tab" data-mode="fleet" class="tab" aria-selected="false">Fleet/Auto</button>
+        <button type="button" role="tab" data-mode="microduck" class="tab" aria-selected="false">Microduck</button>
+        <button type="button" role="tab" data-mode="duck_moves" class="tab" aria-selected="false">Duck Drive</button>
+        <button type="button" role="tab" data-mode="arm" class="tab" aria-selected="false">Arm/Gate</button>
+        <button type="button" role="tab" data-mode="hearaura" class="tab" aria-selected="false">HearAura</button>
+        <button type="button" role="tab" data-mode="safety" class="tab" aria-selected="false">Safety</button>
       </nav>
 
       <main class="panels">
-        <section id="panel-microduck" class="panel" role="tabpanel">
+        <section id="panel-home" class="panel" role="tabpanel">
+          <h2>G2 + R1 Ring Command Hub</h2>
+          <p class="hint">
+            Flick the R1 Ring to scroll the native Even OS list on your lenses and click to jump
+            into Voice, Fleet Autonomy, Microduck Thermal Radar, Microduck Drive, Arm Control, or
+            HearAura Captions. Double-tap on Home opens the Even OS exit dialog.
+          </p>
+          <div id="home-list" class="card-grid bottom-gap"></div>
+          <div class="row-actions">
+            <button id="btn-reset-practice" type="button" class="btn-secondary">
+              Reset Practice HOLD
+            </button>
+            <button id="btn-toggle-nod" type="button" class="btn-secondary">
+              Head-Nod Confirm: OFF
+            </button>
+          </div>
+        </section>
+
+        <section id="panel-voice" class="panel hidden" role="tabpanel">
+          <h2>Voice Command Console (G2 Mic + Phone Mic)</h2>
+          <p class="hint">
+            Streams G2 glasses mic PCM locally for voice-activity metering and speaker role, plus
+            on-device speech recognition and one-tap phrases. Priority-0 STOP/HOLD always overrides
+            every other word. Zero audio goes to Graft or HearAura cloud servers.
+          </p>
+          <div class="row-actions bottom-gap">
+            <button id="btn-voice-g2" type="button" class="btn-primary">Start G2 Mic</button>
+            <button id="btn-voice-phone" type="button" class="btn-secondary">Start Phone Mic</button>
+            <button id="btn-voice-speech" type="button" class="btn-secondary">Listen Speech</button>
+          </div>
+          <form id="voice-form" class="form-stack bottom-gap">
+            <label for="voice-input">Speak or type a command (for example "duck crawl", "start autonomy", "dispatch rack 12", "stop")</label>
+            <input
+              id="voice-input"
+              type="text"
+              autocomplete="off"
+              placeholder="duck walk forward"
+            />
+            <button type="submit" class="btn-primary">Run Voice Command</button>
+          </form>
+          <div id="voice-details" class="details-box bottom-gap" aria-live="polite"></div>
+          <div id="voice-phrase-list" class="card-grid"></div>
+        </section>
+
+        <section id="panel-fleet" class="panel hidden" role="tabpanel">
+          <h2>Multi-Robot Fleet &amp; Autonomous Go (0 PL/SIL)</h2>
+          <p class="hint">
+            Supervise Microduck, arm, and carrier peers on ShopSwarm and drive robot-gate's
+            Phase 2 Watch Space Autonomy Runner. Deadman heartbeats (30s timeout) pause
+            automatically if you remove your Even G2 glasses (isWearing=false).
+          </p>
+          <div class="row-actions bottom-gap">
+            <button id="btn-fleet-source" type="button" class="btn-secondary">
+              Source: Practice Fleet (Switch to Live)
+            </button>
+            <button id="btn-auto-start" type="button" class="btn-primary">Start Autonomy</button>
+            <button id="btn-auto-step" type="button" class="btn-secondary">Step Once</button>
+            <button id="btn-auto-stop" type="button" class="btn-secondary">Stop Autonomy</button>
+            <button id="btn-fleet-hold" type="button" class="btn-danger-sm">Hold Aisle A</button>
+          </div>
+          <div id="fleet-details" class="details-box bottom-gap" aria-live="polite"></div>
+          <h3>Dispatch Fleet Mission (POST /v1/swarm/tasks)</h3>
+          <div id="fleet-missions" class="card-grid bottom-gap"></div>
+          <button id="btn-dispatch-mission" type="button" class="btn-primary">
+            Dispatch Selected Mission
+          </button>
+        </section>
+
+        <section id="panel-microduck" class="panel hidden" role="tabpanel">
           <h2>Pollen Microduck Thermal Radar &amp; Health (0 PL/SIL)</h2>
           <p class="hint">
             Zero-pixel Qwiic MLX90640 (0x33, 110 deg FOV) azimuth radar, 8x8 ToF distance fusion,
-            servo-rail voltage guard (7.0 V gate floor before 6.6 V robotd sit-down), and fail-closed
-            sensor checks. Works offline in Practice mode or live via your local robot-gate.
+            servo-rail voltage floor (7.0 V before 6.6 V robotd sit-down), and fail-closed I2C checks.
           </p>
           <div class="row-actions bottom-gap">
             <button id="btn-duck-source" type="button" class="btn-primary">
@@ -86,37 +145,32 @@
         </section>
 
         <section id="panel-duck_moves" class="panel hidden" role="tabpanel">
-          <h2>Microduck Dry-Run Proposals (Zero Actuation)</h2>
+          <h2>Microduck R1 Ring Drive (Two-Step Propose -&gt; Hold Confirm)</h2>
           <p class="hint">
-            Preview conservative walking and roller-skate twist envelopes (0.20 m/s forward,
-            0.10 m/s lateral, 1.0 rad/s yaw, max 5.0 s) against POST /v1/microduck/propose or
-            offline Practice mode. Glasses never call /v1/microduck/execute or cut torque on a standing duck.
+            Scroll presets with R1 Ring, click to dry-run (POST /v1/microduck/propose), then hold
+            R1 Ring &gt;= 1.0 s (or nod when enabled) to dispatch when Live Dispatch is armed.
+            Standing stop always uses robot.stop (never cuts torque).
           </p>
           <div id="duck-moves-list" class="card-grid bottom-gap"></div>
           <div class="row-actions bottom-gap">
             <button id="btn-duck-propose" type="button" class="btn-primary">
-              Dry-Run Selected Preset
+              1. Dry-Run Propose
+            </button>
+            <button id="btn-duck-execute" type="button" class="btn-secondary">
+              2. Hold &gt;=1s Execute (When Armed)
             </button>
           </div>
           <div id="duck-proposal-box" class="details-box" aria-live="polite"></div>
         </section>
 
-        <section id="panel-practice" class="panel hidden" role="tabpanel">
-          <h2>Arm &amp; Fleet Practice Cell (L0_OBSERVE)</h2>
+        <section id="panel-arm" class="panel hidden" role="tabpanel">
+          <h2>Arm &amp; Local robot-gate Bridge Setup</h2>
           <p class="hint">
-            Runs locally on your phone and glasses with no robot hardware. Cycle through
-            Envelope 0.2 swept-path checks and zero-pixel JEPA/thermal alerts.
+            Connect directly to your own local robot-gate (:8785 / Tailscale HTTPS). Default is
+            L0_OBSERVE dry-run. Enable Live Dispatch only when watching the robot with its physical
+            stop means within reach.
           </p>
-          <div id="practice-list" class="card-grid"></div>
-        </section>
-
-        <section id="panel-live" class="panel hidden" role="tabpanel">
-          <h2>Local robot-gate Bridge (Arm + Microduck)</h2>
-          <p class="hint">
-            Read-only status, Microduck telemetry, dry-run proposals, and Software HOLD (0 PL/SIL)
-            on your own local network. Live move approvals stay on the HearAura phone Face ID card.
-          </p>
-          <form id="gate-form" class="form-stack">
+          <form id="gate-form" class="form-stack bottom-gap">
             <label for="gate-url">Local robot-gate URL (for example http://192.168.1.50:8785)</label>
             <input
               id="gate-url"
@@ -125,21 +179,42 @@
               autocomplete="off"
               placeholder="http://192.168.1.50:8785"
             />
+            <label for="gate-token">Optional local Operator Bearer Token (stored only on this device)</label>
+            <input
+              id="gate-token"
+              type="password"
+              autocomplete="off"
+              placeholder="Optional local bearer token"
+            />
+            <label class="check-row">
+              <input id="chk-stop-means" type="checkbox" />
+              <span>I have verified the physical stop means (red ISO 13850 E-stop / Microduck gamepad Select) and clear line of sight.</span>
+            </label>
+            <label class="check-row">
+              <input id="chk-live-dispatch" type="checkbox" />
+              <span>Arm Live Dispatch (allows Step-2 execute and live autonomy after &gt;=1.0 s Ring hold or nod; default OFF).</span>
+            </label>
             <div class="row-actions">
-              <button type="submit" class="btn-primary">Save &amp; Check Health</button>
+              <button type="submit" class="btn-primary">Save &amp; Sync Gate</button>
               <button id="btn-toggle-poll" type="button" class="btn-secondary">
                 Start Live Poll (5s)
               </button>
             </div>
           </form>
-          <div id="live-details" class="details-box" aria-live="polite"></div>
+          <div class="row-actions bottom-gap">
+            <button id="btn-arm-home" type="button" class="btn-secondary">Dry-Run Home</button>
+            <button id="btn-arm-ready" type="button" class="btn-secondary">Dry-Run Ready</button>
+            <button id="btn-arm-exec" type="button" class="btn-secondary">Execute Arm Plan</button>
+          </div>
+          <div id="live-details" class="details-box bottom-gap" aria-live="polite"></div>
+          <div id="practice-list" class="card-grid"></div>
         </section>
 
         <section id="panel-hearaura" class="panel hidden" role="tabpanel">
           <h2>HearAura Companion (Zero Cloud Audio)</h2>
           <p class="hint">
-            Large high-contrast cards you can show someone, mirrored onto your G2 lenses.
-            Speech captions in HearAura stay 100% on your phone and never use cloud ASR.
+            High-contrast hard-of-hearing cards mirrored to your G2 lenses, plus optional local-LAN
+            caption JSON polling and HearAura native notification caption setup.
           </p>
           <div id="hearaura-card-stage" class="large-card" aria-live="polite"></div>
           <div id="hearaura-card-buttons" class="card-grid"></div>
@@ -164,35 +239,33 @@
         </section>
 
         <section id="panel-safety" class="panel hidden" role="tabpanel">
-          <h2>Safety and Privacy Boundary</h2>
+          <h2>Safety and Privacy Boundary (0 PL/SIL)</h2>
           <ul class="facts-list">
             <li>
-              <strong>0 PL/SIL software HUD:</strong> This plugin, its Microduck thermal radar,
-              Practice Cell, dry-run proposer, and Software HOLD provide 0 PL/SIL safety credit.
-              They never replace a hardware safety controller, physical guarding, or a hardwired
-              ISO 13850 emergency stop.
+              <strong>0 PL/SIL software controller:</strong> All HUD checks, voice intent parsing,
+              R1 Ring holds, IMU nod confirmations, Watch Space autonomy heartbeats, and Software
+              HOLD carry 0 PL/SIL safety credit. They never replace a hardware safety controller,
+              physical guarding, or a hardwired ISO 13850 emergency stop.
             </li>
             <li>
               <strong>Microduck hardware honesty:</strong> Pollen Microduck has no hardware E-stop.
               Holding Select on the gamepad cuts torque and powers off; pulling the battery pack is
               the last resort. Software HOLD sends zeroed move plus robot.stop (keeps the duck
-              standing; never cuts torque on a standing duck). Battery percent comes from the servo
-              rail and sags under load.
+              standing; never cuts torque mid-stand). Battery percent comes from the servo rail and
+              sags under load.
             </li>
             <li>
-              <strong>Phone Face ID / operator for live moves:</strong> The glasses plugin never
-              calls /v1/plan/execute, /v1/microduck/execute, /v1/arm, /v1/authorize, or
-              /v1/hold/release.
+              <strong>Wearing-aware deadman heartbeat:</strong> Watch Space autonomy heartbeats
+              pause immediately when Even G2 reports isWearing=false or disconnects, letting
+              robot-gate's 30-second watchdog fail closed into HOLD_WATCHDOG.
             </li>
             <li>
-              <strong>Zero raw pixels and zero cloud audio:</strong> Camera frames and 2D thermal
-              matrices never cross the JEPA boundary (include_grid=false, &lt;= 4096 B facts only).
-              HearAura never sends captions or audio to the internet.
+              <strong>People release a HOLD at the robot:</strong> This plugin permanently blocks
+              HOLD-release and trust-promotion endpoints.
             </li>
             <li>
-              <strong>Glasses gestures:</strong> Tap or scroll to cycle items. Long-press or open
-              the G2 menu to latch Software HOLD (0 PL/SIL). Double-tap on the main screen to open
-              the Even OS exit dialog.
+              <strong>Zero raw pixels and zero cloud audio:</strong> 2D thermal grids stay off the
+              wire (include_grid=false, &lt;= 4096 B). Microphone PCM stays on device / local LAN.
             </li>
           </ul>
         </section>

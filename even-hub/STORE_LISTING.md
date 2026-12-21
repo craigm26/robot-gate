@@ -1,51 +1,34 @@
-# Even Hub Store Listing & Submission Guide (`Graft Assist`)
+# Even Hub Store Listing & Submission Guide (`Graft Assist v0.2.0`)
 
-Ready-to-paste metadata and CLI commands for publishing **Graft Assist** (`ai.graftrobotics.graftassist`) to [hub.evenrealities.com](https://hub.evenrealities.com/).
+Ready-to-paste metadata and CLI commands for publishing **Graft Assist** (`ai.graftrobotics.graftassist`, `v0.2.0`) to [hub.evenrealities.com](https://hub.evenrealities.com/).
 
 ## Portal Listing Fields
 
 - **Package ID:** `ai.graftrobotics.graftassist`
 - **App Name (12 / 20 chars max, no "Even"):** `Graft Assist`
-- **Version:** `0.1.0`
-- **Tagline (48 / 50 chars max):** `Microduck, HearAura & Graft Robotics G2 HUD (L0)`
+- **Version:** `0.2.0`
+- **Tagline (49 / 50 chars max):** `G2 + R1 Ring Voice, Microduck & Fleet Hub (0 PL)`
 - **Icon:** `assets/icon-24x24.png` (24x24 RGBA PNG, opaque `#F4F4F4` raster-aligned 2x2 blocks on transparent background)
-- **Privacy Policy URL:** `https://hearaura.app/privacy` (and `https://graftrobotics.ai/privacy/`)
+- **Privacy Policy URL:** `https://graftrobotics.ai/privacy` (and `https://hearaura.app/privacy`)
 - **Support / Source URL:** `https://github.com/craigm26/robot-gate`
 - **Plain-Text Store Description File:** `store-description.txt` (under 2000 characters)
 
 ## Reviewer QA Notes (for Portal Review Form)
 
-- **No hardware required:** Opens directly into the offline **Microduck Thermal HUD** (`L0_OBSERVE` simulation) with 5 interactive Microduck scenarios (hotspot, cold leak, 360-JEPA human intrusion, 6.9 V servo-rail guard, and fail-closed I2C fault) plus 6 dry-run move presets, SO-ARM101 Practice Cell, and HearAura hard-of-hearing quick cards (never a black screen).
-- **Gestures:** Tap or scroll to cycle scenarios/presets/cards; open the G2 contextual menu (7 items) to switch views or trigger Software HOLD (0 PL/SIL); long-press triggers Software HOLD (0 PL/SIL); double-tap on the main screen invokes `shutDownPageContainer(1)` to open the native exit dialog.
-- **Network permission:** Used only when the user enters their own local `robot-gate` URL or local LAN caption JSON URL on the phone screen and taps Save. No external cloud services are contacted.
-- **Background behavior:** Uses lightweight state updates and remembers saved URLs and active mode across launches via `setLocalStorage`.
+- **No hardware required:** Launches directly into the native Even OS `ListContainerProperty` **Home Command Hub** with an offline 4-robot Fleet Simulator, offline Watch Space Autonomy stepper, 5 Microduck thermal/radar scenarios, 6 Microduck dry-run presets, Voice Command console, and HearAura hard-of-hearing cards (never a black screen).
+- **R1 Ring, Temple, Voice & Exit:** Scroll with R1 Ring or temple; click to enter/propose; double-tap returns to Home Hub, and double-tap on Home Hub invokes `shutDownPageContainer(1)` to open the native Even OS exit dialog.
+- **Permissions used:**
+  - `network`: optional local-network calls to user-configured `robot-gate` bridge / local LAN caption host only.
+  - `g2-microphone`: actively toggles G2 glasses microphone via `bridge.audioControl(true, AudioInputSource.Glasses)` for live voice-activity metering and speaker-role display on the Voice screen.
+  - `phone-microphone`: actively toggles phone microphone via `bridge.audioControl(true, AudioInputSource.Phone)` when the user selects Phone Mic.
+- **Safety boundary:** Starts in `L0_OBSERVE` dry-run mode (zero actuation). Live execution requires explicit user toggles (physical stop means + Live Dispatch) plus two-step dry-run proposal and `>= 1.0 s` R1 Ring hold or verified IMU head nod. HOLD release stays at the robot terminal.
 
-## Exact Publish Commands
+## Exact Upload Commands
 
 ```bash
 cd /home/craigm26/projects/robot-gate/even-hub
-
-# 1. Build, test, and pack .ehpk
 npm test
 npm run pack
-
-# 2. Preview in the official Even Hub Simulator
-npm run dev &
-npm run sim
-
-# 3. Sideload to physical G2 in Developer Mode (QR code)
-npx evenhub qr --url http://<your-lan-ip>:5173
-
-# 4. Log in to hub.evenrealities.com once interactively
-npx evenhub login
-
-# 5. Create app + initial Draft build on Even Hub with validated 24x24 icon
-npx evenhub create release/graft-assist.ehpk \
-  --name "Graft Assist" \
-  --tagline "Microduck, HearAura & Graft Robotics G2 HUD (L0)" \
-  --description-file store-description.txt \
-  --icon assets/icon-24x24.png
-
-# 6. Promote to Beta and test on physical G2 before clicking Submit in hub.evenrealities.com
-npx evenhub promote 0.1.0 --to beta
+npx evenhub upload release/graft-assist.ehpk -m "v0.2.0: Standalone G2 + R1 Ring Home Hub, Voice mic console, IMU head-nod confirm, ShopSwarm Fleet & wearing-aware Watch Space Autonomy, two-step Microduck & arm drive (0 PL/SIL)"
+npx evenhub promote 0.2.0 --to beta
 ```
