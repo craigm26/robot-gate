@@ -1,0 +1,25 @@
+{
+  "name": "graft-assist-even-hub",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Graft Assist (HearAura x Graft Robotics) Even Hub plugin for Even Realities G2 smart glasses (0 PL/SIL)",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0 --port 5173",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 0.0.0.0 --port 5173",
+    "test": "node --test tests/*.test.mjs",
+    "pack": "npm run build && npx evenhub pack app.json dist -o release/graft-assist.ehpk",
+    "sim": "npx evenhub-simulator http://127.0.0.1:5173",
+    "qr": "npx evenhub qr --url http://127.0.0.1:5173"
+  },
+  "dependencies": {
+    "@evenrealities/even_hub_sdk": "0.0.16"
+  },
+  "devDependencies": {
+    "@evenrealities/evenhub-cli": "0.3.1",
+    "@evenrealities/evenhub-simulator": "0.9.5",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0"
+  }
+}

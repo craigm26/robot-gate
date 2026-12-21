@@ -1,0 +1,19 @@
+{
+  "package_id": "ai.graftrobotics.graftassist",
+  "edition": "202601",
+  "name": "Graft Assist",
+  "version": "0.1.0",
+  "min_app_version": "2.2.10",
+  "min_sdk_version": "0.0.16",
+  "entrypoint": "index.html",
+  "permissions": [
+    {
+      "name": "network",
+      "desc": "Optional local network polling of your own robot-gate status bridge, Software HOLD endpoint, or local LAN caption feed. Zero cloud audio or video is transmitted.",
+      "whitelist": []
+    }
+  ],
+  "supported_languages": [
+    "en"
+  ]
+}
