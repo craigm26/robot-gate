@@ -1,0 +1,14 @@
+Graft Assist brings HearAura and Graft Robotics to Even Realities G2 smart glasses as a calm, monochrome heads-up display.
+
+Works right away with zero hardware:
+- Offline Practice Cell (L0_OBSERVE): walk through Envelope 0.2 pre-flight motion checks (ALLOW, keep-out DENY, and zero-pixel MicroDuck thermal alerts) directly on your lenses.
+- HearAura Companion: high-contrast hard-of-hearing quick cards on your phone mirrored onto your glasses, plus setup steps for HearAura's native on-device notification captions and an optional local-LAN caption feed.
+
+Connects to your own local robot-gate (optional):
+- Read-only cell status, trust tier, declared stop means, activity state, and zero-pixel thermal summaries from your local robot-gate bridge.
+- One-action Software HOLD (0 PL/SIL) from the G2 contextual menu, sustained press, or phone bar.
+
+Safety and privacy boundary:
+- Software checks, HUD readouts, and Software HOLD carry 0 PL/SIL credit. They are not an emergency stop and never replace a hardwired ISO 13850 E-stop or hardware safety controller.
+- This glasses plugin never arms, promotes, approves, or executes live robot moves. Live robot approvals stay on the HearAura iOS app signed card (hold plus Face ID).
+- Zero cloud speech recognition, zero analytics, zero accounts, and zero raw camera pixels crossing the decision boundary.

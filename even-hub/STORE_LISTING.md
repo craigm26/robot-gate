@@ -61,7 +61,7 @@ npx evenhub login
 npx evenhub create release/graft-assist.ehpk \
   --name "Graft Assist" \
   --tagline "HearAura + Graft Robotics G2 HUD & Practice L0" \
-  --description-file STORE_LISTING.md \
+  --description-file store-description.txt \
   --icon assets/icon-24x24.png
 
 # 6. Promote to Beta and test on physical G2 before clicking Submit in hub.evenrealities.com
