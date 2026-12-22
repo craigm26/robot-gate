@@ -797,8 +797,10 @@ def test_refused_when_the_gate_is_another_version(rig: RealGateRig, monkeypatch:
                                           "Restart the gate.")
 
 
-def test_refused_when_no_gate_runs(tmp_path: Path) -> None:
+def test_refused_when_no_gate_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import socket
+
+    monkeypatch.setattr(phone_cli, "user_manager_running", lambda: True)
 
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
@@ -808,7 +810,7 @@ def test_refused_when_no_gate_runs(tmp_path: Path) -> None:
     rc = phone_cli.cmd_pair(args(gate_port=port, dir=str(tmp_path)), term=term, env={})
     assert rc == 2
     assert plain(term.text()).strip() == (f"[!!] The gate is not running. Start it: robot-gate install-systemd "
-                                          f"--user-unit --dir {tmp_path.resolve()} --now")
+                                          f"--user-unit --dir {tmp_path.resolve()} --port {port} --now")
 
 
 def test_rs3_05_a_token_file_the_gate_does_not_accept_says_restart_and_asks_nothing(rig: RealGateRig) -> None:

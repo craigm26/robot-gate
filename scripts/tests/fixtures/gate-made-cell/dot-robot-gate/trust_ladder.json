@@ -1,0 +1,36 @@
+{
+  "schema": "robot-gate.trust_ladder/1",
+  "authority": "robot-gate",
+  "head_sha256": "sha256:e4d83c7182198c219311821bde26f8cdd7442cb3d1fff71eb080f3dec790b506",
+  "robots": {
+    "so_arm101": {
+      "robot_id": "so_arm101",
+      "level": 0,
+      "clean_runs_at_level": 0,
+      "total_verified_runs": 0,
+      "demotions": 0,
+      "unlocked_skills": [],
+      "last_event": "initialized_at_L0_OBSERVE",
+      "updated_at": 1797963099.0877879
+    }
+  },
+  "history": [
+    {
+      "ts": "2026-12-22T18:11:39Z",
+      "robot_id": "so_arm101",
+      "event": "trust.init",
+      "details": {
+        "level": "L0_OBSERVE"
+      },
+      "prev_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "sha256:e4d83c7182198c219311821bde26f8cdd7442cb3d1fff71eb080f3dec790b506"
+    }
+  ],
+  "robot_id": "so_arm101",
+  "level": "L0_OBSERVE",
+  "levelNumber": 0,
+  "levelName": "L0_OBSERVE",
+  "cleanRuns": 0,
+  "leaseExpiresAt": null,
+  "updatedAt": "2026-12-22T18:11:39Z"
+}

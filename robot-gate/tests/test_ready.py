@@ -251,7 +251,10 @@ def test_every_step_state_and_transition_in_order(cell: SimpleNamespace) -> None
 
     # The statement request is a card; ready names it.
     req = cell.client.post("/v1/hitl/estop-attest/request", json={"auth_qr_session_id": "qr-test-1"})
-    assert ready(cell, tok)["card"] == {"waiting": True, "kind": "safety.estop_attest", "proposer_id": "gate:robot-gate"}
+    card = ready(cell, tok)["card"]
+    # Added after 0.14.0: what kind of plan it is (null for a statement) and when the card ends.
+    assert card.pop("plan_kind") is None and card.pop("expires_at_ms") > ready(cell, tok)["ts_ms"]
+    assert card == {"waiting": True, "kind": "safety.estop_attest", "proposer_id": "gate:robot-gate"}
     att = cell.client.post("/v1/hitl/estop-attest", json={"authorization": cell.phone.sign(req.json())})
     assert att.status_code == 200
     doc = ready(cell, tok)

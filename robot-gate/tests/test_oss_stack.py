@@ -177,7 +177,9 @@ def test_stack_cli_text_hygiene_and_offline_safety(
     assert ver_data["ok"] is True
 
 
-def test_mcp_robot_get_status_surfaces_oss_stack(tmp_path: Path) -> None:
+def test_mcp_robot_get_status_surfaces_oss_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The status names the command that starts this cell's gate; these tests run no systemctl.
+    monkeypatch.setattr("robot_gate.phone_cli.user_manager_running", lambda: True)
     srv = RobotGateMCPServer(tmp_path, GateConfig())
 
     def _call(req: dict) -> dict:

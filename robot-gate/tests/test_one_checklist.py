@@ -20,9 +20,11 @@ pytest.importorskip("rcan.hitl")
 
 from test_golive import FakeGate, ScriptTerm, args, go, ready_doc  # noqa: E402,F401
 from test_golive import _safe_process, fake_cell, link_on  # noqa: E402,F401  (fixtures)
+from test_hitl_authorize import make_cell  # noqa: E402
 
 from robot_gate import bringup, golive  # noqa: E402
 from robot_gate import phone_cli as pc  # noqa: E402
+from robot_gate.trust import TrustLevel  # noqa: E402
 
 ALL = ["pair", "enroll", "estop_declare", "baseline", "live_check", "estop_statement", "evidence", "arm"]
 
@@ -78,6 +80,43 @@ def test_estop_wiring_is_its_own_step_before_the_statement() -> None:
     assert {s["id"]: s["status"] for s in steps}["estop_wire"] == "done"
 
 
+def test_after_a_hold_the_stop_is_tested_again_not_wired_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A HOLD ends the E-stop statement. The E-stop is still wired, so the list says to test it."""
+    cell = make_cell(tmp_path, monkeypatch)
+
+    def wire() -> str:
+        doc = cell.client.get("/v1/ready").json()
+        return next(st["instruction"] for st in doc["checklist"] if st["id"] == "estop_wire")
+
+    never = "At the arm: wire the red E-stop so it cuts servo power, then test it."
+    assert wire() == never
+    cell.cockpit.ensure_attested()
+    assert cell.client.post("/v1/hold", json={"reason": "test"}).status_code == 200
+    cell.runtime.estop_latched = False  # as after a release at the robot
+    again = "At the arm: test the red E-stop again. Press it, check that it cuts servo power, then release it."
+    assert wire() == again
+    # A gate that starts again holds no statement. At L1 a person signed one to get there.
+    cell.runtime.hitl._attestation.clear()
+    assert wire() == never
+    cell.runtime.trust_ladder.get(cell.runtime._active_robot_id()).level = TrustLevel.L1_ATOMIC_ASSIST
+    assert wire() == again
+
+
+@pytest.mark.parametrize("valid, status, why", [
+    (True, "ok", "The motors are on, but no rest pose is recorded."),
+    (False, "expired", "The motors are on, but the live check is out of date."),
+    (False, "new_word", "The motors are on, but the live check does not count now."),
+])
+def test_motors_on_says_which_of_the_two_is_wrong(valid: bool, status: str, why: str) -> None:
+    done = set(ALL) - ({"baseline"} if valid else {"live_check"})
+    doc = doc_with(done, mode="armed", tier="L1_ATOMIC_ASSIST")
+    doc["live_check"].update(valid=valid, status=status)
+    now = bringup.now_step(bringup.checklist(doc))
+    assert now["id"] == "motors_on"
+    assert now["instruction"] == ("On the phone: HearAura, Robot tab, Go live, then Drop to L0 and disarm, or press "
+                                  f"HOLD. {why}")
+
+
 def test_a_latched_hold_comes_first_with_the_command() -> None:
     doc = doc_with({"pair", "enroll", "estop_declare"}, hold_latched=True, next="hold_latched")
     steps = bringup.checklist(doc, cell="/home/x/bob")
@@ -123,7 +162,7 @@ def test_plain_sentence_for_each_jargon_state(monkeypatch: pytest.MonkeyPatch) -
     time.tzset()
     try:
         said = bringup.hold_reason_plain("phone_hold:via-phone-link:unpaired@192.168.68.60", "2026-12-14T03:01:00Z")
-        assert said == "A phone that is not paired (192.168.68.60) pressed HOLD on Dec 13 at 7:01 pm."
+        assert said == "A phone that did not give its name (192.168.68.60) pressed HOLD on Dec 13 at 7:01 pm."
         named = bringup.hold_reason_plain("phone_hold:via-phone-link:dev_abc", "2026-12-14T03:01:00Z",
                                           labels={"dev_abc": "Craig's iPhone"})
         assert named == "The paired phone Craig's iPhone (dev_abc) pressed HOLD on Dec 13 at 7:01 pm."
@@ -166,8 +205,8 @@ def test_console_has_the_next_step_card_and_the_hold_command() -> None:
     from robot_gate.ui import MISSION_CONTROL_HTML as html
 
     card = html.index('id="nextStepCard"')
-    assert card < html.index('id="kpiStrip"')  # at the top, above the existing panels
-    for kept in ('id="kpiStrip"', 'id="pairingCard"', 'id="holdToggleBtn"', 'id="dryRunCard"'):
+    assert html.index('id="ggBody"') < card < html.index('id="details"')  # under the status block, above Details
+    for kept in ('id="ggBar"', 'id="pairingCard"', 'id="holdPart"', 'id="dryRunCard"'):
         assert kept in html
     assert "api('/v1/ready')" in html and "robot-gate hold release" in html
     assert "<details" in html[card:card + 1200]  # the full list, collapsed
@@ -307,7 +346,7 @@ def test_hold_release_asks_about_the_estop_and_never_prints_the_token(fake_cell:
     assert rc == 0, out
     assert TOKEN not in out
     assert any("red E-stop within your reach" in p for p in term.prompts)
-    assert "A phone that is not paired (10.0.0.9) pressed HOLD" in out
+    assert "A phone that did not give its name (10.0.0.9) pressed HOLD" in out
     assert golive.RELEASED_LINE in out
     posts = [r for r in gate.requests if r[0] == "POST"]
     assert len(posts) == 1 and posts[0][1] == "/v1/release"

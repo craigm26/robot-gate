@@ -843,20 +843,19 @@ def test_bob_l0_to_l3_progression_live_arm_speed_caps_and_autodemote(tmp_path: P
     assert dem0.status_code == 200
     assert dem0.json()["to"] == "L0_OBSERVE"
 
-    # UI renders new Live Bob Arm Control (L1+) card cleanly
+    # The page checks poses, asks the phone for a level, and lowers one. It offers no Promote button.
     html = client.get("/").text
     for expected in (
-        "Live Bob Arm Control (L1+)",
-        "Promote to L1 (30%)",
-        "Promote to L2 (60%)",
-        "Promote to L3 (Frozen)",
+        "Arm poses",
+        "Ask the phone to turn on the motors",
+        "Ask the phone for L2, with the motors on",
         "Demote to L0",
         "Inspect Mat",
         "Retract",
-        "Hardwired 12 V Kill Switch Confirmed",
         "/v1/bob/move",
     ):
         assert expected in html
+    assert "/v1/trust/promote" not in html and "Kill Switch" not in html
 
     # Full RFC 8785 audit chain stays 100% cryptographically valid!
     ver = client.get("/v1/audit/verify").json()

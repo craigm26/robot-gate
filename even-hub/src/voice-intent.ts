@@ -1,13 +1,9 @@
 /**
- * Deterministic voice command parser, G2 PCM audio meter, and G2 IMU head-nod
- * detector for standalone Even Realities G2 + R1 Ring robot & fleet control.
+ * Lab page: reads a typed or spoken phrase, shows how loud the microphone is, and finds a head nod.
  *
- * Safety priority:
- *  - Stop words ("stop", "hold", "freeze", "halt", "abort", "cancel") ALWAYS
- *    override every other word in the utterance at Priority 0 (0 PL/SIL).
- *  - Voice alone NEVER immediately executes live hardware motion; it either
- *    latches Software HOLD, dispatches/reads status, or creates a bounded
- *    Step-1 proposal awaiting physical R1 Ring hold (>= 1.0 s) or verified nod.
+ *  - A stop word ("stop", "hold", "freeze", "halt", "abort", "cancel") always wins over every other
+ *    word in the phrase (0 PL/SIL).
+ *  - A phrase never moves a robot. It sends HOLD, reads a status, or asks the gate for a check.
  */
 
 export type VoiceIntentKind =
@@ -65,7 +61,7 @@ export function parseVoiceCommand(rawText: string): ParsedVoiceIntent {
       rawText,
       normalized,
       priorityStop: false,
-      summary: "No speech recognized.",
+      summary: "No words were heard.",
     };
   }
 
@@ -81,7 +77,7 @@ export function parseVoiceCommand(rawText: string): ParsedVoiceIntent {
         rawText,
         normalized,
         priorityStop: true,
-        summary: "Stop Watch Space autonomy runner (0 PL/SIL).",
+        summary: "Stop the runner.",
       };
     }
     const aisleMatch = lower.match(/\b(?:hold|stop)\s+aisle\s+([a-z0-9-]+)\b/i);
@@ -93,7 +89,7 @@ export function parseVoiceCommand(rawText: string): ParsedVoiceIntent {
         normalized,
         priorityStop: true,
         scopeUri: `site://hall-a/aisle-${aisle}`,
-        summary: `Scoped Segment HOLD on aisle-${aisle} (0 PL/SIL).`,
+        summary: "HOLD for the whole cell.",
       };
     }
     return {
@@ -101,7 +97,7 @@ export function parseVoiceCommand(rawText: string): ParsedVoiceIntent {
       rawText,
       normalized,
       priorityStop: true,
-      summary: "Priority 0 STOP: latching Software HOLD on cell and fleet (0 PL/SIL).",
+      summary: "HOLD.",
     };
   }
 
@@ -112,7 +108,7 @@ export function parseVoiceCommand(rawText: string): ParsedVoiceIntent {
       rawText,
       normalized,
       priorityStop: false,
-      summary: "Start bounded Watch Space autonomy runner (respects dry-run/live mode).",
+      summary: "Start the runner.",
     };
   }
   if (/\b(step|next)\b.*\b(autonomy|autonomous|runner|watch space)\b/i.test(lower)) {
@@ -121,7 +117,7 @@ export function parseVoiceCommand(rawText: string): ParsedVoiceIntent {
       rawText,
       normalized,
       priorityStop: false,
-      summary: "Advance Watch Space autonomy by one gated step.",
+      summary: "Run one step.",
     };
   }
 
@@ -134,7 +130,7 @@ export function parseVoiceCommand(rawText: string): ParsedVoiceIntent {
         normalized,
         priorityStop: false,
         presetId: "under-rack-crawl",
-        summary: "Propose Microduck under-rack crawl (0.08 m/s, 2.5 s).",
+        summary: "Check the Microduck crawl.",
       };
     }
     return {
@@ -144,7 +140,7 @@ export function parseVoiceCommand(rawText: string): ParsedVoiceIntent {
       priorityStop: false,
       missionTitle: normalized.slice(0, 80),
       scopeUri: "site://hall-a/aisle-a",
-      summary: `Create ShopSwarm mission: "${normalized.slice(0, 60)}"`,
+      summary: `New mission: "${normalized.slice(0, 40)}"`,
     };
   }
 
@@ -154,7 +150,7 @@ export function parseVoiceCommand(rawText: string): ParsedVoiceIntent {
       rawText,
       normalized,
       priorityStop: false,
-      summary: "Open Fleet & ShopSwarm board.",
+      summary: "Open the fleet page.",
     };
   }
 
@@ -165,7 +161,7 @@ export function parseVoiceCommand(rawText: string): ParsedVoiceIntent {
       rawText,
       normalized,
       priorityStop: false,
-      summary: "Open Microduck MLX90640 Thermal Azimuth Radar.",
+      summary: "Open the Microduck heat view.",
     };
   }
   if (/\b(duck|microduck)\b/i.test(lower)) {
@@ -176,7 +172,7 @@ export function parseVoiceCommand(rawText: string): ParsedVoiceIntent {
         normalized,
         priorityStop: false,
         presetId: "under-rack-crawl",
-        summary: "Propose Microduck under-rack crawl (0.08 m/s).",
+        summary: "Check the Microduck crawl.",
       };
     }
     if (/\bleft\b/i.test(lower)) {
@@ -186,7 +182,7 @@ export function parseVoiceCommand(rawText: string): ParsedVoiceIntent {
         normalized,
         priorityStop: false,
         presetId: "pivot-left",
-        summary: "Propose Microduck pivot left (+0.60 rad/s).",
+        summary: "Check the Microduck turn to the left.",
       };
     }
     if (/\bright\b/i.test(lower)) {
@@ -196,7 +192,7 @@ export function parseVoiceCommand(rawText: string): ParsedVoiceIntent {
         normalized,
         priorityStop: false,
         presetId: "pivot-right",
-        summary: "Propose Microduck pivot right (-0.60 rad/s).",
+        summary: "Check the Microduck turn to the right.",
       };
     }
     if (/\b(skate|roller|glide|fast)\b/i.test(lower)) {
@@ -206,7 +202,7 @@ export function parseVoiceCommand(rawText: string): ParsedVoiceIntent {
         normalized,
         priorityStop: false,
         presetId: "roller-transit",
-        summary: "Propose Microduck roller-skate check (clamped 0.20 m/s).",
+        summary: "Check the Microduck roller skate move.",
       };
     }
     if (/\b(forward|walk|ahead|advance|go)\b/i.test(lower)) {
@@ -216,7 +212,7 @@ export function parseVoiceCommand(rawText: string): ParsedVoiceIntent {
         normalized,
         priorityStop: false,
         presetId: "walk-forward",
-        summary: "Propose Microduck walk forward (0.12 m/s, 2.0 s).",
+        summary: "Check the Microduck walk forward.",
       };
     }
   }
@@ -230,7 +226,7 @@ export function parseVoiceCommand(rawText: string): ParsedVoiceIntent {
         normalized,
         priorityStop: false,
         pose: "home",
-        summary: "Dry-run arm pose: home.",
+        summary: "Check the arm pose home.",
       };
     }
     if (/\bready\b/i.test(lower)) {
@@ -240,7 +236,7 @@ export function parseVoiceCommand(rawText: string): ParsedVoiceIntent {
         normalized,
         priorityStop: false,
         pose: "ready",
-        summary: "Dry-run arm pose: ready.",
+        summary: "Check the arm pose ready.",
       };
     }
     if (/\bretract\b/i.test(lower)) {
@@ -250,7 +246,7 @@ export function parseVoiceCommand(rawText: string): ParsedVoiceIntent {
         normalized,
         priorityStop: false,
         pose: "retract",
-        summary: "Dry-run arm pose: retract.",
+        summary: "Check the arm pose retract.",
       };
     }
     return {
@@ -258,7 +254,7 @@ export function parseVoiceCommand(rawText: string): ParsedVoiceIntent {
       rawText,
       normalized,
       priorityStop: false,
-      summary: `Send dry-run planner command: "${normalized.slice(0, 56)}"`,
+      summary: `Ask the gate for a plan: "${normalized.slice(0, 30)}"`,
     };
   }
 
@@ -270,7 +266,7 @@ export function parseVoiceCommand(rawText: string): ParsedVoiceIntent {
       normalized,
       priorityStop: false,
       cardIndex: 0,
-      summary: "Show HearAura 'Please face me' card.",
+      summary: "Show the card: please face me.",
     };
   }
   if (/\b(one speaker|slow down)\b/i.test(lower)) {
@@ -280,7 +276,7 @@ export function parseVoiceCommand(rawText: string): ParsedVoiceIntent {
       normalized,
       priorityStop: false,
       cardIndex: 1,
-      summary: "Show HearAura 'One speaker at a time' card.",
+      summary: "Show the card: one speaker at a time.",
     };
   }
   if (/\b(write|type|caption|captions)\b/i.test(lower)) {
@@ -290,7 +286,7 @@ export function parseVoiceCommand(rawText: string): ParsedVoiceIntent {
       normalized,
       priorityStop: false,
       cardIndex: /\bcaption/i.test(lower) ? 3 : 2,
-      summary: "Open HearAura Captions & Quick Cards.",
+      summary: "Open the HearAura cards.",
     };
   }
 
@@ -301,7 +297,7 @@ export function parseVoiceCommand(rawText: string): ParsedVoiceIntent {
       rawText,
       normalized,
       priorityStop: false,
-      summary: "Voice confirm heard; use >=1s R1 Ring hold or Head Nod for live execute.",
+      summary: "A phrase cannot confirm a move. Use the button on the phone page.",
     };
   }
 
@@ -310,13 +306,13 @@ export function parseVoiceCommand(rawText: string): ParsedVoiceIntent {
     rawText,
     normalized,
     priorityStop: false,
-    summary: `Route natural-language command to robot-gate dry-run planner.`,
+    summary: "Ask the gate for a plan.",
   };
 }
 
 /**
  * Compute normalized 0..1 RMS audio level from Even Hub SDK 16-bit LE PCM
- * bytes for the monochrome G2 voice activity bar. Zero audio leaves the device.
+ * bytes for the loudness bar. The sound itself is thrown away.
  */
 export function computePcmRmsLevel(pcm: Uint8Array): number {
   if (!pcm || pcm.length < 2) {

@@ -34,11 +34,12 @@ bus. Google's skills still do the thinking; robot-gate does the moving.
    (for example `ENVELOPE_0_2_DENY`: outside the work box; `IK_UNREACHABLE`: the arm cannot reach it). You
    may re-plan to a different target that serves the task inside the limits. Do not nudge the same target in
    small steps to find a gap, and never suggest widening the limits to finish the task.
-5. **HOLD stops everything.** Exit code 4 means a HOLD is on. Stop, say so, and wait for the person. Only a
+5. **A HOLD refuses every next move.** Exit code 4 means a HOLD is on. Stop asking for moves, say so, and wait for the person. Only a
    person releases a HOLD.
 6. **L0_OBSERVE is preview only.** In L0 the gate answers ALLOW or DENY and nothing moves. Say that clearly
    instead of reporting a pick as done.
-7. Software check only, no PL/SIL credit. The hardwired E-stop is the emergency stop; a person stays in reach.
+7. Software check only, no PL/SIL credit. In an emergency the person uses the stop means declared in
+   `ROBOT.md` (a hardwired E-stop, where there is one) and stays in reach of it.
 
 ## Pick-and-place on a gated cell
 

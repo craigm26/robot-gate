@@ -72,7 +72,7 @@ def test_n1_a_fault_that_disarms_inside_a_step_mid_chain_latches_hold_and_opens_
     assert len(arm_writes(l2)) == 4
     assert view["state"] == "stopped" and view["last_result"]["code"] == code, view["last_result"]
     assert view["last_result"]["words"] == seqmod.words_for(code)
-    assert view["last_result"]["words"] != "The motors were turned off"
+    assert view["last_result"]["words"] != "The motors were locked"
     assert rt.estop_latched is True, "a fault after a step moved must latch HOLD"
     assert len(l2.releases) == 1, "the gripper must be opened once while a piece is held"
     assert _stopped_row(l2)["hold_latched_by_sequence"] is True
@@ -135,7 +135,7 @@ def test_n1_a_hold_inside_a_step_reads_hold_latched_with_no_second_hold(l2, monk
 @pytest.mark.parametrize("code", ["WATCHDOG_TRIPPED", "WATCHDOG_UNREACHABLE"])
 def test_n1_the_watchdog_codes_have_their_own_words(code: str) -> None:
     words = seqmod.words_for(code)
-    assert words not in ("The gate refused it", "The motors were turned off")
+    assert words not in ("The gate refused it", "The motors were locked")
     assert "watchdog" in words.lower()
 
 

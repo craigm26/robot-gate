@@ -22,6 +22,7 @@ pytest.importorskip("rcan.hitl")
 from hitl_support import gate_clean_dry_run  # noqa: E402
 from test_golive import (  # noqa: E402,F401 - the fixtures are used by name
     _md,
+    closing,
     own,
     _safe_process,
     baseline_recorded,
@@ -79,6 +80,9 @@ def disarm_after(rig: Any):
     rig.runtime.mode = "sim"
 
 
+LOCK_CLOSING = "Now pick up the phone: HearAura, Robot tab, Go live, then Drop to L0 and disarm, or press HOLD. "
+
+
 def test_armed_with_a_live_check_that_ran_out(rig, sent, disarm_after) -> None:
     """FV4-01: armed at L1, then the live check runs out. --check, --json and acting go-live
     name the phone's Drop to L0 and disarm (or HOLD), never the rest pose, and send only GETs."""
@@ -95,7 +99,7 @@ def test_armed_with_a_live_check_that_ran_out(rig, sent, disarm_after) -> None:
     out = term.text()
     assert rc == 1, out
     assert f"[!!] {row}." in out.splitlines()
-    assert own(out).rstrip().splitlines()[-1] == f"Next: {golive.MOTORS_ON_NEXT}"
+    assert closing(out) == LOCK_CLOSING + "The motors are on, but the live check is out of date."
     assert not any(w in out for w in HANDS_ON), out
     assert own(out).count("while the motors are on") == 1
     assert rig.requests and _gate_methods(rig) == {"GET"}, rig.requests
@@ -143,7 +147,8 @@ def test_armed_with_a_rest_pose_that_no_longer_counts(rig, sent, disarm_after) -
 
     rc, term = go(rig, check=True)
     out = term.text()
-    assert rc == 1 and own(out).rstrip().splitlines()[-1] == f"Next: {golive.MOTORS_ON_NEXT}"
+    assert rc == 1
+    assert closing(out) == LOCK_CLOSING + "The motors are on, but a file of the cell changed after the live check."
     assert own(out).count("while the motors are on") == 1 and not any(w in out for w in HANDS_ON), out
 
 
@@ -240,7 +245,8 @@ def test_the_link_stopping_during_a_prompt_is_said_at_the_end(rig, sent, monkeyp
     out = term.text()
     assert rc == 1, out
     lines = own(out).rstrip().splitlines()
-    assert lines[-1] == "Next: robot-gate phone on"
+    assert lines[-1] == "   Turn it on again: robot-gate phone on"
+    assert closing(out).startswith("Now, on the Pi: turn the phone link on, so the phone can reach this robot. ")
     assert f"[!!] {golive.LINK_GONE_SENTENCE}" in lines
     assert "Next: on the phone (HearAura: Robot, Go live)" not in out
     assert "/v1/check" in [p for p, _b in posts(sent)]

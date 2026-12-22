@@ -1,18 +1,23 @@
-Graft Assist turns Even Realities G2 smart glasses and the R1 Ring into a standalone, hands-free robot, Microduck, and multi-robot fleet controller (0 PL/SIL), with HearAura accessibility built in.
+Graft Assist shows what one robot cell is doing, on your Even Realities G2 glasses and on your phone.
 
-R1 Ring, Voice, and Head-Nod Control (Zero Extra Hardware Required):
-- Native G2 Home List: flick the R1 Ring to jump between Voice, Fleet Autonomy, Microduck Radar, Microduck Drive, Arm Control, HearAura Captions, and Software HOLD.
-- Voice Command Console: uses G2 glasses mic and phone mic locally for voice activity metering, speaker role, on-device speech commands ("duck crawl", "start autonomy", "dispatch rack 12", "stop"), and one-tap phrases. Priority-0 STOP/HOLD always wins.
-- Two-Step Ring Hold & Optional Head-Nod Confirm: click to dry-run propose; hold the R1 Ring >= 1.0 s (or nod with G2 IMU) to confirm armed moves. Left temple hold always latches Software HOLD.
+The first page answers three questions: what is the state, why, and what do you do now. The state is GREEN, AMBER, ON HOLD or HOLD FAILED, with the time of the last reading. The words come from your own robot-gate.
 
-Multi-Robot Fleet & Autonomous Go:
-- Supervise Microduck, robot arm, and carrier peers on ShopSwarm, dispatch missions (POST /v1/swarm/tasks), trigger Scoped Segment HOLDs, and start/step/stop robot-gate's Watch Space Autonomy Runner.
-- Wearing-Aware Deadman Heartbeat: autonomy heartbeats pause immediately if you take off your Even G2 glasses (isWearing=false), so robot-gate fails closed.
+HOLD:
+- A long press on the R1 Ring or on a temple sends HOLD, on every page.
+- HOLD stops the next move. It does not cut the arm's power.
+- If the gate does not confirm a HOLD, the page says HOLD FAILED and names the robot's own stop. It stays until the gate shows a HOLD.
+- Only a person at the robot can release a HOLD. This app cannot.
 
-Extensive Microduck & HearAura Support:
-- Qwiic MLX90640 110-deg monochrome thermal azimuth radar, 8x8 ToF distance fusion, 7.0 V servo-rail guard, fail-closed I2C status, and standing robot.stop HOLD.
-- Built-in offline 4-robot fleet simulator and HearAura hard-of-hearing quick cards + optional local-LAN caption feed.
+One tap opens Details: who pressed HOLD and when, the robot's stop, the live check and the gate version.
 
-Safety & Privacy (0 PL/SIL):
-- Software checks, autonomy heartbeats, and Software HOLD carry 0 PL/SIL credit and never replace a hardwired ISO 13850 E-stop (or gamepad Select / battery pull on Microduck).
-- Default is L0_OBSERVE dry-run; HOLD release stays at the robot terminal. Zero cloud audio, zero analytics, zero raw pixels (<= 4096 B).
+What you need:
+- A robot-gate newer than 0.14.0, started with this app's address, so that it may read the status and send HOLD. The app shows the steps. With an older gate the status stays at "No answer".
+- Without a gate address, the app shows a practice cell. It is marked PRACTICE on every page. No robot is connected, and nothing moves.
+
+Lab pages are off until you switch them on: voice phrases, a fleet list, Microduck, arm checks and HearAura cards. They are for tests.
+
+Limits:
+- Everything here is software only (0 PL/SIL). It never replaces guarding or the robot's own stop. In an emergency, use the red E-stop, or cut the robot's power.
+- A page on the glasses can be old. Look at the time on it.
+
+Privacy: the app asks only the addresses you save, and it has no analytics. The microphone is for a lab page, and it is off until you start it. The Listen button uses your phone's own speech service, which may send sound to its maker.

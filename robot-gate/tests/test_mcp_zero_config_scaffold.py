@@ -95,7 +95,9 @@ def test_uninitialized_dir_status_and_manifest_tools_return_clean_hint(tmp_path:
         assert payload["next_step"] == UNINITIALIZED_NEXT_STEP
 
 
-def test_robot_scaffold_cell_creates_all_7_files_valid_signatures_and_zero_secret_leak(tmp_path: Path) -> None:
+def test_robot_scaffold_cell_creates_all_7_files_valid_signatures_and_zero_secret_leak(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The status names the command that starts this cell's gate; these tests run no systemctl.
+    monkeypatch.setattr("robot_gate.phone_cli.user_manager_running", lambda: True)
     srv = RobotGateMCPServer(tmp_path, GateConfig())
     by_id = _run_stdio(
         srv,

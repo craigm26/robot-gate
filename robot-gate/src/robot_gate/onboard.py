@@ -693,7 +693,7 @@ def _pick_safe_interior_point(emb: EmbodimentSpec) -> tuple[float, float, float]
         if ok:
             return rounded
     raise RuntimeError(
-        f"No valid safe interior point found in workspace for embodiment '{emb.name}'. "
+        f"No point found inside the workspace limits for embodiment '{emb.name}'. "
         "Check that exclusion boxes do not completely cover workspace_box_m."
     )
 
@@ -748,7 +748,7 @@ def _print_help(out: Callable[[str], None], help_info: PromptHelp) -> None:
     out("  ┌─ Plain-English Help (?) ───────────────────────────────────────────────")
     out(f"  │ What this means : {help_info.explanation}")
     out(f"  │ Check in shop   : {help_info.shop_check}")
-    out(f"  │ Safe default    : {help_info.safe_default}")
+    out(f"  │ Start with      : {help_info.safe_default}")
     out("  └────────────────────────────────────────────────────────────────────────")
     out("")
 
@@ -955,7 +955,7 @@ def gather_onboard_config(
     # Interactive guided flow
     output_fn("=" * 76)
     output_fn("  Graft Robotics — Guided Offline Cell Onboarding (`robot-gate onboard`)")
-    output_fn("  Type `?` at ANY prompt for plain-English help, shop check, & safe default.")
+    output_fn("  Type `?` at ANY prompt for plain-English help, a shop check and the value to start with.")
     output_fn("  No robot motion will ever be commanded during onboarding (starts at L0_OBSERVE).")
     output_fn("=" * 76)
 
@@ -1396,7 +1396,7 @@ Organization : {cfg.organization}
 Cell / Robot : {cfg.robot_name}  ({prof.label})
 Hand HAL     : {cfg.hand_family} — {HAND_FAMILY_DESCRIPTIONS[cfg.hand_family]}
 AI Coach     : {ai_meta['label']}
-Trust Start  : L0_OBSERVE (ZERO MOTION — Day-1 Shadow Safe Default)
+Trust Start  : L0_OBSERVE (no moves on day 1)
 Self-Test    : {'PASS' if selftest['passed'] else 'FAIL'}  (SHA-256: {selftest['selftest_sha256'][:16]}...)
 {probe_line}
 
@@ -1761,7 +1761,7 @@ def format_onboard_summary(result: dict[str, Any]) -> str:
         f"  Persona / Mode : {cfg['persona']} ({cfg['mode']})",
         f"  Robot / Hand   : {cfg['robot_name']} | Hand HAL: {cfg['hand_family']}",
         f"  AI Coach Tier  : {cfg['ai_tier']} ({AI_TIER_INFO[cfg['ai_tier']]['label']})",
-        f"  Trust Start    : {st['trust_level']} (ZERO motion — safe Day-1 default)",
+        f"  Trust Start    : {st['trust_level']} (no moves on day 1)",
     ]
     if result["probe_hardware"] is not None:
         pr = result["probe_hardware"]

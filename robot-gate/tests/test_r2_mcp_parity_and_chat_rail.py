@@ -79,7 +79,9 @@ def test_r2_1_plugin_scaffolder_passes_cra_hardening_and_boundary_check(tmp_path
 def test_r2_2_workbench_mcp_has_bridge_workspace_guard() -> None:
     src = (REPO_ROOT / "scripts" / "workbench-mcp.mjs").read_text(encoding="utf-8")
     assert "function isBridgeBoundToWorkspace(" in src
-    assert "if (isBridgeBoundToWorkspace(workspaceDir, state))" in src
+    assert "const bridgeMatched = isBridgeBoundToWorkspace(workspaceDir, state);" in src
+    assert "if (!dryRunRequested && real && bridgeMatched && state.armed === true)" in src
+    assert src.count("if (liveHardware && isBridgeBoundToWorkspace(workspaceDir, stateBefore))") == 2
 
 
 def test_r2_3_oss_mcp_annex_m_check_accepts_transient_boolean_fail_closed(tmp_path: Path) -> None:

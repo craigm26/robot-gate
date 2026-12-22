@@ -59,6 +59,6 @@ def test_an_enrollment_landing_during_a_ready_read_never_reads_as_not_an_approve
     assert not (phone["provisional"] is False and phone["approver"] is False), phone
     if phone["provisional"] is True:
         # The reply agrees with itself: a phone that reads as provisional gets the short view.
-        assert set(doc) == {"schema", "ts_ms", "robot", "phone", "steps", "next"}, sorted(doc)
+        assert set(doc) == {"schema", "ts_ms", "robot", "phone", "steps", "next", "glance"}, sorted(doc)
     monkeypatch.undo()
     assert ready(cell, token)["phone"] == {"device_id": device.device_id, "provisional": False, "approver": True}

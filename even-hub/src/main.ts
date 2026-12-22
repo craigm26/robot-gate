@@ -1,14 +1,22 @@
+/**
+ * Graft Assist: starts the app, listens to the glasses and the phone page, and keeps both drawn.
+ *
+ * What the cell is doing comes from src/cell.ts, the lens pages from src/hud-layout.ts, and the
+ * phone page from src/phone.ts. A long press on the ring or a temple is always HOLD, on every page,
+ * and does nothing else.
+ */
 import {
   AudioInputSource,
   DeviceConnectType,
   EventSourceType,
   ImuReportPace,
   OsEventTypeList,
-  StartUpPageCreateResult,
   waitForEvenAppBridge,
+  type DeviceStatus,
   type EvenAppBridge,
   type EvenHubEvent,
 } from "@evenrealities/even_hub_sdk";
+import { CellLink, READ_EVERY_MS } from "./cell.ts";
 import {
   createInitialAutonomySnapshot,
   createPracticeFleetBoard,
@@ -20,112 +28,95 @@ import {
   dispatchSwarmMission,
   executeArmPlan,
   executeMicroduckProposal,
+  liveGateFrom,
   pollAutonomyRunner,
   pollFleetBoard,
   pollLocalCaptionFeed,
-  pollLocalRobotGate,
   pollMicroduckTelemetry,
   proposeArmPose,
   proposeMicroduckMove,
   sendNaturalLanguageCommand,
-  sendScopedFleetHold,
-  sendSoftwareHoldToGate,
-  type LiveGateSnapshot,
 } from "./gate-client.ts";
 import {
-  activeMicroduckSnapshot,
-  buildRebuildPage,
-  buildStartupPage,
   formatHudText,
+  heartbeatAllowed,
   HOME_ITEMS,
   MENU_IDS,
+  shownMode,
   type HudMode,
   type HudState,
 } from "./hud-layout.ts";
-import {
-  formatThermalHistoryTrend,
-  MICRODUCK_MOVE_PRESETS,
-  MICRODUCK_PRACTICE_SCENARIOS,
-  renderAzimuthRadarBar,
-  simulatePracticeProposal,
-  type MicroduckTelemetrySnapshot,
-} from "./microduck.ts";
-import {
-  HEARAURA_QUICK_CARDS,
-  PRACTICE_SCENARIOS,
-} from "./practice-cell.ts";
-import {
-  MIN_HOLD_CONFIRM_MS,
-  normalizeLocalEndpointUrl,
-  SOFTWARE_HOLD_LABEL,
-} from "./safety.ts";
-import {
-  computePcmRmsLevel,
-  ImuNodDetector,
-  parseVoiceCommand,
-  QUICK_VOICE_PHRASES,
-  renderAudioMeterBar,
-} from "./voice-intent.ts";
+import { detailPages } from "./lens.ts";
+import { LensSender } from "./lens-sender.ts";
+import { MICRODUCK_MOVE_PRESETS, MICRODUCK_PRACTICE_SCENARIOS, simulatePracticeProposal } from "./microduck.ts";
+import { createPhonePage } from "./phone.ts";
+import { HEARAURA_QUICK_CARDS, PRACTICE_SCENARIOS } from "./practice-cell.ts";
+import { MIN_HOLD_CONFIRM_MS, normalizeLocalEndpointUrl } from "./safety.ts";
+import { computePcmRmsLevel, ImuNodDetector, parseVoiceCommand, QUICK_VOICE_PHRASES } from "./voice-intent.ts";
 
-const STORAGE_GATE_URL = "graft_assist_gate_url";
-const STORAGE_GATE_TOKEN = "graft_assist_gate_token";
-const STORAGE_CAPTION_URL = "graft_assist_caption_url";
-const STORAGE_MODE = "graft_assist_mode";
+const KEYS = {
+  url: "graft_assist_gate_url",
+  token: "graft_assist_gate_token",
+  caption: "graft_assist_caption_url",
+  mode: "graft_assist_mode",
+  /** A gate address was saved at some time: from then on this is never a practice cell. */
+  seen: "graft_assist_gate_seen",
+  lab: "graft_assist_lab",
+} as const;
+const BRIDGE_LIMIT_MS = 2000;
+const START_LIMIT_MS = 3000;
+const LAB_EVERY_MS = 5000;
 
-function createInitialLiveGate(): LiveGateSnapshot {
-  return {
-    reachable: false,
-    baseUrl: "",
-    checkedAtIso: new Date().toISOString(),
-    cellName: "Not configured",
-    trustTier: "L0_OBSERVE",
-    softwareHold: false,
-    stopMeans: "Not checked",
-    activitySummary: "Enter your local robot-gate URL on the Arm/Gate tab.",
-    pendingPhoneApproval: false,
-    thermalPeakC: null,
-    thermalTrustworthy: null,
-  };
+let bridge: EvenAppBridge | null = null;
+let sender: LensSender | null = null;
+let deviceSeen = false;
+let gateUrl = "";
+let gateToken = "";
+let captionUrl = "";
+let labReading = false;
+/** Heartbeats only keep alive a run that a person started on this page. */
+let startedHere = false;
+let proposalAtMs = 0;
+let lastAudioDrawMs = 0;
+const nod = new ImuNodDetector();
+
+// --- Storage ------------------------------------------------------------------------------------
+
+const within = <T>(call: Promise<T>, ms: number, otherwise: T): Promise<T> =>
+  Promise.race([call.catch(() => otherwise), new Promise<T>((resolve) => setTimeout(() => resolve(otherwise), ms))]);
+
+function readHere(key: string): string {
+  try {
+    return window.localStorage.getItem(key) ?? "";
+  } catch {
+    return "";
+  }
 }
 
-function createInitialLiveMicroduck(): MicroduckTelemetrySnapshot {
-  return {
-    source: "live",
-    reachable: false,
-    connected: false,
-    state: "disconnected",
-    held: false,
-    trustLevel: "L0_OBSERVE",
-    batteryV: null,
-    batteryBelowFloor: false,
-    hardGatesPassed: false,
-    hardGateViolations: [],
-    thermal: {
-      sensor: "mlx90640_qwiic_110deg",
-      i2cAddr: "0x33",
-      status: "unavailable",
-      trustworthy: false,
-      stale: true,
-      validFraction: 0,
-      unusableReason: "No local robot-gate URL configured",
-      maxTempC: null,
-      minTempC: null,
-      meanTempC: null,
-      hotspotAzDeg: null,
-      hotspotElDeg: null,
-      fusedHotspotDistM: null,
-      hotSpotDetected: false,
-      coldLeakDetected: false,
-      humanPresenceDetected: false,
-    },
-    thermalHistoryPeakC: [],
-    scenarioLabel: "Live Microduck (Unconfigured)",
-    note: "Configure local robot-gate URL on Arm/Gate tab, or stay in Practice mode.",
-  };
+async function readStored(key: string): Promise<string> {
+  const kept = bridge ? await within(bridge.getLocalStorage(key), BRIDGE_LIMIT_MS, "") : "";
+  return kept || readHere(key);
 }
+
+async function writeStored(key: string, value: string): Promise<void> {
+  try {
+    if (value) window.localStorage.setItem(key, value);
+    else window.localStorage.removeItem(key);
+  } catch {
+    // No storage in this view. The Even app keeps its own copy below.
+  }
+  if (bridge) await within(bridge.setLocalStorage(key, value), BRIDGE_LIMIT_MS, false);
+}
+
+// --- State --------------------------------------------------------------------------------------
+
+const cell = new CellLink({ read: readStored, write: writeStored }, () => draw());
 
 const state: HudState = {
-  mode: "home",
+  mode: "cell",
+  cell: cell.view(),
+  detailIndex: 0,
+  labOn: false,
   homeIndex: 0,
   voiceMicOpen: false,
   voiceSource: "glasses",
@@ -136,8 +127,6 @@ const state: HudState = {
   lastVoiceTranscript: "",
   lastVoiceSummary: "",
   imuNodEnabled: false,
-  lastInputSource: "",
-  ringHoldingConfirm: false,
   liveDispatchArmed: false,
   stopMeansConfirmed: false,
   fleetUseLive: false,
@@ -146,1476 +135,567 @@ const state: HudState = {
   autonomy: createInitialAutonomySnapshot(),
   microduckIndex: 0,
   microduckUseLive: false,
-  microduckLive: createInitialLiveMicroduck(),
+  microduckLive: { ...MICRODUCK_PRACTICE_SCENARIOS[0], source: "live", reachable: false, scenarioLabel: "Microduck", note: "Not read yet." },
   duckMoveIndex: 0,
   lastDuckProposal: null,
   lastExecutionStatus: "",
   practiceIndex: 0,
-  practiceHoldLatched: false,
   lastArmProposal: null,
-  liveGate: createInitialLiveGate(),
+  liveGate: liveGateFrom("", null, "", new Date().toISOString()),
   cardIndex: 0,
   localCaptions: [],
-  holdBanner: "",
   glassesConnected: false,
   glassesWearing: null,
   batteryLevel: null,
 };
 
-let bridge: EvenAppBridge | null = null;
-let bridgeHostActive = false;
-let startupPageCreated = false;
-let gateUrl = "";
-let gateToken = "";
-let captionUrl = "";
-let pollTimer: number | null = null;
-let heartbeatTimer: number | null = null;
-let renderQueued = false;
-let ringPressStartMs: number | null = null;
-let proposalCreatedAtMs = 0;
-let lastAudioRenderMs = 0;
-const nodDetector = new ImuNodDetector();
+const real = (): boolean => cell.kind !== "practice";
+const labOpen = (): boolean => state.labOn && state.mode !== "cell" && state.mode !== "details";
 
-function hasFlutterBridge(): boolean {
-  const w = window as unknown as {
-    flutter_inappwebview?: { callHandler?: unknown };
-  };
-  return Boolean(
-    w.flutter_inappwebview &&
-      typeof w.flutter_inappwebview.callHandler === "function"
-  );
-}
+const phone = createPhonePage(state, {
+  hold: () => void cell.hold("Graft Assist phone page"),
+  resetPractice: () => cell.resetPracticeHold(),
+  saveGate,
+  setLab,
+  openMode: setMode,
+  up: () => step(-1),
+  down: () => step(1),
+  tap,
+  back: () => void back(),
+  longPress: () => void cell.hold("Graft Assist phone page"),
+  practiceNod: () => {
+    if (real()) say("The practice nod works only without a gate.");
+    else void confirmMove("head_nod");
+  },
+  toggleNod: () => void toggleNod(),
+  toggleMic: (source) => void toggleMic(source),
+  listen,
+  phrase: (text) => void runPhrase(text, true),
+  runner: (action) => void runner(action),
+  mission: () => void sendMission(),
+  readAgain: () => void readLab(),
+  checkDuck: () => void checkDuck(),
+  checkArm: (pose) => void checkArm(pose),
+  confirm: (heldMs) => void confirmMove("phone_hold", heldMs),
+  saveCaption,
+  redraw: () => draw(),
+});
 
-async function readStored(key: string): Promise<string> {
-  if (bridge && bridgeHostActive) {
-    try {
-      const val = await bridge.getLocalStorage(key);
-      if (typeof val === "string" && val.length > 0) {
-        return val;
-      }
-    } catch {
-      // Fallback to browser localStorage.
-    }
+const say = (text: string): void => phone.say(text);
+
+/** Draw both screens from what is known now. Nothing is sent to the glasses when nothing changed. */
+function draw(): void {
+  const view = cell.view();
+  state.cell = view;
+  state.fleetUseLive = real();
+  state.microduckUseLive = real();
+  if (real() && state.fleetBoard.source === "practice") {
+    // Sample robots never stand on the page of a real gate, not even before its first answer.
+    state.fleetBoard = { ...state.fleetBoard, source: "live", reachable: false, robots: [], tasks: [], note: "Not read yet." };
+    state.autonomy = { ...createInitialAutonomySnapshot(), source: "live", stage: "unread", lastEvent: "Not read yet." };
   }
-  try {
-    return window.localStorage.getItem(key) ?? "";
-  } catch {
-    return "";
+  state.liveGate = liveGateFrom(cell.address, view.fresh ? view.last?.glance ?? null : null, view.name, view.last?.at.toISOString() ?? "");
+  if (!real() && view.status === "hold" && state.autonomy.running) {
+    state.autonomy = stepPracticeAutonomy(state.autonomy, true);
   }
-}
-
-async function writeStored(key: string, value: string): Promise<void> {
-  try {
-    if (value) {
-      window.localStorage.setItem(key, value);
-    } else {
-      window.localStorage.removeItem(key);
-    }
-  } catch {
-    // Ignore restricted storage contexts.
-  }
-  if (bridge && bridgeHostActive) {
-    try {
-      await bridge.setLocalStorage(key, value);
-    } catch {
-      // Ignore outside Even App.
-    }
-  }
-}
-
-function el<T extends HTMLElement>(id: string): T {
-  const found = document.getElementById(id);
-  if (!found) {
-    throw new Error(`Missing DOM element #${id}`);
-  }
-  return found as T;
-}
-
-function setBridgePill(label: string): void {
-  el<HTMLSpanElement>("bridge-pill").textContent = label;
-}
-
-function setHoldStatus(message: string): void {
-  el<HTMLParagraphElement>("hold-status").textContent = message;
-}
-
-function formatEventSource(src?: EventSourceType): string {
-  if (src === EventSourceType.TOUCH_EVENT_FROM_RING) return "RING";
-  if (src === EventSourceType.TOUCH_EVENT_FROM_GLASSES_R) return "G2-R";
-  if (src === EventSourceType.TOUCH_EVENT_FROM_GLASSES_L) return "G2-L";
-  return "";
-}
-
-async function pushHudToGlasses(): Promise<void> {
-  if (!bridge || !bridgeHostActive) {
-    return;
-  }
-  try {
-    if (!startupPageCreated) {
-      const res = await bridge.createStartUpPageContainer(buildStartupPage(state));
-      startupPageCreated = res === StartUpPageCreateResult.success;
-    } else {
-      await bridge.rebuildPageContainer(buildRebuildPage(state));
-    }
-  } catch {
-    // Host bridge unavailable or glasses disconnected; phone mirror stays live.
-  }
-}
-
-function renderPhoneUi(): void {
-  const rendered = formatHudText(state);
-  el<HTMLDivElement>("lens-header").textContent = rendered.header;
-  el<HTMLPreElement>("lens-body").textContent = rendered.body;
-  el<HTMLDivElement>("lens-footer").textContent = rendered.footer;
-
-  const wearLabel =
-    state.glassesWearing === false
-      ? "Off-Head"
-      : state.glassesWearing === true
-        ? "Worn"
-        : "";
-  const deviceMeta = state.glassesConnected
-    ? `G2 ${wearLabel}${state.batteryLevel !== null ? ` ${state.batteryLevel}%` : ""}`.trim()
-    : `${state.mode.toUpperCase()} (${state.liveDispatchArmed ? "ARMED" : "SIM-L0"})`;
-  el<HTMLSpanElement>("device-meta").textContent = deviceMeta;
-
-  // Tabs & Panels
-  document
-    .querySelectorAll<HTMLButtonElement>(".tab[data-mode]")
-    .forEach((tab) => {
-      const active = tab.dataset.mode === state.mode;
-      tab.classList.toggle("active", active);
-      tab.setAttribute("aria-selected", active ? "true" : "false");
-    });
-
-  const allModes: HudMode[] = [
-    "home",
-    "voice",
-    "fleet",
-    "microduck",
-    "duck_moves",
-    "arm",
-    "hearaura",
-    "safety",
-  ];
-  for (const m of allModes) {
-    el<HTMLElement>(`panel-${m}`).classList.toggle("hidden", m !== state.mode);
-  }
-
-  // Home list
-  const homeList = el<HTMLDivElement>("home-list");
-  homeList.replaceChildren();
-  HOME_ITEMS.forEach((label, idx) => {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = `item-btn${idx === state.homeIndex ? " selected" : ""}`;
-    const title = document.createElement("span");
-    title.className = "item-title";
-    title.textContent = `${idx + 1}. ${label}`;
-    btn.append(title);
-    btn.addEventListener("click", () => {
-      state.homeIndex = idx;
-      activateHomeIndex(idx);
-    });
-    homeList.append(btn);
-  });
-
-  el<HTMLButtonElement>("btn-toggle-nod").textContent = state.imuNodEnabled
-    ? "Head-Nod Confirm: ON (IMU P200)"
-    : "Head-Nod Confirm: OFF";
-
-  // Voice panel
-  el<HTMLButtonElement>("btn-voice-g2").textContent =
-    state.voiceMicOpen && state.voiceSource === "glasses"
-      ? "Stop G2 Mic"
-      : "Start G2 Mic";
-  el<HTMLButtonElement>("btn-voice-phone").textContent =
-    state.voiceMicOpen && state.voiceSource === "phone"
-      ? "Stop Phone Mic"
-      : "Start Phone Mic";
-  el<HTMLDivElement>("voice-details").textContent = [
-    `Mic state:    ${state.voiceMicOpen ? `ACTIVE (${state.voiceSource})` : "idle"}`,
-    `PCM meter:    ${renderAudioMeterBar(state.voiceAudioLevel)}  role=${state.voiceSpeakerRole}  dir=${state.voiceDirectionDeg ?? "n/a"}`,
-    `Last heard:   ${state.lastVoiceTranscript || "(none yet)"}`,
-    `Last action:  ${state.lastVoiceSummary || "Priority-0 STOP/HOLD always overrides."}`,
-  ].join("\n");
-
-  const voiceList = el<HTMLDivElement>("voice-phrase-list");
-  voiceList.replaceChildren();
-  QUICK_VOICE_PHRASES.forEach((item, idx) => {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = `item-btn${idx === state.voicePhraseIndex ? " selected" : ""}`;
-    const title = document.createElement("span");
-    title.className = "item-title";
-    title.textContent = item.label;
-    const sub = document.createElement("span");
-    sub.className = "item-sub";
-    sub.textContent = `"${item.phrase}"`;
-    btn.append(title, sub);
-    btn.addEventListener("click", () => {
-      state.voicePhraseIndex = idx;
-      void executeVoiceUtterance(item.phrase, "quick_phrase");
-    });
-    voiceList.append(btn);
-  });
-
-  // Fleet & Autonomy panel
-  el<HTMLButtonElement>("btn-fleet-source").textContent = state.fleetUseLive
-    ? "Source: Live ShopSwarm (Switch to Practice)"
-    : "Source: Practice Fleet (Switch to Live)";
-  const fb = state.fleetBoard;
-  const au = state.autonomy;
-  const robotLines = fb.robots.map(
-    (r) => `  - ${r.label} [${r.role}] ${r.state.toUpperCase()} (${r.zoneLease}): ${r.detail}`
-  );
-  const taskLines = fb.tasks
-    .slice(0, 4)
-    .map((t) => `  - [${t.status}/${t.priority}] ${t.title}`);
-  el<HTMLDivElement>("fleet-details").textContent = [
-    `Autonomy:   ${au.running ? "RUNNING" : "STOPPED"} | stage=${au.stage} | dry_run=${au.dryRun} | cycles=${au.cyclesCompleted}`,
-    `Deadman HB: ${au.heartbeatRemainingS}s remaining | wearingPaused=${au.wearingPaused} | lease=${au.leaseValid ? "valid" : "unverified"}`,
-    `Scoped HOLD:${fb.scopeHeldUris.length > 0 ? fb.scopeHeldUris.join(", ") : "none"} | hardGates=${fb.hardGatesPassed ? "PASS" : "BLOCKED"}`,
-    `Robots (${fb.robots.length}):`,
-    ...(robotLines.length > 0 ? robotLines : ["  (none reported)"]),
-    `Open Tasks (${fb.tasks.length}):`,
-    ...(taskLines.length > 0 ? taskLines : ["  (none queued)"]),
-    `Last event: ${au.lastEvent}`,
-  ].join("\n");
-
-  const missionList = el<HTMLDivElement>("fleet-missions");
-  missionList.replaceChildren();
-  FLEET_MISSION_PRESETS.forEach((m, idx) => {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = `item-btn${idx === state.fleetMissionIndex ? " selected" : ""}`;
-    const title = document.createElement("span");
-    title.className = "item-title";
-    title.textContent = m.title;
-    const sub = document.createElement("span");
-    sub.className = "item-sub";
-    sub.textContent = `role=${m.role} | scope=${m.scopeUri} | priority=${m.priority}`;
-    btn.append(title, sub);
-    btn.addEventListener("click", () => {
-      state.fleetMissionIndex = idx;
-      scheduleRender();
-    });
-    missionList.append(btn);
-  });
-
-  // Microduck panel
-  const duckSnap = activeMicroduckSnapshot(state);
-  const th = duckSnap.thermal;
-  el<HTMLButtonElement>("btn-duck-source").textContent = state.microduckUseLive
-    ? "Source: Live Microduck (Switch to Practice)"
-    : "Source: Practice Microduck (Switch to Live)";
-  el<HTMLDivElement>("microduck-details").textContent = [
-    `Scenario:   ${duckSnap.scenarioLabel} (${duckSnap.source})`,
-    `Bridge:     ${duckSnap.connected ? "connected" : "disconnected"} | state=${duckSnap.state} | tier=${duckSnap.trustLevel}`,
-    `SW HOLD:    ${duckSnap.held || state.practiceHoldLatched ? "LATCHED (standing robot.stop)" : "clear"}`,
-    `Servo Rail: ${duckSnap.batteryV !== null ? `${duckSnap.batteryV.toFixed(1)} V (7.0 V floor, sags under load)` : "n/a"}`,
-    `Thermal:    ${th.sensor} (${th.i2cAddr}) status=${th.status} trustworthy=${th.trustworthy}`,
-    `Temps:      peak=${th.maxTempC !== null ? `${th.maxTempC.toFixed(1)} C` : "n/a"} mean=${th.meanTempC !== null ? `${th.meanTempC.toFixed(1)} C` : "n/a"} min=${th.minTempC !== null ? `${th.minTempC.toFixed(1)} C` : "n/a"}`,
-    `Radar:      ${renderAzimuthRadarBar(th)}`,
-    `Bearing:    az=${th.hotspotAzDeg !== null ? `${th.hotspotAzDeg} deg` : "n/a"} el=${th.hotspotElDeg !== null ? `${th.hotspotElDeg} deg` : "n/a"} ToF=${th.fusedHotspotDistM !== null ? `${th.fusedHotspotDistM.toFixed(2)} m` : "n/a"}`,
-    `Flags:      hotspot=${th.hotSpotDetected} cold_leak=${th.coldLeakDetected} human=${th.humanPresenceDetected}`,
-    `${formatThermalHistoryTrend(duckSnap.thermalHistoryPeakC)} | hard_gates=${duckSnap.hardGatesPassed ? "PASS" : duckSnap.hardGateViolations.join(",")}`,
-    `Note:       ${duckSnap.note}`,
-  ].join("\n");
-
-  const duckList = el<HTMLDivElement>("microduck-scenario-list");
-  duckList.replaceChildren();
-  MICRODUCK_PRACTICE_SCENARIOS.forEach((sc, idx) => {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = `item-btn${!state.microduckUseLive && idx === state.microduckIndex ? " selected" : ""}`;
-    const title = document.createElement("span");
-    title.className = "item-title";
-    title.textContent = sc.scenarioLabel;
-    const sub = document.createElement("span");
-    sub.className = "item-sub";
-    sub.textContent = `${renderAzimuthRadarBar(sc.thermal)} | ${sc.note}`;
-    btn.append(title, sub);
-    btn.addEventListener("click", () => {
-      state.mode = "microduck";
-      state.microduckUseLive = false;
-      state.microduckIndex = idx;
-      state.holdBanner = "";
-      scheduleRender();
-    });
-    duckList.append(btn);
-  });
-
-  // Duck Drive panel
-  const duckMovesList = el<HTMLDivElement>("duck-moves-list");
-  duckMovesList.replaceChildren();
-  MICRODUCK_MOVE_PRESETS.forEach((preset, idx) => {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = `item-btn${idx === state.duckMoveIndex ? " selected" : ""}`;
-    const title = document.createElement("span");
-    title.className = "item-title";
-    title.textContent = preset.label;
-    const sub = document.createElement("span");
-    sub.className = "item-sub";
-    sub.textContent = `vx=${preset.twist.vx} vy=${preset.twist.vy} yaw=${preset.twist.vyaw} t=${preset.twist.duration_s}s | ${preset.note}`;
-    btn.append(title, sub);
-    btn.addEventListener("click", () => {
-      state.mode = "duck_moves";
-      state.duckMoveIndex = idx;
-      state.holdBanner = "";
-      scheduleRender();
-    });
-    duckMovesList.append(btn);
-  });
-
-  const prop = state.lastDuckProposal;
-  el<HTMLDivElement>("duck-proposal-box").textContent = (
-    prop
-      ? [
-          `Mode:        ${prop.source} | Live Dispatch: ${state.liveDispatchArmed ? "ARMED" : "OFF (dry-run only)"}`,
-          `Preset:      ${prop.presetLabel}`,
-          `Decision:    ${prop.decision} (${prop.code})`,
-          `Proposal ID: ${prop.proposalId ?? "none"}`,
-          `Clamped:     vx=${prop.clamped.vx} vy=${prop.clamped.vy} vyaw=${prop.clamped.vyaw} t=${prop.clamped.duration_s}s`,
-          `Reason:      ${prop.reason}`,
-          `Execution:   ${state.lastExecutionStatus || "Hold R1 Ring >= 1.0 s (or Nod) to confirm when Armed."}`,
-        ]
-      : [
-          "1. Select a Microduck preset (or scroll with R1 Ring) and Dry-Run Propose.",
-          "2. To dispatch live, enable Live Dispatch + Stop Means on Arm/Gate tab, then hold R1 Ring >= 1.0 s.",
-        ]
-  ).join("\n");
-
-  // Arm & Gate panel
-  const g = state.liveGate;
-  el<HTMLDivElement>("live-details").textContent = [
-    `Bridge URL:    ${g.baseUrl || "(not set)"}`,
-    `Reachable:     ${g.reachable ? "yes" : "no"} | Token: ${gateToken ? "set (local only)" : "none"}`,
-    `Cell / Tier:   ${g.cellName} | ${g.trustTier}`,
-    `SW HOLD:       ${g.softwareHold ? "LATCHED (release at robot)" : "clear"}`,
-    `Stop means:    ${g.stopMeans} | Confirmed: ${state.stopMeansConfirmed ? "yes" : "no"}`,
-    `Live Dispatch: ${state.liveDispatchArmed ? "ARMED (0 PL/SIL)" : "OFF (L0_OBSERVE dry-run)"}`,
-    `Arm proposal:  ${state.lastArmProposal ? `${state.lastArmProposal.decision} ${state.lastArmProposal.pose} (${state.lastArmProposal.planHash ?? "none"})` : "none"}`,
-    `Activity:      ${g.activitySummary}`,
-    g.error ? `Error:         ${g.error}` : state.lastExecutionStatus || "Ready.",
-  ].join("\n");
-
-  const practiceList = el<HTMLDivElement>("practice-list");
-  practiceList.replaceChildren();
-  PRACTICE_SCENARIOS.forEach((sc, idx) => {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = `item-btn${idx === state.practiceIndex ? " selected" : ""}`;
-    const title = document.createElement("span");
-    title.className = "item-title";
-    title.textContent = `${sc.title} (${sc.verdict})`;
-    const sub = document.createElement("span");
-    sub.className = "item-sub";
-    sub.textContent = `${sc.cellName} | ${sc.action} | clearance ${sc.clearanceMm} mm`;
-    btn.append(title, sub);
-    btn.addEventListener("click", () => {
-      state.practiceIndex = idx;
-      state.holdBanner = "";
-      scheduleRender();
-    });
-    practiceList.append(btn);
-  });
-
-  // HearAura cards
-  const card = HEARAURA_QUICK_CARDS[state.cardIndex];
-  el<HTMLDivElement>("hearaura-card-stage").textContent = card.phoneLargeText;
-  const cardButtons = el<HTMLDivElement>("hearaura-card-buttons");
-  cardButtons.replaceChildren();
-  HEARAURA_QUICK_CARDS.forEach((c, idx) => {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = `item-btn${idx === state.cardIndex ? " selected" : ""}`;
-    const title = document.createElement("span");
-    title.className = "item-title";
-    title.textContent = c.label;
-    const sub = document.createElement("span");
-    sub.className = "item-sub";
-    sub.textContent = c.glassesText;
-    btn.append(title, sub);
-    btn.addEventListener("click", () => {
-      state.mode = "hearaura";
-      state.cardIndex = idx;
-      state.holdBanner = "";
-      scheduleRender();
-    });
-    cardButtons.append(btn);
+  const page = formatHudText(state);
+  if (sender && (!deviceSeen || state.glassesConnected)) void sender.show(page);
+  phone.draw({
+    bridge: Boolean(bridge),
+    sender,
+    token: Boolean(gateToken),
+    kind: cell.kind,
+    address: cell.address,
+    page,
   });
 }
 
-function scheduleRender(): void {
-  renderPhoneUi();
-  if (renderQueued) {
-    return;
-  }
-  renderQueued = true;
-  queueMicrotask(async () => {
-    renderQueued = false;
-    await pushHudToGlasses();
-  });
-}
+// --- Pages --------------------------------------------------------------------------------------
 
-function ensureHeartbeatLoop(): void {
-  if (heartbeatTimer !== null) {
-    return;
-  }
-  heartbeatTimer = window.setInterval(() => {
-    if (!state.autonomy.running) {
-      return;
-    }
-    if (state.practiceHoldLatched || state.liveGate.softwareHold) {
-      state.autonomy = {
-        ...state.autonomy,
-        running: false,
-        stage: "HOLD_WATCHDOG",
-        heartbeatRemainingS: 0,
-        lastEvent: "HOLD_WATCHDOG: Software HOLD stopped autonomy.",
-      };
-      scheduleRender();
-      return;
-    }
-    // Wearing-aware deadman: pause heartbeat immediately when glasses are taken off
-    if (state.glassesWearing === false) {
-      const nextRemaining = Math.max(0, state.autonomy.heartbeatRemainingS - 5);
-      state.autonomy = {
-        ...state.autonomy,
-        wearingPaused: true,
-        heartbeatRemainingS: nextRemaining,
-        running: nextRemaining > 0,
-        stage: nextRemaining === 0 ? "HOLD_WATCHDOG" : state.autonomy.stage,
-        lastEvent:
-          nextRemaining === 0
-            ? "HOLD_WATCHDOG: glasses off-head >30s, deadman expired."
-            : `Glasses off-head: heartbeat paused (${nextRemaining}s left).`,
-      };
-      scheduleRender();
-      return;
-    }
-
-    state.autonomy = { ...state.autonomy, wearingPaused: false };
-    if (state.fleetUseLive && gateUrl) {
-      void controlAutonomyRunner(
-        gateUrl,
-        "heartbeat",
-        !state.liveDispatchArmed,
-        gateToken
-      ).then((snap) => {
-        state.autonomy = snap;
-        scheduleRender();
-      });
-    } else {
-      state.autonomy = stepPracticeAutonomy(state.autonomy, state.practiceHoldLatched);
-      scheduleRender();
-    }
-  }, 5000);
-}
-
-async function triggerSoftwareHold(source: string): Promise<void> {
-  state.practiceHoldLatched = true;
-  state.autonomy = {
-    ...state.autonomy,
-    running: false,
-    stage: "HOLD_WATCHDOG",
-    heartbeatRemainingS: 0,
-    lastEvent: `HOLD_WATCHDOG via ${source} (0 PL/SIL).`,
-  };
-  if (gateUrl) {
-    state.holdBanner = `HOLD SENT (${source})...`;
-    setHoldStatus("Sending Software HOLD (0 PL/SIL) to cell & fleet...");
-    scheduleRender();
-    const [cellRes, swarmRes] = await Promise.all([
-      sendSoftwareHoldToGate(gateUrl, `even_g2_${source}`, gateToken),
-      sendScopedFleetHold(gateUrl, "site://hall-a/all", `even_g2_${source}`, gateToken),
-    ]);
-    state.holdBanner = cellRes.confirmedByGate
-      ? `${cellRes.message}`
-      : swarmRes.confirmedByGate
-        ? swarmRes.message
-        : cellRes.message;
-    setHoldStatus(state.holdBanner);
-    if (cellRes.confirmedByGate) {
-      state.liveGate = { ...state.liveGate, softwareHold: true };
-      state.microduckLive = { ...state.microduckLive, held: true, state: "held" };
-    }
-    scheduleRender();
-    return;
-  }
-
-  state.holdBanner = `PRACTICE HOLD LATCHED (${source}). ${SOFTWARE_HOLD_LABEL}`;
-  setHoldStatus(`Practice cell & fleet HOLD latched. ${SOFTWARE_HOLD_LABEL}`);
-  scheduleRender();
-}
-
-async function refreshAllLive(): Promise<void> {
-  if (!gateUrl) {
-    state.liveGate = createInitialLiveGate();
-    state.microduckLive = createInitialLiveMicroduck();
-    scheduleRender();
-    return;
-  }
-  const [gateSnap, duckSnap, fleetSnap, autoSnap] = await Promise.all([
-    pollLocalRobotGate(gateUrl, gateToken),
-    pollMicroduckTelemetry(gateUrl, gateToken),
-    pollFleetBoard(gateUrl, gateToken),
-    pollAutonomyRunner(gateUrl, gateToken),
-  ]);
-  state.liveGate = gateSnap;
-  state.microduckLive = duckSnap;
-  if (state.fleetUseLive) {
-    state.fleetBoard = fleetSnap;
-    state.autonomy = autoSnap;
-  }
-  scheduleRender();
-}
-
-async function toggleAudioMic(source: "glasses" | "phone"): Promise<void> {
-  const turningOff = state.voiceMicOpen && state.voiceSource === source;
-  state.voiceSource = source;
-  state.voiceMicOpen = !turningOff;
-  if (!state.voiceMicOpen) {
-    state.voiceAudioLevel = 0;
-  }
-  if (bridge && bridgeHostActive) {
-    try {
-      const sdkSource =
-        source === "glasses" ? AudioInputSource.Glasses : AudioInputSource.Phone;
-      await bridge.audioControl(state.voiceMicOpen, sdkSource);
-    } catch {
-      // Ignore outside Even App WebView.
-    }
-  }
-  state.lastVoiceSummary = state.voiceMicOpen
-    ? `Mic active (${source}). Speak or pick a quick phrase.`
-    : "Mic closed.";
-  scheduleRender();
-}
-
-function startWebSpeechOnce(): void {
-  const w = window as unknown as {
-    SpeechRecognition?: new () => {
-      lang: string;
-      interimResults: boolean;
-      maxAlternatives: number;
-      onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
-      onerror: ((e: { error: string }) => void) | null;
-      start: () => void;
-    };
-    webkitSpeechRecognition?: new () => {
-      lang: string;
-      interimResults: boolean;
-      maxAlternatives: number;
-      onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
-      onerror: ((e: { error: string }) => void) | null;
-      start: () => void;
-    };
-  };
-  const Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition;
-  if (!Ctor) {
-    state.lastVoiceSummary =
-      "Browser SpeechRecognition unavailable here; use G2 Mic, Quick Phrases, or type below.";
-    scheduleRender();
-    return;
-  }
-  try {
-    const rec = new Ctor();
-    rec.lang = "en-US";
-    rec.interimResults = false;
-    rec.maxAlternatives = 1;
-    state.lastVoiceSummary = "Listening via on-device SpeechRecognition...";
-    scheduleRender();
-    rec.onresult = (ev) => {
-      const transcript = ev.results?.[0]?.[0]?.transcript ?? "";
-      if (transcript) {
-        void executeVoiceUtterance(transcript, "speech_api");
-      }
-    };
-    rec.onerror = (ev) => {
-      state.lastVoiceSummary = `SpeechRecognition error: ${ev.error}`;
-      scheduleRender();
-    };
-    rec.start();
-  } catch (err) {
-    state.lastVoiceSummary =
-      err instanceof Error ? err.message : "Could not start SpeechRecognition.";
-    scheduleRender();
-  }
-}
-
-async function toggleImuNod(): Promise<void> {
-  state.imuNodEnabled = !state.imuNodEnabled;
-  nodDetector.reset();
-  if (bridge && bridgeHostActive) {
-    try {
-      await bridge.imuControl(state.imuNodEnabled, ImuReportPace.P200);
-    } catch {
-      // Ignore outside Even App.
-    }
-  }
-  setHoldStatus(
-    state.imuNodEnabled
-      ? "G2 IMU Head-Nod confirm enabled (requires Live Dispatch + >=1s proposal age)."
-      : "G2 IMU Head-Nod confirm disabled."
-  );
-  scheduleRender();
-}
-
-async function runAutonomyAction(
-  action: "start" | "step" | "stop"
-): Promise<void> {
-  const dryRun = !(state.liveDispatchArmed && state.stopMeansConfirmed);
-  if (state.fleetUseLive && gateUrl) {
-    state.autonomy = await controlAutonomyRunner(
-      gateUrl,
-      action,
-      dryRun,
-      gateToken
-    );
-  } else if (action === "stop") {
-    state.autonomy = {
-      ...state.autonomy,
-      running: false,
-      stage: "IDLE",
-      lastEvent: "Practice autonomy stopped.",
-    };
-  } else {
-    state.autonomy = {
-      ...state.autonomy,
-      dryRun,
-      running: true,
-    };
-    state.autonomy = stepPracticeAutonomy(state.autonomy, state.practiceHoldLatched);
-  }
-  if (state.autonomy.running) {
-    ensureHeartbeatLoop();
-  }
-  scheduleRender();
-}
-
-async function dispatchSelectedMission(customTitle?: string, customScope?: string): Promise<void> {
-  const preset = FLEET_MISSION_PRESETS[state.fleetMissionIndex];
-  const mission = customTitle
-    ? {
-        ...preset,
-        title: customTitle,
-        scopeUri: customScope ?? preset.scopeUri,
-      }
-    : preset;
-
-  if (state.fleetUseLive && gateUrl) {
-    const res = await dispatchSwarmMission(gateUrl, mission, gateToken);
-    state.autonomy = { ...state.autonomy, lastEvent: res.message };
-    await refreshAllLive();
-    return;
-  }
-
-  state.fleetBoard = {
-    ...state.fleetBoard,
-    tasks: [
-      {
-        id: `sim-${Date.now().toString().slice(-4)}`,
-        title: mission.title,
-        role: mission.role,
-        scopeUri: mission.scopeUri,
-        status: "open",
-        priority: mission.priority,
-      },
-      ...state.fleetBoard.tasks.slice(0, 5),
-    ],
-  };
-  state.autonomy = {
-    ...state.autonomy,
-    lastEvent: `Practice mission dispatched: ${mission.title.slice(0, 44)}`,
-  };
-  scheduleRender();
-}
-
-async function runSelectedDuckProposal(): Promise<void> {
-  const preset = MICRODUCK_MOVE_PRESETS[state.duckMoveIndex];
-  state.lastExecutionStatus = "";
-  if (gateUrl && state.microduckUseLive) {
-    state.lastDuckProposal = await proposeMicroduckMove(
-      gateUrl,
-      preset,
-      gateToken
-    );
-  } else {
-    state.lastDuckProposal = simulatePracticeProposal(
-      preset,
-      state.practiceHoldLatched
-    );
-  }
-  proposalCreatedAtMs = Date.now();
-  scheduleRender();
-}
-
-async function confirmAndExecutePending(
-  method: "ring_hold" | "head_nod" | "phone_hold",
-  holdDurationMs?: number
-): Promise<void> {
-  const guard = {
-    liveDispatchArmed: state.liveDispatchArmed,
-    stopMeansConfirmed: state.stopMeansConfirmed,
-    softwareHoldLatched: state.practiceHoldLatched || state.liveGate.softwareHold,
-    proposalIdOrHash:
-      state.mode === "arm"
-        ? state.lastArmProposal?.planHash ?? null
-        : state.lastDuckProposal?.proposalId ?? null,
-    confirmationMethod: method,
-    holdDurationMs,
-  };
-
-  if (state.mode === "arm" && state.lastArmProposal) {
-    if (!gateUrl || !state.liveDispatchArmed) {
-      state.lastExecutionStatus = `SIM confirmed (${method}) for arm pose "${state.lastArmProposal.pose}" (Live Dispatch OFF).`;
-      scheduleRender();
-      return;
-    }
-    try {
-      const res = await executeArmPlan(
-        gateUrl,
-        state.lastArmProposal.planHash,
-        guard,
-        gateToken
-      );
-      state.lastExecutionStatus = res.message;
-    } catch (err) {
-      state.lastExecutionStatus =
-        err instanceof Error ? err.message : "Arm execution blocked.";
-    }
-    scheduleRender();
-    return;
-  }
-
-  if (state.lastDuckProposal) {
-    if (!gateUrl || !state.microduckUseLive || !state.liveDispatchArmed) {
-      state.lastExecutionStatus = `SIM confirmed (${method}) for ${state.lastDuckProposal.presetLabel} (Live Dispatch OFF).`;
-      scheduleRender();
-      return;
-    }
-    try {
-      const res = await executeMicroduckProposal(
-        gateUrl,
-        state.lastDuckProposal,
-        guard,
-        gateToken
-      );
-      state.lastExecutionStatus = res.message;
-    } catch (err) {
-      state.lastExecutionStatus =
-        err instanceof Error ? err.message : "Microduck execution blocked.";
-    }
-    scheduleRender();
-  }
-}
-
-async function executeVoiceUtterance(
-  rawText: string,
-  origin: string
-): Promise<void> {
-  const parsed = parseVoiceCommand(rawText);
-  state.lastVoiceTranscript = parsed.normalized;
-  state.lastVoiceSummary = parsed.summary;
-
-  if (parsed.kind === "hold_all") {
-    await triggerSoftwareHold(`voice_${origin}`);
-    return;
-  }
-  if (parsed.kind === "fleet_hold_scope") {
-    const scope = parsed.scopeUri ?? "site://hall-a/aisle-a";
-    const res = await sendScopedFleetHold(gateUrl, scope, `voice_${origin}`, gateToken);
-    state.fleetBoard = {
-      ...state.fleetBoard,
-      scopeHeldUris: Array.from(new Set([...state.fleetBoard.scopeHeldUris, scope])),
-    };
-    state.holdBanner = res.message;
-    setHoldStatus(res.message);
-    scheduleRender();
-    return;
-  }
-  if (parsed.kind === "autonomy_start") {
-    state.mode = "fleet";
-    await runAutonomyAction("start");
-    return;
-  }
-  if (parsed.kind === "autonomy_step") {
-    state.mode = "fleet";
-    await runAutonomyAction("step");
-    return;
-  }
-  if (parsed.kind === "autonomy_stop") {
-    state.mode = "fleet";
-    await runAutonomyAction("stop");
-    return;
-  }
-  if (parsed.kind === "fleet_dispatch") {
-    state.mode = "fleet";
-    await dispatchSelectedMission(parsed.missionTitle, parsed.scopeUri);
-    return;
-  }
-  if (parsed.kind === "fleet_status") {
-    switchMode("fleet");
-    return;
-  }
-  if (parsed.kind === "duck_thermal") {
-    switchMode("microduck");
-    return;
-  }
-  if (parsed.kind === "duck_preset" && parsed.presetId) {
-    const idx = MICRODUCK_MOVE_PRESETS.findIndex((p) => p.id === parsed.presetId);
-    if (idx >= 0) {
-      state.duckMoveIndex = idx;
-    }
-    state.mode = "duck_moves";
-    await runSelectedDuckProposal();
-    return;
-  }
-  if (parsed.kind === "arm_pose" && parsed.pose) {
-    state.mode = "arm";
-    state.lastArmProposal = await proposeArmPose(gateUrl, parsed.pose, gateToken);
-    proposalCreatedAtMs = Date.now();
-    scheduleRender();
-    return;
-  }
-  if (parsed.kind === "hearaura_card") {
-    state.mode = "hearaura";
-    if (typeof parsed.cardIndex === "number") {
-      state.cardIndex = parsed.cardIndex;
-    }
-    scheduleRender();
-    return;
-  }
-  if (parsed.kind === "chat_command") {
-    const res = await sendNaturalLanguageCommand(gateUrl, parsed.normalized, gateToken);
-    state.lastVoiceSummary = res.reply;
-    scheduleRender();
-    return;
-  }
-  scheduleRender();
-}
-
-function activateHomeIndex(idx: number): void {
-  if (idx === 0) switchMode("voice");
-  else if (idx === 1) switchMode("fleet");
-  else if (idx === 2) switchMode("microduck");
-  else if (idx === 3) switchMode("duck_moves");
-  else if (idx === 4) switchMode("arm");
-  else if (idx === 5) switchMode("hearaura");
-  else if (idx === 6) void triggerSoftwareHold("home_list_hold");
-}
-
-function stepForward(): void {
-  if (state.holdBanner) {
-    state.holdBanner = "";
-    scheduleRender();
-    return;
-  }
-  if (state.mode === "home") {
-    state.homeIndex = (state.homeIndex + 1) % HOME_ITEMS.length;
-    scheduleRender();
-  } else if (state.mode === "voice") {
-    state.voicePhraseIndex =
-      (state.voicePhraseIndex + 1) % QUICK_VOICE_PHRASES.length;
-    scheduleRender();
-  } else if (state.mode === "fleet") {
-    state.fleetMissionIndex =
-      (state.fleetMissionIndex + 1) % FLEET_MISSION_PRESETS.length;
-    scheduleRender();
-  } else if (state.mode === "microduck") {
-    if (state.microduckUseLive) {
-      void refreshAllLive();
-    } else {
-      state.microduckIndex =
-        (state.microduckIndex + 1) % MICRODUCK_PRACTICE_SCENARIOS.length;
-      scheduleRender();
-    }
-  } else if (state.mode === "duck_moves") {
-    state.duckMoveIndex =
-      (state.duckMoveIndex + 1) % MICRODUCK_MOVE_PRESETS.length;
-    scheduleRender();
-  } else if (state.mode === "arm") {
-    state.practiceIndex = (state.practiceIndex + 1) % PRACTICE_SCENARIOS.length;
-    scheduleRender();
-  } else if (state.mode === "hearaura") {
-    state.cardIndex = (state.cardIndex + 1) % HEARAURA_QUICK_CARDS.length;
-    scheduleRender();
-  } else {
-    state.mode = "home";
-    scheduleRender();
-  }
-}
-
-function stepBackward(): void {
-  if (state.holdBanner) {
-    state.holdBanner = "";
-    scheduleRender();
-    return;
-  }
-  if (state.mode === "home") {
-    state.homeIndex = (state.homeIndex - 1 + HOME_ITEMS.length) % HOME_ITEMS.length;
-    scheduleRender();
-  } else if (state.mode === "voice") {
-    state.voicePhraseIndex =
-      (state.voicePhraseIndex - 1 + QUICK_VOICE_PHRASES.length) %
-      QUICK_VOICE_PHRASES.length;
-    scheduleRender();
-  } else if (state.mode === "fleet") {
-    state.fleetMissionIndex =
-      (state.fleetMissionIndex - 1 + FLEET_MISSION_PRESETS.length) %
-      FLEET_MISSION_PRESETS.length;
-    scheduleRender();
-  } else if (state.mode === "microduck" && !state.microduckUseLive) {
-    state.microduckIndex =
-      (state.microduckIndex - 1 + MICRODUCK_PRACTICE_SCENARIOS.length) %
-      MICRODUCK_PRACTICE_SCENARIOS.length;
-    scheduleRender();
-  } else if (state.mode === "duck_moves") {
-    state.duckMoveIndex =
-      (state.duckMoveIndex - 1 + MICRODUCK_MOVE_PRESETS.length) %
-      MICRODUCK_MOVE_PRESETS.length;
-    scheduleRender();
-  } else if (state.mode === "arm") {
-    state.practiceIndex =
-      (state.practiceIndex - 1 + PRACTICE_SCENARIOS.length) %
-      PRACTICE_SCENARIOS.length;
-    scheduleRender();
-  } else if (state.mode === "hearaura") {
-    state.cardIndex =
-      (state.cardIndex - 1 + HEARAURA_QUICK_CARDS.length) %
-      HEARAURA_QUICK_CARDS.length;
-    scheduleRender();
-  } else {
-    state.mode = "home";
-    scheduleRender();
-  }
-}
-
-function handleClickAction(): void {
-  if (state.holdBanner) {
-    state.holdBanner = "";
-    scheduleRender();
-    return;
-  }
-  if (state.mode === "home") {
-    activateHomeIndex(state.homeIndex);
-  } else if (state.mode === "voice") {
-    const phrase = QUICK_VOICE_PHRASES[state.voicePhraseIndex].phrase;
-    void executeVoiceUtterance(phrase, "ring_click");
-  } else if (state.mode === "fleet") {
-    void runAutonomyAction("step");
-  } else if (state.mode === "microduck") {
-    stepForward();
-  } else if (state.mode === "duck_moves") {
-    void runSelectedDuckProposal();
-  } else if (state.mode === "arm") {
-    void proposeArmPose(gateUrl, "home", gateToken).then((res) => {
-      state.lastArmProposal = res;
-      proposalCreatedAtMs = Date.now();
-      scheduleRender();
-    });
-  } else if (state.mode === "hearaura") {
-    stepForward();
-  } else {
-    switchMode("home");
-  }
-}
-
-async function handleDoubleClickBackOrExit(): Promise<void> {
-  if (state.mode !== "home") {
-    switchMode("home");
-    return;
-  }
-  if (bridge && bridgeHostActive) {
-    try {
-      await bridge.shutDownPageContainer(1);
-      return;
-    } catch {
-      // Ignore outside Even App.
-    }
-  }
-  setHoldStatus(
-    "Exit dialog requested (on Even G2 main screen this opens the Even OS exit prompt)."
-  );
-}
-
-function switchMode(next: HudMode): void {
+function setMode(next: HudMode): void {
+  if (state.voiceMicOpen && next !== "voice") void toggleMic(state.voiceSource);
   state.mode = next;
-  state.holdBanner = "";
-  void writeStored(STORAGE_MODE, next);
-  if ((next === "arm" || next === "fleet" || next === "microduck") && gateUrl) {
-    void refreshAllLive();
-  } else {
-    scheduleRender();
-  }
+  state.detailIndex = 0;
+  void writeStored(KEYS.mode, next);
+  draw();
+  if (labOpen()) void readLab();
 }
 
-function handleEvenHubEvent(event: EvenHubEvent): void {
-  // Audio PCM frames from G2 / Phone Mic
+function setLab(on: boolean): void {
+  state.labOn = on;
+  void writeStored(KEYS.lab, on ? "on" : "");
+  if (!on) {
+    if (state.imuNodEnabled) void toggleNod();
+    state.liveDispatchArmed = false;
+    if (state.mode !== "details") setMode("cell");
+  }
+  draw();
+}
+
+function activateHomeItem(index: number): void {
+  const pages: HudMode[] = ["voice", "fleet", "microduck", "duck_moves", "arm", "hearaura"];
+  if (index === HOME_ITEMS.length - 1) void cell.hold("Even G2 list");
+  else if (pages[index]) setMode(pages[index]);
+}
+
+function step(by: 1 | -1): void {
+  const move = (index: number, count: number): number => (index + by + count) % count;
+  const mode = shownMode(state);
+  if (mode === "details" && state.cell) state.detailIndex = move(state.detailIndex, detailPages(state.cell).length);
+  else if (mode === "home") state.homeIndex = move(state.homeIndex, HOME_ITEMS.length);
+  else if (mode === "voice") state.voicePhraseIndex = move(state.voicePhraseIndex, QUICK_VOICE_PHRASES.length);
+  else if (mode === "fleet") state.fleetMissionIndex = move(state.fleetMissionIndex, FLEET_MISSION_PRESETS.length);
+  else if (mode === "microduck" && !real()) state.microduckIndex = move(state.microduckIndex, MICRODUCK_PRACTICE_SCENARIOS.length);
+  else if (mode === "duck_moves") {
+    state.duckMoveIndex = move(state.duckMoveIndex, MICRODUCK_MOVE_PRESETS.length);
+    // A check belongs to the move it was made for.
+    state.lastDuckProposal = null;
+    state.lastExecutionStatus = "";
+  } else if (mode === "arm" && !real()) state.practiceIndex = move(state.practiceIndex, PRACTICE_SCENARIOS.length);
+  else if (mode === "hearaura") state.cardIndex = move(state.cardIndex, HEARAURA_QUICK_CARDS.length);
+  draw();
+}
+
+/** One tap. On Cell and Details it only turns the page: it never sends anything. */
+function tap(): void {
+  const mode = shownMode(state);
+  const v = state.cell;
+  if (mode === "cell") {
+    if (v && (v.hold === "sending" || v.status === "hold_failed")) return;
+    setMode("details");
+  } else if (mode === "details") setMode("cell");
+  else if (mode === "home") activateHomeItem(state.homeIndex);
+  else if (mode === "voice") void runPhrase(QUICK_VOICE_PHRASES[state.voicePhraseIndex].phrase, false);
+  else if (mode === "fleet") {
+    if (real()) void readLab();
+    else void runner("step");
+  } else if (mode === "microduck") {
+    if (real()) void readLab();
+    else step(1);
+  } else if (mode === "duck_moves") void checkDuck();
+  else if (mode === "arm") {
+    if (!real()) void checkArm("home");
+  } else if (mode === "hearaura") step(1);
+  else setMode("home");
+}
+
+/** Two taps: back, and on the Cell page the glasses ask if the app should close. */
+async function back(): Promise<void> {
+  const mode = shownMode(state);
+  if (mode !== "cell") return setMode(mode === "details" || mode === "home" ? "cell" : "home");
+  if (state.mode !== "cell") return setMode("cell");
+  if (state.cell?.hold === "sending") return;
+  if (bridge) await within(bridge.shutDownPageContainer(1), BRIDGE_LIMIT_MS, false);
+  else say("On the glasses, two taps here ask if the app should close.");
+}
+
+// --- Events from the glasses --------------------------------------------------------------------
+
+function pressedWith(source: EventSourceType | undefined): string {
+  if (source === EventSourceType.TOUCH_EVENT_FROM_RING) return "Even G2 ring, long press";
+  if (source === EventSourceType.TOUCH_EVENT_FROM_GLASSES_R) return "Even G2 right temple, long press";
+  if (source === EventSourceType.TOUCH_EVENT_FROM_GLASSES_L) return "Even G2 left temple, long press";
+  return "Even G2, long press";
+}
+
+function onEvent(event: EvenHubEvent): void {
+  // First of all: a long press is HOLD, in whichever form and on whichever page it comes.
+  const parts = [event.sysEvent, event.textEvent, event.listEvent];
+  if (parts.some((p) => p?.eventType === OsEventTypeList.LONG_PRESS_EVENT)) {
+    void cell.hold(pressedWith(event.sysEvent?.eventSource));
+    return;
+  }
+  if (event.menuItemClickEvent) {
+    const id = event.menuItemClickEvent.itemID;
+    if (id === MENU_IDS.HOLD) void cell.hold("Even G2 menu");
+    else if (id === MENU_IDS.CELL) setMode("cell");
+    else if (id === MENU_IDS.DETAILS) setMode("details");
+    else if (id === MENU_IDS.LAB && state.labOn) setMode("home");
+    return;
+  }
   if (event.audioEvent) {
     state.voiceAudioLevel = computePcmRmsLevel(event.audioEvent.audioPcm);
     state.voiceSpeakerRole = event.audioEvent.speakerRole ?? "unknown";
     state.voiceDirectionDeg = event.audioEvent.direction ?? null;
-    const now = Date.now();
-    if (state.mode === "voice" && now - lastAudioRenderMs > 300) {
-      lastAudioRenderMs = now;
-      scheduleRender();
+    if (shownMode(state) === "voice" && Date.now() - lastAudioDrawMs > 500) {
+      lastAudioDrawMs = Date.now();
+      draw();
     }
     return;
   }
-
-  // Contextual OS Menu clicks
-  if (event.menuItemClickEvent) {
-    const id = event.menuItemClickEvent.itemID;
-    if (id === MENU_IDS.HOLD) void triggerSoftwareHold("g2_menu");
-    else if (id === MENU_IDS.HOME) switchMode("home");
-    else if (id === MENU_IDS.VOICE_TOGGLE) void toggleAudioMic(state.voiceSource);
-    else if (id === MENU_IDS.FLEET) switchMode("fleet");
-    else if (id === MENU_IDS.MICRODUCK) switchMode("microduck");
-    else if (id === MENU_IDS.DUCK_MOVES) switchMode("duck_moves");
-    else if (id === MENU_IDS.ARM) switchMode("arm");
-    else if (id === MENU_IDS.HEARAURA) switchMode("hearaura");
+  if (event.sysEvent?.imuData) {
+    onImu(event.sysEvent.imuData.z);
     return;
   }
-
-  // Native Even OS List selection (Home Hub via R1 Ring!)
-  if (event.listEvent) {
-    const idx = event.listEvent.currentSelectItemIndex;
-    if (typeof idx === "number" && idx >= 0 && idx < HOME_ITEMS.length) {
-      state.homeIndex = idx;
-      if (event.listEvent.eventType === OsEventTypeList.CLICK_EVENT) {
-        activateHomeIndex(idx);
-        return;
-      }
-      scheduleRender();
-      return;
-    }
+  const part = event.sysEvent ?? event.textEvent ?? event.listEvent;
+  if (!part) return;
+  // The number of a tap, and of the first list row, is 0. The app leaves a 0 out of its message.
+  const type = part.eventType ?? OsEventTypeList.CLICK_EVENT;
+  if (event.listEvent && shownMode(state) === "home") {
+    const index = event.listEvent.currentSelectItemIndex ?? 0;
+    if (index < 0 || index >= HOME_ITEMS.length) return;
+    state.homeIndex = index;
+    if (type === OsEventTypeList.CLICK_EVENT) return activateHomeItem(index);
+    if (type !== OsEventTypeList.DOUBLE_CLICK_EVENT) return draw();
   }
-
-  // IMU Head-Nod confirmation (optional, debounced >= 1.0 s after proposal)
-  if (
-    event.sysEvent?.eventType === OsEventTypeList.IMU_DATA_REPORT &&
-    event.sysEvent.imuData &&
-    state.imuNodEnabled
-  ) {
-    const now = Date.now();
-    const z = event.sysEvent.imuData.z;
-    if (
-      typeof z === "number" &&
-      nodDetector.ingest(z, now) &&
-      now - proposalCreatedAtMs >= MIN_HOLD_CONFIRM_MS &&
-      (state.mode === "duck_moves" || state.mode === "arm")
-    ) {
-      state.lastInputSource = "NOD";
-      void confirmAndExecutePending("head_nod");
-    }
-    return;
-  }
-
-  const src = formatEventSource(event.sysEvent?.eventSource);
-  if (src) {
-    state.lastInputSource = src;
-  }
-
-  const eventType =
-    event.sysEvent?.eventType ??
-    event.textEvent?.eventType ??
-    event.listEvent?.eventType;
-
-  if (eventType === OsEventTypeList.DOUBLE_CLICK_EVENT) {
-    void handleDoubleClickBackOrExit();
-    return;
-  }
-
-  if (eventType === OsEventTypeList.LONG_PRESS_EVENT) {
-    const isLeftTemple =
-      event.sysEvent?.eventSource === EventSourceType.TOUCH_EVENT_FROM_GLASSES_L;
-    const canConfirmPending =
-      !isLeftTemple &&
-      state.liveDispatchArmed &&
-      state.stopMeansConfirmed &&
-      ((state.mode === "duck_moves" && state.lastDuckProposal?.decision === "ALLOW") ||
-        (state.mode === "arm" && state.lastArmProposal?.decision === "ALLOW"));
-
-    if (canConfirmPending) {
-      ringPressStartMs = Date.now();
-      state.ringHoldingConfirm = true;
-      scheduleRender();
-    } else {
-      void triggerSoftwareHold(src ? `hold_${src.toLowerCase()}` : "g2_long_press");
-    }
-    return;
-  }
-
-  if (eventType === OsEventTypeList.LONG_PRESS_RELEASE_EVENT) {
-    if (ringPressStartMs !== null) {
-      const heldMs = Date.now() - ringPressStartMs;
-      ringPressStartMs = null;
-      state.ringHoldingConfirm = false;
-      if (heldMs >= MIN_HOLD_CONFIRM_MS) {
-        void confirmAndExecutePending("ring_hold", heldMs);
-      } else {
-        state.lastExecutionStatus = `Hold too short (${heldMs} ms < ${MIN_HOLD_CONFIRM_MS} ms). Not executed.`;
-        scheduleRender();
-      }
-    }
-    return;
-  }
-
-  if (eventType === OsEventTypeList.CLICK_EVENT) {
-    handleClickAction();
-  } else if (eventType === OsEventTypeList.SCROLL_BOTTOM_EVENT) {
-    stepForward();
-  } else if (eventType === OsEventTypeList.SCROLL_TOP_EVENT) {
-    stepBackward();
-  } else if (eventType === OsEventTypeList.FOREGROUND_ENTER_EVENT) {
-    scheduleRender();
+  if (type === OsEventTypeList.DOUBLE_CLICK_EVENT) void back();
+  else if (type === OsEventTypeList.CLICK_EVENT) tap();
+  else if (type === OsEventTypeList.SCROLL_BOTTOM_EVENT) step(1);
+  else if (type === OsEventTypeList.SCROLL_TOP_EVENT) step(-1);
+  else if (type === OsEventTypeList.FOREGROUND_ENTER_EVENT) {
+    sender?.forget();
+    cell.awake();
+    draw();
   }
 }
 
-async function refreshLocalCaptions(): Promise<void> {
-  const statusEl = el<HTMLParagraphElement>("caption-status");
-  if (!captionUrl) {
-    state.localCaptions = [];
-    statusEl.textContent =
-      "No local caption URL set. On-device notifications from HearAura still work through the Even app.";
-    scheduleRender();
-    return;
+function onImu(z: number | undefined): void {
+  const mode = shownMode(state);
+  if (!state.imuNodEnabled || typeof z !== "number" || !nod.ingest(z, Date.now())) return;
+  if (Date.now() - proposalAtMs >= MIN_HOLD_CONFIRM_MS && (mode === "duck_moves" || mode === "arm")) void confirmMove("head_nod");
+}
+
+function onDevice(status: DeviceStatus): void {
+  const connected = status.connectType === DeviceConnectType.Connected;
+  if (connected && deviceSeen && !state.glassesConnected) sender?.forget();
+  deviceSeen = true;
+  state.glassesConnected = connected;
+  // Worn counts only when the glasses say so now.
+  if (!connected) state.glassesWearing = null;
+  else if (typeof status.isWearing === "boolean") state.glassesWearing = status.isWearing;
+  state.batteryLevel = typeof status.batteryLevel === "number" ? status.batteryLevel : null;
+  draw();
+}
+
+// --- The gate address ---------------------------------------------------------------------------
+
+function saveGate(url: string, token: string): string {
+  try {
+    gateUrl = normalizeLocalEndpointUrl(url);
+  } catch (err) {
+    say(err instanceof Error ? err.message : "This address does not work.");
+    return url;
   }
+  gateToken = token.trim();
+  void writeStored(KEYS.url, gateUrl);
+  void writeStored(KEYS.token, gateToken);
+  if (gateUrl) void writeStored(KEYS.seen, "yes");
+  forgetLab();
+  say(gateUrl ? "Saved on this phone. Asking the gate now." : "The address is removed. No robot is connected.");
+  void (async () => {
+    await cell.connect(gateUrl, gateToken, Boolean(await readStored(KEYS.seen)));
+    await cell.read();
+  })();
+  return gateUrl;
+}
+
+/** Another gate: nothing that was checked or read before counts for it. */
+function forgetLab(): void {
+  startedHere = false;
+  state.lastDuckProposal = null;
+  state.lastArmProposal = null;
+  state.lastExecutionStatus = "";
+  state.liveDispatchArmed = false;
+  state.stopMeansConfirmed = false;
+}
+
+// --- Lab pages ----------------------------------------------------------------------------------
+
+/** The lab pages' own reads: only for the lab page that is open now. */
+async function readLab(): Promise<void> {
+  if (labReading || !labOpen()) return;
+  labReading = true;
+  const url = gateUrl;
+  try {
+    if (state.mode === "fleet" && real()) {
+      const [board, runnerNow] = await Promise.all([pollFleetBoard(url, gateToken), pollAutonomyRunner(url, gateToken)]);
+      if (url !== gateUrl) return;
+      state.fleetBoard = board;
+      state.autonomy = runnerNow.error ? { ...state.autonomy, lastEvent: runnerNow.lastEvent } : runnerNow;
+      if (!runnerNow.error && !runnerNow.running) startedHere = false;
+    } else if ((state.mode === "microduck" || state.mode === "duck_moves") && real()) {
+      const duck = await pollMicroduckTelemetry(url, gateToken);
+      if (url !== gateUrl) return;
+      state.microduckLive = duck;
+    } else if (state.mode === "hearaura" && captionUrl) await readCaptions();
+  } finally {
+    labReading = false;
+  }
+  draw();
+}
+
+async function toggleMic(source: "glasses" | "phone"): Promise<void> {
+  const open = !(state.voiceMicOpen && state.voiceSource === source);
+  state.voiceSource = source;
+  state.voiceMicOpen = false;
+  state.voiceAudioLevel = 0;
+  if (!bridge) state.lastVoiceSummary = "The microphone works only in the Even app.";
+  else {
+    const input = source === "glasses" ? AudioInputSource.Glasses : AudioInputSource.Phone;
+    const ok = await within(bridge.audioControl(open, input), BRIDGE_LIMIT_MS, false);
+    state.voiceMicOpen = open && ok;
+    state.lastVoiceSummary = ok ? "" : "The Even app did not change the microphone.";
+  }
+  draw();
+}
+
+interface Recognizer {
+  lang: string;
+  interimResults: boolean;
+  maxAlternatives: number;
+  onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+  onerror: ((e: { error: string }) => void) | null;
+  start: () => void;
+}
+
+/** The phone's own speech service. Where it works out the words is up to its maker. */
+function listen(): void {
+  const w = window as unknown as Record<string, (new () => Recognizer) | undefined>;
+  const Speech = w.SpeechRecognition ?? w.webkitSpeechRecognition;
+  const note = (text: string): void => {
+    state.lastVoiceSummary = text;
+    draw();
+  };
+  if (!Speech) return note("This phone page has no speech service. Type the phrase.");
+  try {
+    const rec = new Speech();
+    rec.lang = "en-US";
+    rec.interimResults = false;
+    rec.maxAlternatives = 1;
+    rec.onresult = (ev) => {
+      const heard = ev.results?.[0]?.[0]?.transcript ?? "";
+      if (heard) void runPhrase(heard, false);
+    };
+    rec.onerror = () => note("The speech service gave no words. Type the phrase.");
+    rec.start();
+    note("Listening.");
+  } catch {
+    note("The speech service did not start. Type the phrase.");
+  }
+}
+
+async function toggleNod(): Promise<void> {
+  const on = !state.imuNodEnabled;
+  nod.reset();
+  const ok = bridge ? await within(bridge.imuControl(on, ImuReportPace.P200), BRIDGE_LIMIT_MS, false) : false;
+  state.imuNodEnabled = on && ok;
+  say(state.imuNodEnabled ? "A nod now runs a move that was checked." : on ? "The glasses did not switch the nod on." : "The nod is off.");
+  draw();
+}
+
+/** Start, step or stop the runner. On a real gate this comes only from the phone page's buttons. */
+async function runner(action: "start" | "step" | "stop"): Promise<void> {
+  if (!real()) {
+    state.autonomy =
+      action === "stop"
+        ? { ...state.autonomy, running: false, stage: "IDLE", lastEvent: "The practice run stopped." }
+        : stepPracticeAutonomy({ ...state.autonomy, running: true }, state.cell?.status === "hold");
+    return draw();
+  }
+  if (action !== "stop" && !cell.mayAskForMoves) {
+    state.autonomy = { ...state.autonomy, lastEvent: "Not sent. HOLD is on, or the gate was not read in the last 10 seconds." };
+    return draw();
+  }
+  const dryRun = !(state.liveDispatchArmed && state.stopMeansConfirmed);
+  const now = await controlAutonomyRunner(gateUrl, action, dryRun, gateToken);
+  state.autonomy = now.error ? { ...state.autonomy, lastEvent: now.lastEvent } : now;
+  if (!now.error) startedHere = now.running && action !== "stop";
+  draw();
+}
+
+async function heartbeat(): Promise<void> {
+  if (!state.autonomy.running) return;
+  if (!real()) {
+    if (state.glassesWearing === false) return;
+    state.autonomy = stepPracticeAutonomy(state.autonomy, state.cell?.status === "hold");
+    return draw();
+  }
+  if (!startedHere || !gateUrl || !heartbeatAllowed(state)) return;
+  const dryRun = !(state.liveDispatchArmed && state.stopMeansConfirmed);
+  const now = await controlAutonomyRunner(gateUrl, "heartbeat", dryRun, gateToken);
+  state.autonomy = now.error ? { ...state.autonomy, lastEvent: now.lastEvent } : now;
+  if (!now.error && !now.running) startedHere = false;
+  draw();
+}
+
+async function sendMission(title?: string, scopeUri?: string): Promise<void> {
+  const preset = FLEET_MISSION_PRESETS[state.fleetMissionIndex];
+  const mission = title ? { ...preset, title, scopeUri: scopeUri ?? preset.scopeUri } : preset;
+  if (real()) {
+    const res = await dispatchSwarmMission(gateUrl, mission, gateToken);
+    state.autonomy = { ...state.autonomy, lastEvent: res.message };
+    draw();
+    return readLab();
+  }
+  const { role, priority } = mission;
+  const task = { id: `sample-${Date.now()}`, title: mission.title, role, scopeUri: mission.scopeUri, status: "open", priority };
+  state.fleetBoard = { ...state.fleetBoard, tasks: [task, ...state.fleetBoard.tasks.slice(0, 5)] };
+  state.autonomy = { ...state.autonomy, lastEvent: "Practice: the mission is on the sample list." };
+  draw();
+}
+
+async function checkDuck(): Promise<void> {
+  const preset = MICRODUCK_MOVE_PRESETS[state.duckMoveIndex];
+  const index = state.duckMoveIndex;
+  state.lastExecutionStatus = "";
+  const res = real()
+    ? await proposeMicroduckMove(gateUrl, preset, gateToken)
+    : simulatePracticeProposal(preset, state.cell?.status === "hold");
+  if (index !== state.duckMoveIndex) return;
+  state.lastDuckProposal = res;
+  proposalAtMs = Date.now();
+  draw();
+}
+
+async function checkArm(pose: string): Promise<void> {
+  state.lastExecutionStatus = "";
+  state.lastArmProposal = null;
+  draw();
+  state.lastArmProposal = await proposeArmPose(cell.kind === "none" ? "" : gateUrl, pose, gateToken);
+  if (cell.kind === "none" || cell.kind === "starting") {
+    state.lastArmProposal = { ...state.lastArmProposal, ok: false, decision: "NO_ANSWER", planHash: null, summary: "No gate address is saved. Nothing was checked." };
+  }
+  proposalAtMs = Date.now();
+  draw();
+}
+
+/** A person confirmed a checked move: the phone button held for a second, or a nod. Never a long press. */
+async function confirmMove(method: "phone_hold" | "head_nod", holdDurationMs?: number): Promise<void> {
+  const arm = state.mode === "arm";
+  const armPlan = state.lastArmProposal?.ok ? state.lastArmProposal : null;
+  const duckPlan = state.lastDuckProposal?.decision === "ALLOW" ? state.lastDuckProposal : null;
+  if (!real()) {
+    state.lastExecutionStatus = (arm ? armPlan : duckPlan) ? "Practice: nothing was sent. No robot is connected." : "Check the move first.";
+    return draw();
+  }
+  const guard = {
+    liveDispatchArmed: state.liveDispatchArmed,
+    stopMeansConfirmed: state.stopMeansConfirmed,
+    softwareHoldLatched: !cell.mayAskForMoves,
+    proposalIdOrHash: (arm ? armPlan?.planHash : duckPlan?.proposalId) ?? null,
+    confirmationMethod: method,
+    holdDurationMs,
+  };
+  try {
+    if (arm) state.lastExecutionStatus = (await executeArmPlan(gateUrl, armPlan?.planHash ?? null, guard, gateToken)).message;
+    else if (duckPlan) state.lastExecutionStatus = (await executeMicroduckProposal(gateUrl, duckPlan, guard, gateToken)).message;
+    else state.lastExecutionStatus = "Not sent. Check the move first.";
+  } catch (err) {
+    state.lastExecutionStatus = err instanceof Error ? err.message : "Not sent.";
+  }
+  draw();
+}
+
+/** Run a phrase. On a real gate, only a phrase typed or picked on the phone page may start something. */
+async function runPhrase(text: string, onPhone: boolean): Promise<void> {
+  const p = parseVoiceCommand(text);
+  state.lastVoiceTranscript = p.normalized;
+  state.lastVoiceSummary = p.summary;
+  if (p.kind === "hold_all" || p.kind === "fleet_hold_scope") return cell.hold("Graft Assist phrase");
+  if (real() && !onPhone && ["autonomy_start", "autonomy_step", "fleet_dispatch"].includes(p.kind)) {
+    state.lastVoiceSummary = "With a real gate, do this on the phone page.";
+    return draw();
+  }
+  if (p.kind === "autonomy_start" || p.kind === "autonomy_step" || p.kind === "autonomy_stop") {
+    setMode("fleet");
+    return runner(p.kind === "autonomy_start" ? "start" : p.kind === "autonomy_step" ? "step" : "stop");
+  }
+  if (p.kind === "fleet_dispatch") {
+    setMode("fleet");
+    return sendMission(p.missionTitle, p.scopeUri);
+  }
+  if (p.kind === "fleet_status") return setMode("fleet");
+  if (p.kind === "duck_thermal") return setMode("microduck");
+  if (p.kind === "duck_preset") {
+    state.duckMoveIndex = Math.max(0, MICRODUCK_MOVE_PRESETS.findIndex((m) => m.id === p.presetId));
+    setMode("duck_moves");
+    return checkDuck();
+  }
+  if (p.kind === "arm_pose" && p.pose) {
+    setMode("arm");
+    return checkArm(p.pose);
+  }
+  if (p.kind === "hearaura_card") {
+    state.cardIndex = p.cardIndex ?? state.cardIndex;
+    return setMode("hearaura");
+  }
+  if (p.kind === "chat_command") {
+    state.lastVoiceSummary = (await sendNaturalLanguageCommand(gateUrl, p.normalized, gateToken)).reply;
+  }
+  draw();
+}
+
+function saveCaption(url: string): string {
+  try {
+    captionUrl = normalizeLocalEndpointUrl(url);
+  } catch (err) {
+    phone.captionStatus(err instanceof Error ? err.message : "This address does not work.");
+    return url;
+  }
+  void writeStored(KEYS.caption, captionUrl);
+  state.localCaptions = [];
+  if (captionUrl) void readCaptions().then(draw);
+  else phone.captionStatus("No caption address is saved.");
+  return captionUrl;
+}
+
+async function readCaptions(): Promise<void> {
   const snap = await pollLocalCaptionFeed(captionUrl);
-  if (snap.ok) {
-    state.localCaptions = snap.lines;
-    statusEl.textContent =
-      snap.lines.length > 0
-        ? `Loaded ${snap.lines.length} local caption line(s) (zero cloud).`
-        : "Connected to local caption host (0 lines yet).";
-  } else {
-    statusEl.textContent = snap.error ?? "Could not reach local caption host.";
-  }
-  scheduleRender();
+  if (snap.ok) state.localCaptions = snap.lines;
+  phone.captionStatus(snap.ok ? `Caption lines read: ${snap.lines.length}.` : snap.error ?? "The caption page does not answer.");
 }
 
-function toggleLivePolling(): void {
-  const btn = el<HTMLButtonElement>("btn-toggle-poll");
-  if (pollTimer !== null) {
-    window.clearInterval(pollTimer);
-    pollTimer = null;
-    btn.textContent = "Start Live Poll (5s)";
-    return;
-  }
-  if (!gateUrl) {
-    setHoldStatus("Save a local robot-gate URL first before starting live polling.");
-    return;
-  }
-  void refreshAllLive();
-  pollTimer = window.setInterval(() => {
-    if (gateUrl) {
-      void refreshAllLive();
-    }
-    if (state.mode === "hearaura" && captionUrl) {
-      void refreshLocalCaptions();
-    }
-  }, 5000);
-  btn.textContent = "Stop Live Poll";
+// --- Start --------------------------------------------------------------------------------------
+
+function inEvenApp(): boolean {
+  const host = (window as unknown as { flutter_inappwebview?: { callHandler?: unknown } }).flutter_inappwebview;
+  return typeof host?.callHandler === "function";
 }
 
-function wirePhoneEvents(): void {
-  el<HTMLButtonElement>("btn-hold").addEventListener("click", () => {
-    void triggerSoftwareHold("phone_button");
-  });
-  el<HTMLButtonElement>("sim-up").addEventListener("click", () => {
-    state.lastInputSource = "RING";
-    stepBackward();
-  });
-  el<HTMLButtonElement>("sim-down").addEventListener("click", () => {
-    state.lastInputSource = "RING";
-    stepForward();
-  });
-  el<HTMLButtonElement>("sim-click").addEventListener("click", () => {
-    state.lastInputSource = "RING";
-    handleClickAction();
-  });
-  el<HTMLButtonElement>("sim-hold-confirm").addEventListener("click", () => {
-    state.lastInputSource = "RING";
-    if (
-      (state.mode === "duck_moves" && state.lastDuckProposal?.decision === "ALLOW") ||
-      (state.mode === "arm" && state.lastArmProposal?.decision === "ALLOW")
-    ) {
-      void confirmAndExecutePending("ring_hold", 1200);
-    } else {
-      void triggerSoftwareHold("ring_hold_sim");
-    }
-  });
-  el<HTMLButtonElement>("sim-nod").addEventListener("click", () => {
-    state.lastInputSource = "NOD";
-    void confirmAndExecutePending("head_nod");
-  });
-  el<HTMLButtonElement>("sim-exit").addEventListener("click", () => {
-    void handleDoubleClickBackOrExit();
-  });
-
-  el<HTMLButtonElement>("btn-reset-practice").addEventListener("click", () => {
-    state.practiceHoldLatched = false;
-    state.holdBanner = "";
-    state.fleetBoard = { ...state.fleetBoard, scopeHeldUris: [] };
-    setHoldStatus("Practice HOLD reset (live robot HOLD releases only at the robot).");
-    scheduleRender();
-  });
-  el<HTMLButtonElement>("btn-toggle-nod").addEventListener("click", () => {
-    void toggleImuNod();
-  });
-
-  // Voice buttons
-  el<HTMLButtonElement>("btn-voice-g2").addEventListener("click", () => {
-    void toggleAudioMic("glasses");
-  });
-  el<HTMLButtonElement>("btn-voice-phone").addEventListener("click", () => {
-    void toggleAudioMic("phone");
-  });
-  el<HTMLButtonElement>("btn-voice-speech").addEventListener("click", () => {
-    startWebSpeechOnce();
-  });
-  el<HTMLFormElement>("voice-form").addEventListener("submit", (evt) => {
-    evt.preventDefault();
-    const input = el<HTMLInputElement>("voice-input");
-    const text = input.value.trim();
-    if (text) {
-      input.value = "";
-      void executeVoiceUtterance(text, "typed");
-    }
-  });
-
-  // Fleet & Autonomy buttons
-  el<HTMLButtonElement>("btn-fleet-source").addEventListener("click", () => {
-    state.fleetUseLive = !state.fleetUseLive;
-    if (!state.fleetUseLive) {
-      state.fleetBoard = createPracticeFleetBoard();
-      state.autonomy = createInitialAutonomySnapshot();
-      scheduleRender();
-    } else {
-      void refreshAllLive();
-    }
-  });
-  el<HTMLButtonElement>("btn-auto-start").addEventListener("click", () => {
-    void runAutonomyAction("start");
-  });
-  el<HTMLButtonElement>("btn-auto-step").addEventListener("click", () => {
-    void runAutonomyAction("step");
-  });
-  el<HTMLButtonElement>("btn-auto-stop").addEventListener("click", () => {
-    void runAutonomyAction("stop");
-  });
-  el<HTMLButtonElement>("btn-fleet-hold").addEventListener("click", () => {
-    void executeVoiceUtterance("hold aisle a", "fleet_btn");
-  });
-  el<HTMLButtonElement>("btn-dispatch-mission").addEventListener("click", () => {
-    void dispatchSelectedMission();
-  });
-
-  // Microduck buttons
-  el<HTMLButtonElement>("btn-duck-source").addEventListener("click", () => {
-    state.microduckUseLive = !state.microduckUseLive;
-    if (state.microduckUseLive && gateUrl) {
-      void refreshAllLive();
-    } else {
-      scheduleRender();
-    }
-  });
-  el<HTMLButtonElement>("btn-duck-refresh").addEventListener("click", () => {
-    if (state.microduckUseLive) {
-      void refreshAllLive();
-    } else {
-      state.microduckIndex =
-        (state.microduckIndex + 1) % MICRODUCK_PRACTICE_SCENARIOS.length;
-      scheduleRender();
-    }
-  });
-  el<HTMLButtonElement>("btn-duck-propose").addEventListener("click", () => {
-    void runSelectedDuckProposal();
-  });
-  el<HTMLButtonElement>("btn-duck-execute").addEventListener("click", () => {
-    void confirmAndExecutePending("phone_hold", 1200);
-  });
-
-  // Tabs
-  document
-    .querySelectorAll<HTMLButtonElement>(".tab[data-mode]")
-    .forEach((tab) => {
-      tab.addEventListener("click", () => {
-        const mode = tab.dataset.mode as HudMode | undefined;
-        if (mode) {
-          switchMode(mode);
-        }
-      });
-    });
-
-  // Gate & Arm setup
-  el<HTMLInputElement>("chk-stop-means").addEventListener("change", (evt) => {
-    state.stopMeansConfirmed = (evt.target as HTMLInputElement).checked;
-    if (!state.stopMeansConfirmed) {
-      state.liveDispatchArmed = false;
-      el<HTMLInputElement>("chk-live-dispatch").checked = false;
-    }
-    scheduleRender();
-  });
-  el<HTMLInputElement>("chk-live-dispatch").addEventListener("change", (evt) => {
-    const want = (evt.target as HTMLInputElement).checked;
-    if (want && !state.stopMeansConfirmed) {
-      (evt.target as HTMLInputElement).checked = false;
-      setHoldStatus("Confirm the physical stop means checkbox first before arming Live Dispatch.");
-      return;
-    }
-    state.liveDispatchArmed = want;
-    setHoldStatus(
-      want
-        ? "Live Dispatch ARMED (0 PL/SIL). Two-step propose + >=1s Ring hold or Nod still required."
-        : "Live Dispatch OFF (L0_OBSERVE dry-run mode)."
-    );
-    scheduleRender();
-  });
-
-  el<HTMLFormElement>("gate-form").addEventListener("submit", (evt) => {
-    evt.preventDefault();
-    const urlInput = el<HTMLInputElement>("gate-url");
-    const tokInput = el<HTMLInputElement>("gate-token");
-    try {
-      gateUrl = normalizeLocalEndpointUrl(urlInput.value);
-      urlInput.value = gateUrl;
-      gateToken = tokInput.value.trim();
-      void writeStored(STORAGE_GATE_URL, gateUrl);
-      void writeStored(STORAGE_GATE_TOKEN, gateToken);
-      setHoldStatus(
-        gateUrl
-          ? `Saved local robot-gate URL: ${gateUrl}`
-          : "Cleared local robot-gate URL (Practice mode active)."
-      );
-      void refreshAllLive();
-    } catch (err) {
-      setHoldStatus(err instanceof Error ? err.message : "Invalid URL.");
-    }
-  });
-
-  el<HTMLButtonElement>("btn-toggle-poll").addEventListener("click", toggleLivePolling);
-  el<HTMLButtonElement>("btn-arm-home").addEventListener("click", () => {
-    void proposeArmPose(gateUrl, "home", gateToken).then((res) => {
-      state.lastArmProposal = res;
-      proposalCreatedAtMs = Date.now();
-      scheduleRender();
-    });
-  });
-  el<HTMLButtonElement>("btn-arm-ready").addEventListener("click", () => {
-    void proposeArmPose(gateUrl, "ready", gateToken).then((res) => {
-      state.lastArmProposal = res;
-      proposalCreatedAtMs = Date.now();
-      scheduleRender();
-    });
-  });
-  el<HTMLButtonElement>("btn-arm-exec").addEventListener("click", () => {
-    void confirmAndExecutePending("phone_hold", 1200);
-  });
-
-  // HearAura caption form
-  el<HTMLFormElement>("caption-form").addEventListener("submit", (evt) => {
-    evt.preventDefault();
-    const input = el<HTMLInputElement>("caption-url");
-    try {
-      captionUrl = normalizeLocalEndpointUrl(input.value);
-      input.value = captionUrl;
-      void writeStored(STORAGE_CAPTION_URL, captionUrl);
-      void refreshLocalCaptions();
-    } catch (err) {
-      el<HTMLParagraphElement>("caption-status").textContent =
-        err instanceof Error ? err.message : "Invalid URL.";
-    }
-  });
-  el<HTMLButtonElement>("btn-clear-caption").addEventListener("click", () => {
-    captionUrl = "";
-    el<HTMLInputElement>("caption-url").value = "";
-    void writeStored(STORAGE_CAPTION_URL, "");
-    void refreshLocalCaptions();
-  });
+async function loadSaved(): Promise<void> {
+  const [url, token, caption, seen, lab] = await Promise.all(
+    [KEYS.url, KEYS.token, KEYS.caption, KEYS.seen, KEYS.lab].map(readStored),
+  );
+  // A person who saved an address meanwhile wins.
+  if (cell.kind === "real" && gateUrl && url !== gateUrl && readHere(KEYS.url) === gateUrl) return;
+  gateUrl = url;
+  gateToken = token;
+  captionUrl = caption;
+  state.labOn = lab === "on";
+  phone.fill(url, token, caption);
+  if (url && !seen) void writeStored(KEYS.seen, "yes");
+  await cell.connect(url, token, Boolean(seen));
+  void cell.read();
 }
 
 async function boot(): Promise<void> {
-  wirePhoneEvents();
-  renderPhoneUi();
+  draw();
+  setInterval(() => void cell.read(), READ_EVERY_MS);
+  setInterval(() => {
+    cell.tick();
+    draw();
+  }, 1000);
+  setInterval(() => void heartbeat(), 5000);
+  setInterval(() => void readLab(), LAB_EVERY_MS);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) cell.awake();
+  });
 
-  try {
-    bridge = await waitForEvenAppBridge();
-    bridgeHostActive = hasFlutterBridge();
-  } catch {
-    bridge = null;
-    bridgeHostActive = false;
-  }
-
-  gateUrl = await readStored(STORAGE_GATE_URL);
-  gateToken = await readStored(STORAGE_GATE_TOKEN);
-  captionUrl = await readStored(STORAGE_CAPTION_URL);
-  const savedMode = await readStored(STORAGE_MODE);
-  if (
-    savedMode === "home" ||
-    savedMode === "voice" ||
-    savedMode === "fleet" ||
-    savedMode === "microduck" ||
-    savedMode === "duck_moves" ||
-    savedMode === "arm" ||
-    savedMode === "hearaura" ||
-    savedMode === "safety"
-  ) {
-    state.mode = savedMode;
-  }
-  el<HTMLInputElement>("gate-url").value = gateUrl;
-  el<HTMLInputElement>("gate-token").value = gateToken;
-  el<HTMLInputElement>("caption-url").value = captionUrl;
-
-  if (bridge && bridgeHostActive) {
-    setBridgePill("Even Bridge Active");
-    bridge.onEvenHubEvent(handleEvenHubEvent);
-    bridge.onDeviceStatusChanged((status) => {
-      state.glassesConnected = status.connectType === DeviceConnectType.Connected;
-      state.glassesWearing =
-        typeof status.isWearing === "boolean" ? status.isWearing : state.glassesWearing;
-      state.batteryLevel =
-        typeof status.batteryLevel === "number" ? status.batteryLevel : null;
-      if (!state.glassesConnected && state.autonomy.running) {
-        state.autonomy = {
-          ...state.autonomy,
-          wearingPaused: true,
-          lastEvent: "Glasses disconnected: deadman heartbeat paused.",
-        };
-      }
-      scheduleRender();
-    });
-    try {
-      const info = await bridge.getDeviceInfo();
-      if (info?.status) {
-        state.glassesConnected =
-          info.status.connectType === DeviceConnectType.Connected;
-        state.glassesWearing =
-          typeof info.status.isWearing === "boolean"
-            ? info.status.isWearing
-            : null;
-        state.batteryLevel =
-          typeof info.status.batteryLevel === "number"
-            ? info.status.batteryLevel
-            : null;
-      }
-    } catch {
-      // Optional device info query.
-    }
-    await pushHudToGlasses();
-  } else {
-    setBridgePill("Browser Preview");
-  }
-
-  if (gateUrl) {
-    await refreshAllLive();
-  } else {
-    scheduleRender();
-  }
+  // An address kept in this page can be watched at once. The Even app's own storage comes later.
+  if (readHere(KEYS.url)) await loadSaved();
+  const connecting = waitForEvenAppBridge().then(async (found) => {
+    if (!inEvenApp()) return;
+    bridge = found;
+    sender = new LensSender(found, () => draw());
+    found.onEvenHubEvent(onEvent);
+    found.onDeviceStatusChanged(onDevice);
+    draw();
+    void loadSaved();
+    const info = await within(found.getDeviceInfo(), BRIDGE_LIMIT_MS, null);
+    if (info?.status && !deviceSeen) onDevice(info.status);
+  });
+  await within(connecting, START_LIMIT_MS, undefined);
+  if (cell.kind === "starting" && !bridge) await loadSaved();
 }
 
 void boot();

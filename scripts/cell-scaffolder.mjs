@@ -121,12 +121,137 @@ function extractYamlScalar(text, key) {
   return m ? m[1].trim() : null;
 }
 
-function extractYamlPair(text, key) {
-  if (!text) return null;
-  const m = new RegExp(`^\\s*${key}:\\s*\\[\\s*([^\\]]+)\\s*\\]`, "m").exec(text);
-  if (!m) return null;
-  const nums = m[1].split(",").map((s) => Number(s.trim()));
-  return nums.length === 2 && nums.every(Number.isFinite) ? nums : null;
+/**
+ * The part of YAML that ROBOT.md and gate.yaml use: maps, lists in both styles (`[a, b]`, or one
+ * `- item` per line), and plain values. A line it does not know (a comment, prose) is skipped.
+ */
+function parseYamlLite(text) {
+  const lines = String(text || "").split(/\r?\n/)
+    .map((l) => ({ indent: l.length - l.trimStart().length, body: l.trim() }))
+    .filter((l) => l.body && !l.body.startsWith("#") && l.body !== "---");
+  const KEY = /^(?:"([^"]+)"|([A-Za-z_][\w.-]*)):(?:\s+(.*))?$/;
+  const scalar = (raw) => {
+    const v = raw.trim();
+    if (/^\[.*\]$/.test(v)) return v.slice(1, -1).trim() ? v.slice(1, -1).split(",").map(scalar) : [];
+    const q = /^(["'])(.*)\1$/.exec(v);
+    if (q) return q[2];
+    const plain = v.replace(/\s+#.*$/, "");
+    return plain !== "" && Number.isFinite(Number(plain)) ? Number(plain) : plain;
+  };
+  let i = 0;
+  const isItem = (l) => l.body === "-" || l.body.startsWith("- ");
+  const block = (indent) => {
+    if (i < lines.length && isItem(lines[i])) {
+      const list = [];
+      while (i < lines.length && lines[i].indent === indent && isItem(lines[i])) {
+        const rest = lines[i].body.slice(1).trimStart();
+        if (KEY.test(rest)) {
+          const inner = indent + lines[i].body.length - rest.length;
+          lines[i] = { indent: inner, body: rest };
+          list.push(block(inner));
+        } else {
+          i += 1;
+          list.push(rest ? scalar(rest) : block(i < lines.length ? lines[i].indent : 0));
+        }
+      }
+      return list;
+    }
+    const map = {};
+    while (i < lines.length && lines[i].indent >= indent) {
+      const m = lines[i].indent === indent && !isItem(lines[i]) ? KEY.exec(lines[i].body) : null;
+      i += 1;
+      if (!m) continue;
+      const key = m[1] ?? m[2];
+      if (m[3] !== undefined && !/^(#|[|>][+-]?$)/.test(m[3])) map[key] ??= scalar(m[3]);
+      else if (i < lines.length && (lines[i].indent > indent || (lines[i].indent === indent && isItem(lines[i])))) map[key] ??= block(lines[i].indent);
+    }
+    return map;
+  };
+  return lines.length ? block(lines[0].indent) : {};
+}
+
+const numbers = (v, n) => (Array.isArray(v) && v.length === n && v.every((x) => typeof x === "number" && Number.isFinite(x)) ? v : null);
+const positive = (v) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null);
+
+/** The limits written in a ROBOT.md, whoever made it. What is not there, or cannot be read, is null. */
+function readRobotMdLimits(robotMdText) {
+  const doc = parseYamlLite(String(robotMdText || "").split(/^---\s*$\n\n?#\s/m)[0]);
+  const embodiments = doc.embodiments && typeof doc.embodiments === "object" ? doc.embodiments : {};
+  const embodiment = Object.keys(embodiments)[0] ?? null;
+  const own = embodiment ? embodiments[embodiment] : doc;
+  const mm = doc.physics?.workspace?.bounds_mm ?? doc.workspace?.bounds_mm;
+  const box = own?.workspace_box_m ?? mm;
+  const axes = ["x", "y", "z"].map((k) => numbers(box?.[k], 2)?.map((v) => (box === mm ? v / 1000 : v)));
+  const workspace = axes.every(Boolean) ? { min_m: axes.map((p) => p[0]), max_m: axes.map((p) => p[1]) } : null;
+  const boxes = own?.exclusion_boxes_m;
+  const keepOuts = boxes === undefined ? [] : Array.isArray(boxes)
+    ? boxes.map((k, i) => ({ id: String(k?.name ?? k?.id ?? `keepout_${i + 1}`), min_m: numbers(k?.min_m ?? k?.min, 3), max_m: numbers(k?.max_m ?? k?.max, 3) }))
+    : [null];
+  return {
+    embodiment,
+    workspace: isValidBox(workspace) ? workspace : null,
+    keepOuts: keepOuts.every((k) => k && isValidBox(k)) ? keepOuts : null,
+    maxVelocityMps: positive(own?.max_tcp_velocity_mps ?? own?.limits?.max_tcp_velocity_mps),
+    maxForceN: positive(own?.max_contact_force_n ?? own?.limits?.max_contact_force_n),
+  };
+}
+
+/**
+ * Speed and force that set-up signs, when they are not the preset's own. For the SO-ARM101 the
+ * lower pair is the owner's decision (2026-12-21); the setup card has always shown these.
+ */
+const SIGNED_LIMITS = Object.freeze({ "so-arm101": Object.freeze({ maxVelocityMps: 0.15, maxForceN: 15 }) });
+
+/** The limits a scaffold with these choices would sign. The setup card shows these, not a table of its own. */
+export function plannedBounds({ preset = "demo-arm", mountHeightMm = 0, addChassisKeepOut = false, cncTendingTemplate = "none" } = {}) {
+  const presetId = normalizePresetId(preset);
+  const presetObj = getPreset(presetId);
+  const workspace = { min_m: presetObj.workspace.min_m.map(Number), max_m: presetObj.workspace.max_m.map(Number) };
+  const keepOuts = presetObj.keepOuts.map((k) => ({ id: k.id, min_m: k.min_m.map(Number), max_m: k.max_m.map(Number) }));
+  const parsedMountMm = Number(mountHeightMm);
+  if (Number.isFinite(parsedMountMm) && parsedMountMm > 5) {
+    const floorZ = -Math.round(parsedMountMm) / 1000;
+    workspace.min_m[2] = Math.min(workspace.min_m[2], floorZ);
+    for (let i = keepOuts.length - 1; i >= 0; i -= 1) {
+      if (/tabletop|floor|bench_plane/i.test(keepOuts[i].id) && keepOuts[i].max_m[2] >= -0.005) keepOuts.splice(i, 1);
+    }
+    if (addChassisKeepOut) keepOuts.push({ id: "chassis_deck", min_m: [-0.14, -0.12, floorZ], max_m: [0.10, 0.12, 0.0] });
+  }
+  for (const ko of buildCncTendingKeepOuts(cncTendingTemplate, workspace)) {
+    const existingIdx = keepOuts.findIndex((k) => k.id === ko.id);
+    if (existingIdx >= 0) keepOuts[existingIdx] = ko;
+    else keepOuts.push(ko);
+  }
+  const limits = { ...(SIGNED_LIMITS[presetId] || { maxVelocityMps: presetObj.limits.maxVelocityMps, maxForceN: presetObj.limits.maxForceN }) };
+  return { workspace, keepOuts, limits };
+}
+
+/** What a scaffold writes. A copy of each one that is already there is kept first. */
+const SCAFFOLD_FILES = Object.freeze([
+  "ROBOT.md", "envelope.json", ".robot-gate/envelope.json", "gate.yaml",
+  "foreseen_changes.yaml", "hardware_safety_boundary.json", "gateway/bearers.yaml",
+  "gateway/start-gateway.sh", ".robot-gate/trust_ladder.json", ".robot-gate/gate_receipt.json",
+]);
+
+/** Copy the files a scaffold would replace into a dated folder. Returns that folder, or null when there were none. */
+function keepOldCellFiles(absDir) {
+  const old = SCAFFOLD_FILES.filter((rel) => fs.existsSync(path.join(absDir, rel)));
+  if (old.length === 0) return null;
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const rel = path.join(".robot-gate", "replaced", stamp);
+  for (const f of old) {
+    const to = path.join(absDir, rel, f);
+    fs.mkdirSync(path.dirname(to), { recursive: true, mode: 0o700 });
+    fs.copyFileSync(path.join(absDir, f), to);
+  }
+  return rel;
+}
+
+/** A file is signed when it carries a signature, not because it was written beside one. */
+function carriesSignature(absDir, rel) {
+  const text = safeReadText(path.join(absDir, rel)) || "";
+  if (rel.endsWith(".json")) return Boolean(safeReadJson(path.join(absDir, rel))?.signature);
+  return SIG_FOOTER_RE.test(text) || /^# FORESEEN-SIG /m.test(text);
 }
 
 function resolveConfiguredPath(absDir, gateYaml, keys, fallbackRel) {
@@ -1038,7 +1163,7 @@ ${toolsYaml}
 - **Organization:** ${organization}
 - **Preset:** \`${presetId}\` (${presetObj.label})
 - **Driver:** \`${presetObj.driver}\` (${presetObj.dof}-DoF, frame \`${presetObj.frameId || "base_link"}\`)
-- **Starting Trust Tier:** \`${trustLevel}\` (0% physical actuation until human promotes after physical ISO 13850 E-stop verification)
+- **Starting Trust Tier:** \`${trustLevel}\` (looks only, no moves, until a person raises it)
 
 ## Signed Workspace Envelope (metres)
 
@@ -1441,6 +1566,7 @@ export function scaffoldCell({
     ...(enableMicroHead !== undefined ? { microHead: Boolean(enableMicroHead) } : {}),
   };
   const absDir = path.resolve(workspaceDir);
+  const replacedDir = keepOldCellFiles(absDir);
   ensureDir(path.join(absDir, ".robot-gate", "keys"));
   ensureDir(path.join(absDir, "gateway"));
 
@@ -1450,25 +1576,8 @@ export function scaffoldCell({
   const resolvedOrg = organization?.trim() || "Graft Robotics Lab";
   const kp = ensureCellKeypair(absDir);
 
-  const workspace = { min_m: presetObj.workspace.min_m.map(Number), max_m: presetObj.workspace.max_m.map(Number) };
-  const keepOuts = presetObj.keepOuts.map((k) => ({ id: k.id, min_m: k.min_m.map(Number), max_m: k.max_m.map(Number) }));
-  const parsedMountMm = Number(mountHeightMm);
-  if (Number.isFinite(parsedMountMm) && parsedMountMm > 5) {
-    const floorZ = -Math.round(parsedMountMm) / 1000;
-    workspace.min_m[2] = Math.min(workspace.min_m[2], floorZ);
-    for (let i = keepOuts.length - 1; i >= 0; i -= 1) {
-      if (/tabletop|floor|bench_plane/i.test(keepOuts[i].id) && keepOuts[i].max_m[2] >= -0.005) keepOuts.splice(i, 1);
-    }
-    if (addChassisKeepOut) keepOuts.push({ id: "chassis_deck", min_m: [-0.14, -0.12, floorZ], max_m: [0.10, 0.12, 0.0] });
-  }
   const resolvedCncTemplate = String(cncTendingTemplate || "none").trim().toLowerCase() || "none";
-  const cncKeepOuts = buildCncTendingKeepOuts(resolvedCncTemplate, workspace);
-  for (const ko of cncKeepOuts) {
-    const existingIdx = keepOuts.findIndex((k) => k.id === ko.id);
-    if (existingIdx >= 0) keepOuts[existingIdx] = ko;
-    else keepOuts.push(ko);
-  }
-  const limits = { maxVelocityMps: presetObj.limits.maxVelocityMps, maxForceN: presetObj.limits.maxForceN };
+  const { workspace, keepOuts, limits } = plannedBounds({ preset: presetId, mountHeightMm, addChassisKeepOut, cncTendingTemplate: resolvedCncTemplate });
 
   const robotMdSigned = signRobotMdContent(
     renderRobotMdBody({ cellName: resolvedCellName, organization: resolvedOrg, presetId, presetObj, workspace, keepOuts, limits, trustLevel: "L0_OBSERVE" }),
@@ -1491,7 +1600,11 @@ export function scaffoldCell({
   const tokenHex = crypto.randomBytes(24).toString("hex");
   writeAtomic(path.join(absDir, "gateway", "bearers.yaml"), renderBearersYaml({ cellName: resolvedCellName, tokenHex, tokenSha256: sha256Hex(`graft_l0_${tokenHex}`) }), 0o600);
   writeAtomic(path.join(absDir, "gateway", "start-gateway.sh"), renderStartGatewayScript(), 0o755);
-  writeJsonAtomic(path.join(absDir, ".robot-gate", "trust_ladder.json"), buildTrustLadderInit("cell_scaffold_init"), 0o644);
+  // A ladder that robot-gate wrote stays the gate's own: it is lowered to L0, not replaced.
+  const ladderPath = path.join(absDir, ".robot-gate", "trust_ladder.json");
+  const oldLadder = safeReadJson(ladderPath);
+  if (isGateTrustFile(oldLadder)) demoteGateTrustFile(ladderPath, oldLadder, "L0_OBSERVE", "cell_scaffold_init");
+  else writeJsonAtomic(ladderPath, buildTrustLadderInit("cell_scaffold_init"), 0o644);
 
   // .robot-gate/gate_receipt.json (pqc-hybrid-v1 signed L0 home-pose receipt)
   const initialEval = evaluateSweptPlan({
@@ -1516,20 +1629,19 @@ export function scaffoldCell({
 
   const auditEntry = appendAuditEntry(absDir, "CELL_SCAFFOLDED", {
     cellName: resolvedCellName, organization: resolvedOrg, preset: presetId, cncTendingTemplate: resolvedCncTemplate, trustLevel: "L0_OBSERVE",
-    kid: kp.kid, robotMdSha256, envelopeSha256: signedEnvelope.signature.sha256, receiptId: signedReceipt.receiptId,
+    kid: kp.kid, robotMdSha256, envelopeSha256: signedEnvelope.signature.sha256, receiptId: signedReceipt.receiptId, replacedDir,
   }, "cell-scaffolder");
+  const files = [...SCAFFOLD_FILES, CELL_PRIVATE_KEY_REL, CELL_PUBLIC_KEY_REL, ".robot-gate/audit_log.jsonl"];
 
   return {
     ok: true, workspaceDir: absDir, cellName: resolvedCellName, organization: resolvedOrg, preset: presetId,
     cncTendingTemplate: resolvedCncTemplate, keepOutIds: keepOuts.map((k) => k.id),
     kid: kp.kid, robotMdSha256, envelopeSha256: signedEnvelope.signature.sha256,
     receipt: signedReceipt, auditEntry, ossStack: readOssStackStatus(absDir),
-    files: [
-      "ROBOT.md", "envelope.json", ".robot-gate/envelope.json", "gate.yaml",
-      "foreseen_changes.yaml", "hardware_safety_boundary.json", "gateway/bearers.yaml",
-      "gateway/start-gateway.sh", CELL_PRIVATE_KEY_REL, CELL_PUBLIC_KEY_REL,
-      ".robot-gate/trust_ladder.json", ".robot-gate/gate_receipt.json", ".robot-gate/audit_log.jsonl",
-    ],
+    signedLimits: { workspace, keepOuts, limits },
+    replacedDir,
+    files,
+    signedFiles: SCAFFOLD_FILES.filter((f) => carriesSignature(absDir, f)),
   };
 }
 
@@ -1552,19 +1664,32 @@ export function updateBoundsAndResign({ workspaceDir, workspace, keepOuts, limit
 
   const existingEnv = safeReadJson(path.join(absDir, ".robot-gate", "envelope.json")) || safeReadJson(path.join(absDir, "envelope.json"));
   const existingRobotMd = safeReadText(path.join(absDir, "ROBOT.md"));
-  const presetId = normalizePresetId(existingEnv?.preset || extractYamlScalar(existingRobotMd, "preset") || "demo-arm");
+  const signedNow = readSignedBounds(existingEnv, existingRobotMd);
+  if (signedNow.problem) return { ok: false, code: "BOUNDS_UNREADABLE", error: signedNow.problem };
+  const presetId = presetOfCell(existingEnv, existingRobotMd, safeReadText(path.join(absDir, "gate.yaml")));
   const presetObj = getPreset(presetId);
   const cellName = existingEnv?.cell_name || extractYamlScalar(existingRobotMd, "cell_name") || `${presetId}-cell-01`;
   const organization = existingEnv?.organization || extractYamlScalar(existingRobotMd, "organization") || "Graft Robotics Lab";
 
-  const oldEnvelope = existingEnv ? { workspace: existingEnv.workspace, keepOuts: existingEnv.keep_outs || existingEnv.keepOuts || [] } : { workspace: presetObj.workspace, keepOuts: presetObj.keepOuts };
-  const oldLimits = { maxVelocityMps: existingEnv?.limits?.max_velocity_mps ?? presetObj.limits.maxVelocityMps, maxForceN: existingEnv?.limits?.max_force_n ?? presetObj.limits.maxForceN };
+  const oldEnvelope = { workspace: signedNow.workspace, keepOuts: signedNow.keepOuts };
+  const oldLimits = signedNow.limits;
   const nextLimits = {
     maxVelocityMps: limits?.maxVelocityMps !== undefined ? Number(limits.maxVelocityMps) : oldLimits.maxVelocityMps,
     maxForceN: limits?.maxForceN !== undefined ? Number(limits.maxForceN) : oldLimits.maxForceN,
   };
   if (!Number.isFinite(nextLimits.maxVelocityMps) || nextLimits.maxVelocityMps <= 0 || !Number.isFinite(nextLimits.maxForceN) || nextLimits.maxForceN <= 0) {
     return { ok: false, code: "NON_FINITE_COMMAND", error: "Velocity and force limits must be positive finite numbers" };
+  }
+
+  const surgicalBody = patchExistingRobotMdBounds(existingRobotMd, normalizedWs);
+  if (surgicalBody === null && existingRobotMd) {
+    // ROBOT.md is written new below. Approver phones, stop devices and more than one arm would be lost.
+    const keysOf = (text) => new Set([...text.matchAll(/^\s*(?:- )?([A-Za-z_][\w-]*):(?:\s|$)/gm)].map((m) => m[1]));
+    const known = keysOf(renderRobotMdBody({ cellName, organization, presetId, presetObj, workspace: normalizedWs, keepOuts: [{ id: "k", min_m: [0, 0, 0], max_m: [1, 1, 1] }], limits: oldLimits }));
+    const lost = [...keysOf(existingRobotMd)].filter((k) => !known.has(k));
+    if (lost.length > 0) {
+      return { ok: false, code: "ROBOT_MD_HAS_MORE", error: `This ROBOT.md holds entries that a save from here would delete (${lost.slice(0, 6).join(", ")}). Nothing was changed. Edit the limits in ROBOT.md, then sign it: robot-gate sign --dir ${absDir}` };
+    }
   }
 
   const diff = computeBoundsDiff(oldEnvelope, { workspace: normalizedWs, keepOuts: normalizedKeepOuts }, oldLimits, nextLimits);
@@ -1581,7 +1706,6 @@ export function updateBoundsAndResign({ workspaceDir, workspace, keepOuts, limit
     if (!isGateTrustFile(trustLadder)) writeJsonAtomic(trustLadderPath, trustLadder, 0o644);
   }
 
-  const surgicalBody = patchExistingRobotMdBounds(existingRobotMd, normalizedWs);
   const bodyToSign = surgicalBody !== null
     ? surgicalBody
     : renderRobotMdBody({ cellName, organization, presetId, presetObj, workspace: normalizedWs, keepOuts: normalizedKeepOuts, limits: nextLimits, trustLevel: trustLadder.level });
@@ -1810,7 +1934,7 @@ function projectEnvelopeBounds(envObj) {
   };
 }
 
-function assembleCellState({ absDir, initialized, cellName, presetId, cellUrl, gatewayUrl, trust, runtime, workspace, keepOuts, limits, tcp_m, joints, charter, receipts, auditChainValid }) {
+function assembleCellState({ absDir, initialized, cellName, presetId, cellUrl, gatewayUrl, trust, runtime, workspace, keepOuts, limits, tcp_m, joints, charter, receipts, auditChainValid, boundsProblem = null }) {
   const hw = runtime.hardware || { serialPorts: [], cameras: [], bridgeReachable: false, gatewayReachable: false };
   return {
     workspaceDir: absDir,
@@ -1829,6 +1953,7 @@ function assembleCellState({ absDir, initialized, cellName, presetId, cellUrl, g
     safetyNotice: SAFETY_NOTICE,
     envelope: { workspace, keepOuts },
     limits,
+    boundsProblem,
     tcp_m,
     joints,
     hardware: {
@@ -1843,6 +1968,51 @@ function assembleCellState({ absDir, initialized, cellName, presetId, cellUrl, g
     lastProposal: runtime.lastProposal || null,
     ossStack: readOssStackStatus(absDir, { gatewayReachable: Boolean(hw.gatewayReachable) }),
     bench: buildBenchInfo(absDir, presetId, cellUrl),
+  };
+}
+
+/** Which arm a cell on disk is for, from the first of its files that names one the Workbench knows. */
+function presetOfCell(envDisk, robotMdText, gateYamlText) {
+  const embodiments = parseYamlLite(robotMdText).embodiments;
+  const names = [
+    envDisk?.preset, extractYamlScalar(robotMdText, "preset"), extractYamlScalar(robotMdText, "model"),
+    extractYamlScalar(gateYamlText, "preset"), extractYamlScalar(gateYamlText, "embodiment"),
+    ...(embodiments && typeof embodiments === "object" ? Object.keys(embodiments) : []),
+  ];
+  const known = names.map((n) => (n ? normalizePresetId(n) : null)).filter((id) => id && id !== "demo-arm");
+  return known[0] || "demo-arm";
+}
+
+/**
+ * The limits a cell on disk is signed with: envelope.json first, then ROBOT.md. A preset's numbers
+ * never stand in for them. What cannot be read makes `problem`, and then every move is refused.
+ */
+function readSignedBounds(envDisk, robotMdText) {
+  const md = readRobotMdLimits(robotMdText);
+  const zones = Array.isArray(envDisk?.workspace?.zones) ? envDisk.workspace.zones : [];
+  const asBox = (b) => ({ min_m: b.min_m.map(Number), max_m: b.max_m.map(Number) });
+  const keepIn = zones.find((z) => z?.kind === "keep_in" && isValidBox(z.box));
+  const workspace = isValidBox(envDisk?.workspace) ? envDisk.workspace : keepIn ? asBox(keepIn.box) : md.workspace;
+
+  const listed = Array.isArray(envDisk?.keep_outs) ? envDisk.keep_outs : Array.isArray(envDisk?.keepOuts) ? envDisk.keepOuts : null;
+  const keepOuts = listed
+    ? listed.map((k) => ({ id: k.id, min_m: k.min_m, max_m: k.max_m }))
+    : zones.length > 0
+      ? zones.filter((z) => z && (z.kind === "keep_out" || z.kind === "exclusion") && isValidBox(z.box))
+        .map((z, idx) => ({ id: String(z.id || `keepout_${idx + 1}`), ...asBox(z.box) }))
+      : md.keepOuts;
+  const maxVelocityMps = positive(Number(envDisk?.limits?.max_velocity_mps ?? envDisk?.motion?.max_speed_mps)) ?? md.maxVelocityMps;
+  const maxForceN = positive(Number(envDisk?.limits?.max_force_n ?? envDisk?.force?.max_contact_force_n)) ?? md.maxForceN;
+
+  const missing = [
+    !workspace && "the workspace box", !keepOuts && "the keep-out boxes",
+    !maxVelocityMps && "the speed limit", !maxForceN && "the force limit",
+  ].filter(Boolean);
+  return {
+    workspace: workspace || { min_m: [0, 0, 0], max_m: [0, 0, 0] },
+    keepOuts: keepOuts || [],
+    limits: { maxVelocityMps: maxVelocityMps ?? 0, maxForceN: maxForceN ?? 0 },
+    problem: missing.length ? `The signed limits of this cell cannot be read: ${missing.join(", ")}. Every move is refused here. Check ROBOT.md, then sign it: robot-gate sign` : null,
   };
 }
 
@@ -1901,9 +2071,10 @@ export function loadCellState(workspaceDir, fallbackDataDir) {
     const presetObj = getPreset(presetId);
     const cellName = runtime.cellName || `${presetId}-demo`;
     const organization = runtime.organization || "Graft Robotics Demo";
-    const workspace = runtime.envelope?.workspace || presetObj.workspace;
-    const keepOuts = runtime.envelope?.keepOuts || presetObj.keepOuts;
-    const limits = runtime.limits || { maxVelocityMps: presetObj.limits.maxVelocityMps, maxForceN: presetObj.limits.maxForceN };
+    const planned = plannedBounds({ preset: presetId });
+    const workspace = runtime.envelope?.workspace || planned.workspace;
+    const keepOuts = runtime.envelope?.keepOuts || planned.keepOuts;
+    const limits = runtime.limits || planned.limits;
     const trust = formatTrustObject(getTrustTier(runtime.trust?.level || "L0_OBSERVE"), {
       leaseExpiresAt: runtime.trust?.leaseExpiresAt ?? null,
       cleanRuns: runtime.trust?.cleanRuns ?? 0,
@@ -1923,39 +2094,12 @@ export function loadCellState(workspaceDir, fallbackDataDir) {
     });
   }
 
-  const presetId = normalizePresetId(
-    envDisk?.preset || extractYamlScalar(robotMdDisk, "preset") || extractYamlScalar(robotMdDisk, "model") || extractYamlScalar(gateYamlDisk, "preset") || "demo-arm",
-  );
+  const presetId = presetOfCell(envDisk, robotMdDisk, gateYamlDisk);
   const presetObj = getPreset(presetId);
   const cellName =
     envDisk?.cell_name || envDisk?.machine?.id || extractYamlScalar(robotMdDisk, "cell_name") || extractYamlScalar(robotMdDisk, "robot_name") || extractYamlScalar(gateYamlDisk, "embodiment") || `${presetId}-cell-01`;
 
-  let workspace = envDisk?.workspace;
-  let zonesKeepOuts = null;
-  if (!isValidBox(workspace) && Array.isArray(envDisk?.workspace?.zones)) {
-    const keepInZone = envDisk.workspace.zones.find((z) => z?.kind === "keep_in" && isValidBox(z.box));
-    if (keepInZone) workspace = { min_m: keepInZone.box.min_m.map(Number), max_m: keepInZone.box.max_m.map(Number) };
-    zonesKeepOuts = envDisk.workspace.zones
-      .filter((z) => z && (z.kind === "keep_out" || z.kind === "exclusion") && isValidBox(z.box))
-      .map((z, idx) => ({ id: String(z.id || `keepout_${idx + 1}`), min_m: z.box.min_m.map(Number), max_m: z.box.max_m.map(Number) }));
-  }
-  if (!isValidBox(workspace)) {
-    const xPair = extractYamlPair(robotMdDisk, "x"), yPair = extractYamlPair(robotMdDisk, "y"), zPair = extractYamlPair(robotMdDisk, "z");
-    workspace = xPair && yPair && zPair ? { min_m: [xPair[0], yPair[0], zPair[0]], max_m: [xPair[1], yPair[1], zPair[1]] } : presetObj.workspace;
-  }
-
-  const keepOuts = Array.isArray(envDisk?.keep_outs)
-    ? envDisk.keep_outs.map((k) => ({ id: k.id, min_m: k.min_m, max_m: k.max_m }))
-    : Array.isArray(envDisk?.keepOuts)
-      ? envDisk.keepOuts.map((k) => ({ id: k.id, min_m: k.min_m, max_m: k.max_m }))
-      : zonesKeepOuts !== null
-        ? zonesKeepOuts
-        : presetObj.keepOuts;
-
-  const limits = {
-    maxVelocityMps: Number(envDisk?.limits?.max_velocity_mps ?? envDisk?.motion?.max_speed_mps ?? extractYamlScalar(robotMdDisk, "max_tcp_velocity_mps") ?? presetObj.limits.maxVelocityMps),
-    maxForceN: Number(envDisk?.limits?.max_force_n ?? envDisk?.force?.max_contact_force_n ?? extractYamlScalar(robotMdDisk, "max_contact_force_n") ?? presetObj.limits.maxForceN),
-  };
+  const { workspace, keepOuts, limits, problem: boundsProblem } = readSignedBounds(envDisk, robotMdDisk);
 
   const robotSig = robotMdDisk ? verifyRobotMdSignature(robotMdDisk, pubKeyPems) : { signed: true, valid: true, kid: null, sha256: null };
   let envSig = { signed: true, valid: true, kid: null, sha256: null };
@@ -2029,6 +2173,7 @@ export function loadCellState(workspaceDir, fallbackDataDir) {
       robotMdText: robotMdDisk || "", envelopeJsonText: envDiskText || "", gateYamlText: gateYamlDisk || "",
     },
     receipts,
+    boundsProblem,
     auditChainValid: auditResult.valid,
   });
 }

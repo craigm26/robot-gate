@@ -48,14 +48,14 @@ function decodePngRgba(pngBuffer) {
   return { width, height, pixels };
 }
 
-test("app.json v0.2.0 and store-description.txt satisfy Even Hub manifest and review constraints", () => {
+test("app.json v0.3.0 and store-description.txt satisfy Even Hub manifest and review constraints", () => {
   const manifest = JSON.parse(
     fs.readFileSync(path.join(ROOT, "app.json"), "utf8")
   );
   assert.match(manifest.package_id, /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/);
   assert.ok(manifest.name.length >= 1 && manifest.name.length <= 20);
   assert.equal(/even/i.test(manifest.name), false, "Name must not contain 'Even'");
-  assert.equal(manifest.version, "0.2.0");
+  assert.equal(manifest.version, "0.3.0");
   assert.equal(manifest.min_sdk_version, "0.0.16");
   assert.equal(manifest.entrypoint, "index.html");
   assert.equal(Array.isArray(manifest.permissions), true);

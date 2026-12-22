@@ -1,24 +1,14 @@
 /**
- * Hard safety and privacy invariants for the Graft Assist v0.2.0 standalone
- * Even Realities G2 + R1 Ring + Voice Fleet Controller.
+ * What this app may ask of a gate, and what must be true before it asks for a move.
  *
- * Software checks, HUD readouts, voice intent parsing, IMU nod detection,
- * Watch Space autonomy heartbeats, and Software HOLD carry 0 PL/SIL credit.
+ * Everything here is a software check (0 PL/SIL). It never replaces the robot's own stop.
  *
- * Binding boundaries enforced locally before any HTTP request leaves the app:
- *  - Default mode is L0_OBSERVE / dry-run (zero motor actuation).
- *  - Two-step execution (/v1/microduck/execute, /v1/plan/execute) requires:
- *      1) Explicit operator Live Dispatch toggle ON
- *      2) Explicit confirmation of the robot's declared physical stop means
- *      3) Valid single-use proposal_id / plan_hash from Step 1 dry-run
- *      4) Physical confirmation via >= 1000 ms R1 Ring / temple hold, verified
- *         IMU head nod, or phone Hold-to-Confirm button
- *  - HOLD release (/v1/release, /v1/hold/release) and trust promotion
- *    (/v1/trust/promote) are permanently blocked here: people release a HOLD
- *    at the robot terminal only.
- *  - Standing torque cuts are never issued: aborting Microduck always sends
- *    robot.stop via robot-gate so the duck stays standing.
- *  - Zero raw camera pixels or 2D thermal matrices cross the boundary (<= 4096 B).
+ *  - Only the routes listed below can be called. Releasing a HOLD, raising the trust level and
+ *    unlocking motors are blocked for good: a person does that at the robot.
+ *  - A move needs: the switch on the phone page, the box about the robot's stop, a plan the gate
+ *    has checked, no HOLD, and a person's own confirmation (a button held for a second, or a nod
+ *    with the switch for it on). A long press on the glasses or ring is always HOLD.
+ *  - Replies with camera pictures in them are refused.
  */
 
 export const SOFTWARE_HOLD_LABEL =
@@ -73,9 +63,7 @@ export const ALLOWED_GATE_POST_PATHS = new Set([
 ]);
 
 /**
- * Permanently forbidden routes from the glasses controller:
- *   - HOLD release (only a person at the robot releases a HOLD)
- *   - Trust tier escalation / hardware arming bypasses
+ * Never called from here: a person at the robot releases a HOLD, raises trust and unlocks motors.
  */
 export const FORBIDDEN_GATE_PATHS = new Set([
   "/v1/release",
@@ -91,7 +79,7 @@ export function assertAllowedGateRequest(
   const cleanPath = path.split("?")[0];
   if (FORBIDDEN_GATE_PATHS.has(cleanPath)) {
     throw new Error(
-      `Blocked route ${method} ${cleanPath}: HOLD release and trust promotion stay at the robot terminal.`
+      `${method} ${cleanPath} is blocked: only a person at the robot does that.`
     );
   }
   if (method === "GET" && ALLOWED_GATE_GET_PATHS.has(cleanPath)) {
@@ -101,7 +89,7 @@ export function assertAllowedGateRequest(
     return;
   }
   throw new Error(
-    `Blocked robot-gate route ${method} ${cleanPath}: not in Graft Assist v0.2.0 allowlist.`
+    `${method} ${cleanPath} is blocked: it is not on the list of this app.`
   );
 }
 
@@ -118,16 +106,16 @@ export function assertLiveExecutionPreconditions(
   input: LiveExecutionGuardInput
 ): void {
   if (input.softwareHoldLatched) {
-    throw new Error("Software HOLD is latched. Release HOLD at the robot first.");
+    throw new Error("Not sent. HOLD is on, or the gate was not read in the last 10 seconds.");
   }
   if (!input.liveDispatchArmed) {
-    throw new Error("Live Dispatch is OFF (L0_OBSERVE dry-run mode). Enable Live Dispatch first.");
+    throw new Error("Not sent. Switch on \"Allow moves from this page\" first.");
   }
   if (!input.stopMeansConfirmed) {
-    throw new Error("Confirm the robot's physical stop means before dispatching live motion.");
+    throw new Error("Not sent. Tick the box about the robot's own stop first.");
   }
   if (!input.proposalIdOrHash || !input.proposalIdOrHash.trim()) {
-    throw new Error("Two-step rule: run a dry-run proposal first before executing.");
+    throw new Error("Not sent. Check the move first.");
   }
   if (
     (input.confirmationMethod === "ring_hold" ||
@@ -136,7 +124,7 @@ export function assertLiveExecutionPreconditions(
       input.holdDurationMs < MIN_HOLD_CONFIRM_MS)
   ) {
     throw new Error(
-      `Sustained hold of at least ${MIN_HOLD_CONFIRM_MS} ms is required to confirm live motion.`
+      "Not sent. Hold the button for one second."
     );
   }
 }
@@ -154,13 +142,13 @@ export function normalizeLocalEndpointUrl(raw: string): string {
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error("Enter a full http:// or https:// URL for your local bridge.");
+    throw new Error("Type the whole address, for example http://192.168.1.50:8785.");
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error("Only http:// and https:// bridge URLs are allowed.");
+    throw new Error("The address must start with http:// or https://.");
   }
   if (parsed.username || parsed.password) {
-    throw new Error("Do not embed credentials in the bridge URL.");
+    throw new Error("Leave the user name and password out of the address.");
   }
   return parsed.origin + parsed.pathname.replace(/\/+$/, "");
 }
@@ -172,8 +160,7 @@ export interface ZeroPixelCheckResult {
 }
 
 /**
- * Enforce the Graft Robotics JEPA zero-pixel boundary (<= 4096 B, no pixel
- * keys, pixels_included must not be true).
+ * No pictures in a reply: at most 4096 bytes, no picture fields, pixels_included not true.
  */
 export function validateZeroPixelPayload(payload: unknown): ZeroPixelCheckResult {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {

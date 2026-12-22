@@ -303,7 +303,7 @@ function formatForceAskReason(matchedTool, nestedArgs) {
   } else if (matchedTool === "app_command_gripper") {
     title = action === "open" ? "Confirm opening robot gripper" : action === "close" ? "Confirm closing robot gripper" : pct != null ? `Confirm moving robot gripper to ${pct}%` : "Confirm robot gripper actuation";
   }
-  return `${title}. Verify workspace clearance and physical ISO 13850 E-stop within reach before approving (0 PL/SIL software credit).`;
+  return `${title}. Check that the arm is clear and the robot's own stop (an ISO 13850 E-stop, where it has one) is within reach before you approve (0 PL/SIL software credit).`;
 }
 
 function main() {

@@ -1,0 +1,41 @@
+manifest_path: ROBOT.md
+envelope_path: envelope.json
+embodiment: so_arm101
+hardware_profile_path: hardware_profile.json
+receipt_path: .robot-gate/gate_receipt.json
+audit_path: .robot-gate/audit_log.jsonl
+public_key_path: .robot-gate/keys/robot_gate.pub.json
+private_key_path: .robot-gate/keys/robot_gate.key.json
+signing_kid: local-dev-1
+require_signed_manifest: true
+receipt_ttl_s: 3600
+mjcf_path: null
+watched_paths:
+- ROBOT.md
+- gate.yaml
+- hardware_profile.json
+- skills
+- policies
+nominal_cases: []
+adversarial_cases: []
+foreseen_path: foreseen_changes.yaml
+behaviour_path: behaviour.yaml
+foreseen_public_key_path: null
+integrations:
+  robot_md_gateway:
+    enabled: false
+  robot_md:
+    enabled: false
+  rcan:
+    enabled: false
+  rrf:
+    enabled: false
+    url: null
+  castor_hal:
+    enabled: false
+  cell_memory:
+    enabled: false
+  local_vlm:
+    enabled: false
+  micro_head:
+    enabled: false

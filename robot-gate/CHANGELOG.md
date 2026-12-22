@@ -2,6 +2,42 @@
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-22
+
+### Added
+
+- **One status for every screen (`glance.py`).** `/v1/ready` now carries `glance`: one status
+  (`green`, `amber` or `hold`), one plain reason and one next step. The console, `robot-gate status`,
+  `go-live` and the phone show the same words. Green means that nothing needs you. It is software
+  only (0 PL/SIL) and says nothing about the hardware around the robot.
+- **`robot-gate hold`** sends a software HOLD at once, with no question. Exit code 0 means that the
+  gate confirmed it. `robot-gate hold release` still needs a person at the robot.
+- **`robot-gate serve --watch-origin ADDRESS`.** One named web page, such as the Graft Assist app for
+  Even G2 glasses, may read `/v1/health`, `/v1/ready` and `/v1/activity` and stop the robot with
+  `/v1/hold` or `/v1/estop`. Every other route refuses it with `WATCH_ORIGIN_REFUSED`, whatever token
+  it sends. A stop is never refused because of this setting. No page is named by default. The page
+  gets the replies a paired phone gets, with device paths and serial numbers hidden. Read the limits
+  in `docs/GATE_HOST_HARDENING.md` first: the page holds the gate's full token, and a hostile page
+  that has that token can get around this limit.
+- `robot-gate` with no command prints the few commands to start with. `status` and `go-live` take
+  `--details`.
+
+### Changed
+
+- **The cell console page is rebuilt** around the one status, with HOLD on every tab.
+- `go-live` starts with the status, shows one list of steps and ends with one next step.
+- Refusals and stop texts name the stop that the cell's `ROBOT.md` declares. They no longer name a red
+  E-stop on a cell that has none.
+- A phone that waits for its match code gets a short status that says nothing about HOLD or motors.
+
+### Fixed
+
+- **`robot-gate status` showed "HOLD clear" while a HOLD was on.** It now shows the HOLD, and says so
+  when the gate did not tell it.
+- **An approved `intent.plan` no longer counts as a clean run** toward the next trust level.
+- The agent tool server reads HOLD and motor state from the gate, and runs no plan during a HOLD.
+- `verify-audit` says whether a broken log is a line cut short (`audit repair`) or needs a person.
+
 ## [0.14.0] - 2026-12-18
 
 ### Added

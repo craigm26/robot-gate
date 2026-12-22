@@ -461,7 +461,7 @@ def test_go_live_check_on_a_080_cell_before_anything_else(rig: RealGateRig, tmp_
     before = _tree(rig.root)
     rc, term = go(rig, check=True)
     out = term.text()
-    assert own(out).rstrip().splitlines()[-1].startswith("Next: ")
+    assert out.rstrip().splitlines()[-1].startswith("Now, on the Pi: pair a phone. ")
     assert golive.L3_NEXT not in out and "manifest" not in out.lower().split("next:")[-1]
     changed = [k for k, v in _tree(rig.root).items() if before.get(k) != v and not k.endswith(".jsonl")]
     assert changed == [], changed

@@ -963,7 +963,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "robot_get_status",
         "description": (
-            "Read the robot's current harness mode (sim/armed), ROBOT.md workspace bounds, "
+            "Read the robot's state from the gate that serves this cell: glance_lines (start your answer "
+            "with these lines), HOLD and motors, then ROBOT.md workspace bounds, "
             "exclusion zones, allowed tools, hard receipt latch status, and audit health. "
             "Returns initialized=false with scaffolding instructions on an empty directory."
         ),
@@ -1106,9 +1107,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "robot_execute_plan",
         "description": (
-            "Execute a dry-run-approved IntentPlan step-by-step through the default-deny gate, "
-            "verifying deterministic sensor postconditions after every step and returning exact "
-            "recovery hints if a pick or placement fails."
+            "Simulated: run a dry-run-approved IntentPlan step by step through the default-deny gate's "
+            "checks. The arm does not move (executed_on_hardware is false). It verifies simulated sensor "
+            "postconditions after every step and returns exact recovery hints if a pick or placement "
+            "fails. Refused while a HOLD is on."
         ),
         "inputSchema": {
             "type": "object",
@@ -2244,6 +2246,7 @@ def _hold_serving_gate(
     root: Path | None = None,
     cell: Any = None,
     timeout_s: float = 3.0,
+    fallback_url: str | None = None,
 ) -> dict[str, Any]:
     """POST /v1/hold to the gate that serves the cell, and say what each gate answered.
 
@@ -2252,6 +2255,8 @@ def _hold_serving_gate(
     the cell has one and the gate speaks TLS). When ``GRAFT_CELL_URL`` names another address the
     HOLD goes there as well. When no gate holds the serve lock, or where it listens cannot be
     read, the HOLD goes to ``GRAFT_CELL_URL`` (default http://127.0.0.1:8785) as before.
+    ``fallback_url`` (``robot-gate hold``, which names its gate itself) takes the place of
+    ``GRAFT_CELL_URL``.
 
     A gate counts as latched for this cell (``hold_latched``) only when it reports the HOLD
     latched and its ``/v1/ready`` names this cell (``cell``: a dict, or a callable returning
@@ -2290,9 +2295,9 @@ def _hold_serving_gate(
         targets.append({"host": host, "port": port, "schemes": ["https", "http"] if https_first else ["http", "https"], "pin": pin})
     elif info is not None:
         notes.append("a gate holds this cell's serve lock, but where it listens could not be read")
-    env_url = (os.environ.get("GRAFT_CELL_URL") or "").strip().rstrip("/")
+    env_url = "" if fallback_url else (os.environ.get("GRAFT_CELL_URL") or "").strip().rstrip("/")
     if env_url or not targets:
-        url = env_url or "http://127.0.0.1:8785"
+        url = env_url or fallback_url or "http://127.0.0.1:8785"
         try:
             parts = urllib.parse.urlsplit(url)
             scheme = parts.scheme or "http"
@@ -2461,6 +2466,79 @@ class RobotGateMCPServer:
             "safety_boundary": SCAFFOLD_BOUNDARY_STATEMENT,
         }
 
+    def _serving_state(self) -> Any:
+        """What the gate that serves this cell says now (robot_gate.gate_state, GET only). This
+        tool server's own runtime is another process: it knows neither that gate's motors nor its
+        HOLD."""
+        from . import gate_state
+        from .gate import serving_gate_info
+
+        try:
+            info = serving_gate_info(self.root)
+        except Exception:  # noqa: BLE001 - a lock that cannot be read: some gate may serve the cell
+            info = {}
+        if info is None:
+            return gate_state.GateState(self.root, gate_state.port_for(self.root, gate_state.pc.DEFAULT_GATE_PORT),
+                                        gate_state.STOPPED, saved=gate_state.saved_hold(self.root))
+        port = info.get("port")
+        state = (gate_state.read(self.root, port) if isinstance(port, int) and 1 <= port <= 65535 else
+                 gate_state.GateState(self.root, gate_state.pc.DEFAULT_GATE_PORT, gate_state.UNREADABLE,
+                                      saved=gate_state.saved_hold(self.root)))
+        if state.answer == gate_state.STOPPED:  # it holds the cell's lock, so it runs
+            state.answer = gate_state.SLOW
+        return state
+
+    def _status_of_the_gate(self) -> dict[str, Any]:
+        """``runtime.status()`` led by the glance, with HOLD, motors and level from the gate that
+        serves the cell. What a running gate did not say is None ("not known"), never good news."""
+        from . import bringup, gate_state
+        from . import glance as glance_mod
+
+        state = self._serving_state()
+        st = self.runtime.status()
+        g = state.glance()
+        ready = state.ready or {}
+        stopped = state.answer == gate_state.STOPPED
+        if stopped:  # no gate runs: the motors are locked, and only a saved HOLD counts
+            st["estop_latched"] = state.hold is True
+        else:
+            st["estop_latched"] = state.hold
+            st["mode"] = ready.get("mode")
+            st["trust_tier"] = ready.get("tier")
+            st["last_hold"] = None  # this process's own; the glance names the gate's
+        words = {"armed": "on", "sim": "locked"}
+        plain = bringup.status_plain(st)
+        if st["estop_latched"] is None:
+            plain["hold"] = "It is not known if a HOLD is on. The gate did not say."
+        elif state.hold is True:
+            plain["hold"] = g["reason"]
+        st["plain"] = plain
+        return {
+            "glance_lines": glance_mod.terminal_lines(g, name=self.root.name or None),
+            "glance": g,
+            "gate": {"running": not stopped, "answered": state.answered, "version": state.version,
+                     "hold_latched": state.hold, "motors": words.get(str(st["mode"]), "not known")},
+            **st,
+        }
+
+    def _plan_refused_by_hold(self) -> dict[str, Any] | None:
+        """The refusal while a HOLD is on at the gate that serves this cell, or while a running
+        gate does not say. None: go on."""
+        from . import gate_state
+        from . import glance as glance_mod
+
+        state = self._serving_state()
+        if state.hold is False or (state.hold is None and state.answer == gate_state.STOPPED):
+            return None
+        g = state.glance()
+        why = g["reason"] if state.hold is True else "It is not known if a HOLD is on, because the gate did not say."
+        return {
+            "ok": False, "succeeded": False, "executed_on_hardware": False,
+            "code": "SOFTWARE_HOLD_LATCHED" if state.hold is True else "GATE_STATE_UNKNOWN",
+            "error": f"{why} Nothing was run. The arm did not move.",
+            "next_step": glance_mod.next_line(g), "glance": g,
+        }
+
     def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "robot_scaffold_cell":
             resolved_name = str(
@@ -2490,7 +2568,7 @@ class RobotGateMCPServer:
         if name == "robot_get_status":
             from .cell_memory import get_active_memory_summary
 
-            st = self.runtime.status()
+            st = self._status_of_the_gate() if self._manifest_exists() else self.runtime.status()
             gate_present = (self.root / "gate.yaml").is_file()
             oss_stack = inspect_oss_stack(
                 self.root,
@@ -2566,6 +2644,9 @@ class RobotGateMCPServer:
         if name == "robot_execute_plan":
             if not self._manifest_exists():
                 return self._uninitialized_response("robot_execute_plan")
+            refused = self._plan_refused_by_hold()
+            if refused is not None:
+                return refused
             norm_args, norm_err = _normalize_plan_args(args)
             if norm_err:
                 return {"ok": False, "succeeded": False, "error": norm_err}

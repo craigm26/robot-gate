@@ -72,37 +72,34 @@ def test_ui_html_warm_workshop_cohesion_adaptive_and_live_polling() -> None:
     assert "localStorage.setItem('graft_theme'" in html
     assert "'night'" in html and "'daylight'" in html
 
-    # Strict ISO 13850 banner paired with explicit offline/ITAR posture pill
+    # ISO 13850 is named, and the vault is said to be on or off. Nothing claims ITAR or "safe".
     assert "ISO 13850" in html
-    assert "OFFLINE / ITAR-SAFE (0 PHONE-HOME)" in html
-    assert "VAULT CONNECTED (OPT-IN)" in html
+    assert "ITAR" not in html and "PHONE-HOME" not in html
+    assert "Vault sync is off." in html and "Vault sync is on." in html
 
-    # 4-KPI Summary Strip + Visual Trust Ladder Graduation Progress Bar
-    for kpi_label in (
-        "Latch Status",
-        "Trust Level + Progress",
-        "Sensors Freshness",
-        "Vault Posture",
-    ):
-        assert kpi_label in html
+    # One status block instead of a strip of four, and the progress at this trust level
+    assert "GraftGlance.mount(" in html
+    for gone in ("Latch Status", "Trust Level + Progress", "Sensors Freshness", "Vault Posture"):
+        assert gone not in html
     assert 'id="trustGradBox"' in html
     assert "ready_for_promotion" in html
     assert "demotions" in html
 
-    # Visibility-aware 2-second live polling + heartbeat pill
-    assert "LIVE · 2s" in html
+    # One read every 2 seconds, fewer while hidden. The page shows the age of the answer, not "LIVE"
+    assert "LIVE ·" not in html
+    assert "document.hidden ? 10000 : 2000" in html
     assert "document.hidden" in html
     assert "2000" in html
 
     # 1-Click Compliance Pack ZIP, Opt-In Vault Push, Open Fleet Vault & Dry-Run Before Arming
     assert "/v1/compliance-pack" in html
     assert "Download Compliance Pack ZIP" in html
-    assert "/v1/vault/status" in html
+    assert "vault_status" in html
     assert "/v1/vault/push" in html
     assert "Sync Receipt to Vault" in html
     assert "https://graftrobotics.ai/vault/?demo=1" in html
     assert "/v1/plan/dry-run" in html
-    assert "Simulate / Dry-Run Plan Before Arming" in html
+    assert "Dry run before the motors are on" in html
     assert "frozen_skills" in html
 
     # Embodiment-adaptive Bob controls drawer
@@ -338,35 +335,37 @@ def test_ui_wave2b_flight_recorder_policy_diff_and_hand_hal_strip(
     assert 'id="frPlayBtn"' in html
     assert 'id="frNextBtn"' in html
     assert 'id="frFooterCopyBtn"' in html
-    assert "Copy Receipt JSON" in html
+    assert "Copy this record" in html
     assert "openFlightRecorder(" in html
     assert "buildFlightRecorderSweptSvg(" in html
     assert 'id="frSweptSvg"' in html
     assert 'class="replay-btn"' in html
     for stage_label in (
-        "1. Intent / Event",
-        "2. Sensor Freshness",
-        "3. 2D Swept-Path Frame",
-        "4. Margin h(x) &amp; Bounds",
-        "5. Gate Verdict",
-        "6. RFC 8785 Receipt Hash",
+        "1. What was asked",
+        "2. Sensors",
+        "3. Position",
+        "4. Margin and limits",
+        "5. Answer",
+        "6. Hash",
     ):
         assert stage_label in html
 
     # 2. Local Visual Policy Diff & EU 2023/1230 Art. 3(16) Banner
     assert 'id="policyDiffCard"' in html
     assert "EU 2023/1230 Art. 3(16)" in html
-    assert "Re-Verify Gate Check (POST /v1/check)" in html
+    assert "Files changed since the last check" in html
+    assert "now && then && now !== then" in html  # only when the files really differ
     assert "function renderPolicyDiffCard" in html
     assert "fingerprint_diff" in html
     for tracked_file in ("ROBOT.md", "envelope.json", "gate.yaml", "skills/*.yaml"):
         assert tracked_file in html
 
-    # 3. Adaptive 6-Family Hand HAL / End-Effector Telemetry Strip
+    # 3. Hand and tool, six families
     assert 'id="handHalStrip"' in html
     assert "function renderHandHalStrip" in html
-    assert "CNC Spindle / Interlock" in html
-    assert "Crush &amp; Slip Guardrails" in html
+    # Shown only when ROBOT.md names the tool, with its own numbers: no made-up payload or slip values.
+    assert "configured_in_manifest" in html
+    assert "defaultPayloadKg" not in html
     for family in (
         "parallel_2f",
         "concentric_3f",

@@ -1,9 +1,9 @@
 {
   "name": "graft-assist-even-hub",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
-  "description": "Graft Assist (Microduck + HearAura + Graft Robotics) standalone G2 + R1 Ring + Voice Fleet Controller (0 PL/SIL)",
+  "description": "Graft Assist: what one robot cell is doing, and HOLD, on Even Realities G2 and the phone (0 PL/SIL)",
   "scripts": {
     "dev": "vite --host 0.0.0.0 --port 5173",
     "build": "tsc --noEmit && vite build",

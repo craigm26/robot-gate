@@ -190,7 +190,11 @@ def test_plugin_to_cli_handoff_microduck_md1_md2_md3_md6_md7(tmp_path: Path) -> 
         ],
     )
     assert resps_after[2]["result"]["structuredContent"]["charter"]["signed"] is True
-    assert resps_after[3]["result"]["structuredContent"]["verdict"] == "ALLOW"
+    # No gate runs for this signed cell. The bounds check still runs and passes, but only the
+    # cell's own gate gives an ALLOW.
+    after = resps_after[3]["result"]["structuredContent"]
+    assert after["verdict"] == "NO_ANSWER"
+    assert after["denyCodes"] == ["GATE_NO_ANSWER"]
 
     # Split-brain bounds tamper MUST still fail closed
     tampered = json.loads((cell_dir / "envelope.json").read_text(encoding="utf-8"))

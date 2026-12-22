@@ -134,7 +134,11 @@ def test_a_provisional_device_gets_the_short_reply(cell: SimpleNamespace) -> Non
     pair_phone(cell, cell.phone)
     got = pair_phone(cell, Phone("approver-new-5"), confirm=False)
     doc = ready(cell, got["bearer"])
-    assert set(doc) == {"schema", "ts_ms", "robot", "phone", "steps", "next"}, sorted(doc)
+    assert set(doc) == {"schema", "ts_ms", "robot", "phone", "steps", "next", "glance"}, sorted(doc)
+    # The glance says only what the rest of this reply says: nothing about HOLD, motors or trust.
+    glance = doc["glance"]
+    assert (glance["code"], glance["hold"], glance["moving"], glance["stop_kind"]) == ("enroll", None, None, None)
+    assert glance["trust"]["tier"] is None and glance["trust"]["motors"] is None
     assert doc["phone"] == {"device_id": got["device_id"], "provisional": True, "approver": False}
     assert set(doc["robot"]) == {"ruri", "cell_id"}
     assert [s["id"] for s in doc["steps"]][:2] == ["pair", "enroll"]

@@ -1,0 +1,85 @@
+{
+  "embodiment": "so_arm101",
+  "source": "offline_synthetic_baseline",
+  "captured_at": "2026-12-22T18:11:39Z",
+  "actuators": [
+    {
+      "name": "shoulder_pan",
+      "online": true,
+      "position_rad": 0.0,
+      "voltage_v": 12.0,
+      "temp_c": 31.0,
+      "load_ratio": 0.05,
+      "measured_damping": 1.8,
+      "measured_frictionloss": 0.12,
+      "hardware_error": 0,
+      "hardware_error_flags": []
+    },
+    {
+      "name": "shoulder_lift",
+      "online": true,
+      "position_rad": 0.0,
+      "voltage_v": 12.0,
+      "temp_c": 31.0,
+      "load_ratio": 0.05,
+      "measured_damping": 1.8,
+      "measured_frictionloss": 0.12,
+      "hardware_error": 0,
+      "hardware_error_flags": []
+    },
+    {
+      "name": "elbow_flex",
+      "online": true,
+      "position_rad": 0.0,
+      "voltage_v": 12.0,
+      "temp_c": 31.0,
+      "load_ratio": 0.05,
+      "measured_damping": 1.8,
+      "measured_frictionloss": 0.12,
+      "hardware_error": 0,
+      "hardware_error_flags": []
+    },
+    {
+      "name": "wrist_flex",
+      "online": true,
+      "position_rad": 0.0,
+      "voltage_v": 12.0,
+      "temp_c": 31.0,
+      "load_ratio": 0.05,
+      "measured_damping": 1.8,
+      "measured_frictionloss": 0.12,
+      "hardware_error": 0,
+      "hardware_error_flags": []
+    },
+    {
+      "name": "wrist_roll",
+      "online": true,
+      "position_rad": 0.0,
+      "voltage_v": 12.0,
+      "temp_c": 31.0,
+      "load_ratio": 0.05,
+      "measured_damping": 1.8,
+      "measured_frictionloss": 0.12,
+      "hardware_error": 0,
+      "hardware_error_flags": []
+    },
+    {
+      "name": "gripper",
+      "online": true,
+      "position_rad": 0.0,
+      "voltage_v": 12.0,
+      "temp_c": 31.0,
+      "load_ratio": 0.05,
+      "measured_damping": 1.8,
+      "measured_frictionloss": 0.12,
+      "hardware_error": 0,
+      "hardware_error_flags": []
+    }
+  ],
+  "tcp_mm": [
+    70.0,
+    0.0,
+    125.0
+  ],
+  "notes": "Captured in offline baseline mode; run `robot-gate snapshot --live` on hardware to record measured friction/offsets."
+}

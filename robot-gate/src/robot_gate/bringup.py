@@ -73,6 +73,9 @@ ESTOP_ADD = "robot-gate estop add"
 STOP_MEANS_SET = "robot-gate stop-means set"
 
 ESTOP_WIRE_ACTION = "wire the red E-stop so it cuts servo power, then test it."
+#: The same step on a cell whose stop was tested and signed for before (``stop_tested_before`` in
+#: GET /v1/ready): a HOLD ends the statement, it does not undo the wiring.
+ESTOP_TEST_ACTION = "test the red E-stop again. Press it, check that it cuts servo power, then release it."
 ESTOP_STATEMENT_ACTION = (f"{PHONE_SCREEN}, then test the red E-stop and sign the E-stop statement. Sign it only "
                           "for an E-stop that is wired and tested.")
 
@@ -119,7 +122,8 @@ def _step(sid: str, place: str, action: str, command: str | None = None) -> dict
 
 def _done_map(ready: dict[str, Any]) -> dict[str, bool]:
     out: dict[str, bool] = {}
-    for st in ready.get("steps") or []:
+    steps = ready.get("steps")
+    for st in steps if isinstance(steps, list) else []:
         if isinstance(st, dict) and isinstance(st.get("id"), str):
             out[st["id"]] = st.get("done") is True
     return out
@@ -173,8 +177,7 @@ def blockers(ready: dict[str, Any], *, cell: str | Path | None = None) -> list[d
                          f"change (and robot-gate change confirm N --by NAME if it asks). Start with: {cmd}", cmd))
     if _motors_on_problem(ready, done):
         out.append(_step("motors_on", "phone",
-                         f"{PHONE_SCREEN}, then Drop to L0 and disarm, or press HOLD. The live check no longer "
-                         "counts while the motors are on."))
+                         f"{PHONE_SCREEN}, then {LOCK_THE_MOTORS} {motors_on_reason(ready)}"))
     if ready.get("blocked_by") == "l3_not_offered" or ready.get("next") == "l3_not_offered":
         if ready.get("next") in ("l3_not_offered", "estop_statement", "arm"):
             out.append(_step("l3_not_offered", "phone",
@@ -191,9 +194,9 @@ def regular_steps(ready: dict[str, Any], *, cell: str | Path | None = None) -> l
     # With the motors on, never words that send a person's hands to the arm (FIXLIST-gate-3 B1).
     motors_on = ready.get("mode") == "armed" or ready.get("full_auto") is True
     if motors_on:
-        base_step = _step("baseline", "terminal", f"after the motors are off, record the rest pose again. Run: {go}",
+        base_step = _step("baseline", "terminal", f"after the motors are locked, record the rest pose again. Run: {go}",
                           go)
-        check_step = _step("live_check", "terminal", f"after the motors are off, run the live check again. Run: {go}",
+        check_step = _step("live_check", "terminal", f"after the motors are locked, run the live check again. Run: {go}",
                            go)
     else:
         base_step = _step("baseline", "robot",
@@ -204,7 +207,8 @@ def regular_steps(ready: dict[str, Any], *, cell: str | Path | None = None) -> l
     if sm.hardwired:
         declare_step = _step("estop_declare", "terminal", "declare the red E-stop (its name and where it is). Run: "
                              f"{_cmd(ESTOP_ADD, cell)}", _cmd(ESTOP_ADD, cell))
-        wire_step: dict[str, Any] | None = _step("estop_wire", "robot", ESTOP_WIRE_ACTION)
+        wire_step: dict[str, Any] | None = _step(
+            "estop_wire", "robot", ESTOP_TEST_ACTION if ready.get("stop_tested_before") is True else ESTOP_WIRE_ACTION)
         statement_step = _step("estop_statement", "phone", ESTOP_STATEMENT_ACTION)
     elif not sm.usable:
         declare_step = _step("estop_declare", "terminal",
@@ -316,7 +320,30 @@ STAGE2_PLAIN = {
 }
 
 
-def latch_plain(word: Any) -> str:
+#: The live check no longer counts while the motors are on. Nobody is sent to handle the arm then:
+#: the motors are locked first (``MOTORS_ON_REASON`` and ``LOCK_THE_MOTORS``, also in robot_gate.glance).
+MOTORS_ON_REASON = {
+    "missing": "The motors are on, but no live check has been run.",
+    "expired": "The motors are on, but the live check is out of date.",
+    "workspace_changed": "The motors are on, but a file of the cell changed after the live check.",
+    "failed": "The motors are on, but the last live check did not pass.",
+    "not_measured": "The motors are on, but the last live check did not read the servos.",
+}
+LOCK_THE_MOTORS = "Drop to L0 and disarm, or press HOLD."
+
+
+def motors_on_reason(ready: dict[str, Any]) -> str:
+    """Which of the two is wrong while the motors are on: the live check, or the rest pose. A
+    check that is good is never called old."""
+    lc = _d(ready.get("live_check"))
+    if lc.get("valid") is True:
+        return "The motors are on, but no rest pose is recorded."
+    return MOTORS_ON_REASON.get(str(lc.get("status")), "The motors are on, but the live check does not count now.")
+
+
+def latch_plain(word: Any, *, motors_on: bool = False) -> str:
+    if motors_on and str(word) in MOTORS_ON_REASON:
+        return f"{MOTORS_ON_REASON[str(word)]} {LOCK_THE_MOTORS}"
     return LATCH_PLAIN.get(str(word), "The gate could not say whether the live check counts. Run robot-gate "
                                       "go-live on the Pi.")
 
@@ -359,7 +386,7 @@ def local_time_words(at_utc: Any) -> str | None:
     return f"{time.strftime('%b', t)} {t.tm_mday} at {hour}:{t.tm_min:02d} {ampm}"
 
 
-_PHONE_HOLD = re.compile(r"^(?P<what>[a-z0-9_-]*):via-phone-link:(?P<who>.+)$")
+PHONE_HOLD = re.compile(r"^(?P<what>[a-z0-9_-]*):via-phone-link:(?P<who>.+)$")
 
 
 def hold_reason_plain(reason: Any, at_utc: Any = None, *, labels: dict[str, str] | None = None) -> str | None:
@@ -369,13 +396,15 @@ def hold_reason_plain(reason: Any, at_utc: Any = None, *, labels: dict[str, str]
     reason = reason.strip()
     when = local_time_words(at_utc)
     on = f" on {when}" if when else ""
-    m = _PHONE_HOLD.match(reason)
+    m = PHONE_HOLD.match(reason)
     if m:
         pressed = "pressed the software E-stop" if "estop" in m.group("what") else "pressed HOLD"
         who = m.group("who")
         if who.startswith("unpaired@"):
             ip = re.sub(r"[^0-9A-Fa-f.:]", "", who[len("unpaired@"):])[:45]
-            return f"A phone that is not paired ({ip or 'address unknown'}) {pressed}{on}."
+            # Not "a phone that is not paired": a paired phone sends each HOLD without its
+            # pairing too, so that HOLD works while the phone is locked.
+            return f"A phone that did not give its name ({ip or 'address unknown'}) {pressed}{on}."
         dev = re.sub(r"[^A-Za-z0-9_.-]", "", who)[:64]
         name = (labels or {}).get(dev)
         named = f"{name} ({dev})" if name else dev
@@ -397,7 +426,7 @@ def hold_plain(latched: bool, last_hold: Any, *, labels: dict[str, str] | None =
     if not latched:
         return "No HOLD is on."
     last = _d(last_hold)
-    who = hold_reason_plain(last.get("reason"), last.get("at"), labels=labels)
+    who = hold_reason_plain(last.get("named_reason") or last.get("reason"), last.get("at"), labels=labels)
     sm = stop_means or _sm.StopMeans()
     stand = "stand at the robot" + ("" if sm.kind == _sm.NONE else f" {_sm.reach_words(sm)}")
     release = f"To release it, {stand} and run {_cmd(HOLD_RELEASE, cell)} on the Pi."
@@ -410,7 +439,8 @@ def ready_plain(ready: dict[str, Any], *, last_hold: Any = None, labels: dict[st
     out: dict[str, Any] = {
         "hold": hold_plain(ready.get("hold_latched") is True, last_hold, labels=labels,
                            stop_means=stop_means_of(ready)),
-        "live_check": "A live check is running now." if lc.get("running") is True else latch_plain(lc.get("status")),
+        "live_check": "A live check is running now." if lc.get("running") is True else latch_plain(
+            lc.get("status"), motors_on=ready.get("mode") == "armed" or ready.get("full_auto") is True),
     }
     steps = checklist(ready)
     st = now_step(steps)
@@ -431,15 +461,16 @@ def status_plain(status: dict[str, Any], *, labels: dict[str, str] | None = None
                 "not_measured" if "NOT_MEASURED" in msg else
                 "expired" if "expired" in msg else
                 "workspace_changed" if "changed" in msg or "provenance" in msg.lower() else "failed")
-        latch = latch_plain(word)
+        latch = latch_plain(word, motors_on=status.get("mode") == "armed")
     last = status.get("last_hold")
     return {
         "latch": latch,
         "stage2": stage2_plain(status.get("stage2_status")),
         "watchdog": watchdog_plain(status.get("watchdog")),
         "hold": hold_plain(latched, last, labels=labels, stop_means=stop_means_of(status)),
-        "last_hold": hold_reason_plain(_d(last).get("reason"), _d(last).get("at"), labels=labels) if last else None,
-        "mode": {"armed": "The motors are on.", "sim": "The motors are off (nothing can move)."}.get(
+        "last_hold": hold_reason_plain(_d(last).get("named_reason") or _d(last).get("reason"), _d(last).get("at"),
+                                       labels=labels) if last else None,
+        "mode": {"armed": "The motors are on.", "sim": "The motors are locked (the gate sends no moves)."}.get(
             str(status.get("mode")), None),
         "stop_means": _sm.record_sentence(sm),
     }

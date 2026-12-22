@@ -1,34 +1,39 @@
-# Even Hub Store Listing & Submission Guide (`Graft Assist v0.2.0`)
+# Even Hub store listing (Graft Assist v0.3.0)
 
-Ready-to-paste metadata and CLI commands for publishing **Graft Assist** (`ai.graftrobotics.graftassist`, `v0.2.0`) to [hub.evenrealities.com](https://hub.evenrealities.com/).
+Text and commands for [hub.evenrealities.com](https://hub.evenrealities.com/). A person does the upload.
 
-## Portal Listing Fields
+> 0.3.0 was uploaded and submitted for review on 2026-12-22. It replaced 0.2.0, whose review was cancelled. Raise the version before the next upload.
+>
+> Screenshots: 576 x 288 RGBA captures from the latest simulator (`--automation-port`, then `GET /api/screenshot/glasses`). The review refuses black backgrounds.
+
+## Fields
 
 - **Package ID:** `ai.graftrobotics.graftassist`
-- **App Name (12 / 20 chars max, no "Even"):** `Graft Assist`
-- **Version:** `0.2.0`
-- **Tagline (49 / 50 chars max):** `G2 + R1 Ring Voice, Microduck & Fleet Hub (0 PL)`
-- **Icon:** `assets/icon-24x24.png` (24x24 RGBA PNG, opaque `#F4F4F4` raster-aligned 2x2 blocks on transparent background)
-- **Privacy Policy URL:** `https://graftrobotics.ai/privacy` (and `https://hearaura.app/privacy`)
-- **Support / Source URL:** `https://github.com/craigm26/robot-gate`
-- **Plain-Text Store Description File:** `store-description.txt` (under 2000 characters)
+- **App name:** `Graft Assist`
+- **Version:** `0.3.0`
+- **Tagline (at most 50 characters):** `See your robot cell's state. Long press for HOLD.`
+- **Icon:** `assets/icon-24x24.png`
+- **Privacy policy:** `https://graftrobotics.ai/privacy`
+- **Support and source:** `https://github.com/craigm26/robot-gate`
+- **Description:** `store-description.txt` (at most 2000 characters)
 
-## Reviewer QA Notes (for Portal Review Form)
+## Notes for the reviewer
 
-- **No hardware required:** Launches directly into the native Even OS `ListContainerProperty` **Home Command Hub** with an offline 4-robot Fleet Simulator, offline Watch Space Autonomy stepper, 5 Microduck thermal/radar scenarios, 6 Microduck dry-run presets, Voice Command console, and HearAura hard-of-hearing cards (never a black screen).
-- **R1 Ring, Temple, Voice & Exit:** Scroll with R1 Ring or temple; click to enter/propose; double-tap returns to Home Hub, and double-tap on Home Hub invokes `shutDownPageContainer(1)` to open the native Even OS exit dialog.
-- **Permissions used:**
-  - `network`: optional local-network calls to user-configured `robot-gate` bridge / local LAN caption host only.
-  - `g2-microphone`: actively toggles G2 glasses microphone via `bridge.audioControl(true, AudioInputSource.Glasses)` for live voice-activity metering and speaker-role display on the Voice screen.
-  - `phone-microphone`: actively toggles phone microphone via `bridge.audioControl(true, AudioInputSource.Phone)` when the user selects Phone Mic.
-- **Safety boundary:** Starts in `L0_OBSERVE` dry-run mode (zero actuation). Live execution requires explicit user toggles (physical stop means + Live Dispatch) plus two-step dry-run proposal and `>= 1.0 s` R1 Ring hold or verified IMU head nod. HOLD release stays at the robot terminal.
+- **No robot needed.** Without a gate address the app shows a practice cell, marked PRACTICE on every page.
+- **Controls.** A long press on the ring or a temple is HOLD, on every page. One tap opens Details, and a scroll moves on. Two taps go back. Two taps on the first page open the system's exit question.
+- **Lab pages.** They are off. The switch "Lab pages" on the phone page shows them, and adds "Lab pages" to the menu.
+- **Permissions.**
+  - `network`: the gate address and the caption address that the person saves. No other address.
+  - `g2-microphone` and `phone-microphone`: the Voice lab page. It shows how loud the microphone is. The sound is not kept and not sent.
+  - The Listen button on that page uses the phone's own speech service, where there is one. That service may send sound to its maker.
+- **Moves.** The first pages send only HOLD. A move from a lab page needs two switches, a check by the gate, and a button on the phone held for one second, or a nod with its switch on.
+- **HOLD.** Software only (0 PL/SIL). This app cannot release a HOLD.
 
-## Exact Upload Commands
+## Commands
 
 ```bash
-cd /home/craigm26/projects/robot-gate/even-hub
+cd even-hub
 npm test
 npm run pack
-npx evenhub upload release/graft-assist.ehpk -m "v0.2.0: Standalone G2 + R1 Ring Home Hub, Voice mic console, IMU head-nod confirm, ShopSwarm Fleet & wearing-aware Watch Space Autonomy, two-step Microduck & arm drive (0 PL/SIL)"
-npx evenhub promote 0.2.0 --to beta
+npx evenhub upload release/graft-assist.ehpk -m "Cell page first, one HOLD on every page, lab pages behind a switch"
 ```

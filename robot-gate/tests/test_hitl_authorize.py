@@ -575,6 +575,32 @@ def test_live_intent_plan_needs_authorize(cell: SimpleNamespace) -> None:
         "/v1/plan/execute", json={"plan_hash": view["plan_hash"], "authorization": cell.phone.sign(view)}
     ).json()
     assert ok["succeeded"] is True and ok["decision"] == "ALLOW"
+    assert ok["executed_on_hardware"] is False
+    assert ok["plain"] == "The plan passed its checks. The arm did not move."
+
+
+def test_an_approved_intent_plan_moves_nothing_and_is_not_a_clean_run(cell: SimpleNamespace) -> None:
+    """A signed AI plan writes nothing to the arm, so the trust ladder does not count it. A move
+    the gate did send to the arm still counts."""
+    _go_live(cell)
+    cell.cockpit.ensure_attested()
+
+    def ladder() -> tuple[int, int]:
+        have = cell.client.get("/v1/ready").json()["evidence"]["have"]
+        return have, cell.runtime.trust_ladder.get(cell.runtime._active_robot_id()).clean_runs_at_level
+
+    before = ladder()
+    for i in range(3):
+        plan = {"goal": f"hover {i}", "steps": [{"name": "s1", "target_xyz_m": [0.10, 0.0, 0.12]}]}
+        view = cell.client.post("/v1/plan/dry-run", json=plan).json()
+        ok = cell.client.post(
+            "/v1/plan/execute", json={"plan_hash": view["plan_hash"], "authorization": cell.phone.sign(view)}
+        ).json()
+        assert ok["succeeded"] is True and ok["executed_on_hardware"] is False, ok
+    assert cell.writes == []
+    assert ladder() == before
+    assert cell.cockpit.live_move({"pose": "ready"}).json()["decision"] == "ALLOW"
+    assert len(cell.writes) == 1 and ladder() == (before[0] + 1, before[1] + 1)
 
 
 def test_plan_execute_by_plan_hash_runs_the_pending_move(cell: SimpleNamespace) -> None:

@@ -557,14 +557,14 @@ def test_n3_a_link_that_forwards_to_another_port(rig, monkeypatch: pytest.Monkey
     assert f"[!!] {phone_cli.NO_GATE_SENTENCE}: {why}. No pairing QR was shown. Nothing was started." in ptext
     assert rig.links == []
 
-    from test_golive import go, own, posts, sent  # noqa: F401
+    from test_golive import closing, go
 
     rc, term = go(rig, check=True)
     gtext = term.text()
     assert rc == 1
     assert f"[!!] {phone_cli.NO_GATE_SENTENCE}: {why}." in gtext.splitlines()
     assert "The phone link is on" not in gtext
-    assert own(gtext).rstrip().splitlines()[-1].startswith("Next: robot-gate phone status")
+    assert closing(gtext).startswith("Now, on the Pi: ") and closing(gtext).endswith("robot-gate phone status")
     rig.requests.clear()
     rc, term = go(rig, ["", "", ""])
     gtext = term.text()

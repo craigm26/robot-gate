@@ -97,6 +97,11 @@ class FakeSystemd:
         return [tuple(c[2:]) if c[0] == "systemctl" else tuple(c) for c in self.calls]
 
 
+def declare_stop(cell: Path, safety: str) -> None:
+    """A ROBOT.md whose ``safety`` section says how this cell stops (unsigned; only read here)."""
+    (cell / "ROBOT.md").write_text(f"---\nrcan_version: '3.4'\nsafety:\n  {safety}\n---\n# test\n", encoding="utf-8")
+
+
 @pytest.fixture()
 def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     home = tmp_path / "home"
@@ -107,6 +112,7 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     cell = tmp_path / "cell"
     cell.mkdir()
     (cell / "gate.yaml").write_text("robot_id: test\n")
+    declare_stop(cell, 'estop: {devices: [{id: estop-1, type: mushroom_button, label: "Red E-stop", location: "bench"}]}')
     gate = MockGate(cell, workspace=str(cell))
     # The gate keeps its state folder closed (0.9.0 makes it so); the mock's folder follows the umask.
     if (cell / ".robot-gate").is_dir():
@@ -1559,3 +1565,71 @@ def test_rs4_16_never_a_vpn_is_said_only_of_the_default_bind() -> None:
         assert "never a VPN or tailnet interface; `--bind ADDRESS` picks" not in text, doc
         assert "never picks a VPN" not in text, doc
         assert "It cannot recognise every VPN by name" in text or doc.parent == repo, doc
+
+
+# --- the gate's own state in the phone commands (robot_gate.gate_state) -----------------------
+
+
+def _recorded(name: str) -> dict[str, Any]:
+    """One recorded ``GET /v1/ready`` reply (tests/fixtures/glance/vectors.json)."""
+    doc = json.loads((Path(__file__).parent / "fixtures" / "glance" / "vectors.json").read_text(encoding="utf-8"))
+    return next(v["ready"] for v in doc["vectors"] if v["name"] == name)
+
+
+@pytest.mark.parametrize("link_on", [False, True])
+def test_status_during_a_hold_starts_and_ends_with_it(env, link_on: bool) -> None:
+    if link_on:
+        assert run(phone_cli.cmd_on, args(env), wait_s=2.0)[0] == 0
+    ready = _recorded("hold_console")
+    env.gate.ready_status, env.gate.ready_doc = 200, ready
+    rc, out = run(phone_cli.cmd_status, args(env))
+    lines = out.splitlines()
+    assert lines[0] == f"[X] ON HOLD  cell: {ready['glance']['reason']}"
+    assert "Phone link: " + ("on" if link_on else "off") in lines
+    assert lines[-1] == f"Next: robot-gate hold release --dir {env.cell}"
+    assert "go-live" not in out
+    doc = json.loads(run(phone_cli.cmd_status, args(env, json=True))[1])
+    assert doc["hold_latched"] is True and doc["glance"]["code"] == "hold_latched"
+    assert all(r["method"] == "GET" for r in env.gate.requests)
+
+
+def test_status_of_a_gate_that_sends_no_hold_field_says_not_known(env) -> None:
+    doc = json.loads(run(phone_cli.cmd_status, args(env, json=True))[1])
+    assert doc["hold_latched"] is None and doc["glance"] is None
+
+
+def test_a_stopped_gate_is_named_by_its_own_service(env, monkeypatch: pytest.MonkeyPatch) -> None:
+    unit = env.home / ".config" / "systemd" / "user" / "bob-gate.service"
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text(f"[Service]\nExecStart=/usr/bin/robot-gate serve --dir {env.cell} --port {env.gate.port}\n")
+    env.gate.close()
+    for cmd in (phone_cli.cmd_on, phone_cli.cmd_list):
+        rc, out = run(cmd, args(env, dir=str(env.cell)))
+        assert rc == 1 and "Next: start the gate (systemctl --user start bob-gate.service)" in out, out
+        assert "<cell>" not in out
+    unit.unlink()
+    rc, out = run(phone_cli.cmd_list, args(env, dir=str(env.cell)))
+    assert out.splitlines()[-1] == (f"Next: start the gate (robot-gate install-systemd --user-unit --dir {env.cell} "
+                                    f"--port {env.gate.port} --now)")
+
+
+def test_the_restart_line_names_the_service_the_gate_runs_as(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(phone_cli, "find_gate_unit", lambda port: "bob-gate.service")
+    assert phone_cli.token_restart_lines(8785)[1] == (
+        "   Restarting the gate fixes it: systemctl --user restart bob-gate.service (then run this again).")
+    monkeypatch.setattr(phone_cli, "find_gate_unit", lambda port: None)
+    assert phone_cli.token_restart_lines(8785) == phone_cli.TOKEN_RESTART_LINES
+
+
+@pytest.mark.parametrize("safety, words", [
+    ('estop: {devices: []}', "No stop device is declared yet. In an emergency, cut the robot's power."),
+    ('stop_means: {kind: power_switch}', "Use the robot's power switch for emergencies."),
+])
+def test_no_red_estop_is_named_on_a_cell_without_one(env, safety: str, words: str) -> None:
+    declare_stop(env.cell, safety)
+    rc, out = run(phone_cli.cmd_on, args(env), wait_s=2.0)
+    assert rc == 0 and f"Software HOLD (0 PL/SIL). {words}" in out.splitlines(), out
+    rc, off = run(phone_cli.cmd_off, args(env))
+    assert rc == 0 and off.splitlines()[1] == (
+        f"{words} The gate itself was not touched and keeps running for this computer.")
+    assert "red E-stop" not in out + off

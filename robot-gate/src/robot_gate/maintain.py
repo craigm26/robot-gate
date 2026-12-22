@@ -41,7 +41,9 @@ from typing import Any, Callable, TextIO
 from . import __version__
 from . import bringup
 from . import changes as chg_mod
+from . import gate_state
 from . import gate_yaml_edit as gye
+from . import glance as glance_mod
 from . import golive
 from . import phone_cli as pc
 from . import phone_link as pl
@@ -301,8 +303,7 @@ def _tighten_cell_secrets(cell: Path, *, state_dir: Path | None = None) -> tuple
     return fixed, remaining
 
 
-def _cell_flag(cell: Path) -> str:
-    return f"--dir {shlex.quote(str(cell))}"
+_cell_flag = gate_state.cell_flag
 
 
 def _probe_cell_gate(gate_port: int) -> tuple[pc.GateProbe | None, str | None]:
@@ -339,6 +340,59 @@ def _current_user() -> str:
 # --- 1. robot-gate status -------------------------------------------------------------------
 
 
+live_hold = gate_state.live_hold
+
+
+def _local_problems(
+    cell: Path, *, cell_exists: bool, cfg_error: str | None, manifest: dict[str, Any], audit: dict[str, Any],
+    loose: list[dict[str, Any]], version: str | None, gate_problem: dict[str, Any] | None, known: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """What only this computer can see, in the order to fix it, each in the glance shape."""
+    flag = _cell_flag(cell)
+    out: list[dict[str, Any]] = []
+
+    def add(code: str, short: str, reason: str, text: str, command: str) -> None:
+        out.append(glance_mod.local(code, short, reason, text, command=command, ready=known))
+
+    if not cell_exists:
+        # One of the two files is there: the cell was started and not finished.
+        add("not_set_up", "Set up this cell", "This cell is not complete: ROBOT.md or gate.yaml is missing.",
+            "Finish the setup.", f"robot-gate setup {flag}")
+        return out
+    if cfg_error is not None:
+        add("config_error", "Fix gate.yaml", "The gate cannot read gate.yaml.",
+            "Fix gate.yaml. This command says what is wrong.", f"robot-gate verify {flag}")
+    if not manifest["valid"]:
+        why = str(manifest.get("error") or "")
+        sign = f"robot-gate sign {flag}"
+        if manifest["status"] == "error":
+            add("manifest_unreadable", "Fix ROBOT.md", "The gate cannot read ROBOT.md.",
+                "Undo or fix the last edit to ROBOT.md. Then sign it.", f"robot-gate verify {flag}")
+        elif manifest["status"] == "missing_key":
+            add("manifest_key_missing", "The ROBOT.md key is gone", "The key that checks ROBOT.md is missing.",
+                "Put the key file back. If it is lost, sign ROBOT.md again.", sign)
+        elif "signature absent" in why:
+            add("manifest_unsigned", "Sign ROBOT.md", "ROBOT.md is not signed.", "Check ROBOT.md. Then sign it.", sign)
+        elif "does not match expected" in why:
+            add("manifest_other_key", "Sign ROBOT.md again", "ROBOT.md was signed with another key.",
+                "Check who changed ROBOT.md. Then sign it.", sign)
+        else:
+            add("manifest_invalid", "Sign ROBOT.md again", "ROBOT.md changed after it was signed.",
+                "Check the change to ROBOT.md. Then sign it.", sign)
+    if not audit["valid"]:
+        add("audit_broken", "Check the audit log", "The audit log is damaged.",
+            "Check the audit log. This command says where.", f"robot-gate verify-audit {flag}")
+    if loose:
+        add("loose_secrets", "Close a private file", "Other users of this computer can open a private file.",
+            "Close it.", str(loose[0]["fix"]))
+    if version is not None:
+        add("version_mismatch", "Upgrade the gate", f"The gate runs {version}, but this command is {__version__}.",
+            "Upgrade the gate, or restart it.", f"robot-gate upgrade {flag}")
+    if gate_problem is not None:
+        out.append(gate_problem)
+    return out
+
+
 def collect_status(
     arg_dir: str | None = None,
     *,
@@ -370,19 +424,12 @@ def collect_status(
     linger = pc.linger_enabled(_current_user()) if user_mgr else None
 
     # Live gate facts (only if the running gate actually serves THIS cell)
-    live_workspace = trusted_health.get("workspace") if isinstance(trusted_health, dict) else None
-    other_cell_running: str | None = None
-    gate_for_this_cell = False
-    if trusted_health is not None:
-        if not live_workspace or pc._same_dir(live_workspace, cell):
-            gate_for_this_cell = True
-        else:
-            other_cell_running = str(live_workspace)
-
-    ready_doc: dict[str, Any] | None = None
+    state = gate_state.judge(cell, port, probe)
+    gate_for_this_cell = state.answered
+    other_cell_running = state.other_cell
+    ready_doc = state.ready
     devices_doc: dict[str, Any] | None = None
     if gate_for_this_cell and probe is not None:
-        ready_doc, _ = pc.fetch_json(f"{probe.url}/v1/ready")
         devices_doc, _ = pc.fetch_json(f"{probe.url}/v1/pair/devices")
 
     gate_version = (trusted_health or {}).get("version") if gate_for_this_cell else None
@@ -537,98 +584,64 @@ def collect_status(
             elif ds == "removed":
                 paired_counts["removed"] += 1
 
-    # Live gate state summary
-    mode = (ready_doc or trusted_health or {}).get("mode") if gate_for_this_cell else None
-    trust = (ready_doc or trusted_health or {}).get("trust_level") if gate_for_this_cell else None
-    hold_latched = bool((ready_doc or {}).get("estop_latched")) if gate_for_this_cell else False
-    if gate_for_this_cell and ready_doc is None and isinstance(trusted_health, dict):
-        hold_latched = bool(trusted_health.get("estop_latched"))
-    change_hold_live = bool(golive.change_hold_blocks(ready_doc)) if ready_doc is not None else False
-    change_blocked = change_hold_live or (change_info["enforced"] and not change_info["ok_to_run"])
-    ready_flag = bool((ready_doc or {}).get("ready")) if ready_doc is not None else False
-    plain_map = bringup.ready_plain(ready_doc) if ready_doc is not None else {}
-    hold_plain = plain_map.get("hold") if (ready_doc is not None and hold_latched) else None
-    if ready_doc is not None:
-        if hold_latched and hold_plain:
-            status_plain = str(hold_plain)
-        elif ready_flag:
-            status_plain = "Ready for bounded moves."
-        else:
-            status_plain = str(plain_map.get("live_check") or "Bring-up checklist has steps left.")
-    else:
-        status_plain = "Gate running." if gate_for_this_cell else "Gate is not running."
+    # What the gate says about itself. /v1/ready names the tier ``tier`` and the HOLD
+    # ``hold_latched``; /v1/health names the HOLD ``estop_latched``. What it does not say is
+    # None, and no line here may turn that into "clear" or "L0".
+    live = ready_doc if isinstance(ready_doc, dict) else {}
+    health = trusted_health if gate_for_this_cell and isinstance(trusted_health, dict) else {}
+    mode = live.get("mode") or health.get("mode")
+    tier = live.get("tier") if isinstance(live.get("tier"), str) else None
+    hold_latched = live_hold(live, health)
+    change_blocked = golive.change_hold_blocks(live) or (change_info["enforced"] and not change_info["ok_to_run"])
+    ready_flag = live.get("next") == "ready" and live.get("blocked_by") is None
+    hold_plain = bringup.ready_plain(live).get("hold") if live and hold_latched else None
 
-    # Compute the single next step
-    cflag = _cell_flag(cell)
-    next_title = ""
-    next_command = ""
-
-    if not cell_exists:
-        next_title = "Set up this robot cell"
-        next_command = f"robot-gate setup {cflag}"
-    elif cfg_error is not None:
-        next_title = f"Fix gate.yaml ({cfg_error})"
-        next_command = f"robot-gate verify {cflag}"
-    elif not manifest_info["valid"]:
-        next_title = "Re-sign ROBOT.md after checking your edit"
-        next_command = f"robot-gate sign {cflag}"
-    elif not audit_info["valid"]:
-        next_title = "Check or repair the audit log"
-        next_command = f"robot-gate verify-audit {cflag}"
-    elif loose_info:
-        next_title = "Tighten secret folder/file permissions"
-        next_command = loose_info[0]["fix"]
-    elif version_mismatch:
-        next_title = f"Upgrade or restart the gate (running {gate_version}, CLI is {__version__})"
-        next_command = f"robot-gate upgrade {cflag}"
-    elif other_cell_running:
-        next_title = f"Port {port} is serving another cell ({other_cell_running})"
-        next_command = f"robot-gate status --dir {shlex.quote(other_cell_running)} --gate-port {port}"
-    elif not gate_for_this_cell:
-        if unit_info is not None:
-            next_title = f"Start the cell service ({unit_info['unit']})"
-            next_command = f"systemctl --user start {unit_info['unit']}"
-        elif user_mgr:
-            next_title = "Install and start the cell service"
-            next_command = f"robot-gate install-systemd --user-unit {cflag} --now"
-        else:
-            next_title = "Start the gate in a terminal"
-            next_command = f"robot-gate serve {cflag} --port {port} --open"
-    elif hold_latched:
-        next_title = "Release the latched software HOLD (a person at the robot)"
-        next_command = f"robot-gate hold release {cflag}"
-    elif change_blocked:
-        if change_info["latest_verdict"] == "review" and change_info["latest_seq"] is not None:
-            next_title = f"Confirm change record #{change_info['latest_seq']} (a person)"
-            next_command = f"robot-gate change confirm {change_info['latest_seq']} {cflag} --by NAME"
-        else:
-            next_title = "Record the cell change"
-            next_command = f"robot-gate change {cflag}"
-    elif ready_doc is not None and not ready_flag:
-        raw_steps = ready_doc.get("checklist")
-        steps_list = raw_steps if isinstance(raw_steps, list) else bringup.checklist(ready_doc, cell=cell)
-        now_item = bringup.now_step(steps_list)
-        if now_item is not None:
-            next_title = str(now_item.get("action") or now_item.get("instruction") or now_item.get("title") or "Finish the bring-up checklist")
-            cmd = str(now_item.get("command") or now_item.get("cmd") or "").strip()
-            if cmd and "--dir" not in cmd and cmd.startswith("robot-gate "):
-                cmd = f"{cmd} {cflag}"
-            next_command = cmd or f"robot-gate go-live {cflag}"
-        else:
-            next_title = "Run the bring-up checklist"
-            next_command = f"robot-gate go-live {cflag}"
+    # The stop line still names this cell's own stop means when the gate says nothing.
+    known = live or {"stop_means": {**stop_info, "declared_in_robot_md": stop_info["declared"]},
+                     "estop": {"declared": bool(stop_info["declared"])}}
+    said = state.glance(known=known, unit_dir=unit_dir)
+    not_answered = None if gate_for_this_cell else said
+    more: list[str] = []
+    if not cell_exists and not gate_yaml_path.exists() and not manifest_path.exists():
+        cells = [c for c in gate_state.known_cells(unit_dir=unit_dir, port=port, workspace=other_cell_running)
+                 if not pc._same_dir(c["dir"], cell)]
+        not_here, more = gate_state.not_a_cell(cell, cells, known=known)
+        problems, said, first = [not_here], None, False
     else:
-        next_title = "Cell is ready for bounded moves via HearAura or Cell Console"
-        next_command = f"robot-gate go-live --check {cflag}"
+        # A HOLD, and motors that are on without a good check, come before anything about files.
+        first = said["status"] == glance_mod.HOLD or said["code"] == "motors_on"
+        problems = _local_problems(
+            cell, cell_exists=cell_exists, cfg_error=cfg_error, manifest=manifest_info, audit=audit_info,
+            loose=loose_info, version=str(gate_version) if version_mismatch else None,
+            gate_problem=None if first else not_answered, known=known)
+        if not_answered is not None and not first:
+            said = None  # it is in the list, after what is wrong with the files
+    if said is not None:
+        if said["code"] == "change_hold" and change_info["latest_verdict"] == "review" and change_info["latest_seq"]:
+            said["action"] = {
+                **said["action"], "text": f"Check change record {change_info['latest_seq']}. Then a person confirms it.",
+                "command": f"robot-gate change confirm {change_info['latest_seq']} {_cell_flag(cell)} --by NAME"}
+    ordered = [said, *problems] if first else [*problems, said]
+    shown, *rest = [g for g in ordered if g is not None]
+    also = [f"{g['reason']} {g['action']['text']}" for g in rest if g["status"] != glance_mod.GREEN] + more
+    if gate_for_this_cell and link_info.get("on") is not True and paired_counts["paired"]:
+        also.append("The phone link is off, so no phone can reach this robot. Turn it on: robot-gate phone on.")
+    if linger is False and unit_info is not None:
+        also.append("The gate stops when you log out. See robot-gate status --details.")
 
     integrity_ok = cell_exists and cfg_error is None and manifest_info["valid"] and audit_info["valid"] and not loose_info
-    blockers_ok = not version_mismatch and not hold_latched and not change_blocked and other_cell_running is None
+    # A running gate has to say that no HOLD is on; a HOLD saved in the cell folder still counts.
+    hold_ok = hold_latched is False or (not gate_for_this_cell and state.saved is None)
+    blockers_ok = not version_mismatch and hold_ok and not change_blocked and other_cell_running is None
     ok = integrity_ok and blockers_ok and (not strict or (gate_for_this_cell and ready_flag))
 
     return {
         "ok": ok,
         "strict": strict,
         "cell": str(cell),
+        # The one status, reason and next step every screen shows (robot_gate.glance).
+        "glance": shown,
+        "also": also,
         "exists": cell_exists,
         "embodiment": embodiment,
         "cli_version": __version__,
@@ -642,11 +655,15 @@ def collect_status(
             "error": probe_err or (probe.error if (probe is not None and not gate_for_this_cell) else None),
             "other_cell": other_cell_running,
             "mode": mode,
-            "trust_level": trust,
+            "trust_level": tier,
             "hold_latched": hold_latched,
             "hold_plain": hold_plain,
+            # The HOLD saved in the cell folder, when the gate did not answer.
+            "hold_saved": state.saved,
+            # answered, slow, stopped, other_cell, other_user, not_shown or unreadable.
+            "answer": state.answer,
             "ready": ready_flag,
-            "status_plain": status_plain,
+            "status_plain": (said if gate_for_this_cell and said is not None else not_answered or shown)["reason"],
         },
         "service": {
             "unit": unit_info["unit"] if unit_info is not None else None,
@@ -673,15 +690,21 @@ def collect_status(
             "problem": link_info.get("problem"),
             "devices": paired_counts,
         },
-        "next": {"title": next_title, "command": next_command},
+        "next": {"title": shown["action"]["text"], "command": shown["action"]["command"] or ""},
         "safety_notice": SOFTWARE_NOTICE,
     }
 
 
-def format_status_lines(doc: dict[str, Any]) -> list[str]:
-    """Render a compact, plain-English terminal summary of :func:`collect_status`."""
+def format_status_lines(doc: dict[str, Any], *, details: bool = False) -> list[str]:
+    """:func:`collect_status` for a terminal: the glance first (status, reason, next step, trust,
+    stop means), then what else needs a look. ``details`` adds every fact, one line each."""
+    lines = glance_mod.terminal_lines(doc["glance"], name=Path(doc["cell"]).name or None)
+    lines.extend(f"  Also: {text}" for text in doc["also"])
+    if not details:
+        lines.append(f"  Details: robot-gate status --details {_cell_flag(Path(doc['cell']))}")
+        return lines
     emb = doc.get("embodiment") or "not set up"
-    lines = [f"Cell: {doc['cell']} ({emb})"]
+    lines += ["", f"Cell: {doc['cell']} ({emb})"]
 
     gate = doc["gate"]
     svc = doc["service"]
@@ -689,15 +712,16 @@ def format_status_lines(doc: dict[str, Any]) -> list[str]:
         unit_part = f" ({svc['unit']}: {svc['state'] or 'installed'})" if svc.get("unit") else ""
         ver_note = f" [CLI is {doc['cli_version']}]" if gate["version_mismatch"] else ""
         lines.append(f"  Gate      : running {gate['version'] or 'unknown'} on 127.0.0.1:{gate['port']}{unit_part}{ver_note}")
-        hold_word = "HOLD latched" if gate["hold_latched"] else "HOLD clear"
-        mode_word = gate["mode"] or "unknown"
-        trust_word = gate["trust_level"] or "L0_OBSERVE"
+        hold_word = {True: "HOLD latched", False: "HOLD clear"}.get(gate["hold_latched"], "HOLD not known")
+        mode_word = gate["mode"] or "mode not known"
+        trust_word = gate["trust_level"] or "trust level not known"
         lines.append(f"  State     : {trust_word} ({mode_word}) | {hold_word} | {gate['status_plain']}")
     elif gate.get("other_cell"):
         lines.append(f"  Gate      : port {gate['port']} serves another cell ({gate['other_cell']})")
     else:
         unit_part = f" ({svc['unit']}: {svc['state'] or 'inactive'})" if svc.get("unit") else ""
-        lines.append(f"  Gate      : not running on 127.0.0.1:{gate['port']}{unit_part}")
+        word = {gate_state.STOPPED: "not running", gate_state.SLOW: "no answer in time"}.get(gate["answer"], "not known")
+        lines.append(f"  Gate      : {word} on 127.0.0.1:{gate['port']}{unit_part}")
 
     if not doc["exists"]:
         lines.append("  Integrity : not initialized (ROBOT.md or gate.yaml missing)")
@@ -717,8 +741,10 @@ def format_status_lines(doc: dict[str, Any]) -> list[str]:
         lines.append(f"  Integrity : {m_txt} | {a_txt} | {s_txt}")
 
         sm = doc["stop_means"]
-        sm_tag = "ok" if sm["declared"] else "missing"
-        lines.append(f"  Stop means: [{sm_tag}] {sm['sentence']}")
+        flag = _cell_flag(Path(doc["cell"]))
+        lines.append(f"  Stop means: [ok] {str(sm['sentence']).removeprefix('Stop means: ')}" if sm["declared"] else
+                     f"  Stop means: cannot be used ({sm['problem']}). Set it again: robot-gate stop-means set {flag}"
+                     if sm["problem"] else f"  Stop means: not declared yet. Run: robot-gate stop-means set {flag}")
 
         ch = doc["changes"]
         if ch["latest_seq"] is None:
@@ -749,9 +775,6 @@ def format_status_lines(doc: dict[str, Any]) -> list[str]:
         lines.extend(pc.linger_lines("the cell service", _current_user(), False))
 
     lines.append(f"  Notice    : {doc['safety_notice']}")
-    lines.append(f"Next: {doc['next']['title']}")
-    if doc["next"]["command"]:
-        lines.append(f"  {doc['next']['command']}")
     return lines
 
 
@@ -781,7 +804,7 @@ def cmd_status(
     if getattr(args, "json", False):
         stream.write(json.dumps(doc, indent=2) + "\n")
     else:
-        for line in format_status_lines(doc):
+        for line in format_status_lines(doc, details=bool(getattr(args, "details", False))):
             stream.write(line + "\n")
     return 0 if doc["ok"] else 1
 
@@ -839,18 +862,15 @@ def _evaluate_setup_stages(
     has_baseline = len(records) > 0
 
     probe, _ = _probe_cell_gate(gate_port)
-    trusted = probe.trusted_health if probe is not None else None
-    gate_running_here = bool(
-        trusted is not None and (not trusted.get("workspace") or pc._same_dir(trusted["workspace"], cell))
-    )
+    state = gate_state.judge(cell, gate_port, probe)
     unit_info = find_gate_unit_for_cell(cell, unit_dir=unit_dir)
     user_mgr = pc.user_manager_running()
     unit_active = bool(unit_info and user_mgr and pc.unit_state(unit_info["unit"]) == "active")
-
-    ready_doc: dict[str, Any] | None = None
-    if gate_running_here and probe is not None:
-        ready_doc, _ = pc.fetch_json(f"{probe.url}/v1/ready")
-    cell_ready = bool((ready_doc or {}).get("ready"))
+    # The same status, reason and next step as robot-gate status. Ready means what the gate's own
+    # list says: every step done and nothing in the way.
+    said = state.glance(unit_dir=unit_dir) if has_cell else None
+    live = state.ready or {}
+    cell_ready = state.hold is False and live.get("next") == "ready" and live.get("blocked_by") is None
 
     stages: list[dict[str, Any]] = []
 
@@ -920,7 +940,7 @@ def _evaluate_setup_stages(
     # 5. Background service
     if not install_service:
         stages.append({"id": "service", "status": "optional", "title": "Background service skipped (--no-service)", "command": None})
-    elif gate_running_here or unit_active:
+    elif state.answered or state.answer == gate_state.SLOW or unit_active:
         u_label = unit_info["unit"] if unit_info else f"port {gate_port}"
         stages.append({"id": "service", "status": "done", "title": f"Gate service running ({u_label})", "command": None})
     elif unit_info is not None and user_mgr:
@@ -948,6 +968,14 @@ def _evaluate_setup_stages(
     # 6. Phone pairing & go-live checklist
     if cell_ready:
         stages.append({"id": "go_live", "status": "done", "title": "Ready for bounded moves (go-live checklist complete)", "command": None})
+    elif state.answered and said is not None:
+        # The gate runs: its own next step, not a general one.
+        stages.append({
+            "id": "go_live",
+            "status": "todo",
+            "title": f"Go live. {said['reason']}",
+            "command": said["action"]["command"],
+        })
     else:
         stages.append({
             "id": "go_live",
@@ -964,6 +992,17 @@ def _evaluate_setup_stages(
             first_todo = st
             break
 
+    held = said is not None and said["status"] == glance_mod.HOLD
+    if first_todo is not None:
+        nxt = {"title": first_todo["title"], "command": first_todo["command"]}
+        if first_todo["id"] == "go_live" and state.answered and said is not None:
+            nxt["title"] = glance_mod.next_line(said).removeprefix("Next, ")
+    else:
+        nxt = {"title": "Cell setup complete", "command": f"robot-gate status {cflag}"}
+    if held and said is not None:
+        nxt = {"title": glance_mod.next_line(said).removeprefix("Next, "), "command": said["action"]["command"]}
+    others = [] if has_cell else [c["dir"] for c in gate_state.known_cells(
+        unit_dir=unit_dir, workspace=state.other_cell, port=gate_port) if not pc._same_dir(c["dir"], cell)]
     core_done = all(st["status"] in ("done", "optional") for st in stages if st["id"] != "go_live")
     all_done = all(st["status"] in ("done", "optional") for st in stages)
     return {
@@ -973,10 +1012,10 @@ def _evaluate_setup_stages(
         "preset": preset,
         "gate_port": gate_port,
         "stages": stages,
-        "next": {
-            "title": first_todo["title"] if first_todo else "Cell setup complete",
-            "command": (first_todo["command"] if first_todo else f"robot-gate status {cflag}"),
-        },
+        "next": nxt,
+        "hold_latched": state.hold,
+        "glance": said,
+        "other_cells": others,
         "safety_notice": SOFTWARE_NOTICE,
     }
 
@@ -993,11 +1032,17 @@ def _ask_yes_no(prompt: str, *, default_yes: bool, ask: Callable[[str], str]) ->
 
 
 def _print_setup_plan(plan: dict[str, Any], stream: TextIO) -> None:
+    said = plan["glance"]
+    if said is not None and said["status"] == glance_mod.HOLD:
+        # A HOLD is the first line, whatever else the list says.
+        stream.write(f"{glance_mod.MARKS[glance_mod.HOLD]}  {Path(plan['cell']).name}: {said['reason']}\n")
     stream.write(f"Setup checklist for {plan['cell']}:\n")
     tags = {"done": "[done]", "now": "[now ]", "todo": "[todo]", "optional": "[opt ]"}
     for st in plan["stages"]:
         tag = tags.get(st["status"], "[    ]")
         stream.write(f"  {tag} {st['title']}\n")
+    for other in plan["other_cells"]:
+        stream.write(f"  This computer already has a cell: robot-gate status {_cell_flag(Path(other))}\n")
     stream.write(f"  Notice: {plan['safety_notice']}\n")
     stream.write(f"Next: {plan['next']['title']}\n")
     if plan["next"]["command"]:
@@ -1272,20 +1317,15 @@ def cmd_upgrade(
         probe, probe_err = _probe_cell_gate(port)
         trusted = probe.trusted_health if probe is not None else None
 
-    gate_running = bool(
-        trusted is not None and (not trusted.get("workspace") or pc._same_dir(trusted["workspace"], cell))
-    )
+    state = gate_state.judge(cell, port, probe)
+    gate_running = state.answered
     running_version = (trusted or {}).get("version") if gate_running else None
     armed: bool | None = None
     full_auto: bool | None = None
-    hold_latched = False
+    # A HOLD saved in the cell folder counts too: the gate starts with it.
+    hold_latched = state.hold is True
     if gate_running and probe is not None:
         armed, full_auto = pc.gate_motion(probe.url)
-        ready_doc, _ = pc.fetch_json(f"{probe.url}/v1/ready")
-        if isinstance(ready_doc, dict):
-            hold_latched = bool(ready_doc.get("estop_latched"))
-        else:
-            hold_latched = bool((trusted or {}).get("estop_latched"))
 
     user_mgr = pc.user_manager_running()
     unit_active = bool(unit_name and user_mgr and pc.unit_state(unit_name) == "active")
@@ -1316,7 +1356,21 @@ def cmd_upgrade(
         upg_flags.append(f"--extras {shlex.quote(extras_arg)}")
     upg_cmd = f"robot-gate upgrade {' '.join(upg_flags)}"
     hold_release_cmd = f"robot-gate hold release {cflag}"
-    armed_refused = armed is True or full_auto is True
+    # The motors may be on, or nothing can tell: a gate that runs and does not answer is not
+    # stopped by an upgrade.
+    no_answer = state.answer == gate_state.SLOW and unit_active
+    armed_refused = armed is True or full_auto is True or no_answer
+    held_words = ""
+    if hold_latched:
+        held_words = state.glance(unit_dir=unit_dir)["reason"]
+        if "HOLD" not in held_words.split(".", 1)[0]:
+            held_words = f"HOLD is on. {held_words}"
+    if no_answer:
+        refused = "Refused: the gate runs but did not answer, so this command cannot tell whether the motors are on."
+        refused_next = f"Next, on the Pi: wait 10 seconds, then run {upg_cmd}"
+    else:
+        refused = "Refused: the robot is armed or in full auto (the motors are on)."
+        refused_next = f"Next, on the phone: {bringup.PHONE_SCREEN}, then Drop to L0 and disarm. Then run: {upg_cmd}"
 
     plan_doc: dict[str, Any] = {
         "ok": not armed_refused,
@@ -1334,16 +1388,16 @@ def cmd_upgrade(
         "phone_link_active": phone_was_active,
         "commands": planned_commands,
         "hold_notice": (
-            f"Software HOLD is currently latched (motors are off). After upgrading, release it at the robot: {hold_release_cmd}"
+            f"{held_words} After upgrading, release it at the robot: {hold_release_cmd}"
             if hold_latched
             else None
         ),
         "error": (
-            "Refused: the robot is armed or in full auto. Disarm or engage HOLD before upgrading."
+            refused
             if armed_refused
             else probe_err
         ),
-        "next": hold_release_cmd if hold_latched else f"robot-gate go-live {cflag}",
+        "next": refused_next if armed_refused else hold_release_cmd if hold_latched else f"robot-gate go-live {cflag}",
         "safety_notice": SOFTWARE_NOTICE,
     }
 
@@ -1352,7 +1406,7 @@ def cmd_upgrade(
             stream.write(json.dumps(plan_doc, indent=2) + "\n")
         else:
             stream.write(f"error: {plan_doc['error']}\n")
-            stream.write(f"Next: disarm the robot, then run {upg_cmd}\n")
+            stream.write(refused_next + "\n")
         return 1
 
     if check_only or as_json:
@@ -1450,10 +1504,9 @@ def cmd_upgrade(
     hold_after = hold_latched
     if health_after is not None:
         ready_after, _ = pc.fetch_json(f"{pl.gate_url(port)}/v1/ready")
-        if isinstance(ready_after, dict):
-            hold_after = bool(ready_after.get("estop_latched"))
-        else:
-            hold_after = bool(health_after.get("estop_latched"))
+        # A HOLD survives a restart: when the new gate does not say, the one from before stands.
+        now_held = live_hold(ready_after, health_after)
+        hold_after = hold_latched if now_held is None else now_held
 
     new_gate_ver = (health_after or {}).get("version") or new_cli_ver or "unknown"
     stream.write(f"Upgraded robot-gate: {running_version or __version__} -> {new_gate_ver}\n")
@@ -1461,7 +1514,7 @@ def cmd_upgrade(
         stream.write(f"  Service : {unit_name} active on http://127.0.0.1:{port}\n")
     stream.write(f"  Notice  : {SOFTWARE_NOTICE}\n")
     if hold_after:
-        stream.write("  HOLD    : software HOLD is latched (motors are off).\n")
+        stream.write("  HOLD    : software HOLD is latched (motors are locked).\n")
         stream.write(f"Next: {hold_release_cmd}\n")
     else:
         stream.write(f"Next: robot-gate go-live {cflag}\n")

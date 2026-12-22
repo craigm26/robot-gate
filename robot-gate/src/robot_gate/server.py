@@ -114,7 +114,9 @@ from .bounded_bridge import (
 from .fingerprint import compute_fingerprint
 from . import sequence as bob_sequence
 from . import bringup as _bringup
+from . import glance as _glance
 from . import stop_means as _stop_means
+from . import watch_origin as _watch_origin
 from .cameras import camera_on_in_gate_yaml
 from .gate_decisions import ALLOW as _GD_ALLOW
 from .hitl import (
@@ -602,6 +604,19 @@ def read_hold_file(root: Path) -> tuple[bool, str | None]:
         return True, "hold_file_unreadable"
     reason = doc.get("reason")
     return True, clean_hold_reason(reason, "hold_restored") if isinstance(reason, str) else "hold_restored"
+
+
+def hold_file_time(root: Path) -> str | None:
+    """When the HOLD in hold.json was latched (UTC, as written), or None. Only for the words a
+    screen shows; :func:`read_hold_file` alone decides whether a HOLD is latched."""
+    from .state_files import read_state_file
+
+    try:
+        doc = json.loads(read_state_file(Path(root) / HOLD_FILE_REL, HOLD_FILE_MAX_BYTES).decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+        return None
+    at = doc.get("at") if isinstance(doc, dict) else None
+    return at if isinstance(at, str) and len(at) <= 32 else None
 
 
 def write_hold_file(root: Path, reason: str) -> None:
@@ -1852,7 +1867,7 @@ def _extract_end_effectors_summary(manifest: Any, emb: Any) -> list[dict[str, An
 
 
 def _default_ratchet_inbox() -> list[dict[str, Any]]:
-    """Seed realistic shop-floor VLM / Tier-2 semantic flags for first-boot operator review."""
+    """Two made-up hazard notes for a practice cell, so its inbox has something to try."""
     now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     return [
         {
@@ -2248,6 +2263,8 @@ class RobotGateRuntime:
         if restored:
             self.estop_latched = True
             self.estop_reason = restored_reason
+        # For the words of a HOLD kept over a restart (``last_hold`` is about this run only).
+        self._restored_hold_at: str | None = hold_file_time(self.root) if restored else None
         self._hold_file_error: str | None = None
         # The reason this runtime last wrote to hold.json with success (None: not written by it).
         self._hold_file_reason: str | None = None
@@ -2284,12 +2301,17 @@ class RobotGateRuntime:
         # Any demote disarms (the route, a HOLD, a fault, full auto ending, a lower tier on disk).
         self.trust_ladder.on_demote = self._disarm_on_demote
         self.semantic_registry = SemanticWorldRegistry()
+        # One servo port, chosen here at start: gate.yaml serial_port, then BOB_SERIAL_PORT, then
+        # the only /dev/serial/by-id device, then /dev/ttyACM0 (by-id name preferred).
+        self.servo_port_choice = choose_servo_port(getattr(self.config, "serial_port", None))
+        practice = self.cell_kind() == "practice"
         self._inbox_path = state_dir / "ratchet_inbox.json"
         self.ratchet_inbox: list[dict[str, Any]] = self._load_or_init_inbox()
 
-        # Live shop-floor sensor freshness & LAN LiDAR obstacle AABB tracking
+        # Sensor freshness and LAN LiDAR obstacle boxes. Only a practice cell starts with made-up
+        # sensors: a real cell lists nothing that it does not have.
         now = time.time()
-        self.sensors: dict[str, dict[str, Any]] = {
+        self.sensors: dict[str, dict[str, Any]] = {} if not practice else {
             "oakd_pro_rgb_d": {
                 "sensor_id": "oakd_pro_rgb_d",
                 "kind": "rgbd_camera",
@@ -2337,9 +2359,6 @@ class RobotGateRuntime:
         # `robot-gate change status`, as (time.monotonic() of the read, state).
         self._change_hold_lock = threading.Lock()
         self._change_hold_cache: tuple[float, dict[str, Any]] | None = None
-        # One servo port, chosen here at start: gate.yaml serial_port, then BOB_SERIAL_PORT, then
-        # the only /dev/serial/by-id device, then /dev/ttyACM0 (by-id name preferred).
-        self.servo_port_choice = choose_servo_port(getattr(self.config, "serial_port", None))
         self.servo_bus = FeetechSTS3215Bus(
             default_port=self.servo_port_choice.port,
             port_aliases=self.servo_port_choice.aliases,
@@ -2416,6 +2435,9 @@ class RobotGateRuntime:
         self._refusal_flusher_stop = threading.Event()
         # Outcome of the most recent HOLD (see _record_last_hold); None until the first one.
         self.last_hold: dict[str, Any] | None = None
+        # The newest HOLD a paired phone sent with its name, and when (see _hold_name).
+        self._hold_named: tuple[str, float] | None = None
+        self._hold_steps_running: bool = False
         # One live check (or baseline capture) at a time in this gate. A HOLD never takes it.
         self._check_lock = threading.Lock()
         # While the motors are armed this gate holds the cell's check lock (an flock on its own
@@ -4218,10 +4240,28 @@ class RobotGateRuntime:
             try:
                 data = json.loads(self._inbox_path.read_text(encoding="utf-8"))
                 if isinstance(data, list):
-                    return data
+                    return data if self.cell_kind() == "practice" else self._mark_demo_notes(data)
             except Exception:
                 pass
-        return _default_ratchet_inbox()
+        return _default_ratchet_inbox() if self.cell_kind() == "practice" else []
+
+    @staticmethod
+    def _mark_demo_notes(items: list[Any]) -> list[Any]:
+        """Older gates wrote the made-up notes into real cells too. One nobody has answered is
+        kept in the list (the numbers of the others stay right) but does not wait for a person."""
+        def same(item: Any) -> dict[str, Any]:
+            return {k: v for k, v in item.items() if k != "created_at"} if isinstance(item, dict) else {}
+
+        demo = [same(d) for d in _default_ratchet_inbox()]
+        return [{**it, "status": "demo"} if same(it) in demo else it for it in items]
+
+    def cell_kind(self) -> str:
+        """``practice`` for the cell ``robot-gate demo`` makes, else ``real``. The demo signs its
+        ROBOT.md as ``demo-...``; with a servo port connected, or the motors on, it is real."""
+        demo = str(self.config.signing_kid or "").startswith("demo-")
+        port = getattr(self, "servo_port_choice", None)
+        connected = port is not None and os.path.exists(str(port.port))
+        return "practice" if demo and not connected and self.mode != "armed" else "real"
 
     def _save_inbox(self) -> None:
         self._inbox_path.parent.mkdir(parents=True, exist_ok=True)
@@ -4383,7 +4423,9 @@ class RobotGateRuntime:
     def _meshes_for_embodiment(self, emb: Any) -> list[dict[str, Any]]:
         if self.live_meshes:
             return list(self.live_meshes.values())
-        # Provide a realistic live LAN LiDAR obstacle AABB within the workspace margin for visualization
+        if self.cell_kind() != "practice":
+            return []
+        # A practice cell shows one made-up obstacle, so the drawing has something in it.
         bmin = emb.workspace.bmin
         bmax = emb.workspace.bmax
         dx = bmax[0] - bmin[0]
@@ -5387,7 +5429,8 @@ class RobotGateRuntime:
         :class:`ReadyBearerInvalid` (401). ``next`` is ``hold_latched``, ``manifest_invalid``,
         ``watchdog``, the first step not done, or ``ready``; at L3 and disarmed the arm step is
         ``l3_not_offered`` (``blocked_by`` says so). A provisional device reads only
-        ``schema``, ``ts_ms``, ``robot``, ``phone``, ``steps`` and ``next``. Holds no runtime
+        ``schema``, ``ts_ms``, ``robot``, ``phone``, ``steps``, ``next`` and a small ``glance`` that
+        says only that the phone waits for its match code. Holds no runtime
         lock (see the section comment) and writes nothing; the one exception, in the contract,
         is that an enrollment whose time ran out revokes its provisional device."""
         # A device bearer is verified first: an unknown or revoked one is refused (401), never
@@ -5446,9 +5489,12 @@ class RobotGateRuntime:
         item = self.hitl.current_pending()
         est = None if item is not None else self.hitl.current_estop_request()
         if item is not None:
-            card = {"waiting": True, "kind": item.tool_name, "proposer_id": item.proposer_id}
+            # Added: what kind of plan it is (an ``intent.plan`` is not a move), and when it ends.
+            card = {"waiting": True, "kind": item.tool_name, "proposer_id": item.proposer_id,
+                    "plan_kind": item.plan_kind, "expires_at_ms": int(item.expires_at_ms)}
         elif est is not None:
-            card = {"waiting": True, "kind": est.tool_name, "proposer_id": est.proposer_id}
+            card = {"waiting": True, "kind": est.tool_name, "proposer_id": est.proposer_id,
+                    "plan_kind": None, "expires_at_ms": int(est.expires_at_ms)}
         else:
             card = {"waiting": False, "kind": None, "proposer_id": None}
         choice = getattr(self, "servo_port_choice", None)
@@ -5503,11 +5549,14 @@ class RobotGateRuntime:
                 "phone": phone,
                 "steps": steps,
                 "next": nxt,
+                # Added: the same one glance, saying only that this phone waits for its match code.
+                "glance": _glance.for_unconfirmed_phone(),
             }
         doc = {
             "schema": READY_SCHEMA,
             "ts_ms": now_ms,
-            "robot": {"ruri": facts["ruri"], "cell_id": facts["cell_id"]},
+            # ``kind`` is new: "real", or "practice" for the cell `robot-gate demo` makes.
+            "robot": {"ruri": facts["ruri"], "cell_id": facts["cell_id"], "kind": self.cell_kind()},
             "gate": {
                 "version": __version__,
                 "approvals_available": bool(self.hitl.available),
@@ -5536,6 +5585,9 @@ class RobotGateRuntime:
             # Added: the stop means ROBOT.md declares (safety.stop_means; missing = hardwired
             # E-stop). The phone shows ``statement_text`` for the statement step.
             "stop_means": self.stop_means_view(facts),
+            # Added: a person tested this stop and signed for it before, so the list says "test it
+            # again" after a HOLD, never "wire it". For the words only: no rule reads it.
+            "stop_tested_before": self._stop_tested_before(facts, rec.level),
             "baseline": {"recorded": bool(baseline["recorded"]), "source": baseline["source"]},
             "live_check": {
                 "valid": bool(latch_ok),
@@ -5576,10 +5628,36 @@ class RobotGateRuntime:
         doc["checklist"] = _bringup.checklist(doc)
         now_st = _bringup.now_step(doc["checklist"])
         doc["now"] = now_st["id"] if now_st else None
-        doc["plain"] = _bringup.ready_plain(doc, last_hold=self.last_hold, labels=self._device_labels())
+        labels = self._device_labels()
+        doc["plain"] = _bringup.ready_plain(doc, last_hold=self.last_hold, labels=labels)
+        # Added (one glance): one status (green, amber or hold), one plain reason and one next
+        # step, worked out once here so every screen says the same (robot_gate.glance).
+        doc["glance"] = _glance.glance(
+            doc, last_hold=self._hold_for_words(hold), labels=labels, activity=self.activity.view(),
+            moves_in_flight=self.hitl.moves_in_flight(),
+        )
         if device is not None:
             doc = self._ready_for_device(doc)
         return doc
+
+    def _stop_tested_before(self, facts: dict[str, Any], level: TrustLevel) -> bool:
+        """True when this gate holds a statement (current or ended) for the stop means ROBOT.md
+        names now. After a restart it holds none; a level above L0 then says so, because a person
+        signed the statement to get there."""
+        att = self.hitl._attestation.get(self.hitl.cell_id())
+        if att is None:
+            return level > TrustLevel.L0_OBSERVE
+        sm = facts["stop_means"]
+        return att.stop_means_kind == sm.kind and (not sm.hardwired or att.stop_device_id in facts["estop_ids"])
+
+    def _hold_for_words(self, latched: bool) -> dict[str, Any] | None:
+        """The HOLD a screen talks about: this run's last one, or the one kept over a restart
+        (its reason and time from hold.json; what its steps did is not known any more)."""
+        if not latched:
+            return None
+        if self.last_hold is None:
+            return {"reason": self.estop_reason, "at": self._restored_hold_at}
+        return {**self.last_hold, "running": self._hold_steps_running}
 
     def _device_labels(self) -> dict[str, str]:
         """device id -> its name, for the plain HOLD sentence. Never fails a read."""
@@ -5903,7 +5981,10 @@ class RobotGateRuntime:
                 "watchdog_notified": False,
                 "step_errors": [],
                 "audit_error": None,
+                **self._hold_name(self.estop_reason),
             }
+            # The words of the glance need it: a HOLD still running its steps has not failed.
+            self._hold_steps_running = True
         pusher = self.watchdog_pusher
         if pusher is not None:
             pusher._wake_event.set()  # the pusher's loop sends the watchdog stop at once
@@ -5963,8 +6044,29 @@ class RobotGateRuntime:
             "watchdog_notified": bool(watchdog_notified),
             "step_errors": list(step_errors),
             "audit_error": audit_error,
+            **self._hold_name(reason),
         }
+        self._hold_steps_running = False
         return complete
+
+    #: A HOLD without a name this soon after a named one is the same press.
+    HOLD_NAME_KEPT_S = 10.0
+
+    def _hold_name(self, reason: str) -> dict[str, str]:
+        """``{"named_reason": ...}`` when this HOLD came without a name and a paired phone's own
+        HOLD came just before it, else nothing. HearAura sends each HOLD twice at the same moment:
+        through its session, with its name, and straight to the gate without one, so that HOLD
+        works whatever state the session is in. The words name the phone, whichever came last.
+        ``reason`` and the audit rows stay exactly as sent."""
+        m = _bringup.PHONE_HOLD.match(reason)
+        if m is None:
+            return {}
+        now = time.monotonic()
+        if not m.group("who").startswith("unpaired@"):
+            self._hold_named = (reason, now)
+            return {}
+        named = self._hold_named
+        return {"named_reason": named[0]} if named and now - named[1] <= self.HOLD_NAME_KEPT_S else {}
 
     def latch_estop(
         self,
@@ -6170,6 +6272,7 @@ class RobotGateRuntime:
             self.estop_latched = False
             self._set_bus_hold(False)
             self.estop_reason = None
+            self._hold_named = None
             if self.watchdog_pusher is not None:
                 self.watchdog_pusher.notify_hold_cleared()
             # What the person confirmed, as it was: a hardwired E-stop within reach, or the
@@ -6535,8 +6638,9 @@ class RobotGateRuntime:
 
         * ``dry_run``: an allowed dry run, counted only at L0_OBSERVE and only until the cell has
           the evidence it needs for L1 (the design: one gate-recorded clean dry run).
-        * ``execute_receipt``: a live move or chain that the gate itself dispatched under a
-          signed approval, counted at L1 and above.
+        * ``execute_receipt``: a live move or chain (``bob.move``, the gripper, ``bob.sequence``)
+          that the gate itself sent to the arm under a signed approval, counted at L1 and above.
+          An approved ``intent.plan`` is not one: it writes nothing to the arm.
         Returns the recorded run, or None when this receipt does not count.
         """
         with self._lock:
@@ -6710,7 +6814,7 @@ class RobotGateRuntime:
             disarm_fault = getattr(run, "disarm_fault", None)
             if disarm_fault is not None:
                 return disarm_fault
-            return "SEQUENCE_DISARMED", "The motors were turned off", False
+            return "SEQUENCE_DISARMED", "The motors were locked", False
         if self.hitl.trust_tier() != int(TrustLevel.L2_SUPERVISED_CHAIN):
             return "SEQUENCE_DEMOTED", "The robot is no longer at L2", False
         fault = getattr(run, "fault", None)
@@ -10838,9 +10942,12 @@ def _device_bearer_presented(request: Any) -> bool:
     """True when the caller is a device (a paired phone, watch or agent): the middleware
     verified its bearer, or it presents a device bearer (``rgd_``) the gate checks itself (the
     phone link forwards a phone's bearer from loopback). Such a caller never gets a device
-    path, a by-id name or a sidecar URL (robot-gate 0.10.0, D2)."""
+    path, a by-id name or a sidecar URL (robot-gate 0.10.0, D2). A page named with
+    ``serve --watch-origin`` is answered the same way, whatever credential it sends."""
     from .device_auth import TOKEN_PREFIX
 
+    if getattr(getattr(request, "state", None), "watch_page", False):
+        return True
     if getattr(getattr(request, "state", None), "device", None) is not None:
         return True
     scheme, _, presented = (request.headers.get("authorization") or "").strip().partition(" ")
@@ -11041,6 +11148,7 @@ def create_app(
     session_mode: str = SESSION_MODE_LOCAL_LAN,
     cell_scope_uri: str | None = None,
     microduck_client: Any = None,
+    watch_origins: tuple[str, ...] | list[str] = (),
 ):
     """Build the FastAPI app for `robot-gate serve` (API + Offline Graft Cell Console UI).
 
@@ -11050,7 +11158,10 @@ def create_app(
 
     ``tls_sha256``: fingerprint of the serving certificate (``serve --tls``), shown on the console
     and put in the pairing QR. ``full_auto_watchdog_interval_s``: run the full-auto dead-man check
-    in the background at this interval (``serve`` uses 1 s; status reads and moves also check)."""
+    in the background at this interval (``serve`` uses 1 s; status reads and moves also check).
+
+    ``watch_origins``: web pages that may read the status and stop the robot, nothing else
+    (``serve --watch-origin``; see :mod:`robot_gate.watch_origin`)."""
     import tempfile
 
     from fastapi import Body, FastAPI, HTTPException, Request
@@ -11100,6 +11211,7 @@ def create_app(
         "https://graftrobotics.ai",
     ]
     allowed_cors_origin_set = frozenset(allowed_cors_origins)
+    watch_origin_set = _watch_origin.parse_watch_origins(watch_origins, built_in=allowed_cors_origins)
     # No /docs, /redoc or /openapi.json: the docs pages load scripts from a CDN into the gate's
     # own origin, and the gate's routes are documented in docs/, not served.
     app = FastAPI(
@@ -11566,6 +11678,19 @@ def create_app(
                 return JSONResponse(status_code=code, content={"detail": msg})
         return await call_next(request)
 
+    # Last added, so it runs first.
+    _watch_origin.install(
+        app,
+        watch_origin_set,
+        routed_path=_routed_path,
+        on_refusal=lambda request, path, method: runtime.refusal_rows.note(
+            "watch_origin.denied",
+            _watch_origin.REFUSED,
+            _stop_source(request),
+            {"endpoint": path, "method": method, "code": _watch_origin.REFUSED},
+        ),
+    )
+
     @app.get("/", response_class=HTMLResponse)
     @app.get("/console", response_class=HTMLResponse)
     def get_ui() -> str:
@@ -11720,6 +11845,8 @@ def create_app(
                 content=deny_body("DEVICE_BEARER_INVALID", str(exc)),
                 headers={"WWW-Authenticate": "Bearer", "Cache-Control": "no-store"},
             )
+        if getattr(request.state, "watch_page", False) and doc.get("phone") is None:
+            doc = runtime._ready_for_device(doc)  # a watch page reads what a phone reads
         return JSONResponse(status_code=200, content=doc, headers={"Cache-Control": "no-store"})
 
     @app.get("/v1/pending")

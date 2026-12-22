@@ -287,7 +287,7 @@ def test_onboard_interactive_question_mark_help_flow_quick(
     assert out.count("Plain-English Help (?)") == 8
     assert out.count("What this means :") == 8
     assert out.count("Check in shop   :") == 8
-    assert out.count("Safe default    :") == 8
+    assert out.count("Start with      :") == 8
     assert "Offline L0 OBSERVE Self-Test: PASS" in out
 
     manifest = load_manifest(out_dir / "ROBOT.md")

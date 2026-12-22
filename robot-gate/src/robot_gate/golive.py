@@ -48,15 +48,19 @@ import shlex
 import sys
 import time
 import unicodedata
+from concurrent import futures
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, TextIO
 
 from . import __version__
 from . import bringup
+from . import gate_state
+from . import glance as glance_mod
 from . import phone_cli as pc
 from . import phone_link as pl
 from . import stop_means as sm_mod
+from .gate import serving_gate_info
 
 GO_LIVE = "robot-gate go-live"
 ESTOP_ADD = "robot-gate estop add"
@@ -92,21 +96,15 @@ def hold_latched_sentence(ready: dict[str, Any] | None) -> str:
 
 
 def hold_line(ready: dict[str, Any] | None) -> str:
-    """HOLD_LINE, with the words of the stop means ROBOT.md declares. A software HOLD is never a
-    stop means."""
-    sm = bringup.stop_means_of(ready or {})
-    if sm.hardwired or not sm.usable:
-        return HOLD_LINE
-    if sm.kind == sm_mod.POWER_SWITCH:
-        return "Software HOLD (0 PL/SIL). Use the robot's power switch for emergencies."
-    if sm.kind == sm_mod.BATTERY_OR_UNPLUG:
-        return "Software HOLD (0 PL/SIL). Unplug the robot or take out its battery for emergencies."
-    return "Software HOLD (0 PL/SIL). ROBOT.md records that this robot has no stop device."
+    """The closing words about the software HOLD, with this cell's own stop means."""
+    return gate_state.hold_line(ready or {})
+
+
 ALL_DONE = "Ready for a real move."
 #: GET /v1/ready's ``blocked_by: "l3_not_offered"``: the cell is at L3 with the motors off. The
 #: gate draws no card to arm at L3 and offers full auto only from L2 with the motors on, so
 #: nothing turns the motors on until the cell's level is lowered (the phone says the same).
-L3_ROW = "The cell is at L3 with the motors off, and the gate offers no way to turn them on at L3"
+L3_ROW = "The cell is at L3 with the motors locked, and the gate offers no way to turn them on at L3"
 L3_SENTENCE = (L3_ROW + ". Lower its level first: on the phone, Drop to L0 and disarm, or on the gate's console "
                "page, Demote -1 (to L2). Then run robot-gate go-live.")
 L3_NEXT = ("lower the cell's level first: on the phone, Drop to L0 and disarm, or on the gate's console page, "
@@ -144,7 +142,7 @@ BASELINE_OFFLINE_ROW = ("The rest pose was recorded while a servo was offline. R
 LINK_GONE_SENTENCE = "The phone link is off. Phones cannot reach this robot, including their HOLD button."
 VOIDS = "This voids the live check and the E-stop statement."
 #: After the gate's CHECK_NOT_NOW (armed, full auto, a move, or another check running).
-NOT_NOW_NEXT = "Next: robot-gate go-live, when the robot is disarmed and no other check is running"
+NOT_NOW_NEXT = "   Run robot-gate go-live again when the robot is disarmed and no other check is running."
 #: Why a phone can approve nothing at this gate, from GET /v1/ready ``gate``. A phone that is
 #: refused with APPROVALS_UNAVAILABLE is told to run go-live, so go-live says why. ``{dir}`` is
 #: the cell folder.
@@ -162,6 +160,15 @@ APPROVALS_NEXT = {
     "missing": "make the cell's signing key usable by the gate (robot-gate go-live says how)",
     "failed": "check the audit log (robot-gate verify-audit), then restart the gate",
 }
+
+#: The steps only go-live can see, as (short, reason) for the first line.
+LOCAL_REASONS = {
+    "folders": ("Close a private file", "Other users of this computer can open a private file of this cell."),
+    "phone_link": ("Phone link off", "The phone link does not work, so no phone can reach this robot."),
+    "serial_port": ("Set the serial port", "The gate's serial port is not set right, so it cannot read the arm."),
+}
+#: States whose next step is not a step of the bring-up list: the closing line is the glance's.
+GLANCE_ONLY_CODES = ("hold_incomplete", "card_waiting", "checking", "full_auto", "moving")
 
 #: How long go-live waits for the gate's answer to each call, in seconds.
 GET_TIMEOUT_S = 10.0
@@ -626,6 +633,11 @@ def next_line(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
               link_no_gate: str | None = None) -> str | None:
     """The one "Next:" step for the read-only checklist, or None when ready."""
     nxt = ready.get("next")
+    if nxt == "hold_latched" or ready.get("hold_latched") is True:
+        sm = bringup.stop_means_of(ready)
+        if sm.hardwired or not sm.usable:
+            return "robot-gate hold release (a person at the robot, with the red E-stop within reach)"
+        return f"robot-gate hold release (a person at the robot{'' if sm.kind == sm_mod.NONE else ', ' + sm_mod.reach_words(sm)})"
     if loose:
         return f"close the folders above ({loose[0].chmod_line()}), then robot-gate go-live"
     if link_problem:
@@ -634,11 +646,6 @@ def next_line(ready: dict[str, Any], *, link: dict[str, Any] | None, loose: list
         return "robot-gate phone status (a stop from a phone cannot reach this gate through the phone link)"
     if approvals_problem(ready) is not None:
         return APPROVALS_NEXT[approvals_problem(ready) or "not_installed"]
-    if nxt == "hold_latched":
-        sm = bringup.stop_means_of(ready)
-        if sm.hardwired or not sm.usable:
-            return "robot-gate hold release (a person at the robot, with the red E-stop within reach)"
-        return f"robot-gate hold release (a person at the robot{'' if sm.kind == sm_mod.NONE else ', ' + sm_mod.reach_words(sm)})"
     if motors_on_problem(ready):
         return MOTORS_ON_NEXT
     if pc.manifest_invalid(ready):
@@ -712,6 +719,14 @@ def motors_on_problem(ready: dict[str, Any]) -> str | None:
     return None
 
 
+def _closing(g: dict[str, Any]) -> str:
+    """A glance's next step as go-live's last line."""
+    a = g["action"]
+    screen = f"{a['screen']}. " if a.get("screen") else ""
+    command = f" Run: {a['command']}" if a.get("command") else ""
+    return f"{bringup.HANDOVER_WORDS[a['place']]}: {screen}{a['text']}{command}"
+
+
 def approvals_sentence(ready: dict[str, Any], cell: Path | None) -> str | None:
     """The sentence go-live stops with when a phone can approve nothing here, else None."""
     problem = approvals_problem(ready)
@@ -727,27 +742,6 @@ def approvals_sentence(ready: dict[str, Any], cell: Path | None) -> str | None:
 def l3_not_offered(ready: dict[str, Any]) -> bool:
     """True when GET /v1/ready says the cell is at L3 with the motors off (no way to arm)."""
     return ready.get("blocked_by") == "l3_not_offered" or ready.get("next") == "l3_not_offered"
-
-
-def phone_lines(ready: dict[str, Any]) -> list[str]:
-    """What is left on the phone, at most five short lines."""
-    if ready.get("next") == "ready":
-        return []  # the checklist already ends with "Ready for a real move."
-    if l3_not_offered(ready):
-        return []  # at L3 the phone can only lower the level (L3_SENTENCE says so)
-    todo = []
-    if step_done(ready, "estop_statement") is False:
-        todo.append(statement_todo(bringup.stop_means_of(ready)) + ".")
-    if step_done(ready, "arm") is False:
-        tier = safe_text(ready.get("tier"), 32)
-        at = "L1 · ATOMIC ASSIST" if tier in ("", "L0_OBSERVE") else tier
-        todo.append(f"{STEP_TODO['arm']} ({at}).")
-    if not todo:
-        return []
-    lines = ["On the phone, in HearAura: Robot, Go live."]
-    lines += [f"  {i}. {t}" for i, t in enumerate(todo, 1)]
-    lines.append("  Each one is a card: hold it, then Face ID.")
-    return lines[:5]
 
 
 # --- The check run's point (ported from the stopgap's bob_commands.pick_check_point) ----------
@@ -1616,6 +1610,10 @@ class _GoLive:
         self.loose: list[Any] = []
         self.json_out: Any = term
         self.last_ready: dict[str, Any] | None = None
+        self.state: gate_state.GateState | None = None
+        #: The closing line when there is no checklist to take it from.
+        self.closing: str | None = None
+        self.opened = False
 
     def mark(self, sign: str, text: str) -> None:
         self.term.line(f"{sign} {text}")
@@ -1645,25 +1643,53 @@ class _GoLive:
     def setup(self) -> dict[str, Any]:
         args = self.args
         port = getattr(args, "gate_port", None)
+        arg_dir = getattr(args, "dir", None)
+        folder = Path(arg_dir).expanduser().resolve() if arg_dir else Path(".").resolve()
         try:
-            self.gate = Gate(pc.DEFAULT_GATE_PORT if port is None else port, self.env)
+            port = gate_state.port_for(folder, pc.DEFAULT_GATE_PORT if port is None else port)
+            self.gate = Gate(port, self.env)
             probe = pc.probe_gate(self.gate.port)
         except pl.LinkSetupError as exc:
             raise self.fail(str(exc), 2) from None
-        arg_dir = getattr(args, "dir", None)
-        shown_dir = shlex.quote(str(Path(arg_dir).expanduser().resolve() if arg_dir else Path(".").resolve()))
+        self.cell = pc.resolve_cell_dir(arg_dir, probe.trusted_health)
+        self.state = gate_state.judge(self.cell, self.gate.port, probe)
+        if self.state.hold is True:
+            # A HOLD is the first line, whatever stops go-live below, and releasing it (or starting
+            # the gate that keeps it) is the last one.
+            g = self.state.glance()
+            self.open_with(g)
+            self.last_ready = self.state.ready
+            self.closing = _closing(g)
+        again = f"{GO_LIVE} {gate_state.cell_flag(self.cell)}"
         if probe.listener == "other":
             raise self.fail(f"127.0.0.1:{self.gate.port} is held by another user, not this one. Nothing was done.", 2,
                             extra=[pc.SEPARATE_USER_LINE])
+        if probe.health is None and probe.listener != "none":
+            self.closing = self.closing or f"Now, on the Pi: wait 10 seconds, then run {again}"
+            raise self.fail("The gate runs, but it did not answer in time. Nothing was done.", 2)
+        if probe.health is None and not gate_state.is_cell(self.cell):
+            cells = gate_state.known_cells(port=self.gate.port)
+            if cells:
+                self.closing = f"Now, on the Pi: run {GO_LIVE} {gate_state.cell_flag(cells[0]['dir'])}"
+                raise self.fail(f"{self.cell} is not a robot cell. Nothing was done.", 2, [
+                    "   The cells on this computer:",
+                    *(f"   {Path(c['dir']).name}: {GO_LIVE} {gate_state.cell_flag(c['dir'])}" for c in cells)])
+            if not arg_dir:
+                self.closing = f"Now, on the Pi: set up the cell. Run: robot-gate setup {gate_state.cell_flag(self.cell)}"
+                raise self.fail(f"{self.cell} is not a robot cell, and no gate is running here. Nothing was done.", 2)
         if probe.health is None:
-            raise self.fail("The gate is not running. Start it: robot-gate install-systemd --user-unit "
-                            f"--dir {shown_dir} --now", 2)
+            start = gate_state.start_command(self.cell, port=self.gate.port)
+            self.closing = self.closing or f"Now, on the Pi: start the gate, then run {again}"
+            raise self.fail(f"The gate is not running. Start it: {start}", 2)
         problem = pc.version_problem(probe.trusted_health)
         if problem:
+            unit = pc.find_gate_unit(self.gate.port)
+            restart = f"restart the gate (systemctl --user restart {unit})" if unit else "stop the gate and start it again"
+            self.closing = self.closing or f"Now, on the Pi: {restart}, then run {again}"
             raise self.fail(problem, 2)
-        self.cell = pc.resolve_cell_dir(arg_dir, probe.trusted_health)
         ws = (probe.trusted_health or {}).get("workspace")
         if isinstance(ws, str) and ws and not pc._same_dir(ws, self.cell):
+            self.closing = self.closing or f"Now, on the Pi: run {GO_LIVE} {gate_state.cell_flag(ws)} for that cell"
             raise self.fail(f"The gate on {self.gate.url} serves {safe_text(ws, 200)}, not {self.cell}. Run this "
                             f"again with --dir {shlex.quote(ws)}.", 2)
         self.pdir = pc.state_dir_for(self.cell, getattr(args, "state_dir", None))
@@ -1686,6 +1712,27 @@ class _GoLive:
         self.link_no_gate = chk.problem if chk.state == "no_gate" else None
         self.last_ready = r.doc
         return r.doc
+
+    # -- the first lines --
+
+    def open_with(self, g: dict[str, Any]) -> None:
+        """The same first lines as ``robot-gate status`` (robot_gate.glance), without the next
+        step: that is go-live's last line. Printed once."""
+        if self.opened:
+            return
+        self.opened = True
+        for ln in gate_state.opening_lines(g, safe_text(self.cell.name, 64) or None):
+            self.term.line(ln)
+
+    def glance(self, ready: dict[str, Any]) -> dict[str, Any]:
+        """The one status, reason and next step now: the gate's, or a step only go-live can see
+        (the secret folders, the phone link, the serial port) when that one comes first."""
+        g = gate_state.of_reply(ready, cell=self.cell)
+        st = bringup.now_step(self.steps(ready)) or {}
+        why = LOCAL_REASONS.get(str(st.get("id")))
+        if why is None or g["status"] == glance_mod.HOLD:
+            return g
+        return glance_mod.local(st["id"], why[0], why[1], st["action"], command=st["command"], ready=ready)
 
     # -- the one bring-up list --
 
@@ -1712,12 +1759,13 @@ class _GoLive:
         return bringup.checklist(ready, cell=self.cell, extra_blockers=self.local_blockers(ready))
 
     def print_bringup(self) -> None:
-        """The one list and the closing line. Reads nothing new: the last /v1/ready go-live read."""
+        """The one list, and the one next step as the last line."""
         if self.last_ready is None:
-            self.term.line("Now, on the Pi: fix the problem above, then run robot-gate go-live.")
+            self.term.line(self.closing or "Now, on the Pi: fix the problem above, then run robot-gate go-live.")
             return
         try:
             steps = self.steps(self.last_ready)
+            g = self.glance(self.last_ready)
         except Exception:  # noqa: BLE001 - the list is a summary; it never hides the lines above
             self.term.line("Now, on the Pi: run robot-gate go-live --check to see the list.")
             return
@@ -1725,6 +1773,15 @@ class _GoLive:
         for ln in bringup.terminal_lines(steps):
             self.term.line(ln)
         st = bringup.now_step(steps)
+        if g["code"] in GLANCE_ONLY_CODES:
+            # A step the list does not have: a card that waits, a check that runs, a robot that moves.
+            self.term.line(_closing(g))
+            return
+        if st is not None and st["id"] != "motors_on" and g["action"]["text"] == bringup.LOCK_THE_MOTORS:
+            # The motors are on and something at the Pi is wrong: lock them first, then do the
+            # list's step.
+            self.term.line(f"{_closing(g)} Then{bringup.handover_line(st).removeprefix('Now')}")
+            return
         if st is not None and st["id"] == "estop_wire":
             # The wiring (or the power test) is at the arm, and the statement after it is on the
             # phone: say both.
@@ -1734,18 +1791,34 @@ class _GoLive:
             return
         self.term.line(bringup.handover_line(st))
 
+    def read_again(self) -> None:
+        """Before the closing list of a run that stopped: what the gate says now, not before the
+        step that failed. GET only; the last reading stays when it does not answer."""
+        if self.last_ready is None or self.gate is None:
+            return
+        try:
+            self.last_ready = self.gate.ready() or self.last_ready
+        except (GateUnreachable, pl.ConsoleRequestFailed):
+            pass
+
     def header(self) -> list[str]:
         assert self.gate is not None
         return [f"{OK} The gate answers at {self.gate.url} (robot-gate {__version__}), cell {self.cell}."]
 
-    def print_checklist(self, ready: dict[str, Any]) -> list[Row]:
+    def print_checklist(self, ready: dict[str, Any]) -> None:
+        """The first lines, and with ``--details`` every fact go-live read, one line each."""
+        self.open_with(self.glance(ready))
+        if not getattr(self.args, "details", False):
+            serial = self.serial(ready).row()
+            if serial.sign == BAD and not self.acting:  # the list says to set it; this says what is wrong
+                self.term.line(serial.line() + ".")
+            return
         rows = checklist(ready, link=self.link, loose=self.loose, serial=self.serial(ready), cell=self.cell,
                          link_problem=self.link_problem, link_no_gate=self.link_no_gate)
         for ln in self.header():
             self.term.line(ln)
         for row in rows:
             self.term.line(row.line() + ("" if row.line().endswith(".") else "."))
-        return rows
 
     # -- read only --
 
@@ -1777,8 +1850,6 @@ class _GoLive:
         self.print_checklist(ready)
         if why:
             self.mark(NOTE, why)
-        if nxt:
-            self.term.line(f"Next: {nxt}")
         self.print_bringup()
         return 0 if is_ready else 1
 
@@ -1788,6 +1859,8 @@ class _GoLive:
         t = self.term
         assert self.gate is not None
         self.print_checklist(ready)
+        if ready.get("hold_latched") is True:
+            raise self.fail(hold_latched_sentence(ready), 1)
         if self.loose:
             if not pc.close_loose_secrets(self.cell, GO_LIVE, t, state_dir=self.pdir, stdin=t.inp, stdout=t.out,
                                           ask=t.ask):
@@ -1796,16 +1869,12 @@ class _GoLive:
         no_approvals = approvals_sentence(ready, self.cell)
         if no_approvals is not None:
             raise self.fail(no_approvals, 2)
-        if ready.get("hold_latched") is True:
-            raise self.fail(hold_latched_sentence(ready), 1,
-                            [f"Next: robot-gate hold release --dir {shlex.quote(str(self.cell))}, "
-                             "then robot-gate go-live"])
         if pc.manifest_invalid(ready):
             raise self.fail(pc.MANIFEST_INVALID_SENTENCE.format(dir=shlex.quote(str(self.cell))), 1,
                             ["   Nothing was done."])
         if ready.get("blocked_by") == "watchdog":
             raise self.fail("The watchdog the gate is set to use does not answer, so the motors cannot be turned on.",
-                            1, ["Next: start that watchdog, then robot-gate go-live"])
+                            1)
 
         # The phone link: only this cell's own, answering as itself.
         if self.link_problem is not None:
@@ -1838,7 +1907,7 @@ class _GoLive:
         sm = bringup.stop_means_of(ready)
         if step_done(ready, "estop_declare") is False and not sm.hardwired:
             raise self.fail(f"The stop means in ROBOT.md cannot be used ({safe_text(sm.problem, 200)}).", 1,
-                            [f"Next: {STOP_MEANS_SET} --dir {shlex.quote(str(self.cell))}, then robot-gate go-live"])
+                            [f"   Set it again: {STOP_MEANS_SET} --dir {shlex.quote(str(self.cell))}"])
         # The red E-stop.
         if step_done(ready, "estop_declare") is False:
             self.mark(NOTE, "The red E-stop is not declared in ROBOT.md yet. Declare it now.")
@@ -1885,13 +1954,8 @@ class _GoLive:
         if l3_not_offered(ready) and ready.get("next") in L3_FIRST:
             raise self.fail(L3_SENTENCE, 1)
 
-        # What is left on the phone.
-        for ln in phone_lines(ready):
-            t.line(ln)
+        # What is left is in the list, with the next step as its last line.
         t.line(hold_line(ready))
-        nxt = ready.get("next")
-        if nxt not in ("ready", None) and nxt in ("estop_statement", "arm"):
-            t.line("Next: on the phone (HearAura: Robot, Go live)")
         self.last_ready = ready
         self.print_bringup()
         return 0
@@ -1912,7 +1976,7 @@ class _GoLive:
         self.link_problem = chk.problem if chk.state == "not_itself" else None
         self.link_no_gate = chk.problem if chk.state == "no_gate" else None
         if chk.state == "off":
-            raise self.fail(LINK_GONE_SENTENCE, 1, ["Next: robot-gate phone on"])
+            raise self.fail(LINK_GONE_SENTENCE, 1, ["   Turn it on again: robot-gate phone on"])
         if chk.state == "no_gate":
             raise self.fail(f"{pc.NO_GATE_SENTENCE}: {safe_text(chk.problem, 240)}.", 1,
                             ["   Check it with robot-gate phone status."])
@@ -1972,7 +2036,7 @@ class _GoLive:
         elif isinstance(now.get("card"), dict) and now["card"].get("waiting") is True:
             why = "A card is waiting on the phone. Approve or reject it there first."
         if why:
-            raise self.fail(f"{why} {doing}", 1, ["Next: robot-gate go-live, when that is done"])
+            raise self.fail(f"{why} {doing}", 1, ["   Run robot-gate go-live again when that is done."])
 
     def baseline(self) -> None:
         assert self.gate is not None
@@ -2025,7 +2089,7 @@ class _GoLive:
             raise self.fail(f"No live check was run, because {r.not_now_why()}.", 1, [NOT_NOW_NEXT])
         if r.status == 409:
             raise self.fail(f"The gate did not run the live check now: {r.reason()}", 1,
-                            ["Next: robot-gate go-live, when the other check is done"])
+                            ["   Run robot-gate go-live again when the other check is done."])
         if r.status != 200 or not isinstance(r.doc, dict):
             raise self.fail(f"The live check did not run: {r.reason()}", 1)
         receipt = r.doc
@@ -2072,7 +2136,7 @@ class _GoLive:
             if "already recorded" in why or (ready.get("tier") not in (None, "L0_OBSERVE")):
                 return ready
             raise self.fail(f"No check run was sent: {why}.", 1,
-                            ["Next: robot-gate go-live, after the card on the phone is approved or rejected"]
+                            ["   Run robot-gate go-live again after the card on the phone is approved or refused."]
                             if "card" in why else None)
         try:
             state = self.gate.get("/v1/console/state", timeout=STATE_TIMEOUT_S)
@@ -2083,8 +2147,8 @@ class _GoLive:
         pick = pick_check_point(envelope)
         tool = check_point_tool(envelope)
         if pick is None or tool is None:
-            raise self.fail("Could not find a safe point inside the envelope for the check run. No check run was "
-                            "sent.", 1)
+            raise self.fail("Could not find a point inside the signed limits for the check run. Nothing was sent.", 1,
+                            ["   Check the limits in ROBOT.md."])
         # Right before sending: the tier, the card and the HOLD once more. The gate checks the
         # same again under its own lock (expect_tier, expect_no_card), so a promotion or a new
         # card cannot land in between.
@@ -2167,6 +2231,7 @@ def cmd_go_live(args: Any, out: TextIO | None = None, *, stdin: Any = None, stdo
                                    "error": said[-1] if said else "go-live stopped", "lines": said},
                                   indent=2, sort_keys=True) + "\n")
         else:
+            run.read_again()
             run.print_bringup()
         return exc.code
     except KeyboardInterrupt:
@@ -2174,6 +2239,148 @@ def cmd_go_live(args: Any, out: TextIO | None = None, *, stdin: Any = None, stdo
         term.line(f"{NOTE} Stopped. Nothing more was changed. Run robot-gate go-live again when ready.")
         run.print_bringup()
         return 1
+
+
+# --- robot-gate hold --------------------------------------------------------------------------
+
+HOLD_REASON = "operator_software_hold"
+HOLD_REASON_AGENT = "robot-gate hold in an AI session"
+HOLD_TIMEOUT_S = 3.0
+HOLD_FAILED_MARK = glance_mod.HOLD_FAILED_MARK
+#: The words of the glance contract, section 4, for a HOLD that nothing confirmed.
+HOLD_NOT_CONFIRMED = "HOLD was sent, but the gate did not confirm it. The robot may still move."
+
+
+def _hold_targets(arg_dir: str | None, port: int) -> tuple[list[tuple[Path | None, int]], Path | None]:
+    """``(targets, folder)``: the cells to HOLD, each with the port to fall back on, and the
+    folder the words are about. ``--dir`` names one cell and no other cell is stopped for it.
+    Without it: this folder's cell when its gate runs, else every cell this computer knows whose
+    gate runs, and the gate on ``port``. When nobody said which robot, every one is stopped."""
+    here = Path(arg_dir).expanduser().resolve() if arg_dir else Path(".").resolve()
+    serving = serving_gate_info(here) if gate_state.is_cell(here) else None
+    if arg_dir:
+        at = gate_state.port_for(here, port)
+        if serving is None and gate_state.read(here, at).answer in (gate_state.STOPPED, gate_state.OTHER_CELL):
+            return [], here
+        return [(here, at)], here
+    if serving is not None:
+        return [(here, port)], here
+    targets: list[tuple[Path | None, int]] = []
+    ports = set()
+    for c in gate_state.known_cells(port=port):
+        info = serving_gate_info(Path(c["dir"]))
+        if info is not None:
+            targets.append((Path(c["dir"]), c["port"]))
+            ports.add(info.get("port"))
+    if port not in ports and pl.gate_listener_state(port, os.getuid()) != "none":
+        targets.append((None, port))
+    return targets, here if gate_state.is_cell(here) else None
+
+
+def _send_hold(root: Path | None, port: int, reason: str) -> dict[str, Any]:
+    """Send one HOLD the way the tool server's ``robot_estop`` does (the cell's serve lock says
+    where its gate listens) and judge the replies. ``confirmed`` only when a gate said, over a
+    connection that is this cell's, that the HOLD is latched."""
+    from . import mcp_server
+
+    res = mcp_server._hold_serving_gate(reason, root=root, timeout_s=HOLD_TIMEOUT_S, fallback_url=pl.gate_url(port))
+    gate = (res.get("gates") or [{}])[0]
+    confirmed = gate.get("gate_reports_latched") is True and not gate.get("error")
+    if confirmed:
+        try:
+            port = int(str(gate.get("url")).rsplit(":", 1)[1])
+        except (ValueError, IndexError):
+            pass
+    return {"cell": str(root) if root is not None else None, "port": port, "url": gate.get("url"),
+            "confirmed": confirmed, "complete": gate.get("hold_complete") is True if confirmed else None,
+            "why": None if confirmed else safe_text(gate.get("say") or res.get("say"), 300)}
+
+
+def _hold_lines(sent: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
+    """What one HOLD did, first line first, and the glance the words came from."""
+    root = Path(sent["cell"]) if sent["cell"] else None
+    if sent["confirmed"]:
+        try:
+            probe = pc.probe_gate(sent["port"])
+        except pl.LinkSetupError:
+            probe = None
+        ws = (probe.trusted_health or {}).get("workspace") if probe is not None else None
+        root = root or (Path(ws) if isinstance(ws, str) and ws else None)
+        state = gate_state.judge(root or Path("."), sent["port"], probe)
+        g = state.glance() if state.answered and state.hold is True else None
+        if g is None:
+            flag = f" {gate_state.cell_flag(root)}" if root is not None else ""
+            g = {**glance_mod.local("hold_latched", "Release it at the robot", "", "Wait for the arm to stop. Check that "
+                                    "it is clear. Then release the HOLD at the robot.", command=HOLD_RELEASE + flag,
+                                    ready=gate_state.stop_facts(root) if root is not None else None),
+                 "status": glance_mod.HOLD}
+        if g["code"] == "hold_incomplete" or not sent["complete"]:
+            said = g["reason"] if g["code"] == "hold_incomplete" else "HOLD is on, but one of its stop steps failed."
+            act = "" if g["code"] == "hold_incomplete" else g["stop_now"]
+        else:
+            said, act = glance_mod.HOLD_FALLBACK, ""
+        lines = glance_mod.terminal_lines({**g, "reason": said}, name=root.name if root is not None else None)
+        return [lines[0], *([f"  {act}"] if act else []), *lines[1:]], {**g, "reason": said}
+    known = gate_state.stop_facts(root) if root is not None else {}
+    who = f"{root.name}: " if root is not None else ""
+    return [f"{HOLD_FAILED_MARK}  {who}{HOLD_NOT_CONFIRMED}",
+            f"  {glance_mod.STOP_NOW[glance_mod.stop_kind(known)]}",
+            "  Then run robot-gate hold again" + (f" {gate_state.cell_flag(root)}" if root is not None else "") + ".",
+            f"  Why: {sent['why'] or 'the gate gave no answer'}.".replace("..", "."),
+            f"  {glance_mod.stop_line(known)}"], glance_mod.local("hold_failed", "HOLD FAILED", HOLD_NOT_CONFIRMED, "",
+                                                                  ready=known)
+
+
+def cmd_hold(args: Any, out: TextIO | None = None, *, env: dict[str, str] | None = None) -> int:
+    """`robot-gate hold` (and `robot-gate hold now`): send a software HOLD at once.
+
+    It asks nothing and works for a person, a script and an AI session: anything may stop the
+    robot, only a person at the robot releases it. It says "HOLD is on" only when the gate's own
+    reply says so. Exit code 0 only when every gate it was sent to confirmed the HOLD and every
+    stop step worked."""
+    out = out or sys.stdout
+    env = dict(os.environ) if env is None else env
+    as_json = bool(getattr(args, "json", False))
+    try:
+        port = pl.check_port(int(getattr(args, "gate_port", None) or pc.DEFAULT_GATE_PORT), what="--gate-port")
+    except (ValueError, pl.LinkSetupError) as exc:
+        out.write(f"{BAD} {exc}\n")
+        return 2
+    reason = safe_text(getattr(args, "reason", None), 160).strip()
+    reason = reason or (HOLD_REASON_AGENT if pc.agent_marker(env) else HOLD_REASON)
+    targets, folder = _hold_targets(getattr(args, "dir", None), port)
+    if not targets:
+        known = gate_state.stop_facts(folder) if folder is not None else {}
+        who = f"{folder.name}: " if folder is not None else ""
+        said = ("HOLD reached nothing: this cell's gate is not running." if folder is not None else
+                "HOLD reached nothing: no gate is running here.")
+        lines = [f"{HOLD_FAILED_MARK}  {who}{said}",
+                 f"  If the robot can move: {glance_mod.STOP_NOW[glance_mod.stop_kind(known)]}"]
+        saved = gate_state.saved_hold(folder) if folder is not None and gate_state.is_cell(folder) else None
+        if saved is not None:
+            lines.append("  A HOLD from before is saved in the cell folder. It is on when the gate starts.")
+        lines.append(f"  {glance_mod.stop_line(known)}")
+        if as_json:
+            out.write(json.dumps({"ok": False, "hold_latched": False, "sent": [], "say": said, "lines": lines}, indent=2) + "\n")
+        else:
+            out.write("\n".join(lines) + "\n")
+        out.flush()
+        return 1
+    with futures.ThreadPoolExecutor(max_workers=len(targets)) as pool:
+        sent = list(pool.map(lambda t: _send_hold(t[0], t[1], reason), targets))
+    blocks: list[str] = []
+    for i, one in enumerate(sent):
+        lines, g = _hold_lines(one)
+        one["say"] = lines[0]
+        blocks += ([""] if i else []) + lines
+    ok = all(s["confirmed"] and s["complete"] for s in sent)
+    if as_json:
+        out.write(json.dumps({"ok": ok, "hold_latched": all(s["confirmed"] for s in sent), "reason": reason, "sent": sent,
+                              "lines": blocks}, indent=2) + "\n")
+    else:
+        out.write("\n".join(blocks) + "\n")
+    out.flush()
+    return 0 if ok else 1
 
 
 # --- robot-gate hold release ------------------------------------------------------------------
@@ -2200,8 +2407,8 @@ def release_body(sm: sm_mod.StopMeans, operator: str) -> dict[str, Any]:
         body["stop_means_confirmed"] = sm.kind
     return body
 OPERATOR_QUESTION = "Your name, for the audit log [{default}]: "
-RELEASED_LINE = ("The HOLD is released. The motors stay off: nothing moves until someone turns them on from the "
-                 "phone.")
+RELEASED_LINE = ("The HOLD is released. The motors stay locked: the gate sends no moves until someone turns them on "
+                 "from the phone.")
 
 
 def _operator_default(env: dict[str, str]) -> str:
@@ -2210,6 +2417,35 @@ def _operator_default(env: dict[str, str]) -> str:
         if v:
             return v
     return "operator"
+
+
+def _release_no_answer(term: Any, folder: Path, port: int, *, slow: bool, named: bool) -> int:
+    """The gate gave no answer, so whether a HOLD is on is not known from it. The cell folder
+    keeps the HOLD, and a gate that starts again starts with it."""
+    if not named and not gate_state.is_cell(folder):
+        cells = gate_state.known_cells(port=port)
+        folder = Path(cells[0]["dir"]) if len(cells) == 1 else folder
+    cell = gate_state.is_cell(folder)
+    saved = gate_state.saved_hold(folder) if cell else None
+    again = HOLD_RELEASE + (f" {gate_state.cell_flag(folder)}" if cell else "")
+    if slow:
+        term.line(f"{BAD} The gate runs, but it did not answer in time. "
+                  f"{'The HOLD is still on' if saved is not None else 'A HOLD may be on'}. Nothing was done.")
+        term.line(f"Next: wait 10 seconds, then run {again}")
+        return 2
+    term.line(f"{BAD} The gate is not running, so it did not answer. Nothing was done.")
+    if saved is not None:
+        when = bringup.local_time_words(saved.get("at"))
+        term.line(f"{NOTE} A HOLD is saved in the cell folder{f' (since {when})' if when else ''}. "
+                  "It is on when the gate starts.")
+    elif cell:
+        term.line(f"{NOTE} No HOLD is saved in the cell folder {folder}.")
+    if cell:
+        start = gate_state.start_command(folder, port=port)
+        term.line(f"Next: start the gate ({start})" + (f", then run {again}" if saved is not None else ""))
+    else:
+        term.line("Next: run this again in the cell's folder, or name the folder with --dir")
+    return 2
 
 
 def cmd_hold_release(args: Any, out: TextIO | None = None, *, stdin: Any = None, stdout: Any = None,
@@ -2240,8 +2476,11 @@ def cmd_hold_release(args: Any, out: TextIO | None = None, *, stdin: Any = None,
     run = _GoLive(args, term, acting=False, env=env)
     try:
         port = getattr(args, "gate_port", None)
+        arg_dir = getattr(args, "dir", None)
+        folder = Path(arg_dir).expanduser().resolve() if arg_dir else Path(".").resolve()
         try:
-            gate = Gate(pc.DEFAULT_GATE_PORT if port is None else port, env)
+            port = gate_state.port_for(folder, pc.DEFAULT_GATE_PORT if port is None else port)
+            gate = Gate(port, env)
             probe = pc.probe_gate(gate.port)
         except pl.LinkSetupError as exc:
             term.line(f"{BAD} {exc}")
@@ -2251,9 +2490,7 @@ def cmd_hold_release(args: Any, out: TextIO | None = None, *, stdin: Any = None,
             term.line(f"{BAD} 127.0.0.1:{gate.port} is held by another user, not this one. Nothing was done.")
             return 2
         if probe.health is None:
-            term.line(f"{BAD} The gate is not running, so there is no HOLD to release. Nothing was done.")
-            return 2
-        arg_dir = getattr(args, "dir", None)
+            return _release_no_answer(term, folder, gate.port, slow=probe.listener != "none", named=bool(arg_dir))
         cell = pc.resolve_cell_dir(arg_dir, probe.trusted_health)
         run.cell = cell
         ws = (probe.trusted_health or {}).get("workspace")
@@ -2278,6 +2515,10 @@ def cmd_hold_release(args: Any, out: TextIO | None = None, *, stdin: Any = None,
         plain = ready.get("plain") if isinstance(ready.get("plain"), dict) else {}
         said = safe_text(plain.get("hold"), 400).split(" To release it", 1)[0]
         term.line(f"{NOTE} {said or 'HOLD is on.'}")
+        g = gate_state.of_reply(ready, probe.trusted_health, cell=cell)
+        if g["code"] == "hold_incomplete":
+            term.line(f"{BAD} {g['reason']}")
+            term.line(f"   {g['action']['text']}")
         sm = bringup.stop_means_of(ready)
         if not sm.usable:
             term.line(f"{BAD} The stop means in ROBOT.md cannot be used ({safe_text(sm.problem, 200)}). "
@@ -2299,7 +2540,7 @@ def cmd_hold_release(args: Any, out: TextIO | None = None, *, stdin: Any = None,
                 term.line(f"{BAD} The gate did not answer the token check (HTTP {status}). The HOLD stays on.")
                 return 1
             term.line(f"{BAD} Could not use the gate's clear token file: {safe_text(why, 400)}. The HOLD stays on.")
-            for ln in pc.TOKEN_RESTART_LINES[:2]:
+            for ln in pc.token_restart_lines(gate.port)[:2]:
                 term.line(ln)
             term.line("   Or release it on the gate's console page, with the clear token.")
             return 2

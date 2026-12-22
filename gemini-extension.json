@@ -1,7 +1,7 @@
 {
   "name": "robot-gate",
-  "version": "0.14.0",
-  "description": "2D/3D robot workbench (36 MCP tools), signed ROBOT.md v1.1 bounds, 4-tier Latency Cascade with signed .graftmem Cell Swap Memory & adjustable weights, Watch Space, iPhone LiDAR sensing, and deterministic pre-flight motion checks (0 PL/SIL; pair with hardwired ISO 13850 E-stop).",
+  "version": "0.15.0",
+  "description": "See the cell, press HOLD, check a move before you approve it on the phone. The Workbench for robot-gate cells: signed limits in ROBOT.md, move previews, records and compliance files. Every cell starts in L0_OBSERVE. Software only (0 PL/SIL); it never replaces a hardwired ISO 13850 E-stop.",
   "contextFileName": "GEMINI.md",
   "mcpServers": {
     "robot-gate": {

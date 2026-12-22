@@ -2,17 +2,17 @@
  * Multi-robot Fleet Roster, ShopSwarm Mission Templates, and Watch Space
  * Autonomy Runner state (offline practice + live robot-gate integration).
  *
- * Software autonomy runner carries 0 PL/SIL credit, defaults to dry_run=true,
- * and enforces a 30-second deadman heartbeat. On Even G2 glasses, heartbeats
- * pause immediately if the glasses report isWearing=false or disconnect.
+ * Lab page. The runner is software only (0 PL/SIL) and starts as a test run. The gate ends a run
+ * when heartbeats stay away for 30 seconds. This app sends them only while the glasses are
+ * connected and worn (hud-layout.ts, heartbeatAllowed).
  */
 
 export interface FleetRobotNode {
   id: string;
   label: string;
-  role: "microduck" | "arm" | "humanoid" | "quadruped";
+  role: "microduck" | "arm" | "humanoid" | "quadruped" | "robot";
   scopeUri: string;
-  state: "idle" | "active" | "held" | "offline";
+  state: "idle" | "active" | "held" | "offline" | "not known";
   trustTier: string;
   zoneLease: string;
   detail: string;
@@ -33,7 +33,8 @@ export interface FleetBoardSnapshot {
   scopeHeldUris: string[];
   robots: FleetRobotNode[];
   tasks: SwarmTaskItem[];
-  hardGatesPassed: boolean;
+  /** Null when the gate did not say. */
+  hardGatesPassed: boolean | null;
   note: string;
   error?: string;
 }
@@ -100,6 +101,16 @@ export const AUTONOMY_STAGES = [
   "RATCHET_MEMORY",
 ] as const;
 
+const STAGE_WORDS: Record<(typeof AUTONOMY_STAGES)[number], string> = {
+  IDLE: "wait",
+  WATCHING_IDLE: "watch",
+  SCAN_WIGGLE: "look for the part",
+  ALIGN_HOVER: "line up above it",
+  COMPLIANT_DESCEND: "go down",
+  VERIFY_RESULT: "check the result",
+  RATCHET_MEMORY: "write it down",
+};
+
 export function createPracticeFleetBoard(): FleetBoardSnapshot {
   return {
     source: "practice",
@@ -127,14 +138,14 @@ export function createPracticeFleetBoard(): FleetBoardSnapshot {
         detail: "Roller-skate transit ready (7.5 V)",
       },
       {
-        id: "bob-so101",
-        label: "SO-ARM101 (Bob)",
+        id: "sample-arm",
+        label: "Sample arm",
         role: "arm",
         scopeUri: "site://hall-a/aisle-a",
         state: "idle",
         trustTier: "L0_OBSERVE",
         zoneLease: "zone:rack-12-front",
-        detail: "Envelope 0.2 ready; ISO 13850 E-stop declared",
+        detail: "Sample data. No robot is connected.",
       },
       {
         id: "g1-carrier",
@@ -166,7 +177,7 @@ export function createPracticeFleetBoard(): FleetBoardSnapshot {
       },
     ],
     hardGatesPassed: true,
-    note: "Practice 4-robot fleet (L0_OBSERVE). Connect robot-gate for live ShopSwarm.",
+    note: "Sample data: four robots that do not exist.",
   };
 }
 
@@ -180,7 +191,7 @@ export function createInitialAutonomySnapshot(): AutonomyRunnerSnapshot {
     heartbeatRemainingS: 30,
     cyclesCompleted: 0,
     wearingPaused: false,
-    lastEvent: "Stopped (default dry_run=true, 0 PL/SIL).",
+    lastEvent: "Not started.",
   };
 }
 
@@ -194,7 +205,7 @@ export function stepPracticeAutonomy(
       running: false,
       stage: "HOLD_WATCHDOG",
       heartbeatRemainingS: 0,
-      lastEvent: "HOLD_WATCHDOG: Software HOLD latched (0 PL/SIL).",
+      lastEvent: "The practice HOLD stopped it.",
     };
   }
   const idx = AUTONOMY_STAGES.indexOf(
@@ -212,6 +223,7 @@ export function stepPracticeAutonomy(
     stage: nextStage,
     heartbeatRemainingS: 30,
     cyclesCompleted,
-    lastEvent: `Step -> ${nextStage} (${current.dryRun ? "SIM dry_run" : "LIVE armed"}, 0 PL/SIL)`,
+    lastEvent: `Practice step ${nextIdx} of ${AUTONOMY_STAGES.length - 1}: ${STAGE_WORDS[nextStage]}.`,
+    dryRun: true,
   };
 }

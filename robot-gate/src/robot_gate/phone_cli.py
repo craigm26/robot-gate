@@ -1157,6 +1157,33 @@ TOKEN_RESTART_LINES = [
 ]
 
 
+def token_restart_lines(port: int) -> list[str]:
+    """``TOKEN_RESTART_LINES`` with the name of the service the gate on ``port`` really runs as."""
+    unit = find_gate_unit(port)
+    if unit is None or unit == "robot-gate.service":
+        return TOKEN_RESTART_LINES
+    return [ln.replace("restart robot-gate ", f"restart {unit} ") for ln in TOKEN_RESTART_LINES]
+
+
+def _start_gate(args: Any, gate: GateProbe) -> str:
+    """How to start the gate that did not answer, with this computer's own names."""
+    from .gate_state import start_step
+
+    return f"start the gate ({start_step(getattr(args, 'dir', None), port=gate.port)})"
+
+
+def _stop_facts(cell: Path) -> dict[str, Any]:
+    from .gate_state import stop_facts
+
+    return stop_facts(cell)
+
+
+def _hold_line(cell: Path) -> str:
+    from .gate_state import hold_line
+
+    return hold_line(_stop_facts(cell))
+
+
 def _token_paths() -> list[Path]:
     """The places the gate writes its clear token (``device_auth.clear_token_paths()``). Tests
     replace this function."""
@@ -1767,8 +1794,7 @@ def cmd_on(args: Any, out: TextIO | None = None, *, wait_s: float = 10.0, stdin:
     if gate.health is None or gate.listener == "other":
         return _setup_fail(f"no gate answers at {gate.url} ({gate.error}). The phone link stands in front of a "
                            "running gate; this command does not start one.", as_json, out,
-                           next_step="start the gate (robot-gate install-systemd --user-unit --dir <cell> --now), "
-                                     "then run robot-gate phone on",
+                           next_step=f"{_start_gate(args, gate)}, then run robot-gate phone on",
                            code=1)
     cell = resolve_cell_dir(getattr(args, "dir", None), gate.trusted_health)
     ws = (gate.trusted_health or {}).get("workspace")  # only from a listener this user holds
@@ -1840,7 +1866,7 @@ def cmd_on(args: Any, out: TextIO | None = None, *, wait_s: float = 10.0, stdin:
                  "Run it yourself in a terminal and keep that terminal open:",
                  f"  {serve_line}",
                  *cam_change.lines,
-                 HOLD_LINE,
+                 _hold_line(cell),
                  f"Next: {serve_line}"]
         _emit(payload, lines, as_json, out)
         return 1
@@ -1916,7 +1942,7 @@ def cmd_on(args: Any, out: TextIO | None = None, *, wait_s: float = 10.0, stdin:
         payload = {"ok": False, "link": "not working", "hold_reaches_gate": False, "error": problem,
                    "tls_sha256": (live or {}).get("tls_sha256"), "unit": str(unit_path), "next": nxt}
         _emit(payload, ["Phone link not working: HOLD from a phone cannot reach the gate.",
-                        f"  Why: {problem}.", HOLD_LINE, f"Next: {nxt}"], as_json, out)
+                        f"  Why: {problem}.", _hold_line(cell), f"Next: {nxt}"], as_json, out)
         return 1
     assert live is not None
     user = getpass.getuser()
@@ -1947,7 +1973,7 @@ def cmd_on(args: Any, out: TextIO | None = None, *, wait_s: float = 10.0, stdin:
         lines.append("  Camera:      off: the gate sends a phone no frame until the cell's gate.yaml says "
                      "phone_link: camera: true (--camera alone does not turn it on)")
     lines += linger_lines("the phone link", user, linger)
-    lines += [HOLD_LINE, "Next: robot-gate phone pair"]
+    lines += [_hold_line(cell), "Next: robot-gate phone pair"]
     _emit(payload, lines, as_json, out)
     return 0
 
@@ -2019,10 +2045,21 @@ def link_gate_port_for_off(pdir: Path | None, arg_port: Any) -> int:
     return link_gate_ports_for_off(pdir, arg_port)[0]
 
 
+def _cell_for_off(arg_dir: str | None, pdir: Path | None) -> Path | None:
+    """The cell ``phone off`` is about, for its words: --dir, else the cell whose own state folder
+    ``pdir`` is. None when neither says."""
+    if arg_dir:
+        return resolve_cell_dir(arg_dir, None)
+    if pdir is not None and (pdir.parent.parent / "ROBOT.md").is_file() and pl.phone_dir(pdir.parent.parent) == pdir:
+        return pdir.parent.parent
+    return None
+
+
 def cmd_off(args: Any, out: TextIO | None = None) -> int:
     out = out or sys.stdout
     as_json = bool(getattr(args, "json", False))
     pdir = link_dir_for_off(getattr(args, "dir", None), getattr(args, "state_dir", None))
+    cell = _cell_for_off(getattr(args, "dir", None), pdir)
     # Every gate the running link may forward to is judged (FIXLIST-gate-4 P1), not only the one
     # asked about and not only the folder being cleared. Go ahead only when every gate that listens
     # says it is disarmed and not in full auto, or when nothing listens on any of those ports. A
@@ -2071,9 +2108,12 @@ def cmd_off(args: Any, out: TextIO | None = None) -> int:
         except OSError:
             pass
         pl.close_pairing_window(pdir)
+    from .gate_state import emergency_words
+
     payload = {"ok": True, "link": "off", "certificate_kept": True, "next": "robot-gate phone on"}
     lines = ["Phone link off. Phones can no longer reach this robot, including their HOLD button.",
-             "Use the red E-stop for emergencies. The gate itself was not touched and keeps running for this computer.",
+             f"{emergency_words(None if cell is None else _stop_facts(cell))} The gate itself was not touched and "
+             "keeps running for this computer.",
              "The certificate is kept, so paired phones work again after robot-gate phone on.",
              "Next: robot-gate phone on (when phones should reach this robot again)"]
     _emit(payload, lines, as_json, out)
@@ -2180,6 +2220,13 @@ def _approver_line(facts: dict[str, Any]) -> str:
             + (f" ({facts['approvers_problem']})" if facts["approvers_problem"] else ""))
 
 
+def _glance_next(g: dict[str, Any]) -> str:
+    """The glance's one next step as the text after "Next: ": its command, else where and what."""
+    from .glance import next_line
+
+    return g["action"].get("command") or next_line(g).removeprefix("Next, ")
+
+
 def cmd_status(args: Any, out: TextIO | None = None) -> int:
     out = out or sys.stdout
     as_json = bool(getattr(args, "json", False))
@@ -2192,28 +2239,35 @@ def cmd_status(args: Any, out: TextIO | None = None) -> int:
     pdir = state_dir_for(cell, getattr(args, "state_dir", None))
     link = link_state(cell, pdir, gate_port=gate.port)
     no_gate = bool(link["running"] and str(link["problem"] or "").startswith(NO_GATE_SENTENCE))
-    if not link["running"]:
+    from . import gate_state
+
+    state = gate_state.judge(cell, gate.port, gate)
+    glance = state.glance() if state.hold is True or state.ready is not None else None
+    if state.hold is True:  # a HOLD comes first, whatever else is wrong
+        nxt = _glance_next(glance)
+    elif not link["running"]:
         nxt = "robot-gate phone on"
     elif not facts["gate_ok"]:
-        nxt = "start the gate (robot-gate install-systemd --user-unit --dir <cell> --now)"
+        nxt = _start_gate(args, gate)
     elif no_gate:
         port_arg = "" if gate.port == DEFAULT_GATE_PORT else f" --gate-port {gate.port}"
         nxt = f"robot-gate phone on{port_arg} (so the phone link forwards to this gate)"
     elif not facts["phones_paired"] or not facts["approvers"]:
         nxt = "robot-gate phone pair"
     else:
-        nxt = "robot-gate go-live"
+        nxt = _glance_next(glance) if glance is not None else "robot-gate go-live"
     ok = link["on"] and facts["gate_ok"]
     payload = {"ok": ok, "cell": str(cell), "link": link, "gate": {k: facts[k] for k in (
         "gate_url", "gate_ok", "gate_error", "gate_version")}, "devices": facts["devices"],
         "phones_paired": facts["phones_paired"], "approvers": facts["approvers"],
-        "approvers_problem": facts["approvers_problem"], "next": nxt}
+        "approvers_problem": facts["approvers_problem"], "hold_latched": state.hold, "glance": glance, "next": nxt}
+    lines = gate_state.opening_lines(glance, _clean(cell.name, 64) or None) if state.hold is True else []
     if link["on"]:
-        lines = ["Phone link: on"]
+        lines.append("Phone link: on")
     elif link["running"]:
-        lines = ["Phone link: running, but HOLD from a phone cannot reach the gate"]
+        lines.append("Phone link: running, but HOLD from a phone cannot reach the gate")
     else:
-        lines = ["Phone link: off"]
+        lines.append("Phone link: off")
     if no_gate:
         lines.append(f"  {link['problem']}.")
     elif link["problem"]:
@@ -2259,7 +2313,7 @@ def cmd_list(args: Any, out: TextIO | None = None) -> int:
     facts = gate_facts(gate.url) if gate.listener == "ok" else _untrusted_facts(gate)
     if not facts["gate_ok"]:
         return _setup_fail(f"no gate answers at {gate.url} ({facts['gate_error']})", as_json, out,
-                           next_step="start the gate (robot-gate install-systemd --user-unit --dir <cell> --now)",
+                           next_step=_start_gate(args, gate),
                            code=1)
     need_pair = not facts["phones_paired"] or not facts["approvers"]
     payload = {"ok": True, "devices": facts["devices"], "phones_paired": facts["phones_paired"],
@@ -2346,7 +2400,7 @@ def cmd_remove(args: Any, out: TextIO | None = None, *, stdin: TextIO | None = N
                 if status is not None:
                     raise pl.ConsoleRequestFailed(f"the gate did not answer the token check (HTTP {status})")
                 out.write(f"robot-gate phone remove: could not use the gate's clear token file: {why}.\n")
-                out.write("\n".join(ln.strip() for ln in TOKEN_RESTART_LINES) + "\nNothing was removed.\n")
+                out.write("\n".join(ln.strip() for ln in token_restart_lines(port)) + "\nNothing was removed.\n")
                 return 2
             token.replace(value, "file")
             value = ""
@@ -2754,7 +2808,7 @@ class _PairRun:
             if status is not None:
                 raise self.fail(f"The gate did not answer the token check (HTTP {status}). Nothing was started.", 1)
             raise self.fail(f"Could not use the gate's clear token file: {why}. Nothing was started.", 2,
-                            extra=TOKEN_RESTART_LINES)
+                            extra=token_restart_lines(self.port))
         self.mark(NOTE, "Asking for the clear token, because --ask-token was given.")
         typed = self.term.read_secret("Type the gate's clear token once (not shown): ").strip()
         if not _TOKEN_TEXT.fullmatch(typed or ""):
@@ -2790,13 +2844,13 @@ class _PairRun:
         except pl.LinkSetupError as exc:
             raise self.fail(f"{str(exc).rstrip('.')}.", 2) from None
         arg_dir = getattr(args, "dir", None)
-        shown_dir = shlex.quote(str(Path(arg_dir).expanduser().resolve() if arg_dir else Path(".").resolve()))
         if gate.listener == "other":
             raise self.fail(f"127.0.0.1:{self.port} is held by another user, so the clear token is not sent there. "
                             "Nothing was started.", 2, extra=[SEPARATE_USER_LINE])
         if gate.health is None:
-            raise self.fail("The gate is not running. Start it: robot-gate install-systemd --user-unit "
-                            f"--dir {shown_dir} --now", 2)
+            from .gate_state import start_step
+
+            raise self.fail(f"The gate is not running. Start it: {start_step(arg_dir, port=self.port)}", 2)
         problem = version_problem(gate.trusted_health)
         if problem:
             raise self.fail(problem, 2)
@@ -3363,7 +3417,7 @@ class _PairRun:
                 where = f"The cell is at {_clean(tier, 24) or 'an unknown level'}, {'armed' if mode == 'armed' else 'disarmed'}."
             self.mark(OK, f"Enrolled. This phone can approve on {self.robot}. {where}")
         self.say_if_link_down()
-        t.line(HOLD_LINE)
+        t.line(_hold_line(self.cell))
         t.line("Next: robot-gate go-live")
         self.said_end = True
         return 0

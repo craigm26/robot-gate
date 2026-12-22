@@ -128,6 +128,10 @@ def test_postcondition_retry_and_recovery_then_skill_freeze(tmp_path: Path) -> N
     assert ex.succeeded, ex.error
     assert ex.step_records[0].attempts == 2
     assert ex.step_records[0].postcondition_code == "VERIFIED"
+    # A plan writes nothing to a servo, and the reply says so next to ``succeeded``.
+    said = ex.to_dict()
+    assert said["succeeded"] is True and said["executed_on_hardware"] is False
+    assert said["plain"] == "The plan passed its checks. The arm did not move."
 
     skill_path = freeze_verified_skill(tmp_path, cfg, plan, ex, "load_al_blank")
     assert skill_path.exists() and skill_path.name == "load_al_blank.yaml"

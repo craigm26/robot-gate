@@ -1,11 +1,11 @@
 ---
 name: hearaura-assist
-description: Pair HearAura non-invasive human intent (on-device captions, OpenGlasses BLE head IMU, iPhone TrueDepth, Apple Vision Pro eye-gaze + pinch, or hearaura.app/graft webcam head aim) with Graft Robotics deterministic Envelope 0.2 pre-flight checks, local robot-gate (:8785) cells, and Remote-NOC L0_OBSERVE + Scoped Segment HOLD supervision.
+description: Pair HearAura non-invasive human intent (on-device captions, OpenGlasses BLE head IMU, iPhone TrueDepth, Apple Vision Pro eye-gaze + pinch, or hearaura.app/graft webcam head aim) with Graft Robotics deterministic Envelope 0.2 pre-flight checks, local robot-gate (:8785) cells, and read-only remote viewing with a group HOLD.
 ---
 
 # HearAura x Graft Robotics Assistive & 1:N Supervisory Control
 
-Use this skill when connecting HearAura (`https://hearaura.app/graft`, `https://hearaura.app/graft/story/`, or native `hearaura://graft` on iOS, iPadOS, Apple Silicon macOS, and Apple Vision Pro) with a local Graft Robotics cell or a multi-cell factory/datacenter segment in Claude Code, Claude Desktop, or Antigravity.
+Use this skill when connecting HearAura (`https://hearaura.app/graft`, `https://hearaura.app/graft/story/`, or native `hearaura://graft` on iOS, iPadOS, Apple Silicon macOS, and Apple Vision Pro) with a local Graft Robotics cell, or a line of cells, in Claude Code, Claude Desktop, or Antigravity.
 
 ## Mandatory Safety Boundary (`0 PL/SIL`)
 
@@ -16,15 +16,15 @@ Use this skill when connecting HearAura (`https://hearaura.app/graft`, `https://
 ## Local-LAN Physical-Presence Pairing Workflow
 
 1. **Inspect cell readiness (`L0_OBSERVE`):** Call `get_cell_status` and (when cameras are attached) `get_scene_marks(captureCamera: "both" | "all", includeServos: true)`.
-2. **Start local bridge for HearAura web/iOS/macOS/Vision Pro:**
+2. **Check that the cell's gate runs (HearAura web/iOS/macOS/Vision Pro need it):**
    ```bash
-   uvx --from "robot-gate>=0.5.3" robot-gate serve --host 127.0.0.1 --port 8785
+   robot-gate status --dir <cell> --json
    ```
-   `robot-gate serve` allows CORS + Private Network Access from `https://hearaura.app`, `https://hearauraapp.com`, and `https://graftrobotics.ai` (`allow_credentials=False`, token-gated admin/clear routes enforced). On macOS/iOS/Vision Pro Safari, use an `https://` bridge or native `hearaura://graft` over local Wi-Fi / Bonjour `.local`.
+   Give the person its one next step. Do not start a gate without the cell's folder, and never a second one. The gate allows CORS + Private Network Access from `https://hearaura.app`, `https://hearauraapp.com`, and `https://graftrobotics.ai` (`allow_credentials=False`, token-gated admin/clear routes enforced). On macOS/iOS/Vision Pro Safari, use an `https://` bridge or native `hearaura://graft` over local Wi-Fi / Bonjour `.local`.
 3. **Fail-closed stop priority:** Any `"stop"`, `"hold"`, `"freeze"`, jaw-open, or rapid head-shake immediately calls `software_hold`.
-4. **Two-step zero-IK motion:** Map spoken or gazed intent to `propose_motion` (`target_mark` + `action`, `pose`, `relative_m`, or `steps`), review the inline Motion Approval card (`ALLOW` / `DENY` + `planHash`), and execute `ALLOW` plans only via `execute_verified_motion(planHash, humanConfirmed: true, estopVerified: true)`.
+4. **Two-step zero-IK motion:** Map spoken or gazed intent to `propose_motion` (`target_mark` + `action`, `pose`, `relative_m`, or `steps`), review the inline Motion Approval card (`ALLOW` / `DENY` + `planHash`), and to run an `ALLOW` plan call `execute_verified_motion(planHash)`. On a real cell a card then waits on the phone for 30 seconds: tell the person at once, call it again with the same `planHash`, and read `approval.state` (`waiting`, `moved`, `refused_on_phone`, `expired`, ...). Say "moved" only when it is `moved`. A plan with several waypoints is one card for each. On a practice cell it is a simulation; send `humanConfirmed` and `estopVerified` only when the person has said so.
 
-## Remote-NOC `L0_OBSERVE` & Scoped Segment `HOLD` Posture
+## Remote-NOC `L0_OBSERVE` & Scoped Segment `HOLD` Posture (only when the person asks for it)
 
 When supervising factory lines or datacenter pods remotely (1:N fleet over mTLS ZTNA / non-LAN links without physical-presence E-stop reach):
 

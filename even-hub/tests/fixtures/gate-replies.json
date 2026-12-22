@@ -1,0 +1,1970 @@
+{
+ "_source": "even-hub/tests/fixtures/record_gate_replies.py: real replies of an in-process gate. Never edited by hand.",
+ "replies": {
+  "ready_before": {
+   "path": "/v1/ready",
+   "sent": null,
+   "status": 200,
+   "body": {
+    "schema": "robot-gate.ready/0.1",
+    "ts_ms": 1797963862432,
+    "robot": {
+     "ruri": "rcan://local.rcan/graft/robot-gate/60b2614a937e4ebd",
+     "cell_id": "so_arm101",
+     "kind": "real"
+    },
+    "gate": {
+     "version": "0.14.0",
+     "approvals_available": true,
+     "approvals_problem": null
+    },
+    "mode": "armed",
+    "tier": "L1_ATOMIC_ASSIST",
+    "hold_latched": false,
+    "hold": {
+     "latched": false,
+     "complete": null,
+     "watchdog_notified": null
+    },
+    "full_auto": false,
+    "phone": null,
+    "approvers": {
+     "count": 2,
+     "problem": null,
+     "list": [
+      {
+       "principal_id": "approver-phone-1",
+       "device_label": null,
+       "fingerprint_short": "ea38 f6fa"
+      },
+      {
+       "principal_id": "approver-laptop-backup",
+       "device_label": null,
+       "fingerprint_short": "7344 980a"
+      }
+     ]
+    },
+    "estop": {
+     "declared": true,
+     "device_ids": [
+      "estop-1"
+     ],
+     "statement": {
+      "current": true,
+      "expires_at_ms": 1797965662295
+     }
+    },
+    "stop_means": {
+     "kind": "hardwired_estop",
+     "declared_in_robot_md": false,
+     "reason": null,
+     "decided_by": null,
+     "decided_at": null,
+     "usable": true,
+     "problem": null,
+     "sentence": "Stop means: hardwired E-stop (estop-1).",
+     "statement_version": "1",
+     "statement_text": "I pressed the red hardwired E-stop estop-1, it stopped the robot, I released it, and it is within my reach. This phone, the Watch and the glasses can only send a software hold with no safety rating (0 PL/SIL).",
+     "release_question": "Is the red E-stop within your reach, and is the arm clear of people and things?",
+     "software_hold_is_a_stop_means": false
+    },
+    "stop_tested_before": true,
+    "baseline": {
+     "recorded": true,
+     "source": "live"
+    },
+    "live_check": {
+     "valid": true,
+     "status": "ok",
+     "valid_until_ms": 1797967462236,
+     "serial_port": "/nonexistent/robot-gate-test-serial",
+     "serial_port_source": "env",
+     "serial_candidates": 0,
+     "serial_by_id": [],
+     "serial_not_chosen_reason": null,
+     "running": false
+    },
+    "evidence": {
+     "needed": 3,
+     "have": 0,
+     "ok": false
+    },
+    "card": {
+     "waiting": false,
+     "kind": null,
+     "proposer_id": null
+    },
+    "steps": [
+     {
+      "id": "pair",
+      "done": true,
+      "where": "robot"
+     },
+     {
+      "id": "enroll",
+      "done": true,
+      "where": "robot"
+     },
+     {
+      "id": "estop_declare",
+      "done": true,
+      "where": "robot"
+     },
+     {
+      "id": "baseline",
+      "done": true,
+      "where": "robot"
+     },
+     {
+      "id": "live_check",
+      "done": true,
+      "where": "either"
+     },
+     {
+      "id": "estop_statement",
+      "done": true,
+      "where": "phone"
+     },
+     {
+      "id": "evidence",
+      "done": true,
+      "where": "robot"
+     },
+     {
+      "id": "arm",
+      "done": true,
+      "where": "phone"
+     }
+    ],
+    "blocked_by": null,
+    "next": "ready",
+    "change_hold": {
+     "enabled": false,
+     "held": false,
+     "ok": null,
+     "code": null,
+     "reason": null,
+     "latest_seq": null,
+     "latest_verdict": null,
+     "unrecorded_changes": 0,
+     "next_step": null
+    },
+    "camera": {
+     "offered": false,
+     "sources": [
+      "wrist",
+      "oakd"
+     ],
+     "frame_sizes": {
+      "oakd": null
+     }
+    },
+    "checklist": [
+     {
+      "id": "pair",
+      "status": "done",
+      "place": "terminal",
+      "instruction": "On the Pi: pair a phone. Run: robot-gate phone pair, then scan the code with the phone.",
+      "action": "pair a phone. Run: robot-gate phone pair, then scan the code with the phone.",
+      "command": "robot-gate phone pair"
+     },
+     {
+      "id": "enroll",
+      "status": "done",
+      "place": "terminal",
+      "instruction": "On the Pi: type the match code the phone shows. Run: robot-gate phone pair",
+      "action": "type the match code the phone shows. Run: robot-gate phone pair",
+      "command": "robot-gate phone pair"
+     },
+     {
+      "id": "estop_declare",
+      "status": "done",
+      "place": "terminal",
+      "instruction": "On the Pi: declare the red E-stop (its name and where it is). Run: robot-gate estop add",
+      "action": "declare the red E-stop (its name and where it is). Run: robot-gate estop add",
+      "command": "robot-gate estop add"
+     },
+     {
+      "id": "baseline",
+      "status": "done",
+      "place": "terminal",
+      "instruction": "On the Pi: after the motors are locked, record the rest pose again. Run: robot-gate go-live",
+      "action": "after the motors are locked, record the rest pose again. Run: robot-gate go-live",
+      "command": "robot-gate go-live"
+     },
+     {
+      "id": "live_check",
+      "status": "done",
+      "place": "terminal",
+      "instruction": "On the Pi: after the motors are locked, run the live check again. Run: robot-gate go-live",
+      "action": "after the motors are locked, run the live check again. Run: robot-gate go-live",
+      "command": "robot-gate go-live"
+     },
+     {
+      "id": "estop_wire",
+      "status": "done",
+      "place": "robot",
+      "instruction": "At the arm: test the red E-stop again. Press it, check that it cuts servo power, then release it.",
+      "action": "test the red E-stop again. Press it, check that it cuts servo power, then release it.",
+      "command": null
+     },
+     {
+      "id": "estop_statement",
+      "status": "done",
+      "place": "phone",
+      "instruction": "On the phone: HearAura, Robot tab, Go live, then test the red E-stop and sign the E-stop statement. Sign it only for an E-stop that is wired and tested.",
+      "action": "HearAura, Robot tab, Go live, then test the red E-stop and sign the E-stop statement. Sign it only for an E-stop that is wired and tested.",
+      "command": null
+     },
+     {
+      "id": "evidence",
+      "status": "done",
+      "place": "terminal",
+      "instruction": "On the Pi: record one check run (nothing moves). Run: robot-gate go-live",
+      "action": "record one check run (nothing moves). Run: robot-gate go-live",
+      "command": "robot-gate go-live"
+     },
+     {
+      "id": "arm",
+      "status": "done",
+      "place": "phone",
+      "instruction": "On the phone: HearAura, Robot tab, Go live, then turn on the motors (L1). It is a card: hold it, then Face ID.",
+      "action": "HearAura, Robot tab, Go live, then turn on the motors (L1). It is a card: hold it, then Face ID.",
+      "command": null
+     },
+     {
+      "id": "ready",
+      "status": "now",
+      "place": "phone",
+      "instruction": "On the phone: ready for a real move. HearAura, Robot tab, Go live: each move is a card, hold it, then Face ID.",
+      "action": "ready for a real move. HearAura, Robot tab, Go live: each move is a card, hold it, then Face ID.",
+      "command": null
+     }
+    ],
+    "now": "ready",
+    "plain": {
+     "hold": "No HOLD is on.",
+     "live_check": "The live check is good.",
+     "now": "On the phone: ready for a real move. HearAura, Robot tab, Go live: each move is a card, hold it, then Face ID.",
+     "stop_means": "Stop means: hardwired E-stop (estop-1)."
+    },
+    "glance": {
+     "schema": "robot-gate.glance/0.1",
+     "status": "green",
+     "code": "ready",
+     "variant": null,
+     "short": "Ready for a move",
+     "reason": "Every check is good. The motors are on.",
+     "action": {
+      "text": "Ask for a move. Each one is a card to approve on the phone.",
+      "place": "phone",
+      "place_words": "On the phone",
+      "screen": "HearAura, Robot tab, Go live",
+      "command": null
+     },
+     "also": null,
+     "hold": null,
+     "moving": null,
+     "trust": {
+      "tier": "L1_ATOMIC_ASSIST",
+      "label": "L1 \u00b7 ATOMIC ASSIST",
+      "gloss": "a person approves each move, up to 30 percent speed",
+      "motors": "on",
+      "line": "L1 \u00b7 ATOMIC ASSIST: motors on"
+     },
+     "stop_kind": "hardwired_estop",
+     "stop_line": "Software only (0 PL/SIL). In an emergency, use the red E-stop.",
+     "stop_now": "Press the red E-stop now."
+    }
+   }
+  },
+  "execute_moved": {
+   "path": "/v1/bob/move",
+   "sent": null,
+   "status": 200,
+   "body": {
+    "decision": "ALLOW",
+    "allowed": true,
+    "mode": "live_hardware",
+    "pose": "home",
+    "joints_deg": {
+     "shoulder_pan": 0.0,
+     "shoulder_lift": -40.0,
+     "elbow_flex": 40.0,
+     "wrist_flex": 12.0,
+     "wrist_roll": 0.0
+    },
+    "gripper_pct": 50.0,
+    "target_xyz_m": [
+     0.3084,
+     0.0118,
+     0.1803
+    ],
+    "margin_m": 0.0316,
+    "speed_cap_pct": 30,
+    "effective_speed_pct": 30,
+    "speed_steps_s": 320,
+    "torque_cap_pct": 45,
+    "torque_limit_raw": 450,
+    "trust_level": 1,
+    "trust_level_name": "L1_ATOMIC_ASSIST",
+    "executed_on_hardware": true,
+    "commanded_joints": {
+     "shoulder_pan": 0.0,
+     "shoulder_lift": -40.0,
+     "elbow_flex": 40.0,
+     "wrist_flex": 12.0,
+     "wrist_roll": 0.0
+    },
+    "readback": [
+     {
+      "id": 1,
+      "name": "shoulder_pan",
+      "online": true,
+      "status": "OK",
+      "position_steps": 1970,
+      "position_rad": 0.0,
+      "voltage_v": 12.0,
+      "temp_c": 28.0,
+      "load_ratio": 0.05,
+      "load_pct": 5.0,
+      "measured_damping": 1.44,
+      "measured_frictionloss": 0.066
+     },
+     {
+      "id": 2,
+      "name": "shoulder_lift",
+      "online": true,
+      "status": "OK",
+      "position_steps": 2230,
+      "position_rad": 0.0,
+      "voltage_v": 12.0,
+      "temp_c": 28.0,
+      "load_ratio": 0.05,
+      "load_pct": 5.0,
+      "measured_damping": 1.44,
+      "measured_frictionloss": 0.066
+     },
+     {
+      "id": 3,
+      "name": "elbow_flex",
+      "online": true,
+      "status": "OK",
+      "position_steps": 2047,
+      "position_rad": 0.0,
+      "voltage_v": 12.0,
+      "temp_c": 28.0,
+      "load_ratio": 0.05,
+      "load_pct": 5.0,
+      "measured_damping": 1.44,
+      "measured_frictionloss": 0.066
+     },
+     {
+      "id": 4,
+      "name": "wrist_flex",
+      "online": true,
+      "status": "OK",
+      "position_steps": 2048,
+      "position_rad": 0.0,
+      "voltage_v": 12.0,
+      "temp_c": 28.0,
+      "load_ratio": 0.05,
+      "load_pct": 5.0,
+      "measured_damping": 1.44,
+      "measured_frictionloss": 0.066
+     },
+     {
+      "id": 5,
+      "name": "wrist_roll",
+      "online": true,
+      "status": "OK",
+      "position_steps": 2188,
+      "position_rad": 0.0,
+      "voltage_v": 12.0,
+      "temp_c": 28.0,
+      "load_ratio": 0.05,
+      "load_pct": 5.0,
+      "measured_damping": 1.44,
+      "measured_frictionloss": 0.066
+     },
+     {
+      "id": 6,
+      "name": "gripper",
+      "online": true,
+      "status": "OK",
+      "position_steps": 1539,
+      "position_rad": 0.0,
+      "voltage_v": 12.0,
+      "temp_c": 28.0,
+      "load_ratio": 0.05,
+      "load_pct": 5.0,
+      "measured_damping": 1.44,
+      "measured_frictionloss": 0.066
+     }
+    ],
+    "arrival": {
+     "schema": "robot-gate.arrival/0.1",
+     "measured": false,
+     "arrived": null,
+     "why": "the servo bus did not report arrival",
+     "plain": "Arrival was not measured."
+    },
+    "arrived": null,
+    "code": null,
+    "auto_demoted": false,
+    "auto_demote": null,
+    "reason": "LIVE_ARM_EXECUTED: Bob moved to home at L1_ATOMIC_ASSIST (speed<=30% [320 steps/s], torque<=45%, Envelope 0.2 margin h=0.0316m).",
+    "next_step_hint": "Keep physical hardwired 12V power kill switch / ISO 13850 stop within reach during live motion.",
+    "audit_hash": "sha256:55f70e3cf250bfe8e9b277ef0bb2db8c7711856103800b84cb216d76230d1dc0",
+    "is_hardware_estop": false,
+    "iso_13850_notice": "robot-gate and robot-md-gateway provide a deterministic, default-deny software enforcement gateway, pre-flight regression gate, and offline-verifiable audit layer. They are NOT a safety-rated emergency stop (ISO 13850) and never replace certified hardwired power cutoffs or ISO 13849-1 safety relays."
+   }
+  },
+  "dry_run_ready": {
+   "path": "/v1/plan/dry-run",
+   "sent": {
+    "kind": "bob.move",
+    "args": {
+     "pose": "ready"
+    },
+    "source": "even_hub_g2"
+   },
+   "status": 200,
+   "body": {
+    "approved": true,
+    "decision": "ALLOW",
+    "plan_kind": "bob.move",
+    "plan_hash": "a638bcf2b06facd27fcc1bb62a5e25744048c720d1fbb494d9e1d6f0065f70c8",
+    "verdict": {
+     "decision": "ALLOW",
+     "allowed": true,
+     "mode": "preview",
+     "pose": "ready",
+     "joints_deg": {
+      "shoulder_pan": 0.0,
+      "shoulder_lift": -32.0,
+      "elbow_flex": 45.0,
+      "wrist_flex": 15.0,
+      "wrist_roll": 0.0
+     },
+     "gripper_pct": 60.0,
+     "target_xyz_m": [
+      0.3026,
+      0.0115,
+      0.1151
+     ],
+     "margin_m": 0.0316,
+     "swept_path_checked": true,
+     "swept_kernel": "rust:graft_core:0.3.0",
+     "speed_cap_pct": 30,
+     "effective_speed_pct": 30.0,
+     "torque_cap_pct": 45,
+     "trust_level": 1,
+     "trust_level_name": "L1_ATOMIC_ASSIST",
+     "executed_on_hardware": false,
+     "reason": "PREVIEW_ALLOW: Envelope 0.2 passed (h=0.0316m); nothing was moved or changed.",
+     "is_hardware_estop": false,
+     "iso_13850_notice": "robot-gate and robot-md-gateway provide a deterministic, default-deny software enforcement gateway, pre-flight regression gate, and offline-verifiable audit layer. They are NOT a safety-rated emergency stop (ISO 13850) and never replace certified hardwired power cutoffs or ISO 13849-1 safety relays."
+    },
+    "failures": [],
+    "pending_auth": {
+     "message_type": 10,
+     "ruri": "rcan://local.rcan/graft/robot-gate/60b2614a937e4ebd",
+     "thought_id": "invoke-sha256:8837fcb3f114455b49cf91c52b98597a6409b36b25ddd21effc1fb21b36dffcd",
+     "original_command": {
+      "message_type": 1,
+      "ruri": "rcan://local.rcan/graft/robot-gate/60b2614a937e4ebd",
+      "principal_id": "agent:127.0.0.1",
+      "role_level": 2,
+      "scope": "control",
+      "action": "plan.execute",
+      "timestamp_ms": 1797963862650,
+      "message_id": "f1575adb-7b9d-4b5a-9c72-53cb3114c597",
+      "priority": "NORMAL",
+      "session_token": "robot-gate-hitl-a61745333d2e43196d63b311",
+      "parameters": {
+       "tool_args": {
+        "plan_hash": "a638bcf2b06facd27fcc1bb62a5e25744048c720d1fbb494d9e1d6f0065f70c8",
+        "robot_id": "so_arm101",
+        "trust_tier": "L1_ATOMIC_ASSIST",
+        "robot_md_sha256": "bd139579fd8bae454992d8891583bbf07609ffdee9ea1c32d280c67bcb4b3baa",
+        "envelope_sha256": "af802bb18a21ece02de25bf44f1017eb00d35a38f7525321a4e972addda2ef04",
+        "estop_attest_id": "bf4be620-16d0-4ead-8087-f2d4a63a9581"
+       },
+       "plan_kind": "bob.move",
+       "plan_hash": "a638bcf2b06facd27fcc1bb62a5e25744048c720d1fbb494d9e1d6f0065f70c8",
+       "plan": {
+        "kind": "bob.move",
+        "args": {
+         "pose": "ready",
+         "force_n": 6.0
+        }
+       },
+       "verdict": "ALLOW",
+       "margin_m": 0.0316,
+       "trust_tier": "L1_ATOMIC_ASSIST",
+       "speed_cap_pct": 30,
+       "torque_cap_pct": 45
+      }
+     },
+     "confidence": 0.0,
+     "model_id": "unknown",
+     "requires_auth_from_role": 3,
+     "expires_at_ms": 1797963892650,
+     "timestamp_ms": 1797963862650,
+     "message_id": "5c1c8a6c-899a-455d-a3ca-07723a0a04a0",
+     "pq_kid": "cdd436dc",
+     "pq_signing_pub": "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",
+     "sig": {
+      "ml_dsa": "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",
+      "ed25519": "VgRRf+VwWuJ07HdQhYuEvjpY+1MubWR5UZPoiFpu9eLPnrWDP/vcFIiYaXn7RBJNytlqgc4XnFWk1U9+E7noCQ==",
+      "ed25519_pub": "IzujnG2P7XLGFN8KIqh+JQ0gFKcWVtp43SmZhkMKXJY="
+     }
+    },
+    "tool_name": "plan.execute",
+    "proposer_id": "agent:127.0.0.1",
+    "model_id": "unknown",
+    "expires_at_ms": 1797963892650,
+    "canonical_plan_bytes": "eyJhcmdzIjp7ImZvcmNlX24iOjYuMCwicG9zZSI6InJlYWR5In0sImtpbmQiOiJib2IubW92ZSJ9"
+   }
+  },
+  "ready_with_card": {
+   "path": "/v1/ready",
+   "sent": null,
+   "status": 200,
+   "body": {
+    "schema": "robot-gate.ready/0.1",
+    "ts_ms": 1797963862657,
+    "robot": {
+     "ruri": "rcan://local.rcan/graft/robot-gate/60b2614a937e4ebd",
+     "cell_id": "so_arm101",
+     "kind": "real"
+    },
+    "gate": {
+     "version": "0.14.0",
+     "approvals_available": true,
+     "approvals_problem": null
+    },
+    "mode": "armed",
+    "tier": "L1_ATOMIC_ASSIST",
+    "hold_latched": false,
+    "hold": {
+     "latched": false,
+     "complete": null,
+     "watchdog_notified": null
+    },
+    "full_auto": false,
+    "phone": null,
+    "approvers": {
+     "count": 2,
+     "problem": null,
+     "list": [
+      {
+       "principal_id": "approver-phone-1",
+       "device_label": null,
+       "fingerprint_short": "ea38 f6fa"
+      },
+      {
+       "principal_id": "approver-laptop-backup",
+       "device_label": null,
+       "fingerprint_short": "7344 980a"
+      }
+     ]
+    },
+    "estop": {
+     "declared": true,
+     "device_ids": [
+      "estop-1"
+     ],
+     "statement": {
+      "current": true,
+      "expires_at_ms": 1797965662295
+     }
+    },
+    "stop_means": {
+     "kind": "hardwired_estop",
+     "declared_in_robot_md": false,
+     "reason": null,
+     "decided_by": null,
+     "decided_at": null,
+     "usable": true,
+     "problem": null,
+     "sentence": "Stop means: hardwired E-stop (estop-1).",
+     "statement_version": "1",
+     "statement_text": "I pressed the red hardwired E-stop estop-1, it stopped the robot, I released it, and it is within my reach. This phone, the Watch and the glasses can only send a software hold with no safety rating (0 PL/SIL).",
+     "release_question": "Is the red E-stop within your reach, and is the arm clear of people and things?",
+     "software_hold_is_a_stop_means": false
+    },
+    "stop_tested_before": true,
+    "baseline": {
+     "recorded": true,
+     "source": "live"
+    },
+    "live_check": {
+     "valid": true,
+     "status": "ok",
+     "valid_until_ms": 1797967462236,
+     "serial_port": "/nonexistent/robot-gate-test-serial",
+     "serial_port_source": "env",
+     "serial_candidates": 0,
+     "serial_by_id": [],
+     "serial_not_chosen_reason": null,
+     "running": false
+    },
+    "evidence": {
+     "needed": 3,
+     "have": 1,
+     "ok": false
+    },
+    "card": {
+     "waiting": true,
+     "kind": "plan.execute",
+     "proposer_id": "agent:127.0.0.1",
+     "plan_kind": "bob.move",
+     "expires_at_ms": 1797963892650
+    },
+    "steps": [
+     {
+      "id": "pair",
+      "done": true,
+      "where": "robot"
+     },
+     {
+      "id": "enroll",
+      "done": true,
+      "where": "robot"
+     },
+     {
+      "id": "estop_declare",
+      "done": true,
+      "where": "robot"
+     },
+     {
+      "id": "baseline",
+      "done": true,
+      "where": "robot"
+     },
+     {
+      "id": "live_check",
+      "done": true,
+      "where": "either"
+     },
+     {
+      "id": "estop_statement",
+      "done": true,
+      "where": "phone"
+     },
+     {
+      "id": "evidence",
+      "done": true,
+      "where": "robot"
+     },
+     {
+      "id": "arm",
+      "done": true,
+      "where": "phone"
+     }
+    ],
+    "blocked_by": null,
+    "next": "ready",
+    "change_hold": {
+     "enabled": false,
+     "held": false,
+     "ok": null,
+     "code": null,
+     "reason": null,
+     "latest_seq": null,
+     "latest_verdict": null,
+     "unrecorded_changes": 0,
+     "next_step": null
+    },
+    "camera": {
+     "offered": false,
+     "sources": [
+      "wrist",
+      "oakd"
+     ],
+     "frame_sizes": {
+      "oakd": null
+     }
+    },
+    "checklist": [
+     {
+      "id": "pair",
+      "status": "done",
+      "place": "terminal",
+      "instruction": "On the Pi: pair a phone. Run: robot-gate phone pair, then scan the code with the phone.",
+      "action": "pair a phone. Run: robot-gate phone pair, then scan the code with the phone.",
+      "command": "robot-gate phone pair"
+     },
+     {
+      "id": "enroll",
+      "status": "done",
+      "place": "terminal",
+      "instruction": "On the Pi: type the match code the phone shows. Run: robot-gate phone pair",
+      "action": "type the match code the phone shows. Run: robot-gate phone pair",
+      "command": "robot-gate phone pair"
+     },
+     {
+      "id": "estop_declare",
+      "status": "done",
+      "place": "terminal",
+      "instruction": "On the Pi: declare the red E-stop (its name and where it is). Run: robot-gate estop add",
+      "action": "declare the red E-stop (its name and where it is). Run: robot-gate estop add",
+      "command": "robot-gate estop add"
+     },
+     {
+      "id": "baseline",
+      "status": "done",
+      "place": "terminal",
+      "instruction": "On the Pi: after the motors are locked, record the rest pose again. Run: robot-gate go-live",
+      "action": "after the motors are locked, record the rest pose again. Run: robot-gate go-live",
+      "command": "robot-gate go-live"
+     },
+     {
+      "id": "live_check",
+      "status": "done",
+      "place": "terminal",
+      "instruction": "On the Pi: after the motors are locked, run the live check again. Run: robot-gate go-live",
+      "action": "after the motors are locked, run the live check again. Run: robot-gate go-live",
+      "command": "robot-gate go-live"
+     },
+     {
+      "id": "estop_wire",
+      "status": "done",
+      "place": "robot",
+      "instruction": "At the arm: test the red E-stop again. Press it, check that it cuts servo power, then release it.",
+      "action": "test the red E-stop again. Press it, check that it cuts servo power, then release it.",
+      "command": null
+     },
+     {
+      "id": "estop_statement",
+      "status": "done",
+      "place": "phone",
+      "instruction": "On the phone: HearAura, Robot tab, Go live, then test the red E-stop and sign the E-stop statement. Sign it only for an E-stop that is wired and tested.",
+      "action": "HearAura, Robot tab, Go live, then test the red E-stop and sign the E-stop statement. Sign it only for an E-stop that is wired and tested.",
+      "command": null
+     },
+     {
+      "id": "evidence",
+      "status": "done",
+      "place": "terminal",
+      "instruction": "On the Pi: record one check run (nothing moves). Run: robot-gate go-live",
+      "action": "record one check run (nothing moves). Run: robot-gate go-live",
+      "command": "robot-gate go-live"
+     },
+     {
+      "id": "arm",
+      "status": "done",
+      "place": "phone",
+      "instruction": "On the phone: HearAura, Robot tab, Go live, then turn on the motors (L1). It is a card: hold it, then Face ID.",
+      "action": "HearAura, Robot tab, Go live, then turn on the motors (L1). It is a card: hold it, then Face ID.",
+      "command": null
+     },
+     {
+      "id": "ready",
+      "status": "now",
+      "place": "phone",
+      "instruction": "On the phone: ready for a real move. HearAura, Robot tab, Go live: each move is a card, hold it, then Face ID.",
+      "action": "ready for a real move. HearAura, Robot tab, Go live: each move is a card, hold it, then Face ID.",
+      "command": null
+     }
+    ],
+    "now": "ready",
+    "plain": {
+     "hold": "No HOLD is on.",
+     "live_check": "The live check is good.",
+     "now": "On the phone: ready for a real move. HearAura, Robot tab, Go live: each move is a card, hold it, then Face ID.",
+     "stop_means": "Stop means: hardwired E-stop (estop-1)."
+    },
+    "glance": {
+     "schema": "robot-gate.glance/0.1",
+     "status": "amber",
+     "code": "card_waiting",
+     "variant": "plan.execute",
+     "short": "A move needs approval",
+     "reason": "A move is waiting for approval.",
+     "action": {
+      "text": "Read the card on the phone. Approve it or refuse it.",
+      "place": "phone",
+      "place_words": "On the phone",
+      "screen": "HearAura, Robot tab",
+      "command": null
+     },
+     "also": null,
+     "hold": null,
+     "moving": null,
+     "trust": {
+      "tier": "L1_ATOMIC_ASSIST",
+      "label": "L1 \u00b7 ATOMIC ASSIST",
+      "gloss": "a person approves each move, up to 30 percent speed",
+      "motors": "on",
+      "line": "L1 \u00b7 ATOMIC ASSIST: motors on"
+     },
+     "stop_kind": "hardwired_estop",
+     "stop_line": "Software only (0 PL/SIL). In an emergency, use the red E-stop.",
+     "stop_now": "Press the red E-stop now."
+    }
+   }
+  },
+  "execute_not_approved": {
+   "path": "/v1/plan/execute",
+   "sent": {
+    "plan_hash": "a638bcf2b06facd27fcc1bb62a5e25744048c720d1fbb494d9e1d6f0065f70c8",
+    "human_confirmed": true,
+    "estop_verified": true,
+    "source": "even_g2_phone_hold"
+   },
+   "status": 200,
+   "body": {
+    "detail": null,
+    "code": "HITL_AUTHORIZATION_REQUIRED",
+    "decision": "DENY",
+    "allowed": false,
+    "mode": "blocked",
+    "pose": "ready",
+    "joints_deg": {
+     "shoulder_pan": 0.0,
+     "shoulder_lift": -32.0,
+     "elbow_flex": 45.0,
+     "wrist_flex": 15.0,
+     "wrist_roll": 0.0
+    },
+    "target_xyz_m": [
+     0.3026,
+     0.0115,
+     0.1151
+    ],
+    "margin_m": 0.0316,
+    "speed_cap_pct": 30,
+    "effective_speed_pct": 0.0,
+    "torque_cap_pct": 45,
+    "trust_level": 1,
+    "trust_level_name": "L1_ATOMIC_ASSIST",
+    "executed_on_hardware": false,
+    "readback": null,
+    "auto_demoted": false,
+    "auto_demote": null,
+    "reason": "HITL_AUTHORIZATION_REQUIRED: a signed RCAN AUTHORIZE from a pinned approver is required",
+    "next_step_hint": "Dry-run this exact move (POST /v1/plan/dry-run with kind 'bob.move'), have a pinned approver sign the PENDING_AUTH on their phone, and send the AUTHORIZE as `authorization`.",
+    "audit_hash": "sha256:1781dac9778b7f415e435978dbd0c9bf054cc245e7e5a3fb857557e17cf26116",
+    "is_hardware_estop": false,
+    "iso_13850_notice": "robot-gate and robot-md-gateway provide a deterministic, default-deny software enforcement gateway, pre-flight regression gate, and offline-verifiable audit layer. They are NOT a safety-rated emergency stop (ISO 13850) and never replace certified hardwired power cutoffs or ISO 13849-1 safety relays.",
+    "plan_hash": "a638bcf2b06facd27fcc1bb62a5e25744048c720d1fbb494d9e1d6f0065f70c8"
+   }
+  },
+  "dry_run_unknown_pose": {
+   "path": "/v1/plan/dry-run",
+   "sent": {
+    "kind": "bob.move",
+    "args": {
+     "pose": "no_such_pose"
+    },
+    "source": "even_hub_g2"
+   },
+   "status": 422,
+   "body": {
+    "approved": false,
+    "decision": "DENY",
+    "plan_kind": "bob.move",
+    "plan_hash": "67cbe86d519496cb0617012a117cebccecd35083130c747d204352f6bbea2b4f",
+    "verdict": {
+     "detail": "UNKNOWN_POSE: pose='no_such_pose' must be one of ['home', 'inspect_mat', 'ready', 'retract']",
+     "decision": "DENY",
+     "allowed": false,
+     "mode": "blocked",
+     "pose": null,
+     "joints_deg": null,
+     "target_xyz_m": null,
+     "margin_m": null,
+     "speed_cap_pct": 30,
+     "effective_speed_pct": 0.0,
+     "torque_cap_pct": 45,
+     "trust_level": 1,
+     "trust_level_name": "L1_ATOMIC_ASSIST",
+     "executed_on_hardware": false,
+     "readback": null,
+     "auto_demoted": false,
+     "auto_demote": null,
+     "reason": "UNKNOWN_POSE: pose='no_such_pose' must be one of ['home', 'inspect_mat', 'ready', 'retract']",
+     "next_step_hint": "Use one of the safe named poses: home, ready, inspect_mat, or retract.",
+     "audit_hash": "sha256:14d99fad0c8b1c1979a3872c683fa2343fb29b5775ca4db02542bb6e46e8c27d",
+     "is_hardware_estop": false,
+     "iso_13850_notice": "robot-gate and robot-md-gateway provide a deterministic, default-deny software enforcement gateway, pre-flight regression gate, and offline-verifiable audit layer. They are NOT a safety-rated emergency stop (ISO 13850) and never replace certified hardwired power cutoffs or ISO 13849-1 safety relays."
+    },
+    "failures": [
+     "UNKNOWN_POSE: pose='no_such_pose' must be one of ['home', 'inspect_mat', 'ready', 'retract']"
+    ]
+   }
+  },
+  "duck_propose": {
+   "path": "/v1/microduck/propose",
+   "sent": {
+    "action": "move",
+    "vx": 0.12,
+    "vy": 0,
+    "vyaw": 0,
+    "duration_s": 2,
+    "source": "even_hub_g2"
+   },
+   "status": 200,
+   "body": {
+    "ok": true,
+    "decision": "ALLOW",
+    "proposal_id": "mdprop-d1928023603b",
+    "action": "move",
+    "clamped": {
+     "vx": 0.12,
+     "vy": 0.0,
+     "vyaw": 0.0,
+     "duration_s": 2.0
+    },
+    "trust_level": "L1_ATOMIC_ASSIST",
+    "expires_in_s": 30.0,
+    "audit_hash": "sha256:34a0a6c1127162fb7b1986b2151341907c0259bd653d8794d491f66b03d3a489",
+    "software_pl_sil_credit": 0,
+    "is_hardware_estop": false,
+    "iso_13850_notice": "robot-gate and robot-md-gateway provide a deterministic, default-deny software enforcement gateway, pre-flight regression gate, and offline-verifiable audit layer. They are NOT a safety-rated emergency stop (ISO 13850) and never replace certified hardwired power cutoffs or ISO 13849-1 safety relays."
+   }
+  },
+  "duck_execute": {
+   "path": "/v1/microduck/execute",
+   "sent": {
+    "proposal_id": "mdprop-d1928023603b",
+    "action": "move",
+    "confirmed_by": "even_g2_phone_hold"
+   },
+   "status": 503,
+   "body": {
+    "ok": false,
+    "decision": "DENY",
+    "executed": false,
+    "proposal_id": "mdprop-d1928023603b",
+    "code": "ERR_MICRODUCK_UNAVAILABLE",
+    "reason": "MicroDuck bridge client is not connected or configured on this robot-gate daemon",
+    "software_pl_sil_credit": 0,
+    "is_hardware_estop": false,
+    "iso_13850_notice": "robot-gate and robot-md-gateway provide a deterministic, default-deny software enforcement gateway, pre-flight regression gate, and offline-verifiable audit layer. They are NOT a safety-rated emergency stop (ISO 13850) and never replace certified hardwired power cutoffs or ISO 13849-1 safety relays."
+   }
+  },
+  "hold_on": {
+   "path": "/v1/hold",
+   "sent": {
+    "reason": "Even G2 glasses, long press",
+    "source": "even_hub_g2"
+   },
+   "status": 200,
+   "body": {
+    "estop_latched": true,
+    "mode": "sim",
+    "watchdog_notified": false,
+    "hold_complete": true,
+    "audit_hash": "sha256:7e7869682541463880d668d57e6567f039de531b511f14b465f4f2db2ffed5e0",
+    "audit_error": null,
+    "hold_step_errors": [],
+    "gripper_released": "not_needed",
+    "safety_note": "robot-gate and robot-md-gateway provide a deterministic, default-deny software enforcement gateway, pre-flight regression gate, and offline-verifiable audit layer. They are NOT a safety-rated emergency stop (ISO 13850) and never replace certified hardwired power cutoffs or ISO 13849-1 safety relays.",
+    "hold_latched": true,
+    "reason": "Even G2 glasses, long press",
+    "latch_kind": "software_boundary_latch",
+    "is_hardware_estop": false,
+    "iso_13850_notice": "robot-gate and robot-md-gateway provide a deterministic, default-deny software enforcement gateway, pre-flight regression gate, and offline-verifiable audit layer. They are NOT a safety-rated emergency stop (ISO 13850) and never replace certified hardwired power cutoffs or ISO 13849-1 safety relays.",
+    "watchdog": {
+     "service": "graft-watchdog",
+     "configured": false,
+     "url": "http://127.0.0.1:8786",
+     "reachable": false,
+     "state": "TRIPPED",
+     "heartbeat_age_ms": null,
+     "timeout_ms": 3000,
+     "software_hold_latched": true,
+     "pusher_running": false,
+     "is_hardware_estop": false,
+     "stop_dispatched": false
+    },
+    "auto_demoted": false,
+    "auto_demote": null,
+    "rate_limited": false
+   }
+  },
+  "ready_after_hold": {
+   "path": "/v1/ready",
+   "sent": null,
+   "status": 200,
+   "body": {
+    "schema": "robot-gate.ready/0.1",
+    "ts_ms": 1797963862714,
+    "robot": {
+     "ruri": "rcan://local.rcan/graft/robot-gate/60b2614a937e4ebd",
+     "cell_id": "so_arm101",
+     "kind": "real"
+    },
+    "gate": {
+     "version": "0.14.0",
+     "approvals_available": true,
+     "approvals_problem": null
+    },
+    "mode": "sim",
+    "tier": "L1_ATOMIC_ASSIST",
+    "hold_latched": true,
+    "hold": {
+     "latched": true,
+     "complete": true,
+     "watchdog_notified": false
+    },
+    "full_auto": false,
+    "phone": null,
+    "approvers": {
+     "count": 2,
+     "problem": null,
+     "list": [
+      {
+       "principal_id": "approver-phone-1",
+       "device_label": null,
+       "fingerprint_short": "ea38 f6fa"
+      },
+      {
+       "principal_id": "approver-laptop-backup",
+       "device_label": null,
+       "fingerprint_short": "7344 980a"
+      }
+     ]
+    },
+    "estop": {
+     "declared": true,
+     "device_ids": [
+      "estop-1"
+     ],
+     "statement": {
+      "current": false,
+      "expires_at_ms": null
+     }
+    },
+    "stop_means": {
+     "kind": "hardwired_estop",
+     "declared_in_robot_md": false,
+     "reason": null,
+     "decided_by": null,
+     "decided_at": null,
+     "usable": true,
+     "problem": null,
+     "sentence": "Stop means: hardwired E-stop (estop-1).",
+     "statement_version": "1",
+     "statement_text": "I pressed the red hardwired E-stop estop-1, it stopped the robot, I released it, and it is within my reach. This phone, the Watch and the glasses can only send a software hold with no safety rating (0 PL/SIL).",
+     "release_question": "Is the red E-stop within your reach, and is the arm clear of people and things?",
+     "software_hold_is_a_stop_means": false
+    },
+    "stop_tested_before": true,
+    "baseline": {
+     "recorded": true,
+     "source": "live"
+    },
+    "live_check": {
+     "valid": true,
+     "status": "ok",
+     "valid_until_ms": 1797967462236,
+     "serial_port": "/nonexistent/robot-gate-test-serial",
+     "serial_port_source": "env",
+     "serial_candidates": 0,
+     "serial_by_id": [],
+     "serial_not_chosen_reason": null,
+     "running": false
+    },
+    "evidence": {
+     "needed": 3,
+     "have": 1,
+     "ok": false
+    },
+    "card": {
+     "waiting": true,
+     "kind": "plan.execute",
+     "proposer_id": "agent:127.0.0.1",
+     "plan_kind": "bob.move",
+     "expires_at_ms": 1797963892650
+    },
+    "steps": [
+     {
+      "id": "pair",
+      "done": true,
+      "where": "robot"
+     },
+     {
+      "id": "enroll",
+      "done": true,
+      "where": "robot"
+     },
+     {
+      "id": "estop_declare",
+      "done": true,
+      "where": "robot"
+     },
+     {
+      "id": "baseline",
+      "done": true,
+      "where": "robot"
+     },
+     {
+      "id": "live_check",
+      "done": true,
+      "where": "either"
+     },
+     {
+      "id": "estop_statement",
+      "done": false,
+      "where": "phone"
+     },
+     {
+      "id": "evidence",
+      "done": true,
+      "where": "robot"
+     },
+     {
+      "id": "arm",
+      "done": false,
+      "where": "phone"
+     }
+    ],
+    "blocked_by": "hold_latched",
+    "next": "hold_latched",
+    "change_hold": {
+     "enabled": false,
+     "held": false,
+     "ok": null,
+     "code": null,
+     "reason": null,
+     "latest_seq": null,
+     "latest_verdict": null,
+     "unrecorded_changes": 0,
+     "next_step": null
+    },
+    "camera": {
+     "offered": false,
+     "sources": [
+      "wrist",
+      "oakd"
+     ],
+     "frame_sizes": {
+      "oakd": null
+     }
+    },
+    "checklist": [
+     {
+      "id": "hold_release",
+      "status": "now",
+      "place": "terminal",
+      "instruction": "On the Pi: release the HOLD with the red E-stop within reach. Run: robot-gate hold release",
+      "action": "release the HOLD with the red E-stop within reach. Run: robot-gate hold release",
+      "command": "robot-gate hold release"
+     },
+     {
+      "id": "pair",
+      "status": "done",
+      "place": "terminal",
+      "instruction": "On the Pi: pair a phone. Run: robot-gate phone pair, then scan the code with the phone.",
+      "action": "pair a phone. Run: robot-gate phone pair, then scan the code with the phone.",
+      "command": "robot-gate phone pair"
+     },
+     {
+      "id": "enroll",
+      "status": "done",
+      "place": "terminal",
+      "instruction": "On the Pi: type the match code the phone shows. Run: robot-gate phone pair",
+      "action": "type the match code the phone shows. Run: robot-gate phone pair",
+      "command": "robot-gate phone pair"
+     },
+     {
+      "id": "estop_declare",
+      "status": "done",
+      "place": "terminal",
+      "instruction": "On the Pi: declare the red E-stop (its name and where it is). Run: robot-gate estop add",
+      "action": "declare the red E-stop (its name and where it is). Run: robot-gate estop add",
+      "command": "robot-gate estop add"
+     },
+     {
+      "id": "baseline",
+      "status": "done",
+      "place": "robot",
+      "instruction": "At the arm: put the arm in its rest pose with servo power on, then on the Pi run: robot-gate go-live",
+      "action": "put the arm in its rest pose with servo power on, then on the Pi run: robot-gate go-live",
+      "command": "robot-gate go-live"
+     },
+     {
+      "id": "live_check",
+      "status": "done",
+      "place": "terminal",
+      "instruction": "On the Pi: run the live check with the arm at rest and servo power on. Run: robot-gate go-live",
+      "action": "run the live check with the arm at rest and servo power on. Run: robot-gate go-live",
+      "command": "robot-gate go-live"
+     },
+     {
+      "id": "estop_wire",
+      "status": "blocked",
+      "place": "robot",
+      "instruction": "At the arm: test the red E-stop again. Press it, check that it cuts servo power, then release it.",
+      "action": "test the red E-stop again. Press it, check that it cuts servo power, then release it.",
+      "command": null
+     },
+     {
+      "id": "estop_statement",
+      "status": "blocked",
+      "place": "phone",
+      "instruction": "On the phone: HearAura, Robot tab, Go live, then test the red E-stop and sign the E-stop statement. Sign it only for an E-stop that is wired and tested.",
+      "action": "HearAura, Robot tab, Go live, then test the red E-stop and sign the E-stop statement. Sign it only for an E-stop that is wired and tested.",
+      "command": null
+     },
+     {
+      "id": "evidence",
+      "status": "done",
+      "place": "terminal",
+      "instruction": "On the Pi: record one check run (nothing moves). Run: robot-gate go-live",
+      "action": "record one check run (nothing moves). Run: robot-gate go-live",
+      "command": "robot-gate go-live"
+     },
+     {
+      "id": "arm",
+      "status": "blocked",
+      "place": "phone",
+      "instruction": "On the phone: HearAura, Robot tab, Go live, then turn on the motors (L1). It is a card: hold it, then Face ID.",
+      "action": "HearAura, Robot tab, Go live, then turn on the motors (L1). It is a card: hold it, then Face ID.",
+      "command": null
+     },
+     {
+      "id": "ready",
+      "status": "blocked",
+      "place": "phone",
+      "instruction": "On the phone: ready for a real move. HearAura, Robot tab, Go live: each move is a card, hold it, then Face ID.",
+      "action": "ready for a real move. HearAura, Robot tab, Go live: each move is a card, hold it, then Face ID.",
+      "command": null
+     }
+    ],
+    "now": "hold_release",
+    "plain": {
+     "hold": "HOLD is on. A HOLD was latched on Dec 22 at 10:24 am. The reason given: Even G2 glasses, long press. To release it, stand at the robot with the red E-stop within reach and run robot-gate hold release on the Pi.",
+     "live_check": "The live check is good.",
+     "now": "On the Pi: release the HOLD with the red E-stop within reach. Run: robot-gate hold release",
+     "stop_means": "Stop means: hardwired E-stop (estop-1)."
+    },
+    "glance": {
+     "schema": "robot-gate.glance/0.1",
+     "status": "hold",
+     "code": "hold_latched",
+     "variant": "other",
+     "short": "Release it at the robot",
+     "reason": "On HOLD since Dec 22 at 10:24 am. Reason given: \"Even G2 glasses, long press\".",
+     "action": {
+      "text": "Wait for the arm to stop. Check that it is clear. Then release the HOLD with the red E-stop within reach.",
+      "place": "terminal",
+      "place_words": "On the Pi",
+      "screen": null,
+      "command": "robot-gate hold release"
+     },
+     "also": null,
+     "hold": {
+      "by": "other",
+      "name": null,
+      "given": "Even G2 glasses, long press",
+      "at": "2026-12-22T18:24:22Z",
+      "failed": null,
+      "words": "On HOLD since Dec 22 at 10:24 am. Reason given: \"Even G2 glasses, long press\"."
+     },
+     "moving": null,
+     "trust": {
+      "tier": "L1_ATOMIC_ASSIST",
+      "label": "L1 \u00b7 ATOMIC ASSIST",
+      "gloss": "a person approves each move, up to 30 percent speed",
+      "motors": "locked",
+      "line": "L1 \u00b7 ATOMIC ASSIST: motors locked"
+     },
+     "stop_kind": "hardwired_estop",
+     "stop_line": "Software only (0 PL/SIL). In an emergency, use the red E-stop.",
+     "stop_now": "Press the red E-stop now."
+    }
+   }
+  },
+  "execute_during_hold": {
+   "path": "/v1/plan/execute",
+   "sent": {
+    "plan_hash": "a638bcf2b06facd27fcc1bb62a5e25744048c720d1fbb494d9e1d6f0065f70c8",
+    "human_confirmed": true,
+    "estop_verified": true,
+    "source": "even_g2_phone_hold"
+   },
+   "status": 200,
+   "body": {
+    "detail": null,
+    "decision": "DENY",
+    "allowed": false,
+    "mode": "blocked",
+    "pose": "ready",
+    "joints_deg": {
+     "shoulder_pan": 0.0,
+     "shoulder_lift": -32.0,
+     "elbow_flex": 45.0,
+     "wrist_flex": 15.0,
+     "wrist_roll": 0.0
+    },
+    "target_xyz_m": [
+     0.3026,
+     0.0115,
+     0.1151
+    ],
+    "margin_m": 0.0,
+    "speed_cap_pct": 30,
+    "effective_speed_pct": 0.0,
+    "torque_cap_pct": 45,
+    "trust_level": 1,
+    "trust_level_name": "L1_ATOMIC_ASSIST",
+    "executed_on_hardware": false,
+    "readback": null,
+    "auto_demoted": false,
+    "auto_demote": null,
+    "reason": "SOFTWARE_HOLD_LATCHED: Bob arm motion blocked while Software HOLD is engaged (Even G2 glasses, long press).",
+    "next_step_hint": "Release Software HOLD (`POST /v1/release` with commission tier) before commanding Bob.",
+    "audit_hash": "sha256:11be481a233ade4b863168d210fa9eb2f84558d9acb87becb7958c7634898cf4",
+    "is_hardware_estop": false,
+    "iso_13850_notice": "robot-gate and robot-md-gateway provide a deterministic, default-deny software enforcement gateway, pre-flight regression gate, and offline-verifiable audit layer. They are NOT a safety-rated emergency stop (ISO 13850) and never replace certified hardwired power cutoffs or ISO 13849-1 safety relays.",
+    "plan_hash": "a638bcf2b06facd27fcc1bb62a5e25744048c720d1fbb494d9e1d6f0065f70c8"
+   }
+  },
+  "hold_incomplete": {
+   "path": "/v1/hold",
+   "sent": {
+    "reason": "Even G2 glasses, long press",
+    "source": "even_hub_g2"
+   },
+   "status": 200,
+   "body": {
+    "estop_latched": true,
+    "mode": "sim",
+    "watchdog_notified": false,
+    "hold_complete": false,
+    "audit_hash": "sha256:1b1c63678c59b3a646146f0cb2f772193fc46e7753f2ef543ccd619fa5e57814",
+    "audit_error": null,
+    "hold_step_errors": [],
+    "gripper_released": "not_needed",
+    "safety_note": "robot-gate and robot-md-gateway provide a deterministic, default-deny software enforcement gateway, pre-flight regression gate, and offline-verifiable audit layer. They are NOT a safety-rated emergency stop (ISO 13850) and never replace certified hardwired power cutoffs or ISO 13849-1 safety relays.",
+    "hold_latched": true,
+    "reason": "Even G2 glasses, long press",
+    "latch_kind": "software_boundary_latch",
+    "is_hardware_estop": false,
+    "iso_13850_notice": "robot-gate and robot-md-gateway provide a deterministic, default-deny software enforcement gateway, pre-flight regression gate, and offline-verifiable audit layer. They are NOT a safety-rated emergency stop (ISO 13850) and never replace certified hardwired power cutoffs or ISO 13849-1 safety relays.",
+    "watchdog": {
+     "service": "graft-watchdog",
+     "configured": true,
+     "url": "http://127.0.0.1:9",
+     "reachable": false,
+     "state": "UNREACHABLE",
+     "heartbeat_age_ms": null,
+     "timeout_ms": 3000,
+     "software_hold_latched": true,
+     "pusher_running": false,
+     "is_hardware_estop": false,
+     "error": "<urlopen error [Errno 111] Connection refused>",
+     "stop_dispatched": false
+    },
+    "auto_demoted": false,
+    "auto_demote": null,
+    "rate_limited": false
+   }
+  },
+  "runner_step_no_lease": {
+   "path": "/v1/autonomy/runner",
+   "sent": {
+    "action": "step",
+    "dry_run": true,
+    "source": "even_hub_g2"
+   },
+   "status": 200,
+   "body": {
+    "ok": false,
+    "decision": "DENY",
+    "action": "step",
+    "code": "NO_ACTIVE_LEASE",
+    "reason": "Fail-closed HOLD_WATCHDOG (NO_ACTIVE_LEASE): No signed L3 autonomy lease present for this workspace.. Autonomy lease revoked and trust ladder demoted to L0_OBSERVE. Verify hardwired ISO 13850 E-stop and clear fault before re-unlocking.",
+    "running": false,
+    "stage": "HOLD_WATCHDOG",
+    "stages": [
+     "IDLE",
+     "WATCHING_IDLE",
+     "CONTAINER_OPEN_CHECK",
+     "SCAN_WIGGLE",
+     "ALIGN_HOVER",
+     "COMPLIANT_DESCEND",
+     "CLAMP_VERIFY",
+     "TEST_LIFT",
+     "TRANSIT_PLACE",
+     "RELEASE_VERIFY",
+     "RATCHET_MEMORY",
+     "BOX_CLOSED_STOP",
+     "HOLD_WATCHDOG"
+    ],
+    "dry_run": true,
+    "executed_on_hardware": false,
+    "live_dispatch_eligible": false,
+    "live_dispatch_block_reason": "NO_ACTIVE_LEASE",
+    "runtime_mode": "sim",
+    "estop_latched": false,
+    "trust_level": "L0_OBSERVE",
+    "retries": 0,
+    "max_retries": 3,
+    "target_label": "red_block",
+    "container_label": "open_box",
+    "container_state": null,
+    "continuous_loop": false,
+    "operator_alert": null,
+    "recommended_action": "software_hold",
+    "watchdog_code": "NO_ACTIVE_LEASE",
+    "watchdog_reason": "No signed L3 autonomy lease present for this workspace.",
+    "last_transition_at_utc": "2026-12-22T18:24:23.591Z",
+    "last_heartbeat_check_at_utc": null,
+    "ratcheted_entry_id": null,
+    "tactile_grasp": {
+     "grasped": false,
+     "telemetry_available": true,
+     "gripper_pct": 50.0,
+     "gripper_load_pct": 5.0,
+     "empty_stop_pct": 51.0,
+     "stop_delta_pct": -1.0,
+     "reason": "No solid tactile grasp: gripper 50.0% (delta -1.0%, need >= +10.0%) at 5.0% load (need >= 16.0%).",
+     "safety_notice": "0 PL/SIL software Watch Space autonomy runner only: NEVER widens signed ROBOT.md / Envelope 0.2 bounds, NEVER overrides deterministic DENY, and NEVER replaces physical guarding or a hardwired ISO 13850 emergency stop."
+    },
+    "arm_load_guard": {
+     "tripped": false,
+     "max_arm_load_pct": 5.0,
+     "peak_joint": "shoulder_pan",
+     "threshold_load_pct": 35.0,
+     "threshold_following_error_deg": 8.0,
+     "tripped_joints": [],
+     "reason": "Arm joints clear (peak 5.0% on shoulder_pan < 35.0%).",
+     "safety_notice": "0 PL/SIL software Watch Space autonomy runner only: NEVER widens signed ROBOT.md / Envelope 0.2 bounds, NEVER overrides deterministic DENY, and NEVER replaces physical guarding or a hardwired ISO 13850 emergency stop."
+    },
+    "lease": {
+     "valid": false,
+     "ok": false,
+     "exists": false,
+     "code": "NO_ACTIVE_LEASE",
+     "reason": "No signed L3 autonomy lease present for this workspace.",
+     "lease_id": null,
+     "tier": null,
+     "auth_factor": null,
+     "expires_at_utc": null,
+     "last_heartbeat_at_utc": null,
+     "heartbeat_timeout_s": 30,
+     "remaining_s": 0,
+     "heartbeat_age_s": null,
+     "heartbeat_remaining_s": 0.0,
+     "revoked": false,
+     "profile": null,
+     "kid": null,
+     "pq_kid": null,
+     "safety_credit": "0_PL_SIL",
+     "safety_notice": "0 PL/SIL software Watch Space autonomy runner only: NEVER widens signed ROBOT.md / Envelope 0.2 bounds, NEVER overrides deterministic DENY, and NEVER replaces physical guarding or a hardwired ISO 13850 emergency stop.",
+     "iso_13850_notice": "0 PL/SIL software Watch Space autonomy runner only: NEVER widens signed ROBOT.md / Envelope 0.2 bounds, NEVER overrides deterministic DENY, and NEVER replaces physical guarding or a hardwired ISO 13850 emergency stop."
+    },
+    "heartbeat_remaining_s": 0.0,
+    "heartbeat_timeout_s": 30,
+    "history": [
+     {
+      "ts_utc": "2026-12-22T18:24:23.591Z",
+      "from": "IDLE",
+      "to": "HOLD_WATCHDOG",
+      "event": "step:fault:NO_ACTIVE_LEASE",
+      "reason": "Fail-closed HOLD_WATCHDOG (NO_ACTIVE_LEASE): No signed L3 autonomy lease present for this workspace.. Autonomy lease revoked and trust ladder demoted to L0_OBSERVE. Verify hardwired ISO 13850 E-stop and clear fault before re-unlocking."
+     }
+    ],
+    "audit_hash": "sha256:d5fea956841b9a888a6fc16ba5818e3c7b3dd00d622f2542f05b65e825f8c1c3",
+    "is_hardware_estop": false,
+    "safety_credit": "0_PL_SIL",
+    "safety_notice": "0 PL/SIL software Watch Space autonomy runner only: NEVER widens signed ROBOT.md / Envelope 0.2 bounds, NEVER overrides deterministic DENY, and NEVER replaces physical guarding or a hardwired ISO 13850 emergency stop.",
+    "iso_13850_notice": "0 PL/SIL software Watch Space autonomy runner only: NEVER widens signed ROBOT.md / Envelope 0.2 bounds, NEVER overrides deterministic DENY, and NEVER replaces physical guarding or a hardwired ISO 13850 emergency stop.",
+    "lease_revoked": true,
+    "auto_demoted": true,
+    "auto_demote": {
+     "robot_id": "so_arm101",
+     "from": "L1_ATOMIC_ASSIST",
+     "to": "L0_OBSERVE",
+     "reason": "autonomy_runner:NO_ACTIVE_LEASE:No signed L3 autonomy lease present for this workspace.",
+     "sha256": "sha256:809669f8569edebcb6631e943c3526f5769cc16f3d0321094928b363943d0519"
+    },
+    "dispatch": null
+   }
+  },
+  "fleet_hold_site": {
+   "path": "/v1/swarm/hold",
+   "sent": {
+    "scope_uri": "site://hall-a/aisle-a",
+    "reason": "hold",
+    "source": "even_hub_g2"
+   },
+   "status": 200,
+   "body": {
+    "ok": true,
+    "decision": "HOLD",
+    "hold_latched": true,
+    "scope_uri": "*",
+    "reason": "hold",
+    "source": "even_hub_g2",
+    "engaged_at_utc": "2026-12-22T18:24:23Z",
+    "affected_task_ids": [],
+    "entry": {
+     "seq": 1,
+     "timestamp_utc": "2026-12-22T18:24:23Z",
+     "sender": "safety-gate",
+     "recipient": "all",
+     "kind": "SEGMENT_HOLD",
+     "status": "HOLD",
+     "summary": "Segment HOLD latched on '*' by even_hub_g2: hold",
+     "payload": {
+      "scope_uri": "*",
+      "reason": "hold",
+      "source": "even_hub_g2",
+      "engaged_at_utc": "2026-12-22T18:24:23Z",
+      "software_pl_sil_credit": 0,
+      "is_hardware_estop": false,
+      "scope_fallback": "global_fail_closed:INVALID_SCOPE_URI: scope_uri must start with 'scope://', got 'site://hall-a/aisle-a'",
+      "affected_task_ids": []
+     },
+     "prev_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+     "entry_hash": "sha256:2ccbfb5c4a27b312bb1fa542e78272c5e16c9c264b6da8429ed90de50344185c"
+    },
+    "software_pl_sil_credit": 0,
+    "is_hardware_estop": false,
+    "scope_fallback": "global_fail_closed:INVALID_SCOPE_URI: scope_uri must start with 'scope://', got 'site://hall-a/aisle-a'",
+    "iso_13850_safety_boundary": {
+     "software_pre_flight_gate": true,
+     "software_pl_sil_credit": 0,
+     "replaces_iso_13850_estop": false,
+     "replaces_iso_13849_safety_relays": false,
+     "hash_standard": "RFC 8785 JCS + SHA-256",
+     "required_hardware_safeguards": [
+      "Hardwired ISO 13850 emergency stop pushbuttons",
+      "ISO 13849-1 certified safety relays, light curtains, and enclosure door interlocks",
+      "Physical CNC spindle zero-speed hardware interlock"
+     ],
+     "disclosure": "Graft ShopSwarmBoard is a deterministic, fail-closed software pre-flight verification and audit boundary. It is NOT a safety-rated emergency stop (ISO 13850) and NEVER replaces hardwired power cutoffs, safety relays (ISO 13849-1), or machine enclosure interlocks."
+    },
+    "local_cell_latched": true,
+    "revoked_zone_leases": []
+   }
+  },
+  "runner_start": {
+   "path": "/v1/autonomy/runner",
+   "sent": {
+    "action": "start",
+    "dry_run": true,
+    "source": "even_hub_g2"
+   },
+   "status": 200,
+   "body": {
+    "ok": true,
+    "decision": "ALLOW",
+    "action": "start",
+    "code": "RUNNER_STARTED",
+    "reason": "Local Watch Space autonomy runner started in dry_run (0 torque) mode at stage SCAN_WIGGLE under lease lease-df6919d09362.",
+    "running": true,
+    "stage": "SCAN_WIGGLE",
+    "stages": [
+     "IDLE",
+     "WATCHING_IDLE",
+     "CONTAINER_OPEN_CHECK",
+     "SCAN_WIGGLE",
+     "ALIGN_HOVER",
+     "COMPLIANT_DESCEND",
+     "CLAMP_VERIFY",
+     "TEST_LIFT",
+     "TRANSIT_PLACE",
+     "RELEASE_VERIFY",
+     "RATCHET_MEMORY",
+     "BOX_CLOSED_STOP",
+     "HOLD_WATCHDOG"
+    ],
+    "dry_run": true,
+    "executed_on_hardware": false,
+    "live_dispatch_eligible": false,
+    "live_dispatch_block_reason": "RUNTIME_NOT_ARMED",
+    "runtime_mode": "sim",
+    "estop_latched": false,
+    "trust_level": "L3_AUTONOMOUS_FROZEN",
+    "retries": 0,
+    "max_retries": 3,
+    "target_label": "red_block",
+    "container_label": "open_box",
+    "container_state": null,
+    "continuous_loop": false,
+    "operator_alert": null,
+    "recommended_action": "wiggle_scan_plan",
+    "watchdog_code": null,
+    "watchdog_reason": null,
+    "last_transition_at_utc": "2025-06-15T15:06:40.000Z",
+    "last_heartbeat_check_at_utc": "2025-06-15T15:06:40.000Z",
+    "ratcheted_entry_id": null,
+    "tactile_grasp": {
+     "grasped": false,
+     "telemetry_available": false,
+     "gripper_pct": null,
+     "gripper_load_pct": null,
+     "empty_stop_pct": 51.0,
+     "stop_delta_pct": null,
+     "reason": "No live STS3215 telemetry available",
+     "safety_notice": "0 PL/SIL software Watch Space autonomy runner only: NEVER widens signed ROBOT.md / Envelope 0.2 bounds, NEVER overrides deterministic DENY, and NEVER replaces physical guarding or a hardwired ISO 13850 emergency stop."
+    },
+    "arm_load_guard": {
+     "tripped": false,
+     "max_arm_load_pct": 0.0,
+     "peak_joint": null,
+     "threshold_load_pct": 35.0,
+     "threshold_following_error_deg": 8.0,
+     "tripped_joints": [],
+     "reason": "Arm load telemetry unavailable",
+     "safety_notice": "0 PL/SIL software Watch Space autonomy runner only: NEVER widens signed ROBOT.md / Envelope 0.2 bounds, NEVER overrides deterministic DENY, and NEVER replaces physical guarding or a hardwired ISO 13850 emergency stop."
+    },
+    "lease": {
+     "valid": true,
+     "ok": true,
+     "exists": true,
+     "code": "L3_LEASE_VALID",
+     "reason": "Signed L3 autonomy lease lease-df6919d09362 active (60m left, HB 30.0s remaining; 0 PL/SIL).",
+     "lease_id": "lease-df6919d09362",
+     "tier": "L3_FROZEN",
+     "auth_factor": "local_challenge",
+     "expires_at_utc": "2025-06-15T16:06:40.000Z",
+     "last_heartbeat_at_utc": "2025-06-15T15:06:40.000Z",
+     "heartbeat_timeout_s": 30,
+     "remaining_s": 3600,
+     "heartbeat_age_s": 0.0,
+     "heartbeat_remaining_s": 30.0,
+     "revoked": false,
+     "profile": "pqc-hybrid-v1",
+     "kid": "pEIYeIwi2s9eri4VhUo1UM_RRunWuK_4jBxnG-OGk1k",
+     "pq_kid": "340e4038",
+     "safety_credit": "0_PL_SIL",
+     "safety_notice": "0 PL/SIL software Watch Space autonomy runner only: NEVER widens signed ROBOT.md / Envelope 0.2 bounds, NEVER overrides deterministic DENY, and NEVER replaces physical guarding or a hardwired ISO 13850 emergency stop.",
+     "iso_13850_notice": "0 PL/SIL software Watch Space autonomy runner only: NEVER widens signed ROBOT.md / Envelope 0.2 bounds, NEVER overrides deterministic DENY, and NEVER replaces physical guarding or a hardwired ISO 13850 emergency stop."
+    },
+    "heartbeat_remaining_s": 30.0,
+    "heartbeat_timeout_s": 30,
+    "history": [
+     {
+      "ts_utc": "2025-06-15T15:06:40.000Z",
+      "from": "IDLE",
+      "to": "SCAN_WIGGLE",
+      "event": "start",
+      "reason": "Local Watch Space autonomy runner started in dry_run (0 torque) mode at stage SCAN_WIGGLE under lease lease-df6919d09362."
+     }
+    ],
+    "audit_hash": "sha256:ab6a07860cf81bacd1defcf6c3e609e517cee24dfa2cf36b94205c497b2b2eb9",
+    "is_hardware_estop": false,
+    "safety_credit": "0_PL_SIL",
+    "safety_notice": "0 PL/SIL software Watch Space autonomy runner only: NEVER widens signed ROBOT.md / Envelope 0.2 bounds, NEVER overrides deterministic DENY, and NEVER replaces physical guarding or a hardwired ISO 13850 emergency stop.",
+    "iso_13850_notice": "0 PL/SIL software Watch Space autonomy runner only: NEVER widens signed ROBOT.md / Envelope 0.2 bounds, NEVER overrides deterministic DENY, and NEVER replaces physical guarding or a hardwired ISO 13850 emergency stop."
+   }
+  },
+  "runner_heartbeat": {
+   "path": "/v1/autonomy/runner",
+   "sent": {
+    "action": "heartbeat",
+    "dry_run": true,
+    "source": "even_hub_g2"
+   },
+   "status": 200,
+   "body": {
+    "ok": true,
+    "decision": "ALLOW",
+    "action": "heartbeat",
+    "code": "L3_HEARTBEAT_OK",
+    "reason": "Dead-man heartbeat verified for lease lease-df6919d09362 (30.0s remaining / 30s window).",
+    "running": true,
+    "stage": "SCAN_WIGGLE",
+    "stages": [
+     "IDLE",
+     "WATCHING_IDLE",
+     "CONTAINER_OPEN_CHECK",
+     "SCAN_WIGGLE",
+     "ALIGN_HOVER",
+     "COMPLIANT_DESCEND",
+     "CLAMP_VERIFY",
+     "TEST_LIFT",
+     "TRANSIT_PLACE",
+     "RELEASE_VERIFY",
+     "RATCHET_MEMORY",
+     "BOX_CLOSED_STOP",
+     "HOLD_WATCHDOG"
+    ],
+    "dry_run": true,
+    "executed_on_hardware": false,
+    "live_dispatch_eligible": false,
+    "live_dispatch_block_reason": "RUNTIME_NOT_ARMED",
+    "runtime_mode": "sim",
+    "estop_latched": false,
+    "trust_level": "L3_AUTONOMOUS_FROZEN",
+    "retries": 0,
+    "max_retries": 3,
+    "target_label": "red_block",
+    "container_label": "open_box",
+    "container_state": null,
+    "continuous_loop": false,
+    "operator_alert": null,
+    "recommended_action": "wiggle_scan_plan",
+    "watchdog_code": null,
+    "watchdog_reason": null,
+    "last_transition_at_utc": "2025-06-15T15:06:40.000Z",
+    "last_heartbeat_check_at_utc": "2025-06-15T15:06:40.000Z",
+    "ratcheted_entry_id": null,
+    "tactile_grasp": {
+     "grasped": false,
+     "telemetry_available": false,
+     "gripper_pct": null,
+     "gripper_load_pct": null,
+     "empty_stop_pct": 51.0,
+     "stop_delta_pct": null,
+     "reason": "No live STS3215 telemetry available",
+     "safety_notice": "0 PL/SIL software Watch Space autonomy runner only: NEVER widens signed ROBOT.md / Envelope 0.2 bounds, NEVER overrides deterministic DENY, and NEVER replaces physical guarding or a hardwired ISO 13850 emergency stop."
+    },
+    "arm_load_guard": {
+     "tripped": false,
+     "max_arm_load_pct": 0.0,
+     "peak_joint": null,
+     "threshold_load_pct": 35.0,
+     "threshold_following_error_deg": 8.0,
+     "tripped_joints": [],
+     "reason": "Arm load telemetry unavailable",
+     "safety_notice": "0 PL/SIL software Watch Space autonomy runner only: NEVER widens signed ROBOT.md / Envelope 0.2 bounds, NEVER overrides deterministic DENY, and NEVER replaces physical guarding or a hardwired ISO 13850 emergency stop."
+    },
+    "lease": {
+     "valid": true,
+     "ok": true,
+     "exists": true,
+     "code": "L3_LEASE_VALID",
+     "reason": "Signed L3 autonomy lease lease-df6919d09362 active (60m left, HB 30.0s remaining; 0 PL/SIL).",
+     "lease_id": "lease-df6919d09362",
+     "tier": "L3_FROZEN",
+     "auth_factor": "local_challenge",
+     "expires_at_utc": "2025-06-15T16:06:40.000Z",
+     "last_heartbeat_at_utc": "2025-06-15T15:06:40.000Z",
+     "heartbeat_timeout_s": 30,
+     "remaining_s": 3600,
+     "heartbeat_age_s": 0.0,
+     "heartbeat_remaining_s": 30.0,
+     "revoked": false,
+     "profile": "pqc-hybrid-v1",
+     "kid": "pEIYeIwi2s9eri4VhUo1UM_RRunWuK_4jBxnG-OGk1k",
+     "pq_kid": "340e4038",
+     "safety_credit": "0_PL_SIL",
+     "safety_notice": "0 PL/SIL software Watch Space autonomy runner only: NEVER widens signed ROBOT.md / Envelope 0.2 bounds, NEVER overrides deterministic DENY, and NEVER replaces physical guarding or a hardwired ISO 13850 emergency stop.",
+     "iso_13850_notice": "0 PL/SIL software Watch Space autonomy runner only: NEVER widens signed ROBOT.md / Envelope 0.2 bounds, NEVER overrides deterministic DENY, and NEVER replaces physical guarding or a hardwired ISO 13850 emergency stop."
+    },
+    "heartbeat_remaining_s": 30.0,
+    "heartbeat_timeout_s": 30,
+    "history": [
+     {
+      "ts_utc": "2025-06-15T15:06:40.000Z",
+      "from": "IDLE",
+      "to": "SCAN_WIGGLE",
+      "event": "start",
+      "reason": "Local Watch Space autonomy runner started in dry_run (0 torque) mode at stage SCAN_WIGGLE under lease lease-df6919d09362."
+     }
+    ],
+    "audit_hash": "sha256:9c3d96f8a4d653cf3302cfb236ffcaa93e76bef37af4b1de122b717c3db3f349",
+    "is_hardware_estop": false,
+    "safety_credit": "0_PL_SIL",
+    "safety_notice": "0 PL/SIL software Watch Space autonomy runner only: NEVER widens signed ROBOT.md / Envelope 0.2 bounds, NEVER overrides deterministic DENY, and NEVER replaces physical guarding or a hardwired ISO 13850 emergency stop.",
+    "iso_13850_notice": "0 PL/SIL software Watch Space autonomy runner only: NEVER widens signed ROBOT.md / Envelope 0.2 bounds, NEVER overrides deterministic DENY, and NEVER replaces physical guarding or a hardwired ISO 13850 emergency stop.",
+    "lease_refreshed": true
+   }
+  },
+  "runner_stop": {
+   "path": "/v1/autonomy/runner",
+   "sent": {
+    "action": "stop",
+    "dry_run": true,
+    "source": "even_hub_g2"
+   },
+   "status": 200,
+   "body": {
+    "ok": true,
+    "decision": "ALLOW",
+    "action": "stop",
+    "code": "RUNNER_STOPPED",
+    "reason": "Local Watch Space autonomy runner stopped (operator_stopped); stage reset to IDLE (0 torque).",
+    "running": false,
+    "stage": "IDLE",
+    "stages": [
+     "IDLE",
+     "WATCHING_IDLE",
+     "CONTAINER_OPEN_CHECK",
+     "SCAN_WIGGLE",
+     "ALIGN_HOVER",
+     "COMPLIANT_DESCEND",
+     "CLAMP_VERIFY",
+     "TEST_LIFT",
+     "TRANSIT_PLACE",
+     "RELEASE_VERIFY",
+     "RATCHET_MEMORY",
+     "BOX_CLOSED_STOP",
+     "HOLD_WATCHDOG"
+    ],
+    "dry_run": true,
+    "executed_on_hardware": false,
+    "live_dispatch_eligible": false,
+    "live_dispatch_block_reason": "RUNTIME_NOT_ARMED",
+    "runtime_mode": "sim",
+    "estop_latched": false,
+    "trust_level": "L3_AUTONOMOUS_FROZEN",
+    "retries": 0,
+    "max_retries": 3,
+    "target_label": "red_block",
+    "container_label": "open_box",
+    "container_state": null,
+    "continuous_loop": false,
+    "operator_alert": null,
+    "recommended_action": null,
+    "watchdog_code": null,
+    "watchdog_reason": null,
+    "last_transition_at_utc": "2025-06-15T15:06:40.000Z",
+    "last_heartbeat_check_at_utc": "2025-06-15T15:06:40.000Z",
+    "ratcheted_entry_id": null,
+    "tactile_grasp": {
+     "grasped": false,
+     "telemetry_available": false,
+     "gripper_pct": null,
+     "gripper_load_pct": null,
+     "empty_stop_pct": 51.0,
+     "stop_delta_pct": null,
+     "reason": "No live STS3215 telemetry available",
+     "safety_notice": "0 PL/SIL software Watch Space autonomy runner only: NEVER widens signed ROBOT.md / Envelope 0.2 bounds, NEVER overrides deterministic DENY, and NEVER replaces physical guarding or a hardwired ISO 13850 emergency stop."
+    },
+    "arm_load_guard": {
+     "tripped": false,
+     "max_arm_load_pct": 0.0,
+     "peak_joint": null,
+     "threshold_load_pct": 35.0,
+     "threshold_following_error_deg": 8.0,
+     "tripped_joints": [],
+     "reason": "Arm load telemetry unavailable",
+     "safety_notice": "0 PL/SIL software Watch Space autonomy runner only: NEVER widens signed ROBOT.md / Envelope 0.2 bounds, NEVER overrides deterministic DENY, and NEVER replaces physical guarding or a hardwired ISO 13850 emergency stop."
+    },
+    "lease": {
+     "valid": true,
+     "ok": true,
+     "exists": true,
+     "code": "L3_LEASE_VALID",
+     "reason": "Signed L3 autonomy lease lease-df6919d09362 active (60m left, HB 30.0s remaining; 0 PL/SIL).",
+     "lease_id": "lease-df6919d09362",
+     "tier": "L3_FROZEN",
+     "auth_factor": "local_challenge",
+     "expires_at_utc": "2025-06-15T16:06:40.000Z",
+     "last_heartbeat_at_utc": "2025-06-15T15:06:40.000Z",
+     "heartbeat_timeout_s": 30,
+     "remaining_s": 3600,
+     "heartbeat_age_s": 0.0,
+     "heartbeat_remaining_s": 30.0,
+     "revoked": false,
+     "profile": "pqc-hybrid-v1",
+     "kid": "pEIYeIwi2s9eri4VhUo1UM_RRunWuK_4jBxnG-OGk1k",
+     "pq_kid": "340e4038",
+     "safety_credit": "0_PL_SIL",
+     "safety_notice": "0 PL/SIL software Watch Space autonomy runner only: NEVER widens signed ROBOT.md / Envelope 0.2 bounds, NEVER overrides deterministic DENY, and NEVER replaces physical guarding or a hardwired ISO 13850 emergency stop.",
+     "iso_13850_notice": "0 PL/SIL software Watch Space autonomy runner only: NEVER widens signed ROBOT.md / Envelope 0.2 bounds, NEVER overrides deterministic DENY, and NEVER replaces physical guarding or a hardwired ISO 13850 emergency stop."
+    },
+    "heartbeat_remaining_s": 30.0,
+    "heartbeat_timeout_s": 30,
+    "history": [
+     {
+      "ts_utc": "2025-06-15T15:06:40.000Z",
+      "from": "SCAN_WIGGLE",
+      "to": "IDLE",
+      "event": "stop",
+      "reason": "Local Watch Space autonomy runner stopped (operator_stopped); stage reset to IDLE (0 torque)."
+     },
+     {
+      "ts_utc": "2025-06-15T15:06:40.000Z",
+      "from": "IDLE",
+      "to": "SCAN_WIGGLE",
+      "event": "start",
+      "reason": "Local Watch Space autonomy runner started in dry_run (0 torque) mode at stage SCAN_WIGGLE under lease lease-df6919d09362."
+     }
+    ],
+    "audit_hash": "sha256:be7c926a2846b6de704146d635ebce7d1891ca24dda38b8399a5eb63a9c6a2b2",
+    "is_hardware_estop": false,
+    "safety_credit": "0_PL_SIL",
+    "safety_notice": "0 PL/SIL software Watch Space autonomy runner only: NEVER widens signed ROBOT.md / Envelope 0.2 bounds, NEVER overrides deterministic DENY, and NEVER replaces physical guarding or a hardwired ISO 13850 emergency stop.",
+    "iso_13850_notice": "0 PL/SIL software Watch Space autonomy runner only: NEVER widens signed ROBOT.md / Envelope 0.2 bounds, NEVER overrides deterministic DENY, and NEVER replaces physical guarding or a hardwired ISO 13850 emergency stop.",
+    "lease_revoked": false
+   }
+  },
+  "ready_no_token": {
+   "path": "/v1/ready",
+   "sent": null,
+   "status": 401,
+   "body": {
+    "detail": "UNAUTHORIZED: valid `Authorization: Bearer <GRAFT_API_TOKEN>` header is required for every request from another machine."
+   }
+  },
+  "runner_start_no_token": {
+   "path": "/v1/autonomy/runner",
+   "sent": {
+    "action": "start",
+    "dry_run": true,
+    "source": "even_hub_g2"
+   },
+   "status": 401,
+   "body": {
+    "detail": "UNAUTHORIZED: valid `Authorization: Bearer <GRAFT_API_TOKEN>` header is required for every request from another machine."
+   }
+  },
+  "dry_run_no_token": {
+   "path": "/v1/plan/dry-run",
+   "sent": {
+    "kind": "bob.move",
+    "args": {
+     "pose": "home"
+    },
+    "source": "even_hub_g2"
+   },
+   "status": 401,
+   "body": {
+    "detail": "UNAUTHORIZED: valid `Authorization: Bearer <GRAFT_API_TOKEN>` header is required for every request from another machine."
+   }
+  },
+  "hold_no_token": {
+   "path": "/v1/hold",
+   "sent": {
+    "reason": "Even G2 glasses, long press",
+    "source": "even_hub_g2"
+   },
+   "status": 200,
+   "body": {
+    "estop_latched": true,
+    "mode": "sim",
+    "watchdog_notified": false,
+    "hold_complete": true,
+    "audit_hash": "sha256:21522e826b4b422151ceaab8c71b0024dd86b05577023476d45064d965c07ab1",
+    "audit_error": null,
+    "hold_step_errors": [],
+    "gripper_released": "not_needed",
+    "safety_note": "robot-gate and robot-md-gateway provide a deterministic, default-deny software enforcement gateway, pre-flight regression gate, and offline-verifiable audit layer. They are NOT a safety-rated emergency stop (ISO 13850) and never replace certified hardwired power cutoffs or ISO 13849-1 safety relays.",
+    "hold_latched": true,
+    "reason": "Even G2 glasses, long press",
+    "latch_kind": "software_boundary_latch",
+    "is_hardware_estop": false,
+    "iso_13850_notice": "robot-gate and robot-md-gateway provide a deterministic, default-deny software enforcement gateway, pre-flight regression gate, and offline-verifiable audit layer. They are NOT a safety-rated emergency stop (ISO 13850) and never replace certified hardwired power cutoffs or ISO 13849-1 safety relays.",
+    "watchdog": {
+     "service": "graft-watchdog",
+     "configured": false,
+     "url": "http://127.0.0.1:8786",
+     "reachable": false,
+     "state": "TRIPPED",
+     "heartbeat_age_ms": null,
+     "timeout_ms": 3000,
+     "software_hold_latched": true,
+     "pusher_running": false,
+     "is_hardware_estop": false,
+     "stop_dispatched": false
+    },
+    "auto_demoted": false,
+    "auto_demote": null,
+    "rate_limited": false
+   }
+  }
+ }
+}

@@ -5,13 +5,13 @@ description: Inspect local robot arms, cameras, iPhone Pro LiDAR, calibration, a
 
 # Setup Robot Cell (`L0_OBSERVE` Default)
 
-Initialize a new signed robot workspace (zero-hardware `demo-arm` or physical bench across 28 presets) or inspect an existing signed cell without energizing motors.
+Initialize a new signed robot workspace (zero-hardware `demo-arm`, or an arm on a bench or at a machine) or inspect an existing signed cell without energizing motors.
 
 ## Workflow
 
 1. **Inspect Cell, Hardware & Ecosystem Immediately:**
    - Call `get_cell_status` right away (existing manifests, USB serial buses `/dev/ttyACM*`/`/dev/ttyUSB*`, `cameras` wrist `:8785` / overhead `:8787` / side iPhone LiDAR `:8788`/`:8789`, local bridges, and read-only `roboticsEcosystem`). Do not run a long upfront questionnaire.
-   - Never silently overwrite an existing signed cell; open `open_workbench(tab="bounds")` instead so bounds changes compute Tighten/Widen diffs and re-sign automatically.
+   - A folder that already holds a signed cell is refused. Open `open_workbench(tab="bounds")` to change its limits: it says what got wider or tighter, and signs again. Send `replaceExisting: true` only when the person said yes to replacing the cell; the old files are kept in a dated folder. It is always refused while the motors are on.
 2. **Preview & Scaffold (`scaffold_robot_cell`):**
    - Call `scaffold_robot_cell(writeNow: false)` first (use operator preset, or default `so-arm101` when USB serial arm detected, or `demo-arm` for zero-hardware sim; pass `mountHeightMm` and `addChassisKeepOut` for elevated/wheeled mounts).
    - On confirmation, write with `writeNow: true`: starts strictly in read-only **`L0_OBSERVE`** (motors locked) on the offline Layer 1 Core (0 MB ML weight bloat) with signed `ROBOT.md` v1.1 (`pqc-hybrid-v1`: ML-DSA-65 + Ed25519), `envelope.json`, `gate.yaml` (all Layer 2 opt-in integrations OFF by default, including `cell_memory`, `local_vlm`, and `micro_head`), `foreseen_changes.yaml`, `hardware_safety_boundary.json`, loopback gateway files, `.robot-gate/trust_ladder.json`, signed `.robot-gate/gate_receipt.json`, and SHA-256 `.robot-gate/audit_log.jsonl`.

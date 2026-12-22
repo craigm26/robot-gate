@@ -121,7 +121,9 @@ class ScriptTerm(pc.PairTerminal):
 
 
 def args(**kw: Any) -> SimpleNamespace:
-    base = dict(gate_port=None, dir=None, state_dir=None, json=False, check=False, label=None, location=None)
+    # ``details``: the fact rows most tests here read. test_golive_one_ending.py has the default view.
+    base = dict(gate_port=None, dir=None, state_dir=None, json=False, check=False, label=None, location=None,
+                details=True)
     base.update(kw)
     return SimpleNamespace(**base)
 
@@ -184,6 +186,16 @@ def own(text: str) -> str:
     if lines and lines[-1].startswith("Now, on the Pi: "):
         lines = lines[:-1]  # the closing line alone, when no list could be read
     return "\n".join(lines) + "\n"
+
+
+def closing(text: str) -> str:
+    """The last line on the screen: the one next step."""
+    return text.rstrip().splitlines()[-1]
+
+
+def next_step(rig: Any, **kw: Any) -> str | None:
+    """The one next step as ``--json`` gives it (the text output ends with the list's own line)."""
+    return json.loads(go(rig, json=True, **kw)[1].text())["next_step"]
 
 
 def assert_harmless(text: str) -> None:
@@ -265,8 +277,8 @@ def test_rs3_01_a_link_that_is_not_itself_stops_go_live(rig, sent, tmp_path: Pat
         assert "The phone link is on" not in out
         assert posts(sent) == []
         rc, term = go(rig, check=True)
-        assert rc == 1 and own(term.text()).rstrip().endswith(
-            "Next: robot-gate phone status (the phone link is not answering as itself)")
+        assert rc == 1 and closing(term.text()) == (
+            "Now, on the Pi: the phone link is not answering as itself. Check it: robot-gate phone status")
     finally:
         imp.close()
 
@@ -342,16 +354,11 @@ def test_happy_path_baseline_live_check_and_check_run(rig, sent) -> None:
     assert after["next"] == "estop_statement" and after["mode"] == "sim"
     assert rig.cell.writes == []  # no servo write
     assert audit_rows(rig) > rows_before
-    # The closing lines for the phone, then the HOLD sentence and Next.
-    tail = own(out).rstrip().splitlines()[-6:]
-    assert tail == [
-        "On the phone, in HearAura: Robot, Go live.",
-        "  1. Test the red E-stop, then sign the statement.",
-        "  2. Turn on the motors (L1 · ATOMIC ASSIST).",
-        "  Each one is a card: hold it, then Face ID.",
-        golive.HOLD_LINE,
-        "Next: on the phone (HearAura: Robot, Go live)",
-    ]
+    # The HOLD sentence, the one list, and the one next step.
+    assert own(out).rstrip().splitlines()[-1] == golive.HOLD_LINE
+    assert "Next:" not in out and "On the phone, in HearAura" not in out
+    assert closing(out).startswith("Now go to the arm: wire the red E-stop so it cuts servo power, then test it. Then "
+                                   "pick up the phone: HearAura, Robot tab, Go live, ")
     assert_harmless(out)
 
     # Run again: everything at the robot is done; nothing is sent, nothing is asked.
@@ -540,7 +547,8 @@ def test_check_flag_is_read_only(rig, sent) -> None:
     assert posts(sent) == [] and term.prompts == []
     assert folder_state(rig.root) == state and audit_rows(rig) == rows
     assert "[  ] Record the arm's rest pose (at the robot)." in out
-    assert "Next: robot-gate go-live (a person at the robot)" in out
+    assert next_step(rig) == "robot-gate go-live (a person at the robot)"
+    assert closing(out).startswith("Now go to the arm: put the arm in its rest pose with servo power on, ")
     assert {m for m, _p, _b in sent} == {"GET"}
 
 
@@ -980,17 +988,20 @@ def test_older_gate_without_ready_and_other_versions(fake_cell: Path) -> None:
         gate.close()
 
 
-def test_gate_not_running(tmp_path: Path) -> None:
+def test_gate_not_running(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import socket
 
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
     s.close()
+    monkeypatch.setattr(pc, "user_unit_dir", lambda: tmp_path / "units")
+    monkeypatch.setattr(pc, "user_manager_running", lambda: True)
     rc, term = go(SimpleNamespace(port=port), dir=str(tmp_path))
     assert rc == 2
     assert ("[!!] The gate is not running. Start it: robot-gate install-systemd --user-unit "
-            f"--dir {tmp_path} --now") in term.text()
+            f"--dir {tmp_path} --port {port} --now") in term.text()
+    assert closing(term.text()) == f"Now, on the Pi: start the gate, then run robot-gate go-live --dir {tmp_path}"
 
 
 def test_safe_text() -> None:
@@ -1345,12 +1356,14 @@ def test_words_hold_is_latched_says_where_to_clear_it(fake_cell: Path, link_on: 
     rc, out, _gate = _fake_go(fake_cell, doc, check=True)
     assert rc == 1
     assert f"[!!] {golive.HOLD_LATCHED.rstrip('.')}." in out
-    assert "Next: robot-gate hold release (a person at the robot, with the red E-stop within reach)" in out
+    release = ("Now, on the Pi: release the HOLD with the red E-stop within reach. "
+               f"Run: robot-gate hold release --dir {fake_cell.resolve()}")
+    assert out.startswith("[X] ON HOLD  fakecell: HOLD is on. The gate refuses every move.\n") and closing(out) == release
     assert "robot-gate console" not in out
     rc, out, gate = _fake_go(fake_cell, doc)
     assert rc == 1
     assert f"[!!] {golive.HOLD_LATCHED}" in out
-    assert f"Next: robot-gate hold release --dir {fake_cell.resolve()}, then robot-gate go-live" in out
+    assert closing(out) == release
     assert not [r for r in gate.requests if r[0] == "POST"]
 
 
@@ -1364,7 +1377,8 @@ def test_words_manifest_invalid(fake_cell: Path, link_on: None, tmp_path: Path) 
     rc, out, _gate = _fake_go(fake_cell, doc, check=True)
     assert rc == 1
     assert "[!!] ROBOT.md does not verify. Someone changed it after it was signed.\n" in out
-    assert own(out).rstrip().splitlines()[-1] == f"Next: {want}"
+    assert closing(out) == ("Now, on the Pi: ROBOT.md changed after it was signed. Check the change, then sign it. "
+                            f"Run: robot-gate sign --dir {fake_cell.resolve()}")
     rc, out, gate = _fake_go(fake_cell, doc)
     assert rc == 1
     assert f"[!!] {want}\n   Nothing was done." in out
@@ -1437,6 +1451,10 @@ def _at_l3(rig: Any, *, statement: bool = True) -> dict[str, Any]:
     return doc
 
 
+L3_CLOSING = ("Now pick up the phone: HearAura, Robot tab, Go live, then Drop to L0 and disarm. "
+              "The motors cannot be turned on at L3.")
+
+
 def test_l3_not_offered_has_its_own_row_and_next_line(rig, sent) -> None:
     doc = _at_l3(rig)
     assert doc["next"] == "l3_not_offered"
@@ -1445,7 +1463,7 @@ def test_l3_not_offered_has_its_own_row_and_next_line(rig, sent) -> None:
     assert rc == 1 and posts(sent) == []
     assert f"[!!] {golive.L3_ROW}." in out
     assert "[  ] Turn on the motors (not offered at L3)." in out
-    assert own(out).rstrip().splitlines()[-1] == f"Next: {golive.L3_NEXT}"
+    assert closing(out) == L3_CLOSING
     assert "Next: robot-gate go-live (a person at the robot)" not in out
     rc, term = go(rig, json=True)
     j = json.loads(term.text())
@@ -1470,7 +1488,7 @@ def test_l3_with_the_statement_voided_lowers_the_level_first(rig, sent) -> None:
     doc = _at_l3(rig, statement=False)
     assert doc["next"] == "estop_statement"
     rc, term = go(rig, check=True)
-    assert rc == 1 and own(term.text()).rstrip().splitlines()[-1] == f"Next: {golive.L3_NEXT}"
+    assert rc == 1 and closing(term.text()) == L3_CLOSING and next_step(rig) == golive.L3_NEXT
     rc, term = go(rig)
     assert rc == 1 and f"[!!] {golive.L3_SENTENCE}" in term.text()
     assert "Test the red E-stop" not in term.text().split(golive.L3_SENTENCE)[-1]
@@ -1493,11 +1511,11 @@ def test_the_l3_advice_works(rig, sent, how: str) -> None:
     assert doc["blocked_by"] is None
     assert doc["tier"] == ("L0_OBSERVE" if how == "phone" else "L2_SUPERVISED_CHAIN")
     rc, term = go(rig, check=True)
-    last = own(term.text()).rstrip().splitlines()[-1]
     assert golive.L3_NEXT not in term.text()
     # The demotion voided the statement; at L0 a check run is needed again before arming.
     assert doc["next"] == "estop_statement"
-    assert last == "Next: on the phone, test the red E-stop, then sign the statement"
+    assert next_step(rig) == "on the phone, test the red E-stop, then sign the statement"
+    assert closing(term.text()).startswith("Now go to the arm: test the red E-stop again. ")
     assert {s["id"]: s["done"] for s in doc["steps"]}["evidence"] is (how == "console")
 
 
@@ -1522,7 +1540,9 @@ def test_real_gate_manifest_invalid_in_check_json_and_go_live(rig, sent) -> None
     rc, term = go(rig, check=True)
     out = term.text()
     assert rc == 1 and "[!!] ROBOT.md does not verify. Someone changed it after it was signed.\n" in out
-    assert own(out).rstrip().splitlines()[-1] == f"Next: {want}"
+    assert next_step(rig) == want
+    assert closing(out) == ("Now, on the Pi: ROBOT.md changed after it was signed. Check the change, then sign it. "
+                            f"Run: robot-gate sign --dir {rig.root.resolve()}")
     rc, term = go(rig, json=True)
     j = json.loads(term.text())
     assert rc == 1 and j["next"] == "manifest_invalid" and j["next_step"] == want
@@ -1608,7 +1628,9 @@ def test_real_gate_approvals_key_missing(rig, sent) -> None:
     rc, term = go(rig, check=True)
     out = term.text()
     assert rc == 1 and "[!!] Approvals are not available at this gate (missing)." in out
-    assert own(out).rstrip().splitlines()[-1] == f"Next: {golive.APPROVALS_NEXT['missing']}"
+    assert next_step(rig) == golive.APPROVALS_NEXT["missing"]
+    assert closing(out) == ("Now, on the Pi: make the cell's signing key readable by the gate (the file gate.yaml "
+                            "names in private_key_path), then restart the gate.")
     rc, term = go(rig)
     assert rc == 2 and f"[!!] {golive.APPROVALS_KEY_MISSING}" in term.text()
     assert posts(sent) == []
@@ -1632,7 +1654,9 @@ def test_real_gate_approvals_spent_set_failed(rig, sent) -> None:
     assert doc["gate"]["approvals_problem"] == "failed", doc["gate"]
     rc, term = go(rig, check=True)
     assert rc == 1 and "[!!] Approvals are not available at this gate (failed)." in term.text()
-    assert own(term.text()).rstrip().splitlines()[-1] == f"Next: {golive.APPROVALS_NEXT['failed']}"
+    assert next_step(rig) == golive.APPROVALS_NEXT["failed"]
+    assert closing(term.text()) == ("Now, on the Pi: check the audit log, then restart the gate. "
+                                    f"Run: robot-gate verify-audit --dir {rig.root.resolve()}")
     rc, term = go(rig)
     assert rc == 2 and f"[!!] {golive.APPROVALS_SPENT_FAILED.format(dir=rig.root.resolve())}" in term.text()
     assert posts(sent) == []

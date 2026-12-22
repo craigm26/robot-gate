@@ -2,24 +2,24 @@
   "package_id": "ai.graftrobotics.graftassist",
   "edition": "202601",
   "name": "Graft Assist",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "min_app_version": "2.2.10",
   "min_sdk_version": "0.0.16",
   "entrypoint": "index.html",
   "permissions": [
     {
       "name": "network",
-      "desc": "Connect directly to your own local robot-gate fleet bridges, Microduck thermal/autonomy endpoints, or optional local LAN caption and Whisper hosts. No cloud servers are contacted.",
+      "desc": "Ask the robot gate at the address you save for its status, and send it a HOLD. Optional: read caption lines from an address you save. The app contacts no other address.",
       "whitelist": []
     },
     {
       "name": "g2-microphone",
-      "desc": "Stream on-device G2 glasses microphone audio for voice commands, voice-activity metering, and optional local-LAN speech recognition. Zero cloud audio.",
+      "desc": "Lab page only: show how loud the glasses microphone is. The sound is not kept and not sent anywhere. Off until you start it.",
       "whitelist": []
     },
     {
       "name": "phone-microphone",
-      "desc": "Optional phone microphone input for on-device voice commands when controlling Microduck, robot arms, or fleet missions from Even G2.",
+      "desc": "Lab page only: show how loud the phone microphone is, or let the phone's own speech service hear a phrase. That service may send sound to its maker. Off until you start it.",
       "whitelist": []
     }
   ],

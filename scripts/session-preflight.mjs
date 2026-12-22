@@ -9,6 +9,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { resolveCellPublicKeys, verifyRobotMdSignature } from "./cell-scaffolder.mjs";
+
 const KEY_ROBOTICS_SKILLS = [
   "mujoco-studio-sidecar", "mujoco-playground", "rgb-object-localization", "workspace-calibration",
   "visual-servoing", "pick-and-place", "motion-planning", "sim2real-gauntlet", "iteration", "so101-bringup",
@@ -86,10 +88,32 @@ function inspectRobotMd(filePath) {
       content.slice(0, 2048).match(/^\s*(?:robot_id|cell_id)\s*:\s*["']?([^"'\r\n]+)["']?/m) ||
       content.slice(0, 600).match(/^\s*name\s*:\s*["']?([^"'\r\n]+)["']?/m);
     const signed = /<!--\s*ROBOT-MD-SIG\s+(?:v=\d+\s+)?kid=[^\s]+\s+(?:pq_kid=[0-9a-f]{8}\s+)?sig=[^\s]+\s*-->/.test(content);
-    return { present: true, id: idMatch ? idMatch[1].trim() : null, signed };
+    return { present: true, id: idMatch ? idMatch[1].trim() : null, signed: signed ? signatureWords(content, path.dirname(filePath)) : "unsigned" };
   } catch {
-    return { present: false, id: null, signed: false };
+    return { present: false, id: null, signed: null };
   }
+}
+
+/** Check the signature of ROBOT.md with the cell's own public key. Say "signed" only when it checks out. */
+function signatureWords(robotMd, wsDir) {
+  try {
+    const keys = resolveCellPublicKeys(wsDir).map((k) => k.pem);
+    if (!keys.length) return "has a signature, not checked: no public key in this cell";
+    return verifyRobotMdSignature(robotMd, keys).valid ? "signed" : "SIGNATURE DOES NOT CHECK OUT: changed after signing, or another key";
+  } catch {
+    return "has a signature, not checked here";
+  }
+}
+
+/** A HOLD outlives a restart: the gate keeps it in hold.json until a person at the robot releases it. */
+function savedHold(wsDir) {
+  const file = path.join(wsDir, ".robot-gate", "hold.json");
+  if (!fs.existsSync(file)) return null;
+  const hold = readJsonFileSafe(file);
+  if (hold?.latched === false) return null;
+  const at = new Date(hold?.at ?? NaN);
+  const when = Number.isNaN(at.getTime()) ? "" : ` (${at.toLocaleDateString("en-US", { month: "short", day: "numeric" })} at ${at.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }).toLowerCase()})`;
+  return `A HOLD is saved${when} in ${wsDir}. Only a person at the robot releases it.`;
 }
 
 function inspectTrustLadder(filePath) {
@@ -121,7 +145,7 @@ function inspectWorkspace(wsDir) {
   const faultPath = path.join(wsDir, ".robot-gate", "fault.json");
   const handoffPath = path.join(wsDir, ".robot-gate", "sim_handoff.json");
 
-  const robotMd = fs.existsSync(robotMdPath) ? inspectRobotMd(robotMdPath) : { present: false, id: null, signed: false };
+  const robotMd = fs.existsSync(robotMdPath) ? inspectRobotMd(robotMdPath) : { present: false, id: null, signed: null };
   const hasGateYaml = fs.existsSync(path.join(wsDir, "gate.yaml"));
   const hasEnvelope = fs.existsSync(path.join(wsDir, "envelope.json"));
   const trust = fs.existsSync(trustPath) ? inspectTrustLadder(trustPath) : { present: false, tier: null };
@@ -144,16 +168,17 @@ function inspectWorkspace(wsDir) {
   if (!robotMd.present && !hasGateYaml && !hasEnvelope && !trust.present && !fault.present && !cal.present && !simHandoff.present) return null;
 
   const parts = [];
-  if (robotMd.present) parts.push(`ROBOT.md (${[robotMd.id, robotMd.signed ? "signed" : "unsigned"].filter(Boolean).join(", ")})`);
+  if (robotMd.present) parts.push(`ROBOT.md (${[robotMd.id, robotMd.signed].filter(Boolean).join(", ")})`);
   if (hasGateYaml) parts.push("gate.yaml");
   if (hasEnvelope) parts.push("envelope.json");
-  if (trust.present) parts.push(`.robot-gate/trust_ladder.json (${trust.tier || "parsed"})`);
+  if (trust.present) parts.push(`.robot-gate/trust_ladder.json (last saved: ${trust.tier || "parsed"})`);
   if (simHandoff.present) parts.push(simHandoff.exportedAt ? `.robot-gate/sim_handoff.json (${simHandoff.exportedAt})` : ".robot-gate/sim_handoff.json");
   if (cal.present) parts.push(`${cal.relPath} (present${cal.keys.length ? `, keys=${cal.keys.join("/")}` : ""}${cal.stale ? `, stale (${cal.ageHours}h)` : ""})`);
   if (fault.present) parts.push(`.robot-gate/fault.json (ACTIVE FAULT: ${fault.summary})`);
 
   return {
     wsDir,
+    hold: savedHold(wsDir),
     summary: `${path.basename(wsDir)} [${wsDir}]: ${parts.join(", ")}`,
     faultAlert: fault.present
       ? `ALERT: Active fault at ${faultPath} (${fault.summary}). Stay in L0_OBSERVE, call software_hold. A person at the robot releases the HOLD (robot-gate hold release); agents never do.`
@@ -293,11 +318,12 @@ function detectDevices() {
 
 function buildMessage(payload) {
   const workspaces = extractWorkspacePaths(payload);
-  const detectedCells = [], faultAlerts = [];
+  const detectedCells = [], faultAlerts = [], holds = [];
   for (const ws of workspaces.slice(0, 8)) {
     const info = inspectWorkspace(ws);
     if (info) {
       detectedCells.push(info.summary);
+      if (info.hold) holds.push(info.hold);
       if (info.faultAlert) faultAlerts.push(info.faultAlert);
     }
   }
@@ -306,7 +332,7 @@ function buildMessage(payload) {
   const mujoco = detectMujocoStudioSidecar();
   const { serial, video } = detectDevices();
 
-  const lines = ["[Graft Robotics Pre-Flight]"];
+  const lines = ["[Graft Robotics Pre-Flight]", ...holds, ...(persisted?.hold ? [persisted.hold] : [])];
   if (detectedCells.length) {
     lines.push(`Detected cell files: ${detectedCells.join(" | ")}`);
   } else {
@@ -330,8 +356,8 @@ function buildMessage(payload) {
       : "MuJoCo Studio standby",
   ];
   lines.push(`Optional ecosystem (read-only, strictly opt-in): ${ecoParts.join(" | ")}.`);
-  lines.push("Workflow: get_cell_status + get_scene_marks -> annotate_scene -> propose_motion -> human ISO 13850 E-stop confirmation -> execute_verified_motion. robot-gate (:8785) owns physical servos.");
-  lines.push("Safety posture: 0 PL/SIL software credit only; never replaces physical ISO 13850 E-stop. Start in L0_OBSERVE, preview with propose_motion before execute_verified_motion, never bypass robot-gate.");
+  lines.push("Workflow: get_cell_status + get_scene_marks -> annotate_scene -> propose_motion -> execute_verified_motion -> the person approves the card on the phone. robot-gate (:8785) owns physical servos. For the status now, call get_cell_status: these are only files.");
+  lines.push("Safety posture: 0 PL/SIL, software only; it never replaces the stop means declared in ROBOT.md (a hardwired ISO 13850 E-stop where there is one). Start in L0_OBSERVE, preview with propose_motion before execute_verified_motion, never bypass robot-gate.");
   return lines.join("\n");
 }
 

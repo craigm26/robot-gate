@@ -5,7 +5,7 @@ Commands:
   robot-gate connect         Generate MCP/ROS 2 client integration kit (connect-graft.sh, AI client config, ROBOT.md, FIRST_PROMPT.md)
   robot-gate onboard         Guided offline self-serve onboarding wizard (6 personas incl. ros2, ROBOT.md v1.1, L0 self-test)
   robot-gate demo            1-command local demo (Graft Cell Console or `--ros2` zero-ROS-install ROS 2 + compliance demo)
-  robot-gate set             Safe L0_OBSERVE RoboCurve Six Easy Tasks (SET) verification & portable bundle export
+  robot-gate set             L0_OBSERVE (nothing moves) RoboCurve Six Easy Tasks (SET) verification & portable bundle export
   robot-gate plan            Deterministic Shop Swarm & CapEx ROI planner (20-asset catalog, bottleneck & payback)
   robot-gate snapshot        Capture measured hardware telemetry (and optionally patch MuJoCo MJCF)
   robot-gate check           Run 4-stage deterministic gate ("0 wrong moves") and sign gate_receipt.json
@@ -117,7 +117,7 @@ def _schedule_browser_open(host: str, port: int, delay_s: float = 0.6) -> thread
     return timer
 
 from . import SAFETY_BOUNDARY_STATEMENT, __version__, microduck_facts
-from .audit import repair_torn_audit_lines, verify_audit_chain
+from .audit import repair_torn_audit_lines, scan_audit_lines, verify_audit_chain
 from .bounded_bridge import (
     build_envelope_doc,
     rust_kernel_active,
@@ -837,8 +837,15 @@ def _cmd_change(args: argparse.Namespace) -> int:
         if args.json:
             print(json.dumps(st, indent=2))
         else:
-            mark = _c("OK TO RUN", "32;1") if st["ok_to_run"] else _c("NOT OK TO RUN", "31;1")
+            enforced = cfg.hold_motion_on_open_changes
+            mark = (_c("OK TO RUN", "32;1") if st["ok_to_run"] else
+                    _c("NOT OK TO RUN", "31;1") if enforced else _c("CHANGE NOT ACCEPTED YET", "33;1"))
             print(f"robot-gate change status: {mark}  ({st['reason']})")
+            if not st["ok_to_run"]:
+                # What the gate does with it, so nobody counts on a stop that is not there.
+                print("  The gate refuses every move until this is done (gate.yaml hold_motion_on_open_changes: true)."
+                      if enforced else
+                      "  The gate does not stop moves for this (gate.yaml hold_motion_on_open_changes is off).")
             for c in st["unrecorded_changes"]:
                 print(f"  [{c['kind']}] {c['summary']}")
         return 0 if st["ok_to_run"] else 1
@@ -1220,6 +1227,16 @@ def _cmd_verify_audit(args: argparse.Namespace) -> int:
         print(f"INTACT: {res.record_count} audit records verified (head={res.head_hash[:16]})")
         return 0
     print(f"TAMPERED/INVALID: {res.error}", file=sys.stderr)
+    try:
+        scan = scan_audit_lines((root / cfg.audit_path).read_bytes())
+    except OSError:
+        scan = None
+    if scan is not None and scan.problem is None and scan.torn_lines:
+        print("This is a line cut short, as a power cut or a full disk leaves.\n"
+              f"Next: robot-gate audit repair --dir {shlex.quote(str(root))}", file=sys.stderr)
+    else:
+        print("This is not a line cut short, so robot-gate audit repair does not change it.\n"
+              f"Next: a person must look at {root / cfg.audit_path} before the robot runs.", file=sys.stderr)
     return 1
 
 
@@ -1765,6 +1782,18 @@ def _serve_locked(args: argparse.Namespace, root: Path, cfg: GateConfig, serve_l
     except Exception as exc:  # noqa: BLE001 - a warning never stops the gate
         print(f"WARNING: could not check the secret folders' modes ({type(exc).__name__}: {exc})", file=sys.stderr)
 
+    from .watch_origin import parse_watch_origins
+
+    try:
+        watch_origins = sorted(parse_watch_origins(
+            getattr(args, "watch_origin", None),
+            own_names=[args.host, *(getattr(args, "tls_san", None) or [])],
+            own_port=int(args.port),
+        ))
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
     tls_files: tuple[Path, Path] | None = None
     tls_sha: str | None = None
     if getattr(args, "tls", False):
@@ -1816,10 +1845,19 @@ def _serve_locked(args: argparse.Namespace, root: Path, cfg: GateConfig, serve_l
             tls_sha256=tls_sha,
             full_auto_watchdog_interval_s=1.0,
             serving=True,
+            watch_origins=watch_origins,
         )
+    except ValueError as exc:
+        sock.close()
+        if watch_origins and "--watch-origin" in str(exc):
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        raise
     except BaseException:
         sock.close()
         raise
+    for origin in watch_origins:
+        print(f"Watch page: {origin} may read the status and stop the robot, nothing else.")
     scheme = "https" if tls_files else "http"
     print(f"Graft Robotics Cell Console -> {scheme}://{args.host}:{bound_port}/")
     choice = getattr(app.state.runtime, "servo_port_choice", None)
@@ -2395,7 +2433,7 @@ _BASELINE_CNC_MACHINES: frozenset[str] = frozenset(
 
 
 def _cmd_set(args: argparse.Namespace) -> int:
-    """Strictly safe L0_OBSERVE / rehearsal verification for RoboCurve Six Easy Tasks (SET)."""
+    """L0_OBSERVE (nothing moves) / rehearsal verification for RoboCurve Six Easy Tasks (SET)."""
     setup = resolve_arm_setup(args.arm)
     if args.task == "all":
         validations = validate_all_tasks_for_arm(setup)
@@ -2892,9 +2930,20 @@ def _cmd_phone_pair(args: argparse.Namespace) -> int:
     return cmd_pair(args)
 
 
+def _cmd_hold(args: argparse.Namespace) -> int:
+    from .golive import cmd_hold
+
+    return cmd_hold(argparse.Namespace(dir=args.hold_dir, gate_port=args.hold_gate_port, reason=args.hold_reason,
+                                       json=args.hold_json))
+
+
 def _cmd_hold_release(args: argparse.Namespace) -> int:
     from .golive import cmd_hold_release
 
+    # `robot-gate hold --dir X release` means the same cell as `robot-gate hold release --dir X`.
+    args.dir = args.dir or args.hold_dir
+    if args.gate_port == 8785:
+        args.gate_port = args.hold_gate_port
     return cmd_hold_release(args)
 
 
@@ -3692,7 +3741,7 @@ def _render_first_prompt(
         )
     )
     return (
-        f"# First Safe L0 OBSERVE Prompt: {client_label} -> {robot_label}\n\n"
+        f"# First L0 OBSERVE Prompt: {client_label} -> {robot_label}\n\n"
         f"> **Environment:** {env_label} (`{embodiment}`)  \n"
         f"> **Mode:** {mode_note}  \n"
         f"> **Safety Boundary (ISO 13850 / ISO 13849-1):** {SAFETY_BOUNDARY_STATEMENT}\n\n"
@@ -5308,7 +5357,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser = argparse.ArgumentParser(
         prog="robot-gate",
-        description="Deterministic on-robot deployment harness and change-triggered regression gate.",
+        description=("Checks robot moves against the signed limits of a cell. What to do now: robot-gate status. "
+                     "Send a HOLD now: robot-gate hold."),
         epilog=epilog,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -5701,6 +5751,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         metavar="NAME_OR_IP",
         help="Extra host name or IP for the certificate (repeatable)",
+    )
+    p_srv.add_argument(
+        "--watch-origin",
+        action="append",
+        metavar="ADDRESS",
+        help="A web page, by its exact address, that may read the status and stop the robot, nothing else "
+        "(repeatable; none by default)",
     )
     p_srv.set_defaults(func=_cmd_serve)
 
@@ -6237,6 +6294,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="One-screen read-only cell status: gate, service, signature, audit, stop means, changes, hardware, phone link, and next step",
     )
     _phone_common(p_status)
+    p_status.add_argument("--details", action="store_true", help="Also print every fact, one line each")
     p_status.add_argument(
         "--strict",
         action="store_true",
@@ -6288,15 +6346,37 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Only print the checklist; change nothing (exit 0 when ready, 1 when not)",
     )
+    p_glv.add_argument("--details", action="store_true", help="Also print every fact go-live read, one line each")
     p_glv.set_defaults(func=_cmd_go_live)
 
-    p_hold = sub.add_parser("hold", help="The software HOLD (0 PL/SIL; never a stop means: use the stop means "
-                            "ROBOT.md declares)")
-    hold_sub = p_hold.add_subparsers(dest="hold_cmd", required=True)
+    p_hold = sub.add_parser(
+        "hold",
+        help="Send a software HOLD to the gate now, with no question (0 PL/SIL; never a stop means: use the stop "
+        "means ROBOT.md declares). hold release lets it go",
+        description="Send a software HOLD to the gate now, with no question. HOLD stops the next move, not the one "
+        "under way. Without --dir: the cell of this folder, else every cell whose gate runs on this computer. Exit "
+        "code 0 only when the gate confirmed the HOLD and every stop step worked. Only a person at the robot "
+        "releases it: robot-gate hold release.",
+    )
+
+    def _hold_flags(p: argparse.ArgumentParser, **default: Any) -> None:
+        # Their own names: a subcommand's defaults would write over the values given before it.
+        p.add_argument("--dir", dest="hold_dir", help="Cell folder (default: this folder's cell, else every "
+                       "running one)", **default)
+        p.add_argument("--gate-port", dest="hold_gate_port", type=int, metavar="N",
+                       help="Port of the gate on this computer, always 127.0.0.1 (default: 8785)",
+                       **(default or {"default": 8785}))
+        p.add_argument("--reason", dest="hold_reason", metavar="TEXT", help="Why, for the audit log", **default)
+        p.add_argument("--json", dest="hold_json", action="store_true", help="Output structured JSON", **default)
+
+    _hold_flags(p_hold)
+    p_hold.set_defaults(func=_cmd_hold)
+    hold_sub = p_hold.add_subparsers(dest="hold_cmd", required=False)
+    _hold_flags(hold_sub.add_parser("now", help="The same as robot-gate hold"), default=argparse.SUPPRESS)
     p_hrl = hold_sub.add_parser(
         "release",
         help="Release a latched HOLD (a person at the robot, with the stop means ROBOT.md declares within "
-        "reach). Finds the gate's clear token itself and never shows it. The motors stay off",
+        "reach). Finds the gate's clear token itself and never shows it. The motors stay locked",
     )
     _phone_common(p_hrl, json_flag=False, state=False)
     p_hrl.add_argument("--by", default=None, metavar="NAME", help="Your name, for the audit log (asked when not given)")
@@ -7803,8 +7883,21 @@ def _cmd_handover(args: argparse.Namespace) -> int:
     return 0
 
 
+#: What a person sees who types only ``robot-gate``: the few commands to start with, not all of them.
+START_LINES = """robot-gate checks robot moves against the signed limits of a cell. Software only (0 PL/SIL).
+  robot-gate status    what this cell is doing, and the one next step
+  robot-gate hold      send a HOLD now
+  robot-gate go-live   the steps to the first real move
+  robot-gate setup     set up a new cell
+  robot-gate --help    every command
+"""
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
+    if not (sys.argv[1:] if argv is None else argv):
+        sys.stderr.write(START_LINES)
+        return 2
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))

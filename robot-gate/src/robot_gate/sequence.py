@@ -281,8 +281,8 @@ _WORDS = {
     "IK_UNREACHABLE": "Bob cannot reach a step's point",
     "TARGET_MISMATCH": "A step's pose or point is not where its joints would go",
     "SEQUENCE_NOT_ARRIVED": "Bob did not reach a step's position in time",
-    "WATCHDOG_TRIPPED": "The watchdog stopped the motors",
-    "WATCHDOG_UNREACHABLE": "The watchdog did not answer, so the motors were stopped",
+    "WATCHDOG_TRIPPED": "The watchdog tripped, so the motors were locked",
+    "WATCHDOG_UNREACHABLE": "The watchdog did not answer, so the motors were locked",
     "CELL_CHANGE_HOLD": (
         "The cell changed and the change is not recorded or is waiting for a person. "
         "Run `robot-gate change status`."

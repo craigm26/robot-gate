@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import json
+import time
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from robot_gate.bounded_bridge import sha256_canonical
@@ -60,10 +63,10 @@ def _mock_healthy_servos(*, port=None, min_voltage_v=10.5, max_temp_c=65.0):
     }
 
 
-def _make_workspace(root: Path) -> GateConfig:
+def _make_workspace(root: Path, kid: str = "console-test-1") -> GateConfig:
     m_path = root / "ROBOT.md"
     m_path.write_text(render_preset_manifest("so-arm101"), encoding="utf-8")
-    cfg = GateConfig(embodiment="so_arm101", require_signed_manifest=True, signing_kid="console-test-1")
+    cfg = GateConfig(embodiment="so_arm101", require_signed_manifest=True, signing_kid=kid)
     priv = root / cfg.private_key_path  # type: ignore[operator]
     pub = root / cfg.public_key_path  # type: ignore[operator]
     generate_ed25519_keypair(priv, pub)
@@ -83,8 +86,62 @@ def _make_workspace(root: Path) -> GateConfig:
     return cfg
 
 
-def test_console_state_and_html_ui(tmp_path: Path) -> None:
+#: The name `robot-gate demo` signs its ROBOT.md with: a practice cell.
+DEMO_KID = "demo-local-1"
+
+
+def _no_servo_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BOB_SERIAL_PORT", "/dev/no-servo-port-here")
+
+
+def test_a_real_cell_starts_with_nothing_made_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No demo sensor, obstacle or hazard is shown as this cell's (finding 34)."""
+    _no_servo_port(monkeypatch)
+    app = create_app(tmp_path, _make_workspace(tmp_path))
+    client = TestClient(app)
+    st = client.get("/v1/console/state").json()
+    assert st["sensors"] == [] and st["stale_sensors"] == [] and st["live_meshes"] == []
+    assert st["semantic_ratchet"]["pending_count"] == 0
+    assert client.get("/v1/ready").json()["robot"]["kind"] == "real"
+    # What a person or a sensor really adds is shown as before.
+    app.state.runtime.sensors["door"] = {"sensor_id": "door", "kind": "plc", "ttl_s": 5.0, "last_seen_epoch": time.time()}
+    assert [s["sensor_id"] for s in client.get("/v1/console/state").json()["sensors"]] == ["door"]
+
+
+def test_made_up_notes_an_older_gate_saved_do_not_wait_on_a_real_cell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from robot_gate.server import _default_ratchet_inbox
+
+    _no_servo_port(monkeypatch)
     cfg = _make_workspace(tmp_path)
+    mine = {**_default_ratchet_inbox()[0], "item_id": "ratchet-003", "reason": "A cracked bottle on the bench."}
+    path = tmp_path / ".robot-gate" / "ratchet_inbox.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps([*_default_ratchet_inbox(), mine]), encoding="utf-8")
+    inbox = TestClient(create_app(tmp_path, cfg)).get("/v1/ratchet/inbox").json()
+    assert [i["item_id"] for i in inbox["pending"]] == ["ratchet-003"]
+    assert len(inbox["all_items"]) == 3  # nothing is lost, and the next number stays free
+
+
+def test_a_demo_cell_is_practice_until_a_servo_port_is_there(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _no_servo_port(monkeypatch)
+    cfg = _make_workspace(tmp_path, DEMO_KID)
+    client = TestClient(create_app(tmp_path, cfg))
+    assert client.get("/v1/ready").json()["robot"]["kind"] == "practice"
+    assert len(client.get("/v1/console/state").json()["sensors"]) == 4
+
+    port = tmp_path / "ttyACM9"
+    port.write_text("", encoding="utf-8")
+    monkeypatch.setenv("BOB_SERIAL_PORT", str(port))
+    client = TestClient(create_app(tmp_path, cfg))
+    assert client.get("/v1/ready").json()["robot"]["kind"] == "real"
+    assert client.get("/v1/console/state").json()["sensors"] == []
+
+
+def test_console_state_and_html_ui(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _no_servo_port(monkeypatch)
+    cfg = _make_workspace(tmp_path, DEMO_KID)  # the lists below are a practice cell's
     app = create_app(tmp_path, cfg)
     client = TestClient(app)
     ck = Cockpit(client, TEST_PHONE)
@@ -117,14 +174,14 @@ def test_console_state_and_html_ui(tmp_path: Path) -> None:
         assert "#f5f2eb" in ui.text
         assert "#fffdf9" in ui.text
         assert "#1f6f4a" in ui.text
-        assert "#e85d2a" in ui.text
-        assert "Semantic Ratchet Inbox" in ui.text
-        assert "Trust Ladder" in ui.text
+        assert "#E85D2A" in ui.text
+        assert "Hazard notes" in ui.text
+        assert "Trust level" in ui.text
         assert "Export EV-03 Bundle" in ui.text
-        assert "SOFTWARE HOLD LATCH" in ui.text
+        assert "Software HOLD (0 PL/SIL)" in ui.text
         assert "ISO 13850" in ui.text
-        assert "NOT" in ui.text and "safety-rated emergency stop" in ui.text
-        # Plain-English viewport-clamped ? / i help system + Quick How-To safe L0 tests
+        assert "It is not an emergency stop." in ui.text
+        # Plain-English viewport-clamped ? / i help system + the how-to of a practice cell
         assert 'id="helpPopover"' in ui.text
         assert 'data-help="envelope_bounds"' in ui.text
         assert 'data-help="trust_ladder"' in ui.text
@@ -133,36 +190,37 @@ def test_console_state_and_html_ui(tmp_path: Path) -> None:
         assert 'data-help="servo_bus"' in ui.text
         assert 'data-help="audit_ev03"' in ui.text
         assert 'data-help="software_hold"' in ui.text
-        assert "Quick How-To / Test This Cell" in ui.text
-        assert "Simulate In-Bounds Move" in ui.text
-        assert "Simulate Keep-Out Violation" in ui.text
-        assert "Test Software HOLD Latch" in ui.text
-        assert "Submit Sample Semantic Veto" in ui.text
+        assert "Try this practice cell" in ui.text
+        assert "Try a point inside the bounds" in ui.text
+        assert "Try a point in the keep-out zone" in ui.text
+        assert "Try HOLD" in ui.text
+        assert "Add a sample hazard note" in ui.text
         # Bob Live Controls: Gripper Camera, Manual Gripper Control, Ask Bob Chat, Fixed Live Servo Read
-        assert "Live Gripper Camera Feed" in ui.text
+        assert "Camera at the gripper" in ui.text
         assert 'data-help="gripper_camera"' in ui.text
         assert "/v1/camera/frame.jpg" in ui.text
-        assert "Manual Gripper Control" in ui.text
+        assert "<h3>Gripper</h3>" in ui.text
         assert 'data-help="manual_gripper"' in ui.text
-        assert "L0 Sim Only" in ui.text
-        assert "L1 Live Gripper (Hardwired 12V Kill Switch Confirmed)" in ui.text
+        # The page never offers a live grip behind a tick box: that is a card on the phone.
+        assert "live_hardware: false" in ui.text
+        assert "Kill Switch" not in ui.text and "confirm_hardware_estop" not in ui.text
         assert "Open (100%)" in ui.text
         assert "Half (50%)" in ui.text
         assert "Close (0%)" in ui.text
         assert "Ask Bob" in ui.text
         assert 'data-help="ask_bob_chat"' in ui.text
-        assert "Read Bob&#39;s live servos" in ui.text or "Read Bob's live servos" in ui.text
+        assert "Read again" in ui.text  # the one button that reads the servo bus
         assert "Look through gripper camera" in ui.text
         assert "Open gripper to 50%" in ui.text
         assert "Test moving below table keep-out" in ui.text
         assert "/v1/servos/read" in ui.text
         assert "/v1/gripper/command" in ui.text
         assert "/v1/chat/command" in ui.text
-        # P0-3 clear-token UI prompt & Stage 2 NOT_MEASURED badge (never embeds raw token!)
+        # P0-3 clear-token UI prompt & the word for a stage that was not measured (never embeds raw token!)
         assert "X-Graft-Clear-Token" in ui.text
         assert "graft_clear_token" in ui.text
         assert "physical_estop_verified" in ui.text
-        assert "NOT_MEASURED (sim_only)" in ui.text
+        assert "NOT_MEASURED: 'Not measured'" in ui.text
         assert app.state.clear_token not in ui.text
 
 
@@ -226,8 +284,9 @@ def test_trust_ladder_promote_and_demote_with_audit_chain(tmp_path: Path) -> Non
     assert "trust.demote" in events
 
 
-def test_semantic_ratchet_inbox_approve_and_dismiss(tmp_path: Path) -> None:
-    cfg = _make_workspace(tmp_path)
+def test_semantic_ratchet_inbox_approve_and_dismiss(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _no_servo_port(monkeypatch)
+    cfg = _make_workspace(tmp_path, DEMO_KID)
     app = create_app(tmp_path, cfg)
     client = TestClient(app)
     ck = Cockpit(client, TEST_PHONE)

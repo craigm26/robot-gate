@@ -154,6 +154,11 @@ class StepExecutionRecord:
     failures: list[str] = field(default_factory=list)
 
 
+#: What a run of an ``intent.plan`` did, for a screen.
+PLAN_CHECKED = "The plan passed its checks. The arm did not move."
+PLAN_NOT_CHECKED = "The plan did not pass its checks. The arm did not move."
+
+
 @dataclass(frozen=True)
 class PlanExecutionResult:
     succeeded: bool
@@ -179,6 +184,10 @@ class PlanExecutionResult:
             "step_records": [asdict(r) for r in self.step_records],
             "error": self.error,
             "recovery_hint": self.recovery_hint,
+            # Added: a plan is checked step by step and its sensor readings are simulated. It
+            # writes nothing to a servo, whatever ``succeeded`` says.
+            "executed_on_hardware": False,
+            "plain": PLAN_CHECKED if self.succeeded else PLAN_NOT_CHECKED,
         }
 
 
@@ -479,15 +488,13 @@ def execute_verified_plan(
                 code=fg_code,
             )
 
-    approval = None
     if runtime.mode == "armed":
         from .hitl import PLAN_KIND_INTENT, HitlDenied
 
         try:
-            approval = runtime.hitl.check_plan(
+            runtime.hitl.spend(runtime.hitl.check_plan(
                 authorization, plan_kind=PLAN_KIND_INTENT, plan_bytes=plan.canonical_bytes()
-            )
-            runtime.hitl.spend(approval)
+            ))
         except HitlDenied as exc:
             err = f"{exc.code}: {exc.reason}"
             append_audit_record(
@@ -581,23 +588,14 @@ def execute_verified_plan(
             )
         completed += 1
 
-    done = append_audit_record(
+    # No trust ladder run is recorded here: this path writes nothing to the arm, so an approved
+    # intent.plan is not a clean live run (bob.move, the gripper and bob.sequence record theirs).
+    append_audit_record(
         audit_path,
         event="intent.complete",
         decision="ALLOW",
         details={"goal": plan.goal, "plan_hash": p_hash[:16], "steps": completed},
     )
-    if approval is not None and hasattr(runtime, "record_gate_run"):
-        # A live chain the gate dispatched under a signed approval is a gate execute receipt.
-        runtime.record_gate_run(
-            "execute_receipt",
-            {
-                "audit_hash": done["hash"],
-                "plan_kind": PLAN_KIND_INTENT,
-                "plan_hash": p_hash,
-                "authority": approval.message_id,
-            },
-        )
     return PlanExecutionResult(
         succeeded=True,
         plan_hash=p_hash,

@@ -30,12 +30,12 @@ export const PRACTICE_SCENARIOS: PracticeScenario[] = [
   {
     id: "home-check",
     title: "Home pose check",
-    cellName: "SO-ARM101 (Practice)",
+    cellName: "Sample arm",
     action: "pose: home [180, 0, 180] mm",
     verdict: "ALLOW",
     reasonCode: "ENVELOPE_0_2_OK",
     clearanceMm: 74,
-    summary: "All 5 Envelope 0.2 stages pass. Simulation only (L0_OBSERVE).",
+    summary: "Sample data. The path keeps clear of every limit.",
     jepaObservation: {
       schema: "graft.jepa_observation/0.1",
       pixels_included: false,
@@ -48,12 +48,12 @@ export const PRACTICE_SCENARIOS: PracticeScenario[] = [
   {
     id: "tray-hover",
     title: "Tray approach preview",
-    cellName: "SO-ARM101 (Practice)",
+    cellName: "Sample arm",
     action: "hover above bin_a (+42 mm)",
     verdict: "ALLOW",
     reasonCode: "SWEPT_PATH_CLEAR",
     clearanceMm: 42,
-    summary: "Swept-path clear. Live moves still require phone Face ID card.",
+    summary: "Sample data. A real move also needs a card approved on the phone.",
     jepaObservation: {
       schema: "graft.jepa_observation/0.1",
       pixels_included: false,
@@ -66,12 +66,12 @@ export const PRACTICE_SCENARIOS: PracticeScenario[] = [
   {
     id: "keepout-deny",
     title: "Keep-out zone breach",
-    cellName: "SO-ARM101 (Practice)",
+    cellName: "Sample arm",
     action: "move into tray_wall keep-out",
     verdict: "DENY",
     reasonCode: "KEEPOUT_VIOLATION",
     clearanceMm: -18,
-    summary: "Blocked at Stage 3. Safe lift +60 mm required. Gate DENY is final.",
+    summary: "The path goes through a keep-out zone. Lift at least 60 mm higher.",
     jepaObservation: {
       schema: "graft.jepa_observation/0.1",
       pixels_included: false,
@@ -84,12 +84,12 @@ export const PRACTICE_SCENARIOS: PracticeScenario[] = [
   {
     id: "microduck-thermal",
     title: "MicroDuck thermal alert",
-    cellName: "DuckOps Rack-12 (Practice)",
+    cellName: "Sample rack",
     action: "inspect rear fan bay R12-B4",
     verdict: "HOLD",
     reasonCode: "HOLD_THERMAL_HOTSPOT",
     clearanceMm: 195,
-    summary: "MLX90640 peak 68.4 C despite green LED. Zero pixels crossed.",
+    summary: "Sample data. A fan bay reads 68.4 C while its light is green.",
     jepaObservation: {
       schema: "graft.jepa_observation/0.1",
       pixels_included: false,
@@ -134,8 +134,8 @@ export const HEARAURA_QUICK_CARDS: HearAuraCard[] = [
     id: "mirror-setup",
     label: "Native captions setup",
     glassesText:
-      "On-device captions stay on your phone: HearAura > Settings > Glasses > Notifications, then allow HearAura in Even app.",
+      "On the phone: HearAura, Settings, Glasses, Notifications. Then allow HearAura in the Even app.",
     phoneLargeText:
-      "HearAura keeps speech captions 100% on your phone. Turn on Send captions as notifications in HearAura, then allow HearAura notifications in the Even app.",
+      "Turn on Send captions as notifications in HearAura, then allow HearAura notifications in the Even app.",
   },
 ];

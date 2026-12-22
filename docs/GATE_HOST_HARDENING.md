@@ -148,6 +148,26 @@ Without TLS a bearer sent over the LAN can be read on the wire. That cannot move
 arm, because a move needs the AUTHORIZE, but it can propose, dry-run and spam holds.
 The HearAura cockpit refuses to pair with a non-loopback gate that has no TLS.
 
+## A web page that may watch (`--watch-origin`)
+
+`robot-gate serve --watch-origin https://page.example` lets one named web page read `/v1/health`,
+`/v1/ready` and `/v1/activity` and stop the robot (`/v1/hold`, `/v1/estop`). Every other route answers
+a request with that page's `Origin` with 403 `WATCH_ORIGIN_REFUSED`, even with a valid token. None is
+named by default. A stop is never refused because of this setting.
+
+- The limit is on the page, not on the token. The page holds the gate's own `GRAFT_API_TOKEN`, and
+  whoever copies that token can use it outside a browser with all its rights. Name only a page you trust.
+- The gate goes by the `Origin` header, which a browser sets. It does not stop programs. It also does
+  not stop a hostile page that has the token and points its own web name at the gate (DNS rebinding):
+  the browser then sends no `Origin`, or a different one, and the token works with all its rights.
+- A browser on the gate's own computer needs no token to read. The named page, open in such a browser,
+  can then read those three replies without one.
+- The page gets the replies a paired phone gets: device paths, serial numbers, `/home/` paths and
+  loopback URLs are hidden, whatever token it sends.
+- `*`, `null`, a path, addresses of this computer, and the gate's own address and port are refused. Give
+  a name with other letters in its `xn--` form.
+- Without `--tls` the token can be read on the wire.
+
 ## Pairing, enrollment and device bearers
 
 A phone pairs with `robot-gate phone pair` at the robot, through the phone link, and

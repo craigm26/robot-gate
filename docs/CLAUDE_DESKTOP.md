@@ -1,6 +1,6 @@
 # Graft Robotics for Claude Code & Claude Desktop (Anthropic)
 
-Connect Anthropic Claude Code or Claude Desktop to the Graft Robotics Workbench MCP Apps server (`scripts/workbench-mcp.mjs`, **15 model + 21 app-only = 36 MCP tools**) for 2D/3D swept-path pre-flight collision checks, the 4-tier Latency & Memory Cascade (signed `.graftmem.json` Cell Swap Memory + SHA-256 pinned adjustable weights), Watch Space standing orders, active iPhone Pro LiDAR sensing, `ROBOT.md` cells signed with ML-DSA-65 and Ed25519, and offline compliance tooling.
+Connect Anthropic Claude Code or Claude Desktop to the Graft Robotics Workbench MCP Apps server (`scripts/workbench-mcp.mjs`) for 2D/3D swept-path pre-flight collision checks, the 4-tier Latency & Memory Cascade (signed `.graftmem.json` Cell Swap Memory + SHA-256 pinned adjustable weights), Watch Space standing orders, active iPhone Pro LiDAR sensing, `ROBOT.md` cells signed with ML-DSA-65 and Ed25519, and offline compliance tooling.
 
 > **Safety Boundary (`0 PL/SIL`):** Every session and newly scaffolded cell starts in read-only **`L0_OBSERVE`** mode (motors locked). All software checks, hooks, signatures, Cell Swap Memory packs, Micro-Heads, Local VLMs/LoRA adapters, LiDAR depth, servo load sensing, and `software_hold` carry **0 PL/SIL** functional-safety credit, never widen `ROBOT.md` / Envelope 0.2 bounds or override deterministic `DENY`, and never replace a dedicated hardware safety controller, physical guarding, or a hardwired **ISO 13850** Emergency Stop (E-stop) within reach.
 
@@ -28,9 +28,9 @@ Local clone alternative: `claude --plugin-dir /path/to/robot-gate`.
 
 | Client Surface | Interactive 2D/3D MCP Apps (`ui://`) | Tools, Hooks, Skills, Commands | Shared Default/Last Cell Profile |
 | --- | --- | --- | --- |
-| **Claude Desktop** (macOS / Windows / Linux) | Yes: renders `workbench.html`, `motion-approval.html`, and `cell-scaffolder.html` inline via SEP-1865 (`io.modelcontextprotocol/ui`) | 36 MCP tools (15 model + 21 app-only) | Yes (`~/.config/graft-robotics/cell-profile.json`) |
-| **Claude Code CLI** (terminal) | Terminal host (text summaries only; no iframe UI) | 15 model tools, 8 skills, 8 slash commands, `cell-auditor`, `SessionStart` + `PreToolUse` hooks | Yes (`~/.config/graft-robotics/cell-profile.json`) |
-| **Antigravity IDE** | Yes: side pane, global entrypoint, and inline cards | 36 MCP tools, hooks, 8 skills, `cell-auditor` | Yes (`~/.config/graft-robotics/cell-profile.json`) |
+| **Claude Desktop** (macOS / Windows / Linux) | Yes: renders `workbench.html`, `motion-approval.html`, and `cell-scaffolder.html` inline via SEP-1865 (`io.modelcontextprotocol/ui`) | Every MCP tool | Yes (`~/.config/graft-robotics/cell-profile.json`) |
+| **Claude Code CLI** (terminal) | Terminal host (text summaries only; no iframe UI) | The tools for the AI, 8 skills, 8 slash commands, `cell-auditor`, `SessionStart` + `PreToolUse` hooks | Yes (`~/.config/graft-robotics/cell-profile.json`) |
+| **Antigravity IDE** | Yes: side pane, global entrypoint, and inline cards | Every MCP tool, hooks, 8 skills, `cell-auditor` | Yes (`~/.config/graft-robotics/cell-profile.json`) |
 
 Returning operators automatically resume their live connected `:8785` cell, pinned profile default, or last connected cell instead of falling back to `demo-arm` (only brand-new users with zero signed cells start in `demo-arm`).
 

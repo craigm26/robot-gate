@@ -1,10 +1,9 @@
 /**
- * Pure 576x288 monochrome G2 container layout builder for Graft Assist v0.2.0:
- * standalone Even Realities G2 + R1 Ring + Voice + Fleet + Microduck controller.
+ * Every page of the G2 lens (576 x 288, one color), as plain text and as SDK containers.
  *
- * Home mode uses a native Even OS ListContainerProperty so the R1 Ring scrolls
- * smoothly through every subsystem on the lenses. Every page container passes
- * validateEvenHubPageContainer() from @evenrealities/even_hub_sdk 0.0.16.
+ * Cell and Details are the pages a person gets (src/lens.ts). The lab pages (Voice, Fleet, both
+ * Microduck pages, Arm, HearAura cards, About) are only there while the switch on the phone page is
+ * on. While a HOLD is on, being sent or failed, every page shows the Cell page instead.
  */
 
 import {
@@ -23,6 +22,8 @@ import type {
 } from "./fleet-autonomy.ts";
 import { FLEET_MISSION_PRESETS } from "./fleet-autonomy.ts";
 import type { ArmProposalResult, LiveGateSnapshot } from "./gate-client.ts";
+import { cellPage, detailPages, footerOf, headerOf, type CellView } from "./lens.ts";
+import { fits, oneLine, plainAscii, ROOM } from "./lens-font.ts";
 import {
   formatThermalHistoryTrend,
   MICRODUCK_MOVE_PRESETS,
@@ -35,9 +36,10 @@ import {
   HEARAURA_QUICK_CARDS,
   PRACTICE_SCENARIOS,
 } from "./practice-cell.ts";
-import { QUICK_VOICE_PHRASES, renderAudioMeterBar } from "./voice-intent.ts";
+import { parseVoiceCommand, QUICK_VOICE_PHRASES, renderAudioMeterBar } from "./voice-intent.ts";
 
-export type HudMode =
+/** "home" is the list of lab pages. */
+export type LabMode =
   | "home"
   | "voice"
   | "fleet"
@@ -46,26 +48,23 @@ export type HudMode =
   | "arm"
   | "hearaura"
   | "safety";
+export type HudMode = "cell" | "details" | LabMode;
 
 export const HOME_ITEMS = [
-  "Voice Command (Mic + Phrases)",
-  "Fleet & Autonomous Go",
-  "Microduck Thermal Radar",
-  "Microduck Drive (R1 Ring)",
-  "Arm & Live robot-gate",
-  "HearAura Captions & Cards",
-  "Software HOLD (0 PL/SIL)",
+  "Voice phrases",
+  "Fleet",
+  "Microduck heat view",
+  "Microduck drive",
+  "Arm checks",
+  "HearAura cards",
+  "Send HOLD (0 PL/SIL)",
 ] as const;
 
 export const MENU_IDS = {
   HOLD: 1,
-  HOME: 2,
-  VOICE_TOGGLE: 3,
-  FLEET: 4,
-  MICRODUCK: 5,
-  DUCK_MOVES: 6,
-  ARM: 7,
-  HEARAURA: 8,
+  CELL: 2,
+  DETAILS: 3,
+  LAB: 4,
 } as const;
 
 export const CONTAINER_IDS = {
@@ -77,8 +76,13 @@ export const CONTAINER_IDS = {
 
 export interface HudState {
   mode: HudMode;
+  /** What the shared status rules say now. */
+  cell: CellView | null;
+  detailIndex: number;
+  /** The switch "Lab pages" on the phone page. */
+  labOn: boolean;
   homeIndex: number;
-  // Voice + Ring + IMU state
+  // Voice, ring and nod
   voiceMicOpen: boolean;
   voiceSource: "glasses" | "phone";
   voiceAudioLevel: number;
@@ -88,12 +92,10 @@ export interface HudState {
   lastVoiceTranscript: string;
   lastVoiceSummary: string;
   imuNodEnabled: boolean;
-  lastInputSource: string;
-  ringHoldingConfirm: boolean;
-  // Standalone Live Dispatch safety gates (default OFF / L0_OBSERVE)
+  // Two switches a person sets on the phone page before any lab move (both off by default)
   liveDispatchArmed: boolean;
   stopMeansConfirmed: boolean;
-  // Fleet & Watch Space Autonomy
+  // Fleet
   fleetUseLive: boolean;
   fleetBoard: FleetBoardSnapshot;
   fleetMissionIndex: number;
@@ -105,40 +107,38 @@ export interface HudState {
   duckMoveIndex: number;
   lastDuckProposal: MicroduckProposalResult | null;
   lastExecutionStatus: string;
-  // Arm & Practice
+  // Arm and practice
   practiceIndex: number;
-  practiceHoldLatched: boolean;
   lastArmProposal: ArmProposalResult | null;
   liveGate: LiveGateSnapshot;
   // HearAura
   cardIndex: number;
   localCaptions: string[];
-  // Hold & Device
-  holdBanner: string;
+  // Glasses
   glassesConnected: boolean;
   glassesWearing: boolean | null;
   batteryLevel: number | null;
 }
 
-export interface RenderedHudText {
+/** One page of the lens as text. `items` makes the middle box a list. */
+export interface RenderedPage {
   header: string;
   body: string;
   footer: string;
-  homeItems?: readonly string[];
+  items?: readonly string[];
+  /** The menu offers the lab pages. */
+  lab: boolean;
 }
 
-export function buildG2ContextualMenu(): MenuContainerProperty {
+export function buildG2ContextualMenu(lab = false): MenuContainerProperty {
+  const items: Array<[number, string]> = [
+    [MENU_IDS.HOLD, "HOLD (0 PL/SIL)"],
+    [MENU_IDS.CELL, "Cell"],
+    [MENU_IDS.DETAILS, "Details"],
+  ];
+  if (lab) items.push([MENU_IDS.LAB, "Lab pages"]);
   return new MenuContainerProperty({
-    menuItems: [
-      new MenuItemProperty({ itemID: MENU_IDS.HOLD, itemName: "Software HOLD (0 PL/SIL)" }),
-      new MenuItemProperty({ itemID: MENU_IDS.HOME, itemName: "Home Command Hub" }),
-      new MenuItemProperty({ itemID: MENU_IDS.VOICE_TOGGLE, itemName: "Voice Mic On/Off" }),
-      new MenuItemProperty({ itemID: MENU_IDS.FLEET, itemName: "Fleet & Autonomy Go" }),
-      new MenuItemProperty({ itemID: MENU_IDS.MICRODUCK, itemName: "Microduck Thermal HUD" }),
-      new MenuItemProperty({ itemID: MENU_IDS.DUCK_MOVES, itemName: "Microduck Ring Drive" }),
-      new MenuItemProperty({ itemID: MENU_IDS.ARM, itemName: "Arm & Live Gate" }),
-      new MenuItemProperty({ itemID: MENU_IDS.HEARAURA, itemName: "HearAura Cards" }),
-    ],
+    menuItems: items.map(([itemID, itemName]) => new MenuItemProperty({ itemID, itemName })),
   });
 }
 
@@ -148,214 +148,182 @@ export function activeMicroduckSnapshot(
   if (state.microduckUseLive) {
     return state.microduckLive;
   }
-  const len = MICRODUCK_PRACTICE_SCENARIOS.length;
-  return MICRODUCK_PRACTICE_SCENARIOS[
-    ((state.microduckIndex % len) + len) % len
-  ];
+  return at(MICRODUCK_PRACTICE_SCENARIOS, state.microduckIndex);
 }
 
-export function formatHudText(state: HudState): RenderedHudText {
-  const bat =
-    typeof state.batteryLevel === "number" ? ` ${state.batteryLevel}%` : "";
-  const micTag = state.voiceMicOpen ? "MIC:ON" : "MIC:OFF";
-  const autoTag = state.autonomy.running ? "AUTO:RUN" : "AUTO:OFF";
-  const dispatchTag = state.liveDispatchArmed ? "ARMED" : "SIM-L0";
-  const srcTag = state.lastInputSource ? ` [${state.lastInputSource}]` : "";
+function at<T>(list: readonly T[], index: number): T {
+  return list[((index % list.length) + list.length) % list.length];
+}
 
-  if (state.holdBanner) {
-    return {
-      header: `GRAFT HUB | HOLD (0 PL/SIL)${bat}`,
-      body: `${state.holdBanner}\nUse red E-stop (or gamepad Select on Microduck).\nLive HOLD releases only at the robot.`,
-      footer: "Tap: dismiss | Menu: Home | 2x tap: exit",
-    };
+/**
+ * The page a person is on. A HOLD that is on, being sent or failed takes every lab page over, and a
+ * HOLD that is being sent or failed takes Details over too: nobody can scroll or tap it away.
+ */
+export function shownMode(state: HudState): HudMode {
+  const v = state.cell;
+  if (!v || state.mode === "cell") return state.mode;
+  if (v.hold === "sending" || v.status === "hold_failed") return "cell";
+  return v.status === "hold" && state.mode !== "details" ? "cell" : state.mode;
+}
+
+/** At most 6 lines. When the text is too long, each line is cut to one line of the box. */
+function labBody(lines: Array<string | null>): string {
+  const kept = lines.filter((l): l is string => Boolean(l)).map(plainAscii);
+  const whole = kept.join("\n");
+  if (fits("body", whole)) return whole;
+  return kept.slice(0, ROOM.body.lines).map((l) => oneLine(l, ROOM.body.px)).join("\n");
+}
+
+export function formatHudText(state: HudState): RenderedPage {
+  const lab = state.labOn === true;
+  const mode = shownMode(state);
+  const cell = state.cell;
+  if (mode === "cell" || mode === "details") {
+    if (!cell) throw new Error("The Cell page needs a cell view.");
+    return { ...(mode === "cell" ? cellPage(cell) : at(detailPages(cell), state.detailIndex)), lab };
+  }
+  const page = (title: string, lines: Array<string | null>, items?: readonly string[]): RenderedPage => ({
+    header: cell ? headerOf(cell, title) : title,
+    body: labBody(lines),
+    footer: cell ? footerOf(cell) : "Long press: HOLD (0 PL/SIL). Emergency: robot's own stop",
+    ...(items ? { items } : {}),
+    lab,
+  });
+  const real = cell?.kind !== "practice";
+
+  if (mode === "home") return page("Lab pages", [...HOME_ITEMS], HOME_ITEMS);
+
+  if (mode === "voice") {
+    const quick = at(QUICK_VOICE_PHRASES, state.voicePhraseIndex);
+    const card = real && parseVoiceCommand(quick.phrase).kind === "arm_pose";
+    return page("Voice (lab)", [
+      `Loudness: ${renderAudioMeterBar(state.voiceAudioLevel)} Microphone ${state.voiceMicOpen ? "on" : "off"}`,
+      "This shows loudness only. It does not hear words.",
+      state.lastVoiceTranscript ? `Last phrase: ${state.lastVoiceTranscript}` : null,
+      state.lastVoiceSummary ? oneLine(plainAscii(state.lastVoiceSummary), ROOM.body.px) : null,
+      `Phrase ${QUICK_VOICE_PHRASES.indexOf(quick) + 1} of ${QUICK_VOICE_PHRASES.length}: "${quick.phrase}"`,
+      card ? "Tap: check it. This can put a card on the phone." : "Tap: run this phrase. Scroll: next phrase.",
+    ]);
   }
 
-  if (state.mode === "home") {
-    const duck = activeMicroduckSnapshot(state);
-    const railStr = duck.batteryV !== null ? `${duck.batteryV.toFixed(1)}V` : "--";
-    return {
-      header: `GRAFT HUB | ${dispatchTag} | ${autoTag} | ${micTag} | ${railStr}${bat}`,
-      body: HOME_ITEMS.map((item, idx) =>
-        `${idx === state.homeIndex ? ">" : " "} ${idx + 1}. ${item}`
-      ).join("\n"),
-      footer: `R1 Ring: scroll/click${srcTag} | Left hold: SW HOLD | 2x tap: exit`,
-      homeItems: HOME_ITEMS,
-    };
-  }
-
-  if (state.mode === "voice") {
-    const len = QUICK_VOICE_PHRASES.length;
-    const pIdx = ((state.voicePhraseIndex % len) + len) % len;
-    const quick = QUICK_VOICE_PHRASES[pIdx];
-    const dirStr =
-      state.voiceDirectionDeg !== null ? ` dir=${state.voiceDirectionDeg}` : "";
-    return {
-      header: `VOICE | ${state.voiceMicOpen ? "LISTENING" : "READY"} (${state.voiceSource.toUpperCase()})${bat}`,
-      body: [
-        `Meter: ${renderAudioMeterBar(state.voiceAudioLevel)} role=${state.voiceSpeakerRole}${dirStr}`,
-        `Heard: ${state.lastVoiceTranscript || "(tap or speak a command)"}`,
-        `Action: ${state.lastVoiceSummary || "Priority-0 STOP overrides every phrase."}`,
-        `Ring quick [${pIdx + 1}/${len}]: "${quick.phrase}"`,
-      ].join("\n"),
-      footer: "Ring scroll: phrase | Click: run | Long press: SW HOLD | 2x: Home",
-    };
-  }
-
-  if (state.mode === "fleet") {
+  if (mode === "fleet") {
     const fb = state.fleetBoard;
     const au = state.autonomy;
-    const mLen = FLEET_MISSION_PRESETS.length;
-    const mIdx = ((state.fleetMissionIndex % mLen) + mLen) % mLen;
-    const mission = FLEET_MISSION_PRESETS[mIdx];
-    const wearTag =
-      state.glassesWearing === false
-        ? "OFF-HEAD(PAUSED)"
-        : state.glassesWearing === true
-          ? "WORN"
-          : "PREVIEW";
-    const holdCount = fb.scopeHeldUris.length;
-    return {
-      header: `FLEET & AUTONOMY | ${au.stage} | HB ${au.heartbeatRemainingS}s | ${wearTag}${bat}`,
-      body: [
-        `Robots: ${fb.robots.length} | Open tasks: ${fb.tasks.length} | Scoped HOLDs: ${holdCount}`,
-        `Runner: ${au.running ? "RUNNING" : "STOPPED"} (${au.dryRun ? "SIM dry_run" : "LIVE"}) cycles=${au.cyclesCompleted}`,
-        `Mission [${mIdx + 1}/${mLen}]: ${mission.title.slice(0, 48)}`,
-        au.lastEvent,
-      ].join("\n"),
-      footer: "Ring scroll: mission | Click: step/dispatch | Hold: SW HOLD | 2x: Home",
-    };
+    const mission = at(FLEET_MISSION_PRESETS, state.fleetMissionIndex);
+    return page("Fleet (lab)", [
+      fb.reachable
+        ? `Robots: ${fb.robots.length}. Open tasks: ${fb.tasks.length}. Held areas: ${fb.scopeHeldUris.length}.`
+        : "The gate gave no fleet list.",
+      `Runner: ${runnerState(au)}`,
+      state.fleetUseLive && au.running && !heartbeatAllowed(state) ? "Heartbeats are paused: the glasses are not worn." : null,
+      `Mission ${FLEET_MISSION_PRESETS.indexOf(mission) + 1} of ${FLEET_MISSION_PRESETS.length}: ${mission.title}`,
+      au.lastEvent,
+      state.fleetUseLive ? "Scroll: next mission. Start and stop on the phone." : "Tap: one practice step. Scroll: next mission.",
+    ]);
   }
 
-  if (state.mode === "microduck") {
+  if (mode === "microduck") {
     const snap = activeMicroduckSnapshot(state);
     const th = snap.thermal;
-    const modeTag =
-      snap.source === "live"
-        ? "LIVE"
-        : `SIM ${state.microduckIndex + 1}/${MICRODUCK_PRACTICE_SCENARIOS.length}`;
-    const battStr =
-      snap.batteryV !== null
-        ? `${snap.batteryV.toFixed(1)}V${snap.batteryBelowFloor ? " LOW" : ""}`
-        : "n/a";
-    const tempStr =
+    const seen = [
+      th.hotSpotDetected ? "hot spot" : "",
+      th.coldLeakDetected ? "cold leak" : "",
+      th.humanPresenceDetected ? "person" : "",
+    ].filter(Boolean);
+    if (!snap.reachable) {
+      return page("Microduck heat view (lab)", ["The gate gave no Microduck status.", snap.note, "Tap: read again."]);
+    }
+    return page("Microduck heat view (lab)", [
+      snap.scenarioLabel,
       th.trustworthy && th.maxTempC !== null
-        ? `Peak ${th.maxTempC.toFixed(1)}C | Mean ${th.meanTempC !== null ? th.meanTempC.toFixed(1) : "?"}C`
-        : `Status: ${th.status.toUpperCase()} (UNTRUSTED)`;
-    const locStr =
+        ? `Hottest ${th.maxTempC.toFixed(1)} C${th.meanTempC !== null ? `, average ${th.meanTempC.toFixed(1)} C` : ""}`
+        : "The heat sensor gives no usable picture.",
+      th.trustworthy ? renderAzimuthRadarBar(th) : "Do not read this as cool.",
       th.trustworthy && th.hotspotAzDeg !== null
-        ? `AZ ${th.hotspotAzDeg >= 0 ? "+" : ""}${Math.round(th.hotspotAzDeg)}deg | ToF ${th.fusedHotspotDistM !== null ? `${th.fusedHotspotDistM.toFixed(2)}m` : "n/a"}`
-        : th.unusableReason ?? "No trusted bearing";
-    const alertFlags = [
-      th.hotSpotDetected ? "HOTSPOT" : "",
-      th.coldLeakDetected ? "COLD_LEAK" : "",
-      th.humanPresenceDetected ? "HUMAN" : "",
-      snap.held || state.practiceHoldLatched ? "HELD(standing)" : "",
-      snap.hardGateViolations.length > 0 ? snap.hardGateViolations[0] : "",
-    ]
-      .filter(Boolean)
-      .join(" | ");
-
-    return {
-      header: `MICRODUCK | ${modeTag} | Rail ${battStr}${bat}`,
-      body: [
-        `${snap.scenarioLabel} | ${tempStr}`,
-        `${renderAzimuthRadarBar(th)}  ${locStr}`,
-        `${formatThermalHistoryTrend(snap.thermalHistoryPeakC)} | 0 px`,
-        alertFlags ? `ALERT: ${alertFlags}` : snap.note,
-      ].join("\n"),
-      footer: "Ring: next/refresh | Long press: standing HOLD | 2x: Home",
-    };
+        ? `Bearing ${Math.round(th.hotspotAzDeg)} degrees${th.fusedHotspotDistM !== null ? `, ${th.fusedHotspotDistM.toFixed(2)} m away` : ""}. ${formatThermalHistoryTrend(snap.thermalHistoryPeakC)}`
+        : null,
+      seen.length > 0 ? `Seen: ${seen.join(", ")}.` : null,
+      `${snap.held ? "The duck is held. " : ""}${snap.batteryV !== null ? `Battery ${snap.batteryV.toFixed(1)} V${snap.batteryBelowFloor ? ", too low" : ""}.` : "Battery not known."}`,
+    ]);
   }
 
-  if (state.mode === "duck_moves") {
-    const len = MICRODUCK_MOVE_PRESETS.length;
-    const idx = ((state.duckMoveIndex % len) + len) % len;
-    const preset = MICRODUCK_MOVE_PRESETS[idx];
+  if (mode === "duck_moves") {
+    const preset = at(MICRODUCK_MOVE_PRESETS, state.duckMoveIndex);
     const prop = state.lastDuckProposal;
-    const twistLine = `vx=${preset.twist.vx.toFixed(2)} vy=${preset.twist.vy.toFixed(2)} yaw=${preset.twist.vyaw.toFixed(2)} t=${preset.twist.duration_s.toFixed(1)}s`;
-    const confirmHint = state.ringHoldingConfirm
-      ? "HOLDING RING >=1.0s TO CONFIRM..."
-      : prop && prop.decision === "ALLOW" && state.liveDispatchArmed
-        ? `ARMED: Hold Ring >=1s${state.imuNodEnabled ? " or NOD" : ""} to execute`
-        : prop
-          ? `${prop.decision} [${prop.code}] id=${prop.proposalId ?? "none"}`
-          : "Click Ring to dry-run propose (zero actuation)";
-    return {
-      header: `DUCK DRIVE [${idx + 1}/${len}] | ${dispatchTag}${bat}`,
-      body: [
-        `Preset: ${preset.label}`,
-        `Clamped: ${twistLine}`,
-        confirmHint,
-        state.lastExecutionStatus || "Standing stop uses robot.stop (never cuts torque).",
-      ].join("\n"),
-      footer: "Ring scroll: preset | Click: propose | Hold >=1s: go | 2x: Home",
-    };
+    return page("Microduck drive (lab)", [
+      `Move ${MICRODUCK_MOVE_PRESETS.indexOf(preset) + 1} of ${MICRODUCK_MOVE_PRESETS.length}: ${preset.label}`,
+      `${preset.twist.vx.toFixed(2)} m/s, turn ${preset.twist.vyaw.toFixed(2)} rad/s, ${preset.twist.duration_s.toFixed(1)} s`,
+      prop ? prop.reason : "Not checked yet. Nothing moves on a check.",
+      state.lastExecutionStatus || null,
+      "Tap: check this move. Run it on the phone page.",
+    ]);
   }
 
-  if (state.mode === "arm") {
-    const g = state.liveGate;
-    const sc =
-      PRACTICE_SCENARIOS[
-        ((state.practiceIndex % PRACTICE_SCENARIOS.length) +
-          PRACTICE_SCENARIOS.length) %
-          PRACTICE_SCENARIOS.length
-      ];
-    const armLine = state.lastArmProposal
-      ? `Arm dry-run: ${state.lastArmProposal.decision} (${state.lastArmProposal.pose})`
-      : `${sc.title}: ${sc.verdict} (${sc.clearanceMm} mm)`;
-    return {
-      header: `ARM & GATE | ${g.reachable ? g.trustTier : "PRACTICE L0"}${bat}`,
-      body: [
-        `Cell: ${g.reachable ? g.cellName : sc.cellName} | Stop: ${g.reachable ? g.stopMeans : "ISO 13850"}`,
-        armLine,
-        g.reachable ? g.activitySummary : sc.summary,
-        state.lastExecutionStatus || "Two-step: dry-run then >=1s Ring hold (when armed).",
-      ].join("\n"),
-      footer: "Ring: next pose | Click: dry-run | Hold: SW HOLD | 2x: Home",
-    };
+  if (mode === "arm") {
+    const prop = state.lastArmProposal;
+    if (real) {
+      return page("Arm checks (lab)", [
+        prop ? prop.summary : "No pose was checked yet.",
+        state.lastExecutionStatus || null,
+        "Check a pose on the phone page. With the motors on, a check puts a card on the phone.",
+      ]);
+    }
+    const sc = at(PRACTICE_SCENARIOS, state.practiceIndex);
+    return page("Arm checks (lab)", [
+      `Sample ${PRACTICE_SCENARIOS.indexOf(sc) + 1} of ${PRACTICE_SCENARIOS.length}: ${sc.title}`,
+      `Sample answer: ${sc.verdict}, ${sc.clearanceMm} mm from the limit`,
+      sc.summary,
+      prop ? prop.summary : null,
+      "Scroll: next sample.",
+    ]);
   }
 
-  if (state.mode === "hearaura") {
-    const card =
-      HEARAURA_QUICK_CARDS[
-        ((state.cardIndex % HEARAURA_QUICK_CARDS.length) +
-          HEARAURA_QUICK_CARDS.length) %
-          HEARAURA_QUICK_CARDS.length
-      ];
-    const captionBlock =
-      state.localCaptions.length > 0
-        ? `LAN captions:\n${state.localCaptions.slice(-2).join("\n")}`
-        : card.glassesText;
-    return {
-      header: `HEARAURA | ${card.label.toUpperCase()}${bat}`,
-      body: [
-        `Card ${state.cardIndex + 1}/${HEARAURA_QUICK_CARDS.length}: ${card.label}`,
-        captionBlock,
-        "Zero cloud audio. Speech stays on your phone or LAN.",
-      ].join("\n"),
-      footer: "Ring: next card | Menu: modes | 2x tap: Home",
-    };
+  if (mode === "hearaura") {
+    const card = at(HEARAURA_QUICK_CARDS, state.cardIndex);
+    return page("HearAura cards (lab)", [
+      `Card ${HEARAURA_QUICK_CARDS.indexOf(card) + 1} of ${HEARAURA_QUICK_CARDS.length}: ${card.label}`,
+      ...(state.localCaptions.length > 0 ? state.localCaptions.slice(-2) : [card.glassesText]),
+      "Tap or scroll: next card.",
+    ]);
   }
 
-  // Safety & Boundary view
-  return {
-    header: `GRAFT HUB | 0 PL/SIL BOUNDARY${bat}`,
-    body: [
-      "Software HOLD (0 PL/SIL). Use red E-stop for emergencies.",
-      "Microduck: no HW E-stop. Select cuts power. HOLD keeps duck standing.",
-      "Autonomy heartbeat pauses automatically when glasses are taken off.",
-      "HOLD release stays at robot terminal. Zero cloud audio / 0 raw px.",
-    ].join("\n"),
-    footer: "Tap: Home Hub | Long press: SW HOLD | 2x tap: Home",
-  };
+  return page("About (lab)", [
+    "Every check and HOLD here is software only (0 PL/SIL).",
+    "HOLD stops the next move. It does not cut the arm's power.",
+    "Only a person at the robot can release a HOLD.",
+    "Microduck has no E-stop. Its gamepad cuts the power: hold Select.",
+  ]);
 }
 
-function buildContainersForState(state: HudState): {
+export function runnerState(au: AutonomyRunnerSnapshot): string {
+  if (au.stage === "unread") return "not known";
+  return `${au.running ? "running" : "stopped"}${au.dryRun ? " (test run, nothing moves)" : ""}`;
+}
+
+/** The dead-man rule: heartbeats go out only while the glasses are connected, worn, and no HOLD is on. */
+export function heartbeatAllowed(state: HudState): boolean {
+  const v = state.cell;
+  const held = Boolean(v) && (v?.hold === "sending" || v?.status === "hold" || v?.status === "hold_failed");
+  return state.glassesConnected && state.glassesWearing === true && !held;
+}
+
+const BOXES = {
+  header: { containerID: CONTAINER_IDS.HEADER, containerName: "graft-header" },
+  body: { containerID: CONTAINER_IDS.BODY, containerName: "graft-body" },
+  footer: { containerID: CONTAINER_IDS.FOOTER, containerName: "graft-footer" },
+} as const;
+
+/** The text boxes of a page and their text, for an update in place. */
+export function textParts(p: RenderedPage): Array<{ containerID: number; containerName: string; content: string }> {
+  const boxes = p.items ? (["header", "footer"] as const) : (["header", "body", "footer"] as const);
+  return boxes.map((box) => ({ ...BOXES[box], content: p[box] }));
+}
+
+function buildContainers(rendered: RenderedPage): {
   containerTotalNum: number;
   textObject: TextContainerProperty[];
   listObject?: ListContainerProperty[];
 } {
-  const rendered = formatHudText(state);
   const headerObj = new TextContainerProperty({
     xPosition: 8,
     yPosition: 4,
@@ -365,8 +333,7 @@ function buildContainersForState(state: HudState): {
     borderColor: 0,
     borderRadius: 0,
     paddingLength: 2,
-    containerID: CONTAINER_IDS.HEADER,
-    containerName: "graft-header",
+    ...BOXES.header,
     zOrderIndex: 1,
     textColor: 4,
     isEventCapture: 0,
@@ -381,15 +348,14 @@ function buildContainersForState(state: HudState): {
     borderColor: 0,
     borderRadius: 0,
     paddingLength: 2,
-    containerID: CONTAINER_IDS.FOOTER,
-    containerName: "graft-footer",
+    ...BOXES.footer,
     zOrderIndex: 3,
-    textColor: 2,
+    textColor: 4,
     isEventCapture: 0,
     content: rendered.footer,
   });
 
-  if (state.mode === "home") {
+  if (rendered.items) {
     const listObj = new ListContainerProperty({
       xPosition: 8,
       yPosition: 48,
@@ -404,10 +370,10 @@ function buildContainersForState(state: HudState): {
       zOrderIndex: 2,
       isEventCapture: 1,
       itemContainer: new ListItemContainerProperty({
-        itemCount: HOME_ITEMS.length,
+        itemCount: rendered.items.length,
         itemWidth: 544,
         isItemSelectBorderEn: 1,
-        itemName: [...HOME_ITEMS],
+        itemName: [...rendered.items],
       }),
     });
     return {
@@ -426,8 +392,7 @@ function buildContainersForState(state: HudState): {
     borderColor: 2,
     borderRadius: 4,
     paddingLength: 6,
-    containerID: CONTAINER_IDS.BODY,
-    containerName: "graft-body",
+    ...BOXES.body,
     zOrderIndex: 2,
     textColor: 4,
     isEventCapture: 1,
@@ -439,14 +404,8 @@ function buildContainersForState(state: HudState): {
   };
 }
 
-export function buildStartupPage(state: HudState): CreateStartUpPageContainer {
-  const layout = buildContainersForState(state);
-  const page = new CreateStartUpPageContainer({
-    containerTotalNum: layout.containerTotalNum,
-    textObject: layout.textObject,
-    listObject: layout.listObject,
-    menuObject: buildG2ContextualMenu(),
-  });
+export function startupPage(rendered: RenderedPage): CreateStartUpPageContainer {
+  const page = new CreateStartUpPageContainer({ ...buildContainers(rendered), menuObject: buildG2ContextualMenu(rendered.lab) });
   const check = validateEvenHubPageContainer(page);
   if (!check.valid) {
     throw new Error(`Invalid G2 startup page: ${check.code} ${check.message}`);
@@ -454,17 +413,14 @@ export function buildStartupPage(state: HudState): CreateStartUpPageContainer {
   return page;
 }
 
-export function buildRebuildPage(state: HudState): RebuildPageContainer {
-  const layout = buildContainersForState(state);
-  const page = new RebuildPageContainer({
-    containerTotalNum: layout.containerTotalNum,
-    textObject: layout.textObject,
-    listObject: layout.listObject,
-    menuObject: buildG2ContextualMenu(),
-  });
+export function rebuildPage(rendered: RenderedPage): RebuildPageContainer {
+  const page = new RebuildPageContainer({ ...buildContainers(rendered), menuObject: buildG2ContextualMenu(rendered.lab) });
   const check = validateEvenHubPageContainer(page);
   if (!check.valid) {
     throw new Error(`Invalid G2 rebuild page: ${check.code} ${check.message}`);
   }
   return page;
 }
+
+export const buildStartupPage = (state: HudState): CreateStartUpPageContainer => startupPage(formatHudText(state));
+export const buildRebuildPage = (state: HudState): RebuildPageContainer => rebuildPage(formatHudText(state));

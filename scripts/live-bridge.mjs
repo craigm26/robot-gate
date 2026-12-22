@@ -20,6 +20,9 @@ export const DEFAULT_LIDAR_HTTPS_URL = "https://127.0.0.1:8789";
 export const HEALTH_TIMEOUT_MS = 500;
 export const CALL_TIMEOUT_MS = 1800;
 export const MOTION_TIMEOUT_MS = 15000;
+/** A read of the gate's state, and a HOLD (GLANCE.md 3.3). No answer in this time is no answer. */
+export const READY_TIMEOUT_MS = 4000;
+export const HOLD_TIMEOUT_MS = 3000;
 export const DEPTH_HEALTH_TIMEOUT_MS = 500;
 export const DEPTH_CALL_TIMEOUT_MS = 2500;
 
@@ -139,11 +142,14 @@ async function fetchJsonResilient(
     const error = res.ok
       ? null
       : (data && typeof data === "object" ? data.detail || data.error || data.message : null) || `HTTP ${res.status}`;
-    return { ok: res.ok, reachable: true, status: res.status, latencyMs, data, error };
+    const retryAfterS = toFiniteNumber(res.headers.get("retry-after"));
+    return { ok: res.ok, reachable: true, status: res.status, latencyMs, data, error, ...(retryAfterS !== null ? { retryAfterS } : {}) };
   } catch (err) {
     return {
       ok: false,
       reachable: false,
+      // Nobody is listening there. A gate that hangs or drops the line is not that.
+      refused: ["ECONNREFUSED", "ENOTFOUND", "EHOSTUNREACH", "ENETUNREACH"].includes(err?.cause?.code || err?.code),
       status: 0,
       latencyMs: roundNum(performance.now() - t0, 2),
       data: null,
@@ -152,13 +158,12 @@ async function fetchJsonResilient(
   }
 }
 
-function buildOfflineCameraResult(cellUrl, error) {
-  const safeEndpoint = String(cellUrl || DEFAULT_CELL_URL)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360" role="img" aria-label="Camera Offline"><defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0b1220"/><stop offset="100%" stop-color="#131e33"/></linearGradient><pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse"><path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1e293b" stroke-width="1"/></pattern></defs><rect width="640" height="360" fill="url(#bg)"/><rect width="640" height="360" fill="url(#grid)" opacity="0.55"/><rect x="20" y="20" width="600" height="320" rx="14" fill="none" stroke="#334155" stroke-width="1.5" stroke-dasharray="6 6"/><g transform="translate(320 132)" fill="none" stroke="#64748b" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect x="-34" y="-22" width="52" height="44" rx="8"/><path d="M 18 -8 L 36 -18 L 36 18 L 18 8 Z"/><line x1="-40" y1="-30" x2="42" y2="30" stroke="#f59e0b" stroke-width="3"/></g><text x="320" y="206" text-anchor="middle" fill="#f8fafc" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="18" font-weight="600">Camera Offline · Start robot-gate serve on SSH: robot</text><text x="320" y="236" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">${safeEndpoint}/v1/camera/frame.jpg</text><g transform="translate(248 262)"><rect width="144" height="26" rx="13" fill="#1e293b" stroke="#475569" stroke-width="1"/><circle cx="18" cy="13" r="4" fill="#f59e0b"/><text x="32" y="17" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">OFFLINE FALLBACK</text></g></svg>`;
+/** No picture. `gateAnswers` says whose fault it can be: the camera's, or the gate's. */
+function buildOfflineCameraResult(gateAnswers, error) {
+  const words = gateAnswers
+    ? ["No camera picture.", "The gate is running. Check the camera cable."]
+    : ["No answer from the gate.", "Check that the gate is running."];
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360" role="img" aria-label="${words.join(" ")}"><defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0b1220"/><stop offset="100%" stop-color="#131e33"/></linearGradient><pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse"><path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1e293b" stroke-width="1"/></pattern></defs><rect width="640" height="360" fill="url(#bg)"/><rect width="640" height="360" fill="url(#grid)" opacity="0.55"/><rect x="20" y="20" width="600" height="320" rx="14" fill="none" stroke="#334155" stroke-width="1.5" stroke-dasharray="6 6"/><g transform="translate(320 132)" fill="none" stroke="#64748b" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect x="-34" y="-22" width="52" height="44" rx="8"/><path d="M 18 -8 L 36 -18 L 36 18 L 18 8 Z"/><line x1="-40" y1="-30" x2="42" y2="30" stroke="#f59e0b" stroke-width="3"/></g><text x="320" y="206" text-anchor="middle" fill="#f8fafc" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="18" font-weight="600">${words[0]}</text><text x="320" y="236" text-anchor="middle" fill="#94a3b8" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14">${words[1]}</text></svg>`;
   const buf = Buffer.from(svg, "utf8");
   return {
     ok: false,
@@ -168,7 +173,9 @@ function buildOfflineCameraResult(cellUrl, error) {
     bytes: buf.byteLength,
     source: "offline_fallback",
     fetchedAt: new Date().toISOString(),
-    error: error || "Camera bridge unreachable",
+    gateAnswers,
+    words: words.join(" "),
+    error: error || words[0],
   };
 }
 
@@ -447,6 +454,26 @@ function normalizeSpocStatus(rawSpoc, fallbackState = null) {
   return typeof fallbackState === "string" && fallbackState.trim() ? fallbackState.trim() : null;
 }
 
+/** When this server last asked a gate to change something: a read from before that is old. */
+export const gateTraffic = { lastPostAt: 0 };
+
+/** A `GET /v1/ready` reply that says whether a HOLD is on. Anything else is not a good read. */
+export function isGoodReady(res) {
+  return Boolean(res?.ok && res.data && typeof res.data === "object" && typeof res.data.hold_latched === "boolean");
+}
+
+/**
+ * What a gate's answer to `POST /v1/hold` says: "on", "incomplete" (it is on, but one of its stop
+ * steps failed) or "failed" (refused, not reached, or no answer in time). Only the gate's own words
+ * count. A reply that says nothing about the latch counts as on only when it says `ok: true`.
+ */
+export function readHoldReply(res) {
+  const d = res?.data && typeof res.data === "object" ? res.data : {};
+  const latched = typeof d.hold_latched === "boolean" ? d.hold_latched : typeof d.estop_latched === "boolean" ? d.estop_latched : d.ok === true;
+  if (!res?.ok || d.ok === false || !latched) return "failed";
+  return d.hold_complete === false ? "incomplete" : "on";
+}
+
 export function createLiveBridge({
   cellUrl = process.env.GRAFT_CELL_URL || DEFAULT_CELL_URL,
   gatewayUrl = process.env.GRAFT_GATEWAY_URL || DEFAULT_GATEWAY_URL,
@@ -454,6 +481,8 @@ export function createLiveBridge({
   healthTimeoutMs = HEALTH_TIMEOUT_MS,
   callTimeoutMs = CALL_TIMEOUT_MS,
   motionTimeoutMs = MOTION_TIMEOUT_MS,
+  readyTimeoutMs = READY_TIMEOUT_MS,
+  holdTimeoutMs = HOLD_TIMEOUT_MS,
 } = {}) {
   const effectiveMotionTimeoutMs = Math.max(callTimeoutMs, motionTimeoutMs);
   const resolvedCellUrl = normalizeBaseUrl(cellUrl, process.env.GRAFT_CELL_URL || DEFAULT_CELL_URL);
@@ -481,21 +510,30 @@ export function createLiveBridge({
     return last;
   }
 
-  async function probe() {
-    const [healthRes, gwRes] = await Promise.all([
-      requestJson(resolvedCellUrl, "/v1/health", { timeoutMs: healthTimeoutMs }),
-      probeGateway(),
+  /** The gate's state now: `GET /v1/ready`, and `GET /v1/health` for the cell folder it serves. */
+  async function readGate({ timeoutMs = readyTimeoutMs } = {}) {
+    const askedAt = performance.now();
+    const [ready, health] = await Promise.all([
+      requestJson(resolvedCellUrl, "/v1/ready", { timeoutMs }),
+      requestJson(resolvedCellUrl, "/v1/health", { timeoutMs }),
     ]);
-    const bridgeReachable = Boolean(
-      healthRes.ok && (healthRes.data && typeof healthRes.data === "object" && "ok" in healthRes.data ? Boolean(healthRes.data.ok) : true),
+    const healthOk = Boolean(
+      health.ok && (health.data && typeof health.data === "object" && "ok" in health.data ? Boolean(health.data.ok) : true),
     );
+    return { answered: healthOk || isGoodReady(ready), good: isGoodReady(ready), ready, health, healthOk, askedAt, readAt: new Date().toISOString() };
+  }
+
+  async function probe() {
+    const [gate, gwRes] = await Promise.all([readGate(), probeGateway()]);
+    const healthRes = gate.healthOk ? gate.health : { ...gate.health, data: null, latencyMs: gate.ready.latencyMs };
+    const bridgeReachable = gate.answered;
 
     let bobStatus = null;
     let cameraStatus = null;
     if (bridgeReachable) {
       const [bobRes, camRes] = await Promise.all([
-        requestJson(resolvedCellUrl, "/v1/bob/status", { timeoutMs: healthTimeoutMs }),
-        requestJson(resolvedCellUrl, "/v1/camera/status", { timeoutMs: healthTimeoutMs }),
+        requestJson(resolvedCellUrl, "/v1/bob/status", { timeoutMs: readyTimeoutMs }),
+        requestJson(resolvedCellUrl, "/v1/camera/status", { timeoutMs: callTimeoutMs }),
       ]);
       bobStatus = bobRes.ok ? bobRes.data : null;
       cameraStatus = camRes.ok ? camRes.data : null;
@@ -538,6 +576,7 @@ export function createLiveBridge({
       : null;
 
     return {
+      gate,
       bridgeReachable,
       bridgeLatencyMs: bridgeReachable ? healthRes.latencyMs : null,
       health: bridgeReachable ? healthRes.data : null,
@@ -612,9 +651,9 @@ export function createLiveBridge({
   async function fetchCameraFrame() {
     try {
       const res = await fetch(`${resolvedCellUrl}/v1/camera/frame.jpg`, { signal: AbortSignal.timeout(callTimeoutMs) });
-      if (!res.ok) return buildOfflineCameraResult(resolvedCellUrl, `HTTP ${res.status}`);
+      if (!res.ok) return buildOfflineCameraResult(true, `HTTP ${res.status}`);
       const buf = Buffer.from(await res.arrayBuffer());
-      if (!buf.byteLength) return buildOfflineCameraResult(resolvedCellUrl, "Empty camera frame");
+      if (!buf.byteLength) return buildOfflineCameraResult(true, "Empty camera frame");
       const mimeType = (res.headers.get("content-type") || "image/jpeg").split(";")[0].trim().toLowerCase() || "image/jpeg";
       const connHdr = res.headers.get("x-camera-connected");
       const connected = connHdr === null ? true : !["false", "0", "no", "offline"].includes(connHdr.trim().toLowerCase());
@@ -628,12 +667,16 @@ export function createLiveBridge({
         fetchedAt: new Date().toISOString(),
       };
     } catch (err) {
-      return buildOfflineCameraResult(resolvedCellUrl, describeFetchError(err, callTimeoutMs));
+      // The picture did not come. Ask the gate itself before saying whether it is running.
+      return buildOfflineCameraResult((await readGate()).answered, describeFetchError(err, callTimeoutMs));
     }
   }
 
-  const postCell = (p, body, timeoutMs = callTimeoutMs, headers = {}) =>
-    requestJson(resolvedCellUrl, p, { method: "POST", body, headers, timeoutMs });
+  const postCell = async (p, body, timeoutMs = callTimeoutMs, headers = {}) => {
+    const res = await requestJson(resolvedCellUrl, p, { method: "POST", body, headers, timeoutMs });
+    gateTraffic.lastPostAt = performance.now();
+    return res;
+  };
   const optBool = (v) => (v !== undefined ? Boolean(v) : undefined);
 
   // `authorization` (a signed RCAN AUTHORIZE from the approver's phone) and `skill_hash` are
@@ -695,7 +738,48 @@ export function createLiveBridge({
         scope_uri: scopeUri ? String(scopeUri) : undefined,
         source: source ? String(source) : undefined,
       }),
+      holdTimeoutMs,
     );
+
+  /**
+   * Ask for one move, the way `examples/gemini-so101/gated_so101.py` does: the gate checks it, and
+   * if it passes a card waits on the phone (30 seconds). Nothing moves here. The approval stays on
+   * the phone: the bridge never builds or sends one.
+   */
+  const requestMove = async ({ kind = "bob.move", args }, { actorId = "graft-workbench" } = {}) => {
+    const body = { kind, args, actor_id: actorId };
+    const first = await postCell("/v1/plan/dry-run", body, effectiveMotionTimeoutMs);
+    if (first.status !== 429 || !(first.retryAfterS <= 2)) return first;
+    await new Promise((r) => setTimeout(r, first.retryAfterS * 1000));
+    return postCell("/v1/plan/dry-run", body, effectiveMotionTimeoutMs);
+  };
+
+  const getCell = (p) => requestJson(resolvedCellUrl, p, { timeoutMs: readyTimeoutMs });
+  /** The gate's own record of its last move, or null (`ok` false when it did not answer). */
+  const readLastMove = async () => {
+    const res = await getCell("/v1/bob/status");
+    const last = res.ok && res.data?.last_move && typeof res.data.last_move === "object" ? res.data.last_move : null;
+    return { ok: Boolean(res.ok), last, error: res.error };
+  };
+  const readLastGripper = async () => {
+    const res = await getCell("/v1/gripper/status");
+    const last = res.ok && res.data?.last_command && typeof res.data.last_command === "object" ? res.data.last_command : null;
+    return { ok: Boolean(res.ok), last, error: res.error };
+  };
+  /** The card that waits now, and what the audit log says became of the card `messageId`. */
+  const readCard = async (messageId) => {
+    const [pend, rec] = await Promise.all([getCell("/v1/pending"), getCell("/v1/audit/receipts?event_prefix=hitl.&limit=20")]);
+    const item = pend.ok ? pend.data?.pending ?? null : null;
+    const rows = rec.ok && Array.isArray(rec.data?.receipts) ? rec.data.receipts : [];
+    const of = (event) => Boolean(messageId) && rows.some((r) => r?.event === event && r?.details?.pending_message_id === messageId);
+    return {
+      ok: Boolean(pend.ok),
+      waiting: Boolean(messageId) && item?.pending_auth?.message_id === messageId,
+      rejected: of("hitl.reject"),
+      approved: of("hitl.authorize"),
+      error: pend.error,
+    };
+  };
 
   // ShopSwarmBoard HTTP proxy helpers (`/v1/swarm/*`, 0 PL/SIL) matching robot-gate server contract.
   const getSwarmBoard = ({ scopeUri = undefined, scope_uri = undefined, limit = undefined } = {}) => {
@@ -786,6 +870,7 @@ export function createLiveBridge({
         source: String(source || "graft-workbench"),
         latch_local_cell: latch_local_cell !== undefined ? Boolean(latch_local_cell) : (latchLocalCell !== undefined ? Boolean(latchLocalCell) : undefined),
       }),
+      holdTimeoutMs,
     );
 
   // The bridge never releases a HOLD and never reads the gate's clear token (no file, no
@@ -793,21 +878,22 @@ export function createLiveBridge({
   // terminal there, or Release in the Cell Console with the clear token they type. This only
   // reads, without any token, whether the gate still holds and when it last recorded a release
   // (the gate writes `harness.estop_clear` ALLOW only after a release with the clear token).
+  const readLastRelease = async () => {
+    const rec = await requestJson(
+      resolvedCellUrl,
+      "/v1/audit/receipts?event_prefix=harness.estop_clear&decision=ALLOW&limit=1",
+      { method: "GET" },
+    );
+    const rows = Array.isArray(rec?.data?.receipts) ? rec.data.receipts : [];
+    const ts = rows.length > 0 ? rows[rows.length - 1]?.ts : null;
+    return typeof ts === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(ts) ? ts : null;
+  };
+
   const readHoldStatus = async () => {
-    const ready = await requestJson(resolvedCellUrl, "/v1/ready", { method: "GET" });
+    const ready = await requestJson(resolvedCellUrl, "/v1/ready", { method: "GET", timeoutMs: readyTimeoutMs });
     const latched = ready?.data?.hold_latched;
     const holdLatched = typeof latched === "boolean" ? latched : null;
-    let lastReleaseAt = null;
-    if (ready.ok && holdLatched === false) {
-      const rec = await requestJson(
-        resolvedCellUrl,
-        "/v1/audit/receipts?event_prefix=harness.estop_clear&decision=ALLOW&limit=1",
-        { method: "GET" },
-      );
-      const rows = Array.isArray(rec?.data?.receipts) ? rec.data.receipts : [];
-      const ts = rows.length > 0 ? rows[rows.length - 1]?.ts : null;
-      if (typeof ts === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(ts)) lastReleaseAt = ts;
-    }
+    const lastReleaseAt = ready.ok && holdLatched === false ? await readLastRelease() : null;
     return {
       ok: Boolean(ready.ok) && holdLatched !== null,
       reachable: Boolean(ready.reachable),
@@ -858,6 +944,7 @@ export function createLiveBridge({
     cellUrl: resolvedCellUrl,
     gatewayUrl: resolvedGatewayUrl,
     probe,
+    readGate,
     readLiveServos,
     fetchCameraFrame,
     moveBob,
@@ -868,6 +955,11 @@ export function createLiveBridge({
     arm,
     disarm,
     engageHold,
+    requestMove,
+    readLastMove,
+    readLastGripper,
+    readCard,
+    readLastRelease,
     readHoldStatus,
     executePlan,
     dispatchGateway,
@@ -886,7 +978,7 @@ export function createLiveBridge({
  */
 export async function postHoldToGate(
   gateUrl,
-  { reason = "Operator segment software HOLD engaged", scopeUri = undefined, source = "graft-workbench", timeoutMs = CALL_TIMEOUT_MS } = {},
+  { reason = "Operator segment software HOLD engaged", scopeUri = undefined, source = "graft-workbench", timeoutMs = HOLD_TIMEOUT_MS } = {},
 ) {
   const raw = typeof gateUrl === "string" ? gateUrl.trim() : "";
   if (!raw) {
@@ -916,6 +1008,7 @@ export async function postHoldToGate(
   });
   return {
     ...res,
+    holdState: readHoldReply(res),
     gateUrl: baseUrl,
     safetyCredit: "0 PL/SIL",
     isHardwareEstop: false,
