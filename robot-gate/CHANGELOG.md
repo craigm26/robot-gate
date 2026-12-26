@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.15.3] - 2026-12-26
+
 ### Fixed
 
 - **Pressing HOLD again no longer hides that an earlier HOLD got no answer.** When the gate answered
