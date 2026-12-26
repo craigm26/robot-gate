@@ -141,7 +141,7 @@ def test_keep_out_added_is_tighter_removed_is_looser(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("key", "value", "direction"),
     [
-        ("max_tcp_velocity_mps", 0.2, "tighter"),
+        ("max_tcp_velocity_mps", 0.1, "tighter"),
         ("max_tcp_velocity_mps", 0.5, "looser"),
         ("max_contact_force_n", 40.0, "looser"),
         ("min_bus_voltage_v", 11.0, "tighter"),
@@ -276,7 +276,7 @@ def test_unsigned_edit_to_robot_md_blocks(tmp_path: Path) -> None:
     cfg = _cell(tmp_path)
     _record(tmp_path, cfg)
     m = tmp_path / "ROBOT.md"
-    m.write_text(m.read_text().replace("max_tcp_velocity_mps: 0.35", "max_tcp_velocity_mps: 0.3"))
+    m.write_text(m.read_text().replace("max_tcp_velocity_mps: 0.15", "max_tcp_velocity_mps: 0.12"))
     res = _record(tmp_path, cfg)
     assert res.record is not None and res.record["verdict"] == "blocked"
 
@@ -299,10 +299,10 @@ def _three_records(root: Path) -> GateConfig:
     cfg = _cell(root)
     _record(root, cfg)
     d = _data()
-    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.3
+    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.12
     _write(root, cfg, d)
     _record(root, cfg)
-    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.25
+    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.1
     _write(root, cfg, d)
     _record(root, cfg)
     return cfg
@@ -367,11 +367,11 @@ def test_cli_change_record_log_verify(tmp_path: Path, capsys: pytest.CaptureFixt
     assert "No changes since change record #1" in capsys.readouterr().out
 
     d = _data()
-    d["embodiments"][EMB]["max_contact_force_n"] = 20.0
+    d["embodiments"][EMB]["max_contact_force_n"] = 10.0
     _write(tmp_path, cfg, d)
     assert cli_main(["change", "--dir", str(tmp_path), "--explain"]) == 0
     out = capsys.readouterr().out
-    assert "REVIEW" in out and "max_contact_force_n 25 -> 20" in out and "(tighter;" in out
+    assert "REVIEW" in out and "max_contact_force_n 15 -> 10" in out and "(tighter;" in out
 
     assert cli_main(["change", "log", "--dir", str(tmp_path)]) == 0
     out = capsys.readouterr().out
@@ -399,7 +399,7 @@ def test_cli_blocked_names_the_reason_and_sign_fixes_it(tmp_path: Path, capsys: 
     assert cli_main(["change", "--dir", str(tmp_path)]) == 0
     capsys.readouterr()
     m = tmp_path / "ROBOT.md"
-    m.write_text(m.read_text().replace("max_tcp_velocity_mps: 0.35", "max_tcp_velocity_mps: 0.25"))
+    m.write_text(m.read_text().replace("max_tcp_velocity_mps: 0.15", "max_tcp_velocity_mps: 0.1"))
     assert cli_main(["change", "--dir", str(tmp_path)]) == 1
     out = capsys.readouterr().out
     assert "BLOCKED" in out and "manifest signature invalid" in out and "robot-gate sign" in out
@@ -409,7 +409,7 @@ def test_cli_blocked_names_the_reason_and_sign_fixes_it(tmp_path: Path, capsys: 
     assert cli_main(["change", "--dir", str(tmp_path)]) == 0
     out = capsys.readouterr().out
     # Compared with the last record the cell could run in (#1), so the speed change is listed again.
-    assert "REVIEW" in out and "#3" in out and "max_tcp_velocity_mps 0.35 -> 0.25" in out
+    assert "REVIEW" in out and "#3" in out and "max_tcp_velocity_mps 0.15 -> 0.1" in out
     rec3 = json.loads((tmp_path / ch.CHANGES_DIR / "3.json").read_text())
     assert rec3["before"]["record_seq"] == 1
     assert ch.verify_change_log(tmp_path, tmp_path / ".robot-gate/keys/robot_gate.pub.pem").valid

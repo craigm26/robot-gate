@@ -15,6 +15,7 @@ from packaging.version import Version
 
 from robot_gate import cli
 from robot_gate.gate import GateConfig, run_gate_check, verify_cell_workspace
+from robot_gate.manifest import PRESET_EMBODIMENTS, load_manifest
 from robot_gate.mcp_server import RobotGateMCPServer
 from robot_gate.oss_stack import inspect_oss_stack
 
@@ -239,7 +240,7 @@ def test_verify_python_cell_and_detects_tampering(
     # Tamper ROBOT.md and verify fail-closed
     robot_md = tmp_path / "ROBOT.md"
     robot_md.write_text(
-        robot_md.read_text(encoding="utf-8").replace("0.35", "9.99", 1),
+        robot_md.read_text(encoding="utf-8").replace("max_tcp_velocity_mps: 0.15", "max_tcp_velocity_mps: 9.99", 1),
         encoding="utf-8",
     )
     rc_bad, _, _ = _run_cli(monkeypatch, ["verify", "--dir", str(tmp_path), "--json"])
@@ -281,6 +282,12 @@ def test_cross_engine_verify_js_scaffolded_cell(
     for key in OPT_IN_KEYS:
         assert data["oss_stack"]["opt_in"][key]["enabled"] is False
 
+    # Set-up and `robot-gate init` sign the same limits for a new cell.
+    limits = json.loads((tmp_path / "envelope.json").read_text(encoding="utf-8"))["limits"]
+    preset = PRESET_EMBODIMENTS["so-arm101"]
+    assert (limits["max_velocity_mps"], limits["max_force_n"]) == (
+        preset["max_tcp_velocity_mps"], preset["max_contact_force_n"])
+
     # Tamper ONLY root envelope.json while leaving .robot-gate/envelope.json intact -> must fail closed!
     root_env = tmp_path / "envelope.json"
     env_obj = json.loads(root_env.read_text(encoding="utf-8"))
@@ -293,6 +300,22 @@ def test_cross_engine_verify_js_scaffolded_cell(
     assert tamper_data["ok"] is False
     assert tamper_data["checks"]["envelope"]["valid"] is False
     assert any("split-brain" in e or "signature" in e or "SHA-256" in e for e in tamper_data["errors"])
+
+
+def test_init_signs_the_lower_limits_and_never_rewrites_a_signed_cell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    argv = ["init", "--dir", str(tmp_path), "--preset", "so-arm101", "--sign"]
+    assert _run_cli(monkeypatch, argv)[0] == 0
+    robot_md = tmp_path / "ROBOT.md"
+    emb = next(iter(load_manifest(robot_md).embodiments.values()))
+    assert (emb.max_tcp_velocity_mps, emb.max_contact_force_n) == (0.15, 15.0)
+
+    # A signed cell keeps its own limits when the preset changes.
+    monkeypatch.setitem(PRESET_EMBODIMENTS["so-arm101"], "max_tcp_velocity_mps", 0.1)
+    before = robot_md.read_bytes()
+    _run_cli(monkeypatch, ["init", "--dir", str(tmp_path), "--preset", "so-arm101"])
+    assert robot_md.read_bytes() == before
 
 
 def test_init_on_existing_cell_enables_requested_opt_ins_preserving_config(

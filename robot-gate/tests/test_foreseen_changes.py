@@ -79,7 +79,7 @@ def _results(rec: dict[str, Any]) -> dict[str, str]:
 
 def test_tighter_limit_is_inside(tmp_path: Path) -> None:
     d = _ready(tmp_path)
-    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.2
+    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.1
     _write(tmp_path, _cfg(tmp_path), d)
     rec = _record(tmp_path)
     assert rec["verdict"] == "inside"
@@ -183,7 +183,7 @@ def test_software_versions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 
 def test_mixed_changes_list_each_result(tmp_path: Path) -> None:
     d = _ready(tmp_path)
-    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.2     # tighter: inside
+    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.1     # tighter: inside
     d["embodiments"][EMB]["max_contact_force_n"] = 40.0     # looser: review
     _write(tmp_path, _cfg(tmp_path), d)
     rec = _record(tmp_path)
@@ -210,7 +210,7 @@ def test_no_file_unsigned_file_and_edited_file_all_review(tmp_path: Path) -> Non
     d = _data()
     _cell(tmp_path, d)
     _record(tmp_path)
-    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.2
+    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.1
     _write(tmp_path, _cfg(tmp_path), d)
     rec = _record(tmp_path)
     assert rec["verdict"] == "review" and rec["foreseen"]["status"] == "absent"
@@ -307,14 +307,14 @@ def test_decide_rules(tmp_path: Path) -> None:
     cfg = _cfg(tmp_path)
     with pytest.raises(ch.DecisionError, match="not 'review'"):
         ch.decide(tmp_path, cfg, seq=1, decision="confirmed", by="X")
-    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.2
+    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.1
     _write(tmp_path, cfg, d)
     _record(tmp_path)
     with pytest.raises(ch.DecisionError, match="only the latest"):
         ch.decide(tmp_path, cfg, seq=1, decision="confirmed", by="X")
     with pytest.raises(ch.DecisionError, match="name"):
         ch.decide(tmp_path, cfg, seq=2, decision="confirmed", by="  ")
-    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.1
+    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.05
     _write(tmp_path, cfg, d)
     with pytest.raises(ch.DecisionError, match="changed since record #2"):
         ch.decide(tmp_path, cfg, seq=2, decision="confirmed", by="X")
@@ -340,7 +340,7 @@ def test_status_and_reject(tmp_path: Path) -> None:
     assert ch.status(tmp_path, cfg)["ok_to_run"] is False
 
     # Undo the change: compared with the last accepted record (#1), nothing differs.
-    d["embodiments"][EMB]["max_contact_force_n"] = 25.0
+    d["embodiments"][EMB]["max_contact_force_n"] = 15.0
     _write(tmp_path, cfg, d)
     rec = _record(tmp_path)
     assert rec["verdict"] == "inside" and rec["changes"] == [], rec["changes"]
@@ -356,7 +356,7 @@ def test_unconfirmed_review_is_carried_into_next_record(tmp_path: Path) -> None:
     d["embodiments"][EMB]["max_contact_force_n"] = 40.0
     _write(tmp_path, _cfg(tmp_path), d)
     _record(tmp_path)
-    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.2
+    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.1
     _write(tmp_path, _cfg(tmp_path), d)
     rec = _record(tmp_path)
     assert rec["before"]["record_seq"] == 1
@@ -389,7 +389,7 @@ def test_cli_end_to_end(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> N
     assert run("change", "status") == 0
     capsys.readouterr()
 
-    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.2
+    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.1
     _write(tmp_path, _cfg(tmp_path), d)
     assert run("change") == 0
     out = capsys.readouterr().out

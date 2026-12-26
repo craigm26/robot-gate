@@ -1373,8 +1373,8 @@ def _tamper_robot_md(rig: RealGateRig) -> bytes:
     """Edit a bound after signing, as someone with write access to the folder could."""
     md = rig.root / "ROBOT.md"
     text = md.read_text(encoding="utf-8")
-    assert "max_contact_force_n: 25.0" in text
-    md.write_text(text.replace("max_contact_force_n: 25.0", "max_contact_force_n: 999.0", 1), encoding="utf-8")
+    assert "max_contact_force_n: 15.0" in text
+    md.write_text(text.replace("max_contact_force_n: 15.0", "max_contact_force_n: 999.0", 1), encoding="utf-8")
     rig.runtime._ready_cache.clear()
     return md.read_bytes()
 

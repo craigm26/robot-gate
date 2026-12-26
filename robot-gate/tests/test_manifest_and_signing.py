@@ -48,7 +48,7 @@ def test_ed25519_sign_verify_and_tamper_detection(tmp_path: Path) -> None:
     assert res.kid == "bob-key-1"
 
     # 1-byte tamper in ROBOT.md body must fail verification
-    tampered = p.read_text(encoding="utf-8").replace("max_contact_force_n: 25.0", "max_contact_force_n: 99.0")
+    tampered = p.read_text(encoding="utf-8").replace("max_contact_force_n: 15.0", "max_contact_force_n: 99.0")
     p.write_text(tampered, encoding="utf-8")
     res_bad = verify_manifest_signature(p, pub, expected_kid="bob-key-1")
     assert not res_bad.valid

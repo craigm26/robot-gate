@@ -257,16 +257,16 @@ def test_robot_gate_check_enforces_change_check_when_foreseen_exists(tmp_path: P
 
 
 def test_fixture_cells_each_change_kind_inside_and_just_past(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # 1. limits: tighter (0.20) inside vs looser (0.36) just past
+    # 1. limits: tighter (0.10) inside vs looser (0.11) just past
     r_lim = tmp_path / "kind_limits"
     r_lim.mkdir()
     cfg, d = _setup_eu_cell(r_lim)
-    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.20
+    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.10
     _write_manifest(r_lim, cfg, d)
     rec_in = ch.record_change(r_lim, cfg, receipt=run_gate_check(r_lim, cfg, sim_only=True), sim_only=True).record
     assert rec_in is not None and rec_in["verdict"] == "inside"
     assert "declared on 2026-11-30 by Beispiel Integrator GmbH" in rec_in["verdict_note"]
-    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.21
+    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.11
     _write_manifest(r_lim, cfg, d)
     rec_out = ch.record_change(r_lim, cfg, receipt=run_gate_check(r_lim, cfg, sim_only=True), sim_only=True).record
     assert rec_out is not None and rec_out["verdict"] == "review"
@@ -313,7 +313,7 @@ def test_fixture_cells_each_change_kind_inside_and_just_past(tmp_path: Path, mon
     (r_beh / "prompts" / "system.md").write_text("Pick parts from tray B.\n", encoding="utf-8")
     assert ch.record_change(r_beh, cfg, receipt=run_gate_check(r_beh, cfg, sim_only=True), sim_only=True).record["verdict"] == "inside"  # type: ignore[index]
     (r_beh / "prompts" / "system.md").write_text("Pick parts from tray C.\n", encoding="utf-8")
-    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.25
+    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.1
     _write_manifest(r_beh, cfg, d)
     assert ch.record_change(r_beh, cfg, receipt=run_gate_check(r_beh, cfg, sim_only=True), sim_only=True).record["verdict"] == "review"  # type: ignore[index]
 
@@ -336,7 +336,7 @@ def test_eu_2023_1230_compliance_pack_artifacts_integrity_and_charter_audit(tmp_
     cfg, data = _setup_eu_cell(tmp_path)
 
     # Add an inside change (#4) and an approver-signed review (#5 -> #6)
-    data["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.25
+    data["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.1
     _write_manifest(tmp_path, cfg, data)
     ch.record_change(tmp_path, cfg, receipt=run_gate_check(tmp_path, cfg, sim_only=True), sim_only=True)
 
@@ -456,7 +456,7 @@ def test_eu_2023_1230_compliance_pack_artifacts_integrity_and_charter_audit(tmp_
 
 def test_tampered_change_record_in_compliance_pack_zip_fails_even_if_manifest_rehashed(tmp_path: Path) -> None:
     cfg, data = _setup_eu_cell(tmp_path)
-    data["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.25
+    data["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.1
     _write_manifest(tmp_path, cfg, data)
     ch.record_change(tmp_path, cfg, receipt=run_gate_check(tmp_path, cfg, sim_only=True), sim_only=True)
     run_gate_check(tmp_path, cfg, sim_only=True, enforce_change_check=True)

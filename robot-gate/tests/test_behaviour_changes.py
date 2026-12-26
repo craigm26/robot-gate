@@ -94,7 +94,7 @@ def test_undeclared_source_kind_is_review(tmp_path: Path) -> None:
 def test_prompt_change_together_with_a_limit_change_is_review(tmp_path: Path) -> None:
     d = _ready(tmp_path)
     (tmp_path / "prompts/system.md").write_text("Go faster.\n")
-    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.2   # tighter: inside on its own
+    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.1   # tighter: inside on its own
     _write(tmp_path, _cfg(tmp_path), d)
     rec = _record(tmp_path)
     assert _results(rec) == {"max_tcp_velocity_mps": "inside", "prompt.system prompt": "review"}
@@ -106,7 +106,7 @@ def test_requires_can_be_dropped_explicitly(tmp_path: Path) -> None:
     doc["rules"][-1]["requires"] = []
     d = _ready(tmp_path, doc)
     (tmp_path / "prompts/system.md").write_text("Go faster.\n")
-    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.2
+    d["embodiments"][EMB]["max_tcp_velocity_mps"] = 0.1
     _write(tmp_path, _cfg(tmp_path), d)
     assert _record(tmp_path)["verdict"] == "inside"
 

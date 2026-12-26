@@ -214,7 +214,8 @@ def test_status_empty_dir_and_offline_signed_cell_in_agent_env(
     # Tampering ROBOT.md fails status and suggests re-signing
     md = cell / "ROBOT.md"
     signed = md.read_text(encoding="utf-8")
-    md.write_text(signed.replace("max_contact_force_n: 25.0", "max_contact_force_n: 999.0", 1), encoding="utf-8")
+    assert "max_contact_force_n: 15.0" in signed
+    md.write_text(signed.replace("max_contact_force_n: 15.0", "max_contact_force_n: 999.0", 1), encoding="utf-8")
     buf3 = io.StringIO()
     rc3 = maintain.cmd_status(Namespace(dir=str(cell), gate_port=8785, state_dir=None, json=True, strict=False), out=buf3)
     assert rc3 == 1
@@ -321,7 +322,8 @@ def test_strict_passes_only_when_the_cell_is_ready(live: Any) -> None:
 def test_motors_on_with_an_old_check_comes_before_file_problems(live: Any) -> None:
     md = live.cell / "ROBOT.md"
     signed = md.read_text(encoding="utf-8")
-    md.write_text(signed.replace("max_contact_force_n: 25.0", "max_contact_force_n: 999.0", 1), encoding="utf-8")
+    assert "max_contact_force_n: 15.0" in signed
+    md.write_text(signed.replace("max_contact_force_n: 15.0", "max_contact_force_n: 999.0", 1), encoding="utf-8")
     _rc, out, _doc = live.run(recorded("motors_on_expired"))
     assert out.startswith("[!] AMBER  bob: The motors are on, but the live check is out of date.")
     # The file problem is not lost: it is the next line to look at.

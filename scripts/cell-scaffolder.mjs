@@ -198,7 +198,8 @@ function readRobotMdLimits(robotMdText) {
 
 /**
  * Speed and force that set-up signs, when they are not the preset's own. For the SO-ARM101 the
- * lower pair is the owner's decision (2026-12-21); the setup card has always shown these.
+ * lower pair is the owner's decision for new cells (2026-12-26). `robot-gate init` signs the same
+ * pair (PRESET_EMBODIMENTS in robot-gate/src/robot_gate/manifest.py). Keep the two equal.
  */
 const SIGNED_LIMITS = Object.freeze({ "so-arm101": Object.freeze({ maxVelocityMps: 0.15, maxForceN: 15 }) });
 

@@ -95,8 +95,8 @@ def _tamper(cell: SimpleNamespace) -> None:
     """Edit a bound after signing, so ROBOT.md no longer verifies."""
     md = cell.root / cell.cfg.manifest_path
     text = md.read_text(encoding="utf-8")
-    assert "max_contact_force_n: 25.0" in text
-    md.write_text(text.replace("max_contact_force_n: 25.0", "max_contact_force_n: 999.0", 1), encoding="utf-8")
+    assert "max_contact_force_n: 15.0" in text
+    md.write_text(text.replace("max_contact_force_n: 15.0", "max_contact_force_n: 999.0", 1), encoding="utf-8")
     cell.runtime._ready_cache.clear()
 
 

@@ -729,8 +729,10 @@ PRESET_EMBODIMENTS: dict[str, dict[str, Any]] = {
         "exclusion_boxes_m": [
             {"name": "table_surface_keepout", "min": [-0.50, -0.50, -0.20], "max": [0.50, 0.50, 0.00]}
         ],
-        "max_tcp_velocity_mps": 0.35,
-        "max_contact_force_n": 25.0,
+        # The owner's choice for new cells (2026-12-26). Set-up signs the same pair
+        # (SIGNED_LIMITS in scripts/cell-scaffolder.mjs). A cell that is signed keeps its own limits.
+        "max_tcp_velocity_mps": 0.15,
+        "max_contact_force_n": 15.0,
         "min_bus_voltage_v": 10.5,
         "max_temp_c": 65.0,
         "max_joint_drift_rad": 0.04,

@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **New SO-ARM101 cells get lower limits: 0.15 m/s and 15 N** (before: 0.35 m/s and 25 N).
+  `robot-gate init`, `connect` and every other command that uses the preset now sign the same pair as
+  the set-up card. These are limits the gate checks, not the speed of the arm. A move that asks for
+  more is refused. Cells that are already signed keep their own limits.
+
 ## [0.15.0] - 2026-12-22
 
 ### Added
