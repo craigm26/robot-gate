@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.15.2] - 2026-12-26
+
 ### Fixed
 
 - **A HOLD that got no answer is never covered by an older one.** When a page pressed HOLD, lost the
