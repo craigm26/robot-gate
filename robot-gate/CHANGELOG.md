@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-26
+
 ### Changed
 
 - **New SO-ARM101 cells get lower limits: 0.15 m/s and 15 N** (before: 0.35 m/s and 25 N).
