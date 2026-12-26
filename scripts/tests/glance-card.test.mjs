@@ -228,6 +228,70 @@ test("a yes that comes late, to an older HOLD, does not cover the newer one that
   assert.equal(b.view().status, "hold_failed");
 });
 
+test("pressing HOLD again and again never hides that an earlier one got no answer", () => {
+  // The gate answers reads, but no HOLD. A press every 2 seconds, each given up on after 3.
+  const b = bench(), given = [];
+  b.good("ready");
+  for (let s = 0; s <= 16; s += 1) {
+    while (given.length && given[0].due <= s) b.m.holdAnswered(given.shift().id, "failed");
+    if (s % 2 === 0 && s <= 10) given.push({ id: b.m.holdSent(), due: s + 3 });
+    b.good("ready");
+    assert.equal(b.view().status, s < 3 ? "green" : "hold_failed", `after ${s} s`);
+    assert.equal(b.view().hold, s < 13 ? "sending" : "idle", `after ${s} s`);
+  }
+  assert.equal(b.view().urgent, "Press the red E-stop now.");
+  b.good("hold_console");
+  assert.equal(b.view().status, "hold");
+});
+
+test("an older HOLD that failed: only a HOLD seen or confirmed after it covers it", () => {
+  const start = () => {
+    const b = bench();
+    b.good("ready");
+    b.ids = [0, 1, 2].map(() => { const id = b.m.holdSent(); b.after(1); return id; });
+    return b;
+  };
+  let b = start();
+  b.good("hold_console");
+  b.after(1);
+  b.good("ready"); // a person released it
+  b.m.holdAnswered(b.ids[0], "failed");
+  assert.equal(b.view().status, "green", "a read that was asked after it showed the HOLD on");
+
+  b = start();
+  b.m.holdAnswered(b.ids[1], "on");
+  b.m.holdAnswered(b.ids[0], "failed");
+  assert.equal(b.view().status, "hold", "a newer press was confirmed");
+  b.after(1);
+  b.good("ready");
+  assert.equal(b.view().status, "green", "and later released");
+
+  b = start();
+  b.m.holdAnswered(b.ids[1], "on");
+  b.after(1);
+  b.good("ready");
+  b.m.holdAnswered(b.ids[0], "failed");
+  assert.equal(b.view().status, "green", "confirmed and released before the older one was given up on");
+
+  b = start();
+  b.m.holdAnswered(b.ids[1], "failed");
+  b.m.holdAnswered(b.ids[0], "on");
+  assert.equal(b.view().status, "hold_failed", "a late yes to the oldest one says nothing about the next one");
+  b.m.holdAnswered(b.ids[2], "on");
+  assert.equal(b.view().status, "hold");
+});
+
+test("a read asked before a HOLD was confirmed does not hide it while the next press is sent", () => {
+  const b = bench();
+  b.good("ready");
+  const first = b.m.holdSent(), asked = b.m.asking();
+  b.after(1);
+  b.m.holdSent();
+  b.m.holdAnswered(first, "on");
+  b.m.answered(asked, glance("ready"), REAL);
+  assert.deepEqual([b.view().status, b.view().hold], ["hold", "sending"]);
+});
+
 test("the button that locks the motors is offered only for the states that say so", () => {
   const offered = Object.keys(ready).filter((name) => {
     const b = bench();

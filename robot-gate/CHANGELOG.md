@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **Pressing HOLD again no longer hides that an earlier HOLD got no answer.** When the gate answered
+  reads but no HOLD, and a person pressed HOLD again within 3 seconds, a page went on showing the last
+  status, also GREEN, until 3 seconds after the last press. It now shows HOLD FAILED as soon as one
+  press gets no answer, with "Sending HOLD..." beside it, until a newer press is confirmed or a read
+  that was asked after it shows a HOLD. This is on the console and on the workbench, approval and
+  set-up pages.
+- A read that was asked before a HOLD was confirmed no longer hides that HOLD while the next press is
+  being sent.
+- `scripts/glance.mjs`: a glance without its trust line or stop lines is worked out again from the
+  same reply, so it can be drawn. No released gate sends one.
+
 ## [0.15.2] - 2026-12-26
 
 ### Fixed

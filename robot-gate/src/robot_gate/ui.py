@@ -745,9 +745,14 @@ const GraftGlance = (() => {
     let last = null; // the newest good read: { glance, cell, askedAt, at, wall }
     let press = null; // the newest press: { id, state, sentAt, at, wall, stopNow }
     let presses = 0;
+    let confirmed = 0; // the newest press a gate said yes to
+    let seenOn = -Infinity; // when the newest read that showed a HOLD was asked
+    const sent = new Map(); // when each press was sent, until it is answered
 
     const holdIsOn = () => Boolean(last) && last.glance.status === "hold";
     const fresh = () => Boolean(last) && clock() - last.at <= OLD_AFTER_MS;
+    /** The newest press that has ended. While a press waits, what an earlier one ended in still counts. */
+    const settledPress = () => (press && press.state === "sending" ? press.before : press);
     const silent = () => clock() - Math.max(started, last ? last.at : started) > OLD_AFTER_MS;
 
     return {
@@ -758,8 +763,10 @@ const GraftGlance = (() => {
         const at = clock();
         const on = glance.status === "hold";
         // A read that was asked before the gate confirmed a HOLD is older than that answer.
-        if (!on && press && press.state === "on" && askedAt < press.at) return;
+        const ended = settledPress();
+        if (!on && ended && ended.state === "on" && askedAt < ended.at) return;
         if (last && askedAt < last.askedAt) return;
+        if (on) seenOn = askedAt;
         last = { glance, cell: cell || (last && last.cell), askedAt, at, wall: wall() };
         // A lost reply is not a lost HOLD: a read that shows the HOLD on ends HOLD FAILED, if it was
         // asked after that press. A read that shows none does not: the person pressed HOLD, and it is not on.
@@ -775,23 +782,30 @@ const GraftGlance = (() => {
 
       holdSent() {
         const id = ++presses;
-        // While a press waits, what an earlier press ended in still counts.
-        const before = press && press.state === "sending" ? press.before : press;
+        const before = settledPress();
+        sent.set(id, clock());
         press = { id, state: "sending", sentAt: clock(), at: clock(), wall: wall(), stopNow: null, before };
         return id;
       },
 
       holdAnswered(id, state, stopNow = null) {
         const at = clock();
-        const { sentAt } = press && press.id === id ? press : { sentAt: at };
+        const sentAt = sent.get(id) ?? at;
+        sent.delete(id);
+        // Two older presses can end in any order. The newer one of them counts.
+        const older = () => press.state === "sending" && (!press.before || press.before.id <= id);
         if (state === "on" || state === "incomplete") {
+          confirmed = Math.max(confirmed, id);
           const yes = { id, state: "on", incomplete: state === "incomplete", sentAt, at, wall: wall(), stopNow };
           // A late yes to an older press says nothing about the newer one: a person may have released that HOLD.
           if (!press || press.id <= id) press = yes;
-          else if (press.state === "sending") press.before = yes;
+          else if (older()) press.before = yes;
         } else if (press && press.id === id) {
           // A read that was asked after this press shows a HOLD: it is on, whatever happened to the press.
           press = holdIsOn() && fresh() && last.askedAt >= sentAt ? null : { id, state: "failed", sentAt, at, wall: wall(), stopNow };
+        } else if (press && press.id > id && older() && confirmed < id && seenOn < sentAt) {
+          // An older press got no answer, and nothing since shows a HOLD. Pressing again must not hide that.
+          press.before = { id, state: "failed", sentAt, at, wall: wall(), stopNow };
         }
       },
 
@@ -800,8 +814,9 @@ const GraftGlance = (() => {
         const glance = last ? last.glance : null;
         const cell = (last && last.cell) || {};
         const old = !fresh(), quiet = silent();
-        const stopNow = (press && press.stopNow) || (glance && glance.stop_now) || STOP_FIRST;
-        const settled = press && press.state === "sending" ? press.before : press;
+        const settled = settledPress();
+        const stopNow = (settled && settled.stopNow) || (glance && glance.stop_now) || STOP_FIRST;
+        const trustLine = (glance && glance.trust && glance.trust.line) || TRUST_NOT_KNOWN;
         const base = {
           kind: cell.kind === "practice" ? "practice" : "real",
           name: cell.name || "",
@@ -820,7 +835,7 @@ const GraftGlance = (() => {
           return {
             ...base, status: "hold_failed", code: "hold_failed", urgent: stopNow, reason: NOT_CONFIRMED,
             action: { place: "", text: "Then press HOLD again.", screen: null, command: null },
-            trust: old || !glance ? lastTrust() : glance.trust.line,
+            trust: old ? lastTrust() : trustLine,
           };
         }
         if (settled && settled.state === "on" && !holdIsOn()) {
@@ -830,7 +845,7 @@ const GraftGlance = (() => {
             reason: settled.incomplete ? "HOLD is on, but one of its stop steps failed."
               : quiet ? `The gate confirmed HOLD at ${clockWords(settled.wall, now)}. No answer since then.`
                 : `HOLD is on since ${clockWords(settled.wall, now)}. The gate refuses every move.`,
-            trust: glance && !old ? glance.trust.line : lastTrust(),
+            trust: old ? lastTrust() : trustLine,
           };
         }
         if (!glance) {
@@ -866,7 +881,7 @@ const GraftGlance = (() => {
           },
           // The page's own way to lock the motors, for the states whose next step says so.
           lockMotors: ["motors_on", "l3_not_offered"].includes(glance.code) || glance.variant === "motors_on",
-          trust: (glance.trust && glance.trust.line) || TRUST_NOT_KNOWN,
+          trust: trustLine,
         };
       },
     };

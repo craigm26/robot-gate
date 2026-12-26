@@ -75,3 +75,14 @@ test("the plain lines", () => {
   assert.equal(glanceNextLine(glanceOf(ready.pair)), "Next, on the Pi: Pair a phone, then scan the code with it.");
   assert.equal(glanceLines(glanceOf(ready.pair))[2], "    robot-gate phone pair");
 });
+
+test("a glance without its trust line or stop lines is worked out again, so it can be drawn", () => {
+  const r = ready.ready;
+  for (const part of ["trust", "stop_line", "stop_now"]) {
+    const g = glanceOf({ ...r, glance: without(r.glance, part) });
+    assert.equal(g.worked_out, true, part);
+    assert.equal(g.status, "green", part);
+    assert.ok(g.trust.line && g.stop_line && g.stop_now, part);
+    assert.ok(glanceLines(g).every((l) => typeof l === "string" && !l.includes("undefined")), part);
+  }
+});

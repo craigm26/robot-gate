@@ -327,7 +327,8 @@ export function glanceOf(ready) {
   const r = obj(ready);
   const g = obj(r.glance);
   const readable = typeof g.schema === "string" && g.schema.startsWith(GLANCE_SCHEMA_PREFIX)
-    && has(GLANCE_MARKS, g.status) && str(g.code) && str(g.short) && str(g.reason) && str(obj(g.action).text);
+    && has(GLANCE_MARKS, g.status) && str(g.code) && str(g.short) && str(g.reason) && str(obj(g.action).text)
+    && str(obj(g.trust).line) && str(g.stop_line) && str(g.stop_now);
   if (!readable) return glanceForOlderGate(r);
   if (phoneNotConfirmed(r)) return g.status === "amber" ? { ...g, worked_out: false } : glanceForOlderGate(r);
   if (g.status === "hold" ? r.hold_latched === false : r.hold_latched !== false) return glanceForOlderGate(r);
