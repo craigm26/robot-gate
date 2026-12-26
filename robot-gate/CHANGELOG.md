@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **A HOLD that got no answer is never covered by an older one.** When a page pressed HOLD, lost the
+  network and had read an earlier HOLD less than 10 seconds before, it showed ON HOLD, and later GREEN,
+  although the new HOLD had never reached the gate. It now shows HOLD FAILED until the gate answers
+  that press, or until a read that was asked after it shows a HOLD. This is on the console and on the
+  workbench, approval and set-up pages.
+
 ## [0.15.1] - 2026-12-26
 
 ### Changed

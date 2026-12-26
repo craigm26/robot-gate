@@ -57,7 +57,7 @@ const GraftGlance = (() => {
   function model({ clock = () => performance.now(), wall = () => new Date() } = {}) {
     let started = clock(); // since when this page has been asking
     let last = null; // the newest good read: { glance, cell, askedAt, at, wall }
-    let press = null; // the newest press: { id, state, at, wall, stopNow }
+    let press = null; // the newest press: { id, state, sentAt, at, wall, stopNow }
     let presses = 0;
 
     const holdIsOn = () => Boolean(last) && last.glance.status === "hold";
@@ -75,9 +75,9 @@ const GraftGlance = (() => {
         if (!on && press && press.state === "on" && askedAt < press.at) return;
         if (last && askedAt < last.askedAt) return;
         last = { glance, cell: cell || (last && last.cell), askedAt, at, wall: wall() };
-        // A lost reply is not a lost HOLD: a read that shows the HOLD on ends HOLD FAILED. A read
-        // that shows none does not: the person pressed HOLD, and it is not on.
-        const over = (p) => Boolean(p) && (p.state === "on" || (p.state === "failed" && on));
+        // A lost reply is not a lost HOLD: a read that shows the HOLD on ends HOLD FAILED, if it was
+        // asked after that press. A read that shows none does not: the person pressed HOLD, and it is not on.
+        const over = (p) => Boolean(p) && (p.state === "on" || (p.state === "failed" && on && askedAt >= p.sentAt));
         if (over(press)) press = null;
         else if (press && over(press.before)) press.before = null;
       },
@@ -91,17 +91,21 @@ const GraftGlance = (() => {
         const id = ++presses;
         // While a press waits, what an earlier press ended in still counts.
         const before = press && press.state === "sending" ? press.before : press;
-        press = { id, state: "sending", at: clock(), wall: wall(), stopNow: null, before };
+        press = { id, state: "sending", sentAt: clock(), at: clock(), wall: wall(), stopNow: null, before };
         return id;
       },
 
       holdAnswered(id, state, stopNow = null) {
         const at = clock();
+        const { sentAt } = press && press.id === id ? press : { sentAt: at };
         if (state === "on" || state === "incomplete") {
-          press = { id, state: "on", incomplete: state === "incomplete", at, wall: wall(), stopNow };
+          const yes = { id, state: "on", incomplete: state === "incomplete", sentAt, at, wall: wall(), stopNow };
+          // A late yes to an older press says nothing about the newer one: a person may have released that HOLD.
+          if (!press || press.id <= id) press = yes;
+          else if (press.state === "sending") press.before = yes;
         } else if (press && press.id === id) {
-          // The gate already showed a HOLD, just now: it is on, whatever happened to this press.
-          press = holdIsOn() && fresh() ? null : { id, state: "failed", at, wall: wall(), stopNow };
+          // A read that was asked after this press shows a HOLD: it is on, whatever happened to the press.
+          press = holdIsOn() && fresh() && last.askedAt >= sentAt ? null : { id, state: "failed", sentAt, at, wall: wall(), stopNow };
         }
       },
 

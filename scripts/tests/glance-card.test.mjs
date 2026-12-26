@@ -160,12 +160,15 @@ test("a second press: the failure stays until the new one is confirmed", () => {
   assert.deepEqual([b.view().status, b.view().hold], ["hold_failed", "sending"]);
   b.m.holdAnswered(again, "on");
   assert.equal(b.view().status, "hold");
-  // Two quick presses: the late confirmation of the first one counts, and so does a read.
+  // Two quick presses: a yes to the first one says nothing about the second one. A read that was asked after it does.
   const c = bench();
   c.good("ready");
   const first = c.m.holdSent(), second = c.m.holdSent();
   c.m.holdAnswered(first, "on");
+  assert.equal(c.view().status, "hold");
   c.m.holdAnswered(second, "failed");
+  assert.equal(c.view().status, "hold_failed");
+  c.good("hold_console");
   assert.equal(c.view().status, "hold");
   const d = bench();
   d.good("ready");
@@ -184,18 +187,45 @@ test("a HOLD that is on but not complete still says what to reach for", () => {
   assert.equal(b.view().reason, "HOLD is on, but one of its stop steps failed.");
 });
 
-test("pressing HOLD while the gate already shows one never says it failed", () => {
+test("pressing HOLD while the gate already shows one: only a read that was asked after the press says that it is on", () => {
   const b = bench();
   b.good("hold_console");
   b.after(1);
-  b.m.holdAnswered(b.m.holdSent(), "failed");
+  const press = b.m.holdSent();
+  b.after(1);
+  b.good("hold_console");
+  b.m.holdAnswered(press, "failed");
   assert.equal(b.view().status, "hold");
-  // The last answer is old: then nothing says the HOLD is still on, so the failure is shown.
+  // The network was gone before the press. Meanwhile a person at the robot may have released the older HOLD.
   const c = bench();
   c.good("hold_console");
-  c.after(30);
-  c.m.holdAnswered(c.m.holdSent(), "failed");
+  const asked = c.m.asking();
+  c.after(1);
+  const lost = c.m.holdSent();
+  c.after(3);
+  c.m.holdAnswered(lost, "failed");
   assert.equal(c.view().status, "hold_failed");
+  c.m.answered(asked, glance("hold_console"), REAL);
+  assert.equal(c.view().status, "hold_failed", "this read was asked before the press");
+  c.good("ready");
+  assert.equal(c.view().status, "hold_failed", "never Green: this HOLD did not reach the gate");
+  c.good("hold_console");
+  assert.equal(c.view().status, "hold");
+});
+
+test("a yes that comes late, to an older HOLD, does not cover the newer one that failed", () => {
+  const b = bench();
+  b.good("ready");
+  const first = b.m.holdSent();
+  b.after(3);
+  b.m.holdAnswered(first, "failed");
+  const second = b.m.holdSent();
+  b.after(3);
+  b.m.holdAnswered(second, "failed");
+  b.m.holdAnswered(first, "on");
+  assert.equal(b.view().status, "hold_failed");
+  b.good("ready");
+  assert.equal(b.view().status, "hold_failed");
 });
 
 test("the button that locks the motors is offered only for the states that say so", () => {
