@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.15.4] - 2026-12-27
+
 ### Fixed
 
 - **A HOLD that is on but was not saved, or not fully recorded, no longer says to press the stop.** The
