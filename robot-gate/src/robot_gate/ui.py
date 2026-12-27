@@ -982,7 +982,7 @@ const GraftGlance = (() => {
         s.removeAllRanges();
         s.addRange(range);
       }
-      copy.textContent = done ? "Copied" : "Selected: press Ctrl+C";
+      copy.textContent = done ? "Copied" : "Selected. Copy it.";
       setTimeout(() => { copy.textContent = "Copy"; }, 2500);
     });
 

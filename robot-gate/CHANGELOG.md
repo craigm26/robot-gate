@@ -11,6 +11,9 @@
 - **A watchdog that did not get the stop is named first.** When the disk failed in the same HOLD, the
   gate named only the disk, so nothing said to press the stop although the robot might still move.
 
+- **The Copy button no longer asks for Ctrl+C on a phone.** When the browser does not let the page copy,
+  it now says "Selected. Copy it."
+
 ## [0.15.3] - 2026-12-26
 
 ### Fixed
