@@ -868,8 +868,9 @@ const GraftGlance = (() => {
           };
         }
         const a = glance.action || {};
-        const urgent = glance.code === "hold_incomplete" ? stopNow : null;
-        const said = Boolean(urgent) && (a.text || "").startsWith(urgent);
+        // Only when the gate asks for the stop. For a HOLD that was not saved it does not: a power cut could lose it.
+        const said = glance.code === "hold_incomplete" && (a.text || "").startsWith(stopNow);
+        const urgent = said ? stopNow : null;
         const moving = glance.moving && glance.code !== "moving" ? `${glance.moving.words}. Stay clear of the arm.` : null;
         return {
           ...base, status: glance.status, reason: glance.reason, also: glance.also ? `Also: ${glance.also}` : null, moving,

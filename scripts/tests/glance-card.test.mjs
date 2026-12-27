@@ -34,7 +34,7 @@ test("a fresh answer is shown in the gate's own words", () => {
     assert.equal(v.trust, g.trust.line, name);
     assert.equal(v.stop, g.stop_line, name);
     assert.equal(v.also, g.also ? `Also: ${g.also}` : null, name);
-    assert.equal(v.urgent, g.code === "hold_incomplete" ? g.stop_now : null, name);
+    assert.equal(v.urgent, g.code === "hold_incomplete" && g.action.text.startsWith(g.stop_now) ? g.stop_now : null, name);
   }
 });
 
@@ -185,6 +185,20 @@ test("a HOLD that is on but not complete still says what to reach for", () => {
   b.m.holdAnswered(b.m.holdSent(), "incomplete");
   assert.deepEqual([b.view().status, b.view().urgent], ["hold", "Press the red E-stop now."]);
   assert.equal(b.view().reason, "HOLD is on, but one of its stop steps failed.");
+});
+
+test("a HOLD that is on but was not saved asks for the gate's disk, not for the stop", () => {
+  // Cutting the power can restart the gate, and this HOLD would be lost then.
+  const g = glance("hold_console");
+  for (const [variant, reason, text] of [
+    ["not_saved", "HOLD is on, but it was not saved. A restart of the gate could lose it.", "Do not restart the gate. Check its disk before you release the HOLD."],
+    ["not_recorded", "HOLD is on, but its record was not fully written.", "Check the gate's disk and log before you release the HOLD."],
+  ]) {
+    const b = bench();
+    b.m.answered(b.m.asking(), { ...g, code: "hold_incomplete", variant, reason, action: { ...g.action, text } }, REAL);
+    const v = b.view();
+    assert.deepEqual([v.status, v.urgent, v.reason, v.action.text], ["hold", null, reason, text]);
+  }
 });
 
 test("pressing HOLD while the gate already shows one: only a read that was asked after the press says that it is on", () => {

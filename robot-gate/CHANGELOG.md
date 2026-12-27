@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **A HOLD that is on but was not saved, or not fully recorded, no longer says to press the stop.** The
+  gate asks only to look at its disk or log then. The pages added "Press the red E-stop now." above that.
+  If the gate runs on the same power, that restarts it, and a HOLD that was not saved could be lost.
+
 ## [0.15.3] - 2026-12-26
 
 ### Fixed
