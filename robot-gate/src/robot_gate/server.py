@@ -6044,6 +6044,8 @@ class RobotGateRuntime:
             "watchdog_notified": bool(watchdog_notified),
             "step_errors": list(step_errors),
             "audit_error": audit_error,
+            # Only when a watchdog is set up: without one, ``watchdog_notified`` is False too.
+            **({"watchdog_missed": True} if self.watchdog_url and not watchdog_notified else {}),
             **self._hold_name(reason),
         }
         self._hold_steps_running = False

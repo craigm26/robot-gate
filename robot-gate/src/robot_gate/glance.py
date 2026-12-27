@@ -271,6 +271,10 @@ def hold_failure(last_hold: Any) -> str | None:
     last = _d(last_hold)
     if last.get("running") is True:
         return None
+    # First, whatever else failed: the robot may still move. A stop that did not arrive leaves no
+    # step error, so a disk that failed in the same HOLD must not hide it.
+    if last.get("watchdog_missed") is True:
+        return "watchdog"
     raw = last.get("step_errors")
     errors = [str(e) for e in raw] if isinstance(raw, list) else []
     for variant, (starts, _words_) in HOLD_FAILURES.items():

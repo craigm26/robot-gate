@@ -8,6 +8,9 @@
   gate asks only to look at its disk or log then. The pages added "Press the red E-stop now." above that.
   If the gate runs on the same power, that restarts it, and a HOLD that was not saved could be lost.
 
+- **A watchdog that did not get the stop is named first.** When the disk failed in the same HOLD, the
+  gate named only the disk, so nothing said to press the stop although the robot might still move.
+
 ## [0.15.3] - 2026-12-26
 
 ### Fixed

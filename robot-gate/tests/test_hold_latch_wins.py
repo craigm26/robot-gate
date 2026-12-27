@@ -485,6 +485,35 @@ def test_a_hold_whose_watchdog_was_not_told_is_shown_as_incomplete(tmp_path: Pat
     assert cell.client.get("/v1/ready").json()["hold"] == {"latched": True, "complete": False, "watchdog_notified": False}
 
 
+@pytest.mark.parametrize("pusher", [False, True])
+@pytest.mark.parametrize("step", ["_hold_file_step", "void_hardware_interlock_attestation"])
+def test_a_watchdog_that_was_not_told_is_named_before_a_disk_that_failed(
+    tmp_path: Path, monkeypatch: Any, pusher: bool, step: str
+) -> None:
+    """The robot may still move then, so the stop comes first, not the disk."""
+    cell = build_cell(tmp_path, monkeypatch, watchdog_url=dead_url(), enable_watchdog_pusher=pusher)
+
+    def full(*_a: Any, **_k: Any) -> None:
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(cell.runtime, step, full)
+    assert cell.client.post("/v1/hold", json={"reason": "both"}).json()["hold_complete"] is False
+    g = cell.client.get("/v1/ready").json()["glance"]
+    assert (g["code"], g["variant"]) == ("hold_incomplete", "watchdog")
+    assert g["action"]["text"].startswith(g["stop_now"])
+
+
+def test_a_disk_that_failed_with_no_watchdog_set_up_is_still_a_disk_problem(tmp_path: Path, monkeypatch: Any) -> None:
+    cell = build_cell(tmp_path, monkeypatch)
+
+    def full() -> None:
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(cell.runtime, "_hold_file_step", full)
+    cell.client.post("/v1/hold", json={"reason": "disk"})
+    assert cell.client.get("/v1/ready").json()["glance"]["variant"] == "not_saved"
+
+
 def test_a_hold_with_a_failed_step_is_incomplete_and_names_the_step(tmp_path: Path, monkeypatch: Any) -> None:
     cell = build_cell(tmp_path, monkeypatch)
     rt = cell.runtime
