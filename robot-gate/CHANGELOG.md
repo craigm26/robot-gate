@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.15.7] - 2026-12-29
+
 - **A gate in its own account can serve glasses.** `serve --host <address> --network-token` keeps the token other
   devices send in a file only the gate's account can read, in place of `GRAFT_API_TOKEN` in the environment, which
   `robot-gate-cell` does not pass on. A new token is shown once, at a terminal. It never releases a HOLD. 0 PL/SIL.

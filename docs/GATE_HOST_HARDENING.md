@@ -61,6 +61,7 @@ The first start makes a token, shows it once, and keeps it in a file only the ga
 the device. `--network-token new` replaces it. The token reads status, proposes and stops. It cannot release a HOLD,
 pair a phone or approve a move. Without `--tls` it can be read on the network, so use a network you trust. While
 this gate runs, programs on this computer need the token too for anything but reading and HOLD.
+The phone link stops with the service, so HearAura cannot reach the robot until `gate start` brings both back.
 
 What it does not do: it cannot help when `sudo` works without a password, or when your account is in
 a group such as `docker` that amounts to being an administrator. A backup of the old cell folder may
