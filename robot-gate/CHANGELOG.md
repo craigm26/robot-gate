@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- **Plugin 0.6.6: the safety hook is called for the installed plugin's own tools.** Claude Code names them
+  `mcp__plugin_graft-robotics_graft-robotics__*`; the hook's matcher only fitted `mcp__graft-robotics__*`, so the
+  question to a person before a move, arming, or a higher trust tier was not asked. The hook's time limit goes from 10
+  to 60 seconds, because Claude Code lets a call through when a hook times out. 0 PL/SIL.
+
 ## [0.14.0] - 2026-12-18
 
 ### Added
