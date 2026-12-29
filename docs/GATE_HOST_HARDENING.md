@@ -47,6 +47,21 @@ Programs in your own account still reach the gate at `127.0.0.1`: they can read,
 The Workbench add-on's LiDAR pairing keeps its files in the cell's private folder, so it does not work
 with a cell that is set up this way. HOLD, status, previews and move requests do.
 
+To let glasses or another device on the network reach this gate for a while, stop its service, start it by hand with
+the computer's address on the robot's network, and start the service again afterwards:
+
+```bash
+gate() { sudo -u robot-gate XDG_RUNTIME_DIR=/run/user/$(id -u robot-gate) systemctl --user "$1" robot-gate.service; }
+gate stop
+robot-gate-cell serve --host 192.168.1.20 --network-token     # Ctrl-C ends it
+gate start
+```
+
+The first start makes a token, shows it once, and keeps it in a file only the gate's account can read; type it into
+the device. `--network-token new` replaces it. The token reads status, proposes and stops. It cannot release a HOLD,
+pair a phone or approve a move. Without `--tls` it can be read on the network, so use a network you trust. While
+this gate runs, programs on this computer need the token too for anything but reading and HOLD.
+
 What it does not do: it cannot help when `sudo` works without a password, or when your account is in
 a group such as `docker` that amounts to being an administrator. A backup of the old cell folder may
 still hold the signing key. The phone link runs as the gate's account, so a flaw in the link would

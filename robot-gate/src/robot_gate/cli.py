@@ -1689,9 +1689,19 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    if not _is_loopback_host(args.host) and not (os.environ.get("GRAFT_API_TOKEN") or "").strip():
+    env_token = bool((os.environ.get("GRAFT_API_TOKEN") or "").strip())
+    if getattr(args, "network_token", None):
+        if _is_loopback_host(args.host):
+            print("ERROR: --network-token is for a gate that other devices reach. Add --host with this "
+                  "computer's address on the robot's network.", file=sys.stderr)
+            return 2
+        if env_token:
+            print("ERROR: GRAFT_API_TOKEN is set, and --network-token was given. Use one of them.", file=sys.stderr)
+            return 2
+    elif not _is_loopback_host(args.host) and not env_token:
         print(
-            "ERROR: Non-loopback --host binding requires GRAFT_API_TOKEN to be set (every request from another machine needs it)."
+            "ERROR: Non-loopback --host binding requires GRAFT_API_TOKEN to be set (every request from another machine "
+            "needs it). Or add --network-token: the gate then keeps a token in a file only its own account can read."
         )
         return 2
 
@@ -1785,6 +1795,19 @@ def _gate_server(config: Any, local_sock: Any | None) -> Any:
             ))
 
     return _GateServer(config)
+
+
+def _print_network_token(token: str, *, made: bool, path: Path) -> None:
+    """A new token is shown once, to a person at a terminal; never in a log or to an agent."""
+    from .phone_cli import agent_marker
+
+    if not made:
+        print(f"Network token: the one in {path}. Lost it? Start with --network-token new.")
+    elif sys.stdout.isatty() and not agent_marker():
+        print(f"New network token, shown only now: {token}")
+        print("Type it into the glasses or the other device. It cannot release a HOLD or approve a move.")
+    else:
+        print(f"New network token in {path}. It is not shown here.")
 
 
 def _serve_locked(args: argparse.Namespace, root: Path, cfg: GateConfig, serve_lock: Any) -> int:
@@ -1886,18 +1909,33 @@ def _serve_locked(args: argparse.Namespace, root: Path, cfg: GateConfig, serve_l
             file=sys.stderr,
         )
         return 3
-    serve_lock.write_info(host=str(args.host), port=bound_port, tls=tls_files is not None)
 
     def close_sockets() -> None:
         sock.close()
         if local_sock is not None:
             local_sock.close()
 
+    network_token: str | None = None
+    if getattr(args, "network_token", None):
+        from . import network_token as nt
+
+        try:
+            network_token = None if args.network_token == "new" else nt.read(root)
+            made = network_token is None
+            network_token = network_token or nt.make(root)
+        except nt.NetworkTokenError as exc:
+            close_sockets()
+            print(f"ERROR: {exc}. The gate did not start.", file=sys.stderr)
+            return 2
+        _print_network_token(network_token, made=made, path=root / nt.NETWORK_TOKEN_REL)
+    serve_lock.write_info(host=str(args.host), port=bound_port, tls=tls_files is not None)
+
     try:
         app = create_app(
             root,
             cfg,
             bind_host=args.host,
+            api_token=network_token,
             watchdog_url=watchdog_url or None,
             enable_watchdog_pusher=enable_watchdog_pusher,
             tls_sha256=tls_sha,
@@ -5818,6 +5856,14 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="ADDRESS",
         help="A web page, by its exact address, that may read the status and stop the robot, nothing else "
         "(repeatable; none by default)",
+    )
+    p_srv.add_argument(
+        "--network-token",
+        nargs="?",
+        const="keep",
+        choices=("keep", "new"),
+        help="With --host on the network, in place of GRAFT_API_TOKEN: keep the token other devices send in a file "
+        "only the gate's account can read. Made and shown once on first use; 'new' replaces it",
     )
     p_srv.set_defaults(func=_cmd_serve)
 

@@ -57,6 +57,7 @@ from . import __version__
 from . import bringup
 from . import gate_state
 from . import glance as glance_mod
+from . import network_token
 from . import phone_cli as pc
 from . import phone_link as pl
 from . import stop_means as sm_mod
@@ -287,16 +288,24 @@ class Reply:
 
 class Gate:
     """The gate on ``127.0.0.1:<port>``: GETs, and POSTs after the check that this user holds
-    the port. The only credential ever sent is ``GRAFT_API_TOKEN`` from the environment."""
+    the port. The only credential ever sent is the network token: ``GRAFT_API_TOKEN`` from the
+    environment, or the cell's own file (``serve --network-token``)."""
 
     def __init__(self, port: int, env: dict[str, str] | None = None) -> None:
         self.port = pl.check_port(port, what="--gate-port")
         self.url = pl.gate_url(self.port)
         self._env = env if env is not None else dict(os.environ)
         self.sent: list[tuple[str, str]] = []
+        self.cell: Path | None = None
 
     def api_token(self) -> str:
-        return (self._env.get("GRAFT_API_TOKEN") or "").strip()
+        tok = (self._env.get("GRAFT_API_TOKEN") or "").strip()
+        if tok or self.cell is None:
+            return tok
+        try:
+            return network_token.read(self.cell) or ""
+        except network_token.NetworkTokenError:
+            return ""
 
     def _call(self, method: str, path: str, body: dict[str, Any] | None, timeout: float) -> Reply:
         headers = {"Accept": "application/json", "Connection": "close"}
@@ -1652,6 +1661,7 @@ class _GoLive:
         except pl.LinkSetupError as exc:
             raise self.fail(str(exc), 2) from None
         self.cell = pc.resolve_cell_dir(arg_dir, probe.trusted_health)
+        self.gate.cell = self.cell
         self.state = gate_state.judge(self.cell, self.gate.port, probe)
         if self.state.hold is True:
             # A HOLD is the first line, whatever stops go-live below, and releasing it (or starting

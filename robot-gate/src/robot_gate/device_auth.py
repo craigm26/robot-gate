@@ -853,6 +853,7 @@ def gate_secret_paths(root: Path, config: Any) -> list[Path]:
     reports): cell keys, the TLS key, the phone link's key, the bearer store and the clear
     token files."""
     from .gate import _resolve_signing_key_path
+    from .network_token import NETWORK_TOKEN_REL
 
     root = Path(root)
     out: list[Path] = []
@@ -867,6 +868,7 @@ def gate_secret_paths(root: Path, config: Any) -> list[Path]:
         out.append(keys_dir / name)
     out.append(root / ".robot-gate" / "autonomy_totp.key")
     out.append(root / TLS_DIR_REL / TLS_KEY_NAME)
+    out.append(root / NETWORK_TOKEN_REL)
     out.extend(phone_link_secret_paths(root))
     out.append(root / DEVICE_BEARERS_REL)
     out.extend(clear_token_paths())
