@@ -1747,6 +1747,46 @@ def _bind_serve_socket(host: str, port: int) -> Any:
     raise last or OSError(f"could not bind {host}:{port}")
 
 
+#: Where the commands on this computer and HearAura's link look for the gate.
+LOCAL_HOST = "127.0.0.1"
+
+
+def _bind_local_socket(sock: Any, port: int) -> Any | None:
+    """A second socket on 127.0.0.1 for a gate that ``sock`` puts on one network address only, so
+    HearAura's link, go-live and ``hold release`` reach it. None when ``sock`` covers 127.0.0.1."""
+    import socket
+
+    if sock.family == socket.AF_INET and sock.getsockname()[0] in (LOCAL_HOST, "0.0.0.0"):
+        return None
+    return _bind_serve_socket(LOCAL_HOST, port)
+
+
+def _gate_server(config: Any, local_sock: Any | None) -> Any:
+    """The uvicorn server. ``local_sock`` is served without TLS, also when the network side has
+    it: the commands and the link speak plain HTTP to 127.0.0.1, and nothing leaves this computer."""
+    import asyncio
+
+    import uvicorn
+
+    if local_sock is None:
+        return uvicorn.Server(config)
+
+    class _GateServer(uvicorn.Server):
+        async def startup(self, sockets: Any = None) -> None:
+            await super().startup(sockets=sockets)
+
+            def protocol() -> Any:
+                return config.http_protocol_class(
+                    config=config, server_state=self.server_state, app_state=self.lifespan.state
+                )
+
+            self.servers.append(await asyncio.get_running_loop().create_server(
+                protocol, sock=local_sock, backlog=config.backlog
+            ))
+
+    return _GateServer(config)
+
+
 def _serve_locked(args: argparse.Namespace, root: Path, cfg: GateConfig, serve_lock: Any) -> int:
     import os
 
@@ -1834,7 +1874,25 @@ def _serve_locked(args: argparse.Namespace, root: Path, cfg: GateConfig, serve_l
         )
         return 3
     bound_port = int(sock.getsockname()[1])
+    try:
+        local_sock = _bind_local_socket(sock, bound_port)
+    except OSError as exc:
+        # Never without it: a HOLD sent to 127.0.0.1 would arrive at whatever listens there.
+        sock.close()
+        print(
+            f"ERROR: could not listen on {LOCAL_HOST}:{bound_port} ({exc.strerror or exc}). The gate needs "
+            "it for HearAura and for robot-gate hold release. Stop the other gate on this port, or give "
+            "another --port. Nothing was changed.",
+            file=sys.stderr,
+        )
+        return 3
     serve_lock.write_info(host=str(args.host), port=bound_port, tls=tls_files is not None)
+
+    def close_sockets() -> None:
+        sock.close()
+        if local_sock is not None:
+            local_sock.close()
+
     try:
         app = create_app(
             root,
@@ -1848,18 +1906,20 @@ def _serve_locked(args: argparse.Namespace, root: Path, cfg: GateConfig, serve_l
             watch_origins=watch_origins,
         )
     except ValueError as exc:
-        sock.close()
+        close_sockets()
         if watch_origins and "--watch-origin" in str(exc):
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
         raise
     except BaseException:
-        sock.close()
+        close_sockets()
         raise
     for origin in watch_origins:
         print(f"Watch page: {origin} may read the status and stop the robot, nothing else.")
     scheme = "https" if tls_files else "http"
     print(f"Graft Robotics Cell Console -> {scheme}://{args.host}:{bound_port}/")
+    if local_sock is not None:
+        print(f"On this computer            -> http://{LOCAL_HOST}:{bound_port}/")
     choice = getattr(app.state.runtime, "servo_port_choice", None)
     if choice is not None:
         print(f"Servo port: {choice.port} ({choice.source})")
@@ -1883,11 +1943,11 @@ def _serve_locked(args: argparse.Namespace, root: Path, cfg: GateConfig, serve_l
         if tls_files is not None:
             ssl_kw = {"ssl_certfile": str(tls_files[0]), "ssl_keyfile": str(tls_files[1])}
         config = uvicorn.Config(app, host=args.host, port=bound_port, proxy_headers=False, **ssl_kw)
-        uvicorn.Server(config).run(sockets=[sock])
+        _gate_server(config, local_sock).run(sockets=[sock])
     finally:
         if timer is not None:
             timer.cancel()
-        sock.close()
+        close_sockets()
     return 0
 
 

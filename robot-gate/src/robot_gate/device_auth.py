@@ -181,7 +181,7 @@ DEVICE_KIND_SCOPES: dict[str, tuple[str, ...]] = {
 }
 
 #: Routes a device bearer may never call, whatever its scopes: they need the
-#: console clear token (a person at the cell) or the master GRAFT_API_TOKEN.
+#: console clear token (a person at the cell). GRAFT_API_TOKEN does not stand in for it.
 CONSOLE_ONLY_ROUTES = frozenset(
     {
         "/v1/estop/clear",

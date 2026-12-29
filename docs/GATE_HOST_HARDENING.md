@@ -60,6 +60,7 @@ sudo gpasswd -d "$USER" dialout   # log out and in again afterwards
 sudo install -d -m 700 -o root -g root /etc/robot-gate
 sudo install -m 600 -o root -g root /dev/null /etc/robot-gate/robot-gate.env
 sudoedit /etc/robot-gate/robot-gate.env    # GRAFT_API_TOKEN=<long random value>
+                                           # GRAFT_CLEAR_TOKEN=<another long random value>
 
 # 5. The unit file from this repository.
 sudo cp robot-gate/systemd/robot-gate-hardened.service /etc/systemd/system/robot-gate.service
@@ -105,6 +106,15 @@ forwarded header (`serve` runs uvicorn with proxy headers off).
 
 - A caller on the gate host itself (a loopback address) is treated the same on every
   bind: reads are open, and changes need `GRAFT_API_TOKEN` when one is configured.
+- Releasing a HOLD, pairing a phone and enrolling an approver work only on the gate host and need
+  the clear token, never `GRAFT_API_TOKEN`: agents and glasses hold that one, and only a person at
+  the robot releases a HOLD. The gate writes a new clear token to its user's runtime folder at every
+  start, and `robot-gate hold release` finds it there. Set `GRAFT_CLEAR_TOKEN` to choose one yourself,
+  for example when the gate runs as another user than the person at the robot. It is then in no file:
+  type it on the console page. Do not give it to an agent.
+- With `--host` set to one network address the gate listens on `127.0.0.1` too, on the same port and
+  without TLS, for HearAura's link, `go-live` and `hold release`. If another program has that port on
+  `127.0.0.1`, the gate does not start, so that a HOLD never reaches another gate.
 - On a network bind, a caller from another machine needs a credential for every
   request, reads included: `Authorization: Bearer <GRAFT_API_TOKEN>`, or a device
   bearer whose scopes cover the route. Only `POST /v1/hold`, `POST /v1/estop`,

@@ -1956,30 +1956,33 @@ def _write_ephemeral_clear_token(token: str) -> Path | None:
     return None
 
 
+#: The console's own steps. Each route answers only a caller on this computer and checks the clear
+#: token itself, so on this computer they need no GRAFT_API_TOKEN beside it.
+CONSOLE_CLEAR_TOKEN_ROUTES = frozenset({
+    "/v1/release",
+    "/v1/estop/clear",
+    "/v1/pair/begin",
+    "/v1/pair/cancel",
+    "/v1/pair/revoke",
+    "/v1/approvers/enroll",
+})
+
+
 def _resolve_clear_token(state: Any) -> str:
-    """Always return a non-empty clear token (even on 127.0.0.1 loopback when GRAFT_API_TOKEN is unset).
+    """Always return a non-empty clear token.
 
     Priority:
       1. GRAFT_CLEAR_TOKEN env var
-      2. GRAFT_API_TOKEN env var
-      3. Explicitly configured api_token on state/runtime
-      4. Per-boot ephemeral `secrets.token_urlsafe(32)` cached on state/runtime
+      2. Per-boot ephemeral `secrets.token_urlsafe(32)` cached on state/runtime
+
+    GRAFT_API_TOKEN is never the clear token: agents and glasses hold that one, and only a person
+    at the robot releases a HOLD.
     """
     env_clear = (os.environ.get("GRAFT_CLEAR_TOKEN") or "").strip()
     if env_clear:
         return env_clear
-    env_api = (os.environ.get("GRAFT_API_TOKEN") or "").strip()
-    if env_api:
-        return env_api
 
     runtime_obj = getattr(state, "runtime", None)
-    for holder in (state, runtime_obj):
-        if holder is None:
-            continue
-        cfg_tok = getattr(holder, "_configured_api_token", None)
-        if isinstance(cfg_tok, str) and cfg_tok.strip():
-            return cfg_tok.strip()
-
     for holder in (state, runtime_obj):
         if holder is None:
             continue
@@ -2276,12 +2279,9 @@ class RobotGateRuntime:
         self.enable_watchdog_pusher: bool = bool(enable_watchdog_pusher)
         self.watchdog_pusher: WatchdogHeartbeatPusher | None = None
         self._trusted_peer_load_errors: list[str] = []
-        self._configured_api_token: str | None = None
         self._ephemeral_clear_token: str = secrets.token_urlsafe(32)
         self._clear_token_file: Path | None = None
-        if self.serving and not (os.environ.get("GRAFT_CLEAR_TOKEN") or "").strip() and not (
-            os.environ.get("GRAFT_API_TOKEN") or ""
-        ).strip():
+        if self.serving and not (os.environ.get("GRAFT_CLEAR_TOKEN") or "").strip():
             # Only the serving gate writes the clear token file: the commands read it to prove
             # a person at the robot, and it must hold the token that gate answers to.
             self._clear_token_file = _write_ephemeral_clear_token(self._ephemeral_clear_token)
@@ -11186,8 +11186,6 @@ def create_app(
         session_mode=session_mode,
         microduck_client=microduck_client,
     )
-    if api_token is not None and api_token.strip():
-        runtime._configured_api_token = api_token.strip()
 
     if full_auto_watchdog_interval_s is not None and full_auto_watchdog_interval_s > 0:
         runtime.full_auto.start_watchdog(float(full_auto_watchdog_interval_s))
@@ -11456,6 +11454,8 @@ def create_app(
 
         * A caller on this machine (loopback peer) is treated as before: GETs are open, and
           mutating /v1/ and /api/ routes need GRAFT_API_TOKEN only when one is configured.
+          The console's own steps (CONSOLE_CLEAR_TOKEN_ROUTES) need the clear token instead,
+          which the route checks: a person at the robot can always release a HOLD.
         * On a network bind, a caller from another machine needs a credential for every
           request, GETs included: the configured GRAFT_API_TOKEN, or a device bearer whose
           scope covers the route. Only the stop routes, pairing completion and /v1/health
@@ -11619,7 +11619,8 @@ def create_app(
             request.state.device = device
             bearer_checked = True
 
-        needs_token = remote or (mutating and guarded_prefix and bool(configured))
+        console_step = path in CONSOLE_CLEAR_TOKEN_ROUTES and _request_is_loopback(request)
+        needs_token = remote or (mutating and guarded_prefix and bool(configured) and not console_step)
         if not bearer_checked and needs_token:
             what = "every request from another machine" if remote else "mutating /v1/* and /api/* routes"
             if not configured:
@@ -11673,7 +11674,7 @@ def create_app(
             csrf_err = None if path in STOP_ROUTES else _validate_loopback_csrf(
                 method=method,
                 headers=request.headers,
-                require_loopback_origin=(not non_loopback_bind) or (not configured),
+                require_loopback_origin=(not non_loopback_bind) or (not configured) or console_step,
             )
             if csrf_err is not None:
                 code, msg = csrf_err

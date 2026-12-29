@@ -1249,7 +1249,7 @@ def read_clear_token_file(paths: list[Path] | None = None) -> tuple[str | None, 
     if skipped:
         return None, skipped[0]
     return None, ("the gate wrote no clear token file where robot-gate looks for one (a gate given "
-                  "GRAFT_CLEAR_TOKEN or GRAFT_API_TOKEN by its service writes none)")
+                  "GRAFT_CLEAR_TOKEN by its service writes none)")
 
 
 def find_clear_token(prove: Callable[[str], int], paths: list[Path] | None = None) -> tuple[str | None, int | None, str]:
@@ -1276,7 +1276,7 @@ def find_clear_token(prove: Callable[[str], int], paths: list[Path] | None = Non
     if skipped:
         return None, None, "; ".join(skipped)
     return None, None, ("the gate wrote no clear token file where robot-gate looks for one (a gate given "
-                        "GRAFT_CLEAR_TOKEN or GRAFT_API_TOKEN by its service writes none)")
+                        "GRAFT_CLEAR_TOKEN by its service writes none)")
 
 
 def prove_clear_token(port: int, token: str) -> int:

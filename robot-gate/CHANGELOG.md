@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Security
+
+- **The network token no longer releases a HOLD.** With `GRAFT_API_TOKEN` set, that token was the clear
+  token too, so a program on the robot's computer that held it, an AI agent included, could release a
+  HOLD. The clear token is now always a secret of its own. Whoever released a HOLD, paired a phone or
+  enrolled an approver with `GRAFT_API_TOKEN` now needs the clear token.
+
+### Fixed
+
+- **A HOLD can be released while a gate with a network token runs.** `robot-gate hold release` and the
+  console's Release button were refused (401), and the only way out was to stop the gate.
+- **`serve --host <network address>` listens on 127.0.0.1 too.** HearAura's link, `phone pair`, `go-live`
+  and `hold release` said the gate was not running, and a HOLD from HearAura did not arrive. If another
+  program has that port on 127.0.0.1, the gate does not start and says so.
+
 ## [0.15.4] - 2026-12-27
 
 ### Fixed
