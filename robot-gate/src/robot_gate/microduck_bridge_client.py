@@ -307,6 +307,9 @@ class MicroDuckBridgeClient:
 class MockMicroDuckBridgeClient:
     """Injectable offline MicroDuck bridge client for deterministic testing (0 PL/SIL)."""
 
+    #: Nothing real moves: the gate asks for no person's approval (server.microduck_execute).
+    simulated = True
+
     def __init__(
         self,
         *,

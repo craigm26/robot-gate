@@ -26,16 +26,39 @@ to these names for Claude Code and Antigravity sessions. That is defense in dept
 only: Gemini CLI and other hosts may not run the hook, and `python -c` gets around
 any hook. The user boundary below is the control.
 
-## One-time setup (Linux)
+## The gate in its own account, with the phone link (Linux with systemd)
 
-Choose first. In this release a gate run as its own user, as below, cannot use
+`systemd/gate-own-account.sh` in the robot-gate sources does this for a cell that already runs. Read it
+first: it runs as an administrator. Turn the motors off at the power switch before you start.
+
+```bash
+sudo bash gate-own-account.sh setup --cell ~/my-cell
+bash gate-own-account.sh check          # without sudo: tries the ways around it, changes nothing
+sudo bash gate-own-account.sh undo      # puts everything back
+```
+
+It makes the account `robot-gate` with its own service manager, installs robot-gate there, moves the
+cell's private folder and copies its signed files to `/var/lib/robot-gate/cell`, and gives the servo port
+to that account only (other USB devices stay as they are). The gate and the phone link then run as
+user units of that account, so `phone pair`, `phone on`, `go-live`, `estop add`, `hold release`, `sign`
+and `upgrade` work. Run them as `robot-gate-cell <command>`, which asks for your password.
+Programs in your own account still reach the gate at `127.0.0.1`: they can read, propose and HOLD.
+
+The Workbench add-on's LiDAR pairing keeps its files in the cell's private folder, so it does not work
+with a cell that is set up this way. HOLD, status, previews and move requests do.
+
+What it does not do: it cannot help when `sudo` works without a password, or when your account is in
+a group such as `docker` that amounts to being an administrator. A backup of the old cell folder may
+still hold the signing key. The phone link runs as the gate's account, so a flaw in the link would
+still reach the gate's files.
+
+## By hand, without the phone link (Linux)
+
+Choose first. A gate run as a system service with `--tls`, as below, cannot use
 `robot-gate phone pair`, `phone on`, `go-live` or `estop add`: each of them refuses a gate
 held by another user, and the phone link refuses a gate served with `--tls`. In that setup
 no phone pairs through the phone link (HearAura 1.8.1 pairs only through it); only the
-console page's pairing flow for older apps works. The separate user is what stops a hostile
-agent running as your own user from enrolling a key of its own; the phone flow is what makes
-pairing easy. Today you get one or the other. This changes when the gate can share its
-bearer hashes and its pairing window with a link run as another user.
+console page's pairing flow for older apps works. For a cell with a phone, use the section above.
 
 Run these yourself as an administrator. robot-gate never runs them.
 

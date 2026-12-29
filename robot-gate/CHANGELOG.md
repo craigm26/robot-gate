@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+- **The gate can have its own Linux account (`systemd/gate-own-account.sh`).** Every real move already needs a
+  person's signed approval, but a program in the account that runs the gate could read the signing key or open the
+  servo port. `setup` moves the gate, the cell and the servo port to the account `robot-gate`; `check` tries the ways
+  around it from your own account; `undo` puts everything back. Paired phones stay paired, and `phone pair`,
+  `phone on`, `go-live`, `hold release` and `upgrade` work as `robot-gate-cell <command>`. 0 PL/SIL.
+- **The Workbench works with a gate that has its own account.** A record it may not write no longer fails a tool;
+  the gate keeps the cell's record itself.
+- **A real MicroDuck does not move on a trust tier alone.** `/v1/microduck/execute` refuses it with
+  `HITL_AUTHORIZATION_REQUIRED`: this release has no approval card for it. A stop always goes through. No released
+  command had this route connected to a real one.
+
 ## [0.15.5] - 2026-12-28
 
 ### Security

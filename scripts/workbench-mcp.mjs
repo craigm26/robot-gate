@@ -5631,13 +5631,12 @@ function latchWorkspaceRuntimeHold(targetWs, holdReason, { auditEvent = "SOFTWAR
     }
     let auditLogged = false;
     if (st.initialized) {
-      appendAuditEntry(
+      auditLogged = appendAuditEntry(
         targetWs,
         auditEvent,
         { reason: holdReason, safety_credit: "0 PL/SIL", is_hardware_estop: false, ...auditDetails },
         "graft-workbench",
-      );
-      auditLogged = true;
+      ) !== null;
     }
     return { latched: true, auditLogged, error: null };
   } catch (err) {

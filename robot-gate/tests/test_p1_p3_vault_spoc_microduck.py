@@ -1134,3 +1134,26 @@ def test_p3_segment_spoc_rbac_escalation_handoff_splicing_and_multi_overlap_fail
     assert chk_multi_hold.allowed is True
     assert chk_multi_hold.code == "SEGMENT_SPOC_HOLD_ALLOWED"
 
+
+def test_a_real_microduck_does_not_move_without_a_persons_signed_approval(tmp_path: Path) -> None:
+    """Every other real move needs a signed approval; a trust tier alone never moves a real MicroDuck.
+    There is no approval card for it yet, so it is refused. A stop always goes through."""
+    duck = MockMicroDuckBridgeClient(connected=True)
+    duck.simulated = False  # type: ignore[misc]  # what the real client is: it has no such mark
+    app = create_app(tmp_path, _make_signed_cell(tmp_path), serving=True, microduck_client=duck)
+    client = TestClient(app)
+    runtime = app.state.runtime
+    runtime.trust_ladder.get(runtime._active_robot_id()).level = TrustLevel.L1_ATOMIC_ASSIST
+    prop = client.post("/v1/microduck/propose", json={"action": "move", "vx": 0.1, "duration_s": 0.5}).json()
+    r = client.post("/v1/microduck/execute", json={"proposal_id": prop["proposal_id"], "operator_signoff": True})
+    assert r.status_code == 403
+    assert r.json()["code"] == "HITL_AUTHORIZATION_REQUIRED" and r.json()["executed"] is False
+    assert not any(c["method"] == "robot.move" for c in duck.calls)
+    stop = client.post("/v1/microduck/execute", json={"action": "stop"})
+    assert stop.status_code == 200 and duck.calls[-1]["method"] == "robot.stop"
+
+
+def test_the_real_microduck_client_is_not_marked_simulated() -> None:
+    from robot_gate.microduck_bridge_client import MicroDuckBridgeClient
+
+    assert getattr(MicroDuckBridgeClient, "simulated", False) is False

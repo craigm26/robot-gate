@@ -63,8 +63,19 @@ GATE_UNIT_NAME = "robot-gate.service"
 DEFAULT_GATE_PORT = pl.DEFAULT_UPSTREAM_PORT
 HOLD_LINE = "Software HOLD (0 PL/SIL). Use the red E-stop for emergencies."
 ARMED_SENTENCE = "The robot is armed. Disarm it or press HOLD first."
-SEPARATE_USER_LINE = ("   A gate run as its own user (docs/GATE_HOST_HARDENING.md) cannot use phone pair, phone on, "
-                      "go-live or estop add in this release.")
+SEPARATE_USER_LINE = ("   A gate run as its own user (docs/GATE_HOST_HARDENING.md) takes phone pair, phone on, "
+                      "go-live, estop add and hold release only from that user.")
+#: The command systemd/gate-own-account.sh installs: robot-gate as the gate's own account.
+GATE_ACCOUNT_COMMAND = Path("/usr/local/bin/robot-gate-cell")
+
+
+def separate_user_line() -> str:
+    """What to do when the gate runs as another user: the command for it, when it is installed."""
+    if GATE_ACCOUNT_COMMAND.is_file():
+        return f"   This gate has its own account. Use {GATE_ACCOUNT_COMMAND.name} in place of robot-gate."
+    return SEPARATE_USER_LINE
+
+
 #: GET /v1/ready's ``next: manifest_invalid`` (``blocked_by: "manifest_signature"``), in the
 #: words of FIXLIST-gate-2. ``{dir}`` is the cell folder.
 MANIFEST_INVALID_SENTENCE = ("ROBOT.md does not verify. Someone changed it after it was signed. Check it, then sign "
@@ -2846,7 +2857,7 @@ class _PairRun:
         arg_dir = getattr(args, "dir", None)
         if gate.listener == "other":
             raise self.fail(f"127.0.0.1:{self.port} is held by another user, so the clear token is not sent there. "
-                            "Nothing was started.", 2, extra=[SEPARATE_USER_LINE])
+                            "Nothing was started.", 2, extra=[separate_user_line()])
         if gate.health is None:
             from .gate_state import start_step
 

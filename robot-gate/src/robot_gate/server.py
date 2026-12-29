@@ -3936,6 +3936,25 @@ class RobotGateRuntime:
                 }
 
         client = self.microduck_client
+        # 5. A real MicroDuck moves only on a person's signed approval, like every other real move.
+        # This release draws no approval card for it, so a real one does not move. A stop always goes.
+        if action != "stop" and client is not None and getattr(client, "simulated", False) is not True:
+            msg = "a real MicroDuck move needs a person's signed approval, and this release has no approval card for it"
+            append_audit_record(
+                audit_path,
+                event="microduck.execute",
+                decision="DENY",
+                details={"proposal_id": proposal_id, "action": action, "code": CODE_REQUIRED},
+            )
+            return 403, {
+                "ok": False,
+                "decision": "DENY",
+                "executed": False,
+                "proposal_id": proposal_id,
+                "code": CODE_REQUIRED,
+                "reason": f"{CODE_REQUIRED}: {msg}",
+                **base,
+            }
         if client is None or not getattr(client, "is_connected", True):
             msg = "MicroDuck bridge client is not connected or configured on this robot-gate daemon"
             append_audit_record(

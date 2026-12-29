@@ -1483,7 +1483,7 @@ def _person_cell(args: Any, term: Any, command: str) -> tuple[Path, Gate | None]
         return 2
     if probe.listener == "other":
         term.line(f"{BAD} 127.0.0.1:{gate.port} is held by another user. Nothing was changed.")
-        term.line(pc.SEPARATE_USER_LINE)
+        term.line(pc.separate_user_line())
         return 2
     g: Gate | None = gate
     if probe.health is None:
@@ -1663,7 +1663,7 @@ class _GoLive:
         again = f"{GO_LIVE} {gate_state.cell_flag(self.cell)}"
         if probe.listener == "other":
             raise self.fail(f"127.0.0.1:{self.gate.port} is held by another user, not this one. Nothing was done.", 2,
-                            extra=[pc.SEPARATE_USER_LINE])
+                            extra=[pc.separate_user_line()])
         if probe.health is None and probe.listener != "none":
             self.closing = self.closing or f"Now, on the Pi: wait 10 seconds, then run {again}"
             raise self.fail("The gate runs, but it did not answer in time. Nothing was done.", 2)
@@ -2488,6 +2488,7 @@ def cmd_hold_release(args: Any, out: TextIO | None = None, *, stdin: Any = None,
         run.gate = gate
         if probe.listener == "other":
             term.line(f"{BAD} 127.0.0.1:{gate.port} is held by another user, not this one. Nothing was done.")
+            term.line(pc.separate_user_line())
             return 2
         if probe.health is None:
             return _release_no_answer(term, folder, gate.port, slow=probe.listener != "none", named=bool(arg_dir))

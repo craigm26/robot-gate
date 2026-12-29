@@ -1331,8 +1331,22 @@ def test_rs4_09_a_gate_of_another_user_is_explained(rig, sent, monkeypatch: pyte
     rc, term = estop_add(rig, label="x", location="y")
     assert rc == 2
     assert pc.SEPARATE_USER_LINE in term.text().splitlines()
-    assert pc.SEPARATE_USER_LINE == ("   A gate run as its own user (docs/GATE_HOST_HARDENING.md) cannot use phone pair, "
-                                     "phone on, go-live or estop add in this release.")
+    assert pc.SEPARATE_USER_LINE == ("   A gate run as its own user (docs/GATE_HOST_HARDENING.md) takes phone pair, "
+                                     "phone on, go-live, estop add and hold release only from that user.")
+
+
+def test_a_gate_with_its_own_account_names_the_command_for_it(rig, sent, monkeypatch, tmp_path) -> None:
+    """After systemd/gate-own-account.sh, `robot-gate go-live` in the person's own account says which
+    command to use, in place of a page to read."""
+    monkeypatch.setattr(pl, "gate_listener_state", lambda port, uid: "other")
+    wrapper = tmp_path / "robot-gate-cell"
+    wrapper.write_text("#!/bin/sh\n")
+    monkeypatch.setattr(pc, "GATE_ACCOUNT_COMMAND", wrapper)
+    line = "   This gate has its own account. Use robot-gate-cell in place of robot-gate."
+    rc, term = go(rig)
+    assert rc == 2 and line in term.text().splitlines()
+    rc, term = estop_add(rig, label="x", location="y")
+    assert rc == 2 and line in term.text().splitlines()
 
 
 # --- The words (contract 3.4, 4.1, 4.2 and FIXLIST-gate-2's shared names) --------------------------
