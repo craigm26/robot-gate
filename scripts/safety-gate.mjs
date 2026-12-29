@@ -314,7 +314,7 @@ function main() {
   try {
     payload = JSON.parse(raw);
   } catch {
-    const rawLooksClaude = /"hook_event_name"\s*:\s*"PreToolUse"|mcp__(?:graft-robotics|robot-gate)__/.test(raw);
+    const rawLooksClaude = /"hook_event_name"\s*:\s*"PreToolUse"|mcp__(?:plugin_[A-Za-z0-9-]+_)?(?:graft-robotics|robot-gate)__/.test(raw);
     if (/\b(?:execute_verified_motion|robot_execute_plan|app_set_trust_tier|app_bob_move_pose|app_command_gripper|app_arm_hardware)\b/.test(raw)) {
       return emitDecision(rawLooksClaude, "force_ask", "Confirm physical robot action (unparseable hook payload). Verify workspace clearance and physical ISO 13850 E-stop (0 PL/SIL).");
     }

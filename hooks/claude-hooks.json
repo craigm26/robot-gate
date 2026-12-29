@@ -13,12 +13,12 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Read|Bash|Write|Edit|MultiEdit|mcp__graft-robotics__.*|mcp__robot-gate__.*",
+        "matcher": "Read|Bash|Write|Edit|MultiEdit|mcp__(plugin_[A-Za-z0-9-]+_)?(graft-robotics|robot-gate)__.*",
         "hooks": [
           {
             "type": "command",
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/safety-gate.mjs\"",
-            "timeout": 10
+            "timeout": 60
           }
         ]
       }
