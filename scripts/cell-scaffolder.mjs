@@ -951,7 +951,17 @@ export function verifyAuditChain(auditLogPath, publicKeyPem = null) {
   };
 }
 
+/** One line in the cell's record. Null when this account may not write it (the gate keeps its own). */
 export function appendAuditEntry(workspaceDir, event, details = {}, actor = "graft-workbench") {
+  try {
+    return writeAuditEntry(workspaceDir, event, details, actor);
+  } catch (err) {
+    if (err?.code === "EACCES" || err?.code === "EPERM") return null;
+    throw err;
+  }
+}
+
+function writeAuditEntry(workspaceDir, event, details, actor) {
   const auditPath = path.join(workspaceDir, ".robot-gate", "audit_log.jsonl");
   const chain = verifyAuditChain(auditPath);
   ensureDir(path.dirname(auditPath));

@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- **Plugin 0.6.7: HOLD goes to the gate before the plugin writes its own record of it.** Until now a record that could
+  not be written (a full disk, a cell folder of another account) stopped the HOLD: the gate was never asked. A record
+  this account may not write no longer fails a tool. 0 PL/SIL.
 - **Plugin 0.6.6: the safety hook is called for the installed plugin's own tools.** Claude Code names them
   `mcp__plugin_graft-robotics_graft-robotics__*`; the hook's matcher only fitted `mcp__graft-robotics__*`, so the
   question to a person before a move, arming, or a higher trust tier was not asked. The hook's time limit goes from 10

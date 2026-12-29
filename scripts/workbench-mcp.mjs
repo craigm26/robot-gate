@@ -218,7 +218,7 @@ import {
 const execFileAsync = promisify(execFile);
 
 const SERVER_NAME = "graft-robotics-workbench";
-const SERVER_VERSION = "0.6.6";
+const SERVER_VERSION = "0.6.7";
 const MCP_APP_MIME = "text/html;profile=mcp-app";
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.resolve(SCRIPT_DIR, "../ui");
@@ -5431,6 +5431,15 @@ async function engageSoftwareHold(workspaceDir, reason, opts = {}) {
 
   const holdReason = (reason && String(reason).trim()) || "Operator software HOLD engaged";
   const state = await loadEnrichedCellState(workspaceDir, { probeLive: true, readServos: false });
+  // The gate gets the HOLD before anything is written here: a record that cannot be written
+  // (a full disk, a folder of another account) must not stop it.
+  const bridge = createBridgeForState(workspaceDir, state);
+  let bridgeForwarded = false;
+  let bridgeResponse = null;
+  if (isBridgeBoundToWorkspace(workspaceDir, state)) {
+    bridgeResponse = await bridge.engageHold(holdReason);
+    bridgeForwarded = Boolean(bridgeResponse.ok);
+  }
   const rt = readRuntimeState(workspaceDir, STATE_DIR);
   const wasL3 = state.trust?.level === "L3_FROZEN";
   revokeAutonomyLease(workspaceDir, `software_hold:${holdReason}`);
@@ -5444,13 +5453,6 @@ async function engageSoftwareHold(workspaceDir, reason, opts = {}) {
   }
   if (state.initialized) appendAuditEntry(workspaceDir, "SOFTWARE_HOLD_ENGAGED", { reason: holdReason, safety_credit: "0 PL/SIL" }, "graft-workbench");
 
-  const bridge = createBridgeForState(workspaceDir, state);
-  let bridgeForwarded = false;
-  let bridgeResponse = null;
-  if (isBridgeBoundToWorkspace(workspaceDir, state)) {
-    bridgeResponse = await bridge.engageHold(holdReason);
-    bridgeForwarded = Boolean(bridgeResponse.ok);
-  }
   if (state.bridge?.gatewayReachable) {
     await bridge.dispatchGateway({ action: "software_hold", reason: holdReason, source: "software_hold" });
   }
