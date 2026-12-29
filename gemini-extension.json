@@ -1,6 +1,6 @@
 {
   "name": "robot-gate",
-  "version": "0.15.4",
+  "version": "0.15.5",
   "description": "See the cell, press HOLD, check a move before you approve it on the phone. The Workbench for robot-gate cells: signed limits in ROBOT.md, move previews, records and compliance files. Every cell starts in L0_OBSERVE. Software only (0 PL/SIL); it never replaces a hardwired ISO 13850 E-stop.",
   "contextFileName": "GEMINI.md",
   "mcpServers": {

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.15.5] - 2026-12-28
+
 ### Security
 
 - **The network token no longer releases a HOLD.** With `GRAFT_API_TOKEN` set, that token was the clear
