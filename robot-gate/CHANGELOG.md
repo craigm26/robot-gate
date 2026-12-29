@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.15.6] - 2026-12-28
+
 - **The gate can have its own Linux account (`systemd/gate-own-account.sh`).** Every real move already needs a
   person's signed approval, but a program in the account that runs the gate could read the signing key or open the
   servo port. `setup` moves the gate, the cell and the servo port to the account `robot-gate`; `check` tries the ways
