@@ -62,6 +62,7 @@ confirm() {
 }
 load_state() { [ -r "$STATE" ] || die "Setup was not run on this computer ($STATE is missing)."; . "$STATE"; }
 remove_port_rule() {
+	[ -e "$RULE" ] || return 0
 	rm -f /etc/udev/rules.d/99-robot-gate-port.rules
 	udevadm control --reload || true
 	[ -z "${SERIAL_DEV:-}" ] || udevadm trigger --action=change "$SERIAL_DEV" || true
@@ -138,6 +139,7 @@ PY
 	refuse_if_it_can_move "$PORT"
 	OLD_UNIT=''; OLD_PHONE=0
 	local pid; pid=$(fuser "$PORT/tcp" 2>/dev/null | tr -s ' ' '\n' | grep -m1 . || true)
+	[ -n "$pid" ] || [ -z "$(port_owner "$PORT")" ] || die "Something holds port $PORT, but this cannot see which program. Nothing was changed."
 	if [ -n "$pid" ]; then
 		[ "$(stat -c %U "/proc/$pid")" = "$OWNER" ] || die "Port $PORT is held by another account."
 		[ "$(gate_json "$PORT" health | field workspace)" = "$OLD_CELL" ] || die "The gate on port $PORT does not serve $OLD_CELL."
